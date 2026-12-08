@@ -141,6 +141,7 @@ export type CollieWireType =
   | "LocatorActionParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
+  | "LocatorEvaluateParams"
   | "LocatorQuery"
   | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
@@ -500,6 +501,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorActionParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
+    "LocatorEvaluateParams": f(["locator", t("Locator")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
     "LocatorQueryParams": f(["locator", t("Locator")]),
     "LocatorScrollCollectParams": f("idle_steps", ["locator", t("Locator")], "max_rows", "step_wait"),
@@ -755,6 +757,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.count": t("LocatorQueryParams"),
     "locator.dblclick": t("DblclickParams"),
     "locator.drag_to": t("DragToParams"),
+    "locator.evaluate": t("LocatorEvaluateParams"),
     "locator.evaluate_all": t("LocatorEvaluateAllParams"),
     "locator.fill": t("FillParams"),
     "locator.focus": t("LocatorActionParams"),

@@ -41,8 +41,8 @@ async function check(
   const ARM = Symbol.for("goodfetch.guard.arm");
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
-  const WAITS = ["attached", "detached", "visible", "hidden", "count"];
-  const QUESTIONS = ["is_visible", "is_hidden", "count_now"];
+  const WAITS = ["attached", "detached", "visible", "hidden", "count", "capture"];
+  const QUESTIONS = ["is_visible", "is_hidden", "count_now", "collect_eval"];
   // An arm a cancelled call left behind never outlives the next check.
   if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
@@ -195,6 +195,15 @@ async function check(
     if (action === "detached") {
       return count === 0 ? { state: "ready" } : waiting("detached", `${count} elements match`);
     }
+    if (action === "capture") {
+      if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
+      if (count === 0) return waiting("attached", "no element matches");
+      const targets = (world[Symbol.for("goodfetch.guard.evalTargets")] ??= new Map());
+      const nextId = (world[Symbol.for("goodfetch.guard.evalSeq")] ?? 0) + 1;
+      world[Symbol.for("goodfetch.guard.evalSeq")] = nextId;
+      targets.set(nextId, found[0]);
+      return { state: "captured", eval_handle: nextId };
+    }
     if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
     const element = found[0];
     if (action === "hidden") {
@@ -221,6 +230,14 @@ async function check(
     if (WAITS.includes(action)) return reached(found);
     if (action === "count_now") {
       return { state: "count", count: found.length };
+    }
+    if (action === "collect_eval") {
+      if (found.length === 0) return { state: "captured_all", eval_handle: 0, count: 0 };
+      const targets = (world[Symbol.for("goodfetch.guard.evalTargets")] ??= new Map());
+      const nextId = (world[Symbol.for("goodfetch.guard.evalSeq")] ?? 0) + 1;
+      world[Symbol.for("goodfetch.guard.evalSeq")] = nextId;
+      targets.set(nextId, found);
+      return { state: "captured_all", eval_handle: nextId, count: found.length };
     }
     if (QUESTIONS.includes(action)) {
       if (found.length > 1) {

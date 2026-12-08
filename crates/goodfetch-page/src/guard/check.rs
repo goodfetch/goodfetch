@@ -35,7 +35,7 @@ const BUNDLE_PARTS: [&str; 6] = [
     CHECK,
     DISARM,
     SET_VALUE,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){}};})()",
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},takeEvalTarget(id){const m=globalThis[Symbol.for('goodfetch.guard.evalTargets')];const v=m?.get(id);m?.delete(id);return v;},getEvalItem(id,i){return globalThis[Symbol.for('goodfetch.guard.evalTargets')]?.get(id)?.[i];},dropEvalTarget(id){globalThis[Symbol.for('goodfetch.guard.evalTargets')]?.delete(id);}};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -66,6 +66,17 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
 
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
+
+/// Short invocation stub retrieving and deleting a captured element handle for
+/// `locator.evaluate`.
+pub(crate) const CALL_TAKE_EVAL_TARGET: &str = "function(id){return this.takeEvalTarget(id)}";
+
+/// Short invocation stub retrieving item `i` of a captured match array for
+/// main-world `locator.evaluate_all` on documents with closed shadow roots.
+pub(crate) const CALL_GET_EVAL_ITEM: &str = "function(id,i){return this.getEvalItem(id,i)}";
+
+/// Short invocation stub releasing a captured match array after transfer.
+pub(crate) const CALL_DROP_EVAL_TARGET: &str = "function(id){this.dropEvalTarget(id)}";
 
 /// The events of a click/dblclick/right-click the interception listener checks.
 pub(crate) const CLICK_EVENTS: [&str; 7] = [
@@ -332,6 +343,19 @@ pub(crate) enum Seen {
     /// A non-waiting count question's immediate answer (`count_now`).
     Count {
         /// How many elements matched.
+        count: u64,
+    },
+    /// A single matched element captured for `locator.evaluate`.
+    Captured {
+        /// Key in `goodfetch.guard.evalTargets` holding the matched element.
+        eval_handle: u64,
+    },
+    /// All matched elements captured for main-world `locator.evaluate_all` on
+    /// a document holding closed shadow roots.
+    CapturedAll {
+        /// Key in `goodfetch.guard.evalTargets` holding the matched array (`0` when empty).
+        eval_handle: u64,
+        /// Number of matched elements.
         count: u64,
     },
     /// It is not, at the step `step`.

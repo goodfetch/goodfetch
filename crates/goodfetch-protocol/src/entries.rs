@@ -662,6 +662,7 @@ mod tests {
         "session.pages",
         "page.close",
         "page.evaluate",
+        "locator.evaluate",
         "locator.evaluate_all",
         "locator.scroll_collect",
         "page.add_init_script",

@@ -20,6 +20,25 @@ use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
 use crate::page_worlds::PageWorlds;
+use goodfetch_protocol::page::functions::World;
+use serde_json::json;
+
+/// A captured single element in a frame's guard world awaiting cross-world
+/// evaluation (`locator.evaluate`, ADR 0121).
+pub(crate) struct CapturedTarget<'a> {
+    /// Target session owning the frame (`None` for the page's main session).
+    pub(crate) target: Option<&'a TargetSession>,
+    /// CDP frame ID inside `target`.
+    pub(crate) frame: &'a str,
+    /// Kept guard bundle handle (`objectId`) that owns `eval_handle`.
+    pub(crate) guard_bundle: &'a str,
+    /// Handle key in `goodfetch.guard.evalTargets`.
+    pub(crate) eval_handle: u64,
+}
+
+/// Temporary CDP remote-object group used while transferring `locator.evaluate_all`
+/// matches into the main world on documents holding closed shadow roots.
+const EVAL_ALL_OBJECT_GROUP: &str = "goodfetch-eval-all";
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
 /// `page.read`'s fields and a handler page's reads, granted by its owner,
@@ -302,6 +321,17 @@ impl Reads {
         }
     }
 
+    /// Ensures the guard isolated world and helper bundle are installed in the
+    /// main frame, returning `(context, bundle_object_id)` or `Ok(None)` when
+    /// the document went away.
+    pub(crate) async fn ensure_main_guard_bundle(
+        &self,
+        installer: &str,
+        operation: &'static str,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        self.ensure_guard_bundle(installer, operation).await
+    }
+
     /// Evaluates a prepared page function `prepared` in the main frame of
     /// this page: in the main world via `Runtime.evaluate`, or in the
     /// page-functions isolated world kept per frame and document in
@@ -316,7 +346,318 @@ impl Reads {
         prepared: &Prepared,
         operation: &'static str,
     ) -> Result<Returned, CallError> {
-        evaluate(&self.cdp, prepared, operation).await
+        self.evaluate_with_closed_roots(prepared, operation, false)
+            .await
+    }
+
+    /// As [`Self::evaluate`], optionally synchronizing closed author shadow
+    /// roots into the page-functions isolated world before evaluating a
+    /// locator-backed isolated page function (ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn evaluate_with_closed_roots(
+        &self,
+        prepared: &Prepared,
+        operation: &'static str,
+        sync_closed: bool,
+    ) -> Result<Returned, CallError> {
+        evaluate(&self.cdp, prepared, operation, sync_closed).await
+    }
+
+    /// Transfers a single element captured in the guard world via
+    /// `DOM.describeNode` + `DOM.resolveNode` into `world` (`World::Main` or
+    /// `World::Isolated`) and runs `function` with `arg` through `walk.js`
+    /// (ADRs 0085 and 0121). Returns `Ok(None)` if the element or document
+    /// went away before evaluation so the caller may retry within its deadline.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `operation`.
+    pub(crate) async fn evaluate_captured_element(
+        &self,
+        captured: CapturedTarget<'_>,
+        take_call: &str,
+        function: &str,
+        arg: Option<&Value>,
+        world: World,
+        operation: &'static str,
+    ) -> Result<Option<Returned>, CallError> {
+        let call = &Call::Action { operation };
+        let source_object_id = match self
+            .cdp
+            .call_handle_for_object(
+                captured.target,
+                captured.guard_bundle,
+                take_call,
+                vec![json!(captured.eval_handle)],
+            )
+            .await
+        {
+            Ok(Some(object_id)) => object_id,
+            Ok(None) => return Ok(None),
+            Err(not_taken) if not_taken.context_gone() => return Ok(None),
+            Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+        };
+
+        let (target_context, walker_arg) = match world {
+            World::Main => (None, Vec::new()),
+            World::Isolated => {
+                let Some((pf_context, pf_walker)) = self
+                    .ensure_page_function_on(captured.target, captured.frame, call)
+                    .await?
+                else {
+                    self.cdp
+                        .release_object(captured.target, source_object_id)
+                        .await;
+                    return Ok(None);
+                };
+                (Some(pf_context), vec![pf_walker.to_string()])
+            }
+        };
+
+        let target_object_id = match self
+            .cdp
+            .resolve_object_to_world(captured.target, source_object_id, target_context, None)
+            .await
+        {
+            Ok(Some(object_id)) => object_id,
+            Ok(None) => return Ok(None),
+            Err(not_taken) if not_taken.context_gone() => {
+                if let Some(pf_context) = target_context {
+                    self.forget_page_function_on(captured.target, captured.frame, pf_context);
+                }
+                return Ok(None);
+            }
+            Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+        };
+
+        let declaration = page_functions::prepare_on_element(function, arg, world);
+        let outcome = self
+            .cdp
+            .call_page_function_on_object(
+                captured.target,
+                &target_object_id,
+                &declaration,
+                &walker_arg,
+            )
+            .await;
+        self.cdp
+            .release_object(captured.target, target_object_id)
+            .await;
+        match outcome {
+            Ok(returned) => Ok(Some(returned)),
+            Err(not_taken) if not_taken.context_gone() => {
+                if let Some(pf_context) = target_context {
+                    self.forget_page_function_on(captured.target, captured.frame, pf_context);
+                }
+                Ok(None)
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    /// Transfers all elements captured by `collect_eval` in the main frame's
+    /// guard world into the main world via `DOM.describeNode` +
+    /// `DOM.resolveNode` and invokes `locator.evaluate_all` with them without
+    /// exposing `element.shadowRoot` to page scripts (ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `operation`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "groups the captured handle, JS stubs, user function, and operation name for one main-world transfer"
+    )]
+    pub(crate) async fn evaluate_captured_all_main(
+        &self,
+        guard_bundle: &str,
+        eval_handle: u64,
+        count: u64,
+        get_item_call: &str,
+        drop_call: &str,
+        function: &str,
+        arg: Option<&Value>,
+        operation: &'static str,
+    ) -> Result<Returned, CallError> {
+        let call = &Call::Action { operation };
+        if count == 0 {
+            let empty = page_functions::prepare_empty_elements_main(function, arg);
+            return self.evaluate(&empty, operation).await;
+        }
+        let mut resolved = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for index in 0..count {
+            let src = match self
+                .cdp
+                .call_handle_for_object(
+                    None,
+                    guard_bundle,
+                    get_item_call,
+                    vec![json!(eval_handle), json!(index)],
+                )
+                .await
+            {
+                Ok(Some(object_id)) => object_id,
+                Ok(None) => continue,
+                Err(not_taken) => {
+                    self.cdp
+                        .release_object_group(None, EVAL_ALL_OBJECT_GROUP)
+                        .await;
+                    let _ = self
+                        .cdp
+                        .call_on_handle::<_, serde::de::IgnoredAny>(
+                            guard_bundle,
+                            drop_call,
+                            &eval_handle,
+                            false,
+                        )
+                        .await;
+                    return Err(self.cdp.raised(call, &not_taken).await);
+                }
+            };
+            match self
+                .cdp
+                .resolve_object_to_world(None, src, None, Some(EVAL_ALL_OBJECT_GROUP))
+                .await
+            {
+                Ok(Some(main_id)) => resolved.push(main_id),
+                Ok(None) => {}
+                Err(not_taken) => {
+                    self.cdp
+                        .release_object_group(None, EVAL_ALL_OBJECT_GROUP)
+                        .await;
+                    let _ = self
+                        .cdp
+                        .call_on_handle::<_, serde::de::IgnoredAny>(
+                            guard_bundle,
+                            drop_call,
+                            &eval_handle,
+                            false,
+                        )
+                        .await;
+                    return Err(self.cdp.raised(call, &not_taken).await);
+                }
+            }
+        }
+        let _ = self
+            .cdp
+            .call_on_handle::<_, serde::de::IgnoredAny>(
+                guard_bundle,
+                drop_call,
+                &eval_handle,
+                false,
+            )
+            .await;
+
+        let Some((first, rest)) = resolved.split_first() else {
+            self.cdp
+                .release_object_group(None, EVAL_ALL_OBJECT_GROUP)
+                .await;
+            let empty = page_functions::prepare_empty_elements_main(function, arg);
+            return self.evaluate(&empty, operation).await;
+        };
+        let declaration = page_functions::prepare_on_elements_main(function, arg);
+        let outcome = self
+            .cdp
+            .call_page_function_on_object(None, first, &declaration, rest)
+            .await;
+        self.cdp
+            .release_object_group(None, EVAL_ALL_OBJECT_GROUP)
+            .await;
+        match outcome {
+            Ok(returned) => Ok(returned),
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    async fn ensure_page_function_on(
+        &self,
+        target: Option<&TargetSession>,
+        frame: &str,
+        call: &Call,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        let worlds = self.cdp.worlds();
+        let (kept_context, kept_walker, generation) = match target {
+            Some(session) => worlds.page_function(&session.0, frame),
+            None => worlds.main_page_function(frame),
+        };
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            let made = match self.cdp.page_function_world_on(target, frame).await {
+                Ok(made) => made,
+                Err(not_taken) if not_taken.context_gone() => return Ok(None),
+                Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+            };
+            match target {
+                Some(session) => {
+                    worlds.keep_page_function_world(&session.0, frame, made, generation);
+                }
+                None => {
+                    worlds.keep_main_page_function_world(frame, made, generation);
+                }
+            }
+            made
+        };
+        if let Some(walker) = kept_walker {
+            return Ok(Some((context, walker)));
+        }
+        match self
+            .cdp
+            .install_page_function_walker_on(target, context, page_functions::walker_installer())
+            .await
+        {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                match target {
+                    Some(session) => {
+                        worlds.keep_page_function_walker(
+                            &session.0,
+                            frame,
+                            context,
+                            Arc::clone(&handle),
+                            generation,
+                        );
+                    }
+                    None => {
+                        worlds.keep_main_page_function_walker(
+                            frame,
+                            context,
+                            Arc::clone(&handle),
+                            generation,
+                        );
+                    }
+                }
+                Ok(Some((context, handle)))
+            }
+            Ok(Ok(None)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the browser returned no remote-object handle for the page-function walker",
+            )),
+            Ok(Err(thrown)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "installing the page-function walker threw in the page: {}",
+                    thrown.0
+                ),
+            )),
+            Err(not_taken) if not_taken.context_gone() => {
+                self.forget_page_function_on(target, frame, context);
+                Ok(None)
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    fn forget_page_function_on(&self, target: Option<&TargetSession>, frame: &str, context: i64) {
+        match target {
+            Some(session) => self
+                .cdp
+                .worlds()
+                .forget_page_function(&session.0, frame, context),
+            None => self.cdp.worlds().forget_main_page_function(frame, context),
+        }
     }
 }
 
@@ -336,6 +677,7 @@ async fn evaluate(
     cdp: &CdpPage,
     prepared: &Prepared,
     operation: &'static str,
+    sync_closed: bool,
 ) -> Result<Returned, CallError> {
     let call = &Call::Action { operation };
     match prepared {
@@ -350,7 +692,9 @@ async fn evaluate(
                 }
             }
         }
-        Prepared::Isolated(call_on_handle) => evaluate_isolated(cdp, call_on_handle, call).await,
+        Prepared::Isolated(call_on_handle) => {
+            evaluate_isolated(cdp, call_on_handle, call, sync_closed).await
+        }
     }
 }
 
@@ -362,6 +706,7 @@ async fn evaluate_isolated(
     cdp: &CdpPage,
     call_on_handle: &str,
     call: &Call,
+    sync_closed: bool,
 ) -> Result<Returned, CallError> {
     let work = cdp.work();
     let frame = cdp.main_frame();
@@ -427,6 +772,11 @@ async fn evaluate_isolated(
                 Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
             }
         };
+        if sync_closed {
+            let _ = cdp
+                .sync_main_page_function_closed_shadow_roots(context, false)
+                .await;
+        }
         work.count(Row::PageReadCommands);
         match cdp.call_page_function(&walker, call_on_handle).await {
             Ok(returned) => return Ok(returned),

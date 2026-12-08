@@ -73,8 +73,9 @@ use goodfetch_protocol::page::events::{
     ResponseBodyParams, WaitForRequestFinishedParams,
 };
 use goodfetch_protocol::page::functions::{
-    AddInitScriptParams, EvaluateParams, Evaluated, InitScriptEnded, LOCATOR_EVALUATE_ALL,
-    LocatorEvaluateAllParams, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE, World,
+    AddInitScriptParams, EvaluateParams, Evaluated, InitScriptEnded, LOCATOR_EVALUATE,
+    LOCATOR_EVALUATE_ALL, LocatorEvaluateAllParams, LocatorEvaluateParams, PAGE_ADD_INIT_SCRIPT,
+    PAGE_EVALUATE, World,
 };
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{MAX_REDIRECTS, PAGE_REQUEST, PageRequestParams};
@@ -460,11 +461,13 @@ fn enclosing_handler(pages: &Pages) -> Enclose {
     })
 }
 
-/// Adds the handlers of `page.evaluate`, of `locator.evaluate_all` and of
-/// `page.add_init_script`, whose script is counted on its way in when its
-/// call arrives, so that a navigation sent after it waits for it.
+/// Adds the handlers of `page.evaluate`, of `locator.evaluate`, of
+/// `locator.evaluate_all` and of `page.add_init_script`, whose script is
+/// counted on its way in when its call arrives, so that a navigation sent
+/// after it waits for it.
 fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (evaluating, evaluating_all, registering) = (pages.clone(), pages.clone(), pages.clone());
+    let (evaluating, evaluating_one, evaluating_all, registering) =
+        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
     contribution
         .with_handler(Handler::new(
             &PAGE_EVALUATE,
@@ -486,31 +489,17 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             },
         ))
         .with_handler(Handler::new(
+            &LOCATOR_EVALUATE,
+            move |params: LocatorEvaluateParams, context: CallContext| {
+                let pages = evaluating_one.clone();
+                async move { pages.evaluate_locator(params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
             &LOCATOR_EVALUATE_ALL,
             move |params: LocatorEvaluateAllParams, context: CallContext| {
                 let pages = evaluating_all.clone();
-                async move {
-                    let world = params.world.unwrap_or_default();
-                    let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
-                    let prepared = page_functions::prepare_on_locator(
-                        &params.function,
-                        params.arg.as_ref(),
-                        (
-                            crate::locator::LocatorRef::of(&params.locator),
-                            Matches::All,
-                        ),
-                        &test_id_attribute,
-                        world,
-                    )?;
-                    pages
-                        .evaluate(
-                            &params.locator.page_id,
-                            &prepared,
-                            (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
-                            &context,
-                        )
-                        .await
-                }
+                async move { pages.evaluate_all_locator(params, &context).await }
             },
         ))
         .with_handler(Handler::new(
@@ -2701,6 +2690,168 @@ impl Pages {
             .await?;
         self.sessions.persist_page_state(&page).await;
         page_functions::answered(returns, (form, operation))
+    }
+
+    /// Runs `locator.evaluate` on the single unique attached element matched by
+    /// `params.locator` (waiting under `timeout.action`, reaching closed author
+    /// shadow roots on Chromium without exposing `element.shadowRoot` to page
+    /// scripts; ADRs 0085 and 0121).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.locator.page_id.0, operation = LOCATOR_EVALUATE.name, run_id = tracing::field::Empty))]
+    async fn evaluate_locator(
+        &self,
+        params: LocatorEvaluateParams,
+        context: &CallContext,
+    ) -> Result<Evaluated, CallError> {
+        let form = context.form();
+        let world = params.world.unwrap_or_default();
+        let locator_ref = crate::locator::LocatorRef::of(&params.locator);
+        crate::locator::validate(locator_ref)?;
+        let (page, initial_spent) = self
+            .open(
+                &params.locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        if world == World::Main {
+            page.injections
+                .mark(
+                    &page.run.trace,
+                    &page.session,
+                    &params.locator.page_id,
+                    Injection::EvaluateLocator,
+                )
+                .await;
+        }
+        page.sending(LOCATOR_EVALUATE.name).await?;
+        let deadline = page.driver.action_deadline();
+        let started = page.clock.now();
+        let returns = page
+            .life
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
+                loop {
+                    let spent = initial_spent
+                        .saturating_add(page.clock.now().saturating_duration_since(started));
+                    let request = guard::CaptureRequest {
+                        operation: LOCATOR_EVALUATE.name,
+                        locator: locator_ref,
+                        window: Window {
+                            limit: deadline.limit().clone(),
+                            duration: deadline.duration(),
+                            spent,
+                            progress: Some(page.run.progress.clone()),
+                        },
+                        form,
+                        owner: &page.owner,
+                        test_id_attribute: &page.test_id_attribute,
+                    };
+                    let captured =
+                        guard::capture_for_evaluate(&page.driver, &request, &page.clock).await?;
+                    let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                    if let Some(returned) = reads
+                        .evaluate_captured_element(
+                            page_reads::CapturedTarget {
+                                target: captured.target.as_ref(),
+                                frame: &captured.frame,
+                                guard_bundle: &captured.guard_bundle,
+                                eval_handle: captured.eval_handle,
+                            },
+                            guard::CALL_TAKE_EVAL_TARGET,
+                            &params.function,
+                            params.arg.as_ref(),
+                            world,
+                            LOCATOR_EVALUATE.name,
+                        )
+                        .await?
+                    {
+                        break Ok(returned);
+                    }
+                }
+            })
+            .await?;
+        self.sessions.persist_page_state(&page).await;
+        page_functions::answered(returns, (form, LOCATOR_EVALUATE.name))
+    }
+
+    /// Runs `locator.evaluate_all`, reaching closed author shadow roots in
+    /// either world on Chromium while leaving normal pages at one evaluation
+    /// round trip (ADRs 0085 and 0121).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.locator.page_id.0, operation = LOCATOR_EVALUATE_ALL.name, run_id = tracing::field::Empty))]
+    async fn evaluate_all_locator(
+        &self,
+        params: LocatorEvaluateAllParams,
+        context: &CallContext,
+    ) -> Result<Evaluated, CallError> {
+        let form = context.form();
+        let world = params.world.unwrap_or_default();
+        let locator_ref = crate::locator::LocatorRef::of(&params.locator);
+        let test_id_attribute = self.test_id_attribute(&params.locator.page_id);
+        let prepared = page_functions::prepare_on_locator(
+            &params.function,
+            params.arg.as_ref(),
+            (locator_ref, Matches::All),
+            &test_id_attribute,
+            world,
+        )?;
+        let (page, _) = self
+            .open(
+                &params.locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        if world == World::Main {
+            page.injections
+                .mark(
+                    &page.run.trace,
+                    &page.session,
+                    &params.locator.page_id,
+                    Injection::EvaluateAll,
+                )
+                .await;
+        }
+        page.sending(LOCATOR_EVALUATE_ALL.name).await?;
+        let sync_closed = !crate::locator::is_pure_xpath(locator_ref);
+        let returns = page
+            .life
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
+                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                if world == World::Main
+                    && sync_closed
+                    && CdpPage::of(&page.driver)
+                        .probe_main_closed_shadow_roots(false)
+                        .await
+                    && let Some((bundle, eval_handle, count)) = guard::collect_for_evaluate_all(
+                        &page.driver,
+                        &reads,
+                        LOCATOR_EVALUATE_ALL.name,
+                        locator_ref,
+                        &page.test_id_attribute,
+                    )
+                    .await?
+                {
+                    return reads
+                        .evaluate_captured_all_main(
+                            &bundle,
+                            eval_handle,
+                            count,
+                            guard::CALL_GET_EVAL_ITEM,
+                            guard::CALL_DROP_EVAL_TARGET,
+                            &params.function,
+                            params.arg.as_ref(),
+                            LOCATOR_EVALUATE_ALL.name,
+                        )
+                        .await;
+                }
+                reads
+                    .evaluate_with_closed_roots(&prepared, LOCATOR_EVALUATE_ALL.name, sync_closed)
+                    .await
+            })
+            .await?;
+        self.sessions.persist_page_state(&page).await;
+        page_functions::answered(returns, (form, LOCATOR_EVALUATE_ALL.name))
     }
 
     /// Registers the init script `params` names on its page, `pending`

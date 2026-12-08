@@ -60,6 +60,11 @@ pub(super) async fn run(
             return Err(deadline_error(request, last_source, budget.spent()));
         }
         let slice = remaining.min(SLICE);
+        if !locator::is_pure_xpath(request.locator)
+            && let Ok(main_ctx) = turn.main_guard_world().await
+        {
+            let _ = cdp.sync_main_closed_shadow_roots(main_ctx, false).await;
+        }
         let argument = check::argument(
             Target::Locator(
                 request.locator.selector,
@@ -148,6 +153,11 @@ pub(super) async fn run(
                 return Err(target_deadline(request, target_ref, last_target, budget));
             }
             let slice = remaining.min(SLICE);
+            if !locator::is_pure_xpath(target_ref)
+                && let Ok(main_ctx) = turn.main_guard_world().await
+            {
+                let _ = cdp.sync_main_closed_shadow_roots(main_ctx, false).await;
+            }
             let argument = check::argument(
                 Target::Locator(target_ref.selector, target_ref.by, target_ref.steps),
                 "drag_target",

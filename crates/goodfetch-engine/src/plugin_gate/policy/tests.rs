@@ -289,6 +289,7 @@ proptest! {
 /// Covers: story:7-49, story:7-50, story:7-60
 #[rstest]
 #[case::evaluate("page.evaluate", Some(PluginAction::PageScript))]
+#[case::locator_evaluate("locator.evaluate", Some(PluginAction::PageScript))]
 #[case::evaluate_all("locator.evaluate_all", Some(PluginAction::PageScript))]
 #[case::init_script("page.add_init_script", Some(PluginAction::PageScript))]
 #[case::wait_for_function("page.wait_for_function", Some(PluginAction::PageScript))]

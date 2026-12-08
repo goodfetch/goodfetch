@@ -351,8 +351,9 @@ impl Pages {
         page.life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
                 let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                let sync_closed = operation == LOCATOR_WAIT_FOR_FUNCTION.name;
                 let truthy = Box::pin(page_functions::until_truthy(
-                    || reads.evaluate(wait.prepared, operation),
+                    || reads.evaluate_with_closed_roots(wait.prepared, operation, sync_closed),
                     operation,
                     (interval, deadline.clock()),
                     form,

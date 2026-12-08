@@ -1000,6 +1000,16 @@ export class Locator extends LocatorMethods {
   }
 
   /**
+   * Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
+  async evaluate(function_: types.LocatorEvaluateParams["function"], options: { readonly arg?: types.LocatorEvaluateParams["arg"] | undefined; readonly world?: types.LocatorEvaluateParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.Evaluated["value"]> | null> {
+    warnExperimental("locator.evaluate");
+    return (await this.#host.call("locator.evaluate", defined({ locator: this.#host.id, function: function_, arg: options.arg, world: options.world }), { signal: options.signal })).value ?? null;
+  }
+
+  /**
    * Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
    *
    * @experimental

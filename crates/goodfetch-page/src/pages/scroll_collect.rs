@@ -71,7 +71,7 @@ impl Collection<'_> {
                     .owner
                     .reads(CdpPage::of(&self.page.driver))
                     .await?
-                    .evaluate(&self.prepared, operation)
+                    .evaluate_with_closed_roots(&self.prepared, operation, true)
                     .await
             })
             .await?;

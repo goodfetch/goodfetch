@@ -15,13 +15,23 @@ use goodfetch_engine::CallError;
 
 use super::{CdpPage, TargetSession};
 use crate::errors::Call;
+use crate::page_worlds::{ClosedRootWorld, ClosedRootsStatus};
 
-/// Registers a resolved closed shadow root on its host element inside the
-/// guard's isolated world `WeakMap`.
-const REGISTER_CLOSED_ROOT: &str = "function(root) { \
+/// Temporary CDP remote-object group used while registering newly discovered
+/// closed author shadow roots into an isolated world.
+const CLOSED_ROOTS_OBJECT_GROUP: &str = "goodfetch-closed-roots";
+
+/// Registers one or more resolved closed `ShadowRoot`s (`this` plus any
+/// trailing `arguments`) on their respective `.host` elements inside an
+/// isolated world's `WeakMap`.
+const REGISTER_CLOSED_ROOTS: &str = "function() { \
     const key = Symbol.for('goodfetch.guard.closedRoots'); \
-    globalThis[key] ??= new WeakMap(); \
-    globalThis[key].set(this, root); \
+    const map = (globalThis[key] ??= new WeakMap()); \
+    if (this && this.host) map.set(this.host, this); \
+    for (let i = 0; i < arguments.length; i += 1) { \
+        const root = arguments[i]; \
+        if (root && root.host) map.set(root.host, root); \
+    } \
 }";
 
 /// A child frame (same-origin iframe or cross-origin OOPIF) reachable by the
@@ -40,34 +50,114 @@ pub(crate) struct ChildFrameTarget {
 }
 
 impl CdpPage {
-    /// Discovers author closed shadow roots in the page's main document and
-    /// registers them in the guard's isolated world `context`.
+    /// Discovers closed author shadow roots in the page's main document and
+    /// registers any unregistered ones in the guard's isolated world `context`.
     ///
-    /// Returns `true` if at least one closed author shadow root was registered.
-    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64) -> bool {
-        self.sync_closed_shadow_roots_in(None, context).await
+    /// When `force` is `false` and the document was already probed with zero
+    /// closed roots, sends zero CDP commands (`C2.commands == 1`). When closed
+    /// roots are already registered in `context`, sends only one
+    /// `DOM.getDocument(depth: -1, pierce: true)` (`C2.closed_root_commands <= 3`).
+    ///
+    /// Returns `true` if the document holds at least one closed author shadow root.
+    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64, force: bool) -> bool {
+        let frame_id = self.main_frame().to_owned();
+        self.sync_closed_shadow_roots_in(None, &frame_id, ClosedRootWorld::Guard, context, force)
+            .await
     }
 
-    /// Discovers author closed shadow roots in the document of `session` via
-    /// `DOM.getDocument(depth: -1, pierce: true)` and registers them in the
-    /// guard's isolated world `context` via `DOM.resolveNode`. Never modifies
-    /// the page's main world and skips user-agent shadow roots.
+    /// Discovers closed author shadow roots in the page's main document and
+    /// registers any unregistered ones in the page-functions isolated world
+    /// `context`.
+    pub(crate) async fn sync_main_page_function_closed_shadow_roots(
+        &self,
+        context: i64,
+        force: bool,
+    ) -> bool {
+        let frame_id = self.main_frame().to_owned();
+        self.sync_closed_shadow_roots_in(
+            None,
+            &frame_id,
+            ClosedRootWorld::PageFunction,
+            context,
+            force,
+        )
+        .await
+    }
+
+    /// Discovers closed author shadow roots in `(session, frame_id)` via
+    /// `DOM.getDocument(depth: -1, pierce: true)` and registers any
+    /// unregistered ones in the guard's isolated world `context` via
+    /// `DOM.resolveNode`. Never modifies the page's main world and skips
+    /// user-agent shadow roots and inert `<template>` content.
     ///
-    /// Returns `true` if at least one closed author shadow root was registered.
+    /// Returns `true` if the frame's document holds at least one closed author
+    /// shadow root.
     pub(crate) async fn sync_closed_shadow_roots(
         &self,
         session: &TargetSession,
+        frame_id: &str,
         context: i64,
+        force: bool,
     ) -> bool {
-        self.sync_closed_shadow_roots_in(Some(session), context)
+        self.sync_closed_shadow_roots_in(
+            Some(session),
+            frame_id,
+            ClosedRootWorld::Guard,
+            context,
+            force,
+        )
+        .await
+    }
+
+    /// Probes the main document once (or when `force` is `true`) to learn
+    /// whether it holds any closed author shadow roots without resolving them
+    /// into a world.
+    pub(crate) async fn probe_main_closed_shadow_roots(&self, force: bool) -> bool {
+        let frame_id = self.main_frame();
+        let worlds = self.page.worlds();
+        let (status, generation) = worlds.closed_roots_status(None, frame_id);
+        if !force {
+            match status {
+                ClosedRootsStatus::None => return false,
+                ClosedRootsStatus::Present => return true,
+                ClosedRootsStatus::Unknown => {}
+            }
+        }
+        let Ok(doc) = self
+            .page
+            .command_target(
+                None,
+                &dom::GetDocumentParams {
+                    depth: Some(-1),
+                    pierce: Some(true),
+                },
+            )
             .await
+        else {
+            return status == ClosedRootsStatus::Present;
+        };
+        let mut root_ids = Vec::new();
+        collect_closed_shadow_roots(&doc.root, &mut root_ids);
+        let present = !root_ids.is_empty();
+        worlds.record_closed_roots_status(None, frame_id, generation, present);
+        present
     }
 
     async fn sync_closed_shadow_roots_in(
         &self,
         target: Option<&TargetSession>,
+        frame_id: &str,
+        world: ClosedRootWorld,
         context: i64,
+        force: bool,
     ) -> bool {
+        let session_key = target.map(|session| session.0.as_str());
+        let worlds = self.page.worlds();
+        let (status, generation) = worlds.closed_roots_status(session_key, frame_id);
+        if !force && status == ClosedRootsStatus::None {
+            return false;
+        }
+
         let Ok(doc) = self
             .page
             .command_target(
@@ -82,87 +172,102 @@ impl CdpPage {
             return false;
         };
 
-        let mut pairs = Vec::new();
-        collect_closed_shadow_roots(&doc.root, &mut pairs);
-        if pairs.is_empty() {
+        let root_node = if target.is_some() && frame_id != self.main_frame() {
+            find_frame_document(&doc.root, frame_id).unwrap_or(&doc.root)
+        } else {
+            &doc.root
+        };
+
+        let mut root_ids = Vec::new();
+        collect_closed_shadow_roots(root_node, &mut root_ids);
+        let present = !root_ids.is_empty();
+        worlds.record_closed_roots_status(session_key, frame_id, generation, present);
+        if !present {
             return false;
         }
 
-        let mut registered = false;
-        for (host_backend_id, root_backend_id) in pairs {
-            let host_obj = self
-                .page
-                .command_target(
-                    target,
-                    &dom::ResolveNodeParams {
-                        node_id: None,
-                        backend_node_id: Some(host_backend_id),
-                        object_group: None,
-                        execution_context_id: Some(context),
-                    },
-                )
-                .await
-                .ok()
-                .and_then(|resolved| resolved.object.object_id);
-            let root_obj = self
+        let missing =
+            worlds.unregistered_closed_roots(session_key, frame_id, world, context, &root_ids);
+        if missing.is_empty() {
+            return true;
+        }
+
+        let mut resolved_ids = Vec::with_capacity(missing.len());
+        let mut resolved_objects = Vec::with_capacity(missing.len());
+        for root_backend_id in missing {
+            if let Ok(resolved) = self
                 .page
                 .command_target(
                     target,
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(root_backend_id),
-                        object_group: None,
+                        object_group: Some(CLOSED_ROOTS_OBJECT_GROUP.to_owned()),
                         execution_context_id: Some(context),
                     },
                 )
                 .await
-                .ok()
-                .and_then(|resolved| resolved.object.object_id);
-
-            if let (Some(host_id), Some(root_id)) = (host_obj.as_ref(), root_obj.as_ref()) {
-                let called = self
-                    .page
-                    .command_target(
-                        target,
-                        &runtime::CallFunctionOnParams {
-                            function_declaration: REGISTER_CLOSED_ROOT.to_owned(),
-                            object_id: Some(host_id.clone()),
-                            arguments: Some(vec![runtime::CallArgument {
-                                value: None,
-                                unserializable_value: None,
-                                object_id: Some(root_id.clone()),
-                            }]),
-                            silent: Some(true),
-                            return_by_value: Some(true),
-                            generate_preview: None,
-                            user_gesture: None,
-                            await_promise: None,
-                            execution_context_id: None,
-                            object_group: None,
-                            throw_on_side_effect: None,
-                            unique_context_id: None,
-                            serialization_options: None,
-                        },
-                    )
-                    .await;
-                if called.is_ok() {
-                    registered = true;
-                }
-            }
-            if let Some(id) = host_obj {
-                let _ = self
-                    .page
-                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
-                    .await;
-            }
-            if let Some(id) = root_obj {
-                let _ = self
-                    .page
-                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
-                    .await;
+                && let Some(object_id) = resolved.object.object_id
+            {
+                resolved_ids.push(root_backend_id);
+                resolved_objects.push(object_id);
             }
         }
-        registered
+
+        if let Some((first_object, rest_objects)) = resolved_objects.split_first() {
+            let extra_args = (!rest_objects.is_empty()).then(|| {
+                rest_objects
+                    .iter()
+                    .map(|object_id| runtime::CallArgument {
+                        value: None,
+                        unserializable_value: None,
+                        object_id: Some(object_id.clone()),
+                    })
+                    .collect()
+            });
+            let called = self
+                .page
+                .command_target(
+                    target,
+                    &runtime::CallFunctionOnParams {
+                        function_declaration: REGISTER_CLOSED_ROOTS.to_owned(),
+                        object_id: Some(first_object.clone()),
+                        arguments: extra_args,
+                        silent: Some(true),
+                        return_by_value: Some(true),
+                        generate_preview: None,
+                        user_gesture: None,
+                        await_promise: None,
+                        execution_context_id: None,
+                        object_group: None,
+                        throw_on_side_effect: None,
+                        unique_context_id: None,
+                        serialization_options: None,
+                    },
+                )
+                .await;
+            let _ = self
+                .page
+                .command_target(
+                    target,
+                    &runtime::ReleaseObjectGroupParams {
+                        object_group: CLOSED_ROOTS_OBJECT_GROUP.to_owned(),
+                    },
+                )
+                .await;
+            if called.is_ok() {
+                worlds.mark_closed_roots_registered(
+                    session_key,
+                    frame_id,
+                    world,
+                    context,
+                    generation,
+                    &resolved_ids,
+                );
+            }
+        }
+
+        true
     }
 
     /// Lists all child frames currently attached to the page: both same-origin
@@ -281,14 +386,45 @@ impl CdpPage {
     }
 }
 
-fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<(i64, i64)>) {
+fn find_frame_document<'a>(node: &'a dom::Node, frame_id: &str) -> Option<&'a dom::Node> {
+    if node.frame_id.as_deref() == Some(frame_id)
+        && let Some(content) = node.content_document.as_deref()
+    {
+        return Some(content);
+    }
+    if let Some(roots) = &node.shadow_roots {
+        for root in roots {
+            if matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
+                continue;
+            }
+            if let Some(found) = find_frame_document(root, frame_id) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(children) = &node.children {
+        for child in children {
+            if let Some(found) = find_frame_document(child, frame_id) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(content) = node.content_document.as_deref()
+        && let Some(found) = find_frame_document(content, frame_id)
+    {
+        return Some(found);
+    }
+    None
+}
+
+fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<i64>) {
     if let Some(roots) = &node.shadow_roots {
         for root in roots {
             if matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
                 continue;
             }
             if matches!(root.shadow_root_type, Some(dom::ShadowRootType::Closed)) {
-                out.push((node.backend_node_id, root.backend_node_id));
+                out.push(root.backend_node_id);
             }
             collect_closed_shadow_roots(root, out);
         }
@@ -298,9 +434,9 @@ fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<(i64, i64)>) {
             collect_closed_shadow_roots(child, out);
         }
     }
-    if let Some(template) = &node.template_content {
-        collect_closed_shadow_roots(template, out);
-    }
+    // `<template>` content stays inert (ADR 0121); declarative closed shadow
+    // roots (`<template shadowrootmode="closed">`) are already attached in the
+    // host element's `shadow_roots` by Chromium's HTML parser.
 }
 
 fn collect_same_origin_children(
@@ -352,4 +488,89 @@ fn build_oopif_owner_chain(
     }
     chain.reverse();
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_cdp::generated::dom;
+
+    use super::{collect_closed_shadow_roots, find_frame_document};
+
+    /// Collects closed author shadow roots (including those nested inside open
+    /// or closed roots) while skipping user-agent shadow roots, inert
+    /// `<template>` content, and child-frame `contentDocument`s (ADR 0121).
+    #[test]
+    fn collect_closed_shadow_roots_skips_user_agent_inert_templates_and_child_documents() {
+        let doc: dom::Node = serde_json::from_str(
+            r##"{
+                "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "",
+                "children": [
+                    {
+                        "nodeId": 2, "backendNodeId": 2, "nodeType": 1, "nodeName": "INPUT", "localName": "input", "nodeValue": "",
+                        "shadowRoots": [{
+                            "nodeId": 3, "backendNodeId": 300, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "",
+                            "shadowRootType": "user-agent",
+                            "children": [{
+                                "nodeId": 4, "backendNodeId": 301, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                "shadowRoots": [{ "nodeId": 5, "backendNodeId": 302, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "", "shadowRootType": "closed" }]
+                            }]
+                        }]
+                    },
+                    {
+                        "nodeId": 6, "backendNodeId": 6, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                        "shadowRoots": [{
+                            "nodeId": 7, "backendNodeId": 100, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "",
+                            "shadowRootType": "closed",
+                            "children": [{
+                                "nodeId": 8, "backendNodeId": 8, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                "shadowRoots": [{ "nodeId": 9, "backendNodeId": 101, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "", "shadowRootType": "closed" }]
+                            }]
+                        }]
+                    },
+                    {
+                        "nodeId": 10, "backendNodeId": 10, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                        "shadowRoots": [{
+                            "nodeId": 11, "backendNodeId": 200, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "",
+                            "shadowRootType": "open",
+                            "children": [{
+                                "nodeId": 12, "backendNodeId": 12, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                "shadowRoots": [{ "nodeId": 13, "backendNodeId": 201, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "", "shadowRootType": "closed" }]
+                            }]
+                        }]
+                    },
+                    {
+                        "nodeId": 14, "backendNodeId": 14, "nodeType": 1, "nodeName": "TEMPLATE", "localName": "template", "nodeValue": "",
+                        "templateContent": {
+                            "nodeId": 15, "backendNodeId": 15, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "",
+                            "children": [{
+                                "nodeId": 16, "backendNodeId": 16, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                "shadowRoots": [{ "nodeId": 17, "backendNodeId": 400, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "", "shadowRootType": "closed" }]
+                            }]
+                        }
+                    },
+                    {
+                        "nodeId": 18, "backendNodeId": 18, "nodeType": 1, "nodeName": "IFRAME", "localName": "iframe", "nodeValue": "",
+                        "frameId": "child-frame",
+                        "contentDocument": {
+                            "nodeId": 19, "backendNodeId": 19, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "",
+                            "children": [{
+                                "nodeId": 20, "backendNodeId": 20, "nodeType": 1, "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                "shadowRoots": [{ "nodeId": 21, "backendNodeId": 500, "nodeType": 11, "nodeName": "#document-fragment", "localName": "", "nodeValue": "", "shadowRootType": "closed" }]
+                            }]
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .expect("valid dom::Node fixture");
+
+        let mut main_roots = Vec::new();
+        collect_closed_shadow_roots(&doc, &mut main_roots);
+        assert_eq!(main_roots, vec![100, 101, 201]);
+
+        let child_doc = find_frame_document(&doc, "child-frame").expect("child frame document");
+        let mut child_roots = Vec::new();
+        collect_closed_shadow_roots(child_doc, &mut child_roots);
+        assert_eq!(child_roots, vec![500]);
+    }
 }

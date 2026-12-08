@@ -79,6 +79,28 @@ pub struct Evaluated {
     pub value: Option<Value>,
 }
 
+/// What `locator.evaluate` takes: the locator, the function's source,
+/// its argument and its world (ADRs 0085 and 0121).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocatorEvaluateParams {
+    /// The locator, whose one matched element the function takes first.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub locator: Locator,
+    /// The page function's JavaScript source: a function, called with the
+    /// matched element and `arg`, or an expression, which takes neither.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub function: String,
+    /// Its one argument, JSON; absent for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub arg: Option<Value>,
+    /// Where it runs; the main world when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub world: Option<World>,
+}
+
 /// What `locator.evaluate_all` takes: the locator, the function's source,
 /// its argument and its world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -391,6 +413,24 @@ pub const PAGE_EVALUATE: Operation = Operation {
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,
     params: schema_of::<EvaluateParams>,
+    result: schema_of::<Evaluated>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `locator.evaluate` (ADRs 0085 and 0121).
+pub const LOCATOR_EVALUATE: Operation = Operation {
+    name: "locator.evaluate",
+    description: "Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::SdkOnly,
+    params: schema_of::<LocatorEvaluateParams>,
     result: schema_of::<Evaluated>,
     events: &[],
     cancellable: true,

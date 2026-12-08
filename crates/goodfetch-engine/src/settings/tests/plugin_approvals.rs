@@ -132,3 +132,49 @@ fn an_operator_policy_sets_plugin_delegated_cgroup() {
         &json!("/sys/fs/cgroup/user.slice/goodfetch.scope")
     );
 }
+
+/// Eager startup `startup_delegated_cgroup` honors `[lock.plugin]` and gives
+/// it precedence over `[settings.plugin]`, matching `resolve_key` (issue 3960).
+///
+/// Covers: story:7-21, setting:plugin.delegated_cgroup
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sync unit test writes a temporary Operator policy file"
+)]
+fn startup_delegated_cgroup_reads_lock_over_settings() {
+    use std::path::PathBuf;
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+
+    use crate::home::Home;
+    use crate::settings::SettingsFiles;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = Home::new(temp.path().to_path_buf());
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).expect("version");
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.operator_policy().parent().expect("parent")).expect("mkdir");
+
+    std::fs::write(
+        files.operator_policy(),
+        "version = \"0.1\"\n[lock.plugin]\ndelegated_cgroup = \"/sys/fs/cgroup/locked.scope\"\n",
+    )
+    .expect("write lock-only policy");
+    assert_eq!(
+        files.startup_delegated_cgroup(Product::Collie),
+        Some(PathBuf::from("/sys/fs/cgroup/locked.scope"))
+    );
+
+    std::fs::write(
+        files.operator_policy(),
+        "version = \"0.1\"\n[settings.plugin]\ndelegated_cgroup = \"/sys/fs/cgroup/settings.scope\"\n[lock.plugin]\ndelegated_cgroup = \"/sys/fs/cgroup/locked.scope\"\n",
+    )
+    .expect("write lock+settings policy");
+    assert_eq!(
+        files.startup_delegated_cgroup(Product::Collie),
+        Some(PathBuf::from("/sys/fs/cgroup/locked.scope"))
+    );
+}

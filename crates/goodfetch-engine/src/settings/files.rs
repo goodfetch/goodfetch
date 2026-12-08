@@ -245,9 +245,11 @@ impl SettingsFiles {
         }
         let text = read(&self.operator_policy, SettingsLayer::OperatorPolicy).ok()??;
         let policy = operator_policy(&text, engine, &self.version).ok()?;
+        let key = goodfetch_protocol::plugin::settings::PLUGIN_DELEGATED_CGROUP.name;
         policy
-            .settings
-            .get(goodfetch_protocol::plugin::settings::PLUGIN_DELEGATED_CGROUP.name)
+            .lock
+            .get(key)
+            .or_else(|| policy.settings.get(key))
             .and_then(Value::as_str)
             .map(PathBuf::from)
     }

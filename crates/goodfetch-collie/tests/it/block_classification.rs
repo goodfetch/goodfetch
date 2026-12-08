@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 use crate::endpoint::audit_entries;
 use crate::page::{opened, started_with};
 
+mod challenge_ladder;
+
 const SEED: u64 = 857;
 
 /// Settings map with `browser.block_classification: false` and offline egress.

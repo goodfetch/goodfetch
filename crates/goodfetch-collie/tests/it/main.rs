@@ -45,7 +45,6 @@ mod browser_sandbox;
 mod canaries;
 mod certificate_exceptions;
 mod certs;
-mod challenge_ladder;
 #[cfg(target_os = "macos")]
 mod checkpoint;
 #[cfg(target_os = "linux")]

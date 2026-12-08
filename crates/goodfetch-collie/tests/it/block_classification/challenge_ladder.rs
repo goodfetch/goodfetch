@@ -13,10 +13,6 @@
 //! - `timeout.challenge_wait` and `timeout.challenge` validate and override
 //!   per Session.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "integration tests read Run trace files, start a real Collie Daemon, and poll on the test thread, never an async worker (ADR 0060)"
 )]

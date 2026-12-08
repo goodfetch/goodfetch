@@ -1044,6 +1044,20 @@ impl LeaseCheck for Lease {
     fn effect_attempt(&self) -> Option<EffectAttempt> {
         self.0.lease.effect_attempt()
     }
+
+    fn reserve_session_for_attach(
+        &self,
+        session_id: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Option<goodfetch_engine::lease::AttachReservation>, CallError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.0.lease.reserve_session_for_attach(session_id)
+    }
 }
 
 /// A lease check for a page opening whose `(crawl_request_id, lease_epoch)`

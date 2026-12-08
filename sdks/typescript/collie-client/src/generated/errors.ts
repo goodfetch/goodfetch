@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, AttachEndedDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -212,6 +212,22 @@ export class ArtifactUnavailableOfflineError extends RefusedError<"artifact_unav
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ArtifactUnavailableOfflineError", code: "artifact_unavailable_offline", group: "refused", retryable: false });
     this.typedDetails = wireDetails<ArtifactUnavailableOfflineDetails>(fields.details, ["artifact", "pinnedBy", "cache"], "ArtifactUnavailableOfflineDetails");
+  }
+}
+
+/**
+ * The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).
+ */
+export class AttachEndedError extends RefusedError<"attach_ended"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<AttachEndedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "AttachEndedError", code: "attach_ended", group: "refused", retryable: false });
+    this.typedDetails = wireDetails<AttachEndedDetails>(fields.details, ["reason"], "AttachEndedDetails");
   }
 }
 
@@ -1054,6 +1070,15 @@ export class FormatVersionUnsupportedError extends UnavailableError<"format_vers
 }
 
 /**
+ * Promotion was refused because the former Lead Daemon is not confirmed stopped or is still answering as Lead Daemon: stop the former Lead Daemon (or run `group demote` on it while reachable), then retry `group promote --from-backup` with `--former-lead-stopped`.
+ */
+export class FormerLeadRunningError extends RefusedError<"former_lead_running"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "FormerLeadRunningError", code: "former_lead_running", group: "refused", retryable: false });
+  }
+}
+
+/**
  * This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.
  */
 export class GroupExistsError extends RefusedError<"group_exists"> {
@@ -1095,6 +1120,15 @@ export class GroupMemberUnknownError extends RefusedError<"group_member_unknown"
 export class GroupPolitenessUnsharedError extends RefusedError<"group_politeness_unshared"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "GroupPolitenessUnsharedError", code: "group_politeness_unshared", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The promoted Lead Daemon grants no Usage ledger Slice until Group members have re-reported their kept slices, charges, Audit events and write-backs: retry once re-reporting finishes.
+ */
+export class GroupReReportingError extends UnavailableError<"group_re_reporting"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupReReportingError", code: "group_re_reporting", group: "unavailable", retryable: true });
   }
 }
 
@@ -1348,6 +1382,15 @@ export class LoggedOutError extends PageError<"logged_out"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LoggedOutError", code: "logged_out", group: "page", retryable: false });
     this.typedDetails = wireDetails<LoggedOutDetails>(fields.details, ["status", "judgedBy"], "LoggedOutDetails");
+  }
+}
+
+/**
+ * A promoted Lead Daemon changes the group's membership only once a strict majority of the previous membership has durably recorded its lead epoch: wait until a majority of the previous Group members has reconnected.
+ */
+export class MembershipChangeBlockedError extends UnavailableError<"membership_change_blocked"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "MembershipChangeBlockedError", code: "membership_change_blocked", group: "unavailable", retryable: true });
   }
 }
 
@@ -3043,6 +3086,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   address_family_unavailable: AddressFamilyUnavailableError,
   artifact_download_failed: ArtifactDownloadFailedError,
   artifact_unavailable_offline: ArtifactUnavailableOfflineError,
+  attach_ended: AttachEndedError,
   authority_key_mismatch: AuthorityKeyMismatchError,
   blocked: BlockedError,
   body_not_found: BodyNotFoundError,
@@ -3101,11 +3145,13 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   extractor_unavailable: ExtractorUnavailableError,
   file_write_failed: FileWriteFailedError,
   format_version_unsupported: FormatVersionUnsupportedError,
+  former_lead_running: FormerLeadRunningError,
   group_exists: GroupExistsError,
   group_lead_unreachable: GroupLeadUnreachableError,
   group_member_exists: GroupMemberExistsError,
   group_member_unknown: GroupMemberUnknownError,
   group_politeness_unshared: GroupPolitenessUnsharedError,
+  group_re_reporting: GroupReReportingError,
   header_forbidden: HeaderForbiddenError,
   header_value_invalid: HeaderValueInvalidError,
   hook_duplicate: HookDuplicateError,
@@ -3124,6 +3170,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   live_view_viewer_limit: LiveViewViewerLimitError,
   local_address_unavailable: LocalAddressUnavailableError,
   logged_out: LoggedOutError,
+  membership_change_blocked: MembershipChangeBlockedError,
   model_handler_failed: ModelHandlerFailedError,
   model_unavailable: ModelUnavailableError,
   name_lookup_failed: NameLookupFailedError,
@@ -3246,6 +3293,7 @@ export type CollieErrorCode =
   | "address_family_unavailable"
   | "artifact_download_failed"
   | "artifact_unavailable_offline"
+  | "attach_ended"
   | "authority_key_mismatch"
   | "blocked"
   | "body_not_found"
@@ -3305,11 +3353,13 @@ export type CollieErrorCode =
   | "extractor_unavailable"
   | "file_write_failed"
   | "format_version_unsupported"
+  | "former_lead_running"
   | "group_exists"
   | "group_lead_unreachable"
   | "group_member_exists"
   | "group_member_unknown"
   | "group_politeness_unshared"
+  | "group_re_reporting"
   | "header_forbidden"
   | "header_value_invalid"
   | "hook_duplicate"
@@ -3329,6 +3379,7 @@ export type CollieErrorCode =
   | "live_view_viewer_limit"
   | "local_address_unavailable"
   | "logged_out"
+  | "membership_change_blocked"
   | "model_handler_failed"
   | "model_unavailable"
   | "name_lookup_failed"
@@ -3452,6 +3503,7 @@ export type CollieError =
   | AddressFamilyUnavailableError
   | ArtifactDownloadFailedError
   | ArtifactUnavailableOfflineError
+  | AttachEndedError
   | AuthorityKeyMismatchError
   | BlockedError
   | BodyNotFoundError
@@ -3511,11 +3563,13 @@ export type CollieError =
   | ExtractorUnavailableError
   | FileWriteFailedError
   | FormatVersionUnsupportedError
+  | FormerLeadRunningError
   | GroupExistsError
   | GroupLeadUnreachableError
   | GroupMemberExistsError
   | GroupMemberUnknownError
   | GroupPolitenessUnsharedError
+  | GroupReReportingError
   | HeaderForbiddenError
   | HeaderValueInvalidError
   | HookDuplicateError
@@ -3535,6 +3589,7 @@ export type CollieError =
   | LiveViewViewerLimitError
   | LocalAddressUnavailableError
   | LoggedOutError
+  | MembershipChangeBlockedError
   | ModelHandlerFailedError
   | ModelUnavailableError
   | NameLookupFailedError

@@ -51,6 +51,10 @@ use goodfetch_engine::known_certificates::{
     CERT_CHANGED_NOTIFICATION, CERT_PINNED_NOTIFICATION, CERT_PINS_NOTIFICATION, KeyHash,
     KnownCertificates, Pinned,
 };
+use goodfetch_engine::lease::{
+    ATTACH_CUT_NOTIFICATION, ATTACH_LEASE_NOTIFICATION, AttachCutNotice, AttachLeaseNotice,
+    AttachLeaseSignal, AttachReservation, LeaseCheck,
+};
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::response_cache::remote::{
     RemoteCacheScope, handle_remote_request, is_cache_method,
@@ -68,7 +72,7 @@ use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Connection};
 use goodfetch_engine::{Answered, CallContext, CallError, Guard, trace, wire};
-use goodfetch_protocol::audit::{Actor, CERTIFICATE_PINNED};
+use goodfetch_protocol::audit::{Actor, CERTIFICATE_PINNED, LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
 use goodfetch_protocol::catalog::{Operation, OperationKind, Product, SettingScope};
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CANCEL, CLOSED, CallCancelledDetails, CancelParams, CancelledBy, HELLO,
@@ -91,7 +95,7 @@ use goodfetch_protocol::page::cdp_session::{CDP_SESSION_CLOSE, PAGE_NEW_CDP_SESS
 use goodfetch_protocol::page::dialog::{
     DIALOG_ACCEPT, DIALOG_ALREADY_HANDLED, DIALOG_DISMISS, DIALOG_HANDLE, PAGE_ON_DIALOG,
 };
-use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::lend::{AttachCutReason, CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::recovery::{SESSION_LOGIN_HANDLE, SESSION_ON_LOGIN};
 use goodfetch_protocol::page::route::{
     PAGE_ROUTE, ROUTE_ABORT, ROUTE_ALREADY_HANDLED, ROUTE_CONTINUE, ROUTE_FALLBACK, ROUTE_FULFILL,
@@ -101,7 +105,9 @@ use goodfetch_protocol::page::session::{
     RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY, SessionClosed,
 };
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageClosed, SESSION_PAGES};
-use goodfetch_protocol::page::{BROWSER_HOST_UNREACHABLE, PageId, RUN_NEW_PAGE, SessionId};
+use goodfetch_protocol::page::{
+    BROWSER_HOST_UNREACHABLE, PageAttempt, PageId, RUN_NEW_PAGE, SessionId,
+};
 use goodfetch_protocol::run::{
     EngineStep, HumanPause, PauseOrigin, RUN_FINISH, RUN_START, RunId, RunWarning,
 };
@@ -118,6 +124,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::page_value::PageOpening;
 use crate::sync::{AsyncMutex, Mutex as StdMutex, MutexGuard};
 
 use crate::sessions::lifecycle::SessionState;
@@ -172,6 +179,16 @@ struct ActiveTransport {
     transport_shutdown: CancellationToken,
 }
 
+/// One active raw CDP lending endpoint opened on a remote Browser host (ADR 0003).
+struct OpenRemoteLend {
+    cdp_endpoint_id: String,
+    page_id: String,
+    session_id: String,
+    work_item_id: Option<String>,
+    stop_forwarder: CancellationToken,
+    _reservation: Option<AttachReservation>,
+}
+
 /// One active JSON-RPC link from the engine to a Browser host process.
 pub(crate) struct BrowserHostLink {
     /// Engine-unique link identifier scoping remote-to-local ID translation.
@@ -179,6 +196,7 @@ pub(crate) struct BrowserHostLink {
     run_id: RunId,
     run_identity: RunIdentity,
     run_state: RunState,
+    open_lends: StdMutex<BTreeMap<String, OpenRemoteLend>>,
     transport: StdMutex<Option<ActiveTransport>>,
     next_id: AtomicI64,
     pending: PendingMap,
@@ -422,6 +440,7 @@ impl BrowserHostLink {
             run_id: run.identity.id().clone(),
             run_identity: run.identity.clone(),
             run_state: run.state.clone(),
+            open_lends: StdMutex::new(BTreeMap::new()),
             transport: StdMutex::new(None),
             next_id: AtomicI64::new(1),
             pending: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -504,6 +523,205 @@ impl BrowserHostLink {
         self.transport.lock().as_ref().map(|t| t.outgoing.clone())
     }
 
+    /// Sends one `$/attach_lease` notification over this Browser host link
+    /// (grant, renewal, or lease termination, ADR 0003).
+    async fn send_attach_lease(&self, notice: &AttachLeaseNotice) {
+        if let Some(outgoing) = self.current_outgoing() {
+            let bytes = wire::notification_line(ATTACH_LEASE_NOTIFICATION, notice);
+            let _ = outgoing.send(Outbound::Bytes(bytes)).await;
+        }
+    }
+
+    /// Records a remote raw CDP attach cut in Run state and the Audit log (ADR 0003).
+    async fn record_remote_attach_cut(
+        &self,
+        cdp_endpoint_id: &str,
+        page_id: &str,
+        session_id: &str,
+        work_item_id: Option<&str>,
+        reason: AttachCutReason,
+    ) {
+        let attach_id = cdp_endpoint_id.to_owned();
+        let cut_at = self.clock.wall();
+        let _ = self
+            .run_state
+            .write(move |conn| {
+                goodfetch_engine::run_state::raw_cdp_attaches::record_cut(
+                    conn, &attach_id, reason, cut_at,
+                )
+            })
+            .await;
+        let mut details = json!({
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "page_id": page_id,
+            "session_id": session_id,
+            "reason": reason.as_str(),
+        });
+        if let Some(wid) = work_item_id
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("work_item_id".to_owned(), json!(wid));
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: Some(self.run_id.clone()),
+        };
+        let _ = self
+            .audit
+            .record(&origin, &LENT_PAGE_ENDED, details, self.clock.timestamp())
+            .await;
+    }
+
+    /// Handles a Browser host's `$/attach_cut` report: stops forwarding renewals,
+    /// releases the Session reservation, and records the cut in Run state and
+    /// the Audit log once.
+    async fn handle_attach_cut(&self, notice: AttachCutNotice) {
+        let removed = self.open_lends.lock().remove(&notice.cdp_endpoint_id);
+        let Some(open) = removed else {
+            return;
+        };
+        open.stop_forwarder.cancel();
+        let work_item_id = open
+            .work_item_id
+            .as_deref()
+            .or(notice.work_item_id.as_deref());
+        self.record_remote_attach_cut(
+            &notice.cdp_endpoint_id,
+            &open.page_id,
+            &open.session_id,
+            work_item_id,
+            notice.reason,
+        )
+        .await;
+    }
+
+    /// Registers a newly opened remote raw CDP attach, records it in Run state
+    /// and the Audit log, and spawns a renewal/cut forwarder when lease-bound.
+    async fn register_remote_lend(
+        self: &Arc<Self>,
+        local_cdp_endpoint_id: String,
+        remote_cdp_endpoint_id: String,
+        page_id: String,
+        reservation: Option<AttachReservation>,
+    ) {
+        let session_id = self
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(String::new, |s| s.0.clone());
+        let work_item_id = reservation
+            .as_ref()
+            .map(|r| r.work_item_id.clone())
+            .filter(|id| !id.is_empty());
+        let opened_at = self.clock.wall();
+        let aid = local_cdp_endpoint_id.clone();
+        let pid = page_id.clone();
+        let sid = session_id.clone();
+        let wid = work_item_id.clone();
+        let _ = self
+            .run_state
+            .write(move |conn| {
+                goodfetch_engine::run_state::raw_cdp_attaches::record_open(
+                    conn,
+                    &aid,
+                    &pid,
+                    &sid,
+                    wid.as_deref(),
+                    opened_at,
+                )
+            })
+            .await;
+
+        let mut details = json!({
+            "cdp_endpoint_id": local_cdp_endpoint_id,
+            "page_id": page_id,
+            "session_id": session_id,
+        });
+        if let Some(ref wid) = work_item_id
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("work_item_id".to_owned(), json!(wid));
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: Some(self.run_id.clone()),
+        };
+        let _ = self
+            .audit
+            .record(
+                &origin,
+                &LENT_PAGE_ATTACHED,
+                details,
+                self.clock.timestamp(),
+            )
+            .await;
+
+        let stop_forwarder = self.shutdown.child_token();
+        if let Some(ref res) = reservation {
+            self.spawn_attach_lease_forwarder(res, remote_cdp_endpoint_id, stop_forwarder.clone());
+        }
+
+        self.open_lends.lock().insert(
+            local_cdp_endpoint_id.clone(),
+            OpenRemoteLend {
+                cdp_endpoint_id: local_cdp_endpoint_id,
+                page_id,
+                session_id,
+                work_item_id,
+                stop_forwarder,
+                _reservation: reservation,
+            },
+        );
+    }
+
+    /// Forwards lease renewals and termination from `reservation` over this
+    /// Browser host link via `$/attach_lease` until `stop` cancels or the lease ends.
+    fn spawn_attach_lease_forwarder(
+        self: &Arc<Self>,
+        reservation: &AttachReservation,
+        remote_cdp_endpoint_id: String,
+        stop: CancellationToken,
+    ) {
+        let mut rx = reservation.signal.clone();
+        let link = Arc::clone(self);
+        self.owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let signal = *rx.borrow_and_update();
+                        match signal {
+                            AttachLeaseSignal::Active { remaining } => {
+                                let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                                link.send_attach_lease(&AttachLeaseNotice::Renew {
+                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                    remaining_ms,
+                                })
+                                .await;
+                            }
+                            AttachLeaseSignal::Ended(end_reason) => {
+                                link.send_attach_lease(&AttachLeaseNotice::Cut {
+                                    cdp_endpoint_id: remote_cdp_endpoint_id.clone(),
+                                    end_reason,
+                                })
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Sends the caller's existing `known_certificates` pins to the Browser
     /// host before `run.start` so the host's egress relay enforces prior pins
     /// (ADR 0042; ticket #754).
@@ -572,6 +790,27 @@ impl BrowserHostLink {
         // Detach the dead outgoing channel so subsequent calls observe offline.
         if let Some(previous) = self.transport.lock().take() {
             previous.transport_shutdown.cancel();
+        }
+        // Record every open remote raw CDP attach on this link as `unconfirmed`
+        // in the Audit log and Run state (ADR 0003).
+        let dropped: Vec<OpenRemoteLend> = {
+            let mut lends = self.open_lends.lock();
+            std::mem::take(&mut *lends).into_values().collect()
+        };
+        for open in dropped {
+            open.stop_forwarder.cancel();
+            self.record_remote_attach_cut(
+                &open.cdp_endpoint_id,
+                &open.page_id,
+                &open.session_id,
+                open.work_item_id.as_deref(),
+                AttachCutReason::Unconfirmed,
+            )
+            .await;
+        }
+        remote.drop_lends_for_link(self);
+        if self.tracker.kind() != HostKind::Personal {
+            remote.drop_page_leases_for_link(self);
         }
         if let Ok(effect) = self.tracker.on_link_lost().await {
             // Personal Browser host went Offline: cut any active Lent
@@ -1353,6 +1592,15 @@ impl LinkReader {
             && let Ok(entry) = serde_json::from_str::<Value>(raw)
         {
             self.record_mirrored_change(&entry).await;
+        } else if method == ATTACH_CUT_NOTIFICATION
+            && let Some(raw) = notification.params()
+            && let Ok(mut notice) = serde_json::from_str::<AttachCutNotice>(raw)
+            && let Some(link) = self.link.upgrade()
+        {
+            notice.cdp_endpoint_id = self
+                .remote
+                .translate_remote_lend(self.link_id, &notice.cdp_endpoint_id);
+            link.handle_attach_cut(notice).await;
         }
     }
 
@@ -1648,12 +1896,16 @@ fn encode_handler_reply(
     }
 }
 
+/// Lookup returning the active crawl handler's [`LeaseCheck`] for `(run, session, opening)`.
+pub(crate) type HandlerLeaseLookup =
+    Arc<dyn Fn(&RunId, &SessionId, PageOpening<'_>) -> Option<Arc<dyn LeaseCheck>> + Send + Sync>;
+
 /// Routing table of Sessions currently driven through Browser hosts on this
 /// engine.
-#[derive(Default)]
 pub(crate) struct RemoteSessions {
     state: StdMutex<RemoteState>,
     personal: Arc<PersonalHostRegistry>,
+    lease_lookup: HandlerLeaseLookup,
 }
 
 /// State of a Run's default Session (`run.new_page`) on a Browser host.
@@ -1713,11 +1965,67 @@ struct RemoteState {
     remote_lends: BTreeMap<(u64, String), String>,
     /// Learned blocking-off domains per Run synced across sibling Browser hosts.
     blocking_off_domains: BTreeMap<RunId, BTreeSet<String>>,
+    /// Work-item lease checks bound to remote handler pages (ADR 0003).
+    page_leases: BTreeMap<PageId, Arc<dyn LeaseCheck>>,
 }
 
 impl RemoteSessions {
+    pub(crate) fn new(lease_lookup: HandlerLeaseLookup) -> Self {
+        Self {
+            state: StdMutex::default(),
+            personal: Arc::default(),
+            lease_lookup,
+        }
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, RemoteState> {
         self.state.lock()
+    }
+
+    /// Binds a crawl work item's [`LeaseCheck`] to a remote Browser host page
+    /// so `page.lend()` reserves its Session and forwards lease time and cuts
+    /// over the Browser host link (ADR 0003).
+    pub(crate) fn bind_page_lease(&self, page_id: PageId, lease: Arc<dyn LeaseCheck>) {
+        self.lock_state().page_leases.insert(page_id, lease);
+    }
+
+    /// Resolves any active crawl handler's [`LeaseCheck`] via `lease_lookup`
+    /// and binds it to `page_id` on `link` (ADR 0003).
+    fn bind_lease_if_handler_page(
+        &self,
+        link: &BrowserHostLink,
+        page_id: &PageId,
+        opening: PageOpening<'_>,
+    ) {
+        let session_id = link
+            .session_id
+            .lock()
+            .clone()
+            .unwrap_or_else(|| SessionId(String::new()));
+        if let Some(lease) = (self.lease_lookup)(&link.run_id, &session_id, opening) {
+            self.bind_page_lease(page_id.clone(), lease);
+        }
+    }
+
+    fn translate_remote_lend(&self, link_id: u64, remote_eid: &str) -> String {
+        self.lock_state()
+            .remote_lends
+            .get(&(link_id, remote_eid.to_owned()))
+            .cloned()
+            .unwrap_or_else(|| remote_eid.to_owned())
+    }
+
+    fn drop_page_leases_for_link(&self, link: &Arc<BrowserHostLink>) {
+        let mut state = self.lock_state();
+        let doomed: Vec<PageId> = state
+            .pages
+            .iter()
+            .filter(|(_, (l, _))| Arc::ptr_eq(l, link))
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        for pid in doomed {
+            state.page_leases.remove(&pid);
+        }
     }
 
     fn alloc_link_id(&self) -> u64 {
@@ -1791,17 +2099,45 @@ impl RemoteSessions {
     /// after `page.close { run_before_unload: true }` completes).
     fn mark_page_closed(&self, pid: &PageId, run_id: &RunId) {
         let mut state = self.lock_state();
+        state.page_leases.remove(pid);
         if state.pages.remove(pid).is_some() {
             state.closed_pages.insert(pid.clone(), run_id.clone());
         }
     }
 
     /// Translates remote IDs in an incoming event's `data`, interning any newly
-    /// announced `page_id` or `session_id` (popups, `session.page`) before the
+    /// announced `page_id` or `session_id` (popups, `session.page`) and
+    /// propagating any work-item lease to announced/popup pages before the
     /// event is published.
     fn translate_event_data(&self, link: &Arc<BrowserHostLink>, data: &mut Value) {
-        let mut state = self.lock_state();
-        state.translate_event_object(link, data);
+        {
+            let mut state = self.lock_state();
+            state.translate_event_object(link, data);
+        }
+        let opener_lease = if let Some(page_id) = data.get("page_id").and_then(Value::as_str) {
+            let pid = PageId(page_id.to_owned());
+            let existing = self.lock_state().page_leases.get(&pid).cloned();
+            if existing.is_none() {
+                self.bind_lease_if_handler_page(link, &pid, PageOpening::Program);
+                self.lock_state().page_leases.get(&pid).cloned()
+            } else {
+                existing
+            }
+        } else {
+            None
+        };
+        if let Some(popup_id) = data
+            .get("popup")
+            .and_then(|popup| popup.get("page_id"))
+            .and_then(Value::as_str)
+        {
+            let popup_pid = PageId(popup_id.to_owned());
+            if let Some(lease) = opener_lease {
+                self.bind_page_lease(popup_pid, lease);
+            } else {
+                self.bind_lease_if_handler_page(link, &popup_pid, PageOpening::Program);
+            }
+        }
     }
 
     /// Translates remote IDs in an incoming reverse handler request
@@ -1981,6 +2317,7 @@ impl RemoteSessions {
         &self,
         result: &mut Value,
         link: &Arc<BrowserHostLink>,
+        opening: PageOpening<'_>,
     ) -> (Option<u32>, Option<PageId>) {
         if !self
             .lock_state()
@@ -2023,6 +2360,9 @@ impl RemoteSessions {
             }
             (new_position, local_page)
         };
+        if let Some(ref page_id) = local_page {
+            self.bind_lease_if_handler_page(link, page_id, opening);
+        }
         link.tracker.set_lifecycle(SessionState::Open).await;
         (new_position, local_page)
     }
@@ -2062,6 +2402,13 @@ impl RemoteSessions {
                 .get("run_before_unload")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let page_attempt: Option<PageAttempt> = if operation.name == SESSION_NEW_PAGE.name {
+                parsed
+                    .get("attempt")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            } else {
+                None
+            };
             if operation.name == SESSION_SAVE_IDENTITY.name
                 && let Some(name) = parsed.get("name").and_then(Value::as_str)
             {
@@ -2082,33 +2429,23 @@ impl RemoteSessions {
             };
 
             let needs_deferred_enqueue = operation.name == SESSION_NEW_PAGE.name
+                || operation.name == PAGE_LEND.name
                 || (link.tracker.kind() == HostKind::Personal && link.current_outgoing().is_none());
 
             if needs_deferred_enqueue {
                 let remote = Arc::clone(&remote);
                 let context = context.clone();
-                return Some(Box::pin(async move {
-                    link.wait_if_offline(&context).await?;
-                    let permit = if operation.name == SESSION_NEW_PAGE.name {
-                        link.admit_new_page(&context).await?
-                    } else {
-                        None
-                    };
-                    let enqueued =
-                        link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
-                    remote
-                        .finish_forwarded(
-                            operation,
-                            key,
-                            link,
-                            enqueued,
-                            is_streaming,
-                            run_before_unload,
-                            permit,
-                            context,
-                        )
-                        .await
-                }));
+                return Some(Box::pin(remote.deferred_forward(
+                    operation,
+                    key,
+                    link,
+                    parsed,
+                    handler,
+                    is_streaming,
+                    run_before_unload,
+                    page_attempt,
+                    context,
+                )));
             }
 
             let enqueued = link.enqueue_call(operation.name, parsed, true, handler, is_streaming);
@@ -2125,11 +2462,100 @@ impl RemoteSessions {
                         is_streaming,
                         run_before_unload,
                         None,
+                        page_attempt,
+                        None,
+                        None,
                         context,
                     )
                     .await
             }))
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards a deferred Browser host call after offline wait, page permit, and attach lease reservation"
+    )]
+    async fn deferred_forward(
+        self: Arc<Self>,
+        operation: &'static Operation,
+        key: RouteKey,
+        link: Arc<BrowserHostLink>,
+        parsed: Value,
+        handler: Option<(RequestId, Client)>,
+        is_streaming: bool,
+        run_before_unload: bool,
+        page_attempt: Option<PageAttempt>,
+        context: CallContext,
+    ) -> Result<Answered, CallError> {
+        link.wait_if_offline(&context).await?;
+        let permit = if operation.name == SESSION_NEW_PAGE.name {
+            link.admit_new_page(&context).await?
+        } else {
+            None
+        };
+        let (lent_page_id, reservation) = if operation.name == PAGE_LEND.name
+            && let RouteKey::Page(ref pid) = key
+        {
+            let res = self.reserve_remote_lend(&link, pid).await?;
+            (Some(pid.0.clone()), res)
+        } else {
+            (None, None)
+        };
+        let enqueued = link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
+        self.finish_forwarded(
+            operation,
+            key,
+            link,
+            enqueued,
+            is_streaming,
+            run_before_unload,
+            permit,
+            page_attempt,
+            lent_page_id,
+            reservation,
+            context,
+        )
+        .await
+    }
+
+    async fn reserve_remote_lend(
+        &self,
+        link: &BrowserHostLink,
+        pid: &PageId,
+    ) -> Result<Option<AttachReservation>, CallError> {
+        let (lease, remote_pid) = {
+            let state = self.lock_state();
+            let Some(lease) = state.page_leases.get(pid).cloned() else {
+                return Ok(None);
+            };
+            let remote_pid = state
+                .pages
+                .get(pid)
+                .map_or_else(|| pid.0.clone(), |(_, r)| r.0.clone());
+            (lease, remote_pid)
+        };
+        let sid = link
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(String::new, |s| s.0.clone());
+        let res = lease.reserve_session_for_attach(&sid).await?;
+        if let Some(ref res) = res {
+            let remaining_ms = match *res.signal.borrow() {
+                AttachLeaseSignal::Active { remaining } => {
+                    u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+                }
+                AttachLeaseSignal::Ended(_) => 0,
+            };
+            link.send_attach_lease(&AttachLeaseNotice::Grant {
+                page_id: remote_pid,
+                work_item_id: res.work_item_id.clone(),
+                remaining_ms,
+            })
+            .await;
+        }
+        Ok(res)
     }
 
     async fn connect_for_run(
@@ -2281,9 +2707,13 @@ impl RemoteSessions {
             state.blocking_off_domains.remove(run_id);
             let links = state.run_links.remove(run_id).unwrap_or_default();
             let link_ids: BTreeSet<u64> = links.iter().map(|l| l.link_id).collect();
+            let state = &mut *state;
             state.sessions.retain(|_, (l, _)| &l.run_id != run_id);
             state.closed_sessions.retain(|_, owner| owner != run_id);
             state.pages.retain(|_, (l, _)| &l.run_id != run_id);
+            state
+                .page_leases
+                .retain(|pid, _| state.pages.contains_key(pid));
             state.closed_pages.retain(|_, owner| owner != run_id);
             state.routes.retain(|_, (l, _)| &l.run_id != run_id);
             state.dialogs.retain(|_, (l, _)| &l.run_id != run_id);
@@ -2307,7 +2737,9 @@ impl RemoteSessions {
         run_before_unload: bool,
         page_permit: Option<Permit>,
         result: &mut Value,
-    ) {
+    ) -> (Option<PageId>, Option<(String, String)>) {
+        let mut newly_opened_page = None;
+        let mut lent_ids = None;
         let mut state = self.lock_state();
         if operation.name == SESSION_NEW_PAGE.name {
             if let Some(obj) = result.as_object_mut() {
@@ -2318,7 +2750,8 @@ impl RemoteSessions {
                 {
                     let local_pid = state.intern_page(link, &remote_pid);
                     obj.insert("page_id".to_owned(), Value::String(local_pid.0.clone()));
-                    link.store_page_permit(local_pid, page_permit);
+                    link.store_page_permit(local_pid.clone(), page_permit);
+                    newly_opened_page = Some(local_pid);
                 }
                 if let Some(remote_sid) = obj
                     .get("session_id")
@@ -2352,6 +2785,7 @@ impl RemoteSessions {
             if !run_before_unload {
                 link.release_page_permit(pid);
                 state.pages.remove(pid);
+                state.page_leases.remove(pid);
                 state.closed_pages.insert(pid.clone(), link.run_id.clone());
             }
         } else if (operation.name == ROUTE_CONTINUE.name
@@ -2386,31 +2820,16 @@ impl RemoteSessions {
                 obj.insert("cdp_session_id".to_owned(), Value::String(local_cid));
             }
         } else if operation.name == PAGE_LEND.name {
-            if let Some(obj) = result.as_object_mut() {
-                if let Some(remote_eid) = obj
-                    .get("cdp_endpoint_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    let local_eid = state.intern_lend(link, &remote_eid);
-                    obj.insert("cdp_endpoint_id".to_owned(), Value::String(local_eid));
-                } else if let Some(remote_eid) = obj
-                    .get("endpoint_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    let local_eid = state.intern_lend(link, &remote_eid);
-                    obj.insert("endpoint_id".to_owned(), Value::String(local_eid));
-                }
-            }
+            lent_ids = intern_lent_result(&mut state, link, result);
         } else if let Some(obj) = result.as_object_mut() {
             state.translate_known_object_ids(link.link_id, obj, false);
         }
+        (newly_opened_page, lent_ids)
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "completes a forwarded Browser host call with its routing key, permit, and response context"
+        reason = "completes a forwarded Browser host call with its routing key, permit, attach reservation, and response context"
     )]
     async fn finish_forwarded(
         self: Arc<Self>,
@@ -2421,6 +2840,9 @@ impl RemoteSessions {
         is_streaming: bool,
         run_before_unload: bool,
         page_permit: Option<Permit>,
+        page_attempt: Option<PageAttempt>,
+        lent_page_id: Option<String>,
+        attach_reservation: Option<AttachReservation>,
         context: CallContext,
     ) -> Result<Answered, CallError> {
         let mut result = if is_streaming {
@@ -2430,7 +2852,7 @@ impl RemoteSessions {
                 .await?
         };
 
-        self.record_forwarded_result(
+        let (newly_opened_page, lent_ids) = self.record_forwarded_result(
             operation,
             &key,
             &link,
@@ -2438,11 +2860,37 @@ impl RemoteSessions {
             page_permit,
             &mut result,
         );
+        if let Some(page_id) = newly_opened_page {
+            self.bind_lease_if_handler_page(
+                &link,
+                &page_id,
+                PageOpening::from_attempt(page_attempt.as_ref()),
+            );
+        }
 
         if operation.name == PAGE_LEND.name {
             link.tracker.set_lifecycle(SessionState::Lent).await;
+            if let Some((local_eid, remote_eid)) = lent_ids {
+                let pid = lent_page_id.unwrap_or_default();
+                link.register_remote_lend(local_eid, remote_eid, pid, attach_reservation)
+                    .await;
+            }
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
             link.tracker.set_lifecycle(SessionState::Open).await;
+            if let RouteKey::Lend(ref eid) = key {
+                let removed = link.open_lends.lock().remove(eid);
+                if let Some(open) = removed {
+                    open.stop_forwarder.cancel();
+                    link.record_remote_attach_cut(
+                        &open.cdp_endpoint_id,
+                        &open.page_id,
+                        &open.session_id,
+                        open.work_item_id.as_deref(),
+                        AttachCutReason::Closed,
+                    )
+                    .await;
+                }
+            }
         }
 
         if operation.name == SESSION_CLOSE.name
@@ -2466,6 +2914,9 @@ impl RemoteSessions {
                         true
                     }
                 });
+                state
+                    .page_leases
+                    .retain(|pid, _| state.pages.contains_key(pid));
                 state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
                 state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, &link));
                 state
@@ -2496,6 +2947,22 @@ impl RemoteSessions {
 
         Answered::encode(&context, &result)
     }
+}
+
+fn intern_lent_result(
+    state: &mut RemoteState,
+    link: &Arc<BrowserHostLink>,
+    result: &mut Value,
+) -> Option<(String, String)> {
+    let obj = result.as_object_mut()?;
+    for field in ["cdp_endpoint_id", "endpoint_id"] {
+        if let Some(remote_eid) = obj.get(field).and_then(Value::as_str).map(str::to_owned) {
+            let local_eid = state.intern_lend(link, &remote_eid);
+            obj.insert(field.to_owned(), Value::String(local_eid.clone()));
+            return Some((local_eid, remote_eid));
+        }
+    }
+    None
 }
 
 fn default_session_closed_error(run_id: &RunId, sid: &SessionId) -> CallError {
@@ -3176,6 +3643,9 @@ fn forwardable_settings(settings: Option<&RunSettings>) -> Map<String, Value> {
     let resolved = settings.resolved();
     let mut nested = Map::new();
     for module in goodfetch_protocol::entries::MODULES {
+        if Product::of_module(module.defined_in) != Product::Collie {
+            continue;
+        }
         for setting in module.settings {
             if setting.name == BROWSER_HOST.name {
                 continue;
@@ -3339,6 +3809,9 @@ pub(crate) async fn maybe_open_remote(
 
     let params_value = serde_json::to_value(params)
         .map_err(|error| CallError::protocol(ProtocolFailure::InternalError, error.to_string()))?;
+    let page_attempt: Option<PageAttempt> = params_value
+        .get("attempt")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     if let Some(saved_identity) = params_value.get("saved_identity").and_then(Value::as_str) {
         *link.allowed_saved_identity.lock() = Some(saved_identity.to_owned());
     }
@@ -3361,7 +3834,11 @@ pub(crate) async fn maybe_open_remote(
         }
     };
     let (new_position, local_page) = remote
-        .register_and_translate_opened(&mut result, &link)
+        .register_and_translate_opened(
+            &mut result,
+            &link,
+            PageOpening::from_attempt(page_attempt.as_ref()),
+        )
         .await;
     if let Some(local_pid) = local_page {
         link.store_page_permit(local_pid, permit);

@@ -82,10 +82,93 @@ pub struct RunProgress {
     /// start with its Run ID resumes it.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub last: bool,
+    /// Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+    /// writer holds the Run's lock, any attach with no recorded cut is shown
+    /// with `cut_reason = Some("unconfirmed")` without writing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub raw_cdp_attaches: Vec<RawCdpAttachView>,
     /// What its kind of Run adds, such as a crawl's parts, kept as the
     /// engine sent them.
     #[serde(flatten)]
     pub kind_parts: Map<String, Value>,
+}
+
+/// Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachCutReason {
+    /// The work item's lease ran out before its attempt ended.
+    LeaseLost,
+    /// The work item's attempt ended and released its lease.
+    LeaseReleased,
+    /// The attach's cut could not be confirmed against the lease (for example,
+    /// a Browser host's link dropped or its fail-safe timer expired, or the
+    /// engine crashed while the attach was open).
+    Unconfirmed,
+    /// Closed explicitly by `cdp_endpoint.close` or normal listener shutdown.
+    Closed,
+    /// The browser hosting the lent page closed or received `Browser.close`.
+    BrowserClose,
+    /// The CDP client disconnected from the lending endpoint.
+    ClientDisconnected,
+    /// The lent page closed.
+    PageClosed,
+}
+
+impl AttachCutReason {
+    /// Wire, SQLite, and Audit log string form of this cut reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeaseLost => "lease_lost",
+            Self::LeaseReleased => "lease_released",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Closed => "closed",
+            Self::BrowserClose => "browser_close",
+            Self::ClientDisconnected => "client_disconnected",
+            Self::PageClosed => "page_closed",
+        }
+    }
+
+    /// Parses a stored cut reason string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "lease_lost" => Some(Self::LeaseLost),
+            "lease_released" => Some(Self::LeaseReleased),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "closed" => Some(Self::Closed),
+            "browser_close" => Some(Self::BrowserClose),
+            "client_disconnected" => Some(Self::ClientDisconnected),
+            "page_closed" => Some(Self::PageClosed),
+            _ => None,
+        }
+    }
+}
+
+/// One raw CDP attach recorded in a Run's state (ADR 0003).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RawCdpAttachView {
+    /// The attach's endpoint ID (`cdp_endpoint_id`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub attach_id: String,
+    /// The lent page ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: String,
+    /// The lent page's Session ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: String,
+    /// The crawl work item ID whose lease bounded this attach, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub work_item_id: Option<String>,
+    /// Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
+    /// `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
+    /// `None` while still open under a live writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub cut_reason: Option<AttachCutReason>,
 }
 
 /// Whether an engine works a Run (ADR 0102).

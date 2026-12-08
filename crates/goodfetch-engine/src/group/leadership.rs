@@ -1,8 +1,13 @@
-//! Lead Daemon confirmation and fencing (ADR 0055): a Daemon configured as
-//! Lead Daemon acts as the single writer of the group's shared control state
-//! only after it has confirmed its lead epoch with a majority of its
-//! last-known Group members (itself included), or an operator has confirmed
-//! it with `group lead --confirm`.
+//! Lead Daemon confirmation, promotion, demotion and fencing (ADR 0055): a
+//! Daemon configured as Lead Daemon acts as the single writer of the group's
+//! shared control state only after it has confirmed its lead epoch with a
+//! majority of its last-known Group members (itself included), or an operator
+//! has confirmed it with `group lead --confirm`.
+//!
+//! A promoted Lead Daemon additionally blocks group membership changes
+//! (`group.join`, `group.revoke`, `group.leave`) until a strict majority of
+//! the previous membership has durably recorded its lead epoch, even when
+//! confirmed by hand (`group promote --confirm` or `group lead --confirm`).
 //!
 //! If any Group member answers with a higher lead epoch, this Lead Daemon
 //! is fenced off and refuses both acting and hand confirmation with
@@ -37,6 +42,18 @@ pub enum LeadRefusal {
     },
     /// A Group member reported a higher lead epoch, fencing this Lead Daemon.
     Fenced(LeadEpochStaleDetails),
+    /// A promoted Lead Daemon cannot change the group's membership until a
+    /// strict majority of the previous membership has durably recorded its
+    /// lead epoch (ADR 0055).
+    MembershipBlocked {
+        /// The promoted Lead Daemon's epoch.
+        lead_epoch: LeadEpoch,
+        /// How many members of the previous membership (itself included) have
+        /// durably recorded `lead_epoch`.
+        recorded_by: usize,
+        /// Size of the previous membership.
+        previous_total: usize,
+    },
 }
 
 /// What one peer exchange with a last-known Group member produced.
@@ -70,11 +87,15 @@ enum State {
         epoch: LeadEpoch,
         members: BTreeSet<String>,
         confirmed_by: BTreeSet<String>,
+        previous_members: BTreeSet<String>,
+        previous_recorded: BTreeSet<String>,
     },
     Confirmed {
         epoch: LeadEpoch,
         by_operator: bool,
         members: BTreeSet<String>,
+        previous_members: BTreeSet<String>,
+        previous_recorded: BTreeSet<String>,
     },
     Fenced {
         epoch: LeadEpoch,
@@ -135,15 +156,90 @@ impl Leadership {
                 epoch,
                 by_operator: false,
                 members,
+                previous_members: BTreeSet::new(),
+                previous_recorded: BTreeSet::new(),
             }
         } else {
             State::Unconfirmed {
                 epoch,
                 members,
                 confirmed_by,
+                previous_members: BTreeSet::new(),
+                previous_recorded: BTreeSet::new(),
             }
         };
         Self { self_name, state }
+    }
+
+    /// A Group member promoted to Lead Daemon `self_name` at `epoch` from a
+    /// Group backup whose membership was `previous_members` (ADR 0055).
+    ///
+    /// Emits `promote` under `goodfetch::group`. Membership changes remain
+    /// blocked until a strict majority of `previous_members` has durably
+    /// recorded `epoch`, even after hand confirmation.
+    pub fn promoted(
+        self_name: impl Into<String>,
+        epoch: LeadEpoch,
+        previous_members: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let self_name = self_name.into();
+        let mut members: BTreeSet<String> = previous_members.into_iter().collect();
+        members.insert(self_name.clone());
+        let mut recorded = BTreeSet::new();
+        recorded.insert(self_name.clone());
+        tracing::info!(
+            target: TARGET,
+            transition = "promote",
+            member = %self_name,
+            lead_epoch = epoch.get(),
+            "a Group member was promoted to Lead Daemon from a Group backup"
+        );
+        let state = if is_majority(recorded.len(), members.len()) {
+            tracing::info!(
+                target: TARGET,
+                transition = "confirm_majority",
+                member = %self_name,
+                lead_epoch = epoch.get(),
+                "the promoted Lead Daemon confirmed its lead epoch as the sole Group member"
+            );
+            State::Confirmed {
+                epoch,
+                by_operator: false,
+                members: members.clone(),
+                previous_members: members,
+                previous_recorded: recorded,
+            }
+        } else {
+            State::Unconfirmed {
+                epoch,
+                members: members.clone(),
+                confirmed_by: recorded.clone(),
+                previous_members: members,
+                previous_recorded: recorded,
+            }
+        };
+        Self { self_name, state }
+    }
+
+    /// Demotes this Lead Daemon into an ordinary Group member (`group demote`),
+    /// emitting `demote` under `goodfetch::group` when it was configured as a
+    /// Lead Daemon. Returns `true` if it was a Lead Daemon.
+    pub fn demote(&mut self) -> bool {
+        let epoch = match self.state {
+            State::NotLead => return false,
+            State::Unconfirmed { epoch, .. }
+            | State::Confirmed { epoch, .. }
+            | State::Fenced { epoch, .. } => epoch,
+        };
+        tracing::info!(
+            target: TARGET,
+            transition = "demote",
+            member = %self.self_name,
+            lead_epoch = epoch.get(),
+            "the Lead Daemon was demoted into an ordinary Group member"
+        );
+        self.state = State::NotLead;
+        true
     }
 
     /// Whether this Daemon is a Lead Daemon still waiting for majority
@@ -152,8 +248,30 @@ impl Leadership {
         matches!(self.state, State::Unconfirmed { .. })
     }
 
+    /// Whether this promoted Lead Daemon still needs more previous Group
+    /// members to record its lead epoch before changing membership.
+    pub fn needs_previous_majority(&self) -> bool {
+        match &self.state {
+            State::Unconfirmed {
+                previous_members,
+                previous_recorded,
+                ..
+            }
+            | State::Confirmed {
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
+                !previous_members.is_empty()
+                    && !is_majority(previous_recorded.len(), previous_members.len())
+            }
+            State::NotLead | State::Fenced { .. } => false,
+        }
+    }
+
     /// The last-known Group members other than this Lead Daemon that have not
-    /// yet confirmed the current lead epoch.
+    /// yet confirmed the current lead epoch (or, after hand confirmation of a
+    /// promoted Lead Daemon, previous members that have not yet recorded it).
     pub fn unconfirmed_peers(&self) -> Vec<String> {
         match &self.state {
             State::Unconfirmed {
@@ -165,18 +283,37 @@ impl Leadership {
                 .filter(|member| !confirmed_by.contains(*member))
                 .cloned()
                 .collect(),
+            State::Confirmed {
+                previous_members,
+                previous_recorded,
+                ..
+            } if !previous_members.is_empty()
+                && !is_majority(previous_recorded.len(), previous_members.len()) =>
+            {
+                previous_members
+                    .iter()
+                    .filter(|member| !previous_recorded.contains(*member))
+                    .cloned()
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
 
     /// Records the lead epoch `peer_epoch` that the Group member `peer`
     /// answered with during confirmation (or on any peer link).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single leadership state-machine match updating confirmation, fencing, and previous-majority tracking together"
+    )]
     pub fn record_peer_exchange(&mut self, peer: &str, peer_epoch: LeadEpoch) -> ExchangeOutcome {
         match &mut self.state {
             State::Unconfirmed {
                 epoch,
                 members,
                 confirmed_by,
+                previous_members,
+                previous_recorded,
             } => {
                 let current = *epoch;
                 if peer_epoch > current {
@@ -195,7 +332,11 @@ impl Leadership {
                     return ExchangeOutcome::Fenced(peer_epoch);
                 }
                 if peer_epoch == current && members.contains(peer) {
-                    if confirmed_by.insert(peer.to_owned()) {
+                    let newly_acked = confirmed_by.insert(peer.to_owned());
+                    if previous_members.contains(peer) {
+                        previous_recorded.insert(peer.to_owned());
+                    }
+                    if newly_acked {
                         tracing::debug!(
                             target: TARGET,
                             transition = "ack",
@@ -214,31 +355,56 @@ impl Leadership {
                             "the Lead Daemon confirmed its lead epoch with a majority of its last-known Group members"
                         );
                         let members = std::mem::take(members);
+                        let previous_members = std::mem::take(previous_members);
+                        let previous_recorded = std::mem::take(previous_recorded);
                         self.state = State::Confirmed {
                             epoch: current,
                             by_operator: false,
                             members,
+                            previous_members,
+                            previous_recorded,
                         };
                         return ExchangeOutcome::Confirmed;
                     }
                 }
                 ExchangeOutcome::Pending
             }
-            State::Confirmed { epoch, .. } if peer_epoch > *epoch => {
+            State::Confirmed {
+                epoch,
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
                 let current = *epoch;
-                tracing::warn!(
-                    target: TARGET,
-                    transition = "fence",
-                    member = %self.self_name,
-                    lead_epoch = current.get(),
-                    highest_lead_epoch = peer_epoch.get(),
-                    "a higher lead epoch fenced this Lead Daemon"
-                );
-                self.state = State::Fenced {
-                    epoch: current,
-                    higher: peer_epoch,
-                };
-                ExchangeOutcome::Fenced(peer_epoch)
+                if peer_epoch > current {
+                    tracing::warn!(
+                        target: TARGET,
+                        transition = "fence",
+                        member = %self.self_name,
+                        lead_epoch = current.get(),
+                        highest_lead_epoch = peer_epoch.get(),
+                        "a higher lead epoch fenced this Lead Daemon"
+                    );
+                    self.state = State::Fenced {
+                        epoch: current,
+                        higher: peer_epoch,
+                    };
+                    return ExchangeOutcome::Fenced(peer_epoch);
+                }
+                if peer_epoch == current
+                    && previous_members.contains(peer)
+                    && previous_recorded.insert(peer.to_owned())
+                {
+                    tracing::debug!(
+                        target: TARGET,
+                        transition = "ack",
+                        member = %self.self_name,
+                        peer = %peer,
+                        lead_epoch = current.get(),
+                        "a previous Group member recorded the promoted lead epoch"
+                    );
+                }
+                ExchangeOutcome::Unchanged
             }
             State::Fenced { higher, .. } if peer_epoch > *higher => {
                 *higher = peer_epoch;
@@ -296,9 +462,17 @@ impl Leadership {
                 confirmed: true,
                 confirmed_by_operator: *by_operator,
             }),
-            State::Unconfirmed { epoch, members, .. } => {
+            State::Unconfirmed {
+                epoch,
+                members,
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
                 let epoch = *epoch;
                 let members = std::mem::take(members);
+                let previous_members = std::mem::take(previous_members);
+                let previous_recorded = std::mem::take(previous_recorded);
                 tracing::warn!(
                     target: TARGET,
                     transition = "confirm_operator",
@@ -310,6 +484,8 @@ impl Leadership {
                     epoch,
                     by_operator: true,
                     members,
+                    previous_members,
+                    previous_recorded,
                 };
                 Ok(LeadSnapshot {
                     lead_epoch: epoch,
@@ -317,6 +493,92 @@ impl Leadership {
                     confirmed_by_operator: true,
                 })
             }
+        }
+    }
+
+    /// Confirms this Lead Daemon's lead epoch from its Kubernetes `StatefulSet`'s
+    /// `spec.template` (ADR 0055, issue 247).
+    pub fn confirm_from_kubernetes(&mut self) -> Result<LeadSnapshot, LeadRefusal> {
+        match &mut self.state {
+            State::NotLead => Err(LeadRefusal::NotLead),
+            State::Fenced { epoch, higher } => Err(LeadRefusal::Fenced(LeadEpochStaleDetails {
+                lead_epoch: *epoch,
+                highest_lead_epoch: *higher,
+            })),
+            State::Confirmed {
+                epoch,
+                by_operator,
+                previous_members,
+                ..
+            } => {
+                previous_members.clear();
+                Ok(LeadSnapshot {
+                    lead_epoch: *epoch,
+                    confirmed: true,
+                    confirmed_by_operator: *by_operator,
+                })
+            }
+            State::Unconfirmed { epoch, members, .. } => {
+                let epoch = *epoch;
+                let members = std::mem::take(members);
+                tracing::info!(
+                    target: TARGET,
+                    transition = "confirm_kubernetes",
+                    member = %self.self_name,
+                    lead_epoch = epoch.get(),
+                    "confirmed Lead Daemon from Kubernetes StatefulSet spec.template"
+                );
+                self.state = State::Confirmed {
+                    epoch,
+                    by_operator: false,
+                    members,
+                    previous_members: BTreeSet::new(),
+                    previous_recorded: BTreeSet::new(),
+                };
+                Ok(LeadSnapshot {
+                    lead_epoch: epoch,
+                    confirmed: true,
+                    confirmed_by_operator: false,
+                })
+            }
+        }
+    }
+
+    /// Stops this Lead Daemon from acting until a fresh Kubernetes
+    /// `StatefulSet` confirmation succeeds (ADR 0055, issue 247): called when
+    /// the Lead Daemon cannot re-read its `StatefulSet` within the lease period
+    /// or when a re-read no longer names it.
+    pub fn self_fence(&mut self, reason: &str) -> bool {
+        match &mut self.state {
+            State::Confirmed {
+                epoch,
+                members,
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
+                let epoch = *epoch;
+                let members = std::mem::take(members);
+                let previous_members = std::mem::take(previous_members);
+                let previous_recorded = std::mem::take(previous_recorded);
+                tracing::warn!(
+                    target: TARGET,
+                    transition = "self_fence",
+                    member = %self.self_name,
+                    lead_epoch = epoch.get(),
+                    reason,
+                    "Lead Daemon self-fenced and stopped acting until fresh confirmation"
+                );
+                self.state = State::Unconfirmed {
+                    epoch,
+                    members,
+                    confirmed_by: BTreeSet::new(),
+                    previous_members,
+                    previous_recorded,
+                };
+                true
+            }
+            State::NotLead | State::Unconfirmed { .. } | State::Fenced { .. } => false,
         }
     }
 
@@ -329,6 +591,7 @@ impl Leadership {
                 epoch,
                 members,
                 confirmed_by,
+                ..
             } => Err(LeadRefusal::Unconfirmed {
                 lead_epoch: *epoch,
                 confirmed_by: confirmed_by.len(),
@@ -340,6 +603,29 @@ impl Leadership {
                 highest_lead_epoch: *higher,
             })),
         }
+    }
+
+    /// Checks whether this Lead Daemon may change the group's membership
+    /// (`group.join`, `group.revoke`, `group.leave`): requires both confirmed
+    /// leadership and, for a promoted Lead Daemon, that a strict majority of
+    /// the previous membership has durably recorded its lead epoch (ADR 0055).
+    pub fn can_change_membership(&self) -> Result<LeadEpoch, LeadRefusal> {
+        let epoch = self.can_act()?;
+        if let State::Confirmed {
+            previous_members,
+            previous_recorded,
+            ..
+        } = &self.state
+            && !previous_members.is_empty()
+            && !is_majority(previous_recorded.len(), previous_members.len())
+        {
+            return Err(LeadRefusal::MembershipBlocked {
+                lead_epoch: epoch,
+                recorded_by: previous_recorded.len(),
+                previous_total: previous_members.len(),
+            });
+        }
+        Ok(epoch)
     }
 
     /// Current status of this Lead Daemon for `group.lead` (without confirming).
@@ -365,8 +651,12 @@ impl Leadership {
         }
     }
 
-    /// Records a newly admitted Group member once confirmed (ADR 0055).
+    /// Records a newly admitted Group member once confirmed and permitted to
+    /// change membership (ADR 0055).
     pub fn on_member_added(&mut self, member: String) {
+        if self.can_change_membership().is_err() {
+            return;
+        }
         if let State::Confirmed {
             epoch,
             ref mut members,
@@ -385,8 +675,12 @@ impl Leadership {
         }
     }
 
-    /// Records a removed Group member once confirmed (ADR 0055).
+    /// Records a removed Group member once confirmed and permitted to change
+    /// membership (ADR 0055).
     pub fn on_member_removed(&mut self, member: &str) {
+        if self.can_change_membership().is_err() {
+            return;
+        }
         if let State::Confirmed {
             epoch,
             ref mut members,

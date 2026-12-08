@@ -1592,6 +1592,10 @@ async fn answered(
             return handle_partition_command(run, (admission, state, handoffs), in_flight, command)
                 .await;
         }
+        Message::RawCdpAttach(ask) => {
+            state.handle_raw_cdp_attach(ask);
+            return false;
+        }
     };
     let is_seeding = question.is_seeding();
     if is_seeding && let Some(forget_ms) = state.forget_after_ms() {
@@ -2061,7 +2065,12 @@ impl Fetching<'_> {
     fn hand_over(
         &self,
         (run, of_run): (&std::sync::Arc<CrawlRun>, &std::sync::Arc<RunHandOver>),
-        (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
+        (leased, lease, watch, pool_session_id): (
+            &Leased,
+            &WorkItemLease,
+            &Watch,
+            &goodfetch_protocol::page::SessionId,
+        ),
         (second_copies, fetch_admission, reserved_send, attempt_bytes): (
             SecondCopies,
             FetchAdmission,
@@ -2084,7 +2093,13 @@ impl Fetching<'_> {
             lease_epoch: leased.lease_epoch,
             domain_key: leased.waiting.key.clone(),
             second_copies,
-            lease: handler_lease(run, (leased, lease, watch), &self.in_flight),
+            lease: handler_lease(
+                run,
+                (leased, lease, watch),
+                pool_session_id,
+                &self.in_flight,
+                &self.asking,
+            ),
             fetch_admission,
             reserved_send,
             page_check: label_overrides.page_check,
@@ -2413,7 +2428,7 @@ async fn lease_to_servers(
             let watch = Watch::new(run.identity().metrics());
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
-                (&leased, &lease, &watch),
+                (&leased, &lease, &watch, &session.id),
                 (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,

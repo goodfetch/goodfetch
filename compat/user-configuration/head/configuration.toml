@@ -438,6 +438,20 @@ respect_robots_txt = true
 mark_robots_txt_ignored = true
 max_crawl_delay = 30000
 
+[settings.group.backup]
+destination = "example"
+interval = 30000
+
+[settings.group.kubernetes]
+api_url = "example"
+namespace = "example"
+statefulset = "example"
+pod_name = "example"
+token_path = "example"
+ca_path = "example"
+join_token_path = "example"
+lease_period = 30000
+
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 

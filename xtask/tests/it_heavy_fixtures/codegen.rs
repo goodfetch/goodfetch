@@ -2121,3 +2121,24 @@ fn fake_plugin_kind_regenerates_option_handler_type_and_rust_call_in_all_three_s
         "Rust plugins.rs missing PLUGIN_KIND_SPECS row:\n{rs}"
     );
 }
+
+/// A workspace without `crates/goodfetch-protocol/src/mcp_projection.rs`, such
+/// as the `codegen` fixture, emits no `mcp-tools.ts` or `mcp_tools.py` from
+/// the linked real catalog.
+/// Covers: story:1-57
+#[test]
+fn workspace_without_mcp_projection_emits_no_mcp_tools() {
+    let workspace = generated();
+    for path in [
+        "sdks/typescript/collie-client/src/generated/mcp-tools.ts",
+        "sdks/typescript/foxhound/src/generated/mcp-tools.ts",
+        "sdks/python/collie-client/src/goodfetch_collie_client/generated/mcp_tools.py",
+        "sdks/python/foxhound/src/goodfetch_foxhound/generated/mcp_tools.py",
+    ] {
+        assert_eq!(
+            workspace.read(path),
+            None,
+            "{path} should not be emitted without mcp_projection.rs"
+        );
+    }
+}

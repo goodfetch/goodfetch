@@ -186,6 +186,38 @@ number = 3
 kind = "error"
 prefix = "not_lead_daemon"
 
+# Group backups, promotion, Kubernetes StatefulSets, and raw CDP attach leases
+# (spec #213, #246, #247, #254).
+[[area]]
+number = 3
+kind = "format"
+prefix = "group-backup"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "former_lead_running"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "membership_change_blocked"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "attach_ended"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "group.backup."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "group.kubernetes."
+
 # Area 3's Runs (spec #213, #215): the run operations, a crawl's start, their
 # Error codes, run state's location and the run-state and Run index formats.
 # `run.new_page` is area 5's.

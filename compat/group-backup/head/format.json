@@ -1,0 +1,1770 @@
+{
+  "name": "group-backup",
+  "schema": {
+    "$defs": {
+      "Actor": {
+        "description": "Who an entry's event was done by.",
+        "oneOf": [
+          {
+            "description": "A person, by the name their account or OS user goes by.",
+            "properties": {
+              "kind": {
+                "const": "person",
+                "type": "string"
+              },
+              "name": {
+                "arrived_in": "0.1",
+                "description": "Their name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A named token (area 12), by its name.",
+            "properties": {
+              "kind": {
+                "const": "named_token",
+                "type": "string"
+              },
+              "name": {
+                "arrived_in": "0.1",
+                "description": "Its name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A Client, by the surface its `hello` named.",
+            "properties": {
+              "kind": {
+                "const": "client_surface",
+                "type": "string"
+              },
+              "surface": {
+                "$ref": "#/$defs/Surface",
+                "arrived_in": "0.1",
+                "description": "Its surface."
+              }
+            },
+            "required": [
+              "kind",
+              "surface"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The engine itself.",
+            "properties": {
+              "kind": {
+                "const": "engine",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BackupAuditHead": {
+        "description": "Audit log chain head captured in a Group backup (ADR 0055).",
+        "properties": {
+          "hash": {
+            "arrived_in": "0.1",
+            "description": "Lowercase hex SHA-256 chain hash at `sequence`.",
+            "type": "string"
+          },
+          "sequence": {
+            "arrived_in": "0.1",
+            "description": "Highest Audit log sequence number included in the backup.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "time": {
+            "$ref": "#/$defs/PointInTime",
+            "arrived_in": "0.1",
+            "description": "Timestamp of that entry, in RFC 3339, UTC."
+          }
+        },
+        "required": [
+          "sequence",
+          "hash",
+          "time"
+        ],
+        "type": "object"
+      },
+      "BackupAuthority": {
+        "description": "The group's certificate authority inside a Group backup, with its private\nkey wrapped by the shared Secret provider's key-encryption key (ADR 0055).",
+        "properties": {
+          "certificate": {
+            "arrived_in": "0.1",
+            "description": "The CA self-signed certificate, DER in standard base64.",
+            "type": "string"
+          },
+          "key_reference": {
+            "arrived_in": "0.1",
+            "description": "The shared Secret reference (`run_state.key_reference`) whose value\nwrapped `wrapped_key`.",
+            "type": "string"
+          },
+          "lists_issued": {
+            "arrived_in": "0.1",
+            "description": "Number of revocation lists the CA has issued.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "arrived_in": "0.1",
+            "description": "The certificate authority's common name.",
+            "type": "string"
+          },
+          "wrapped_key": {
+            "arrived_in": "0.1",
+            "description": "The CA private key (PKCS #8 DER), wrapped under the shared Secret\nprovider's key-encryption key with XChaCha20-Poly1305, in standard\nbase64. Never stored in the clear.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "wrapped_key",
+          "key_reference",
+          "certificate",
+          "lists_issued"
+        ],
+        "type": "object"
+      },
+      "BackupMemberWatermark": {
+        "description": "Per-member watermarks covered by a Group backup, announced to each Group\nmember so it knows which retained items it may safely drop (ADR 0055).",
+        "properties": {
+          "audit_sequence": {
+            "arrived_in": "0.1",
+            "description": "Highest local Audit sequence from this member covered by the backup.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ledger_sequence": {
+            "arrived_in": "0.1",
+            "description": "Highest local ledger event sequence from this member covered by the backup.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "writeback_sequence": {
+            "arrived_in": "0.1",
+            "description": "Highest saved-identity write-back sequence from this member covered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "audit_sequence",
+          "ledger_sequence",
+          "writeback_sequence"
+        ],
+        "type": "object"
+      },
+      "BackupPendingErasure": {
+        "description": "One pending erasure entry awaiting acknowledgement from a Group member.",
+        "properties": {
+          "member": {
+            "arrived_in": "0.1",
+            "description": "Target Group member name.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/ErasureTarget",
+            "arrived_in": "0.1",
+            "description": "Target Run or Saved identity to erase."
+          }
+        },
+        "required": [
+          "member",
+          "target"
+        ],
+        "type": "object"
+      },
+      "BackupReportedUsage": {
+        "description": "One deduplicated journaled Usage record captured in a Group backup.",
+        "properties": {
+          "amount": {
+            "arrived_in": "0.1",
+            "description": "Amount charged.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "currency": {
+            "arrived_in": "0.1",
+            "description": "Optional currency code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "journal_position": {
+            "arrived_in": "0.1",
+            "description": "Monotonic journal position within that Run, for idempotent\ndeduplication across backup restore and re-reporting (ADR 0055).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit_id": {
+            "arrived_in": "0.1",
+            "description": "Limit identifier charged.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "period_start": {
+            "arrived_in": "0.1",
+            "description": "Period start timestamp.",
+            "type": "string"
+          },
+          "reported_at": {
+            "arrived_in": "0.1",
+            "description": "When the Usage was recorded (RFC 3339).",
+            "type": "string"
+          },
+          "run_id": {
+            "arrived_in": "0.1",
+            "description": "Run identifier whose journal recorded this Usage.",
+            "type": "string"
+          },
+          "usage_kind": {
+            "arrived_in": "0.1",
+            "description": "Usage kind charged.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "journal_position",
+          "limit_id",
+          "period_start",
+          "usage_kind",
+          "amount",
+          "reported_at"
+        ],
+        "type": "object"
+      },
+      "BackupRunLimit": {
+        "description": "One Run-level Limit row captured in a Group backup's Usage ledger snapshot.",
+        "properties": {
+          "amount": {
+            "arrived_in": "0.1",
+            "description": "Run Limit amount.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "currency": {
+            "arrived_in": "0.1",
+            "description": "Optional currency code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "arrived_in": "0.1",
+            "description": "Run identifier.",
+            "type": "string"
+          },
+          "usage_kind": {
+            "arrived_in": "0.1",
+            "description": "Usage kind name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "usage_kind",
+          "amount"
+        ],
+        "type": "object"
+      },
+      "BackupSavedIdentity": {
+        "description": "One sealed Saved identity row carried in a Group backup (encrypted payload\nstays wrapped by the shared Secret provider's KEK).",
+        "properties": {
+          "name": {
+            "arrived_in": "0.1",
+            "description": "Saved identity name.",
+            "type": "string"
+          },
+          "sealed_record_base64": {
+            "arrived_in": "0.1",
+            "description": "Opaque JSON metadata + sealed bytes (base64) for lossless restore.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "sealed_record_base64"
+        ],
+        "type": "object"
+      },
+      "BackupSlice": {
+        "description": "One Slice row captured in a Group backup's Usage ledger snapshot.",
+        "properties": {
+          "charged": {
+            "arrived_in": "0.1",
+            "description": "Amount charged when returned or reclaimed, if settled.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit_id": {
+            "arrived_in": "0.1",
+            "description": "Limit identifier this Slice was drawn against.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "period_start": {
+            "arrived_in": "0.1",
+            "description": "Period start timestamp (RFC 3339 or empty for no period).",
+            "type": "string"
+          },
+          "run_epoch": {
+            "arrived_in": "0.1",
+            "description": "Run epoch when the Slice was taken.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_folder": {
+            "arrived_in": "0.1",
+            "description": "Run folder recorded with the Slice.",
+            "type": "string"
+          },
+          "run_id": {
+            "arrived_in": "0.1",
+            "description": "Run identifier holding or charged for this Slice.",
+            "type": "string"
+          },
+          "size": {
+            "arrived_in": "0.1",
+            "description": "Slice size reserved.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slice_id": {
+            "arrived_in": "0.1",
+            "description": "Slice identifier from the Usage ledger.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/$defs/BackupSliceState",
+            "arrived_in": "0.1",
+            "description": "Slice state (`held`, `returned`, `reclaimed`, `review`)."
+          },
+          "taken_at": {
+            "arrived_in": "0.1",
+            "description": "When the Slice was taken (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice_id",
+          "limit_id",
+          "period_start",
+          "run_id",
+          "run_epoch",
+          "run_folder",
+          "size",
+          "state",
+          "taken_at"
+        ],
+        "type": "object"
+      },
+      "BackupSliceState": {
+        "description": "State of one Slice row in a Group backup's Usage ledger snapshot (ADR 0055).",
+        "oneOf": [
+          {
+            "const": "held",
+            "description": "Slice is currently held by a Run.",
+            "type": "string"
+          },
+          {
+            "const": "returned",
+            "description": "Slice was returned with its actual charged amount.",
+            "type": "string"
+          },
+          {
+            "const": "reclaimed",
+            "description": "Slice was reclaimed after its holder ended.",
+            "type": "string"
+          },
+          {
+            "const": "review",
+            "description": "Slice is marked for review.",
+            "type": "string"
+          }
+        ]
+      },
+      "BackupUsageLedger": {
+        "description": "Snapshot of the Lead Daemon's Usage ledger inside a Group backup.",
+        "properties": {
+          "limits": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Standing and connection Limits (excluding machine-local redirect rows).",
+            "items": {
+              "$ref": "#/$defs/WireStoredLimit"
+            },
+            "type": "array"
+          },
+          "reported_usage": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Journaled Usage reports deduplicated by `(run_id, journal_position)`.",
+            "items": {
+              "$ref": "#/$defs/BackupReportedUsage"
+            },
+            "type": "array"
+          },
+          "run_limits": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Run-level Limits recorded on start.",
+            "items": {
+              "$ref": "#/$defs/BackupRunLimit"
+            },
+            "type": "array"
+          },
+          "slices": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Slices and charges recorded against those Limits.",
+            "items": {
+              "$ref": "#/$defs/BackupSlice"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Completeness": {
+        "description": "Whether a Run's results cover everything in its scope (ADRs 0005 and\n0029).",
+        "oneOf": [
+          {
+            "const": "complete",
+            "description": "They do.",
+            "type": "string"
+          },
+          {
+            "const": "incomplete",
+            "description": "The Run ended early.",
+            "type": "string"
+          },
+          {
+            "const": "unverified",
+            "description": "It finished, but the engine cannot vouch that nothing was missed.",
+            "type": "string"
+          }
+        ]
+      },
+      "DaemonEndpoint": {
+        "description": "Where a Daemon or an Attached engine's private endpoint listens (ADR\n0024): a `0600` Unix socket on macOS and Linux, loopback TCP on\nWindows.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A Unix socket's path.",
+            "properties": {
+              "unix": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "unix"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A loopback address and port.",
+            "properties": {
+              "tcp": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tcp"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ErasureTarget": {
+        "description": "What a group erasure deletes across every Group member's local stores\n(ADRs 0046 and 0055).",
+        "oneOf": [
+          {
+            "description": "A discarded Run: remove its Response cache entries and local Run index\npresence on every Group member.",
+            "properties": {
+              "kind": {
+                "const": "run",
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId",
+                "arrived_in": "0.1",
+                "description": "Discarded Run ID."
+              }
+            },
+            "required": [
+              "kind",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A deleted Saved identity: remove its Response cache partition and any\nlocal cached copy on every Group member.",
+            "properties": {
+              "kind": {
+                "const": "saved_identity",
+                "type": "string"
+              },
+              "name": {
+                "arrived_in": "0.1",
+                "description": "Deleted Saved identity name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ExportedAuditEntry": {
+        "description": "One entry of an exported Audit log, one line of its JSONL: the entry\nand the hash that chains it to the line before it.",
+        "properties": {
+          "actor": {
+            "$ref": "#/$defs/Actor",
+            "arrived_in": "0.1",
+            "description": "Who did what it records."
+          },
+          "chained": {
+            "arrived_in": "0.1",
+            "description": "Whether its hash chains it to the entry before it: `false` for an\nentry of a Run whose `security.audit_chain` was off, whose hash is\n`SHA-256` of 32 zero bytes and its own canonical JSON alone, and\nwhich `audit verify` steps over while it verifies the chain around\nit; left out when chained.",
+            "type": "boolean"
+          },
+          "details": {
+            "arrived_in": "0.1",
+            "description": "What its kind records, such as a Secret reference and the domain it\nwas sent to, never a secret's value."
+          },
+          "group_member": {
+            "arrived_in": "0.1",
+            "description": "The Group member whose event this entry records, in a Daemon group\n(ADR 0055); none on a single machine.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hash": {
+            "arrived_in": "0.1",
+            "description": "`SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in\nlowercase hex; an anchor's is the last pruned entry's.",
+            "type": "string"
+          },
+          "kind": {
+            "arrived_in": "0.1",
+            "description": "Its kind, a value of the shared type `audit_kind`.",
+            "type": "string"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SettingsLayer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "The settings layer its event came from, such as an Operator policy\nthat switched a control off; none where no layer applies."
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "The Run it happened in; none outside a Run."
+          },
+          "sequence": {
+            "arrived_in": "0.1",
+            "description": "Its place in the chain, from 1.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Surface"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "The surface the actor acted through, such as `kennel` for a person\nin the Kennel; none for the engine's own events."
+          },
+          "time": {
+            "$ref": "#/$defs/PointInTime",
+            "arrived_in": "0.1",
+            "description": "When it was recorded."
+          }
+        },
+        "required": [
+          "sequence",
+          "time",
+          "kind",
+          "actor",
+          "details",
+          "hash"
+        ],
+        "type": "object"
+      },
+      "GroupBackupDocument": {
+        "description": "A self-contained Group backup document, the schema of the registered\n`group-backup` format (ADRs 0055 and 0066).",
+        "properties": {
+          "audit_entries": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Chained Audit log entries captured in this backup.",
+            "items": {
+              "$ref": "#/$defs/ExportedAuditEntry"
+            },
+            "type": "array"
+          },
+          "audit_head": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BackupAuditHead"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "Audit log head at the time of the backup, if any entries exist."
+          },
+          "authority": {
+            "$ref": "#/$defs/BackupAuthority",
+            "arrived_in": "0.1",
+            "description": "Group certificate authority with its private key wrapped by the shared\nSecret provider's KEK."
+          },
+          "backup_id": {
+            "arrived_in": "0.1",
+            "description": "Unique backup identifier.",
+            "type": "string"
+          },
+          "certificates": {
+            "arrived_in": "0.1",
+            "description": "Unexpired Group member certificates (active and revoked).",
+            "items": {
+              "$ref": "#/$defs/StoredCertificate"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "$ref": "#/$defs/PointInTime",
+            "arrived_in": "0.1",
+            "description": "When the Group backup was taken, in RFC 3339, UTC."
+          },
+          "format_version": {
+            "$ref": "#/$defs/ProtocolVersion",
+            "arrived_in": "0.1",
+            "description": "Version of the `group-backup` format (`0.1`)."
+          },
+          "lead_epoch": {
+            "$ref": "#/$defs/LeadEpoch",
+            "arrived_in": "0.1",
+            "description": "Lead epoch at which this backup was taken."
+          },
+          "lead_name": {
+            "arrived_in": "0.1",
+            "description": "Group member name of the Lead Daemon that wrote this backup.",
+            "type": "string"
+          },
+          "member_watermarks": {
+            "additionalProperties": {
+              "$ref": "#/$defs/BackupMemberWatermark"
+            },
+            "arrived_in": "0.1",
+            "default": {},
+            "description": "Per-member watermarks covered by this backup.",
+            "type": "object"
+          },
+          "members": {
+            "arrived_in": "0.1",
+            "description": "Every Group member in the group when the backup was taken.",
+            "items": {
+              "$ref": "#/$defs/StoredMember"
+            },
+            "type": "array"
+          },
+          "pending_erasures": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Pending erasures awaiting acknowledgement from offline Group members.",
+            "items": {
+              "$ref": "#/$defs/BackupPendingErasure"
+            },
+            "type": "array"
+          },
+          "product": {
+            "$ref": "#/$defs/Product",
+            "arrived_in": "0.1",
+            "description": "Product of this Daemon group (`collie` or `foxhound`)."
+          },
+          "product_version": {
+            "$ref": "#/$defs/ProductVersion",
+            "arrived_in": "0.1",
+            "description": "Product version of the Lead Daemon that wrote this backup."
+          },
+          "replicated_stores": {
+            "arrived_in": "0.1",
+            "description": "Read-mostly replicated control-state snapshots with their versions.",
+            "items": {
+              "$ref": "#/$defs/StoredReplicatedStore"
+            },
+            "type": "array"
+          },
+          "revocations": {
+            "arrived_in": "0.1",
+            "description": "Latest certificate revocation list, DER in standard base64.",
+            "type": "string"
+          },
+          "run_index": {
+            "arrived_in": "0.1",
+            "description": "Group Run index rows.",
+            "items": {
+              "$ref": "#/$defs/RunIndexRow"
+            },
+            "type": "array"
+          },
+          "saved_identities": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Saved identities held by the Lead Daemon (still sealed).",
+            "items": {
+              "$ref": "#/$defs/BackupSavedIdentity"
+            },
+            "type": "array"
+          },
+          "usage_ledger": {
+            "$ref": "#/$defs/BackupUsageLedger",
+            "arrived_in": "0.1",
+            "description": "Consistent snapshot of the Lead Daemon's Usage ledger."
+          }
+        },
+        "required": [
+          "format_version",
+          "backup_id",
+          "created_at",
+          "lead_name",
+          "lead_epoch",
+          "product",
+          "product_version",
+          "authority",
+          "members",
+          "certificates",
+          "revocations",
+          "replicated_stores",
+          "usage_ledger",
+          "run_index"
+        ],
+        "type": "object"
+      },
+      "LeadEpoch": {
+        "description": "A Daemon group's lead epoch (ADRs 0003 and 0055): each Lead Daemon\npromoted takes a higher one, and a Group member refuses a peer message\ncarrying a lower epoch than the highest it has recorded.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "Lifecycle": {
+        "description": "Where a Run is (ADR 0029).",
+        "oneOf": [
+          {
+            "const": "running",
+            "description": "It runs.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "It ended early: by a Limit, an abort, its timeout, the loss of its\nengine or exhausted resources.",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "description": "It reached its end.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "An error in the engine or the program's code ended it.",
+            "type": "string"
+          }
+        ]
+      },
+      "LimitScope": {
+        "description": "What a Limit is on: a scope kind, a value of a type both Products share\n(`install`, `daemon`, `person`, `token`, `connection`, and Foxhound's\n`partitioned_crawl`), and which one of its kind (ADR 0041). A kind this\nreader does not know is kept as it is.",
+        "properties": {
+          "id": {
+            "arrived_in": "0.1",
+            "description": "Which one of its kind: the major's name for a Daemon, the person's\nname, the token's name or the Client connection's ID; empty for the\ninstall.",
+            "type": "string"
+          },
+          "kind": {
+            "arrived_in": "0.1",
+            "description": "The scope's kind.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "NotUnderstoodLimit": {
+        "description": "A Limit flagged *must understand* that a Run's engine cannot evaluate,\nas the Run stopped for it names it (ADR 0041): its scope, Usage kind,\ncurrency and period as the ledger holds them.",
+        "properties": {
+          "currency": {
+            "arrived_in": "0.1",
+            "description": "The currency it caps a price in, for a price Limit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Period"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "Its period; none for a Limit that never starts again."
+          },
+          "scope": {
+            "$ref": "#/$defs/LimitScope",
+            "arrived_in": "0.1",
+            "description": "The Limit's scope."
+          },
+          "usage_kind": {
+            "arrived_in": "0.1",
+            "description": "The Usage kind it caps.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "usage_kind"
+        ],
+        "type": "object"
+      },
+      "Period": {
+        "description": "The period a Limit counts over, in an explicit IANA time zone, so that\nit never depends on the host's (ADR 0041).",
+        "properties": {
+          "every": {
+            "$ref": "#/$defs/PeriodLength",
+            "arrived_in": "0.1",
+            "description": "How long it counts."
+          },
+          "time_zone": {
+            "arrived_in": "0.1",
+            "description": "The IANA time zone its midnights are in, such as `Europe/Paris`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "every",
+          "time_zone"
+        ],
+        "type": "object"
+      },
+      "PeriodLength": {
+        "description": "How long a period Limit counts before it starts again (ADR 0041).",
+        "oneOf": [
+          {
+            "const": "day",
+            "description": "From one midnight to the next.",
+            "type": "string"
+          },
+          {
+            "const": "week",
+            "description": "From Monday's midnight to the next Monday's.",
+            "type": "string"
+          },
+          {
+            "const": "month",
+            "description": "From the first day's midnight to the next month's.",
+            "type": "string"
+          }
+        ]
+      },
+      "PointInTime": {
+        "description": "A point in time in UTC, as RFC 3339.",
+        "format": "date-time",
+        "type": "string"
+      },
+      "Presence": {
+        "description": "Whether the state a Run index row points at is there (ADRs 0031 and\n0036).",
+        "oneOf": [
+          {
+            "const": "present",
+            "description": "Its state is at its location.",
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "`runs reindex` found no state at its location; the row is kept.",
+            "type": "string"
+          },
+          {
+            "const": "erased",
+            "description": "The Run was discarded on purpose; `runs reindex` keeps its row\nerased.",
+            "type": "string"
+          }
+        ]
+      },
+      "PrivateEndpoint": {
+        "additionalProperties": false,
+        "description": "An Attached engine's private endpoint (ADRs 0024 and 0031): where it\nlistens, a `0600` Unix socket on macOS and Linux or loopback TCP on\nWindows, and the `0600` file holding the token that each Connection's\n`hello` there carries, as a Daemon's does.",
+        "properties": {
+          "address": {
+            "$ref": "#/$defs/DaemonEndpoint",
+            "arrived_in": "0.1",
+            "description": "Where it listens."
+          },
+          "token_file": {
+            "arrived_in": "0.1",
+            "description": "The path of the file holding its token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "token_file"
+        ],
+        "type": "object"
+      },
+      "Product": {
+        "description": "One of Goodfetch's two Products (ADR 0084), by its mark as the catalog\nwrites it.",
+        "oneOf": [
+          {
+            "const": "collie",
+            "description": "Browser automation; Foxhound contains it.",
+            "type": "string"
+          },
+          {
+            "const": "foxhound",
+            "description": "Crawling, which contains Collie.",
+            "type": "string"
+          }
+        ]
+      },
+      "ProductVersion": {
+        "description": "A Product version, `major.minor.patch` with an optional pre-release (ADR 0090).",
+        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+        "type": "string"
+      },
+      "ProtocolVersion": {
+        "description": "A version `major.minor` (ADR 0030).",
+        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+        "type": "string"
+      },
+      "ReachedLimit": {
+        "description": "The Limit a Run cannot take more of: what `limit_reached` details, and\nwhat a Run stopped for it names (ADR 0041).",
+        "properties": {
+          "currency": {
+            "arrived_in": "0.1",
+            "description": "The currency it caps a price in, for a price Limit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Period"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "Its period; none for a Limit that never starts again."
+          },
+          "resets_at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PointInTime"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "When its period starts again; none for a Limit without one."
+          },
+          "scope": {
+            "$ref": "#/$defs/LimitScope",
+            "arrived_in": "0.1",
+            "description": "The Limit's scope."
+          },
+          "usage_kind": {
+            "arrived_in": "0.1",
+            "description": "The Usage kind it caps.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "usage_kind"
+        ],
+        "type": "object"
+      },
+      "Resource": {
+        "description": "A resource the governor can run out of (ADR 0122).",
+        "oneOf": [
+          {
+            "const": "memory",
+            "description": "The machine's or the container's memory.",
+            "type": "string"
+          },
+          {
+            "const": "storage",
+            "description": "A filesystem the Run writes to.",
+            "type": "string"
+          }
+        ]
+      },
+      "RunId": {
+        "description": "A Run ID (ADR 0036): lowercase letters, digits, `.`, `_` and `-`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+        "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+        "type": "string"
+      },
+      "RunIndexRow": {
+        "description": "One row of the Run index (ADR 0031): a Run, where its state is, its three\naxes and, while it is live, the engine that owns it.",
+        "properties": {
+          "completeness": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Completeness"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its Completeness, once it ended."
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PointInTime"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "When it ended."
+          },
+          "kind": {
+            "$ref": "#/$defs/RunKind",
+            "description": "What kind of Run it is."
+          },
+          "lifecycle": {
+            "$ref": "#/$defs/Lifecycle",
+            "description": "Where it is."
+          },
+          "location": {
+            "description": "Its folder: relative to the per-major data folder when it is inside,\nabsolute otherwise.",
+            "type": "string"
+          },
+          "needs": {
+            "$ref": "#/$defs/Product",
+            "description": "The Product it needs (ADR 0098)."
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunOwner"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "While it is live, where the engine that owns it is reached: a\nDaemon's endpoint, or an Attached engine's private endpoint. An\nengine that cannot take the Run's writer lock forwards live actions\nthere."
+          },
+          "presence": {
+            "$ref": "#/$defs/Presence",
+            "description": "Whether its state is at its location."
+          },
+          "progress_message": {
+            "description": "The program's own status line, once it set one (RT-15).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replayed": {
+            "description": "Whether it replayed a Response recording (ADR 0105), which marks\nits row so that no one reads it as a live run.",
+            "type": "boolean"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId",
+            "description": "The Run's ID."
+          },
+          "started_at": {
+            "$ref": "#/$defs/PointInTime",
+            "description": "When it started."
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it stopped, once it stopped: \"Needs you\" lists a Run stopped by\nstorage from it (ADR 0122)."
+          },
+          "tags": {
+            "$ref": "#/$defs/Tags",
+            "description": "Its tags (ADR 0036)."
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Verdict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its Verdict, once it ended."
+          }
+        },
+        "required": [
+          "run_id",
+          "location",
+          "kind",
+          "needs",
+          "tags",
+          "lifecycle",
+          "started_at",
+          "presence",
+          "replayed"
+        ],
+        "type": "object"
+      },
+      "RunKind": {
+        "description": "What kind of Run it is: a Collie Run its program drives, or a crawl\n(ADR 0102), which its start's inputs name.",
+        "oneOf": [
+          {
+            "const": "collie",
+            "description": "A Run its program drives page by page.",
+            "type": "string"
+          },
+          {
+            "const": "crawl",
+            "description": "A crawl, whose work items the engine leases to its handlers.",
+            "type": "string"
+          }
+        ]
+      },
+      "RunOwner": {
+        "description": "Where the engine that owns a live Run is reached (ADR 0031).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A Daemon, at the endpoint of its runtime file, which also holds its\ntoken.",
+            "properties": {
+              "daemon": {
+                "$ref": "#/$defs/DaemonEndpoint"
+              }
+            },
+            "required": [
+              "daemon"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An Attached engine, at its private endpoint.",
+            "properties": {
+              "attached": {
+                "$ref": "#/$defs/PrivateEndpoint"
+              }
+            },
+            "required": [
+              "attached"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A Group member of a Daemon group, named by its Group member name (ADR 0055).",
+            "properties": {
+              "group_member": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "group_member"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SettingsLayer": {
+        "description": "The layers settings resolve through, lowest first (ADRs 0028 and 0083).",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "The built-in default.",
+            "type": "string"
+          },
+          {
+            "const": "operator_policy",
+            "description": "An Operator policy.",
+            "type": "string"
+          },
+          {
+            "const": "user_configuration",
+            "description": "User configuration.",
+            "type": "string"
+          },
+          {
+            "const": "group_member",
+            "description": "A Group member's own scope for machine-specific settings (ADRs 0028\nand 0055): local addresses, TLS files and browser paths, applied only\non the named Group member.",
+            "type": "string"
+          },
+          {
+            "const": "project_configuration",
+            "description": "Project configuration.",
+            "type": "string"
+          },
+          {
+            "const": "recipe",
+            "description": "A Recipe.",
+            "type": "string"
+          },
+          {
+            "const": "run",
+            "description": "The run: a program's settings, a call's argument, a CLI flag or an\nIntegration's form.",
+            "type": "string"
+          }
+        ]
+      },
+      "StopReason": {
+        "description": "Why a Run stopped (ADRs 0029, 0080 and 0102).",
+        "oneOf": [
+          {
+            "description": "Its program, a person or a Client aborted it, a Connection's close\nincluded (ADR 0078).",
+            "properties": {
+              "by": {
+                "$ref": "#/$defs/StoppedBy",
+                "arrived_in": "0.1",
+                "description": "Who stopped it."
+              },
+              "kind": {
+                "const": "abort",
+                "type": "string"
+              },
+              "person": {
+                "arrived_in": "0.1",
+                "description": "Whom the aborting Client acts for (ADR 0031), set when `by` is\n`person`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was paused: checkpointed and stopped, to be resumed by its Run ID\n(RT-11).",
+            "properties": {
+              "kind": {
+                "const": "pause",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was migrated: checkpointed and stopped, to be resumed from its\nCheckpoint on another machine (ADR 0002).",
+            "properties": {
+              "kind": {
+                "const": "migrate",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its `timeout.run` passed, and it stopped at its next safe point,\nresumable with a fresh clock (ADR 0080); no Error code of its own.",
+            "properties": {
+              "kind": {
+                "const": "timeout",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its foreground Daemon drained on `SIGTERM`: checkpointed and\nstopped, to be resumed by its Run ID on the Daemon's next start\n(ADR 0049).",
+            "properties": {
+              "kind": {
+                "const": "drain",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/ReachedLimit",
+            "description": "It could not take another Slice of a Limit, and stopped at its next\nsafe point, resumable once the period starts again or a person\nraises the Limit (ADR 0041).",
+            "properties": {
+              "kind": {
+                "const": "limit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/NotUnderstoodLimit",
+            "description": "A Limit flagged *must understand* that its engine cannot evaluate\ncame to cover it when it charged, and it stopped at its next safe\npoint, resumable by an engine that can (ADR 0041): the stop of the\nError code `limit_not_understood`.",
+            "properties": {
+              "kind": {
+                "const": "limit_not_understood",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It needed a new Usage ledger Slice from its Daemon group's Lead Daemon\n(or local Group member), which could not be reached, and stopped at its\nnext safe point, resumable once reachable (ADR 0055): the stop of the\nError code `lead_unreachable`.",
+            "properties": {
+              "kind": {
+                "const": "lead_unreachable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its engine was lost while it ran, and another engine stopped it.",
+            "properties": {
+              "kind": {
+                "const": "engine_lost",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its Attached engine stopped on a panic in a part every Run shares,\nand stopped it first, resumable by its Run ID (ADR 0148); a Daemon\ndrains instead.",
+            "properties": {
+              "kind": {
+                "const": "engine_panicked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The resource governor ran out of a resource for it, and it stopped\nat its next safe point, resumable (ADRs 0040 and 0122).",
+            "properties": {
+              "folder": {
+                "arrived_in": "0.1",
+                "description": "For storage, the folder whose filesystem filled.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "resources",
+                "type": "string"
+              },
+              "resource": {
+                "$ref": "#/$defs/Resource",
+                "arrived_in": "0.1",
+                "description": "The resource that ran out."
+              }
+            },
+            "required": [
+              "kind",
+              "resource"
+            ],
+            "type": "object"
+          }
+        ],
+        "open": true
+      },
+      "StoppedBy": {
+        "description": "Who stopped a Run as an abort, the `by` of its `abort` stop reason; a\ncall the stop cancels names it as its `by` (ADR 0113).",
+        "oneOf": [
+          {
+            "const": "person",
+            "description": "A person, through `run.abort` from a Client that acts for them\n(ADR 0031).",
+            "type": "string"
+          },
+          {
+            "const": "client",
+            "description": "A Client, through `run.abort`.",
+            "type": "string"
+          },
+          {
+            "const": "program",
+            "description": "The program, such as through `run.stop` (ADR 0102).",
+            "type": "string"
+          },
+          {
+            "const": "browser",
+            "description": "The browser, outside every Client.",
+            "type": "string"
+          }
+        ]
+      },
+      "StoredCertificate": {
+        "description": "A Group member certificate the Lead Daemon signed, as its\n`certificates` row holds it.",
+        "properties": {
+          "expires_at": {
+            "$ref": "#/$defs/PointInTime",
+            "arrived_in": "0.1",
+            "description": "When it stops being valid, in RFC 3339, UTC."
+          },
+          "name": {
+            "arrived_in": "0.1",
+            "description": "The Group member name it names.",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PointInTime"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "When the authority revoked it, in RFC 3339, UTC; none while it is\nvalid."
+          },
+          "serial": {
+            "arrived_in": "0.1",
+            "description": "Its serial number, in lowercase hex.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "serial",
+          "name",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "StoredMember": {
+        "description": "A Group member the Lead Daemon admitted, as its `members` row holds it.",
+        "properties": {
+          "joined_at": {
+            "$ref": "#/$defs/PointInTime",
+            "arrived_in": "0.1",
+            "description": "When it joined, in RFC 3339, UTC."
+          },
+          "name": {
+            "arrived_in": "0.1",
+            "description": "Its Group member name.",
+            "type": "string"
+          },
+          "peer_address": {
+            "arrived_in": "0.1",
+            "description": "The `host:port` of its peer listener.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "peer_address",
+          "joined_at"
+        ],
+        "type": "object"
+      },
+      "StoredReplicatedStore": {
+        "description": "One persisted read-mostly control-state store snapshot, as the\n`replicated_stores` row holds it (ADR 0055).",
+        "properties": {
+          "content": {
+            "arrived_in": "0.1",
+            "description": "The store's serialized text at `version`, or `None` when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "store": {
+            "arrived_in": "0.1",
+            "description": "The registered store name.",
+            "type": "string"
+          },
+          "version": {
+            "arrived_in": "0.1",
+            "description": "The highest version recorded (`>= 1`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "store",
+          "version"
+        ],
+        "type": "object"
+      },
+      "Surface": {
+        "description": "The surface a `hello` comes from (ADR 0024).",
+        "oneOf": [
+          {
+            "const": "sdk_typescript",
+            "description": "The TypeScript SDK.",
+            "type": "string"
+          },
+          {
+            "const": "sdk_python",
+            "description": "The Python SDK.",
+            "type": "string"
+          },
+          {
+            "const": "rust",
+            "description": "A Rust program, through a Product's crate.",
+            "type": "string"
+          },
+          {
+            "const": "cli",
+            "description": "The CLI, as a Client of its own Attached engine or of a Daemon.",
+            "type": "string"
+          },
+          {
+            "const": "mcp",
+            "description": "The MCP server, as a Client of a Daemon.",
+            "type": "string"
+          },
+          {
+            "const": "kennel",
+            "description": "The Kennel, a person surface that observes the Daemon: its Runs\noutlive its Connection, which holds the Daemon neither awake nor\nback from a handover unless its `hello` sets `keep_daemon_alive`\n(ADR 0141).",
+            "type": "string"
+          },
+          {
+            "const": "cloud",
+            "description": "Goodfetch Cloud's gateway, or the Stub gateway, which a Collie engine\ntakes as given to word `not_in_product`'s `fix` (ADRs 0095, 0096).\nIts `hello` names in `client_surface` the surface of the Client it\nrelays, which every other rule of the Connection follows.",
+            "type": "string"
+          },
+          {
+            "const": "browser_host",
+            "description": "A Browser host, which is never a Client and needs no Product\n(ADR 0095).",
+            "type": "string"
+          },
+          {
+            "const": "worker",
+            "description": "A Script sandbox worker.",
+            "type": "string"
+          },
+          {
+            "const": "http_listener",
+            "description": "A plain HTTP client calling the Daemon's HTTP JSON-RPC listener\n(`POST /v1/rpc`, ADR 0027): its Runs outlive the HTTP request, and it\nis never a person surface.",
+            "type": "string"
+          }
+        ]
+      },
+      "Tag": {
+        "description": "An opaque text a Run is tagged with (ADR 0036).",
+        "maxLength": 64,
+        "type": "string"
+      },
+      "Tags": {
+        "description": "A Run's tags, in the order given.",
+        "items": {
+          "$ref": "#/$defs/Tag"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "Verdict": {
+        "description": "Whether a Run's own checks prove what it committed (ADR 0029).",
+        "oneOf": [
+          {
+            "const": "verified",
+            "description": "Every check the Run relies on passed, none was switched off, and no\nEffect is left uncertain.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "A declared Success check failed.",
+            "type": "string"
+          },
+          {
+            "const": "needs_review",
+            "description": "Everything else: a person reviews it.",
+            "type": "string"
+          }
+        ],
+        "open": true
+      },
+      "WireStoredLimit": {
+        "description": "Serializable wire mirror of a stored Usage ledger Limit row.",
+        "properties": {
+          "amount": {
+            "arrived_in": "0.1",
+            "description": "Cap amount per period (or total).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "currency": {
+            "arrived_in": "0.1",
+            "description": "Optional ISO 4217 currency code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "arrived_in": "0.1",
+            "description": "Row primary key in the Lead Daemon's ledger.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "managed_major": {
+            "arrived_in": "0.1",
+            "description": "Optional managed Operator policy major.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "must_understand": {
+            "arrived_in": "0.1",
+            "description": "Whether unknown engines must refuse runs covered by this row.",
+            "type": "boolean"
+          },
+          "period": {
+            "arrived_in": "0.1",
+            "description": "Optional period length wire name (`day`, `week`, `month`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/$defs/LimitScope",
+            "arrived_in": "0.1",
+            "description": "Limit scope."
+          },
+          "set_at": {
+            "arrived_in": "0.1",
+            "description": "RFC 3339 timestamp when set.",
+            "type": "string"
+          },
+          "set_by": {
+            "arrived_in": "0.1",
+            "description": "Who set this row (`person`, `managed_policy`, `client`).",
+            "type": "string"
+          },
+          "time_zone": {
+            "arrived_in": "0.1",
+            "description": "Optional IANA time zone name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usage_kind": {
+            "arrived_in": "0.1",
+            "description": "Usage kind capped by this Limit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "usage_kind",
+          "amount",
+          "must_understand",
+          "set_by",
+          "set_at"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/GroupBackupDocument"
+  },
+  "storage": "json",
+  "version": "0.1"
+}

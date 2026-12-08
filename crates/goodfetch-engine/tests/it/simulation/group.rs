@@ -948,3 +948,210 @@ fn group_partitions_and_restarts_fault_plans() {
         panic!("{failure}");
     }
 }
+
+/// Simulation test of ADR 0055's VM path (issue 246): promotion from a Group
+/// backup, demotion, a membership change gated on previous-membership majority,
+/// and a returning former Lead Daemon fenced off across the membership change,
+/// judged by BOTH `one_lead` AND the Usage ledger Limits invariant, with its
+/// `goodfetch::group` trace checked for `promote`, `demote`, `add_member` and
+/// `fence`.
+///
+/// Covers: story:3-113
+#[test]
+fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_lead_and_limits() {
+    use goodfetch_engine::group::LeadRefusal;
+    use goodfetch_engine::ledger::{Holder, Ledger, SliceSizing};
+    use goodfetch_protocol::run::{LimitScope, LimitSetter, Period, PeriodLength};
+    use goodfetch_protocol::usage::{Limit, REQUESTS};
+    use jiff::Timestamp;
+
+    const LIMIT_AMOUNT: u64 = 20;
+
+    let env = TestEnv::new();
+    let start_ts = Timestamp::try_from(env.start_time()).unwrap();
+    let scope = LimitScope {
+        kind: "daemon".to_owned(),
+        id: "0.4".to_owned(),
+    };
+
+    let ledger_a = Ledger::at(env.folder().join("lead-a-usage.sqlite"), None);
+    ledger_a
+        .add_limit(
+            &Limit {
+                scope: scope.clone(),
+                usage_kind: REQUESTS.to_owned(),
+                currency: None,
+                period: Some(Period {
+                    every: PeriodLength::Day,
+                    time_zone: "UTC".to_owned(),
+                }),
+                amount: LIMIT_AMOUNT,
+                must_understand: true,
+                set_by: LimitSetter::Person,
+            },
+            start_ts,
+        )
+        .unwrap();
+
+    let stored = ledger_a
+        .non_redirect_limits()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let subscriber =
+        tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+
+    let mut obs = ObservationLog::<Seen>::new();
+    let mut completed_charges = 0_u64;
+
+    let ledger_b = Ledger::at(env.folder().join("lead-b-usage.sqlite"), None);
+    let ledger_a_clone = ledger_a.clone();
+    let ledger_b_clone = ledger_b.clone();
+    let run_folder_a = env.folder().join("run-a");
+    let run_folder_b = env.folder().join("run-b");
+
+    tracing::subscriber::with_default(subscriber, || {
+        // 1. Epoch 1: member-a leads `{member-a, member-b, member-c}` and grants
+        //    a slice of 8 requests before being backed up and demoted.
+        let mut epochs_a = LeadEpochs::for_member("member-a", LeadEpoch::new(1));
+        let mut epochs_b = LeadEpochs::for_member("member-b", LeadEpoch::new(1));
+        let mut epochs_c = LeadEpochs::for_member("member-c", LeadEpoch::new(1));
+        let mut lead_a = Leadership::starting("member-a", LeadEpoch::new(1), all_member_names());
+        assert_eq!(
+            lead_a.record_peer_exchange("member-b", LeadEpoch::new(1)),
+            ExchangeOutcome::Confirmed
+        );
+        obs.push(Record::new("member-a", Operation::Lead { epoch: 1 }).at(10));
+
+        let taken_1 = ledger_a_clone
+            .take_slice_direct(
+                &stored,
+                &Holder {
+                    run_id: "run-a".to_owned(),
+                    epoch: 1,
+                    folder: run_folder_a,
+                },
+                start_ts,
+                SliceSizing {
+                    minimum: 8,
+                    share: 1,
+                },
+                8,
+            )
+            .unwrap();
+        let granted_1 = taken_1.unwrap().size;
+        assert!(granted_1 <= LIMIT_AMOUNT);
+        completed_charges += granted_1;
+
+        // Take a consistent Group backup snapshot of the Usage ledger.
+        let backup_ledger = ledger_a_clone.snapshot_for_backup().unwrap();
+
+        // 2. Operator demotes member-a (`group demote`), and promotes member-b
+        //    from the Group backup at epoch 2 (`group promote --from-backup`).
+        assert!(lead_a.demote());
+        let mut lead_b = Leadership::promoted("member-b", LeadEpoch::new(2), all_member_names());
+        epochs_b.admit(LeadEpoch::new(2)).unwrap();
+        ledger_b_clone.restore_from_backup(&backup_ledger).unwrap();
+
+        // 3. Before a majority of previous members `{member-a, member-b, member-c}`
+        //    records epoch 2, member-b cannot change membership even if hand-confirmed.
+        lead_b.confirm_by_operator().unwrap();
+        assert!(matches!(
+            lead_b.can_change_membership(),
+            Err(LeadRefusal::MembershipBlocked { .. })
+        ));
+
+        // 4. member-c receives epoch 2 and acknowledges: now 2/3 of previous
+        //    membership has recorded epoch 2, unblocking membership changes!
+        epochs_c.admit(LeadEpoch::new(2)).unwrap();
+        lead_b.record_peer_exchange("member-c", LeadEpoch::new(2));
+        assert_eq!(lead_b.can_change_membership().unwrap(), LeadEpoch::new(2));
+        lead_b.on_member_added("member-d".to_owned());
+        obs.push(Record::new("member-b", Operation::Lead { epoch: 2 }).at(50));
+
+        // 5. Promoted member-b grants remaining capacity without exceeding LIMIT_AMOUNT.
+        let remaining = LIMIT_AMOUNT - granted_1;
+        let taken_2 = ledger_b_clone
+            .take_slice_direct(
+                &stored,
+                &Holder {
+                    run_id: "run-b".to_owned(),
+                    epoch: 1,
+                    folder: run_folder_b,
+                },
+                start_ts,
+                SliceSizing {
+                    minimum: remaining,
+                    share: 1,
+                },
+                remaining,
+            )
+            .unwrap();
+        if let Some(s) = taken_2 {
+            completed_charges += s.size;
+        }
+        // Further request past LIMIT_AMOUNT is refused (Limit invariant!).
+        let over = ledger_b_clone
+            .take_slice_direct(
+                &stored,
+                &Holder {
+                    run_id: "run-over".to_owned(),
+                    epoch: 1,
+                    folder: env.folder().join("run-over"),
+                },
+                start_ts,
+                SliceSizing {
+                    minimum: 1,
+                    share: 1,
+                },
+                1,
+            )
+            .unwrap();
+        assert!(over.is_none(), "promoted Lead Daemon must not exceed Limit");
+
+        // 6. Returning former Lead Daemon member-a restarts with stale epoch 1
+        //    and contacts member-c (which holds epoch 2): refused and fenced!
+        let mut restarting_a =
+            Leadership::starting("member-a", LeadEpoch::new(1), all_member_names());
+        assert_eq!(
+            epochs_c
+                .admit(LeadEpoch::new(1))
+                .unwrap_err()
+                .highest_lead_epoch,
+            LeadEpoch::new(2),
+            "member-c must refuse stale epoch 1"
+        );
+        epochs_a.admit(LeadEpoch::new(2)).unwrap();
+        assert_eq!(
+            restarting_a.record_peer_exchange("member-c", LeadEpoch::new(2)),
+            ExchangeOutcome::Fenced(LeadEpoch::new(2))
+        );
+        assert!(restarting_a.can_act().is_err());
+    });
+
+    // Judge both `one_lead` and Limits invariants!
+    assert_eq!(one_lead(&obs), Ok(()));
+    assert!(
+        completed_charges <= LIMIT_AMOUNT,
+        "total completed charges {completed_charges} exceeded Limit {LIMIT_AMOUNT}"
+    );
+
+    let trace = String::from_utf8(captured.written()).unwrap();
+    for expected in ["promote", "demote", "add_member", "fence", "refuse_stale"] {
+        assert!(
+            trace.contains(&format!("\"transition\":\"{expected}\"")),
+            "expected `{expected}` transition in trace:\n{trace}"
+        );
+    }
+    if let Some(folder) = model_traces() {
+        keep(
+            &folder.join(MODEL),
+            &format!("{SCENARIO}-vm-promotion-seed-{}.ndjson", env.seed()),
+            &trace,
+        );
+    }
+}

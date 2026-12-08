@@ -48,6 +48,26 @@ SDKS_PYTHON = REPO_ROOT / "sdks" / "python"
 BUILD_DEADLINE_SECONDS = 120.0
 """How long building one wheel offline may take."""
 
+_HOST_OS_ENV_VARS = (
+    "SystemRoot",
+    "SYSTEMROOT",
+    "ComSpec",
+    "PATHEXT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+)
+
+
+def _attached_env_lines(goodfetch_home: Path) -> list[str]:
+    """Script lines building an attached-engine env with host OS vars preserved."""
+    allowed = sorted({name.lower() for name in _HOST_OS_ENV_VARS})
+    return [
+        f"_allowed_os_vars = set({allowed!r})",
+        "env = {k: v for k, v in os.environ.items() if k.lower() in _allowed_os_vars}",
+        f"env['GOODFETCH_HOME'] = {str(goodfetch_home)!r}",
+    ]
+
 
 def _sha256_record(data: bytes) -> str:
     digest = (
@@ -322,7 +342,7 @@ def test_foxhound_wheel_installs_into_fresh_env_and_runs_executable(
     suffix = ".exe" if sys.platform == "win32" else ""
     probe_script = "\n".join(
         [
-            "import asyncio, json, pathlib, subprocess",
+            "import asyncio, json, os, pathlib, subprocess",
             "import goodfetch_collie_client, goodfetch_foxhound",
             "from goodfetch_foxhound import AsyncFoxhound, Foxhound",
             f"venv_root = pathlib.Path({str(environment.folder / 'venv')!r}).resolve()",
@@ -336,7 +356,7 @@ def test_foxhound_wheel_installs_into_fresh_env_and_runs_executable(
             ")",
             "assert ver.returncode == 0, ver.stderr",
             "assert ver.stdout.startswith('goodfetch-foxhound '), ver.stdout",
-            f"env = {{'GOODFETCH_HOME': {str(goodfetch_home)!r}}}",
+            *_attached_env_lines(goodfetch_home),
             "with Foxhound.connect(engine='attached', env=env) as foxhound:",
             "    sync_product = foxhound.engine.product",
             "    explained = foxhound.explain_settings()",
@@ -387,7 +407,7 @@ def test_both_products_wheels_install_into_one_env_and_run_both_executables(
     suffix = ".exe" if sys.platform == "win32" else ""
     probe_script = "\n".join(
         [
-            "import json, pathlib, subprocess",
+            "import json, os, pathlib, subprocess",
             "import goodfetch_collie, goodfetch_foxhound",
             "from goodfetch_collie import Collie",
             "from goodfetch_foxhound import Foxhound",
@@ -413,7 +433,7 @@ def test_both_products_wheels_install_into_one_env_and_run_both_executables(
             ")",
             "assert collie_ver.returncode == 0, collie_ver.stderr",
             "assert foxhound_ver.returncode == 0, foxhound_ver.stderr",
-            f"env = {{'GOODFETCH_HOME': {str(goodfetch_home)!r}}}",
+            *_attached_env_lines(goodfetch_home),
             "with Collie.connect(engine='attached', env=env) as collie:",
             "    collie_product = str(collie.engine.product)",
             "with Foxhound.connect(engine='attached', env=env) as foxhound:",

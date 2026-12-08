@@ -52,6 +52,29 @@ const PLATFORMS = [
 const MANAGERS: readonly PackageManager[] =
   process.env["GOODFETCH_TEST_SUITE"] === "release" ? PACKAGE_MANAGERS : ["npm"];
 
+const HOST_OS_ENV_VARS = [
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "PATHEXT",
+  "WINDIR",
+  "TEMP",
+  "TMP",
+] as const;
+
+function attachedEnvLines(): readonly string[] {
+  const allowed = JSON.stringify([...new Set(HOST_OS_ENV_VARS.map((name) => name.toLowerCase()))]);
+  return [
+    `const allowedOsVars = new Set(${allowed});`,
+    "const env = { GOODFETCH_HOME: home };",
+    "for (const [key, value] of Object.entries(process.env)) {",
+    "  if (value !== undefined && allowedOsVars.has(key.toLowerCase())) {",
+    "    env[key] = value;",
+    "  }",
+    "}",
+  ];
+}
+
 interface CompiledPackages {
   readonly collieClientDist: string;
   readonly collieDist: string;
@@ -415,9 +438,10 @@ const test = base
         'import { strict as assert } from "node:assert";',
         'import { Foxhound } from "@goodfetch/foxhound";',
         "const [home] = process.argv.slice(2);",
+        ...attachedEnvLines(),
         "const foxhound = await Foxhound.connect({",
         '  engine: "attached",',
-        "  env: { GOODFETCH_HOME: home },",
+        "  env,",
         "});",
         "try {",
         "  const explained = await foxhound.explainSettings();",
@@ -443,7 +467,7 @@ const test = base
         'import { Collie } from "@goodfetch/collie";',
         'import { Foxhound } from "@goodfetch/foxhound";',
         "const [home] = process.argv.slice(2);",
-        "const env = { GOODFETCH_HOME: home };",
+        ...attachedEnvLines(),
         'const collie = await Collie.connect({ engine: "attached", env });',
         "let collieProduct;",
         "try {",

@@ -192,12 +192,16 @@ fn stage_publishable_foxhound(
         toml::Value::Array(vec![toml::Value::String("goodfetch-foxhound".to_owned())]),
     );
     workspace.remove("exclude");
-    if let Some(pkg) = workspace
+    let workspace_package = workspace
         .get_mut("package")
         .and_then(toml::Value::as_table_mut)
-    {
-        pkg.insert("publish".to_owned(), toml::Value::Boolean(true));
-    }
+        .expect("root Cargo.toml has [workspace.package]");
+    workspace_package.insert("publish".to_owned(), toml::Value::Boolean(true));
+    let workspace_version = workspace_package
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .expect("root Cargo.toml has [workspace.package].version")
+        .to_owned();
 
     let mut patches = BTreeMap::new();
     if let Some(deps) = workspace
@@ -221,14 +225,11 @@ fn stage_publishable_foxhound(
                 );
                 if !table.contains_key("version") {
                     let version = if name == "goodfetch-collie" || name == "goodfetch-foxhound" {
-                        "=0.0.0"
+                        format!("={workspace_version}")
                     } else {
-                        "0.0.0"
+                        workspace_version.clone()
                     };
-                    table.insert(
-                        "version".to_owned(),
-                        toml::Value::String(version.to_owned()),
-                    );
+                    table.insert("version".to_owned(), toml::Value::String(version));
                 }
             }
         }

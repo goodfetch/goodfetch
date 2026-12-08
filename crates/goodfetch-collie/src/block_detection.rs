@@ -79,7 +79,7 @@ impl BlockClassifier for Detector {
     }
 
     fn classify_self_reloaded(&self, response: &PageResponse, party: Party) -> Option<Block> {
-        if party == Party::Proxy {
+        if party == Party::Proxy || response.status < 400 {
             return None;
         }
         RULES

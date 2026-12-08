@@ -119,6 +119,128 @@ pub(super) const RULES: &[Rule] = &[
         markers: &[],
         unless: &[],
     },
+    // AWS WAF marks an active JavaScript challenge with HTTP 202 and
+    // `x-amzn-waf-action: challenge`.
+    Rule {
+        name: "aws_waf_challenge",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[202],
+        headers: &[&[HeaderMarker {
+            name: "x-amzn-waf-action",
+            value: "challenge",
+        }]],
+        markers: &[],
+        unless: &[],
+    },
+    // Akamai Bot Manager cryptographic checkpoints answer HTTP 428
+    // Precondition Required with checkpoint challenge markers.
+    Rule {
+        name: "akamai_checkpoint",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[428],
+        headers: &[],
+        markers: &[&[
+            "sec_cpt",
+            "sec-cpt",
+            "sec-if-cpt-container",
+            "/_sec/cp_challenge",
+        ]],
+        unless: &[],
+    },
+    // Kasada and Vercel BotID serve HTTP 429 challenge responses carrying
+    // challenge headers; ordered before generic `too_many_requests`.
+    Rule {
+        name: "kasada_challenge",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[429],
+        headers: &[&[
+            HeaderMarker {
+                name: "x-kpsdk-ct",
+                value: "",
+            },
+            HeaderMarker {
+                name: "x-kpsdk-cd",
+                value: "",
+            },
+            HeaderMarker {
+                name: "x-vercel-mitigated",
+                value: "challenge",
+            },
+        ]],
+        markers: &[],
+        unless: &[],
+    },
+    // Kasada and Vercel BotID HTTP 429 challenge responses carrying the
+    // challenge script path without challenge headers; ordered before
+    // generic `too_many_requests`.
+    Rule {
+        name: "kasada_challenge_page",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[429],
+        headers: &[],
+        markers: &[&[
+            "149e9513-01fa-4fb0-aad4-566afd725d1b",
+            "/2d206a39-8ed7-437e-a3be-862e0f06eea3/ips.js",
+            "/_vercel/security/request-challenge",
+        ]],
+        unless: &[],
+    },
+    // Anubis Proof-of-Work interstitials serve both the Anubis challenge
+    // asset path and Proof-of-Work challenge text.
+    Rule {
+        name: "anubis_challenge",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[200, 403, 503],
+        headers: &[],
+        markers: &[
+            &["/.within.website/x/cmd/anubis/", "anubis_challenge"],
+            &[
+                "making sure you're not a bot",
+                "making sure you&#39;re not a bot",
+                "proof-of-work",
+                "proof of work",
+            ],
+        ],
+        unless: &[],
+    },
+    // DDoS-Guard service-page challenges on HTTP 403 or 503.
+    Rule {
+        name: "ddos_guard_challenge",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[403, 503],
+        headers: &[],
+        markers: &[
+            &["ddos-guard"],
+            &[
+                "check.ddos-guard.net",
+                "checking your browser before accessing",
+                "/.well-known/ddos-guard/check",
+            ],
+        ],
+        unless: &[],
+    },
+    // Fastly client challenges carry explicit client-challenge evidence,
+    // never generic Varnish or Fastly CDN headers.
+    Rule {
+        name: "fastly_challenge",
+        cause: BlockCause::Challenge,
+        source: GOODFETCH,
+        statuses: &[403, 429, 503],
+        headers: &[],
+        markers: &[&[
+            "fastly-client-challenge",
+            "fastly client challenge",
+            "/.well-known/fastly/challenge",
+            "fastly_challenge",
+        ]],
+        unless: &[],
+    },
     // A vendor-neutral interstitial challenge: a refusal whose page says it
     // checks the browser and needs JavaScript to let it through. A vendor's
     // script on an ordinary page holds neither.
@@ -141,6 +263,44 @@ pub(super) const RULES: &[Rule] = &[
                 "enable javascript",
             ],
         ],
+        unless: &[],
+    },
+    // DataDome active protection refusal marked by `x-datadome: protected`
+    // on HTTP 403.
+    Rule {
+        name: "datadome_captcha",
+        cause: BlockCause::Captcha,
+        source: GOODFETCH,
+        statuses: &[403],
+        headers: &[&[HeaderMarker {
+            name: "x-datadome",
+            value: "protected",
+        }]],
+        markers: &[],
+        unless: &[],
+    },
+    // DataDome active challenge delivery page on HTTP 403.
+    Rule {
+        name: "datadome_captcha_page",
+        cause: BlockCause::Captcha,
+        source: GOODFETCH,
+        statuses: &[403],
+        headers: &[],
+        markers: &[&["datadome"], &["captcha-delivery.com", "dd={\"rt\":\"c\""]],
+        unless: &[],
+    },
+    // AWS WAF CAPTCHA action marked by HTTP 405 and
+    // `x-amzn-waf-action: captcha`.
+    Rule {
+        name: "aws_waf_captcha",
+        cause: BlockCause::Captcha,
+        source: GOODFETCH,
+        statuses: &[405],
+        headers: &[&[HeaderMarker {
+            name: "x-amzn-waf-action",
+            value: "captcha",
+        }]],
+        markers: &[],
         unless: &[],
     },
     // A press-and-hold human check on a refusal (Spider's markers: the
@@ -179,7 +339,7 @@ pub(super) const RULES: &[Rule] = &[
         ],
         unless: &["type=\"password\"", "type='password'", "type=password"],
     },
-    // The three firewall refusals below (Cloudflare's, Imperva's and
+    // The firewall refusals below (Cloudflare's, Imperva's, Akamai's and
     // Sucuri's) are `ip_block`, though a firewall refuses by its rules (the
     // user agent, the path, the country) as well as by address: ADR 0035's
     // closed list has no cause for a refusal by rule, and a firewall's
@@ -203,14 +363,33 @@ pub(super) const RULES: &[Rule] = &[
         ],
         unless: &[],
     },
-    // Imperva's refusal (wafw00f's `incapsula incident id`).
+    // Imperva's refusal (wafw00f's `incapsula incident id`), served with
+    // HTTP 403 or as a HTTP 200 soft-refusal page.
     Rule {
         name: "incapsula_block",
         cause: BlockCause::IpBlock,
         source: WAFW00F,
-        statuses: &[403],
+        statuses: &[200, 403],
         headers: &[],
         markers: &[&["request unsuccessful"], &["incapsula incident id"]],
+        unless: &[],
+    },
+    // Akamai's HTTP 403 refusal page carrying "Access Denied" alongside
+    // EdgeSuite or Akamai reference markers.
+    Rule {
+        name: "akamai_block",
+        cause: BlockCause::IpBlock,
+        source: GOODFETCH,
+        statuses: &[403],
+        headers: &[],
+        markers: &[
+            &["access denied"],
+            &[
+                "errors.edgesuite.net",
+                "edgesuite.net",
+                "reference&#32;&#35;",
+            ],
+        ],
         unless: &[],
     },
     // Sucuri's refusal (the template's expressions for its title).
@@ -242,6 +421,40 @@ pub(super) const RULES: &[Rule] = &[
         ]],
         unless: &[],
     },
+    // Queue-it virtual waiting-room redirect (HTTP 302 into `*.queue-it.net`):
+    // admission-control capacity wait classified as `rate_limit`.
+    Rule {
+        name: "queue_it_redirect",
+        cause: BlockCause::RateLimit,
+        source: GOODFETCH,
+        statuses: &[302],
+        headers: &[&[HeaderMarker {
+            name: "location",
+            value: ".queue-it.net",
+        }]],
+        markers: &[],
+        unless: &[],
+    },
+    // Queue-it virtual waiting-room page carrying explicit waiting-room
+    // markers (ordered before generic `too_many_requests`).
+    Rule {
+        name: "queue_it_waiting_room",
+        cause: BlockCause::RateLimit,
+        source: GOODFETCH,
+        statuses: &[200, 429, 503],
+        headers: &[],
+        markers: &[
+            &["queue-it.net", "queue-it"],
+            &[
+                "queue-it-waiting-room",
+                "your number in line",
+                "queue-it-status",
+                "data-queueit-waiting-room",
+                "expected wait time",
+            ],
+        ],
+        unless: &[],
+    },
     // 429 Too Many Requests is the site's statement of a rate limit (RFC
     // 6585), whether or not it says when to come back.
     Rule {
@@ -249,6 +462,16 @@ pub(super) const RULES: &[Rule] = &[
         cause: BlockCause::RateLimit,
         source: GOODFETCH,
         statuses: &[429],
+        headers: &[],
+        markers: &[],
+        unless: &[],
+    },
+    // 402 Payment Required is the site's demand for payment (ADR 0045).
+    Rule {
+        name: "payment_required",
+        cause: BlockCause::PaymentRequired,
+        source: GOODFETCH,
+        statuses: &[402],
         headers: &[],
         markers: &[],
         unless: &[],

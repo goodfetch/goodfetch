@@ -23,7 +23,7 @@ struct Page {
 }
 
 /// The corpus, in the index's order.
-const PAGES: [Page; 13] = [
+const PAGES: &[Page] = &[
     Page {
         path: "/corpus/interstitial",
         cause: "challenge",
@@ -114,6 +114,116 @@ const PAGES: [Page; 13] = [
         status: StatusCode::OK,
         headers: &[],
         body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>A walk by the river</title></head>\n<body>\n<main>\n<h1>A walk by the river</h1>\n<p>An ordinary article, with nothing between the reader and the text.</p>\n</main>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/incapsula-soft-block",
+        cause: "ip_block",
+        status: StatusCode::OK,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Request unsuccessful</title></head>\n<body>\n<p>Request unsuccessful. Incapsula incident ID: 000000000000000000-0000000000000001</p>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/datadome-captcha",
+        cause: "captcha",
+        status: StatusCode::FORBIDDEN,
+        headers: &[("x-datadome", "protected")],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>DataDome</title></head>\n<body>\n<iframe src=\"https://geo.captcha-delivery.com/captcha/?initialCid=0000\"></iframe>\n<script>var dd = {\"rt\": \"c\"};</script>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/datadome-captcha-page",
+        cause: "captcha",
+        status: StatusCode::FORBIDDEN,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>DataDome</title></head>\n<body>\n<iframe src=\"https://geo.captcha-delivery.com/captcha/?initialCid=0001\"></iframe>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/aws-waf-challenge",
+        cause: "challenge",
+        status: StatusCode::ACCEPTED,
+        headers: &[("x-amzn-waf-action", "challenge")],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Checking request</title></head>\n<body>\n<script src=\"https://example.edge.sdk.awswaf.com/challenge.js\"></script>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/aws-waf-captcha",
+        cause: "captcha",
+        status: StatusCode::METHOD_NOT_ALLOWED,
+        headers: &[("x-amzn-waf-action", "captcha")],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Human Verification</title></head>\n<body>\n<div id=\"captcha-container\"></div>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/akamai-checkpoint",
+        cause: "challenge",
+        status: StatusCode::PRECONDITION_REQUIRED,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Challenge Validation</title></head>\n<body>\n<div id=\"sec-if-cpt-container\"><script src=\"/_sec/cp_challenge/sec-cpt.js\"></script></div>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/akamai-block",
+        cause: "ip_block",
+        status: StatusCode::FORBIDDEN,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Access Denied</title></head>\n<body>\n<h1>Access Denied</h1>\n<p>You don't have permission to access this page on this server. Reference&#32;&#35;18.00000000.0000000000.0000000</p>\n<p>https://errors.edgesuite.net/18.00000000</p>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/kasada-challenge",
+        cause: "challenge",
+        status: StatusCode::TOO_MANY_REQUESTS,
+        headers: &[("x-kpsdk-ct", "0000000000000000")],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"></head>\n<body></body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/kasada-challenge-page",
+        cause: "challenge",
+        status: StatusCode::TOO_MANY_REQUESTS,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><script src=\"/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/ips.js?x-id=0\"></script></head>\n<body></body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/anubis-challenge",
+        cause: "challenge",
+        status: StatusCode::OK,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Making sure you're not a bot!</title><script src=\"/.within.website/x/cmd/anubis/static/js/main.mjs\"></script></head>\n<body>\n<h1>Making sure you're not a bot!</h1>\n<p>Solving proof-of-work challenge...</p>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/ddos-guard-challenge",
+        cause: "challenge",
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>DDoS-Guard</title></head>\n<body>\n<h1>Checking your browser before accessing the site</h1>\n<script src=\"https://check.ddos-guard.net/check.js\"></script>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/fastly-challenge",
+        cause: "challenge",
+        status: StatusCode::FORBIDDEN,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Fastly Client Challenge</title></head>\n<body>\n<main id=\"fastly-client-challenge\"><p>Please wait while we verify your request.</p></main>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/queue-it-redirect",
+        cause: "rate_limit",
+        status: StatusCode::FOUND,
+        headers: &[("location", "https://shop.queue-it.net/?c=shop&e=release")],
+        body: "",
+    },
+    Page {
+        path: "/corpus/queue-it-wait",
+        cause: "rate_limit",
+        status: StatusCode::OK,
+        headers: &[],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Queue-it Waiting Room</title></head>\n<body>\n<div id=\"queue-it-waiting-room\" data-queueit-waiting-room=\"true\"><p>Your number in line: 420</p></div>\n</body>\n</html>\n",
+    },
+    Page {
+        path: "/corpus/passive-vendors",
+        cause: "none",
+        status: StatusCode::OK,
+        headers: &[
+            ("x-datadome", "protected"),
+            ("x-kpsdk-ct", "0000"),
+            ("x-served-by", "cache-cdg20742-CDG"),
+            ("via", "1.1 varnish"),
+        ],
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Product catalog</title><script src=\"https://js.datadome.co/tags.js\" async></script><script src=\"https://static.queue-it.net/script/queueclient.min.js\" async></script></head>\n<body>\n<main>\n<h1>Product catalog</h1>\n<p>Passive vendor tags on an ordinary 200 OK page are no block.</p>\n</main>\n</body>\n</html>\n",
     },
 ];
 

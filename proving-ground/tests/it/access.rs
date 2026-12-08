@@ -429,6 +429,21 @@ fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success() {
 #[case::vendor_script("/corpus/vendor-script", 200)]
 #[case::not_found("/corpus/not-found", 404)]
 #[case::article("/corpus/article", 200)]
+#[case::incapsula_soft_block("/corpus/incapsula-soft-block", 200)]
+#[case::datadome_captcha("/corpus/datadome-captcha", 403)]
+#[case::datadome_captcha_page("/corpus/datadome-captcha-page", 403)]
+#[case::aws_waf_challenge("/corpus/aws-waf-challenge", 202)]
+#[case::aws_waf_captcha("/corpus/aws-waf-captcha", 405)]
+#[case::akamai_checkpoint("/corpus/akamai-checkpoint", 428)]
+#[case::akamai_block("/corpus/akamai-block", 403)]
+#[case::kasada_challenge("/corpus/kasada-challenge", 429)]
+#[case::kasada_challenge_page("/corpus/kasada-challenge-page", 429)]
+#[case::anubis_challenge("/corpus/anubis-challenge", 200)]
+#[case::ddos_guard_challenge("/corpus/ddos-guard-challenge", 503)]
+#[case::fastly_challenge("/corpus/fastly-challenge", 403)]
+#[case::queue_it_redirect("/corpus/queue-it-redirect", 302)]
+#[case::queue_it_wait("/corpus/queue-it-wait", 200)]
+#[case::passive_vendors("/corpus/passive-vendors", 200)]
 fn each_corpus_page_answers_as_its_block_would(#[case] path: &str, #[case] status: u16) {
     let proving_ground = ProvingGround::start(SEED);
     let url = start_url(&proving_ground, "access/5");
@@ -454,6 +469,21 @@ fn causes() -> Vec<Value> {
         ("/corpus/vendor-script", "none"),
         ("/corpus/not-found", "none"),
         ("/corpus/article", "none"),
+        ("/corpus/incapsula-soft-block", "ip_block"),
+        ("/corpus/datadome-captcha", "captcha"),
+        ("/corpus/datadome-captcha-page", "captcha"),
+        ("/corpus/aws-waf-challenge", "challenge"),
+        ("/corpus/aws-waf-captcha", "captcha"),
+        ("/corpus/akamai-checkpoint", "challenge"),
+        ("/corpus/akamai-block", "ip_block"),
+        ("/corpus/kasada-challenge", "challenge"),
+        ("/corpus/kasada-challenge-page", "challenge"),
+        ("/corpus/anubis-challenge", "challenge"),
+        ("/corpus/ddos-guard-challenge", "challenge"),
+        ("/corpus/fastly-challenge", "challenge"),
+        ("/corpus/queue-it-redirect", "rate_limit"),
+        ("/corpus/queue-it-wait", "rate_limit"),
+        ("/corpus/passive-vendors", "none"),
     ]
     .into_iter()
     .map(|(id, cause)| json!({ "id": id, "cause": cause }))

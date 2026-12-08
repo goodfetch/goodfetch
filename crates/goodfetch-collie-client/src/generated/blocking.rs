@@ -2470,4 +2470,19 @@ pub mod events {
             data
         }
     }
+
+    impl PageEvent for crate::events::FileChooser {
+        type BlockingData = ::goodfetch_protocol::page::files::PageFileChooser;
+    }
+
+    impl sealed::PageEvent for crate::events::FileChooser {
+        type BlockingBuilt = ::goodfetch_protocol::page::files::PageFileChooser;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::files::PageFileChooser,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::files::PageFileChooser {
+            data
+        }
+    }
 }

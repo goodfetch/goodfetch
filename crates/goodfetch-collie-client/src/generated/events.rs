@@ -450,3 +450,30 @@ impl sealed::PageEvent for Popup {
         host.listen("page.on", params, Self::NAME)
     }
 }
+
+/// The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileChooser;
+
+impl PageEvent for FileChooser {
+    type Data = ::goodfetch_protocol::page::files::PageFileChooser;
+}
+
+impl sealed::PageEvent for FileChooser {
+    const EVENT: ::goodfetch_protocol::page::events::PageEventName =
+        ::goodfetch_protocol::page::events::PageEventName::FileChooser;
+    const NAME: &'static str = "page.file_chooser";
+
+    fn warn() {
+        crate::markers::warn("page.file_chooser", true, None);
+    }
+
+    type Built = ::goodfetch_protocol::page::files::PageFileChooser;
+
+    fn listen(
+        host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
+        params: ::goodfetch_protocol::page::events::PageOnParams,
+    ) -> crate::EventStream<::goodfetch_protocol::page::files::PageFileChooser> {
+        host.listen("page.on", params, Self::NAME)
+    }
+}

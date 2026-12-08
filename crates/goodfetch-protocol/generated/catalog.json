@@ -3141,6 +3141,18 @@
       "arrived_in": "0.1",
       "class": "lossless",
       "deprecated": null,
+      "description": "The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).",
+      "name": "page.file_chooser",
+      "payload": {
+        "$ref": "#/$defs/PageFileChooser"
+      },
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "class": "lossless",
+      "deprecated": null,
       "description": "The document of the page's main frame fired `load`. Sent on each `page.on` call that listens to `load`.",
       "name": "page.load",
       "payload": {
@@ -5223,6 +5235,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Sets the files on the `<input type=\"file\">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "file_chooser.set_files",
+      "params": {
+        "$ref": "#/$defs/FileChooserSetFilesParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
@@ -6661,7 +6692,8 @@
         "page.download",
         "page.crash",
         "page.close",
-        "page.popup"
+        "page.popup",
+        "page.file_chooser"
       ],
       "kind": "event",
       "name": "page.on",
@@ -7823,6 +7855,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/RunTraceResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.",
+      "events": [],
+      "kind": "sequence",
+      "name": "run.upload_file",
+      "params": {
+        "$ref": "#/$defs/RunUploadFileParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/UploadedFile"
       },
       "stability": "experimental"
     },

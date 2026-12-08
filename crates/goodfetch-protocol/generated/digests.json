@@ -1,12 +1,12 @@
 {
   "chromium/launch-args.json": {
-    "input": "2ad8d233a77dafdae570d46e6b4b8438fc18b98a1d2616bf27401c2125f72ae1",
+    "input": "cb7c2e514b616f5d973d8e5e7a7a2f251a7a077a18d7d5a9c5ac630cf91b3c75",
     "output": "287c1c3d65bf318647257a7693750aa77c9fc779c58fe2dbc3283fc73c8688a1",
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {
-    "input": "6a7f4e357b89f2a701feb646321260134ef0e0231d6aa097f4426c1b50066cb3",
-    "output": "91c1fcf2d9d2dba68be27cd6919b9848f67283d025ccfbaee6d1560472ebb10c",
+    "input": "6b33c7071bc8c0e4bab1fe603d3f597ec225d9968f09d90b3e205c2ed8b8220d",
+    "output": "e7a61849a2cb4ebd1566679a74aac67937ffb8b946b9d59b9fe5dfa7c2eded93",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
@@ -21,8 +21,8 @@
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "62333774abfced2ab6e82f1e08a6a185e7358521471b3268c8ab094c995d27a2",
-    "output": "a12587e4c5412fc4a1e0dd2ddb2a2c49c2ccb3f877407c20beacdc54b2605884",
+    "input": "f64f8f13634dc48a0df8b55e02a3a09ff6a47c47267ff32c2c53c597a6475400",
+    "output": "49fdf6d54d5a6e1f16eff7eb4ce4a1b4f393124a6cbf15f66b53a55a9eec0b67",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }

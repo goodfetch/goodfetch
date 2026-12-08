@@ -120,9 +120,76 @@ pub(crate) struct RequestPart {
     /// (ADRs 0006, 0146; ticket #747). Reset when a pooled page is handed to a
     /// new request and dropped when the page closes.
     pub(crate) recovery: PageRecovery,
+    /// Per-page Challenge ladder gate: while the ladder runs on a page, other
+    /// page calls wait for it to finish (ADR 0092; spec #599, ticket #1058).
+    pub(crate) challenge: PageChallenge,
     /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the
     /// page call to raise (ADR 0052; ticket #757).
     pub(crate) wall_ask: crate::wall_state::WallAskSlot,
+}
+
+/// Per-page Challenge ladder active gate (ADR 0092; spec #599, ticket #1058).
+#[derive(Clone)]
+pub(crate) struct PageChallenge {
+    active: Arc<watch::Sender<bool>>,
+}
+
+impl Default for PageChallenge {
+    fn default() -> Self {
+        Self {
+            active: Arc::new(watch::Sender::new(false)),
+        }
+    }
+}
+
+/// RAII guard clearing [`PageChallenge::active`] when the Challenge ladder exits.
+pub(crate) struct InChallengeGuard {
+    active: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for InChallengeGuard {
+    fn drop(&mut self) {
+        self.active.send_replace(false);
+    }
+}
+
+impl PageChallenge {
+    /// Whether a Challenge ladder is currently running on this page.
+    pub(crate) fn is_active(&self) -> bool {
+        *self.active.borrow()
+    }
+
+    /// Enters the Challenge ladder if not already active on this page.
+    pub(crate) fn enter(&self) -> Option<InChallengeGuard> {
+        let mut entered = false;
+        self.active.send_if_modified(|active| {
+            if *active {
+                false
+            } else {
+                *active = true;
+                entered = true;
+                true
+            }
+        });
+        entered.then(|| InChallengeGuard {
+            active: Arc::clone(&self.active),
+        })
+    }
+
+    /// Waits until no Challenge ladder is running on this page.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting with no side effects.
+    pub(crate) async fn wait_until_idle(&self) {
+        let mut active = self.active.subscribe();
+        let _ = active.wait_for(|running| !*running).await;
+    }
+
+    /// Resets the gate when a pooled page is handed to a new request.
+    pub(crate) fn reset(&self) {
+        self.active.send_replace(false);
+    }
 }
 
 /// Per-page lost-login recovery attempt count and re-entrancy lock, owned by
@@ -197,6 +264,7 @@ impl RequestPart {
         self.init_scripts.replace_request();
         self.interception.replace_request();
         self.recovery.reset();
+        self.challenge.reset();
         self.wall_ask.clear();
     }
 }
@@ -320,6 +388,11 @@ impl PageOwner {
     /// Its Page's lost-login recovery attempt state.
     pub(crate) fn recovery(&self) -> &PageRecovery {
         &self.parts.request.recovery
+    }
+
+    /// Its Page's Challenge ladder active gate.
+    pub(crate) fn challenge(&self) -> &PageChallenge {
+        &self.parts.request.challenge
     }
 
     /// Its Page's consent walls.

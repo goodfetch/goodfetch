@@ -40,6 +40,11 @@ pub enum Refusal {
     /// The page or Session the command named is gone: closed, or its
     /// renderer crashed.
     TargetGone,
+    /// The page is transitioning between documents during a navigation and has
+    /// no active top-level document yet ("Not attached to an active page"):
+    /// the target is alive, so the caller waits for the navigation to finish
+    /// and retries or fails as `navigation_interrupted`, never `page_crashed`.
+    PageNotActive,
     /// The URL is not one the browser can navigate to.
     InvalidUrl,
     /// The execution context or remote-object handle the command named is
@@ -108,7 +113,7 @@ const REFUSALS: [(&str, Refusal); 10] = [
     ("Target closed", Refusal::TargetGone),
     ("Session with given id not found", Refusal::TargetGone),
     ("No target with given id found", Refusal::TargetGone),
-    ("Not attached to an active page", Refusal::TargetGone),
+    ("Not attached to an active page", Refusal::PageNotActive),
     ("Cannot navigate to invalid URL", Refusal::InvalidUrl),
     (
         "Cannot find context with specified id",

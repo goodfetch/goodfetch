@@ -323,6 +323,10 @@ name = "launch.stealth"
 id = "every-frame-and-worker-of-a-page-shows-its-sessions-identity"
 covers = ["story:8-1", "story:8-13", "setting:browser.access_mode", "setting:stealth.fingerprint_method", "operation:run.new_page", "operation:page.goto"]
 
+[[capability.case]]
+id = "a-lent-page-keeps-its-identity-after-a-library-detaches"
+covers = ["story:8-101", "setting:browser.access_mode", "setting:stealth.fingerprint_method", "setting:stealth.allow_runtime", "operation:run.new_page", "operation:page.goto", "operation:page.lend", "operation:cdp_endpoint.close"]
+
 [[capability]]
 name = "locators.guard"
 

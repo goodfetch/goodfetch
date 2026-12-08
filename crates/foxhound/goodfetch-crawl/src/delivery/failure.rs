@@ -20,7 +20,9 @@ use goodfetch_protocol::foxhound::crawl::{HANDLER_FAILED, RESPONSE_UNAVAILABLE};
 use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
-use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, PAGE_CHECK_FAILED};
+use goodfetch_protocol::page::{
+    BLOCKED, CHALLENGE_UNSOLVED, LOGGED_OUT, NAVIGATION_FAILED, PAGE_CHECK_FAILED,
+};
 use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use serde_json::{Map, Value};
@@ -73,6 +75,9 @@ pub(crate) enum Why {
     /// The page failed its Page check; `noindex` holds the page's URL
     /// and status when it was marked `noindex`, a decoy (ADR 0035).
     PageCheckFailed { noindex: Option<(String, u16)> },
+    /// The page was judged a login page and its Session's login was not
+    /// recovered (`logged_out`, ADR 0006): its pool retires the Session.
+    LoggedOut,
     /// The proxy's own failure: it says nothing of the site's domain.
     Proxy,
     /// The handler's own failure (`handler_failed`), retried only as
@@ -230,6 +235,12 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
             .and_then(|cause| serde_json::from_value(cause.clone()).ok())
             .map_or(Why::Other, Why::Blocked);
     }
+    if code == CHALLENGE_UNSOLVED.name {
+        return details
+            .get("block_cause")
+            .and_then(|cause| serde_json::from_value(cause.clone()).ok())
+            .map_or(Why::Other, Why::Blocked);
+    }
     if code == RESPONSE_UNAVAILABLE.name {
         return Why::Unavailable(status());
     }
@@ -264,6 +275,9 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
                 )
             }),
         };
+    }
+    if code == LOGGED_OUT.name {
+        return Why::LoggedOut;
     }
     if code == PROXY_AUTH_FAILED.name || code == PROXY_UNAVAILABLE.name {
         return Why::Proxy;

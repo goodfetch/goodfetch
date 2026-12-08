@@ -312,6 +312,10 @@ pub struct PlacementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub session_source: Option<SessionSource>,
+    /// Session pool sources requested by this run, if any (`session.pool.sources`, ADR 0056).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_sources: Vec<SessionSource>,
     /// Whether the Session source is served by a person's Browser host (which
     /// allows placing the run on any Group member).
     #[serde(default)]

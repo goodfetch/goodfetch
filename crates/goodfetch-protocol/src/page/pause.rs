@@ -203,6 +203,18 @@ pub const APPROVAL_REQUESTED: SharedTypeValue = SharedTypeValue {
     arrived_in: ARRIVED_IN,
 };
 
+/// The "Needs you" kind for a Human pause waiting for a person on a page
+/// (ADRs 0006, 0031, 0092 and 0102; ticket #1067).
+pub const HUMAN_PAUSE_KIND: &str = "human_pause";
+
+/// Shared-type registration for `human_pause` in `needs_you_kind`.
+pub const HUMAN_PAUSE: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::NeedsYouKind,
+    name: HUMAN_PAUSE_KIND,
+    description: "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder).",
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `needs_you.answer_approval` takes: the approval item's ID, whether the
 /// person approves, and an optional note when declining (ADR 0056; #745).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

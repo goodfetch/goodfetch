@@ -449,6 +449,7 @@ impl CertifiedFakeCdp {
             | "Emulation.setUserAgentOverride"
             | "Emulation.setTouchEmulationEnabled"
             | "Emulation.setGeolocationOverride"
+            | "Emulation.setHardwareConcurrencyOverride"
             | "Emulation.setEmulatedMedia"
             | "Emulation.setScriptExecutionDisabled"
             | "Runtime.releaseObject"

@@ -47,6 +47,8 @@ use crate::seeds::{Came, STREAM, next_for_stream, seed, send_seeds, start_keep_a
 use crate::site::Site;
 use crate::{attached, on_the_daemon};
 
+mod package_consumer;
+
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 /// The calendar's months, alike and paging on without end, close as a

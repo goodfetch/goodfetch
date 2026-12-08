@@ -19,6 +19,7 @@ export type { PageSettings, RunSettings, SessionSettings, Settings } from "./gen
 export type { Logger } from "./logger.ts";
 export { SecretPlaceholder, secret, type SecretRequest, type SecretResolver } from "./secrets.ts";
 export type { LocatorFilterOptions, RoleOptions, TextMatch, TextOptions } from "./locator.ts";
+export type { PauseUntilInput } from "./pause.ts";
 export { Run } from "./run.ts";
 export type { Effect, EffectOptions, EffectResult } from "./effect.ts";
 export {
@@ -97,12 +98,15 @@ export type {
   BlockCause,
   BrowserLaunchParams,
   BrowserLaunchResult,
+  CallCancelledDetails,
   CallOptions,
+  CancelledBy,
   CatalogTarget,
   ChallengeSolveParams,
   ChallengeSolveResult,
   CheckpointSaved,
   Claim,
+  ClosedValue,
   CodeReadParams,
   CodeReadResult,
   Completeness,
@@ -115,6 +119,8 @@ export type {
   FormatsRequest,
   FullNotification,
   HookFailedDetails,
+  HumanPauseDeclinedDetails,
+  HumanPauseResult,
   IdentityDeleted,
   IdentityExportParams,
   IdentityExported,
@@ -138,6 +144,8 @@ export type {
   PageRequest,
   PageResponse,
   PageWebSocket,
+  PauseResolvedBy,
+  PauseUntil,
   Product,
   ProxyAcquireParams,
   ProxyAcquireResult,
@@ -169,6 +177,7 @@ export type {
   UncertainEffect,
   UnreadField,
   UnreadReason,
+  UrlMatcher,
   Verdict,
   WebError,
   WebhookInvalidDetails,

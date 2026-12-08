@@ -123,6 +123,10 @@ const RUN_TRACE: &str = "::goodfetch_protocol::run_trace::RunTrace";
 /// The ID of the Run a `Checkpoint` or `RunTrace` belongs to.
 const RUN_ID: &str = "::goodfetch_protocol::run::RunId";
 
+/// The condition that ends a Human pause, which accepts a `&Locator`,
+/// `UrlMatcher`, or URL glob via `Into<PauseUntil>` (ADRs 0092 and 0099).
+const PAUSE_UNTIL: &str = "::goodfetch_protocol::page::pause::PauseUntil";
+
 /// Collie's Rust handles, `handles.rs`, `blocking.rs`, `events.rs` and
 /// `settings.rs` under [`FOLDER`], or nothing when the workspace has no
 /// Rust client.
@@ -710,6 +714,16 @@ fn setter(field: &Field, doc: String) -> Setter {
     } else if ty == "Option<String>" {
         (
             "impl Into<String>".to_owned(),
+            format!("Some({ident}.into())"),
+        )
+    } else if ty == PAUSE_UNTIL {
+        (
+            format!("impl Into<{PAUSE_UNTIL}>"),
+            format!("{ident}.into()"),
+        )
+    } else if ty == format!("Option<{PAUSE_UNTIL}>") {
+        (
+            format!("impl Into<{PAUSE_UNTIL}>"),
             format!("Some({ident}.into())"),
         )
     } else if let Some(inner) = ty

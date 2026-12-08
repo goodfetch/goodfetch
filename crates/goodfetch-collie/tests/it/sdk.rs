@@ -30,6 +30,7 @@ mod fakes;
 #[cfg(unix)]
 mod fork;
 mod handlerless_starts;
+mod human_pause;
 #[cfg(unix)]
 mod interrupt;
 mod key_value_store;

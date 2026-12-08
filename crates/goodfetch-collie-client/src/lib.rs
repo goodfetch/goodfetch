@@ -89,7 +89,12 @@ pub use generated::events;
 pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, WebSocketEvent};
 pub use generated::plugins;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
+pub use goodfetch_protocol::connection::{CallCancelledDetails, CancelledBy, ClosedValue};
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::page::pause::{
+    HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
+};
+pub use goodfetch_protocol::page::route::UrlMatcher;
 pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
 pub use goodfetch_protocol::run::RecordingSaved;
 pub use goodfetch_protocol::run_trace::TraceSaved;

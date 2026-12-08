@@ -728,6 +728,13 @@ const SECRETS_MODULE: &str = "../secrets.ts";
 /// ADR 0085).
 const LOCATOR_MODULE: &str = "../locator.ts";
 
+/// The hand-written module of Collie's client package that lowers a Human
+/// pause `until` input (`Locator`, URL glob, `RegExp`, `UrlMatcher`, or
+/// `PauseUntil`) onto the wire (ADRs 0092 and 0099).
+const PAUSE_MODULE: &str = "../pause.ts";
+pub(super) const PAUSE_UNTIL_INPUT: &str = "PauseUntilInput";
+pub(super) const PAUSE_UNTIL_ON_WIRE: &str = "pauseUntilOnWire";
+
 /// The type parameter of a member typed by the fields its caller declares.
 const FIELDS: &str = "Fields";
 
@@ -795,11 +802,27 @@ fn overloads(
 }
 
 /// One member, a method of the class that holds `host`.
-fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
+fn member(
+    layer: &Layer,
+    member: &Member<'_>,
+    id: &HandleId,
+    composed_locators: bool,
+) -> Result<String> {
     let operation = member.operation;
     let (params, result) = (&operation.params.0, &operation.result.0);
     let typed = member.typed_by.as_ref();
     let settings_type = settings::scope_settings(member)?;
+    let pause_until_params: BTreeSet<String> = if composed_locators {
+        member
+            .parameters
+            .optional
+            .iter()
+            .filter(|name| handles::is_pause_until_param(layer, params, name))
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let signature_of = |overload: Overload<'_>| {
         signature(
             &member.parameters,
@@ -811,6 +834,7 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
             settings_type,
             &member.secret_params,
             &member.handle_params,
+            &pause_until_params,
             overload,
         )
     };
@@ -896,6 +920,7 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
 /// and the `events` registry only when a handle listens, with the types of
 /// a value an event opens only when one does (ADR 0081).
 fn handles_imports(
+    layer: &Layer,
     handles: &[Handle<'_>],
     composed_locators: bool,
     operation_types: &str,
@@ -982,8 +1007,27 @@ fn handles_imports(
     } else {
         String::new()
     };
+    let has_pause_until = composed_locators
+        && handles.iter().any(|handle| {
+            handle
+                .members
+                .iter()
+                .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+                .any(|member| {
+                    member.parameters.optional.iter().any(|name| {
+                        handles::is_pause_until_param(layer, &member.operation.params.0, name)
+                    })
+                })
+        });
+    let pause = if has_pause_until {
+        format!(
+            "import {{ {PAUSE_UNTIL_ON_WIRE}, type {PAUSE_UNTIL_INPUT} }} from \"{PAUSE_MODULE}\";\n"
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}{pause}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -1026,7 +1070,13 @@ fn read_member(read: &handles::Read<'_>, opened: &str) -> String {
 
 /// The classes of `handle`'s sub-objects (ADR 0099), each holding the
 /// host of the `class` it belongs to.
-fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<String> {
+fn sub_object_classes(
+    layer: &Layer,
+    class: &str,
+    host: &str,
+    handle: &Handle<'_>,
+    composed_locators: bool,
+) -> Result<String> {
     let mut text = String::new();
     for sub_object in &handle.sub_objects {
         let sub_class = format!("{class}{}", pascal(sub_object.name));
@@ -1037,7 +1087,7 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
         );
         for held in &sub_object.members {
             text.push('\n');
-            text.push_str(&member(held, &handle.id)?);
+            text.push_str(&member(layer, held, &handle.id, composed_locators)?);
         }
         text.push_str("}\n");
     }
@@ -1049,6 +1099,7 @@ fn builder_members(handle: &Handle<'_>) -> String {
     let mut text = String::new();
     let empty_secrets = std::collections::BTreeMap::new();
     let empty_handles = std::collections::BTreeMap::new();
+    let empty_pause_until = BTreeSet::new();
     for builder in &handle.builders {
         let built = pascal(&builder.builds);
         let (declared, value) = signature(
@@ -1061,6 +1112,7 @@ fn builder_members(handle: &Handle<'_>) -> String {
             None,
             &empty_secrets,
             &empty_handles,
+            &empty_pause_until,
             Overload::Every,
         );
         text.push('\n');
@@ -1090,14 +1142,20 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let operation_types = format!("{}OperationTypes", layer.product.name());
     let events = format!("{}Events", layer.product.name().to_lowercase());
     let composed_locators = handles::has_composed_locators(layer, handles);
-    let mut text = handles_imports(handles, composed_locators, &operation_types, &events)?;
+    let mut text = handles_imports(layer, handles, composed_locators, &operation_types, &events)?;
     for handle in handles {
         let class = pascal(handle.namespace);
         let host = format!(
             "HandleHost<types.{}, {operation_types}>",
             handle.id.type_name
         );
-        text.push_str(&sub_object_classes(&class, &host, handle)?);
+        text.push_str(&sub_object_classes(
+            layer,
+            &class,
+            &host,
+            handle,
+            composed_locators,
+        )?);
         let implements = if handle.closes() {
             " implements AsyncDisposable"
         } else {
@@ -1155,7 +1213,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         text.push_str(&holders::members(handle, &operation_types));
         for held in &handle.members {
             text.push('\n');
-            text.push_str(&member(held, &handle.id)?);
+            text.push_str(&member(layer, held, &handle.id, composed_locators)?);
         }
         if let Some(explain) = handle.explains {
             text.push('\n');

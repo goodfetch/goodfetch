@@ -1,0 +1,237 @@
+{
+  "description": "A Collie Client calls `page.pause` with `reason` and a URL glob `until` (resolved by a person with `waited` duration), with a composed semantic `Locator` `until` (resolved by condition), with a regex `UrlMatcher` `until` (declined with `human_pause_declined` carrying `person` and `note`), with an explicit `timeout` (ended by `timeout.human_pause` with `deadline_exceeded`), and with `timeout: null` (ended by an external browser tab close with `call_cancelled`, `by: \"browser\"`, `closed: \"page\"`, never `human_pause_declined`; ADRs 0080, 0092 and 0113; issue 1313). The `human-pause-and-ending` client conformance case.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_page",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "page_id": "page-1",
+          "session_id": "session-1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "page-1",
+          "reason": "Complete sign-in",
+          "until": {
+            "kind": "url",
+            "url": {
+              "kind": "glob",
+              "pattern": "**/account"
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "resolved_by": "person",
+          "person": "alice",
+          "waited": 5250
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "page-1",
+          "until": {
+            "kind": "visible",
+            "by": {
+              "kind": "role",
+              "role": "heading",
+              "name": "Welcome"
+            },
+            "steps": [
+              {
+                "kind": "first"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "resolved_by": "condition",
+          "waited": 1500
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "page-1",
+          "reason": "Approve transfer",
+          "until": {
+            "kind": "url",
+            "url": {
+              "kind": "regex",
+              "pattern": "/confirm$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "A person declined the Human pause.",
+          "data": {
+            "code": "human_pause_declined",
+            "retryable": false,
+            "operation": "page.pause",
+            "person": "alice",
+            "note": "wrong account"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "page-1",
+          "reason": "Solve challenge",
+          "timeout": 5000
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32005,
+          "message": "The Human pause timed out after 5000 ms (`timeout.human_pause`).",
+          "data": {
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "operation": "page.pause",
+            "limit": {
+              "key": "timeout.human_pause",
+              "value": 5000,
+              "layer": "run",
+              "origin": "argument"
+            },
+            "elapsed": 5000,
+            "waited_for": "answer"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "page-1",
+          "reason": "Sign in in browser window",
+          "timeout": null
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The page was closed in the browser while waiting in a Human pause.",
+          "data": {
+            "code": "call_cancelled",
+            "retryable": false,
+            "operation": "page.pause",
+            "by": "browser",
+            "closed": "page"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

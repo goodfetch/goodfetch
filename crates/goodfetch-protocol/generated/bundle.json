@@ -14391,11 +14391,9 @@
           "description": "Whether the `until` condition or a person's answer ended the pause."
         },
         "waited": {
+          "$ref": "#/$defs/Milliseconds",
           "arrived_in": "0.1",
-          "description": "How long the pause waited, in milliseconds.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "description": "How long the pause waited."
         }
       },
       "required": [
@@ -24457,19 +24455,38 @@
         {
           "description": "A locator on the page becomes visible.",
           "properties": {
+            "by": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorBy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085)."
+            },
             "kind": {
               "const": "visible",
               "type": "string"
             },
             "selector": {
               "arrived_in": "0.1",
-              "description": "The locator's selector.",
+              "description": "The locator's CSS selector or XPath expression; empty when `by` is set.",
               "type": "string"
+            },
+            "steps": {
+              "arrived_in": "0.1",
+              "description": "Ordered composition steps applied after matching the root.",
+              "items": {
+                "$ref": "#/$defs/LocatorStep"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "kind",
-            "selector"
+            "kind"
           ],
           "type": "object"
         },

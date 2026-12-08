@@ -5,6 +5,7 @@
 //! constructor and combinator builds a lazy value without I/O; `all()` queries
 //! `count()` once without waiting and returns `nth(0..n-1)`.
 
+use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{
     AriaRole, Locator as WireLocator, LocatorBy, LocatorQuery, LocatorQueryParams, LocatorRegex,
     LocatorStep, LocatorText,
@@ -250,6 +251,18 @@ impl From<&Locator> for LocatorQuery {
 impl From<Locator> for LocatorQuery {
     fn from(locator: Locator) -> Self {
         locator.id().query()
+    }
+}
+
+impl From<&Locator> for PauseUntil {
+    fn from(locator: &Locator) -> Self {
+        Self::from(locator.id())
+    }
+}
+
+impl From<Locator> for PauseUntil {
+    fn from(locator: Locator) -> Self {
+        Self::from(locator.id())
     }
 }
 

@@ -2,12 +2,12 @@
 //! parameter list, positional parameters then the options object, and the
 //! object it sends; an overload's narrows the types to its forms.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::handles::{Overload, Parameters};
 use super::super::naming::{camel, pascal};
 use super::super::settings_tree::SETTINGS;
-use super::{FIELDS, TIMEOUT, TIMEOUT_OF, settings};
+use super::{FIELDS, PAUSE_UNTIL_INPUT, PAUSE_UNTIL_ON_WIRE, TIMEOUT, TIMEOUT_OF, settings};
 
 /// The words TypeScript reserves, which a positional parameter cannot be
 /// named: it takes a trailing `_` in the declaration, which no caller
@@ -100,6 +100,7 @@ pub(super) fn signature(
     settings_type: Option<&str>,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    pause_until_params: &BTreeSet<String>,
     overload: Overload<'_>,
 ) -> (String, String) {
     let mut declared = Vec::new();
@@ -156,6 +157,9 @@ pub(super) fn signature(
         let spelled = if let Some(settings) = settings_type.filter(|_| name == SETTINGS) {
             entries.push(format!("{field}: {}({given})", settings::SETTINGS_ON_WIRE));
             settings.to_owned()
+        } else if pause_until_params.contains(name) {
+            entries.push(format!("{field}: {PAUSE_UNTIL_ON_WIRE}({given})"));
+            format!("{PAUSE_UNTIL_INPUT} | null")
         } else {
             entries.push(match timeout_setting.filter(|_| name == TIMEOUT) {
                 Some(setting) => format!("{field}: {TIMEOUT_OF}({given}, {setting:?})"),

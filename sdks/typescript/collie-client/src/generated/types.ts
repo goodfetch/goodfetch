@@ -1561,6 +1561,13 @@ export type PauseOrigin =
  */
 export type PauseResolvedBy = "condition" | "person";
 /**
+ * A duration, in milliseconds.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Milliseconds".
+ */
+export type Milliseconds = number;
+/**
  * A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
  * the order of the proxy tiers, cheapest first.
  *
@@ -1896,13 +1903,6 @@ export type MediaKind = "video" | "audio";
  */
 export type MicrodataValue = string | MicrodataItem;
 /**
- * A duration, in milliseconds.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Milliseconds".
- */
-export type Milliseconds = number;
-/**
  * Why a Model provider could not answer (ADR 0101), open (ADR 0079).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -2065,11 +2065,19 @@ export type PauseAnswer = "done" | "hand_back" | "decline";
  */
 export type PauseUntil =
   | {
+      /**
+       * Optional Playwright semantic constructor (`getBy*`, ADR 0085).
+       */
+      by?: LocatorBy | null;
       kind: "visible";
       /**
-       * The locator's selector.
+       * The locator's CSS selector or XPath expression; empty when `by` is set.
        */
-      selector: string;
+      selector?: string;
+      /**
+       * Ordered composition steps applied after matching the root.
+       */
+      steps?: LocatorStep[];
     }
   | {
       kind: "url";
@@ -7479,9 +7487,9 @@ export interface HumanPauseResult {
    */
   resolvedBy: PauseResolvedBy;
   /**
-   * How long the pause waited, in milliseconds.
+   * How long the pause waited.
    */
-  waited: number;
+  waited: Milliseconds;
 }
 /**
  * What `identity.delete` takes: the Saved identity's name.

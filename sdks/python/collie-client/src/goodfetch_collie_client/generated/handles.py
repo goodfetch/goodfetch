@@ -19,6 +19,7 @@ from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
 from goodfetch_collie_client.secrets import SecretPlaceholder
 from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators
+from goodfetch_collie_client.pause import AsyncPauseUntilInput, PauseUntilInput, pause_until_on_wire
 from goodfetch_collie_client.settings import settings_on_wire
 
 from . import models
@@ -661,7 +662,7 @@ class AsyncPage(AsyncPageLocators):
         opened = result_of(models.CdpSessionOpened, await self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
         return AsyncCDPSession(self._host.child(opened.cdp_session_id))
 
-    async def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
+    async def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: AsyncPauseUntilInput | None | NotGiven = not_given) -> models.HumanPauseResult:
         """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
 
         Left out, `timeout` takes the Run's `timeout.human_pause`, by default `timedelta(days=1)`.
@@ -675,7 +676,7 @@ class AsyncPage(AsyncPageLocators):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.human_pause")
         if not isinstance(until, NotGiven):
-            params.until = until
+            params.until = pause_until_on_wire(until)
         return result_of(models.HumanPauseResult, await self._host.call("page.pause", params, timeout_setting="timeout.human_pause"))
 
     async def read(self, fields: dict[str, models.PageField]) -> models.PageRead:
@@ -1906,7 +1907,7 @@ class Page(PageLocators):
         opened = result_of(models.CdpSessionOpened, self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
         return CDPSession(self._host.child(opened.cdp_session_id))
 
-    def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
+    def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: PauseUntilInput | None | NotGiven = not_given) -> models.HumanPauseResult:
         """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
 
         Left out, `timeout` takes the Run's `timeout.human_pause`, by default `timedelta(days=1)`.
@@ -1920,7 +1921,7 @@ class Page(PageLocators):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.human_pause")
         if not isinstance(until, NotGiven):
-            params.until = until
+            params.until = pause_until_on_wire(until)
         return result_of(models.HumanPauseResult, self._host.call("page.pause", params, timeout_setting="timeout.human_pause"))
 
     def read(self, fields: dict[str, models.PageField]) -> models.PageRead:

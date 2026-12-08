@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::clock::Clock;
@@ -1698,4 +1698,382 @@ fn model_client_observes_nothing_during_human_pause_while_program_reads_normally
         "Run trace must record withheld events during the Human pause gap: {}",
         trace[0]
     );
+}
+
+/// Holds Tokio's paused current-thread clock still during real loopback TCP
+/// I/O so `tokio::time::advance` controls simulated time deterministically
+/// without auto-advancing while local fake-CDP socket frames are in flight.
+struct ClockHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<bool>>,
+}
+
+impl ClockHold {
+    fn acquire() -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || released.recv().is_err());
+        Self {
+            release: Some(release),
+            task: Some(task),
+        }
+    }
+
+    async fn advance(&mut self, duration: Duration) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        tokio::time::advance(duration).await;
+        *self = Self::acquire();
+    }
+
+    async fn finish(mut self) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ClockHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
+
+/// Deterministic paused-clock proof of #1313 AC: an enclosing `timeout.action`
+/// of 1 s does not fail while a Human pause lasts 5 s (the clock stops for
+/// every enclosing timeout), paired with a positive control where the same 1 s
+/// `timeout.action` fails without a pause once simulated time advances past 1 s.
+///
+/// Covers: story:11-49, story:11-94, operation:page.pause, setting:timeout.action
+#[test]
+fn human_pause_stops_enclosing_one_second_action_timeout_across_five_second_pause() {
+    let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // Part A: 1 s `timeout.action` survives a 5 s Human pause on the paused clock.
+    {
+        let env = TestEnv::new();
+        let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+        let fake_cdp =
+            CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("CertifiedFakeCdp starts");
+        let cdp_url = fake_cdp.url().to_owned();
+        let engine = real_collie_engine(RecordingGate::new());
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("invariant: paused runtime starts");
+        rt.block_on(async {
+            let clock = Clock::paused(base_wall);
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut hold = ClockHold::acquire();
+                let mut client = RpcClient::connect(&dialer, "cli", Value::Null).await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({ "run_id": RUN, "settings": { "timeout": { "action": 1000 } } }),
+                    )
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "source": { "kind": "cdp_url", "url": cdp_url }
+                        }),
+                    )
+                    .await;
+                let opened = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = opened["page_id"].clone();
+
+                let before = client.call("run.progress", &json!({ "run_id": RUN })).await;
+                let pause_id = client
+                    .start(
+                        "page.pause",
+                        &json!({ "page_id": page_id, "timeout": null }),
+                    )
+                    .await;
+                let _ = client
+                    .call(
+                        "run.progress",
+                        &json!({ "run_id": RUN, "after": before["position"] }),
+                    )
+                    .await;
+
+                // Queue a Gesture (timeout.action = 1000 ms) while the page is paused.
+                let gesture_id = client
+                    .start(
+                        "page.keyboard.press",
+                        &json!({ "page_id": page_id, "key": "a" }),
+                    )
+                    .await;
+                // Round-trip a read so the queued Gesture has entered the engine's pause hold.
+                let _ = client
+                    .call(
+                        "page.evaluate",
+                        &json!({ "page_id": page_id, "function": "() => 1" }),
+                    )
+                    .await;
+
+                // Advance the paused clock by 5 full seconds (5x timeout.action).
+                hold.advance(Duration::from_secs(5)).await;
+                let _ = client
+                    .call(
+                        "page.evaluate",
+                        &json!({ "page_id": page_id, "function": "() => 2" }),
+                    )
+                    .await;
+                assert!(
+                    !client.ahead.contains_key(&gesture_id),
+                    "held Gesture must not time out during 5 s pause: {:?}",
+                    client.ahead
+                );
+
+                let answered = client
+                    .call(
+                        "page.pause_answer",
+                        &json!({ "page_id": page_id, "answer": "done" }),
+                    )
+                    .await;
+                assert_eq!(answered["accepted"], json!(true));
+
+                let pause_reply = client.answer(pause_id).await;
+                assert_eq!(pause_reply["result"]["resolved_by"], json!("person"));
+                assert!(
+                    pause_reply["result"]["waited"].as_u64().unwrap_or(0) >= 5000,
+                    "expected waited >= 5000 ms on paused clock: {pause_reply}"
+                );
+
+                let gesture_reply = client.answer(gesture_id).await;
+                assert!(
+                    gesture_reply.get("result").is_some(),
+                    "1 s timeout.action Gesture must succeed after 5 s pause: {gesture_reply}"
+                );
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+                hold.finish().await;
+            };
+            let deps = dependencies(env.home(), &cache, clock);
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                driver
+            );
+            ended.expect("the engine got its Connection");
+        });
+        fake_cdp.shutdown();
+    }
+
+    // Part B (positive control): without a pause, the same 1 s `timeout.action`
+    // fails with `deadline_exceeded` once simulated time passes 1 s.
+    {
+        let env = TestEnv::new();
+        let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let dispatched_hook = Arc::clone(&dispatched);
+        let fake_cdp = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(move |cmd, _cdp| {
+                if cmd.method == "Input.dispatchKeyEvent" {
+                    dispatched_hook.notify_one();
+                    CdpPipeAction::Withhold
+                } else {
+                    CdpPipeAction::Forward
+                }
+            }),
+        )
+        .expect("CertifiedFakeCdp starts");
+        let cdp_url = fake_cdp.url().to_owned();
+        let engine = real_collie_engine(RecordingGate::new());
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("invariant: paused runtime starts");
+        rt.block_on(async {
+            let clock = Clock::paused(base_wall);
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut hold = ClockHold::acquire();
+                let mut client = RpcClient::connect(&dialer, "rust", Value::Null).await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({ "run_id": RUN, "settings": { "timeout": { "action": 1000 } } }),
+                    )
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "source": { "kind": "cdp_url", "url": cdp_url }
+                        }),
+                    )
+                    .await;
+                let opened = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = opened["page_id"].clone();
+
+                let key_id = client
+                    .start(
+                        "page.keyboard.press",
+                        &json!({ "page_id": page_id, "key": "a" }),
+                    )
+                    .await;
+                dispatched.notified().await;
+                hold.advance(Duration::from_millis(1_100)).await;
+
+                let reply = client.answer(key_id).await;
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("deadline_exceeded"),
+                    "stalled 1 s timeout.action without pause must fail: {reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"]["limit"]["key"],
+                    json!("timeout.action"),
+                    "expected timeout.action limit: {reply}"
+                );
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+                hold.finish().await;
+            };
+            let deps = dependencies(env.home(), &cache, clock);
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                driver
+            );
+            ended.expect("the engine got its Connection");
+        });
+        fake_cdp.shutdown();
+    }
+}
+
+/// Real-Chrome proof that `PauseUntil::Visible` accepts a composed semantic
+/// locator (`by` + `steps`): `page.pause_answer(done)` is rejected until the
+/// composed locator becomes visible, and once the page renders it, `page.pause`
+/// resolves automatically with `resolved_by: "condition"`.
+///
+/// Covers: story:11-94, operation:page.pause
+#[test]
+fn human_pause_ends_when_composed_semantic_locator_becomes_visible() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 7331).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let engine = real_collie_engine(RecordingGate::new());
+    let settings = proving_ground_settings(&proving_ground, Map::new());
+    let start_url = proving_ground.url(HOST, "/");
+
+    real_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RpcClient::connect(&dialer, "cli", Value::Null).await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
+                .await;
+            let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+            let page_id = opened["page_id"].clone();
+            client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": start_url }),
+                )
+                .await;
+
+            let before = client.call("run.progress", &json!({ "run_id": RUN })).await;
+            let pause_id = client
+                .start(
+                    "page.pause",
+                    &json!({
+                        "page_id": page_id,
+                        "reason": "Sign in until the Signed in heading appears",
+                        "until": {
+                            "kind": "visible",
+                            "by": {
+                                "kind": "role",
+                                "role": "heading",
+                                "name": "Signed in"
+                            },
+                            "steps": [{ "kind": "first" }]
+                        },
+                        "timeout": null
+                    }),
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.progress",
+                    &json!({ "run_id": RUN, "after": before["position"] }),
+                )
+                .await;
+
+            // Answering "done" while the composed locator is not yet visible is refused.
+            let premature = client
+                .call(
+                    "page.pause_answer",
+                    &json!({ "page_id": page_id, "answer": "done" }),
+                )
+                .await;
+            assert_eq!(
+                premature["accepted"],
+                json!(false),
+                "done must be rejected before composed until locator is visible: {premature}"
+            );
+
+            // Render a matching heading on the real Chromium page.
+            client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => { const h = document.createElement('h2'); h.textContent = 'Signed in'; document.body.appendChild(h); }"
+                    }),
+                )
+                .await;
+
+            let pause_reply = client.answer(pause_id).await;
+            assert_eq!(
+                pause_reply["result"]["resolved_by"],
+                json!("condition"),
+                "composed semantic PauseUntil::Visible must resolve by condition: {pause_reply}"
+            );
+            assert!(
+                pause_reply["result"].get("person").is_none()
+                    || pause_reply["result"]["person"].is_null(),
+                "condition resolution must have no person: {pause_reply}"
+            );
+            assert!(
+                pause_reply["result"]["waited"].is_u64(),
+                "waited must be whole milliseconds: {pause_reply}"
+            );
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.expect("the engine got its Connection");
+    });
+
+    let trace = pause_trace_lines(env.home());
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0]["ended"], json!("condition"));
 }

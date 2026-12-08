@@ -4455,17 +4455,6 @@ class PauseResolvedBy(StrEnum):
     """A person answered "Done" or "Hand back"."""
 
 
-class PauseUntil1(BaseModel):
-    """A locator on the page becomes visible."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    kind: Literal["visible"]
-    selector: str
-    """The locator's selector."""
-
-
 class PaymentMark(BaseModel):
     """
     The payment of a Paid fetch, as a Record's Provenance marks it (ADR
@@ -10435,13 +10424,14 @@ class HumanPauseResult(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     person: str | None = None
     """Who answered, when a person ended it; absent when `until` ended it."""
     resolved_by: PauseResolvedBy
     """Whether the `until` condition or a person's answer ended the pause."""
-    waited: Annotated[int, Field(ge=0)]
-    """How long the pause waited, in milliseconds."""
+    waited: Duration
+    """How long the pause waited."""
 
 
 class IdentityList(BaseModel):
@@ -11760,14 +11750,6 @@ class PauseUntil2(BaseModel):
     kind: Literal["url"]
     url: UrlMatcher
     """The URL matcher, as `page.wait_for_url` takes it."""
-
-
-class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
-    root: PauseUntil1 | PauseUntil2
-    """
-    The condition that ends a Human pause by itself (ADR 0092): a locator
-    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
-    """
 
 
 class Period(BaseModel):
@@ -14319,31 +14301,6 @@ class PageField(RootModel[ValueField | ListField | RowsField]):
     """One named field (ADR 0147): a value field, a list or rows."""
 
 
-class PagePauseParams(BaseModel):
-    """
-    What `page.pause` takes: the page, why it waits, the optional `until`
-    condition, and its optional `timeout`.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    page_id: PageId
-    """The page."""
-    reason: str | None = None
-    """Why the program paused, shown to the person."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the pause may wait, in milliseconds, at least 1: absent for
-    `timeout.human_pause`, `null` for no limit (ADR 0080).
-    """
-    until: PauseUntil | None = None
-    """
-    The condition that ends the pause by itself; a person's "Done" or
-    "Hand back" is accepted only while it holds.
-    """
-
-
 class PageRead(BaseModel):
     """
     What `page.read` answers: each field's value by its name, and each
@@ -15478,6 +15435,46 @@ class PageFormats(BaseModel):
     """The document's URL, after redirects."""
 
 
+class PagePauseParams(BaseModel):
+    """
+    What `page.pause` takes: the page, why it waits, the optional `until`
+    condition, and its optional `timeout`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    reason: str | None = None
+    """Why the program paused, shown to the person."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the pause may wait, in milliseconds, at least 1: absent for
+    `timeout.human_pause`, `null` for no limit (ADR 0080).
+    """
+    until: PauseUntil | None = None
+    """
+    The condition that ends the pause by itself; a person's "Done" or
+    "Hand back" is accepted only while it holds.
+    """
+
+
+class PauseUntil1(BaseModel):
+    """A locator on the page becomes visible."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    by: LocatorBy | None = None
+    """Optional Playwright semantic constructor (`getBy*`, ADR 0085)."""
+    kind: Literal["visible"]
+    selector: str | None = None
+    """The locator's CSS selector or XPath expression; empty when `by` is set."""
+    steps: list[LocatorStep] | None = None
+    """Ordered composition steps applied after matching the root."""
+
+
 class PressParams(BaseModel):
     """
     What `locator.press` takes: the locator whose element gets the key,
@@ -15656,6 +15653,14 @@ class MicrodataValue(RootModel[str | MicrodataItem]):
     """The value of a microdata property: text, or an item of its own."""
 
 
+class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
+    root: PauseUntil1 | PauseUntil2
+    """
+    The condition that ends a Human pause by itself (ADR 0092): a locator
+    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+    """
+
+
 ClickParams.model_rebuild()
 DblclickParams.model_rebuild()
 DragToParams.model_rebuild()
@@ -15665,3 +15670,5 @@ Locator.model_rebuild()
 LocatorQuery.model_rebuild()
 Metadata.model_rebuild()
 MicrodataItem.model_rebuild()
+PagePauseParams.model_rebuild()
+PauseUntil1.model_rebuild()

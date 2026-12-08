@@ -70,15 +70,16 @@ pub use collie::Collie;
 pub use composition::{composition, composition_with};
 pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
-    AiWorkResult, Answer, AriaRole, BoxError, Call, Checkpoint, CheckpointSaved, Connection,
-    CreatedSchedule, DeclareEffect, Effect, EffectResult, Ended, Error, ErrorCode, ErrorDetails,
-    EventStream, Exchange, FieldValues, HandlerCall, HandlerlessStart, Identities, KeyValueStore,
+    AiWorkResult, Answer, AriaRole, BoxError, Call, CallCancelledDetails, CancelledBy, Checkpoint,
+    CheckpointSaved, ClosedValue, Connection, CreatedSchedule, DeclareEffect, Effect, EffectResult,
+    Ended, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerCall,
+    HandlerlessStart, HumanPauseDeclinedDetails, HumanPauseResult, Identities, KeyValueStore,
     KeyValueStoreView, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
-    MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, RoleOptions, Run,
-    RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder,
-    SecretRequest, Session, Start, StoredBytes, TextInput, TextMatch, TextOptions, TraceSaved,
-    UsageKind, VerifyWebhookOptions, events, logging, plugins, schemars, secret, settings,
-    verify_webhook, verify_webhook_with,
+    MoneyError, Page, PartialOutput, PauseResolvedBy, PauseUntil, Query, RawCall, RecordingSaved,
+    Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
+    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
+    TextMatch, TextOptions, TraceSaved, UrlMatcher, UsageKind, VerifyWebhookOptions, events,
+    logging, plugins, schemars, secret, settings, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

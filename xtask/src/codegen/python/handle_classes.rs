@@ -102,6 +102,7 @@ const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
 const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
+const PAUSE_MODULE: &str = "goodfetch_collie_client.pause";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -188,6 +189,7 @@ struct Imports {
     run_copies: BTreeSet<&'static str>,
     secrets: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
+    pause: BTreeSet<&'static str>,
 }
 
 impl Imports {
@@ -466,6 +468,7 @@ fn signature(
     mode: Mode,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    composed_locators: bool,
     overload: Overload<'_>,
     imports: &mut Imports,
 ) -> Result<Signature> {
@@ -529,6 +532,22 @@ fn signature(
                     "{WARN_DEPRECATED_SETTINGS}({name}, {DEPRECATED_SETTINGS})"
                 ));
                 (settings.to_owned(), format!("{SETTINGS_ON_WIRE}({name})"))
+            }
+            (None, None)
+                if composed_locators
+                    && super::super::handles::is_pause_until_param(layer, model, name) =>
+            {
+                let input = if mode.prefix == ASYNC.prefix {
+                    "AsyncPauseUntilInput"
+                } else {
+                    "PauseUntilInput"
+                };
+                imports.pause.insert(input);
+                imports.pause.insert("pause_until_on_wire");
+                (
+                    format!("{input} | None"),
+                    format!("pause_until_on_wire({name})"),
+                )
             }
             (None, None) => spell(name, imports)?,
         };
@@ -658,6 +677,7 @@ fn member(
     layer: &Layer,
     member: &Member<'_>,
     id: &HandleId,
+    composed_locators: bool,
     mode: Mode,
     imports: &mut Imports,
 ) -> Result<String> {
@@ -678,6 +698,7 @@ fn member(
             mode,
             &member.secret_params,
             &member.handle_params,
+            composed_locators,
             overload,
             imports,
         )
@@ -814,6 +835,7 @@ fn builder(
         mode,
         &empty_secrets,
         &empty_handles,
+        false,
         Overload::Every,
         imports,
     )?;
@@ -955,7 +977,14 @@ fn classes(
         );
         for held in &sub_object.members {
             text.push('\n');
-            text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+            text.push_str(&member(
+                layer,
+                held,
+                &handle.id,
+                composed_locators,
+                mode,
+                imports,
+            )?);
         }
     }
     let base = if composed_locators {
@@ -988,7 +1017,14 @@ fn classes(
     text.push_str(&holders::members(handle, mode, imports));
     for held in &handle.members {
         text.push('\n');
-        text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+        text.push_str(&member(
+            layer,
+            held,
+            &handle.id,
+            composed_locators,
+            mode,
+            imports,
+        )?);
     }
     if let Some(explain) = handle.explains {
         text.push('\n');
@@ -1144,6 +1180,10 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     if !imports.locator_bases.is_empty() {
         let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
+    }
+    if !imports.pause.is_empty() {
+        let names = imports.pause.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {PAUSE_MODULE} import {}", names.join(", "));
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

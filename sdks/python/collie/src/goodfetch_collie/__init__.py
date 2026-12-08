@@ -272,6 +272,7 @@ from goodfetch_collie_client.generated.models import (
     AriaRole,
     BrowserLaunchParams,
     BrowserLaunchResult,
+    CallCancelledDetails,
     ChallengeSolveParams,
     ChallengeSolveResult,
     CheckpointSaved,
@@ -282,6 +283,8 @@ from goodfetch_collie_client.generated.models import (
     ExplainedSetting,
     ExtractContentParams,
     ExtractContentResult,
+    HumanPauseDeclinedDetails,
+    HumanPauseResult,
     IdentityDeleted,
     IdentityExported,
     IdentityExportParams,
@@ -291,6 +294,8 @@ from goodfetch_collie_client.generated.models import (
     NotificationPayload,
     NotificationSendParams,
     NotificationSendResult,
+    PauseResolvedBy,
+    PauseUntil,
     Product,
     ProxyAcquireParams,
     ProxyAcquireResult,
@@ -318,7 +323,9 @@ from goodfetch_collie_client.generated.models import (
     SettingsLayer,
     StartedAs,
     TraceSaved,
+    UrlMatcher,
 )
+from goodfetch_collie_client.generated.open_values import CancelledBy, ClosedValue
 from goodfetch_collie_client.generated.plugins import (
     AsyncBrowserHandler,
     AsyncChallengeHandler,
@@ -371,6 +378,7 @@ from goodfetch_collie_client.key_value_store import (
 from goodfetch_collie_client.limits import Limits, Money, Prices
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
+from goodfetch_collie_client.pause import AsyncPauseUntilInput, PauseUntilInput
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_copies import (
@@ -423,6 +431,7 @@ __all__ = [
     "AsyncModelHandler",
     "AsyncNotificationHandler",
     "AsyncPage",
+    "AsyncPauseUntilInput",
     "AsyncProxyHandler",
     "AsyncResponse",
     "AsyncRun",
@@ -458,7 +467,9 @@ __all__ = [
     "CDPURLNotBrowserError",
     "CDPURLUnauthorizedError",
     "CDPURLUnreachableError",
+    "CallCancelledDetails",
     "CallCancelledError",
+    "CancelledBy",
     "CapabilityUnavailableError",
     "CatalogTarget",
     "CertificateChangedError",
@@ -475,6 +486,7 @@ __all__ = [
     "CheckpointSaved",
     "Claim",
     "ClosedError",
+    "ClosedValue",
     "CodeHandler",
     "CodeHandlerFailedError",
     "CodeReadParams",
@@ -541,7 +553,9 @@ __all__ = [
     "HeaderValueInvalidError",
     "HookDuplicateError",
     "HookFailedError",
+    "HumanPauseDeclinedDetails",
     "HumanPauseDeclinedError",
+    "HumanPauseResult",
     "Identities",
     "IdentityDeleted",
     "IdentityExportParams",
@@ -604,6 +618,9 @@ __all__ = [
     "PathNotWritableError",
     "PathUnsafeError",
     "PatternUnsupportedError",
+    "PauseResolvedBy",
+    "PauseUntil",
+    "PauseUntilInput",
     "PersonRequiredError",
     "PlanReplayTarget",
     "PluginArtifactRefusedError",
@@ -749,6 +766,7 @@ __all__ = [
     "TraceSaved",
     "UnavailableError",
     "UpgradeSourceUnsupportedError",
+    "UrlMatcher",
     "ValueInvalidError",
     "WebhookInvalidError",
     "secret",

@@ -148,11 +148,25 @@ export abstract class PageLocators extends Handle {
   }
 }
 
+let wireIdOfLocator: (locator: LocatorMethods) => types.Locator;
+
+/**
+ * @internal Reads the wire `Locator` value carried by a `Locator` handle for
+ * sibling modules such as `pause.ts`; never exported from the package root.
+ */
+export function wireLocatorOf(locator: LocatorMethods): types.Locator {
+  return wireIdOfLocator(locator);
+}
+
 /**
  * Hand-written locator chaining constructors and combinators inherited by
  * generated `Locator` (ADR 0085).
  */
 export abstract class LocatorMethods extends Handle {
+  static {
+    wireIdOfLocator = (locator) => locator.locatorId();
+  }
+
   protected abstract locatorId(): types.Locator;
   protected abstract makeLocator(value: types.Locator): Locator;
   protected abstract countMatches(options?: {

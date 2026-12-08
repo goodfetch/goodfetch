@@ -2733,8 +2733,8 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::pause::PagePauseParams> {
     }
     /// The condition that ends the pause by itself; a person's "Done" or
     /// "Hand back" is accepted only while it holds.
-    pub fn until(self, until: ::goodfetch_protocol::page::pause::PauseUntil) -> Self {
-        self.edit(move |request| request.until = Some(until))
+    pub fn until(self, until: impl Into<::goodfetch_protocol::page::pause::PauseUntil>) -> Self {
+        self.edit(move |request| request.until = Some(until.into()))
     }
 }
 

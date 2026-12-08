@@ -24,6 +24,18 @@ const REGISTER_CLOSED_ROOT: &str = "function(root) { \
     globalThis[key].set(this, root); \
 }";
 
+/// Clears an `<input type="file">` whose selection Chromium's
+/// `DOM.setFileInputFiles([])` may leave intact (treating `[]` as chooser
+/// cancel), firing `input` and `change` only if files were previously set.
+const CLEAR_FILE_INPUT: &str = "function() { \
+    const had = this.files && this.files.length > 0; \
+    this.value = ''; \
+    if (had) { \
+        this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); \
+        this.dispatchEvent(new Event('change', { bubbles: true })); \
+    } \
+}";
+
 /// A child frame (same-origin iframe or cross-origin OOPIF) reachable by the
 /// guard, along with the parent `(session, frame_id)` chain needed to translate
 /// frame-local viewport coordinates into main-page viewport coordinates.
@@ -347,38 +359,7 @@ impl CdpPage {
             None => self.page.command_for(&params, call).await,
         };
         if set_result.is_ok() && files.is_empty() {
-            // Chromium's `DOM.setFileInputFiles` with an empty list may leave
-            // previously chosen files intact (treating `[]` as chooser cancel);
-            // reset `value` directly so clearing always empties `input.files`.
-            const CLEAR_FILE_INPUT: &str = "function() { \
-                const had = this.files && this.files.length > 0; \
-                this.value = ''; \
-                if (had) { \
-                    this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); \
-                    this.dispatchEvent(new Event('change', { bubbles: true })); \
-                } \
-            }";
-            let _ = self
-                .page
-                .command_target(
-                    session,
-                    &runtime::CallFunctionOnParams {
-                        function_declaration: CLEAR_FILE_INPUT.to_owned(),
-                        object_id: Some(object_id.clone()),
-                        arguments: None,
-                        silent: Some(true),
-                        return_by_value: Some(true),
-                        generate_preview: None,
-                        user_gesture: None,
-                        await_promise: Some(false),
-                        execution_context_id: None,
-                        object_group: None,
-                        throw_on_side_effect: None,
-                        unique_context_id: None,
-                        serialization_options: None,
-                    },
-                )
-                .await;
+            self.clear_file_input_object(session, &object_id).await;
         }
         let _ = self
             .page
@@ -390,6 +371,30 @@ impl CdpPage {
             )
             .await;
         set_result.map(|_| true)
+    }
+
+    async fn clear_file_input_object(&self, session: Option<&TargetSession>, object_id: &str) {
+        let _ = self
+            .page
+            .command_target(
+                session,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: CLEAR_FILE_INPUT.to_owned(),
+                    object_id: Some(object_id.to_owned()),
+                    arguments: None,
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
     }
 
     /// Sets `files` on the `<input type="file">` identified by
@@ -409,11 +414,34 @@ impl CdpPage {
             backend_node_id: Some(backend_node_id),
             object_id: None,
         };
-        match session {
+        let set_result = match session {
             Some(target) => self.page.command_for_on(target, &params, call).await,
             None => self.page.command_for(&params, call).await,
+        };
+        if set_result.is_ok() && files.is_empty() {
+            let resolved = self
+                .page
+                .command_target(
+                    session,
+                    &dom::ResolveNodeParams {
+                        node_id: None,
+                        backend_node_id: Some(backend_node_id),
+                        object_group: None,
+                        execution_context_id: None,
+                    },
+                )
+                .await
+                .ok()
+                .and_then(|resolved| resolved.object.object_id);
+            if let Some(object_id) = resolved {
+                self.clear_file_input_object(session, &object_id).await;
+                let _ = self
+                    .page
+                    .command_target(session, &runtime::ReleaseObjectParams { object_id })
+                    .await;
+            }
         }
-        .map(drop)
+        set_result.map(drop)
     }
 }
 

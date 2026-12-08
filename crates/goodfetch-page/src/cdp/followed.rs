@@ -347,14 +347,18 @@ impl FrameNavigated {
 /// once.
 pub(crate) struct FollowedEvents {
     events: Subscription,
-    /// Whether they are an out-of-process frame's, whose network, console
-    /// and uncaught exceptions alone are followed.
+    /// Whether they are an out-of-process frame's, whose network, console,
+    /// uncaught exceptions, and file choosers alone are followed.
     frame: bool,
 }
 
-/// The events of the `Runtime` domain a frame's own console and uncaught
-/// exceptions come as.
-const FRAME_RUNTIME: [&str; 2] = ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"];
+/// The non-`Network` events of an out-of-process frame that `page_events`
+/// follows: its console, uncaught exceptions, and file choosers.
+const FRAME_EVENTS: [&str; 3] = [
+    "Runtime.consoleAPICalled",
+    "Runtime.exceptionThrown",
+    "Page.fileChooserOpened",
+];
 
 impl FollowedEvents {
     /// The next event followed; `None` once the page's target, or the
@@ -365,7 +369,7 @@ impl FollowedEvents {
     /// Dropping the future loses no event.
     pub(crate) async fn next(&mut self) -> Option<FollowedEvent> {
         while let Some(event) = self.events.next().await {
-            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_RUNTIME) {
+            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_EVENTS) {
                 continue;
             }
             if let Some(followed) = FollowedEvent::of(&event) {
@@ -392,7 +396,8 @@ impl CdpPage {
     }
 
     /// The events its events follow of the page's out-of-process frame on
-    /// `session`, from now: its network, console and uncaught exceptions.
+    /// `session`, from now: its network, console, uncaught exceptions, and
+    /// file choosers.
     pub(crate) fn frame_events(&self, session: &TargetSession) -> FollowedEvents {
         FollowedEvents {
             events: self.page.events_on(session),

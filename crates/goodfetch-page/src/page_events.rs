@@ -80,7 +80,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use data_encoding::BASE64;
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AsyncMutex, Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -368,6 +368,10 @@ struct Shared {
     human_paused: watch::Sender<bool>,
     /// Maximum staged wire bytes budget for each request's response observer.
     observer_staged_limit: usize,
+    /// Serializes `Page.setInterceptFileChooserDialog` enable/disable toggles
+    /// so listener cancel/re-arm races never leave interception in the wrong
+    /// browser state.
+    file_chooser_ops: AsyncMutex<()>,
 }
 
 /// Bounded hand-off from the page's event readers to its single observer task:
@@ -517,6 +521,12 @@ struct State {
     /// Whether `Page.setInterceptFileChooserDialog(enabled: true)` has been
     /// requested for this page while a `file_chooser` listener is active.
     file_chooser_intercepting: bool,
+    /// Whether `Page.setInterceptFileChooserDialog(enabled: true)` actually
+    /// succeeded on the browser and still needs disabling.
+    file_chooser_armed: bool,
+    /// Monotonic generation incremented on every file-chooser interception
+    /// state toggle so superseded arm/disarm tasks become no-ops.
+    file_chooser_generation: u64,
     /// The sequence number for the next `FileChooserId`.
     next_file_chooser: u64,
     /// The latest file choosers opened on this page, keyed by `FileChooserId`.
@@ -692,14 +702,34 @@ pub(crate) struct Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let Some(mut state) = self.shared.state.lock_on_drop() else {
-            return;
-        };
-        if let Some(listeners) = state.listeners.get_mut(&self.event) {
-            listeners.retain(|listener| listener.id != self.id);
-            if listeners.is_empty() {
-                state.listeners.remove(&self.event);
+        let disarm = {
+            let Some(mut state) = self.shared.state.lock_on_drop() else {
+                return;
+            };
+            let mut became_empty = false;
+            if let Some(listeners) = state.listeners.get_mut(&self.event) {
+                listeners.retain(|listener| listener.id != self.id);
+                if listeners.is_empty() {
+                    state.listeners.remove(&self.event);
+                    became_empty = true;
+                }
             }
+            if self.event == PageEventName::FileChooser
+                && became_empty
+                && state.file_chooser_intercepting
+                && !*self.shared.closed.borrow()
+            {
+                state.file_chooser_intercepting = false;
+                state.file_chooser_generation += 1;
+                state.arming_count += 1;
+                self.shared.arming.send_replace(true);
+                Some(state.file_chooser_generation)
+            } else {
+                None
+            }
+        };
+        if let Some(generation) = disarm {
+            disarm_file_chooser(&self.shared, generation);
         }
     }
 }
@@ -764,7 +794,9 @@ struct ArmingEnds(Arc<Shared>);
 
 impl Drop for ArmingEnds {
     fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
+        let Some(mut state) = self.0.state.lock_on_drop() else {
+            return;
+        };
         state.arming_count = state.arming_count.saturating_sub(1);
         if state.arming_count == 0 {
             self.0.arming.send_replace(false);
@@ -802,7 +834,10 @@ fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>>
 /// attached out-of-process frame, as a task of the Run's so a subsequent click
 /// waits behind `shared.arming` until Chromium intercepts the chooser dialog
 /// (ADR 0085).
-fn arm_file_chooser(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
+fn arm_file_chooser(
+    shared: &Arc<Shared>,
+    generation: u64,
+) -> oneshot::Receiver<Result<(), CallError>> {
     let (answer, answered) = oneshot::channel();
     let ending = ArmingEnds(Arc::clone(shared));
     let stopping = shared.run.identity.owner().child_token();
@@ -815,9 +850,24 @@ fn arm_file_chooser(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallEr
             }
             enabled = async {
                 let shared = &ending.0;
+                let _op = shared.file_chooser_ops.lock().await;
+                let still_wanted = {
+                    let state = lock(&shared.state);
+                    state.file_chooser_generation == generation && state.file_chooser_intercepting
+                };
+                if !still_wanted {
+                    return Ok(());
+                }
                 let enabled = shared.cdp.intercept_file_chooser_opening(true).await;
                 if enabled.is_ok() {
+                    if let Some(mut state) = shared.state.lock_if_live() {
+                        state.file_chooser_armed = true;
+                    }
                     enable_file_chooser_on_frames(shared).await;
+                } else if let Some(mut state) = shared.state.lock_if_live()
+                    && state.file_chooser_generation == generation
+                {
+                    state.file_chooser_intercepting = false;
                 }
                 enabled
             } => enabled,
@@ -826,6 +876,47 @@ fn arm_file_chooser(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallEr
         let _ = answer.send(enabled);
     });
     answered
+}
+
+/// Turns `Page.setInterceptFileChooserDialog` off on the page and every
+/// attached out-of-process frame once the last `page.on("file_chooser")`
+/// listener drops (ADR 0085).
+fn disarm_file_chooser(shared: &Arc<Shared>, generation: u64) {
+    let ending = ArmingEnds(Arc::clone(shared));
+    let stopping = shared.run.identity.owner().child_token();
+    shared.spawn(async move {
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            () = async {
+                let shared = &ending.0;
+                let _op = shared.file_chooser_ops.lock().await;
+                let frames: Vec<TargetSession> = {
+                    let Some(mut state) = shared.state.lock_if_live() else {
+                        return;
+                    };
+                    if state.file_chooser_generation != generation
+                        || state.file_chooser_intercepting
+                        || !state.file_chooser_armed
+                    {
+                        return;
+                    }
+                    state.file_chooser_armed = false;
+                    state.frames.retain(|(_, gone)| !gone.is_cancelled());
+                    state
+                        .frames
+                        .iter()
+                        .map(|(session, _)| session.clone())
+                        .collect()
+                };
+                let _ = shared.cdp.stop_file_chooser().await;
+                for session in &frames {
+                    let _ = shared.cdp.intercept_frame_file_chooser(session, false).await;
+                }
+            } => {}
+        }
+        drop(ending);
+    });
 }
 
 async fn enable_file_chooser_on_frames(shared: &Shared) {
@@ -927,6 +1018,7 @@ impl PageEvents {
             document: watch::Sender::new(Document::blank()),
             human_paused: watch::Sender::new(false),
             observer_staged_limit,
+            file_chooser_ops: AsyncMutex::owned((), run.identity.owner().state_owner()),
             run,
         });
         if let Some(task) = observer_task {
@@ -1074,7 +1166,8 @@ impl PageEvents {
         let id = state.next_listener;
         state.next_listener += 1;
         // A page that went arms nothing: the call answers at once.
-        if !*self.shared.closed.borrow() {
+        let open = !*self.shared.closed.borrow();
+        if open {
             state.listeners.entry(event).or_default().push(Listener {
                 id,
                 for_model,
@@ -1082,23 +1175,27 @@ impl PageEvents {
                 overflowed: Some(overflowed),
             });
         }
-        let runtime = needs_runtime && state.runtime_since.is_none();
+        let runtime = open && needs_runtime && state.runtime_since.is_none();
         if runtime {
             state.runtime_since = Some(millis_since_epoch(self.shared.clock.wall()));
             state.arming_count += 1;
             self.shared.arming.send_replace(true);
         }
-        let file_chooser = event == PageEventName::FileChooser && !state.file_chooser_intercepting;
-        if file_chooser {
-            state.file_chooser_intercepting = true;
-            state.arming_count += 1;
-            self.shared.arming.send_replace(true);
-        }
+        let file_chooser_gen =
+            if open && event == PageEventName::FileChooser && !state.file_chooser_intercepting {
+                state.file_chooser_intercepting = true;
+                state.file_chooser_generation += 1;
+                state.arming_count += 1;
+                self.shared.arming.send_replace(true);
+                Some(state.file_chooser_generation)
+            } else {
+                None
+            };
         drop(state);
         let armed = if runtime {
             Some(arm_runtime(&self.shared))
-        } else if file_chooser {
-            Some(arm_file_chooser(&self.shared))
+        } else if let Some(generation) = file_chooser_gen {
+            Some(arm_file_chooser(&self.shared, generation))
         } else {
             None
         };
@@ -1206,7 +1303,6 @@ impl PageEvents {
         state.requested = Latest::default();
         state.staged.clear();
         state.download_started = false;
-        state.file_choosers = Latest::default();
         let _ = state.observing.take();
     }
 
@@ -1261,9 +1357,16 @@ impl PageEvents {
         lock(&self.shared.state).download_started
     }
 
-    /// Looks up a previously opened file chooser by its [`FileChooserId`].
+    /// Looks up a previously opened file chooser by its [`FileChooserId`]
+    /// without consuming it (used for upfront validation before staging files).
     pub(crate) fn file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
         lock(&self.shared.state).file_choosers.get(&id.0).cloned()
+    }
+
+    /// Consumes a pending file chooser by its [`FileChooserId`] so each handle
+    /// can be answered at most once.
+    pub(crate) fn take_file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        lock(&self.shared.state).file_choosers.remove(&id.0)
     }
 
     /// Disables `Runtime` (and file chooser interception) on the page and
@@ -1279,7 +1382,8 @@ impl PageEvents {
         let (disable_runtime, disable_chooser, frames): (bool, bool, Vec<TargetSession>) = {
             let mut state = lock(&self.shared.state);
             let runtime = state.runtime_since.take().is_some();
-            let chooser = std::mem::take(&mut state.file_chooser_intercepting);
+            let chooser = std::mem::take(&mut state.file_chooser_intercepting)
+                | std::mem::take(&mut state.file_chooser_armed);
             if !runtime && !chooser {
                 return true;
             }
@@ -2096,27 +2200,29 @@ fn take_in_locked(
             multiple,
             backend_node_id,
         } => {
-            state.next_file_chooser += 1;
-            let page_id = shared.page_id();
-            let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
-            state.file_choosers.keep(
-                file_chooser_id.0.clone(),
-                PendingFileChooser {
-                    session: session.cloned(),
-                    backend_node_id,
-                    is_multiple: multiple,
-                },
-            );
-            emit_with(
-                state,
-                PageEventName::FileChooser,
-                &PAGE_FILE_CHOOSER,
-                || PageFileChooser {
-                    page_id,
-                    file_chooser_id,
-                    is_multiple: multiple,
-                },
-            );
+            if let Some(permit) = will_emit(state, PageEventName::FileChooser) {
+                state.next_file_chooser += 1;
+                let page_id = shared.page_id();
+                let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
+                state.file_choosers.keep(
+                    file_chooser_id.0.clone(),
+                    PendingFileChooser {
+                        session: session.cloned(),
+                        backend_node_id,
+                        is_multiple: multiple,
+                    },
+                );
+                send_encoded(
+                    state,
+                    permit,
+                    &PAGE_FILE_CHOOSER,
+                    &PageFileChooser {
+                        page_id,
+                        file_chooser_id,
+                        is_multiple: multiple,
+                    },
+                );
+            }
         }
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }
@@ -2134,6 +2240,7 @@ fn take_in_locked(
                                 .get(id)
                                 .is_some_and(|tracked| tracked.ended.is_none())
                     });
+                    state.file_choosers = Latest::default();
                 }
                 document::take_in(shared, state, event);
             }

@@ -2145,26 +2145,44 @@ impl Sessions {
     }
 
     /// Returns the shared [`RunUploads`](crate::uploads::RunUploads) registry
-    /// for `run`, creating it lazily and cleaning it up when the Run ends
-    /// (ADRs 0056 and 0085).
+    /// for `run`, creating it lazily (seeded past any prior staged directories
+    /// on disk after `run.resume`) and removing `<run_folder>/uploads/` when
+    /// the Run ends (ADRs 0056 and 0085).
     pub(crate) async fn run_uploads(&self, run: &Arc<BrowserRun>) -> crate::uploads::RunUploads {
         let run_id = run.identity.id().clone();
+        if let Some(existing) = self.state.lock().await.uploads.get(&run_id).cloned() {
+            return existing;
+        }
+        let fresh = crate::uploads::RunUploads::open(&run.identity).await;
         let (uploads, created) = {
             let mut state = self.state.lock().await;
             if let Some(existing) = state.uploads.get(&run_id) {
                 (existing.clone(), false)
             } else {
-                let fresh = crate::uploads::RunUploads::default();
                 state.uploads.insert(run_id.clone(), fresh.clone());
                 (fresh, true)
             }
         };
         if created {
             let state = Arc::clone(&self.state);
+            let identity = run.identity.clone();
             let stopping = run.identity.owner().child_token();
             run.identity.spawn(async move {
                 stopping.cancelled().await;
-                state.lock().await.uploads.remove(&run_id);
+                let should_remove = {
+                    let mut state = state.lock().await;
+                    if state.runs.contains_key(identity.id()) {
+                        // `leave_with` has not locked yet and will remove
+                        // `state.uploads` and `<run_folder>/uploads/` after
+                        // stopping the Run's browser pool.
+                        false
+                    } else {
+                        state.uploads.remove(identity.id()).is_some()
+                    }
+                };
+                if should_remove {
+                    crate::uploads::remove_run_uploads_dir(&identity).await;
+                }
             });
         }
         uploads
@@ -3711,17 +3729,18 @@ impl Sessions {
     /// stops its browsers' owners.
     fn leave_with(&self, run: &Arc<BrowserRun>) {
         let sessions = self.clone();
-        let stopping = run.identity.owner().child_token();
-        let run_id = run.identity.id().clone();
+        let identity = run.identity.clone();
+        let stopping = identity.owner().child_token();
+        let run_id = identity.id().clone();
         run.identity.spawn(async move {
             stopping.cancelled().await;
-            let (runs, ended) = {
+            let (runs, had_uploads, ended) = {
                 let mut state = sessions.state.lock().await;
                 let runs = state.runs.remove(&run_id);
                 state.crashed.retain(|_, (run, _)| run != &run_id);
                 state.borrowed_browsers.retain(|_, (run, _)| run != &run_id);
-                state.uploads.remove(&run_id);
-                (runs, sessions.index.run_ended(&run_id))
+                let had_uploads = state.uploads.remove(&run_id).is_some();
+                (runs, had_uploads, sessions.index.run_ended(&run_id))
             };
             // Each Session ends with its Run: one that outlived its proxy's
             // sticky lifetime is named in the Run report, which is written
@@ -3758,6 +3777,9 @@ impl Sessions {
             // connection ended, before the Run report is written.
             if let Some(runs) = runs {
                 runs.pool.stop().await;
+            }
+            if had_uploads {
+                crate::uploads::remove_run_uploads_dir(&identity).await;
             }
         });
     }

@@ -19,8 +19,9 @@ use crate::sessions::lifecycle::PageEvent;
 use crate::uploads;
 
 /// Unread `$/upload_chunk` notifications allowed per `run.upload_file` call:
-/// one per granted credit plus the final empty end chunk if needed.
-const UPLOAD_INPUT_ROOM: usize = UPLOAD_CHUNK_CREDITS as usize + 1;
+/// matches `UPLOAD_CHUNK_CREDITS` (every chunk, including the final `end: true`
+/// chunk, consumes one granted credit).
+const UPLOAD_INPUT_ROOM: usize = UPLOAD_CHUNK_CREDITS as usize;
 
 /// Registers the `run.upload_file` and `file_chooser.set_files` handlers.
 pub(super) fn with_upload_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
@@ -89,14 +90,25 @@ impl Pages {
             shared_host,
         )
         .await?;
-        self.act(
-            goodfetch_protocol::page::actions::LOCATOR_SET_INPUT_FILES.name,
-            params.locator,
-            Ok(Action::SetInputFiles(staged)),
-            params.force,
-            context,
-        )
-        .await
+        let acted = self
+            .act(
+                goodfetch_protocol::page::actions::LOCATOR_SET_INPUT_FILES.name,
+                params.locator,
+                Ok(Action::SetInputFiles(staged.paths().to_vec())),
+                params.force,
+                context,
+            )
+            .await;
+        match acted {
+            Ok(acted) => {
+                staged.commit();
+                Ok(acted)
+            }
+            Err(error) => {
+                staged.cleanup(&page.run.identity).await;
+                Err(error)
+            }
+        }
     }
 
     /// Sets the files on the `<input type="file">` that opened
@@ -169,6 +181,16 @@ impl Pages {
             .life
             .call(PageEvent::Gesture, async {
                 let _turn = page.owner.turn().await?;
+                let Some(chooser) = page
+                    .owner
+                    .events()
+                    .take_file_chooser(&params.file_chooser_id)
+                else {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("unknown file chooser `{}`", params.file_chooser_id.0),
+                    ));
+                };
                 SentMark {
                     window: &page.run.send_window,
                     lease: page.lease(),
@@ -179,7 +201,7 @@ impl Pages {
                     .set_file_input_files_by_backend_node(
                         chooser.session.as_ref(),
                         backend_node_id,
-                        &staged,
+                        staged.paths(),
                         &Call::Action {
                             operation: FILE_CHOOSER_SET_FILES.name,
                         },
@@ -188,9 +210,14 @@ impl Pages {
             })
             .await;
         if let Some(failure) = page.owner.dialogs().take_failure() {
+            staged.cleanup(&page.run.identity).await;
             return Err(failure);
         }
-        set?;
+        if let Err(error) = set {
+            staged.cleanup(&page.run.identity).await;
+            return Err(error);
+        }
+        staged.commit();
         self.sessions.persist_page_state(&page).await;
         Ok(Acted {})
     }

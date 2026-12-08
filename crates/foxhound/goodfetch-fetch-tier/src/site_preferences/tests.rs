@@ -287,3 +287,134 @@ async fn dropping_read_robots_txt_mid_provenance_unmarks_origin_for_next_read() 
 
     live.finish().await;
 }
+
+/// Builds a [`SitePreferences`] from JSON settings for unit testing `judged`.
+fn preferences_of(site_preferences: &Value) -> SitePreferences {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let Value::Object(given) = json!({ "site_preferences": site_preferences }) else {
+        unreachable!("a JSON object");
+    };
+    let layers = Layers {
+        run: Values::read(SettingsLayer::Run, &given, Product::Foxhound).unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    SitePreferences::of(&resolved)
+}
+
+fn reading_of(robots: &[u8]) -> super::Reading {
+    super::Reading {
+        location: Url::parse("https://example.test/robots.txt").unwrap(),
+        copy: Arc::new(Fetched::File(goodfetch_engine::robots_txt::parse(robots))),
+        fetched: None,
+    }
+}
+
+/// `User-agent: __usage_ai-training` disallows `Purpose::AiTrain` with
+/// `RefusedBy::UseSignals` when `respect_use_signals` is on, while leaving
+/// `Purpose::Search`, `Purpose::AiInput`, `Purpose::Collect`, and
+/// `respect_use_signals: false` unaffected, and never falling back to `*`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SitePreferences::judged in unit tests"
+)]
+#[tokio::test]
+async fn usage_ai_training_group_refuses_only_ai_train_when_use_signals_respected() {
+    let reading = reading_of(
+        b"User-agent: *\nAllow: /\n\n\
+          User-agent: __usage_ai-training\nDisallow: /articles/\nAllow: /articles/open\n",
+    );
+    let disallowed = Url::parse("https://example.test/articles/1").unwrap();
+    let allowed = Url::parse("https://example.test/articles/open").unwrap();
+    let no_tdmrep = |_url: Url| async {
+        Answer::Response {
+            status: 404,
+            body: Vec::new(),
+        }
+    };
+
+    // AiTrain + respect_use_signals: true (even with respect_robots_txt: false) refuses /articles/1.
+    let ai_train = preferences_of(&json!({
+        "respect_robots_txt": false,
+        "respect_use_signals": true,
+        "purpose": "ai-train",
+    }));
+    let err = ai_train
+        .judged(
+            super::Request::CrawlRequest,
+            &disallowed,
+            Some(&reading),
+            no_tdmrep,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, super::NotAllowed::Refused(ref r) if r.by == super::RefusedBy::UseSignals),
+        "expected UseSignals refusal, got {err:?}"
+    );
+    assert!(
+        ai_train
+            .judged(
+                super::Request::CrawlRequest,
+                &allowed,
+                Some(&reading),
+                no_tdmrep
+            )
+            .await
+            .is_ok()
+    );
+
+    // Search, AiInput, Collect are unaffected by __usage_ai-training.
+    for purpose in ["search", "ai-input", "collect"] {
+        let prefs = preferences_of(&json!({
+            "respect_robots_txt": false,
+            "respect_use_signals": true,
+            "purpose": purpose,
+        }));
+        assert!(
+            prefs
+                .judged(
+                    super::Request::CrawlRequest,
+                    &disallowed,
+                    Some(&reading),
+                    no_tdmrep
+                )
+                .await
+                .is_ok(),
+            "purpose={purpose} should not be refused by __usage_ai-training"
+        );
+    }
+
+    // respect_use_signals: false is unaffected.
+    let off = preferences_of(&json!({
+        "respect_robots_txt": false,
+        "respect_use_signals": false,
+        "purpose": "ai-train",
+    }));
+    assert!(
+        off.judged(
+            super::Request::CrawlRequest,
+            &disallowed,
+            Some(&reading),
+            no_tdmrep
+        )
+        .await
+        .is_ok()
+    );
+
+    // Must not fall back to `User-agent: *` when no `__usage_ai-training` group exists.
+    let star_only = reading_of(b"User-agent: *\nDisallow: /\n");
+    assert!(
+        ai_train
+            .judged(
+                super::Request::CrawlRequest,
+                &disallowed,
+                Some(&star_only),
+                no_tdmrep
+            )
+            .await
+            .is_ok()
+    );
+}

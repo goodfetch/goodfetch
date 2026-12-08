@@ -135,12 +135,13 @@ fn crawl_delay_and_sitemap_lines_are_kept() {
 }
 
 /// A `Content-Signal` line belongs to its group, as Cloudflare's Content
-/// Signals Policy places it, each `name=yes` or `name=no` read in order,
-/// any other value saying nothing.
+/// Signals Policy places it, preserving `yes`/`no` and lowercase enum tokens
+/// (such as `use=immediate|reference|full`) in order while ignoring malformed
+/// values.
 #[test]
 fn content_signal_lines_are_kept_with_their_group() {
     let file = parse(
-        b"User-agent: ExampleBot\nContent-Signal: search=yes, AI-Train=no, ai-input=maybe\nDisallow: /x\n\nUser-agent: *\nAllow: /\n",
+        b"User-agent: ExampleBot\nContent-Signal: search=yes, AI-Train=no, use=immediate, use=reference, use=full, bad=UPPER, bad2=two words, empty=\nDisallow: /x\n\nUser-agent: *\nAllow: /\n",
     );
 
     assert_eq!(
@@ -149,10 +150,90 @@ fn content_signal_lines_are_kept_with_their_group() {
             group(&file, "*").content_signals(),
         ),
         (
-            &[("search".to_owned(), true), ("ai-train".to_owned(), false)][..],
+            &[
+                ("search".to_owned(), ContentSignalValue::Yes),
+                ("ai-train".to_owned(), ContentSignalValue::No),
+                (
+                    "use".to_owned(),
+                    ContentSignalValue::Token("immediate".to_owned()),
+                ),
+                (
+                    "use".to_owned(),
+                    ContentSignalValue::Token("reference".to_owned()),
+                ),
+                (
+                    "use".to_owned(),
+                    ContentSignalValue::Token("full".to_owned()),
+                ),
+            ][..],
             &[][..],
         )
     );
+}
+
+/// `Content-Usage:` lines inside `User-agent` groups (`aipref-attach-05`)
+/// support group-wide dictionaries and optional path-prefixed entries, validate
+/// keys strictly against RFC 9651 lowercase key grammar (ignoring uppercase
+/// keys like `Train-AI=n`), and let the last valid entry for a repeated key
+/// win.
+#[test]
+fn content_usage_lines_parse_group_and_path_rules_with_strict_rfc9651_keys() {
+    let file = parse(
+        b"User-agent: *\n\
+          Content-Usage: train-ai=n, Train-AI=y, ai-use=n, train-ai=y, ai-use=INVALID\n\
+          Content-Usage: /blog/ train-ai=n, Search=n, search=y\n\
+          Content-Usage: /blog/open$ train-ai=y\n\
+          Content-Usage: UPPER=n\n",
+    );
+
+    let rules = group(&file, "*").content_usage();
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].pattern(), None);
+    assert_eq!(
+        rules[0].preferences(),
+        &[("train-ai".to_owned(), true), ("ai-use".to_owned(), false)]
+    );
+    assert_eq!(rules[1].pattern(), Some("/blog/"));
+    assert_eq!(
+        rules[1].preferences(),
+        &[("train-ai".to_owned(), false), ("search".to_owned(), true)]
+    );
+    assert_eq!(rules[2].pattern(), Some("/blog/open$"));
+    assert_eq!(rules[2].preferences(), &[("train-ai".to_owned(), true)]);
+
+    // Effective resolution: more specific path overrides less specific / group-wide.
+    assert_eq!(
+        content_usage_for(file.groups(), "/about"),
+        vec![("train-ai".to_owned(), true), ("ai-use".to_owned(), false)]
+    );
+    assert_eq!(
+        content_usage_for(file.groups(), "/blog/post"),
+        vec![
+            ("train-ai".to_owned(), false),
+            ("ai-use".to_owned(), false),
+            ("search".to_owned(), true),
+        ]
+    );
+    assert_eq!(
+        content_usage_for(file.groups(), "/blog/open"),
+        vec![
+            ("train-ai".to_owned(), true),
+            ("ai-use".to_owned(), false),
+            ("search".to_owned(), true),
+        ]
+    );
+}
+
+#[test]
+fn usage_ai_training_group_is_preserved_in_single_pass() {
+    let file = parse(
+        b"User-agent: *\nAllow: /\n\nUser-agent: __usage_ai-training\nDisallow: /articles/\nAllow: /articles/open\n",
+    );
+
+    let ai = group(&file, "__usage_ai-training");
+    assert!(!allows(ai.rules(), "/articles/1"));
+    assert!(allows(ai.rules(), "/articles/open"));
+    assert!(allows(ai.rules(), "/about"));
 }
 
 #[rstest]

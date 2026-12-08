@@ -87,10 +87,21 @@ fn refusals(judge: impl Fn(Purpose) -> Option<&'static str>) -> [bool; 3] {
     [Purpose::AiInput, Purpose::AiTrain, Purpose::Collect].map(|purpose| judge(purpose).is_some())
 }
 
-fn signals(pairs: &[(&str, bool)]) -> Vec<(String, bool)> {
+fn signals(
+    pairs: &[(&str, bool)],
+) -> Vec<(String, goodfetch_engine::robots_txt::ContentSignalValue)> {
     pairs
         .iter()
-        .map(|(name, allowed)| ((*name).to_owned(), *allowed))
+        .map(|(name, allowed)| {
+            (
+                (*name).to_owned(),
+                if *allowed {
+                    goodfetch_engine::robots_txt::ContentSignalValue::Yes
+                } else {
+                    goodfetch_engine::robots_txt::ContentSignalValue::No
+                },
+            )
+        })
         .collect()
 }
 

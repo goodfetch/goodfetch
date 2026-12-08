@@ -42,8 +42,15 @@ use url::Url;
 
 use crate::run_state::{RunState, RunStateTables};
 
+mod signals;
 #[cfg(test)]
 mod tests;
+
+pub use signals::{
+    ContentSignalValue, ContentUsageRule, content_usage_for, is_rfc9651_key,
+    parse_content_usage_dictionary,
+};
+use signals::{content_signals, parse_content_usage_rule};
 
 /// How much of a file is read: RFC 9309 §2.5's least, 500 KiB.
 pub const MAX_SIZE: usize = 500 * 1024;
@@ -72,13 +79,15 @@ impl RobotsTxt {
 }
 
 /// One group of a file: its `User-agent` lines' values, as written, its
-/// rules in file order, and its Crawl-delay.
+/// rules in file order, its Crawl-delay, its `Content-Signal` lines, and its
+/// `Content-Usage` lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     user_agents: Vec<String>,
     rules: Vec<Rule>,
     crawl_delay: Option<Duration>,
-    content_signals: Vec<(String, bool)>,
+    content_signals: Vec<(String, ContentSignalValue)>,
+    content_usage: Vec<ContentUsageRule>,
     line: usize,
 }
 
@@ -98,10 +107,16 @@ impl Group {
         self.crawl_delay
     }
 
-    /// Its `Content-Signal` lines' signals, each name in lowercase with
-    /// `true` for `yes` and `false` for `no`, in file order.
-    pub fn content_signals(&self) -> &[(String, bool)] {
+    /// Its `Content-Signal` lines' signals, each name in lowercase with its
+    /// [`ContentSignalValue`], in file order.
+    pub fn content_signals(&self) -> &[(String, ContentSignalValue)] {
         &self.content_signals
+    }
+
+    /// Its `Content-Usage` lines (`draft-ietf-aipref-attach-05`), in file
+    /// order.
+    pub fn content_usage(&self) -> &[ContentUsageRule] {
+        &self.content_usage
     }
 
     /// The line of its first `User-agent` line, from 1.
@@ -209,6 +224,7 @@ pub fn parse(bytes: &[u8]) -> RobotsTxt {
                         rules: Vec::new(),
                         crawl_delay: None,
                         content_signals: Vec::new(),
+                        content_usage: Vec::new(),
                         line: number,
                     });
                     agents_open = true;
@@ -256,25 +272,19 @@ pub fn parse(bytes: &[u8]) -> RobotsTxt {
                     group.content_signals.extend(content_signals(value));
                 }
             }
+            "content-usage" => {
+                agents_open = false;
+                if let Some(group) = file.groups.last_mut()
+                    && let Some(rule) = parse_content_usage_rule(value, number)
+                {
+                    group.content_usage.push(rule);
+                }
+            }
             "sitemap" if !value.is_empty() => file.sitemaps.push(value.to_owned()),
             _ => {}
         }
     }
     file
-}
-
-/// The signals of a `Content-Signal` line's `value`: each `name=yes` or
-/// `name=no`, its name in lowercase; any other member says nothing.
-fn content_signals(value: &str) -> impl Iterator<Item = (String, bool)> + '_ {
-    value.split(',').filter_map(|member| {
-        let (name, preference) = member.split_once('=')?;
-        let allowed = match preference.trim().to_ascii_lowercase().as_str() {
-            "yes" => true,
-            "no" => false,
-            _ => return None,
-        };
-        Some((name.trim().to_ascii_lowercase(), allowed))
-    })
 }
 
 /// Whether `rules` let a crawler request `target`, a URL's path and query
@@ -769,7 +779,9 @@ pub fn fuzz_robots_txt(data: &[u8]) {
         .map(String::from_utf8_lossy)
         .unwrap_or_default();
     let rules = file.groups().iter().flat_map(Group::rules);
-    let _ = judge(rules, &format!("/{target}"));
+    let path = format!("/{target}");
+    let _ = judge(rules, &path);
+    let _ = content_usage_for(file.groups(), &path);
 }
 
 /// The lines of `bytes`, ended by LF, CRLF or CR.

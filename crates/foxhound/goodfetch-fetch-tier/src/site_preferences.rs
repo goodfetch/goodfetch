@@ -34,19 +34,19 @@
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::Politeness;
 use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::robots_txt::{
-    self, Answer, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
+    self, Answer, ContentSignalValue, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::robots_txt::{ProductToken, applicable_groups};
+use goodfetch_page::robots_txt::{ProductToken, applicable_groups, groups_for_token};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::settings::{
     SITE_PREFERENCES_MARK_ROBOTS_TXT_IGNORED, SITE_PREFERENCES_MAX_CRAWL_DELAY,
@@ -547,6 +547,18 @@ impl SitePreferences {
         if let Some(signal) = content_signals_refusing(&applying.content_signals, purpose) {
             return Err(refused(signal).into());
         }
+        if purpose == Purpose::AiTrain
+            && let Some(rule) =
+                reading.and_then(|reading| ai_training_group_disallowed(reading.copy(), url))
+        {
+            return Err(Refusal {
+                by: RefusedBy::UseSignals,
+                message: format!(
+                    "robots.txt's `User-agent: __usage_ai-training` ({rule}) refuses the run's Purpose for `{url}`, so the request never left."
+                ),
+            }
+            .into());
+        }
         let Ok(location) = url.join(TDMREP_FILE) else {
             return Ok(allowed);
         };
@@ -692,7 +704,7 @@ struct Applying {
     /// The largest Crawl-delay of the groups that apply.
     crawl_delay: Option<Duration>,
     /// The `Content-Signal` lines of the groups that apply, in file order.
-    content_signals: Vec<(String, bool)>,
+    content_signals: Vec<(String, ContentSignalValue)>,
 }
 
 impl Applying {
@@ -738,12 +750,41 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
 }
 
 /// The `Content-Signal` lines of `groups`, in file order.
-fn signals_of(mut groups: Vec<&robots_txt::Group>) -> Vec<(String, bool)> {
+fn signals_of(mut groups: Vec<&robots_txt::Group>) -> Vec<(String, ContentSignalValue)> {
     groups.sort_by_key(|group| group.line());
     groups
         .into_iter()
         .flat_map(|group| group.content_signals().iter().cloned())
         .collect()
+}
+
+/// The RFC 9309 product token Bing and publishers use to scope AI-training
+/// opt-out rules (`User-agent: __usage_ai-training`, ahead of 2027-02-01).
+static USAGE_AI_TRAINING_TOKEN: LazyLock<ProductToken> = LazyLock::new(|| {
+    ProductToken::new("__usage_ai-training")
+        .expect("invariant: `__usage_ai-training` is a valid RFC 9309 product token")
+});
+
+/// The disallowing rule from any `User-agent: __usage_ai-training` group in
+/// `fetched` that disallows `url`, read from the already-parsed copy without
+/// falling back to `*`.
+fn ai_training_group_disallowed(fetched: &Fetched, url: &Url) -> Option<String> {
+    let Fetched::File(file) = fetched else {
+        return None;
+    };
+    let groups = groups_for_token(
+        file.groups(),
+        robots_txt::Group::user_agents,
+        &USAGE_AI_TRAINING_TOKEN,
+    );
+    if groups.is_empty() {
+        return None;
+    }
+    let rules = groups.into_iter().flat_map(robots_txt::Group::rules);
+    match robots_txt::judge(rules, &robots_txt::target(url)) {
+        Judgment::Disallowed(rule) => Some(rule.to_string()),
+        Judgment::Allowed(_) => None,
+    }
 }
 
 /// The groups of `file` that apply to a crawl whose operator token is

@@ -325,16 +325,17 @@ fn rsl_link(value: &str) -> Option<&str> {
 /// robots.txt groups that apply, in file order), that refuses `purpose`,
 /// named, if any: the last line naming its signal decides.
 pub(crate) fn content_signals_refusing(
-    signals: &[(String, bool)],
+    signals: &[(String, robots_txt::ContentSignalValue)],
     purpose: Purpose,
 ) -> Option<&'static str> {
     let wanted = purpose.content_signal()?;
-    let allowed = signals
+    let value = signals
         .iter()
         .rev()
         .find(|(name, _)| name == wanted)
-        .map(|(_, allowed)| *allowed);
-    (allowed == Some(false)).then_some("robots.txt's `Content-Signal` line")
+        .map(|(_, value)| value);
+    (value == Some(&robots_txt::ContentSignalValue::No))
+        .then_some("robots.txt's `Content-Signal` line")
 }
 
 /// One rule of a `TDMRep` file.

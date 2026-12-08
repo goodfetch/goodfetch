@@ -115,6 +115,23 @@ pub fn applicable_groups<'a, G>(
         .collect()
 }
 
+/// The groups of `groups` whose `User-agent` lines explicitly name `token`
+/// (without falling back to `*`), in file order.
+pub fn groups_for_token<'a, G>(
+    groups: &'a [G],
+    user_agents: impl Fn(&G) -> &[String],
+    token: &ProductToken,
+) -> Vec<&'a G> {
+    groups
+        .iter()
+        .filter(|group| {
+            user_agents(group)
+                .iter()
+                .any(|user_agent| token.named_by(user_agent))
+        })
+        .collect()
+}
+
 /// Whether RFC 9309 allows `character` in a product token.
 fn is_token_character(character: char) -> bool {
     character.is_ascii_alphabetic() || character == '_' || character == '-'

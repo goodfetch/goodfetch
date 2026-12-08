@@ -144,12 +144,6 @@ reason = "A sample entry of `goodfetch-protocol`, which carries `xtask codegen`'
 link = "https://github.com/goodfetch/goodfetch/issues/130"
 
 [[exception]]
-feature = "error:model_not_configured"
-evidence = "none"
-reason = "Declared for ADR 0101's model configuration boundary in #829 Slice 1; Slice 3's registry and compile tests cover it and remove this exception."
-link = "https://github.com/goodfetch/goodfetch/issues/829"
-
-[[exception]]
 feature = "operation:page.observe"
 evidence = "none"
 reason = "Protocol contract and compiler foundation landed in #829 Slices 1-3; live engine RPC wiring waits on #824's `ai` aria snapshot, whose Slice 4 conformance and SDK tests remove this exception."

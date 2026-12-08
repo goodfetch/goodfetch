@@ -1,0 +1,8 @@
+# Which of goodfetch-model-providers's top-level modules may import which (ADR 0126).
+[modules]
+adapters = ["classify", "usage"]
+classify = []
+driver = ["classify", "journal", "usage"]
+journal = []
+registry = ["adapters", "classify"]
+usage = []

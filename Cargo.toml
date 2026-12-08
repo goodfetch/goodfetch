@@ -79,6 +79,8 @@ windows-native-keyring-store = { version = "1.1.0", default-features = false }
 zbus = { version = "6.0.0", default-features = false }
 # Commands with a cleared environment in tests (goodfetch-test-support, ADR 0062).
 assert_cmd = { version = "2.2.2", default-features = false }
+# OpenAI-compatible Chat Completions adapter with Tower middleware (ADRs 0012 and 0065).
+async-openai = { version = "0.43.0", default-features = false }
 # A web handler that serves a crawl, in goodfetch-foxhound's tests: axum's
 # Router driven as a tower Service, with no socket (ADR 0081).
 axum = { version = "0.8.9", default-features = false }
@@ -219,6 +221,10 @@ goodfetch-fetch-tier = { path = "crates/foxhound/goodfetch-fetch-tier" }
 goodfetch-frontier = { path = "crates/foxhound/goodfetch-frontier" }
 # The Model provider interface every model call goes through (spec #602).
 goodfetch-model-provider = { path = "crates/goodfetch-model-provider" }
+# The built-in Model providers, driver, registry and Usage (ADRs 0012, 0101, 0129; spec #602).
+goodfetch-model-providers = { path = "crates/goodfetch-model-providers" }
+# The Scripted model, a test adapter of `goodfetch-model-provider`: only ever a dev-dependency (ADR 0125).
+goodfetch-scripted-model = { path = "crates/goodfetch-scripted-model" }
 # The MCP server shared by Collie and Foxhound (spec #608; ADRs 0070 and 0087).
 goodfetch-mcp = { path = "crates/goodfetch-mcp" }
 # The Memory site, a site served from memory through the fetch tiers' test

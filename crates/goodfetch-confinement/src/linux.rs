@@ -740,3 +740,6 @@ numbers! {
         Call::Unlink => libc::SYS_unlink,
         Call::Vfork => libc::SYS_vfork,
 }
+
+#[cfg(test)]
+mod tests;

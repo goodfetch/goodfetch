@@ -15,13 +15,18 @@
 //! Provenance marks as a main-world injection (ADRs 0019 and 0048). None of
 //! a page's overrides reaches its out-of-process frames or its workers, so
 //! each takes them on its own target before it runs (`children`): a frame
-//! `basic`'s values but the screen, which Chromium sets on a page alone,
-//! and `js_injection`'s script; a dedicated, shared or service worker the
-//! values a worker reads, its user agent, time zone and core count, and no
-//! script. A shared or service worker's `navigator.userAgent` and every
-//! worker's `navigator.platform` stay the browser's own. `engine` is not built: a
-//! `stealth` Session that leaves the method unset falls back to `basic`
-//! with its warning, and one that asks for `engine` is refused (ADR 0083).
+//! `basic`'s values but the screen, which Chromium sets on a top-level
+//! target alone (ADR 0035), and `js_injection`'s script; a dedicated, shared
+//! or service worker the values a worker reads, its user agent, time zone
+//! and core count, and no script. A headless launch passes `--user-agent`
+//! matched to the browser's version (and a `basic` Session whose drawn user
+//! agent differs from the host browser's runs in its own process with its
+//! drawn `--user-agent`) so shared and service workers read one
+//! `navigator.userAgent` with no `HeadlessChrome` (#4001); every worker's
+//! `navigator.platform` stays the host's under `basic` (ADR 0035). `engine`
+//! is not built: a `stealth` Session that leaves the method unset falls back
+//! to `basic` with its warning, and one that asks for `engine` is refused
+//! (ADR 0083).
 //! The values come from the Session's Identity profile (#993), at the
 //! version of the browser that runs it; with `stealth.generated_identity`
 //! off the Session has none, and each method shows the browser's own.
@@ -53,7 +58,7 @@ use serde_json::json;
 
 use crate::access_mode::{FingerprintMethod, MethodSource, RuntimeDomain, SessionIdentityPlan};
 use crate::browser_run::BrowserRun;
-use crate::cdp::launch::{Window, wpt_base_arguments};
+use crate::cdp::launch::{Window, is_host_window_user_agent, wpt_base_arguments};
 use crate::cdp::{CdpPage, Emulated, Geolocation, ScreenSize, TargetSession, UserAgentOverride};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_functions::{Injection, Injections};
@@ -263,11 +268,28 @@ impl FingerprintPlan {
         })
     }
 
+    /// The process-level `--user-agent` template this Session needs on its
+    /// own Chromium process when `basic`'s drawn identity differs from the
+    /// host browser's reduced window user agent (such as an Edge identity on
+    /// a Chromium build), so shared and service workers read the same
+    /// `navigator.userAgent` as the page (#4001).
+    pub(crate) fn launch_user_agent(&self) -> Option<&str> {
+        if self.method != Method::Basic {
+            return None;
+        }
+        let user_agent = self.identity.as_deref()?.user_agent.as_str();
+        (!is_host_window_user_agent(user_agent)).then_some(user_agent)
+    }
+
     /// Where its Sessions are placed: every built method shares a browser
-    /// process as contexts, and needs no launch argument of its own.
-    pub(crate) const fn placement(&self) -> Placement {
-        match self.method {
-            Method::None | Method::JsInjection | Method::Basic => Placement::Shared,
+    /// process as contexts unless `basic` needs a Session-specific
+    /// `--user-agent` launch flag for shared and service worker consistency
+    /// (#4001).
+    pub(crate) fn placement(&self) -> Placement {
+        if self.launch_user_agent().is_some() {
+            Placement::OwnProcess
+        } else {
+            Placement::Shared
         }
     }
 

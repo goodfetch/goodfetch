@@ -5668,20 +5668,24 @@ fn placement(
             settings.scoped(&BROWSER_HEADLESS).0,
         ))
     };
+    let user_agent = fingerprint.and_then(|plan| plan.launch_user_agent().map(str::to_owned));
     let browser_placement = if let Some(profile) = profile {
         BrowserPlacement::OwnProcess {
             gpc: gpc.own_browser_gpc(),
             profile: Some(profile.clone()),
+            user_agent,
         }
     } else if gpc.own_browser_gpc() {
         BrowserPlacement::OwnProcess {
             gpc: true,
             profile: None,
+            user_agent,
         }
     } else if fingerprint.is_some_and(|plan| plan.placement() == Placement::OwnProcess) {
         BrowserPlacement::OwnProcess {
             gpc: false,
             profile: None,
+            user_agent,
         }
     } else {
         BrowserPlacement::Shared

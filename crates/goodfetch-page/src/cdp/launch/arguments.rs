@@ -426,6 +426,42 @@ pub(crate) enum ProfileMode<'a> {
     InPlace { chromium_profile: Option<&'a str> },
 }
 
+/// The reduced platform token Chromium puts inside `Mozilla/5.0 (…)` on
+/// this operating system (`GetUnifiedPlatformForUserAgentReduction`).
+const HOST_UA_PLATFORM: &str = if cfg!(target_os = "windows") {
+    "Windows NT 10.0; Win64; x64"
+} else if cfg!(target_os = "macos") {
+    "Macintosh; Intel Mac OS X 10_15_7"
+} else {
+    "X11; Linux x86_64"
+};
+
+/// Chromium's reduced window user agent on this operating system at `major`
+/// (ADR 0092, issue #4001): passed as `--user-agent` on headless full-build
+/// launches so shared and service workers read `Chrome/<major>.0.0.0` rather
+/// than `HeadlessChrome/<major>.0.0.0`.
+pub(crate) fn host_window_user_agent(major: u32) -> String {
+    format!(
+        "Mozilla/5.0 ({HOST_UA_PLATFORM}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+}
+
+/// Whether `user_agent` matches Chromium's reduced window user agent on this
+/// operating system (at any Chrome major version): a `basic` Session whose
+/// drawn identity matches it shares a browser process without needing a
+/// per-Session `--user-agent` override.
+pub(crate) fn is_host_window_user_agent(user_agent: &str) -> bool {
+    let Some(rest) = user_agent
+        .strip_prefix("Mozilla/5.0 (")
+        .and_then(|rest| rest.strip_prefix(HOST_UA_PLATFORM))
+        .and_then(|rest| rest.strip_prefix(") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"))
+        .and_then(|rest| rest.strip_suffix(".0.0.0 Safari/537.36"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// What a launch decided.
 pub(crate) struct Launch<'a> {
     /// The Browser data folder, the Run's own.
@@ -434,6 +470,9 @@ pub(crate) struct Launch<'a> {
     pub(crate) headless: bool,
     /// Whether the browser is the headless shell (`browser.headless_shell`).
     pub(crate) headless_shell: bool,
+    /// Process-level `--user-agent` passed so shared and service workers read
+    /// a consistent `navigator.userAgent` with no `HeadlessChrome` (#4001).
+    pub(crate) user_agent: Option<&'a str>,
     /// `network.resolve`: host names, each with its addresses.
     pub(crate) resolve: &'a HostMapping,
     /// The size of `/dev/shm` in bytes, where one was measured.
@@ -492,6 +531,47 @@ fn push_unique(arguments: &mut Vec<String>, flag: &str) {
     }
 }
 
+fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool) {
+    let mut disabled_features: Vec<String> = Vec::new();
+    for argument in chromium_background_traffic_off() {
+        if let Some(features) = argument.strip_prefix("--disable-features=") {
+            for feature in features.split(',').filter(|feature| !feature.is_empty()) {
+                push_unique(&mut disabled_features, feature);
+            }
+        } else {
+            push_unique(arguments, &argument);
+        }
+    }
+    for entry in PLAYWRIGHT_SWITCHES
+        .iter()
+        .filter(|entry| entry.disposition == Disposition::Taken)
+    {
+        match entry.switch {
+            SwitchKind::Flag(flag) => {
+                // An in-place Profile directory keeps its real OS keychain and
+                // password store (ADR 0056; ticket #737).
+                if in_place_profile
+                    && matches!(flag, "--use-mock-keychain" | "--password-store=basic")
+                {
+                    continue;
+                }
+                push_unique(arguments, flag);
+            }
+            SwitchKind::DisabledFeature(feature) => push_unique(&mut disabled_features, feature),
+            SwitchKind::EnabledFeature(_) => {}
+        }
+    }
+    push_unique(arguments, NO_AUTO_RELOAD);
+    push_unique(arguments, NO_AUTOMATION_FLAG);
+    for feature in PRERENDER_OFF {
+        push_unique(&mut disabled_features, feature);
+    }
+    arguments.push(format!(
+        "--disable-features={}",
+        disabled_features.join(",")
+    ));
+}
+
 /// The command line of the browser `launch` describes.
 pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     let mut arguments = vec![
@@ -509,44 +589,10 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
         arguments.push("--headless".to_owned());
         arguments.push("--window-size=1280,720".to_owned());
     }
-    let mut disabled_features: Vec<String> = Vec::new();
-    for argument in chromium_background_traffic_off() {
-        if let Some(features) = argument.strip_prefix("--disable-features=") {
-            for feature in features.split(',').filter(|feature| !feature.is_empty()) {
-                push_unique(&mut disabled_features, feature);
-            }
-        } else {
-            push_unique(&mut arguments, &argument);
-        }
+    if let Some(user_agent) = launch.user_agent {
+        arguments.push(format!("--user-agent={user_agent}"));
     }
-    for entry in PLAYWRIGHT_SWITCHES
-        .iter()
-        .filter(|entry| entry.disposition == Disposition::Taken)
-    {
-        match entry.switch {
-            SwitchKind::Flag(flag) => {
-                // An in-place Profile directory keeps its real OS keychain and
-                // password store (ADR 0056; ticket #737).
-                if in_place_profile
-                    && matches!(flag, "--use-mock-keychain" | "--password-store=basic")
-                {
-                    continue;
-                }
-                push_unique(&mut arguments, flag);
-            }
-            SwitchKind::DisabledFeature(feature) => push_unique(&mut disabled_features, feature),
-            SwitchKind::EnabledFeature(_) => {}
-        }
-    }
-    push_unique(&mut arguments, NO_AUTO_RELOAD);
-    push_unique(&mut arguments, NO_AUTOMATION_FLAG);
-    for feature in PRERENDER_OFF {
-        push_unique(&mut disabled_features, feature);
-    }
-    arguments.push(format!(
-        "--disable-features={}",
-        disabled_features.join(",")
-    ));
+    append_base_switches(&mut arguments, in_place_profile);
     arguments.push(
         if launch.headless_shell {
             SHELL_WEBRTC_POLICY
@@ -609,6 +655,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         data_folder: Path::new(""),
         headless: false,
         headless_shell: false,
+        user_agent: None,
         resolve: &resolve,
         shared_memory: None,
         proxy_script: None,

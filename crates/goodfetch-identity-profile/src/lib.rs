@@ -28,4 +28,4 @@ pub use profile::{
     BrandVersion, BrowserVersion, ClientHints, ExitFacts, Geolocation, HttpProfile,
     IdentityProfile, IdentitySeed, Navigator, Screen, VideoCard,
 };
-pub use version_fields::refresh_version_fields;
+pub use version_fields::{refresh_chromium_user_agent, refresh_version_fields};

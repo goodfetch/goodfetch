@@ -96,6 +96,7 @@ pub(crate) enum BrowserPlacement {
     OwnProcess {
         gpc: bool,
         profile: Option<crate::profile_directory::ProfileDirectory>,
+        user_agent: Option<String>,
     },
 }
 
@@ -114,6 +115,13 @@ impl BrowserPlacement {
     fn profile(&self) -> Option<&crate::profile_directory::ProfileDirectory> {
         match self {
             Self::OwnProcess { profile, .. } => profile.as_ref(),
+            Self::Shared => None,
+        }
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        match self {
+            Self::OwnProcess { user_agent, .. } => user_agent.as_deref(),
             Self::Shared => None,
         }
     }
@@ -710,7 +718,11 @@ impl Pool {
                         self.shared.pins.clone(),
                         (number, window),
                         self.shared.authority.clone(),
-                        (placement.gpc(), placement.profile().cloned()),
+                        (
+                            placement.gpc(),
+                            placement.profile().cloned(),
+                            placement.user_agent().map(str::to_owned),
+                        ),
                     )),
                     own: placement.rule() == Placement::OwnProcess,
                     window,

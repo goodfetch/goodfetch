@@ -202,8 +202,8 @@ impl Identity {
     /// The command that gives a worker this identity, through its `Network`
     /// override: it sets what the worker's requests send, its
     /// `navigator.userAgentData`, and a dedicated worker's
-    /// `navigator.userAgent`; a service or shared worker's
-    /// `navigator.userAgent` stays the browser's own.
+    /// `navigator.userAgent`; shared and service workers read their
+    /// `navigator.userAgent` from the browser's launch `--user-agent` (#4001).
     pub(super) fn worker_command(&self) -> network::SetUserAgentOverrideParams {
         network::SetUserAgentOverrideParams {
             user_agent: self.user_agent.clone(),
@@ -245,14 +245,84 @@ fn window_user_agent(headless: &str) -> String {
     headless.replace(HEADLESS_PRODUCT, WINDOW_PRODUCT)
 }
 
+/// The host architecture token Chromium reports in `Sec-CH-UA-Arch`.
+const fn host_hint_architecture() -> &'static str {
+    if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+        "arm"
+    } else {
+        "x86"
+    }
+}
+
+/// The host bitness token Chromium reports in `Sec-CH-UA-Bitness`.
+const fn host_hint_bitness() -> &'static str {
+    if usize::BITS == 64 { "64" } else { "32" }
+}
+
+/// Restores the high-entropy client hints that Chromium clears when launched
+/// with `--user-agent` (`fullVersionList`, `fullVersion`, `architecture`,
+/// `bitness`, `formFactors`), leaving already-populated hints and empty-brand
+/// scripted browsers untouched (#4001).
+fn complete_high_entropy_hints(
+    mut hints: emulation::UserAgentMetadata,
+    product: &str,
+) -> emulation::UserAgentMetadata {
+    let Some(brands) = hints.brands.as_deref().filter(|brands| !brands.is_empty()) else {
+        return hints;
+    };
+    if let Some(full) = product
+        .split_once('/')
+        .map(|(_, version)| version)
+        .filter(|version| !version.is_empty())
+    {
+        let major = full.split('.').next().unwrap_or(full);
+        if hints
+            .full_version_list
+            .as_deref()
+            .is_none_or(<[_]>::is_empty)
+        {
+            hints.full_version_list = Some(
+                brands
+                    .iter()
+                    .map(|entry| emulation::UserAgentBrandVersion {
+                        brand: entry.brand.clone(),
+                        version: if entry.version == major {
+                            full.to_owned()
+                        } else {
+                            format!("{}.0.0.0", entry.version)
+                        },
+                    })
+                    .collect(),
+            );
+        }
+        if hints.full_version.as_deref().is_none_or(str::is_empty) {
+            hints.full_version = Some(full.to_owned());
+        }
+    }
+    if hints.architecture.is_empty() {
+        host_hint_architecture().clone_into(&mut hints.architecture);
+    }
+    if hints.bitness.as_deref().is_none_or(str::is_empty) {
+        hints.bitness = Some(host_hint_bitness().to_owned());
+    }
+    if !hints.mobile && hints.form_factors.as_deref().is_none_or(<[_]>::is_empty) {
+        hints.form_factors = Some(vec!["Desktop".to_owned()]);
+    }
+    hints
+}
+
 /// Reads the identity of `browser`, a headless build whose own user agent
-/// is `user_agent`.
+/// is `user_agent` and whose product string is `product`.
 ///
 /// # Errors
 ///
 /// `browser_launch_failed` when the browser does not open, load or read its
 /// secure page; a lost browser raises what [`Browser::send`] raises.
-pub(super) async fn read(browser: &Browser, user_agent: &str) -> Result<Identity, CallError> {
+pub(super) async fn read(
+    browser: &Browser,
+    user_agent: &str,
+    product: &str,
+) -> Result<Identity, CallError> {
     let opening = browser.launching();
     let created = browser
         .send(
@@ -290,7 +360,7 @@ pub(super) async fn read(browser: &Browser, user_agent: &str) -> Result<Identity
         .await;
     Ok(Identity {
         user_agent: window_user_agent(user_agent),
-        hints: hints?,
+        hints: complete_high_entropy_hints(hints?, product),
     })
 }
 
@@ -399,7 +469,7 @@ mod tests {
         Constraints, EngineFamily, ExitFacts, IdentitySeed, generate,
     };
 
-    use super::metadata;
+    use super::{complete_high_entropy_hints, emulation, metadata};
 
     #[test]
     fn client_hints_map_to_cdp_user_agent_metadata() {
@@ -428,5 +498,96 @@ mod tests {
         assert_eq!(mapped.platform, hints.platform);
         assert_eq!(mapped.bitness.as_deref(), Some(hints.bitness.as_str()));
         assert_eq!(mapped.wow64, Some(false));
+    }
+
+    #[test]
+    fn complete_high_entropy_hints_restores_fields_cleared_by_user_agent_flag() {
+        let cleared = emulation::UserAgentMetadata {
+            brands: Some(vec![
+                emulation::UserAgentBrandVersion {
+                    brand: "Not:A-Brand".to_owned(),
+                    version: "8".to_owned(),
+                },
+                emulation::UserAgentBrandVersion {
+                    brand: "Chromium".to_owned(),
+                    version: "156".to_owned(),
+                },
+            ]),
+            full_version_list: Some(Vec::new()),
+            full_version: None,
+            platform: "Linux".to_owned(),
+            platform_version: String::new(),
+            architecture: String::new(),
+            model: String::new(),
+            mobile: false,
+            bitness: Some(String::new()),
+            wow64: Some(false),
+            form_factors: Some(Vec::new()),
+        };
+
+        let completed = complete_high_entropy_hints(cleared, "Chrome/156.0.8078.4");
+
+        assert_eq!(
+            completed.full_version_list,
+            Some(vec![
+                emulation::UserAgentBrandVersion {
+                    brand: "Not:A-Brand".to_owned(),
+                    version: "8.0.0.0".to_owned(),
+                },
+                emulation::UserAgentBrandVersion {
+                    brand: "Chromium".to_owned(),
+                    version: "156.0.8078.4".to_owned(),
+                },
+            ])
+        );
+        assert_eq!(completed.full_version.as_deref(), Some("156.0.8078.4"));
+        assert_ne!(completed.architecture, "");
+        assert!(completed.bitness.as_deref().is_some_and(|b| !b.is_empty()));
+        assert_eq!(completed.form_factors, Some(vec!["Desktop".to_owned()]));
+    }
+
+    #[test]
+    fn complete_high_entropy_hints_leaves_populated_or_empty_brand_hints_intact() {
+        let populated = emulation::UserAgentMetadata {
+            brands: Some(vec![emulation::UserAgentBrandVersion {
+                brand: "Chromium".to_owned(),
+                version: "156".to_owned(),
+            }]),
+            full_version_list: Some(vec![emulation::UserAgentBrandVersion {
+                brand: "Chromium".to_owned(),
+                version: "156.0.8078.4".to_owned(),
+            }]),
+            full_version: Some("156.0.8078.4".to_owned()),
+            platform: "Linux".to_owned(),
+            platform_version: "6.8.0".to_owned(),
+            architecture: "arm".to_owned(),
+            model: String::new(),
+            mobile: false,
+            bitness: Some("64".to_owned()),
+            wow64: Some(false),
+            form_factors: Some(vec!["Desktop".to_owned()]),
+        };
+        assert_eq!(
+            complete_high_entropy_hints(populated.clone(), "Chrome/156.0.8078.4"),
+            populated
+        );
+
+        let scripted = emulation::UserAgentMetadata {
+            brands: Some(Vec::new()),
+            full_version_list: Some(Vec::new()),
+            full_version: None,
+            platform: "Linux".to_owned(),
+            platform_version: String::new(),
+            architecture: String::new(),
+            model: String::new(),
+            mobile: false,
+            bitness: None,
+            wow64: None,
+            form_factors: None,
+        };
+        assert_eq!(
+            complete_high_entropy_hints(scripted.clone(), "Chrome/156.0.8078.4"),
+            scripted
+        );
     }
 }

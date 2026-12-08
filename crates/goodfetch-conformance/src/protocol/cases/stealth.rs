@@ -1,16 +1,12 @@
-//! The page suite's Fingerprint method case (spec #599, ticket #913), on
-//! the Proving ground's consistency probe (ADR 0074): a page on
+//! The page suite's Fingerprint method case (spec #599, ticket #913; #4001),
+//! on the Proving ground's consistency probe (ADR 0074): a page on
 //! `consistency.test` with a cross-origin, out-of-process frame on
 //! `consistency-frame.test` and a dedicated, a shared and a service worker,
 //! each of which reports what its script reads. A `standard` Session
-//! shows no automation in any of them, and a `basic` Session's page, its
-//! frame and its workers read one identity (ADR 0035's rows).
-//!
-//! A shared or service worker's script still reads the browser's own
-//! `navigator.userAgent`, and a worker its machine's platform, which no
-//! override reaches yet (#4001): the case reads the user agent of the
-//! three contexts the page's overrides reach, and every context's
-//! requests.
+//! shows no automation in any of them, and both `standard` and `basic`
+//! Sessions read one `navigator.userAgent` with no `HeadlessChrome` across
+//! all five contexts and every request, while `basic`'s five contexts agree
+//! on time zone and core count (ADR 0035's rows).
 
 use std::time::Duration;
 
@@ -68,10 +64,6 @@ const CONTEXTS: [&str; 5] = [
     "/service-worker.js",
 ];
 
-/// The contexts whose script reads the user agent the page's overrides
-/// set: the main frame, its frame and its dedicated worker.
-const PAGE_CONTEXTS: [&str; 3] = ["/", "/frame", "/dedicated-worker.js"];
-
 /// The surfaces the case reads of each context's reports.
 const SURFACES: [&str; 4] = [
     "user_agent",
@@ -114,9 +106,9 @@ impl Probed {
         })
     }
 
-    /// The user agent each of [`PAGE_CONTEXTS`]' scripts read.
-    fn page_user_agents(&self) -> Vec<Option<String>> {
-        PAGE_CONTEXTS
+    /// The user agent each of [`CONTEXTS`]' scripts read.
+    fn context_user_agents(&self) -> Vec<Option<String>> {
+        CONTEXTS
             .iter()
             .map(|context| {
                 self.read(context, "user_agent")
@@ -136,10 +128,12 @@ impl Probed {
 }
 
 /// A `standard` Session shows no automation in any context of a page,
-/// frames and workers included, and a `basic` Session's page, its
-/// out-of-process frame and its dedicated worker read the user agent every
-/// request of the Session sends, while each of its five contexts reads the
-/// page's time zone and core count (ADR 0035's rows; ticket #913).
+/// frames and workers included, and every context of a `standard` or `basic`
+/// Session — the main frame, its out-of-process frame, and its dedicated,
+/// shared and service workers — reads one `navigator.userAgent` with no
+/// `HeadlessChrome`, matching every request the Session sends, while each of
+/// `basic`'s five contexts reads the page's time zone and core count (ADR
+/// 0035's rows; tickets #913 and #4001).
 fn every_context(
     connection: &mut Connection,
     site: &Site,
@@ -162,10 +156,10 @@ fn every_context(
                 .iter()
                 .all(|context| probed.read(context, "webdriver") != Some("true")),
         );
-        let agents = probed.page_user_agents();
+        let agents = probed.context_user_agents();
         checks.check(
             format!(
-                "no request of a {label} Session and no user agent its page, frame or dedicated worker reads names `HeadlessChrome`"
+                "no request of a {label} Session and no user agent any of its five contexts reads names `HeadlessChrome`"
             ),
             agents.iter().all(Option::is_some)
                 && agents
@@ -177,7 +171,7 @@ fn every_context(
         let main = agents.first().cloned().flatten();
         checks.check(
             format!(
-                "a {label} Session's page, frame and dedicated worker read the user agent each of its requests sends"
+                "every context of a {label} Session reads the user agent each of its requests sends"
             ),
             main.is_some()
                 && !probed.user_agents.is_empty()

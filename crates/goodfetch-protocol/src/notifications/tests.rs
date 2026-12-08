@@ -1,7 +1,10 @@
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{CHANNEL_SHAPE, ChannelSettings, NotificationEvent, WebhookPayload};
+use super::{
+    CHANNEL_SHAPE, ChannelSettings, ChannelTarget, NOTIFICATIONS_CHANNELS, NotificationEvent,
+    WebhookPayload,
+};
 use crate::run::{Completeness, Lifecycle, RunAxes, RunId, Verdict};
 
 /// Covers: story:11-262, story:11-263, setting:notifications.channels
@@ -63,6 +66,30 @@ fn a_webhook_channel_reads_its_url_and_signing_secret_as_secret_references() {
     json!({ "type": "telegram", "telegram": { "chat_id": "1", "bot_token": "123:hunter2" } }),
     "telegram.bot_token"
 )]
+#[case::ses_access_key_id(
+    json!({ "type": "email", "email": { "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "AKIAhunter2", "secret_access_key": "env:SES_SECRET" } } }),
+    "email.ses.access_key_id"
+)]
+#[case::ses_secret_access_key(
+    json!({ "type": "email", "email": { "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "env:SES_KEY", "secret_access_key": "hunter2-secret" } } }),
+    "email.ses.secret_access_key"
+)]
+#[case::ses_session_token(
+    json!({ "type": "email", "email": { "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "env:SES_KEY", "secret_access_key": "env:SES_SECRET", "session_token": "hunter2-token" } } }),
+    "email.ses.session_token"
+)]
+#[case::sns_access_key_id(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "region": "eu-west-1", "access_key_id": "AKIAhunter2", "secret_access_key": "env:SNS_SECRET" } }),
+    "sns.access_key_id"
+)]
+#[case::sns_secret_access_key(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "region": "eu-west-1", "access_key_id": "env:SNS_KEY", "secret_access_key": "hunter2-secret" } }),
+    "sns.secret_access_key"
+)]
+#[case::sns_session_token(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "region": "eu-west-1", "access_key_id": "env:SNS_KEY", "secret_access_key": "env:SNS_SECRET", "session_token": "hunter2-token" } }),
+    "sns.session_token"
+)]
 fn a_value_in_a_secret_references_place_is_refused_without_repeating_it(
     #[case] entry: Value,
     #[case] key: &str,
@@ -115,7 +142,13 @@ fn email(keys: Value) -> Value {
     "provider": "ses",
     "to": ["ops@example.com"],
     "from": "goodfetch@example.com",
-    "ses": { "region": "eu-west-1" },
+    "ses": {
+        "region": "eu-west-1",
+        "access_key_id": "env:SES_ACCESS_KEY_ID",
+        "secret_access_key": "env:SES_SECRET_ACCESS_KEY",
+        "session_token": "env:SES_SESSION_TOKEN",
+        "endpoint": "https://vpce-ses.eu-west-1.vpce.amazonaws.com",
+    },
 })))]
 #[case::resend(email(json!({
     "provider": "resend",
@@ -154,15 +187,15 @@ fn an_email_channel_with_what_its_provider_needs_is_read(#[case] entry: Value) {
     "email.provider"
 )]
 #[case::no_recipient(
-    email(json!({ "provider": "ses", "from": "goodfetch@example.com", "ses": { "region": "eu-west-1" } })),
+    email(json!({ "provider": "ses", "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "env:K", "secret_access_key": "env:S" } })),
     "email.to"
 )]
 #[case::empty_recipients(
-    email(json!({ "provider": "ses", "to": [], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1" } })),
+    email(json!({ "provider": "ses", "to": [], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "env:K", "secret_access_key": "env:S" } })),
     "email.to"
 )]
 #[case::no_sender(
-    email(json!({ "provider": "ses", "to": ["ops@example.com"], "ses": { "region": "eu-west-1" } })),
+    email(json!({ "provider": "ses", "to": ["ops@example.com"], "ses": { "region": "eu-west-1", "access_key_id": "env:K", "secret_access_key": "env:S" } })),
     "email.from"
 )]
 #[case::smtp_without_host(
@@ -172,6 +205,14 @@ fn an_email_channel_with_what_its_provider_needs_is_read(#[case] entry: Value) {
 #[case::ses_without_region(
     email(json!({ "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com" })),
     "email.ses.region"
+)]
+#[case::ses_without_access_key_id(
+    email(json!({ "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "secret_access_key": "env:S" } })),
+    "email.ses.access_key_id"
+)]
+#[case::ses_without_secret_access_key(
+    email(json!({ "provider": "ses", "to": ["ops@example.com"], "from": "goodfetch@example.com", "ses": { "region": "eu-west-1", "access_key_id": "env:K" } })),
+    "email.ses.secret_access_key"
 )]
 #[case::resend_without_api_key(
     email(json!({ "provider": "resend", "to": ["ops@example.com"], "from": "goodfetch@example.com" })),
@@ -291,4 +332,75 @@ fn collie_attention_set_is_collie_only() {
             "Foxhound event `{foxhound_name}` must not be in Collie's ATTENTION set"
         );
     }
+}
+
+/// An `sns` channel reads its topic, region, AWS credentials (as Secret
+/// references) and optional endpoint override, and resolves to
+/// [`ChannelTarget::Sns`].
+///
+/// Covers: story:11-264, setting:notifications.channels
+#[test]
+fn an_sns_channel_reads_its_topic_credentials_and_endpoint() {
+    let entry = json!({
+        "type": "sns",
+        "sns": {
+            "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts",
+            "region": "eu-west-1",
+            "access_key_id": "env:SNS_ACCESS_KEY_ID",
+            "secret_access_key": "env:SNS_SECRET_ACCESS_KEY",
+            "session_token": "env:SNS_SESSION_TOKEN",
+            "endpoint": "http://127.0.0.1:9000",
+        },
+    });
+    (CHANNEL_SHAPE.check)(&entry).unwrap();
+    let read = ChannelSettings::read(&entry).unwrap();
+    let Some(ChannelTarget::Sns(sns)) = read.target() else {
+        panic!("expected ChannelTarget::Sns, got {:?}", read.target());
+    };
+    assert_eq!(
+        (
+            sns.topic_arn.as_deref(),
+            sns.region.as_deref(),
+            sns.access_key_id.as_deref(),
+            sns.secret_access_key.as_deref(),
+            sns.session_token.as_deref(),
+            sns.endpoint.as_deref(),
+        ),
+        (
+            Some("arn:aws:sns:eu-west-1:123456789012:alerts"),
+            Some("eu-west-1"),
+            Some("env:SNS_ACCESS_KEY_ID"),
+            Some("env:SNS_SECRET_ACCESS_KEY"),
+            Some("env:SNS_SESSION_TOKEN"),
+            Some("http://127.0.0.1:9000"),
+        )
+    );
+}
+
+/// Covers: setting:notifications.channels
+#[rstest]
+#[case::no_sns_keys(json!({ "type": "sns" }), "sns.topic_arn")]
+#[case::missing_region(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "access_key_id": "env:K", "secret_access_key": "env:S" } }),
+    "sns.region"
+)]
+#[case::missing_access_key_id(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "region": "eu-west-1", "secret_access_key": "env:S" } }),
+    "sns.access_key_id"
+)]
+#[case::missing_secret_access_key(
+    json!({ "type": "sns", "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:alerts", "region": "eu-west-1", "access_key_id": "env:K" } }),
+    "sns.secret_access_key"
+)]
+fn an_sns_channel_missing_required_keys_is_refused(#[case] entry: Value, #[case] key: &str) {
+    let refused = (CHANNEL_SHAPE.check)(&entry).unwrap_err();
+    assert!(refused.contains(&format!("`{key}`")), "{refused}");
+}
+
+/// `notifications.channels` is no longer listed as unbuilt (#3955).
+///
+/// Covers: story:11-264, setting:notifications.channels
+#[test]
+fn notifications_channels_is_built() {
+    assert_eq!(NOTIFICATIONS_CHANNELS.unbuilt, None);
 }

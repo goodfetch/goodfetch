@@ -39,7 +39,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _,
 use url::Url;
 
 /// The name the SMTP receiver's certificate is for, mapped to loopback.
-const HOST: &str = "mail.test";
+pub(crate) const HOST: &str = "mail.test";
 
 /// When the reported event happened.
 const OCCURRED_AT: u64 = 1_764_000_000;
@@ -163,7 +163,7 @@ pub(crate) fn summary(failure: &Failure) -> (&'static str, bool, Option<Duration
 
 /// How the receiver secures its connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Security {
+pub(crate) enum Security {
     /// TLS from the first byte.
     Tls,
     /// A plain connection that offers `STARTTLS`.
@@ -187,12 +187,19 @@ enum Step {
 
 /// The receiver's replies: its scripted ones, else a success.
 #[derive(Clone, Debug)]
-struct Script {
+pub(crate) struct Script {
     security: Security,
     replies: Vec<(Step, &'static str)>,
 }
 
 impl Script {
+    /// A receiver using `security` that answers every step with success.
+    pub(crate) fn ok(security: Security) -> Self {
+        Self {
+            security,
+            replies: Vec::new(),
+        }
+    }
     /// The text scripted for `step`, else a success's.
     fn scripted(&self, step: Step) -> &'static str {
         let scripted = self
@@ -230,24 +237,28 @@ impl Script {
 
 /// What the receiver got: each command line, and the message's lines.
 #[derive(Clone, Debug, Default)]
-struct Seen {
-    connections: usize,
-    commands: Vec<String>,
-    data: String,
+pub(crate) struct Seen {
+    pub(crate) connections: usize,
+    pub(crate) commands: Vec<String>,
+    pub(crate) data: String,
 }
 
 /// The receiver: its port, its authority's file, and what it got.
-struct Receiver {
-    port: u16,
-    authority: std::path::PathBuf,
-    seen: Arc<Mutex<Seen>>,
+pub(crate) struct Receiver {
+    pub(crate) port: u16,
+    pub(crate) authority: std::path::PathBuf,
+    pub(crate) seen: Arc<Mutex<Seen>>,
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "the stand-in mail server, outside the engine, runs its accept loop on the test's runtime and writes its authority before any engine runs (ADR 0062)"
 )]
-fn receiver(runtime: &tokio::runtime::Runtime, env: &TestEnv, script: Script) -> Receiver {
+pub(crate) fn receiver(
+    runtime: &tokio::runtime::Runtime,
+    env: &TestEnv,
+    script: Script,
+) -> Receiver {
     let authority_key = rcgen::KeyPair::generate().unwrap();
     let mut authority_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     authority_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

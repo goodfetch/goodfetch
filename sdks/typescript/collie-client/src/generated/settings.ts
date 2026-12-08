@@ -235,7 +235,7 @@ const SPELLING: Spelling = {
     throttle: { setting: "throttle", value: { fields: { "download_bytes_per_second": "downloadBytesPerSecond", "upload_bytes_per_second": "uploadBytesPerSecond" } } },
   }],
   notifications: ["notifications", {
-    channels: { setting: "channels", value: { values: { fields: { "email": ["email", { fields: { "api_key": "apiKey" } }], "sns": ["sns", { fields: { "topic_arn": "topicArn" } }], "telegram": ["telegram", { fields: { "bot_token": "botToken", "chat_id": "chatId" } }] } } } },
+    channels: { setting: "channels", value: { values: { fields: { "email": ["email", { fields: { "api_key": "apiKey", "ses": ["ses", { fields: { "access_key_id": "accessKeyId", "secret_access_key": "secretAccessKey", "session_token": "sessionToken" } }] } }], "sns": ["sns", { fields: { "access_key_id": "accessKeyId", "secret_access_key": "secretAccessKey", "session_token": "sessionToken", "topic_arn": "topicArn" } }], "telegram": ["telegram", { fields: { "bot_token": "botToken", "chat_id": "chatId" } }] } } } },
   }],
   ops: ["ops", {
     address: "address",

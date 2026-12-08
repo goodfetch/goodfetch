@@ -18,8 +18,9 @@ use goodfetch_protocol::plugin::notification::{
     NotificationSendParams, NotificationSendResult,
 };
 
-use super::{Accounts, Failure, PluginCall, Primitive};
+use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
 use crate::call_error::{CallError, named};
+use crate::client::Client;
 use crate::clock::Clock;
 use crate::deadline::Deadline;
 use crate::plugin_host::instance::{
@@ -112,6 +113,85 @@ impl NotificationPrimitives for ProcessNotificationChannel {
             params,
             CallOptions::effect(deadline.clone(), uncertain),
         )))
+    }
+}
+
+/// A Notification channel implemented by an SDK handler on the Run's owning
+/// Connection (ADRs 0027 and 0104): sends `notification.send` with `handler`
+/// naming it, cancels with `$/cancel` if the deadline passes, and returns the
+/// raw reply without copying (ADR 0140's E1).
+#[derive(Clone, Debug)]
+pub struct SdkNotificationChannel {
+    name: String,
+    channel: String,
+    client: Client,
+    clock: Clock,
+}
+
+impl SdkNotificationChannel {
+    /// The SDK-handler Notification channel `name` (serving `channel`) served
+    /// by `client`, timed on `clock`.
+    #[must_use]
+    pub fn new(name: String, channel: String, client: Client, clock: Clock) -> Self {
+        Self {
+            name,
+            channel,
+            client,
+            clock,
+        }
+    }
+
+    async fn call_client(
+        &self,
+        params: &NotificationSendParams,
+        deadline: Option<&Deadline>,
+    ) -> Result<Received, CallFailure> {
+        let wire_params = NotificationSendParams {
+            event_id: params.event_id.clone(),
+            event: params.event,
+            text: params.text.clone(),
+            link: params.link.clone(),
+            handler: Some(self.name.clone()),
+        };
+        call_sdk_handler(
+            &self.client,
+            &self.clock,
+            NOTIFICATION_SEND,
+            &wire_params,
+            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
+            || unavailable(&self.channel),
+            (
+                NOTIFICATION_HANDLER_FAILED.name,
+                &[
+                    ("channel", &self.channel),
+                    ("handler", &self.name),
+                    ("event_id", &params.event_id),
+                ],
+            ),
+        )
+        .await
+    }
+}
+
+impl NotificationPrimitives for SdkNotificationChannel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn send<'call>(
+        &'call self,
+        params: &'call NotificationSendParams,
+    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+        Box::pin(self.call_client(params, None))
+    }
+
+    fn send_under<'call>(
+        &'call self,
+        params: &'call NotificationSendParams,
+        deadline: &'call Deadline,
+        _uncertain: Arc<dyn UncertainReporter>,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        Some(Box::pin(self.call_client(params, Some(deadline))))
     }
 }
 

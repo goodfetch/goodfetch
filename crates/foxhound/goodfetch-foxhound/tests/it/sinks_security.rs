@@ -1206,3 +1206,5 @@ fn non_webhook_sink_hostnames_resolving_to_private_addresses_are_refused() {
     }
     let _ = engine.finish_with_stderr();
 }
+
+mod notification_canaries;

@@ -17,7 +17,8 @@ use std::sync::{Arc, OnceLock};
 use data_encoding::BASE64;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::{RunEndHandler, RunEndObserver, RunEndedContext};
+use goodfetch_engine::runs::{RunEndCheck, RunEndHandler, RunEndObserver, RunEndedContext};
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::webhook_signing::{Signer, SigningKey};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler, Requested};
 use goodfetch_protocol::catalog::SharedType;
@@ -25,15 +26,19 @@ use goodfetch_protocol::connection::{NOT_IN_PRODUCT, Surface};
 use goodfetch_protocol::entries::product_of_value;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::notifications::{
-    NOTIFICATION_SUBSCRIBE, NOTIFICATION_UNSUBSCRIBE, NotificationEvent,
-    NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams,
-    NotificationUnsubscribeResult,
+    ChannelTarget, NOTIFICATION_SUBSCRIBE, NOTIFICATION_UNSUBSCRIBE, NOTIFICATIONS_CHANNELS,
+    NotificationEvent, NotificationSubscribeParams, NotificationSubscribeResult,
+    NotificationUnsubscribeParams, NotificationUnsubscribeResult,
 };
-use goodfetch_protocol::run::{RunAxes, RunId};
+use goodfetch_protocol::run::{RunAxes, RunId, RunReport};
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use crate::channels::{
+    BuildInputs, BuildOutcome, PluginChannelContext, ProviderEndpoints, build_channel, matches_runs,
+};
+use crate::dispatch::configured_channels;
 use crate::driver::Driver;
 use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
@@ -155,7 +160,7 @@ impl SubscriptionStore {
             ) else {
                 continue;
             };
-            let entry = driver.deliver(&channel, message).await?;
+            let entry = driver.deliver_now(&channel, message).await?;
             outcomes.push((sub.channel, entry));
         }
         Ok(outcomes)
@@ -164,12 +169,93 @@ impl SubscriptionStore {
 
 struct SubscriptionRunEndObserver {
     store: SubscriptionStore,
+    endpoints: ProviderEndpoints,
     rate_limit: OnceLock<Arc<RateLimit>>,
 }
 
+async fn has_configured_channels(check: &RunEndCheck<'_>) -> bool {
+    if let Some(resolved) = check.settings {
+        return resolved
+            .value(&NOTIFICATIONS_CHANNELS)
+            .as_object()
+            .is_some_and(|map| !map.is_empty());
+    }
+    let snapshot = check.engine.settings().snapshot().await;
+    snapshot.resolved().is_ok_and(|resolved| {
+        resolved
+            .value(&NOTIFICATIONS_CHANNELS)
+            .as_object()
+            .is_some_and(|map| !map.is_empty())
+    })
+}
+
+fn run_end_message(
+    report: &RunReport,
+    event: NotificationEvent,
+    product: goodfetch_protocol::catalog::Product,
+    occurred_at: std::time::SystemTime,
+) -> Message {
+    // Carry only Run identifiers, axes and catalog error code — never cookies,
+    // Records or page content (ADR 0027; issue 1385 / 3955).
+    let text = match &report.error {
+        Some(error) => format!(
+            "Run `{}` ended with lifecycle `{:?}`, verdict `{:?}`, completeness `{:?}`, error `{}`.",
+            report.run_id.as_str(),
+            report.lifecycle,
+            report.verdict,
+            report.completeness,
+            error.code,
+        ),
+        None => format!(
+            "Run `{}` ended with lifecycle `{:?}`, verdict `{:?}`, completeness `{:?}`.",
+            report.run_id.as_str(),
+            report.lifecycle,
+            report.verdict,
+            report.completeness,
+        ),
+    };
+    Message {
+        event_id: event_id_for_run_end(&report.run_id, &event),
+        event,
+        run_id: Some(report.run_id.clone()),
+        schedule_id: None,
+        product,
+        title: format!("Run {} {}", report.run_id.as_str(), event.as_str()),
+        text,
+        link: None,
+        occurred_at,
+    }
+}
+
+async fn resolve_run_end_settings(context: &RunEndedContext<'_>) -> Option<Resolved> {
+    if let Some(resolved) = context.settings {
+        return Some(resolved.clone());
+    }
+    let snapshot = context.engine.settings().snapshot().await;
+    match snapshot.resolved() {
+        Ok(resolved) => Some(resolved.clone()),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                run_id = %context.report.run_id,
+                "cannot resolve settings for notification delivery"
+            );
+            None
+        }
+    }
+}
+
 impl RunEndHandler for SubscriptionRunEndObserver {
-    fn has_work(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async move { !self.store.is_empty().await })
+    fn has_work<'a>(
+        &'a self,
+        check: &'a RunEndCheck<'a>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.store.is_empty().await {
+                return true;
+            }
+            has_configured_channels(check).await
+        })
     }
 
     fn on_run_end<'a>(
@@ -177,9 +263,6 @@ impl RunEndHandler for SubscriptionRunEndObserver {
         context: &'a RunEndedContext<'a>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if self.store.is_empty().await {
-                return;
-            }
             let report = context.report;
             let axes = RunAxes {
                 run_id: report.run_id.clone(),
@@ -191,49 +274,86 @@ impl RunEndHandler for SubscriptionRunEndObserver {
             if events.is_empty() {
                 return;
             }
-            let clock = context.engine.clock();
-            let snapshot = context.engine.settings().snapshot().await;
-            let resolved = match snapshot.resolved() {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    tracing::warn!(%error, run_id = %report.run_id, "cannot resolve settings for notification delivery");
-                    return;
-                }
+            let Some(resolved) = resolve_run_end_settings(context).await else {
+                return;
             };
+            let has_subscriptions = !self.store.is_empty().await;
+            let run_tags: Vec<String> = context
+                .tags
+                .iter()
+                .map(|tag| tag.as_str().to_owned())
+                .collect();
+            let matching_channels: Vec<_> = configured_channels(&resolved)
+                .into_iter()
+                .filter(|(_, cfg)| matches_runs(cfg.runs.as_deref(), &run_tags))
+                .collect();
+            if !has_subscriptions && matching_channels.is_empty() {
+                return;
+            }
+            let clock = context.engine.clock();
             let endpoint =
-                NotificationEndpoint::of(resolved, clock, context.engine.blocking_threads());
+                NotificationEndpoint::of(&resolved, clock, context.engine.blocking_threads());
             let rate_limit = self
                 .rate_limit
                 .get_or_init(|| Arc::new(RateLimit::new(clock)));
+            let driver = Driver::new(
+                Ledger::new(context.state.clone()),
+                Arc::clone(rate_limit),
+                clock,
+            );
+            let needs_process_plugin = matching_channels
+                .iter()
+                .any(|(_, cfg)| matches!(cfg.target(), Some(ChannelTarget::Other(_))));
+            let plugin_scope = needs_process_plugin.then(|| context.notification_plugins());
+            let inputs = BuildInputs {
+                run_id: Some(&report.run_id),
+                secrets: context.secrets,
+                endpoint: &endpoint,
+                clock,
+                overrides: &self.endpoints,
+                plugin: Some(PluginChannelContext {
+                    resolved: &resolved,
+                    plugins: plugin_scope.as_ref().map(|(_, plugins)| plugins.as_ref()),
+                    sandbox_probe: context.engine.sandbox_probe(),
+                    sdk_handlers: context.sdk_handlers,
+                }),
+            };
             for event in events {
-                let message = Message {
-                    event_id: event_id_for_run_end(&report.run_id, &event),
-                    event,
-                    run_id: Some(report.run_id.clone()),
-                    schedule_id: None,
-                    product: context.product,
-                    title: format!("Run {} {}", report.run_id.as_str(), event.as_str()),
-                    text: format!(
-                        "Run `{}` ended with lifecycle `{:?}` and verdict `{:?}`.",
-                        report.run_id.as_str(),
-                        report.lifecycle,
-                        report.verdict
-                    ),
-                    link: None,
-                    occurred_at: clock.wall(),
-                };
-                if let Err(error) = self
-                    .store
-                    .deliver(&message, context.state, &endpoint, rate_limit, &clock)
-                    .await
+                let message = run_end_message(report, event, context.product, clock.wall());
+                if has_subscriptions
+                    && let Err(error) = self
+                        .store
+                        .deliver(&message, context.state, &endpoint, rate_limit, &clock)
+                        .await
                 {
                     tracing::warn!(
                         %error,
                         run_id = %report.run_id,
                         event = event.as_str(),
-                        "failed to record notification delivery for run end"
+                        "failed to record subscription notification delivery for run end"
                     );
                 }
+                for (name, cfg) in &matching_channels {
+                    if !cfg.receives_for(event, context.product) {
+                        continue;
+                    }
+                    let BuildOutcome::Built(channel) = build_channel(name, cfg, &inputs).await
+                    else {
+                        continue;
+                    };
+                    if let Err(error) = channel.deliver_now(&driver, &message).await {
+                        tracing::warn!(
+                            %error,
+                            channel = %name,
+                            run_id = %report.run_id,
+                            event = event.as_str(),
+                            "failed to record notification delivery for run end"
+                        );
+                    }
+                }
+            }
+            if let Some((plugin_owner, _)) = plugin_scope {
+                plugin_owner.stop().await;
             }
         })
     }
@@ -279,10 +399,18 @@ pub fn contribution() -> Contribution {
 /// Same as [`contribution`], sharing an externally-held [`SubscriptionStore`].
 #[must_use]
 pub fn contribution_with_store(store: SubscriptionStore) -> Contribution {
+    contribution_with(store, ProviderEndpoints::default())
+}
+
+/// Same as [`contribution`], configuring both [`SubscriptionStore`] and
+/// optional [`ProviderEndpoints`] overrides for fixed-endpoint hosted providers.
+#[must_use]
+pub fn contribution_with(store: SubscriptionStore, endpoints: ProviderEndpoints) -> Contribution {
     let sub_store = store.clone();
     let unsub_store = store.clone();
     let observer = RunEndObserver::new(SubscriptionRunEndObserver {
         store,
+        endpoints,
         rate_limit: OnceLock::new(),
     });
     Contribution::new("notification")

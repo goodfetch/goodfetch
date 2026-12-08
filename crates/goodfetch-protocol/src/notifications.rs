@@ -6,6 +6,10 @@
 //! files, since a channel names a destination and the secrets that reach it.
 //! A destination's URL and every credential are Secret references, never
 //! the value itself.
+//!
+//! Size: one catalog module holding the Notification channel settings shapes,
+//! validation, open event vocabulary, and subscription operations together so
+//! `ENTRIES` and `CHANNEL_SHAPE` stay in one place.
 
 use std::borrow::Cow;
 
@@ -43,6 +47,9 @@ pub const WEBHOOK: &str = "webhook";
 
 /// The `type` of the `email` channel.
 const EMAIL: &str = "email";
+
+/// The `type` of the `sns` channel.
+const SNS: &str = "sns";
 
 /// What a `webhook` channel's delivery carries in its `data`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -124,7 +131,9 @@ pub struct ChannelSmtp {
     pub password: Option<String>,
 }
 
-/// An `email` channel's Amazon SES region.
+/// An `email` channel's Amazon SES settings: its AWS region, credentials
+/// (Secret references) and optional endpoint URL override (such as a VPC
+/// endpoint or local stand-in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSes {
@@ -132,6 +141,24 @@ pub struct ChannelSes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub region: Option<String>,
+    /// The Secret reference of the AWS access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub access_key_id: Option<String>,
+    /// The Secret reference of the AWS secret access key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub secret_access_key: Option<String>,
+    /// Optional Secret reference of the AWS session token for temporary
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub session_token: Option<String>,
+    /// Optional SES endpoint URL override (such as a VPC endpoint or local
+    /// stand-in); defaults to `https://email.<region>.amazonaws.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub endpoint: Option<String>,
 }
 
 /// An `email` channel's Mailgun domain and region.
@@ -206,7 +233,8 @@ pub struct ChannelTelegram {
     pub bot_token: Option<String>,
 }
 
-/// An `sns` channel's topic (#3680).
+/// An `sns` channel's topic, AWS credentials (Secret references) and optional
+/// endpoint URL override (#3680, #3955).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSns {
@@ -218,6 +246,29 @@ pub struct ChannelSns {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub region: Option<String>,
+    // Issue #3955 names AWS credentials and endpoint identically on
+    // `ChannelSes` and `ChannelSns`; `#[serde(deny_unknown_fields)]`
+    // prevents `#[serde(flatten)]`, so these flat fields stay inline.
+    // jscpd:ignore-start
+    /// The Secret reference of the AWS access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub access_key_id: Option<String>,
+    /// The Secret reference of the AWS secret access key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub secret_access_key: Option<String>,
+    /// Optional Secret reference of the AWS session token for temporary
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub session_token: Option<String>,
+    /// Optional SNS endpoint URL override (such as a VPC endpoint or local
+    /// stand-in); defaults to `https://sns.<region>.amazonaws.com/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub endpoint: Option<String>,
+    // jscpd:ignore-end
 }
 
 /// One Notification channel, the entry of its name in
@@ -287,6 +338,8 @@ impl ChannelSettings {
         }
         let email = settings.email.as_ref();
         let smtp = email.and_then(|email| email.smtp.as_ref());
+        let ses = email.and_then(|email| email.ses.as_ref());
+        let sns = settings.sns.as_ref();
         let references = [
             ("url", settings.url.as_deref()),
             (
@@ -309,11 +362,35 @@ impl ChannelSettings {
                 smtp.and_then(|smtp| smtp.password.as_deref()),
             ),
             (
+                "email.ses.access_key_id",
+                ses.and_then(|ses| ses.access_key_id.as_deref()),
+            ),
+            (
+                "email.ses.secret_access_key",
+                ses.and_then(|ses| ses.secret_access_key.as_deref()),
+            ),
+            (
+                "email.ses.session_token",
+                ses.and_then(|ses| ses.session_token.as_deref()),
+            ),
+            (
                 "telegram.bot_token",
                 settings
                     .telegram
                     .as_ref()
                     .and_then(|telegram| telegram.bot_token.as_deref()),
+            ),
+            (
+                "sns.access_key_id",
+                sns.and_then(|sns| sns.access_key_id.as_deref()),
+            ),
+            (
+                "sns.secret_access_key",
+                sns.and_then(|sns| sns.secret_access_key.as_deref()),
+            ),
+            (
+                "sns.session_token",
+                sns.and_then(|sns| sns.session_token.as_deref()),
             ),
         ];
         for (key, text) in references {
@@ -339,6 +416,9 @@ impl ChannelSettings {
         }
         if settings.channel_type.as_deref() == Some(EMAIL) {
             email_needs(settings.email.as_ref())?;
+        }
+        if settings.channel_type.as_deref() == Some(SNS) {
+            sns_needs(settings.sns.as_ref())?;
         }
         Ok(settings)
     }
@@ -381,6 +461,22 @@ fn email_needs(email: Option<&ChannelEmail>) -> Result<(), String> {
         EmailProvider::Ses if email.ses.as_ref().is_none_or(|ses| ses.region.is_none()) => {
             missing("email.ses.region", "`eu-west-1`")
         }
+        EmailProvider::Ses
+            if email
+                .ses
+                .as_ref()
+                .is_none_or(|ses| ses.access_key_id.is_none()) =>
+        {
+            missing("email.ses.access_key_id", "`env:SES_ACCESS_KEY_ID`")
+        }
+        EmailProvider::Ses
+            if email
+                .ses
+                .as_ref()
+                .is_none_or(|ses| ses.secret_access_key.is_none()) =>
+        {
+            missing("email.ses.secret_access_key", "`env:SES_SECRET_ACCESS_KEY`")
+        }
         EmailProvider::Resend
         | EmailProvider::Postmark
         | EmailProvider::Sendgrid
@@ -404,6 +500,38 @@ fn email_needs(email: Option<&ChannelEmail>) -> Result<(), String> {
         | EmailProvider::Sendgrid
         | EmailProvider::Mailgun => Ok(()),
     }
+}
+
+/// Whether an `sns` channel's keys name its topic ARN, region and AWS
+/// credential Secret references, or the first key it misses.
+fn sns_needs(sns: Option<&ChannelSns>) -> Result<(), String> {
+    let missing = |key: &str, example: &str| {
+        Err(format!(
+            "an `sns` channel names its `{key}`, such as {example}"
+        ))
+    };
+    let Some(sns) = sns else {
+        return missing(
+            "sns.topic_arn",
+            "`arn:aws:sns:eu-west-1:123456789012:goodfetch`",
+        );
+    };
+    if sns.topic_arn.is_none() {
+        return missing(
+            "sns.topic_arn",
+            "`arn:aws:sns:eu-west-1:123456789012:goodfetch`",
+        );
+    }
+    if sns.region.is_none() {
+        return missing("sns.region", "`eu-west-1`");
+    }
+    if sns.access_key_id.is_none() {
+        return missing("sns.access_key_id", "`env:SNS_ACCESS_KEY_ID`");
+    }
+    if sns.secret_access_key.is_none() {
+        return missing("sns.secret_access_key", "`env:SNS_SECRET_ACCESS_KEY`");
+    }
+    Ok(())
 }
 
 /// Whether `text`, the value of the key `key` names, is a Secret reference
@@ -459,12 +587,25 @@ pub const CHANNEL_SHAPE: ValueShape = ValueShape {
                         "username": "env:SMTP_USER",
                         "password": "env:SMTP_PASSWORD",
                     },
-                    "ses": { "region": "eu-west-1" },
+                    "ses": {
+                        "region": "eu-west-1",
+                        "access_key_id": "env:SES_ACCESS_KEY_ID",
+                        "secret_access_key": "env:SES_SECRET_ACCESS_KEY",
+                        "session_token": "env:SES_SESSION_TOKEN",
+                        "endpoint": "https://email.eu-west-1.amazonaws.com",
+                    },
                     "api_key": "env:EMAIL_API_KEY",
                     "mailgun": { "domain": "mg.example.com", "region": "eu" },
                 },
                 "telegram": { "chat_id": "-1001234567890", "bot_token": "env:TELEGRAM_TOKEN" },
-                "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:goodfetch", "region": "eu-west-1" },
+                "sns": {
+                    "topic_arn": "arn:aws:sns:eu-west-1:123456789012:goodfetch",
+                    "region": "eu-west-1",
+                    "access_key_id": "env:SNS_ACCESS_KEY_ID",
+                    "secret_access_key": "env:SNS_SECRET_ACCESS_KEY",
+                    "session_token": "env:SNS_SESSION_TOKEN",
+                    "endpoint": "https://sns.eu-west-1.amazonaws.com",
+                },
                 "webhook": { "secret": "env:HOOK_SECRET", "payload": "thin" },
             }),
             json!({
@@ -656,9 +797,11 @@ pub enum ChannelTarget<'a> {
     },
     /// An `email` channel with its provider configuration.
     Email(&'a ChannelEmail),
+    /// An `sns` channel with its topic, region and AWS credentials.
+    Sns(&'a ChannelSns),
     /// A built-in channel type whose required fields are missing.
     Incomplete,
-    /// Any other channel type (such as `sns` or a Plugin short name).
+    /// Any other channel type (a Plugin short name).
     Other(&'a str),
 }
 
@@ -753,6 +896,11 @@ impl ChannelSettings {
                 self.email
                     .as_ref()
                     .map_or(ChannelTarget::Incomplete, ChannelTarget::Email),
+            ),
+            "sns" => Some(
+                self.sns
+                    .as_ref()
+                    .map_or(ChannelTarget::Incomplete, ChannelTarget::Sns),
             ),
             other => Some(ChannelTarget::Other(other)),
         }

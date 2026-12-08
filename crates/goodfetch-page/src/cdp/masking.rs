@@ -34,6 +34,29 @@ impl CdpPage {
     ///
     /// Dropping the future may leave some of the values set.
     pub(crate) async fn emulate_opening(&self, values: &Emulated) -> Result<(), CallError> {
+        self.apply_emulated(values, false).await
+    }
+
+    /// Re-applies `values` after a Lent page's attach ends (ADR 0089; #921).
+    /// Clears any prior locale override first so Chromium never rejects the
+    /// replacement with "Another locale override is already in effect".
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave some of the values set.
+    pub(crate) async fn reapply_emulate_opening(&self, values: &Emulated) -> Result<(), CallError> {
+        self.apply_emulated(values, true).await
+    }
+
+    async fn apply_emulated(
+        &self,
+        values: &Emulated,
+        clear_locale_first: bool,
+    ) -> Result<(), CallError> {
         if let Some(agent) = &values.user_agent {
             self.page
                 .opening_command(&emulation::SetUserAgentOverrideParams {
@@ -55,6 +78,11 @@ impl CdpPage {
                 .await?;
         }
         if let Some(locale) = &values.locale {
+            if clear_locale_first {
+                self.page
+                    .opening_command(&emulation::SetLocaleOverrideParams { locale: None })
+                    .await?;
+            }
             self.page
                 .opening_command(&emulation::SetLocaleOverrideParams {
                     locale: Some(locale.clone()),
@@ -105,6 +133,20 @@ impl CdpPage {
     ///
     /// The code of opening a page when the browser refuses.
     pub(crate) async fn add_init_script_opening(&self, source: String) -> Result<(), CallError> {
+        self.add_init_script_opening_id(source).await.map(drop)
+    }
+
+    /// Adds `source` as an opening init script (running immediately on the
+    /// current document) and returns Chromium's script identifier so a later
+    /// re-apply can replace it without duplicating scripts (#921).
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses.
+    pub(crate) async fn add_init_script_opening_id(
+        &self,
+        source: String,
+    ) -> Result<String, CallError> {
         self.page
             .opening_command(&page::AddScriptToEvaluateOnNewDocumentParams {
                 source,
@@ -112,6 +154,21 @@ impl CdpPage {
                 include_command_line_api: None,
                 run_immediately: Some(true),
             })
+            .await
+            .map(|added| added.identifier)
+    }
+
+    /// Removes a previously added opening init script by identifier (#921).
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses.
+    pub(crate) async fn remove_init_script_opening(
+        &self,
+        identifier: String,
+    ) -> Result<(), CallError> {
+        self.page
+            .opening_command(&page::RemoveScriptToEvaluateOnNewDocumentParams { identifier })
             .await
             .map(drop)
     }

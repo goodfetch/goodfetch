@@ -1,5 +1,11 @@
 PRAGMA foreign_keys=OFF;
 BEGIN TRANSACTION;
+CREATE TABLE cdp_provider_limits (
+            key TEXT NOT NULL PRIMARY KEY,
+            ceiling INTEGER,
+            ceiling_changed_at INTEGER
+        ) STRICT;
+INSERT INTO "cdp_provider_limits" VALUES('cdp_provider cloud-browser.test:443',1,1767603610300);
 CREATE TABLE crawl_delays (
             key TEXT NOT NULL,
             location TEXT NOT NULL,

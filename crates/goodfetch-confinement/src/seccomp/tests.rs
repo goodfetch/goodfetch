@@ -148,6 +148,50 @@ fn socketpair_makes_only_unix_sockets() {
 #[case::none(NetworkLevel::None)]
 #[case::proxy_tcp(NetworkLevel::ProxyTcp)]
 #[case::direct(NetworkLevel::Direct)]
+fn prlimit64_only_targets_the_calling_process(#[case] level: NetworkLevel) {
+    let rules = rules(level);
+    let prlimit_rules: Vec<&Rule> = rules
+        .iter()
+        .filter(|rule| rule.call == Call::Prlimit64)
+        .collect();
+
+    assert!(
+        !prlimit_rules
+            .iter()
+            .any(|rule| rule.verdict == Verdict::Allow && rule.when.is_none()),
+        "{level:?} must not allow prlimit64 unconditionally"
+    );
+
+    let verdict = |pid| {
+        prlimit_rules
+            .iter()
+            .filter(|rule| matches(rule, pid))
+            .map(|rule| rule.verdict)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(verdict(0), vec![Verdict::Allow]);
+    for non_zero in [
+        1_u64,
+        2,
+        u64::from(u32::MAX),
+        1_u64 << 32,
+        (1_u64 << 32) | 0x002a,
+        1_u64 << 63,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            verdict(non_zero),
+            vec![Verdict::Refuse],
+            "{level:?} must refuse prlimit64 for pid {non_zero:#x}"
+        );
+    }
+}
+
+#[rstest]
+#[case::none(NetworkLevel::None)]
+#[case::proxy_tcp(NetworkLevel::ProxyTcp)]
+#[case::direct(NetworkLevel::Direct)]
 fn every_network_level_has_a_non_empty_list(#[case] level: NetworkLevel) {
     assert_ne!(rules(level), Vec::new());
 }

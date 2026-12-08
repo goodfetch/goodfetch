@@ -111,6 +111,7 @@ mod masking;
 mod memory;
 mod navigation;
 mod paused;
+pub(crate) mod provider_limits;
 mod reads;
 mod requests;
 pub(crate) mod running_browser;

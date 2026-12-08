@@ -5,14 +5,15 @@ use crate::catalog::SettingScope::{Connection, Label, Page, Run, Session};
 use crate::catalog::{Setting, SettingScope};
 use crate::entries::MODULES;
 use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
+use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, LOCATOR_TEST_ID_ATTRIBUTE};
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
-    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_NAVIGATION,
-    TIMEOUT_RUN,
+    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_CHALLENGE,
+    TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION, TIMEOUT_RUN,
 };
 
 /// Every Setting the catalog declares.
@@ -34,12 +35,15 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_contact_is_the_runs_alone(&IDENTIFIED_CONTACT, &[Connection, Run])]
 #[case::a_session_proxy_is_chosen_as_it_opens(&PROXY_SERVER, &[Connection, Run, Session])]
 #[case::a_session_source_is_its_own_argument(&SESSION_SOURCE, &[Connection, Run, Label])]
+#[case::session_pool_sources_matches_session_source_scopes(&SESSION_POOL_SOURCES, &[Connection, Run, Label])]
 #[case::secret_placeholders_apply_to_a_label_and_a_session(&SECRETS_PLACEHOLDERS, &[Connection, Run, Label, Session])]
 #[case::a_label_forces_its_own_tier(&FETCH_TIER, &[Connection, Run, Label])]
 #[case::the_tier_race_is_the_runs_alone(&FETCH_TIER_RACE, &[Connection, Run])]
 #[case::politeness_is_the_runs_alone(&POLITENESS_DOMAIN_CONCURRENCY, &[Connection, Run])]
 #[case::a_runs_own_timeout_is_its_argument(&TIMEOUT_RUN, &[Connection])]
 #[case::a_run_wide_setting(&TIMEOUT_NAVIGATION, &[Connection, Run])]
+#[case::challenge_wait_applies_to_a_session(&TIMEOUT_CHALLENGE_WAIT, &[Connection, Run, Session])]
+#[case::challenge_ladder_timeout_applies_to_a_session(&TIMEOUT_CHALLENGE, &[Connection, Run, Session])]
 #[case::configuration_alone_sets_the_providers(&PROXY_PROVIDERS, &[])]
 fn a_setting_applies_to_the_scopes_adr_0083_gives_it(
     #[case] setting: &Setting,

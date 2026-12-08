@@ -27,6 +27,7 @@ use crate::foxhound::fetch::{
     FETCH_TIER,
 };
 use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
@@ -38,8 +39,8 @@ use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, FILTER_LISTS_ANNOYANCES, FILTER_LISTS_FIRST_PARTY_SCRIPTS,
     FILTER_LISTS_TRACKERS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_RECOVERY_AGENT,
-    SESSION_RECOVERY_HUMAN_PAUSE, SESSION_RECOVERY_REFRESH, SESSION_SOURCE, TIMEOUT_HOOK,
-    TIMEOUT_RUN,
+    SESSION_RECOVERY_HUMAN_PAUSE, SESSION_RECOVERY_REFRESH, SESSION_SOURCE, TIMEOUT_CHALLENGE,
+    TIMEOUT_CHALLENGE_WAIT, TIMEOUT_HOOK, TIMEOUT_RUN,
 };
 use crate::tls::{TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 
@@ -52,7 +53,7 @@ const PROXY_PREFIX: &str = "proxy.";
 /// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 15] = [
+const SESSION_SETTINGS: [&Setting; 17] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -66,6 +67,8 @@ const SESSION_SETTINGS: [&Setting; 15] = [
     &SESSION_RECOVERY_HUMAN_PAUSE,
     &SESSION_RECOVERY_REFRESH,
     &SESSION_RECOVERY_AGENT,
+    &TIMEOUT_CHALLENGE_WAIT,
+    &TIMEOUT_CHALLENGE,
     &SECRETS_PLACEHOLDERS,
     &CODE_SOURCES,
 ];
@@ -80,7 +83,7 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 26] = [
+pub const LABEL_SETTINGS: [&Setting; 27] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -106,6 +109,7 @@ pub const LABEL_SETTINGS: [&Setting; 26] = [
     &TIMEOUT_HOOK,
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
+    &SESSION_POOL_SOURCES,
     &SECRETS_PLACEHOLDERS,
 ];
 
@@ -148,7 +152,7 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
 /// 0055 and 0056; #1617): local addresses and their rotation blocks, TLS
 /// files, and browser executable and profile paths. Any other key set at
 /// `[group_member.<name>]` is refused with `setting_not_applicable`.
-pub const GROUP_MEMBER_SETTINGS: [&Setting; 11] = [
+pub const GROUP_MEMBER_SETTINGS: [&Setting; 12] = [
     &EGRESS_LOCAL_ADDRESSES,
     &EGRESS_ROTATION_BLOCK_IPV4,
     &EGRESS_ROTATION_BLOCK_IPV6,
@@ -159,6 +163,7 @@ pub const GROUP_MEMBER_SETTINGS: [&Setting; 11] = [
     &TLS_CLIENT_CERTIFICATES,
     &BROWSER_EXECUTABLE_PATH,
     &SESSION_SOURCE,
+    &SESSION_POOL_SOURCES,
     &ADVERTISE_URL,
 ];
 

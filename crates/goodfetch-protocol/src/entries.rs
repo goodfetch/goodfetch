@@ -120,7 +120,7 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 70] = [
+pub const YIELDING: [&Yielding; 71] = [
     &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
@@ -154,6 +154,7 @@ pub const YIELDING: [&Yielding; 70] = [
     &foxhound::continuous::CRAWL_REVISIT_DOMAIN_SHARE_YIELDS_TO_BATCH,
     &foxhound::continuous::KEEP_ALIVE_YIELDS_TO_CONTINUOUS,
     &foxhound::fetch::HTTP_FROM_YIELDS_TO_A_LOGIN,
+    &foxhound::fetch::HTTP_FROM_YIELDS_TO_POOL_SOURCES,
     &page::access_mode::ACCESS_MODE_YIELDS_TO_BORROWED,
     &page::access_mode::HEADLESS_YIELDS_TO_BORROWED,
     &page::access_mode::HEADLESS_SHELL_YIELDS_TO_BORROWED,

@@ -6,13 +6,15 @@
 //! from its opening (`js_injection`).
 //!
 //! An out-of-process frame takes the same overrides on its own target but
-//! for its screen, which Chromium sets on the top-level target alone, so
-//! the frame's stays its window's. A worker takes those it reads: its user
-//! agent, through `Network`, which its `navigator` reads too (its
-//! `navigator.platform` stays the machine's whatever the override says),
-//! its time zone and its core count; its locale is its page's, which
-//! Chromium refuses to override a second time, and it has no screen and no
-//! geolocation.
+//! for its screen, which Chromium sets on the top-level target alone (ADR
+//! 0035, #4001), so the frame's stays its display's. A worker takes those it
+//! reads: its user agent, through `Network`, which its requests, client
+//! hints and dedicated worker's `navigator.userAgent` read (shared and
+//! service workers read `navigator.userAgent` from the browser's launch
+//! `--user-agent`, and every worker's `navigator.platform` stays the host's
+//! under `basic`, ADR 0035), its time zone and its core count; its locale is
+//! its page's, which Chromium refuses to override a second time, and it has
+//! no screen and no geolocation.
 
 use goodfetch_cdp::generated::{emulation, page};
 use goodfetch_engine::CallError;

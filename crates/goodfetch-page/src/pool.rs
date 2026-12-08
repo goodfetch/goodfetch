@@ -86,8 +86,9 @@ use rules::{Limits, Opens, Seats, Stage, Use};
 
 /// How a Session's seat is placed in its Run's browser pool: shared with
 /// other Sessions of the Run, or in a browser process of its own, which
-/// alone may enable browser-wide Global Privacy Control (`gpc`, ADR 0048)
-/// or launch on an in-place Profile directory (ADR 0056, ticket #737).
+/// alone may enable browser-wide Global Privacy Control (`gpc`, ADR 0048),
+/// launch on an in-place Profile directory (ADR 0056, ticket #737), or pass
+/// a Session-specific `--user-agent` (`user_agent`, #4001).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserPlacement {
     /// Shares the first browser of the Run with room.
@@ -96,6 +97,7 @@ pub(crate) enum BrowserPlacement {
     OwnProcess {
         gpc: bool,
         profile: Option<crate::profile_directory::ProfileDirectory>,
+        user_agent: Option<String>,
     },
 }
 
@@ -114,6 +116,13 @@ impl BrowserPlacement {
     fn profile(&self) -> Option<&crate::profile_directory::ProfileDirectory> {
         match self {
             Self::OwnProcess { profile, .. } => profile.as_ref(),
+            Self::Shared => None,
+        }
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        match self {
+            Self::OwnProcess { user_agent, .. } => user_agent.as_deref(),
             Self::Shared => None,
         }
     }
@@ -710,7 +719,11 @@ impl Pool {
                         self.shared.pins.clone(),
                         (number, window),
                         self.shared.authority.clone(),
-                        (placement.gpc(), placement.profile().cloned()),
+                        (
+                            placement.gpc(),
+                            placement.profile().cloned(),
+                            placement.user_agent().map(str::to_owned),
+                        ),
                     )),
                     own: placement.rule() == Placement::OwnProcess,
                     window,

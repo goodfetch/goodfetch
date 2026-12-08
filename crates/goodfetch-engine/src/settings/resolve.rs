@@ -17,6 +17,7 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::{Authority, Product, Setting, ValueKind};
 use goodfetch_protocol::entries::{ANALYSIS_BUDGET_RULE, PRESET_SOURCES, PresetSource, YIELDING};
 use goodfetch_protocol::governor::{THREAD_COUNT_SHAPE, ThreadCount};
+use goodfetch_protocol::model::{MODEL_REFERENCE_SHAPE, ModelReference};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::PLUGINS;
@@ -757,6 +758,16 @@ impl SettingValue<'_> for SecretReference {
 
     fn read(value: &Value) -> Option<Self> {
         SecretReference::parse(value.as_str()?).ok()
+    }
+}
+
+impl SettingValue<'_> for ModelReference {
+    fn reads(kind: &ValueKind) -> bool {
+        matches!(kind, ValueKind::Shape(shape) if **shape == MODEL_REFERENCE_SHAPE)
+    }
+
+    fn read(value: &Value) -> Option<Self> {
+        ModelReference::parse(value.as_str()?).ok()
     }
 }
 

@@ -838,6 +838,17 @@
       ]
     },
     {
+      "id": "command:locator.observe",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:locator.press",
       "kind": "command",
       "area": 11,
@@ -1191,6 +1202,17 @@
     },
     {
       "id": "command:page.mouse.wheel",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:page.observe",
       "kind": "command",
       "area": 11,
       "milestone": null,
@@ -3069,6 +3091,17 @@
       "id": "error:model_handler_failed",
       "kind": "error",
       "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:model_not_configured",
+      "kind": "error",
+      "area": 9,
       "milestone": null,
       "status": "active",
       "products": [
@@ -6525,6 +6558,17 @@
       ]
     },
     {
+      "id": "operation:locator.observe",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.press",
       "kind": "operation",
       "area": 5,
@@ -7001,6 +7045,17 @@
       "id": "operation:page.new_cdp_session",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.observe",
+      "kind": "operation",
+      "area": 9,
       "milestone": null,
       "status": "active",
       "products": [
@@ -11998,6 +12053,28 @@
       "id": "setting:admission.max_requests_per_minute",
       "kind": "setting",
       "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:ai.model",
+      "kind": "setting",
+      "area": 9,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:ai.providers",
+      "kind": "setting",
+      "area": 9,
       "milestone": null,
       "status": "active",
       "products": [

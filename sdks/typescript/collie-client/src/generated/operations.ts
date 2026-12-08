@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
 import { wireOperationNames } from "../wire.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorActionParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorActionParams, LocatorBool, LocatorEvaluateAllParams, LocatorObserveParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, ObserveResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageObserveParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -65,6 +65,7 @@ export interface CollieOperationTypes {
   "locator.hover": { params: ForceLocatorParams; result: Acted };
   "locator.is_hidden": { params: LocatorQueryParams; result: LocatorBool };
   "locator.is_visible": { params: LocatorQueryParams; result: LocatorBool };
+  "locator.observe": { params: LocatorObserveParams; result: ObserveResult };
   "locator.press": { params: PressParams; result: Acted };
   "locator.press_sequentially": { params: PressSequentiallyParams; result: Acted };
   "locator.scroll_collect": { params: LocatorScrollCollectParams; result: ScrollCollected };
@@ -105,6 +106,7 @@ export interface CollieOperationTypes {
   "page.mouse.up": { params: MouseButtonParams; result: Acted };
   "page.mouse.wheel": { params: MouseWheelParams; result: Acted };
   "page.new_cdp_session": { params: PageNewCdpSessionParams; result: CdpSessionOpened };
+  "page.observe": { params: PageObserveParams; result: ObserveResult };
   "page.on": { params: PageOnParams; result: PageOnEnded };
   "page.on_dialog": { params: PageOnDialogParams; result: DialogsEnded };
   "page.pause": { params: PagePauseParams; result: HumanPauseResult };
@@ -234,6 +236,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "locator.hover": EXPERIMENTAL,
   "locator.is_hidden": EXPERIMENTAL,
   "locator.is_visible": EXPERIMENTAL,
+  "locator.observe": EXPERIMENTAL,
   "locator.press": EXPERIMENTAL,
   "locator.press_sequentially": EXPERIMENTAL,
   "locator.scroll_collect": EXPERIMENTAL,
@@ -274,6 +277,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "page.mouse.up": EXPERIMENTAL,
   "page.mouse.wheel": EXPERIMENTAL,
   "page.new_cdp_session": EXPERIMENTAL,
+  "page.observe": EXPERIMENTAL,
   "page.on": EXPERIMENTAL,
   "page.on_dialog": EXPERIMENTAL,
   "page.pause": EXPERIMENTAL,
@@ -403,6 +407,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "locator.hover": "effect",
   "locator.is_hidden": "read",
   "locator.is_visible": "read",
+  "locator.observe": "read",
   "locator.press": "effect",
   "locator.press_sequentially": "effect",
   "locator.scroll_collect": "effect",
@@ -443,6 +448,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "page.mouse.up": "effect",
   "page.mouse.wheel": "effect",
   "page.new_cdp_session": "effect",
+  "page.observe": "read",
   "page.on": "read",
   "page.on_dialog": "idempotent_write",
   "page.pause": "effect",
@@ -1055,6 +1061,16 @@ export class CollieOperations {
   }
 
   /**
+   * Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorObserve(params: LocatorObserveParams, options: CallOptions = {}): Promise<ObserveResult> {
+    warnExperimental("locator.observe");
+    return this.#caller.call("locator.observe", params, options);
+  }
+
+  /**
    * Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
    *
    * @experimental
@@ -1446,6 +1462,16 @@ export class CollieOperations {
   pageNewCDPSession(params: PageNewCdpSessionParams, options: CallOptions = {}): Promise<CdpSessionOpened> {
     warnExperimental("page.new_cdp_session");
     return this.#caller.call("page.new_cdp_session", params, options);
+  }
+
+  /**
+   * Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  pageObserve(params: PageObserveParams, options: CallOptions = {}): Promise<ObserveResult> {
+    warnExperimental("page.observe");
+    return this.#caller.call("page.observe", params, options);
   }
 
   /**

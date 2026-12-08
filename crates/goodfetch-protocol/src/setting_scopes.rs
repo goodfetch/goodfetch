@@ -27,6 +27,7 @@ use crate::foxhound::fetch::{
     FETCH_TIER,
 };
 use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use crate::model::{AI_MODEL, AI_PROVIDERS};
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
@@ -52,7 +53,7 @@ const PROXY_PREFIX: &str = "proxy.";
 /// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 17] = [
+const SESSION_SETTINGS: [&Setting; 18] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -70,6 +71,7 @@ const SESSION_SETTINGS: [&Setting; 17] = [
     &TIMEOUT_CHALLENGE,
     &SECRETS_PLACEHOLDERS,
     &CODE_SOURCES,
+    &AI_PROVIDERS,
 ];
 
 /// The settings a crawl's Label sets over its Run's for its requests (ADR
@@ -82,7 +84,7 @@ const SESSION_SETTINGS: [&Setting; 17] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 26] = [
+pub const LABEL_SETTINGS: [&Setting; 27] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -109,6 +111,7 @@ pub const LABEL_SETTINGS: [&Setting; 26] = [
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
     &SECRETS_PLACEHOLDERS,
+    &AI_MODEL,
 ];
 
 /// The scopes whose own `settings` may set `setting`, outermost first:
@@ -127,7 +130,7 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
         &[]
     } else if name == TIMEOUT_RUN.name || matches!(setting.authority, Authority::ConnectionAlone) {
         &[Connection]
-    } else if name == CONTENT_EXTRACTOR.name {
+    } else if name == CONTENT_EXTRACTOR.name || name == AI_MODEL.name {
         &[Connection, Run, Label, Session, Page]
     } else if name == LOCATOR_TEST_ID_ATTRIBUTE.name || name == ACTION_FORCE.name {
         &[Connection, Run, Session, Page]

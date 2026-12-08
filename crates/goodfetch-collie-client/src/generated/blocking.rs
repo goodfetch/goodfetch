@@ -889,6 +889,23 @@ impl Page {
         )
     }
 
+    /// Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn observe(
+        &self,
+        instruction: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::observe::ObserveResult>,
+        ::goodfetch_protocol::page::observe::PageObserveParams,
+    > {
+        crate::blocking::Call::new(self.inner.observe(instruction), self.inner.host.runtime())
+    }
+
     /// Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1399,6 +1416,23 @@ impl Locator {
         &self,
     ) -> crate::blocking::Query<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
         crate::blocking::Query::new(self.inner.is_visible(), self.inner.host.runtime())
+    }
+
+    /// Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn observe(
+        &self,
+        instruction: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::observe::ObserveResult>,
+        ::goodfetch_protocol::page::observe::LocatorObserveParams,
+    > {
+        crate::blocking::Call::new(self.inner.observe(instruction), self.inner.host.runtime())
     }
 
     /// Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -2015,6 +2049,22 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseMovePar
     /// last on the point; none for one, as `0` is. At most 1000.
     pub fn steps(self, steps: u32) -> Self {
         self.edit(move |request| request.steps = Some(steps))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::observe::LocatorObserveParams> {
+    /// Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+    /// for this call alone (ADR 0101).
+    pub fn model(self, model: impl Into<String>) -> Self {
+        self.edit(move |request| request.model = Some(model.into()))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::observe::PageObserveParams> {
+    /// Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+    /// for this call alone (ADR 0101).
+    pub fn model(self, model: impl Into<String>) -> Self {
+        self.edit(move |request| request.model = Some(model.into()))
     }
 }
 

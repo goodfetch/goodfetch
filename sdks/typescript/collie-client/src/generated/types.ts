@@ -1973,6 +1973,20 @@ export type NothingDone =
  */
 export type NotificationData = FullNotification | ThinNotification;
 /**
+ * How an AI verb step was resolved (ADR 0091), open (ADR 0079).
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `plan`: Replayed from the Run's Plan with no model call.
+ * - `model`: Compiled by a model because the Plan lacked this entry.
+ * - `repair`: Recompiled once by a model after the Plan entry drifted.
+ * - `journal`: Reused from the Effect journal without performing it again (ADR 0010).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "StepSource".
+ */
+export type StepSource = "plan" | "model" | "repair" | "journal" | (string & {});
+/**
  * A table of the Operator policy: what it sets, what it sets and locks, and
  * its caps.
  *
@@ -8624,6 +8638,35 @@ export interface LocatorEvaluateAllParams {
   world?: World | null;
 }
 /**
+ * What `locator.observe` takes: the scoping locator, the instruction, and
+ * optional model and timeout overrides.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorObserveParams".
+ */
+export interface LocatorObserveParams {
+  /**
+   * What elements to look for inside the scope element, in plain words.
+   */
+  instruction: string;
+  /**
+   * The locator whose matched element bounds what the model sees and may
+   * target; must match one element.
+   */
+  locator: Locator;
+  /**
+   * Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+   * for this call alone (ADR 0101).
+   */
+  model?: string | null;
+  /**
+   * How long this AI call may take, in milliseconds, at least 1: absent for
+   * `timeout.ai`, `null` for none, though an enclosing timeout still applies
+   * (ADRs 0080 and 0091).
+   */
+  timeout?: number | null;
+}
+/**
  * What a non-waiting locator question takes: the locator to check once.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -9146,6 +9189,13 @@ export interface UsageAmount {
    */
   currency?: string | null;
 }
+/**
+ * What `model_not_configured` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ModelNotConfiguredDetails".
+ */
+export interface ModelNotConfiguredDetails {}
 /**
  * What `model_unavailable` details (ADR 0101).
  *
@@ -10135,6 +10185,67 @@ export interface NotificationUnsubscribeResult {
   removed: boolean;
 }
 /**
+ * What `page.observe` and `locator.observe` answer: the `StepResult` wire
+ * shape carrying `output`, `step` and `usage` (ADRs 0091 and 0101).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ObserveResult".
+ */
+export interface ObserveResult {
+  /**
+   * Candidate elements matching the instruction; empty when nothing fits.
+   */
+  output: Observed[];
+  /**
+   * How the step was resolved.
+   */
+  step: StepReport;
+  /**
+   * The Usage of the model calls made for this step (ADR 0101).
+   */
+  usage: ModelUsage;
+}
+/**
+ * One candidate returned by `page.observe` or `locator.observe` (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Observed".
+ */
+export interface Observed {
+  /**
+   * The page API expression reaching this element in the caller's language
+   * (ADR 0079).
+   */
+  code: string;
+  /**
+   * The model's description of why this element fits the instruction.
+   */
+  description: string;
+  /**
+   * A plain locator for the candidate element, usable with any page API
+   * call.
+   */
+  locator: Locator;
+}
+/**
+ * How an AI verb step was resolved (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "StepReport".
+ */
+export interface StepReport {
+  /**
+   * The Model reference that answered the step when a model ran; absent
+   * when replayed without a model.
+   */
+  model?: string | null;
+  /**
+   * Whether the step came from the Plan, a fresh model call, a Repair, or
+   * the Effect journal.
+   */
+  source: StepSource;
+}
+/**
  * The Operator policy as `config.policy_read` reads it.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -10621,6 +10732,34 @@ export interface PageNewCdpSessionParams {
    * The page.
    */
   pageId: PageId;
+}
+/**
+ * What `page.observe` takes: the page, the instruction, and optional model
+ * and timeout overrides.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageObserveParams".
+ */
+export interface PageObserveParams {
+  /**
+   * What elements to look for on the page, in plain words.
+   */
+  instruction: string;
+  /**
+   * Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+   * for this call alone (ADR 0101).
+   */
+  model?: string | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * How long this AI call may take, in milliseconds, at least 1: absent for
+   * `timeout.ai`, `null` for none, though an enclosing timeout still applies
+   * (ADRs 0080 and 0091).
+   */
+  timeout?: number | null;
 }
 /**
  * What `page.on_dialog` takes: the page whose dialogs its handler

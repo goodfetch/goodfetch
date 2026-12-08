@@ -754,6 +754,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   }
 
   /**
+   * Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async observe(instruction: types.PageObserveParams["instruction"], options: { readonly model?: types.PageObserveParams["model"] | undefined; readonly timeout?: types.PageObserveParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.ObserveResult> {
+    warnExperimental("page.observe");
+    return this.#host.call("page.observe", defined({ pageId: this.#host.id, instruction, model: options.model, timeout: timeoutOf(options.timeout, "timeout.ai") }), { signal: options.signal, deadline: { key: "timeout.ai", value: options.timeout } });
+  }
+
+  /**
    * Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
    *
    * @experimental
@@ -1057,6 +1067,16 @@ export class Locator extends LocatorMethods {
   async isVisible(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
     warnExperimental("locator.is_visible");
     return (await this.#host.call("locator.is_visible", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async observe(instruction: types.LocatorObserveParams["instruction"], options: { readonly model?: types.LocatorObserveParams["model"] | undefined; readonly timeout?: types.LocatorObserveParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.ObserveResult> {
+    warnExperimental("locator.observe");
+    return this.#host.call("locator.observe", defined({ locator: this.#host.id, instruction, model: options.model, timeout: timeoutOf(options.timeout, "timeout.ai") }), { signal: options.signal, deadline: { key: "timeout.ai", value: options.timeout } });
   }
 
   /**

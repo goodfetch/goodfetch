@@ -64,18 +64,26 @@ operations = ["page.go_back", "page.go_forward"]
 [[obligation]]
 text = "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`."
 opens = true
-operations = ["page.act", "page.observe", "page.extract", "page.agent"]
-pending = "Area 9 builds the AI verbs (ADR 0091)."
+operations = ["page.observe"]
+
+[[obligation]]
+text = "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`."
+opens = true
+operations = ["page.act", "page.extract", "page.agent"]
+pending = "Area 9 builds the remaining AI verbs (ADR 0091)."
+
+[[obligation]]
+text = "A read never scrolls (ADR 0121)"
+operations = ["page.observe"]
 
 [[obligation]]
 text = "A read never scrolls (ADR 0121)"
 operations = [
-  "page.observe",
   "page.extract",
   "page.aria_snapshot",
   "locator.aria_snapshot",
 ]
-pending = "Area 9 builds the AI verbs and the aria snapshot (ADR 0091)."
+pending = "Area 9 builds extract and the aria snapshot (ADR 0091)."
 
 [[obligation]]
 text = "In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121)."

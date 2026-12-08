@@ -28,6 +28,44 @@ class ConnectionAdmissionSettings(TypedDict):
     """
 
 
+class AIProvidersEntry(TypedDict):
+    """One declared Model provider entry under `ai.providers.<name>` (ADR 0101)."""
+
+    api_key: NotRequired[str | None]
+    """Optional API key as a Secret reference (`env:NAME`, etc.); never a raw
+    key value. Sent only to `base_url`.
+    """
+
+    base_url: str
+    """The provider's HTTP or HTTPS base URL, without credentials, query or
+    fragment, such as `http://127.0.0.1:8080/v1` or `https://api.example.test/v1`.
+    """
+
+    format: Literal["openai", "anthropic", "gemini"]
+    """The API format the provider speaks (`openai`, `anthropic` or `gemini`)."""
+
+    headers: NotRequired[Mapping[str, str]]
+    """Optional additional HTTP headers sent only to `base_url`; every header
+    value is a Secret reference, never a literal secret.
+    """
+
+
+class ConnectionAISettings(TypedDict):
+    """The `ai` settings of `FoxhoundSettings`."""
+
+    model: NotRequired[str | None]
+    """The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+
+    `ai.model`.
+    """
+
+    providers: NotRequired[Mapping[str, AIProvidersEntry]]
+    """Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).
+
+    `ai.providers`.
+    """
+
+
 class BrowserGeolocation(TypedDict):
     """Coordinates emulated for `browser.geolocation` (spec #578, Playwright's
     shape).
@@ -3322,6 +3360,8 @@ class FoxhoundSettings(TypedDict):
 
     admission: NotRequired[ConnectionAdmissionSettings]
 
+    ai: NotRequired[ConnectionAISettings]
+
     browser: NotRequired[ConnectionBrowserSettings]
 
     browser_cache: NotRequired[ConnectionBrowserCacheSettings]
@@ -3458,6 +3498,22 @@ class RunAdmissionSettings(TypedDict):
     """How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
 
     `admission.max_requests_per_minute`.
+    """
+
+
+class RunAISettings(TypedDict):
+    """The `ai` settings of `CrawlSettings`."""
+
+    model: NotRequired[str | None]
+    """The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+
+    `ai.model`.
+    """
+
+    providers: NotRequired[Mapping[str, AIProvidersEntry]]
+    """Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).
+
+    `ai.providers`.
     """
 
 
@@ -5668,6 +5724,8 @@ class CrawlSettings(TypedDict):
 
     admission: NotRequired[RunAdmissionSettings]
 
+    ai: NotRequired[RunAISettings]
+
     browser: NotRequired[RunBrowserSettings]
 
     browser_cache: NotRequired[RunBrowserCacheSettings]
@@ -5783,6 +5841,16 @@ class CrawlSettings(TypedDict):
     wall: NotRequired[RunWallSettings]
 
     warc: NotRequired[RunWarcSettings]
+
+
+class LabelAISettings(TypedDict):
+    """The `ai` settings of `LabelSettings`."""
+
+    model: NotRequired[str | None]
+    """The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+
+    `ai.model`.
+    """
 
 
 class LabelContentSettings(TypedDict):
@@ -5999,6 +6067,8 @@ class LabelSettings(TypedDict):
     A key left out inherits, `None` clears a setting that can be cleared,
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
+
+    ai: NotRequired[LabelAISettings]
 
     content: NotRequired[LabelContentSettings]
 

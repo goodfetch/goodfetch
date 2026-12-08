@@ -17,6 +17,14 @@ use serde_json::Value;
 use crate::catalog::{Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion};
 use crate::open_value::UnknownValue;
 
+mod settings;
+
+pub use settings::{
+    AI_MODEL, AI_PROVIDERS, DECLARED_MODEL_PROVIDER_SHAPE, DeclaredModelProvider,
+    MODEL_NOT_CONFIGURED, MODEL_REFERENCE_SHAPE, ModelNotConfiguredDetails, ModelProviderFormat,
+    ModelReference, ModelReferenceError, is_valid_provider_name,
+};
+
 /// What the engine asks a Model provider in one call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelRequest {
@@ -311,10 +319,10 @@ pub const ENTRIES: Entries = Entries {
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[MODEL_UNAVAILABLE],
+    error_codes: &[MODEL_UNAVAILABLE, MODEL_NOT_CONFIGURED],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[],
+    settings: &[AI_MODEL, AI_PROVIDERS],
     hook_stages: &[],
     shared_type_values: &[],
 };

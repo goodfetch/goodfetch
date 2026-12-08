@@ -34,6 +34,7 @@ use goodfetch_protocol::foxhound::dataset::DATASET_SETTINGS_SHAPE;
 use goodfetch_protocol::foxhound::fetch::{KEPT_RESPONSE_URL_SHAPE, SAMPLE_REFRESH_SHAPE};
 use goodfetch_protocol::foxhound::frontier::PATH_BUDGET_SHAPE;
 use goodfetch_protocol::foxhound::sink::SINK_SHAPE;
+use goodfetch_protocol::model::DECLARED_MODEL_PROVIDER_SHAPE;
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
 use goodfetch_protocol::page::browser_host::BROWSER_HOST_SHAPE;
 use goodfetch_protocol::page::emulation::{
@@ -63,7 +64,7 @@ use super::{HEADER, Setter, comment};
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
 /// builds, and the shape's own `check` reads that type. A new shape a key
 /// takes fails the generation until it is listed here.
-const SHAPES: [(&ValueShape, &str); 28] = [
+const SHAPES: [(&ValueShape, &str); 29] = [
     (
         &KEPT_RESPONSE_URL_SHAPE,
         "::goodfetch_protocol::foxhound::fetch::KeptResponseUrl",
@@ -175,6 +176,10 @@ const SHAPES: [(&ValueShape, &str); 28] = [
     (
         &SCHEDULE_PAUSE_TIMEOUT_SHAPE,
         "::goodfetch_protocol::schedule::SchedulePauseTimeout",
+    ),
+    (
+        &DECLARED_MODEL_PROVIDER_SHAPE,
+        "::goodfetch_protocol::model::DeclaredModelProvider",
     ),
 ];
 

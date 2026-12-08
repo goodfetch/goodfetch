@@ -14906,6 +14906,50 @@
       ],
       "type": "object"
     },
+    "LocatorObserveParams": {
+      "additionalProperties": false,
+      "description": "What `locator.observe` takes: the scoping locator, the instruction, and\noptional model and timeout overrides.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "instruction": {
+          "arrived_in": "0.1",
+          "description": "What elements to look for inside the scope element, in plain words.",
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator whose matched element bounds what the model sees and may\ntarget; must match one element."
+        },
+        "model": {
+          "arrived_in": "0.1",
+          "description": "Optional Model reference (`<provider>/<model id>`) overriding `ai.model`\nfor this call alone (ADR 0101).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long this AI call may take, in milliseconds, at least 1: absent for\n`timeout.ai`, `null` for none, though an enclosing timeout still applies\n(ADRs 0080 and 0091).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.ai",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "locator",
+        "instruction"
+      ],
+      "type": "object"
+    },
     "LocatorQuery": {
       "additionalProperties": false,
       "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
@@ -16123,6 +16167,20 @@
         "cache_write_tokens",
         "output_tokens",
         "reasoning_tokens"
+      ],
+      "type": "object"
+    },
+    "ModelNotConfiguredDetails": {
+      "description": "What `model_not_configured` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "How to configure a model (`ai.model` or per-call `model`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fix"
       ],
       "type": "object"
     },
@@ -17975,6 +18033,61 @@
         }
       ]
     },
+    "ObserveResult": {
+      "description": "What `page.observe` and `locator.observe` answer: the `StepResult` wire\nshape carrying `output`, `step` and `usage` (ADRs 0091 and 0101).",
+      "properties": {
+        "output": {
+          "arrived_in": "0.1",
+          "description": "Candidate elements matching the instruction; empty when nothing fits.",
+          "items": {
+            "$ref": "#/$defs/Observed"
+          },
+          "type": "array"
+        },
+        "step": {
+          "$ref": "#/$defs/StepReport",
+          "arrived_in": "0.1",
+          "description": "How the step was resolved."
+        },
+        "usage": {
+          "$ref": "#/$defs/ModelUsage",
+          "arrived_in": "0.1",
+          "description": "The Usage of the model calls made for this step (ADR 0101)."
+        }
+      },
+      "required": [
+        "output",
+        "step",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "Observed": {
+      "description": "One candidate returned by `page.observe` or `locator.observe` (ADR 0091).",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The page API expression reaching this element in the caller's language\n(ADR 0079).",
+          "type": "string"
+        },
+        "description": {
+          "arrived_in": "0.1",
+          "description": "The model's description of why this element fits the instruction.",
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "A plain locator for the candidate element, usable with any page API\ncall."
+        }
+      },
+      "required": [
+        "locator",
+        "description",
+        "code"
+      ],
+      "type": "object"
+    },
     "OperatorPolicyRead": {
       "description": "The Operator policy as `config.policy_read` reads it.",
       "properties": {
@@ -18716,6 +18829,50 @@
       },
       "required": [
         "page_id"
+      ],
+      "type": "object"
+    },
+    "PageObserveParams": {
+      "additionalProperties": false,
+      "description": "What `page.observe` takes: the page, the instruction, and optional model\nand timeout overrides.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "instruction": {
+          "arrived_in": "0.1",
+          "description": "What elements to look for on the page, in plain words.",
+          "type": "string"
+        },
+        "model": {
+          "arrived_in": "0.1",
+          "description": "Optional Model reference (`<provider>/<model id>`) overriding `ai.model`\nfor this call alone (ADR 0101).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long this AI call may take, in milliseconds, at least 1: absent for\n`timeout.ai`, `null` for none, though an enclosing timeout still applies\n(ADRs 0080 and 0091).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.ai",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "page_id",
+        "instruction"
       ],
       "type": "object"
     },
@@ -32919,6 +33076,54 @@
       ],
       "type": "object"
     },
+    "StepReport": {
+      "description": "How an AI verb step was resolved (ADR 0091).",
+      "properties": {
+        "model": {
+          "arrived_in": "0.1",
+          "description": "The Model reference that answered the step when a model ran; absent\nwhen replayed without a model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/StepSource",
+          "arrived_in": "0.1",
+          "description": "Whether the step came from the Plan, a fresh model call, a Repair, or\nthe Effect journal."
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "StepSource": {
+      "description": "How an AI verb step was resolved (ADR 0091), open (ADR 0079).",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "Replayed from the Run's Plan with no model call.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "Compiled by a model because the Plan lacked this entry.",
+          "type": "string"
+        },
+        {
+          "const": "repair",
+          "description": "Recompiled once by a model after the Plan entry drifted.",
+          "type": "string"
+        },
+        {
+          "const": "journal",
+          "description": "Reused from the Effect journal without performing it again (ADR 0010).",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
     "StopReason": {
       "description": "Why a Run stopped (ADRs 0029, 0080 and 0102).",
       "oneOf": [
@@ -36814,6 +37019,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "model_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The AI operation needed a model and none is configured for this call or scope. Pass `model` on the call or set `ai.model` (ADR 0091, ADR 0101).",
+      "details": {
+        "$ref": "#/$defs/ModelNotConfiguredDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_not_configured",
       "product": "collie",
       "retryable": false
     },
@@ -41323,6 +41541,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.observe",
+      "params": {
+        "$ref": "#/$defs/LocatorObserveParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ObserveResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
@@ -42165,6 +42402,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/CdpSessionOpened"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.observe",
+      "params": {
+        "$ref": "#/$defs/PageObserveParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ObserveResult"
       },
       "stability": "experimental"
     },
@@ -44381,6 +44637,113 @@
       "value": {
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).",
+      "fixed_for_run": false,
+      "name": "ai.model",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session",
+        "page"
+      ],
+      "value": {
+        "description": "A Model reference `<provider>/<model id>`, such as `lab/qwen3`, `anthropic/claude-sonnet-4-5` or `vercel/anthropic/claude-sonnet-4.5` (ADR 0101).",
+        "pattern": "^[a-z0-9][a-z0-9_-]*/[^\\s\\x00-\\x1f].*$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": false,
+      "default": {},
+      "deprecated": null,
+      "description": "Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).",
+      "fixed_for_run": false,
+      "name": "ai.providers",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "One declared Model provider entry under `ai.providers.<name>` (ADR 0101).",
+          "properties": {
+            "api_key": {
+              "arrived_in": "0.1",
+              "description": "Optional API key as a Secret reference (`env:NAME`, etc.); never a raw\nkey value. Sent only to `base_url`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "base_url": {
+              "arrived_in": "0.1",
+              "description": "The provider's HTTP or HTTPS base URL, without credentials, query or\nfragment, such as `http://127.0.0.1:8080/v1` or `https://api.example.test/v1`.",
+              "type": "string"
+            },
+            "format": {
+              "arrived_in": "0.1",
+              "description": "The API format the provider speaks (`openai`, `anthropic` or `gemini`).",
+              "oneOf": [
+                {
+                  "const": "openai",
+                  "description": "OpenAI-compatible Chat Completions API.",
+                  "type": "string"
+                },
+                {
+                  "const": "anthropic",
+                  "description": "Anthropic Messages API.",
+                  "type": "string"
+                },
+                {
+                  "const": "gemini",
+                  "description": "Google Gemini `GenerateContent` API.",
+                  "type": "string"
+                }
+              ]
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "arrived_in": "0.1",
+              "description": "Optional additional HTTP headers sent only to `base_url`; every header\nvalue is a Secret reference, never a literal secret.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "format",
+            "base_url"
+          ],
+          "type": "object"
+        },
+        "type": "object"
       },
       "weakening": null,
       "weakens": false

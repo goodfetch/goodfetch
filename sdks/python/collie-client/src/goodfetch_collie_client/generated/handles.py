@@ -661,6 +661,21 @@ class AsyncPage(AsyncPageLocators):
         opened = result_of(models.CdpSessionOpened, await self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
         return AsyncCDPSession(self._host.child(opened.cdp_session_id))
 
+    async def observe(self, instruction: str, *, model: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.ObserveResult:
+        """Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).
+
+        Left out, `timeout` takes the Run's `timeout.ai`, by default `timedelta(minutes=2)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.observe")
+        params = models.PageObserveParams(page_id=self._host.id, instruction=instruction)
+        if not isinstance(model, NotGiven):
+            params.model = model
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.ai")
+        return result_of(models.ObserveResult, await self._host.call("page.observe", params, timeout_setting="timeout.ai"))
+
     async def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
         """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
 
@@ -1050,6 +1065,21 @@ class AsyncLocator(AsyncLocatorMethods):
         """
         warn_experimental("locator.is_visible")
         return result_of(models.LocatorBool, await self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def observe(self, instruction: str, *, model: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.ObserveResult:
+        """Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).
+
+        Left out, `timeout` takes the Run's `timeout.ai`, by default `timedelta(minutes=2)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.observe")
+        params = models.LocatorObserveParams(locator=self._host.id, instruction=instruction)
+        if not isinstance(model, NotGiven):
+            params.model = model
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.ai")
+        return result_of(models.ObserveResult, await self._host.call("locator.observe", params, timeout_setting="timeout.ai"))
 
     async def press(self, key: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -1906,6 +1936,21 @@ class Page(PageLocators):
         opened = result_of(models.CdpSessionOpened, self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
         return CDPSession(self._host.child(opened.cdp_session_id))
 
+    def observe(self, instruction: str, *, model: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.ObserveResult:
+        """Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).
+
+        Left out, `timeout` takes the Run's `timeout.ai`, by default `timedelta(minutes=2)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.observe")
+        params = models.PageObserveParams(page_id=self._host.id, instruction=instruction)
+        if not isinstance(model, NotGiven):
+            params.model = model
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.ai")
+        return result_of(models.ObserveResult, self._host.call("page.observe", params, timeout_setting="timeout.ai"))
+
     def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
         """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
 
@@ -2295,6 +2340,21 @@ class Locator(LocatorMethods):
         """
         warn_experimental("locator.is_visible")
         return result_of(models.LocatorBool, self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def observe(self, instruction: str, *, model: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.ObserveResult:
+        """Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).
+
+        Left out, `timeout` takes the Run's `timeout.ai`, by default `timedelta(minutes=2)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.observe")
+        params = models.LocatorObserveParams(locator=self._host.id, instruction=instruction)
+        if not isinstance(model, NotGiven):
+            params.model = model
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.ai")
+        return result_of(models.ObserveResult, self._host.call("locator.observe", params, timeout_setting="timeout.ai"))
 
     def press(self, key: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).

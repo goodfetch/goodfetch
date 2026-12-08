@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::others_part;
+use goodfetch_protocol::model::{AI_PROVIDERS, is_valid_provider_name};
 use goodfetch_protocol::page::LOCATOR_TEST_ID_ATTRIBUTE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
@@ -295,6 +296,11 @@ fn leaf(
     {
         check_test_id_attribute(attr, Some(layer))?;
     }
+    if name == AI_PROVIDERS.name
+        && let Some(providers) = value.as_object()
+    {
+        check_model_provider_names(providers, Some(layer))?;
+    }
     let Some(part) = others_part(key.setting, value, engine) else {
         values.applied.insert(name, value.clone());
         return Ok(());
@@ -340,6 +346,26 @@ fn check_test_id_attribute(name: &str, layer: Option<SettingsLayer>) -> Result<(
             "`{name}` is not a valid HTML attribute name: give a non-empty name without whitespace, quotes, `/`, `=`, `>`, or control characters"
         ),
     })
+}
+
+/// Checks that every declared Model provider name under `ai.providers.<name>`
+/// is a valid provider name (ADR 0101).
+fn check_model_provider_names(
+    providers: &Map<String, Value>,
+    layer: Option<SettingsLayer>,
+) -> Result<(), SettingsError> {
+    for provider in providers.keys() {
+        if !is_valid_provider_name(provider) {
+            return Err(SettingsError::Invalid {
+                key: format!("{}.{provider}", AI_PROVIDERS.name),
+                layer,
+                reason: format!(
+                    "provider name `{provider}` must start with an ASCII lowercase letter or digit and contain only `a-z`, `0-9`, `-` or `_`"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Checks that each of `source`'s `domains` is a registrable domain (ADR
@@ -485,9 +511,10 @@ pub(crate) fn over(setting: &Setting, below: &Value, value: &Value) -> Value {
 
 /// Whether a nearer layer's object for `setting` sets each of its entries
 /// on its own, over the entries beneath it: `secrets.placeholders`,
-/// `code_sources`, and `plugins` ([`over`]).
+/// `code_sources`, `plugins`, and `ai.providers` ([`over`]).
 pub(crate) fn by_entry(setting: &Setting) -> bool {
     setting.name == SECRETS_PLACEHOLDERS.name
         || setting.name == CODE_SOURCES.name
         || setting.name == PLUGINS.name
+        || setting.name == AI_PROVIDERS.name
 }

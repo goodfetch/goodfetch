@@ -142,6 +142,7 @@ export type CollieWireType =
   | "LocatorActionParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
+  | "LocatorObserveParams"
   | "LocatorQuery"
   | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
@@ -180,6 +181,8 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "ObserveResult"
+  | "Observed"
   | "PageAttempt"
   | "PageBodyParams"
   | "PageCloseParams"
@@ -194,6 +197,7 @@ export type CollieWireType =
   | "PageMemoryExceededDetails"
   | "PageNavigatedDuringCallDetails"
   | "PageNewCdpSessionParams"
+  | "PageObserveParams"
   | "PageOnDialogParams"
   | "PageOnParams"
   | "PageOpened"
@@ -502,6 +506,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorActionParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
+    "LocatorObserveParams": f(["locator", t("Locator")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
     "LocatorQueryParams": f(["locator", t("Locator")]),
     "LocatorScrollCollectParams": f("idle_steps", ["locator", t("Locator")], "max_rows", "step_wait"),
@@ -540,6 +545,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": f("event_id", "exception_message", "exception_stack", "exception_type"),
     "NotificationPayload": f(["data", t("NotificationData")], ["timestamp", "time"]),
     "NotificationSendParams": f("event_id"),
+    "ObserveResult": f(["output", i(t("Observed"))], ["usage", t("ModelUsage")]),
+    "Observed": f(["locator", t("Locator")]),
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
     "PageCloseParams": f("page_id", "run_before_unload"),
@@ -554,6 +561,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageMemoryExceededDetails": f("page_id"),
     "PageNavigatedDuringCallDetails": f("navigated_to"),
     "PageNewCdpSessionParams": f("page_id"),
+    "PageObserveParams": f("page_id"),
     "PageOnDialogParams": f("page_id"),
     "PageOnParams": f("page_id"),
     "PageOpened": f("page_id", "session_id"),
@@ -763,6 +771,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.hover": t("ForceLocatorParams"),
     "locator.is_hidden": t("LocatorQueryParams"),
     "locator.is_visible": t("LocatorQueryParams"),
+    "locator.observe": t("LocatorObserveParams"),
     "locator.press": t("PressParams"),
     "locator.press_sequentially": t("PressSequentiallyParams"),
     "locator.scroll_collect": t("LocatorScrollCollectParams"),
@@ -799,6 +808,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.mouse.up": t("MouseButtonParams"),
     "page.mouse.wheel": t("MouseWheelParams"),
     "page.new_cdp_session": t("PageNewCdpSessionParams"),
+    "page.observe": t("PageObserveParams"),
     "page.on": t("PageOnParams"),
     "page.on_dialog": t("PageOnDialogParams"),
     "page.pause": t("PagePauseParams"),
@@ -887,6 +897,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "identity.import": t("SavedIdentityInfo"),
     "identity.list": t("IdentityList"),
     "key_value_store.get_bytes": t("KeyValueStoreBytesValue"),
+    "locator.observe": t("ObserveResult"),
     "needs_you.list": t("NeedsYouList"),
     "page.formats": t("PageFormats"),
     "page.go_back": t("Navigated"),
@@ -894,6 +905,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.goto": t("Navigated"),
     "page.lend": t("CdpEndpointOpened"),
     "page.new_cdp_session": t("CdpSessionOpened"),
+    "page.observe": t("ObserveResult"),
     "page.pause": t("HumanPauseResult"),
     "page.reload": t("Navigated"),
     "page.request": t("PageResponse"),

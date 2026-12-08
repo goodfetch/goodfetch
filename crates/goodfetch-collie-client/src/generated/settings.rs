@@ -72,6 +72,38 @@ pub mod admission {
         );
 }
 
+/// The `ai.*` settings.
+pub mod ai {
+
+    /// The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+    ///
+    /// `ai.model`. `None` clears it.
+    pub const MODEL: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "ai.model",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+            ::goodfetch_protocol::catalog::SettingScope::Page,
+        ],
+    );
+
+    /// Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).
+    ///
+    /// `ai.providers`.
+    pub const PROVIDERS: crate::settings::Setting<
+        ::std::collections::BTreeMap<String, ::goodfetch_protocol::model::DeclaredModelProvider>,
+    > = crate::settings::Setting::new(
+        "ai.providers",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+        ],
+    );
+}
+
 /// The `browser.*` settings.
 pub mod browser {
 

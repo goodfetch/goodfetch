@@ -24,6 +24,20 @@ export interface FoxhoundSettings {
      */
     readonly maxRequestsPerMinute?: number | null;
   };
+  readonly ai?: {
+    /**
+     * The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+     *
+     * `ai.model`.
+     */
+    readonly model?: string | null;
+    /**
+     * Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).
+     *
+     * `ai.providers`.
+     */
+    readonly providers?: { readonly [key: string]: { readonly apiKey?: string | null; readonly baseURL: string; readonly format: "openai" | "anthropic" | "gemini"; readonly headers?: { readonly [key: string]: string } } };
+  };
   readonly browser?: {
     /**
      * The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
@@ -2028,6 +2042,20 @@ export interface CrawlSettings {
      */
     readonly maxRequestsPerMinute?: number | null;
   };
+  readonly ai?: {
+    /**
+     * The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+     *
+     * `ai.model`.
+     */
+    readonly model?: string | null;
+    /**
+     * Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).
+     *
+     * `ai.providers`.
+     */
+    readonly providers?: { readonly [key: string]: { readonly apiKey?: string | null; readonly baseURL: string; readonly format: "openai" | "anthropic" | "gemini"; readonly headers?: { readonly [key: string]: string } } };
+  };
   readonly browser?: {
     /**
      * The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
@@ -3990,6 +4018,14 @@ export interface CrawlSettings {
  * that `undefined` is never a value.
  */
 export interface LabelSettings {
+  readonly ai?: {
+    /**
+     * The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).
+     *
+     * `ai.model`.
+     */
+    readonly model?: string | null;
+  };
   readonly content?: {
     /**
      * The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.

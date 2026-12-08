@@ -68,6 +68,7 @@ pub mod identity;
 pub mod input;
 pub mod lend;
 mod locator;
+pub mod observe;
 pub mod pause;
 pub mod proxy;
 pub mod read;
@@ -2322,6 +2323,8 @@ pub const ENTRIES: Entries = Entries {
         PAGE_CONTENT,
         PAGE_FORMATS,
         read::PAGE_READ,
+        observe::PAGE_OBSERVE,
+        observe::LOCATOR_OBSERVE,
         PAGE_BODY,
         LOCATOR_CLICK,
         LOCATOR_FILL,

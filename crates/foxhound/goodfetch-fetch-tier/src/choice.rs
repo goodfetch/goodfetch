@@ -39,6 +39,7 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_TIERS, FetchTier, HTTP_FROM_VALUES, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
+use goodfetch_protocol::model::{AI_MODEL, ModelReference};
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
@@ -95,6 +96,7 @@ pub struct LabelSettings {
     revisit_site_hints_priority: BTreeMap<String, bool>,
     revisit_site_hints_lastmod: BTreeMap<String, LastmodHint>,
     secret_placeholders: BTreeMap<String, Value>,
+    ai_models: BTreeMap<String, Option<ModelReference>>,
 }
 
 /// How a request's tier is chosen.
@@ -222,6 +224,7 @@ impl LabelSettings {
             revisit_site_hints_priority: BTreeMap::new(),
             revisit_site_hints_lastmod: BTreeMap::new(),
             secret_placeholders: BTreeMap::new(),
+            ai_models: BTreeMap::new(),
         };
         for (name, declaration) in labels {
             let mut keys = Vec::new();
@@ -285,6 +288,9 @@ impl LabelSettings {
             let placeholders = secret_placeholders_of(name, value)?;
             self.secret_placeholders
                 .insert(name.to_owned(), placeholders);
+        } else if key == AI_MODEL.name {
+            self.ai_models
+                .insert(name.to_owned(), model_reference_of(name, &key, value)?);
         } else if self.apply_revisit_key(name, &key, value)? {
             // Handled by `apply_revisit_key`.
         } else if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
@@ -646,25 +652,41 @@ impl LabelSettings {
         })
     }
 
-    /// The Session-applicable settings (such as `secrets.placeholders`) that
-    /// the Label `label` declares over its Run's settings (ADRs 0092 and 0093).
+    /// The Session-applicable settings (such as `secrets.placeholders` and
+    /// `ai.model`) that the Label `label` declares over its Run's settings
+    /// (ADRs 0092, 0093 and 0101).
     pub fn session_values(&self, label: &str) -> Values {
-        let Some(placeholders) = self.secret_placeholders.get(label) else {
-            return Values::default();
-        };
         let mut table = Map::new();
-        table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        if let Some(placeholders) = self.secret_placeholders.get(label) {
+            table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        }
+        if let Some(model) = self.ai_models.get(label) {
+            let value = match model {
+                Some(reference) => Value::String(reference.as_str().to_owned()),
+                None => Value::Null,
+            };
+            table.insert(AI_MODEL.name.to_owned(), value);
+        }
+        if table.is_empty() {
+            return Values::default();
+        }
         Values::read(SettingsLayer::Run, &table, Product::Foxhound)
-            .expect("invariant: Label `secrets.placeholders` was validated by `LabelSettings::of`")
+            .expect("invariant: Label session settings were validated by `LabelSettings::of`")
             .from_origin(RunOrigin::Settings)
     }
 
     /// Every declared Label that sets Session-applicable settings, with those
     /// settings ready to layer over the Run's resolved settings.
     pub fn labels_with_session_values(&self) -> impl Iterator<Item = (&str, Values)> + '_ {
-        self.secret_placeholders
+        let labels: BTreeSet<&str> = self
+            .secret_placeholders
             .keys()
-            .map(|name| (name.as_str(), self.session_values(name)))
+            .chain(self.ai_models.keys())
+            .map(String::as_str)
+            .collect();
+        labels
+            .into_iter()
+            .map(|name| (name, self.session_values(name)))
     }
 
     /// How the tier of a request of `label` is chosen, the Run's own
@@ -809,6 +831,32 @@ fn boolean(name: &str, key: &str, value: &Value) -> Result<bool, CallError> {
     value
         .as_bool()
         .ok_or_else(|| invalid(name, key, value, "is no Boolean"))
+}
+
+/// The `ai.model` reference the Label `name` sets, or `None` when `null`
+/// clears it for that Label (ADR 0101).
+///
+/// # Errors
+///
+/// `setting_invalid` when `value` is neither `null` nor a valid
+/// `<provider>/<model id>` Model reference.
+fn model_reference_of(
+    name: &str,
+    key: &str,
+    value: &Value,
+) -> Result<Option<ModelReference>, CallError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => ModelReference::parse(text)
+            .map(Some)
+            .map_err(|error| invalid(name, key, value, &format!("is no Model reference: {error}"))),
+        _ => Err(invalid(
+            name,
+            key,
+            value,
+            "is no Model reference `<provider>/<model id>` or `null`",
+        )),
+    }
 }
 
 /// The HTTP status codes the Label `name` sets `crawl.handle_statuses` to.

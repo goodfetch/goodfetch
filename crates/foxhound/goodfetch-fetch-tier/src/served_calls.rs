@@ -59,6 +59,7 @@ use goodfetch_protocol::page::input::{
     PAGE_MOUSE_UP, PAGE_MOUSE_WHEEL, PAGE_TOUCHSCREEN_TAP,
 };
 use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::observe::{LOCATOR_OBSERVE, PAGE_OBSERVE};
 use goodfetch_protocol::page::pause::{NEEDS_YOU_ANSWER_APPROVAL, PAGE_PAUSE, PAGE_PAUSE_ANSWER};
 use goodfetch_protocol::page::read::PAGE_READ;
 use goodfetch_protocol::page::recovery::SESSION_ON_LOGIN;
@@ -86,10 +87,12 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 94] = [
+const ROWS: [(&Operation, Row); 96] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
+    (&PAGE_OBSERVE, Row::Layout),
+    (&LOCATOR_OBSERVE, Row::Layout),
     (&LOCATOR_IS_VISIBLE, Row::Question),
     (&LOCATOR_IS_HIDDEN, Row::Question),
     (&LOCATOR_COUNT, Row::Question),

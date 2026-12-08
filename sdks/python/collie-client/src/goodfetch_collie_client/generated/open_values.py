@@ -206,6 +206,17 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `on`: It fires at its occurrences.
 """
 
+StepSource: TypeAlias = Literal["plan", "model", "repair", "journal"] | str
+"""How an AI verb step was resolved (ADR 0091), open (ADR 0079).
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `plan`: Replayed from the Run's Plan with no model call.
+- `model`: Compiled by a model because the Plan lacked this entry.
+- `repair`: Recompiled once by a model after the Plan entry drifted.
+- `journal`: Reused from the Effect journal without performing it again (ADR 0010).
+"""
+
 TriggerInvalidReason: TypeAlias = Literal["unknown_field", "out_of_range", "bad_step", "bad_macro", "field_count", "other"] | str
 """Why a trigger does not parse.
 

@@ -25,6 +25,10 @@ const SPELLING: Spelling = {
   admission: ["admission", {
     maxRequestsPerMinute: "max_requests_per_minute",
   }],
+  ai: ["ai", {
+    model: "model",
+    providers: { setting: "providers", value: { values: { fields: { "api_key": "apiKey", "base_url": "baseURL" } } } },
+  }],
   audit: ["audit", {
     otlp: "otlp",
     refusalsPerMinute: "refusals_per_minute",

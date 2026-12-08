@@ -74,3 +74,87 @@ fn a_finish_reason_this_reader_does_not_know_is_kept() {
     assert_eq!(read.finish_reason, "a_newer_reason");
     assert_eq!(serde_json::to_value(&read).unwrap(), sent);
 }
+
+#[test]
+fn model_reference_parses_provider_and_verbatim_model_id() {
+    let reference = super::ModelReference::parse("vercel/anthropic/claude-sonnet-4.5").unwrap();
+    assert_eq!(reference.provider(), "vercel");
+    assert_eq!(reference.model_id(), "anthropic/claude-sonnet-4.5");
+    assert_eq!(reference.as_str(), "vercel/anthropic/claude-sonnet-4.5");
+
+    let local = super::ModelReference::parse("ollama/qwen3:8b").unwrap();
+    assert_eq!(local.provider(), "ollama");
+    assert_eq!(local.model_id(), "qwen3:8b");
+
+    for invalid in [
+        "gpt-5-mini",
+        "",
+        "/qwen3",
+        "lab/",
+        "Lab/qwen3",
+        "-lab/qwen3",
+        "lab/ qwen3",
+        "lab/qwen3\n",
+    ] {
+        assert!(
+            super::ModelReference::parse(invalid).is_err(),
+            "expected invalid model reference: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn declared_model_provider_requires_valid_base_url_and_secret_references() {
+    let valid = json!({
+        "format": "openai",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "api_key": "env:LAB_API_KEY",
+        "headers": { "x-tenant": "env:LAB_TENANT" }
+    });
+    assert!((super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&valid).is_ok());
+
+    let no_auth = json!({
+        "format": "openai",
+        "base_url": "http://model.test:9000/v1"
+    });
+    assert!((super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&no_auth).is_ok());
+
+    let literal_secret = "sk-literal-canary-never-echoed";
+    let bad_api_key = json!({
+        "format": "openai",
+        "base_url": "https://api.example.test/v1",
+        "api_key": literal_secret
+    });
+    let err = (super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&bad_api_key).unwrap_err();
+    assert!(
+        !err.contains(literal_secret),
+        "error must not echo secret: {err}"
+    );
+
+    let bad_header_secret = json!({
+        "format": "openai",
+        "base_url": "https://api.example.test/v1",
+        "headers": { "authorization": literal_secret }
+    });
+    let err = (super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&bad_header_secret).unwrap_err();
+    assert!(
+        !err.contains(literal_secret),
+        "error must not echo secret: {err}"
+    );
+
+    for bad_url in [
+        "ftp://example.test/v1",
+        "https://user:pass@example.test/v1",
+        "https://example.test/v1?key=1",
+        "https://example.test/v1#frag",
+        "http:///v1",
+        "https://example.test:0/v1",
+        "https://example.test/v1\r\n",
+    ] {
+        let entry = json!({ "format": "openai", "base_url": bad_url });
+        assert!(
+            (super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&entry).is_err(),
+            "expected rejected base_url: {bad_url:?}"
+        );
+    }
+}

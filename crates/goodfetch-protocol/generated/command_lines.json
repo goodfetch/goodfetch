@@ -424,6 +424,10 @@
           },
           {
             "commands": [],
+            "name": "observe"
+          },
+          {
+            "commands": [],
             "name": "body"
           },
           {
@@ -487,6 +491,10 @@
       },
       {
         "commands": [
+          {
+            "commands": [],
+            "name": "observe"
+          },
           {
             "commands": [],
             "name": "click"
@@ -1177,6 +1185,10 @@
           },
           {
             "commands": [],
+            "name": "observe"
+          },
+          {
+            "commands": [],
             "name": "body"
           },
           {
@@ -1240,6 +1252,10 @@
       },
       {
         "commands": [
+          {
+            "commands": [],
+            "name": "observe"
+          },
           {
             "commands": [],
             "name": "click"

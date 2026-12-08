@@ -392,7 +392,8 @@ pub fn is_open_world(operation: &Operation) -> bool {
         );
     }
     if namespace == "locator" {
-        return operation.class == OperationClass::Effect;
+        return operation.class == OperationClass::Effect
+            || matches!(name, "locator.act" | "locator.observe" | "locator.extract");
     }
     false
 }

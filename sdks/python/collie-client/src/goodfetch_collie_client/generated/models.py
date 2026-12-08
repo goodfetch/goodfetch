@@ -24,6 +24,7 @@ from goodfetch_collie_client.generated.open_values import (
     ReportedHookStage,
     ScheduleCapKind,
     ScheduleState,
+    StepSource,
     TriggerInvalidReason,
     Verdict,
 )
@@ -3419,6 +3420,14 @@ class ModelCompleteResult(BaseModel):
     """The generated response text."""
 
 
+class ModelNotConfiguredDetails(BaseModel):
+    """What `model_not_configured` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class ModelUnavailableDetails(BaseModel):
     """What `model_unavailable` details (ADR 0101)."""
 
@@ -4062,6 +4071,32 @@ class PageNewCdpSessionParams(BaseModel):
     )
     page_id: PageId
     """The page."""
+
+
+class PageObserveParams(BaseModel):
+    """
+    What `page.observe` takes: the page, the instruction, and optional model
+    and timeout overrides.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    instruction: str
+    """What elements to look for on the page, in plain words."""
+    model: str | None = None
+    """
+    Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+    for this call alone (ADR 0101).
+    """
+    page_id: PageId
+    """The page."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long this AI call may take, in milliseconds, at least 1: absent for
+    `timeout.ai`, `null` for none, though an enclosing timeout still applies
+    (ADRs 0080 and 0091).
+    """
 
 
 class PageOnDialogParams(BaseModel):
@@ -7897,6 +7932,25 @@ class StatedPermission(BaseModel):
     """What it lets the Plugin do."""
     permission: Permission
     """The permission."""
+
+
+class StepReport(BaseModel):
+    """How an AI verb step was resolved (ADR 0091)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    model: str | None = None
+    """
+    The Model reference that answered the step when a model ran; absent
+    when replayed without a model.
+    """
+    source: StepSource
+    """
+    Whether the step came from the Plan, a fresh model call, a Repair, or
+    the Effect journal.
+    """
 
 
 class StopReason2(BaseModel):
@@ -15175,6 +15229,35 @@ class LocatorEvaluateAllParams(BaseModel):
     """Where it runs; the main world when absent."""
 
 
+class LocatorObserveParams(BaseModel):
+    """
+    What `locator.observe` takes: the scoping locator, the instruction, and
+    optional model and timeout overrides.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    instruction: str
+    """What elements to look for inside the scope element, in plain words."""
+    locator: Locator
+    """
+    The locator whose matched element bounds what the model sees and may
+    target; must match one element.
+    """
+    model: str | None = None
+    """
+    Optional Model reference (`<provider>/<model id>`) overriding `ai.model`
+    for this call alone (ADR 0101).
+    """
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long this AI call may take, in milliseconds, at least 1: absent for
+    `timeout.ai`, `null` for none, though an enclosing timeout still applies
+    (ADRs 0080 and 0091).
+    """
+
+
 class LocatorQuery(BaseModel):
     """
     A page-independent locator chain used inside composed steps (`filter.has`,
@@ -15423,6 +15506,43 @@ class MicrodataItem(BaseModel):
     """Its `itemtype` tokens; empty when it has none."""
 
 
+class ObserveResult(BaseModel):
+    """
+    What `page.observe` and `locator.observe` answer: the `StepResult` wire
+    shape carrying `output`, `step` and `usage` (ADRs 0091 and 0101).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    output: list[Observed]
+    """Candidate elements matching the instruction; empty when nothing fits."""
+    step: StepReport
+    """How the step was resolved."""
+    usage: ModelUsage
+    """The Usage of the model calls made for this step (ADR 0101)."""
+
+
+class Observed(BaseModel):
+    """One candidate returned by `page.observe` or `locator.observe` (ADR 0091)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    The page API expression reaching this element in the caller's language
+    (ADR 0079).
+    """
+    description: str
+    """The model's description of why this element fits the instruction."""
+    locator: Locator
+    """
+    A plain locator for the candidate element, usable with any page API
+    call.
+    """
+
+
 class PageFormats(BaseModel):
     """
     What `page.formats` answers: the formats the request asked for, and
@@ -15653,3 +15773,4 @@ Locator.model_rebuild()
 LocatorQuery.model_rebuild()
 Metadata.model_rebuild()
 MicrodataItem.model_rebuild()
+ObserveResult.model_rebuild()

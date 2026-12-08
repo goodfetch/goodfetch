@@ -90,6 +90,8 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
             Some(PluginAction::PageNavigate)
         }
         "page.read"
+        | "page.observe"
+        | "locator.observe"
         | "page.formats"
         | "page.body"
         | "page.wait_for_load_state"

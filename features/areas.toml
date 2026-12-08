@@ -2431,6 +2431,22 @@ number = 9
 kind = "error"
 prefix = "model_unavailable"
 
+# Area 9: `ai.model`, `ai.providers`, `page.observe` and `model_not_configured` (#829).
+[[area]]
+number = 9
+kind = "error"
+prefix = "model_not_configured"
+
+[[area]]
+number = 9
+kind = "setting"
+prefix = "ai."
+
+[[area]]
+number = 9
+kind = "operation"
+prefix = "page.observe"
+
 # Area 6, Collection, Foxhound (specs #581 and #582): what the Frontier
 # answers each seed and a handler's enqueue (#828), and the call on an
 # attempt that ended, which every member of a handler's context answers

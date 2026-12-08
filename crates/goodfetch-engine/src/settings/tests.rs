@@ -2469,6 +2469,7 @@ proptest! {
 
 mod group_member;
 mod hooks;
+mod model_providers;
 mod operator_policy;
 mod placeholders;
 mod plugin_approvals;

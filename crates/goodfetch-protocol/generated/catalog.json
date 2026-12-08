@@ -1293,6 +1293,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The AI operation needed a model and none is configured for this call or scope. Pass `model` on the call or set `ai.model` (ADR 0091, ADR 0101).",
+      "details": {
+        "$ref": "#/$defs/ModelNotConfiguredDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_not_configured",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Model provider could not answer for now: it could not be reached, it failed with a 5xx, or it kept rate limiting the calls, after the engine's retries. The details name the `reason` and `retry_after`, how long the provider asked to wait before trying again, in milliseconds, or `null` when it asked for no wait. Retry later, or name another model.",
       "details": {
         "$ref": "#/$defs/ModelUnavailableDetails"
@@ -5797,6 +5810,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.observe",
+      "params": {
+        "$ref": "#/$defs/LocatorObserveParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ObserveResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
@@ -6639,6 +6671,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/CdpSessionOpened"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.observe",
+      "params": {
+        "$ref": "#/$defs/PageObserveParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/ObserveResult"
       },
       "stability": "experimental"
     },
@@ -8855,6 +8906,113 @@
       "value": {
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Model reference (`<provider>/<model id>`, such as `lab/qwen3` or `anthropic/claude-sonnet-4-5`) used by AI operations in this scope when a call passes no `model`. None by default: no model is called unless one is configured, and a call needing a model fails with `model_not_configured`. Settable at any scope (connection, Run, Label, Session or page); a call's `model` argument overrides it for that call (ADR 0101).",
+      "fixed_for_run": false,
+      "name": "ai.model",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session",
+        "page"
+      ],
+      "value": {
+        "description": "A Model reference `<provider>/<model id>`, such as `lab/qwen3`, `anthropic/claude-sonnet-4-5` or `vercel/anthropic/claude-sonnet-4.5` (ADR 0101).",
+        "pattern": "^[a-z0-9][a-z0-9_-]*/[^\\s\\x00-\\x1f].*$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": false,
+      "default": {},
+      "deprecated": null,
+      "description": "Declared Model providers, as `ai.providers.<name>`: `format` (`openai`, `anthropic` or `gemini`), `base_url`, optional `api_key` (a Secret reference, never a literal key) and optional `headers` (each value a Secret reference). `api_key` and `headers` go only to the declared `base_url`. Empty by default. Set at the connection, a Run or a Session by the program's own code, configuration or an Operator policy: a Recipe may not set it, and a Client acting for a model is refused with `setting_locked` (ADR 0101).",
+      "fixed_for_run": false,
+      "name": "ai.providers",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "One declared Model provider entry under `ai.providers.<name>` (ADR 0101).",
+          "properties": {
+            "api_key": {
+              "arrived_in": "0.1",
+              "description": "Optional API key as a Secret reference (`env:NAME`, etc.); never a raw\nkey value. Sent only to `base_url`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "base_url": {
+              "arrived_in": "0.1",
+              "description": "The provider's HTTP or HTTPS base URL, without credentials, query or\nfragment, such as `http://127.0.0.1:8080/v1` or `https://api.example.test/v1`.",
+              "type": "string"
+            },
+            "format": {
+              "arrived_in": "0.1",
+              "description": "The API format the provider speaks (`openai`, `anthropic` or `gemini`).",
+              "oneOf": [
+                {
+                  "const": "openai",
+                  "description": "OpenAI-compatible Chat Completions API.",
+                  "type": "string"
+                },
+                {
+                  "const": "anthropic",
+                  "description": "Anthropic Messages API.",
+                  "type": "string"
+                },
+                {
+                  "const": "gemini",
+                  "description": "Google Gemini `GenerateContent` API.",
+                  "type": "string"
+                }
+              ]
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "arrived_in": "0.1",
+              "description": "Optional additional HTTP headers sent only to `base_url`; every header\nvalue is a Secret reference, never a literal secret.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "format",
+            "base_url"
+          ],
+          "type": "object"
+        },
+        "type": "object"
       },
       "weakening": null,
       "weakens": false

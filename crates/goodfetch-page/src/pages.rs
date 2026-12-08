@@ -2709,83 +2709,17 @@ impl Pages {
         let locator_ref = crate::locator::LocatorRef::of(locator);
         let returns = page
             .life
-            .call(PageEvent::read(context.surface().acts_for_model()), async {
-                let cdp = CdpPage::of(&page.driver);
-                let reads = page.owner.reads(cdp.clone()).await?;
-                let frames = match guard::frames::resolve(
-                    &cdp,
-                    locator_ref.frames,
-                    &page.test_id_attribute,
-                    operation,
-                    false,
-                )
-                .await?
-                {
-                    guard::frames::FrameTargets::Invalid { selector, message } => {
-                        return Err(crate::locator::unparsed(selector.as_deref(), &message));
-                    }
-                    guard::frames::FrameTargets::Empty(_)
-                    | guard::frames::FrameTargets::Ambiguous(_) => {
-                        let empty = page_functions::prepare_empty_locator_all(
-                            function,
-                            arg,
-                            prepared.world(),
-                        );
-                        return reads.evaluate(&empty, operation).await;
-                    }
-                    guard::frames::FrameTargets::Frames(frames) => frames,
-                };
-                if frames.len() == 1 {
-                    let frame = &frames[0];
-                    return reads
-                        .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
-                        .await;
-                }
-                let matched = guard::frames::matching_frames(
-                    &cdp,
-                    &frames,
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                Box::pin(evaluate_locator_in_frames(
+                    &page,
                     locator_ref,
-                    &page.test_id_attribute,
-                    operation,
-                )
-                .await?;
-                match matched.len() {
-                    0 => {
-                        let empty = page_functions::prepare_empty_locator_all(
-                            function,
-                            arg,
-                            prepared.world(),
-                        );
-                        let frame = &frames[0];
-                        reads
-                            .evaluate_in_frame((&frame.session, &frame.frame_id), &empty, operation)
-                            .await
-                    }
-                    1 => {
-                        let frame = &matched[0].0;
-                        reads
-                            .evaluate_in_frame(
-                                (&frame.session, &frame.frame_id),
-                                prepared,
-                                operation,
-                            )
-                            .await
-                    }
-                    _ => {
-                        let matching_list: Vec<_> =
-                            matched.into_iter().map(|(frame, _)| frame).collect();
-                        Err(guard::frames::target_not_unique_across(
-                            &cdp,
-                            &matching_list,
-                            locator_ref,
-                            &page.test_id_attribute,
-                            operation,
-                            form,
-                        )
-                        .await?)
-                    }
-                }
-            })
+                    function,
+                    arg,
+                    prepared,
+                    (operation, form),
+                )),
+            )
             .await?;
         self.sessions.persist_page_state(&page).await;
         page_functions::answered(returns, (form, operation))
@@ -3784,6 +3718,77 @@ fn resolve_call_force(
         context.surface().acts_for_model(),
     )
     .map_err(|error| settings_error(&error, context))
+}
+
+async fn evaluate_locator_in_frames(
+    page: &OpenPage,
+    locator_ref: crate::locator::LocatorRef<'_>,
+    function: &str,
+    arg: Option<&Value>,
+    prepared: &page_functions::Prepared,
+    (operation, form): (&'static str, Form),
+) -> Result<page_functions::Returned, CallError> {
+    let cdp = CdpPage::of(&page.driver);
+    let reads = page.owner.reads(cdp.clone()).await?;
+    let frames = match guard::frames::resolve(
+        &cdp,
+        locator_ref.frames,
+        &page.test_id_attribute,
+        operation,
+        false,
+    )
+    .await?
+    {
+        guard::frames::FrameTargets::Invalid { selector, message } => {
+            return Err(crate::locator::unparsed(selector.as_deref(), &message));
+        }
+        guard::frames::FrameTargets::Empty(_) | guard::frames::FrameTargets::Ambiguous(_) => {
+            let empty = page_functions::prepare_empty_locator_all(function, arg, prepared.world());
+            return reads.evaluate(&empty, operation).await;
+        }
+        guard::frames::FrameTargets::Frames(frames) => frames,
+    };
+    if frames.len() == 1 {
+        let frame = &frames[0];
+        return reads
+            .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+            .await;
+    }
+    let matched = guard::frames::matching_frames(
+        &cdp,
+        &frames,
+        locator_ref,
+        &page.test_id_attribute,
+        operation,
+    )
+    .await?;
+    match matched.len() {
+        0 => {
+            let empty = page_functions::prepare_empty_locator_all(function, arg, prepared.world());
+            let frame = &frames[0];
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), &empty, operation)
+                .await
+        }
+        1 => {
+            let frame = &matched[0].0;
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+                .await
+        }
+        _ => {
+            let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
+            Err(guard::frames::target_not_unique_across(
+                &cdp,
+                &matching_list,
+                locator_ref,
+                &page.test_id_attribute,
+                operation,
+                form,
+            )
+            .await?)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -363,59 +363,15 @@ impl Pages {
                         let Some(locator) = frame_locator else {
                             return reads.evaluate(wait.prepared, operation).await;
                         };
-                        match guard::frames::resolve(
+                        evaluate_function_in_frames(
                             &cdp,
-                            locator.frames,
+                            &reads,
+                            locator,
                             test_id_attribute,
+                            wait.prepared,
                             operation,
-                            true,
                         )
-                        .await?
-                        {
-                            guard::frames::FrameTargets::Invalid { selector, message } => {
-                                Err(crate::locator::unparsed(selector.as_deref(), &message))
-                            }
-                            guard::frames::FrameTargets::Empty(_)
-                            | guard::frames::FrameTargets::Ambiguous(_) => {
-                                Ok(page_functions::Returned::Walked(serde_json::json!({
-                                    "missing": 0
-                                })))
-                            }
-                            guard::frames::FrameTargets::Frames(frames) if frames.len() == 1 => {
-                                let frame = &frames[0];
-                                reads
-                                    .evaluate_in_frame(
-                                        (&frame.session, &frame.frame_id),
-                                        wait.prepared,
-                                        operation,
-                                    )
-                                    .await
-                            }
-                            guard::frames::FrameTargets::Frames(frames) => {
-                                let matched = guard::frames::matching_frames(
-                                    &cdp,
-                                    &frames,
-                                    locator,
-                                    test_id_attribute,
-                                    operation,
-                                )
-                                .await?;
-                                let total: u64 = matched.iter().map(|(_, count)| *count).sum();
-                                if total != 1 {
-                                    return Ok(page_functions::Returned::Walked(
-                                        serde_json::json!({ "missing": total }),
-                                    ));
-                                }
-                                let frame = &matched[0].0;
-                                reads
-                                    .evaluate_in_frame(
-                                        (&frame.session, &frame.frame_id),
-                                        wait.prepared,
-                                        operation,
-                                    )
-                                    .await
-                            }
-                        }
+                        .await
                     },
                     operation,
                     (interval, deadline.clock()),
@@ -462,8 +418,47 @@ impl Pages {
         page.life
             .call(
                 PageEvent::read(context.surface().acts_for_model()),
-                guard::wait(&page.driver, wait, &page.clock),
+                Box::pin(guard::wait(&page.driver, wait, &page.clock)),
             )
             .await
+    }
+}
+
+async fn evaluate_function_in_frames(
+    cdp: &CdpPage,
+    reads: &crate::page_reads::Reads,
+    locator: LocatorRef<'_>,
+    test_id_attribute: &str,
+    prepared: &page_functions::Prepared,
+    operation: &'static str,
+) -> Result<page_functions::Returned, CallError> {
+    match guard::frames::resolve(cdp, locator.frames, test_id_attribute, operation, true).await? {
+        guard::frames::FrameTargets::Invalid { selector, message } => {
+            Err(crate::locator::unparsed(selector.as_deref(), &message))
+        }
+        guard::frames::FrameTargets::Empty(_) | guard::frames::FrameTargets::Ambiguous(_) => Ok(
+            page_functions::Returned::Walked(serde_json::json!({ "missing": 0 })),
+        ),
+        guard::frames::FrameTargets::Frames(frames) if frames.len() == 1 => {
+            let frame = &frames[0];
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+                .await
+        }
+        guard::frames::FrameTargets::Frames(frames) => {
+            let matched =
+                guard::frames::matching_frames(cdp, &frames, locator, test_id_attribute, operation)
+                    .await?;
+            let total: u64 = matched.iter().map(|(_, count)| *count).sum();
+            if total != 1 {
+                return Ok(page_functions::Returned::Walked(
+                    serde_json::json!({ "missing": total }),
+                ));
+            }
+            let frame = &matched[0].0;
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+                .await
+        }
     }
 }

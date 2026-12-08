@@ -77,14 +77,9 @@ pub(super) async fn run(
             request.test_id_attribute,
             extras,
         );
-        let outcome = if !request.locator.frames.is_empty() {
-            super::frames::check_action(
-                page,
+        let outcome = if request.locator.frames.is_empty() {
+            check_once(
                 &mut turn,
-                request.locator,
-                request.operation,
-                request.test_id_attribute,
-                ("drag_source", false, extras),
                 &argument,
                 budget,
                 (clock, progress.as_ref(), remaining),
@@ -92,8 +87,13 @@ pub(super) async fn run(
             )
             .await?
         } else {
-            check_once(
+            super::frames::check_action(
+                page,
                 &mut turn,
+                request.locator,
+                request.operation,
+                request.test_id_attribute,
+                ("drag_source", false, extras),
                 &argument,
                 budget,
                 (clock, progress.as_ref(), remaining),
@@ -177,14 +177,9 @@ pub(super) async fn run(
                 request.test_id_attribute,
                 target_extras,
             );
-            let outcome = if !target_ref.frames.is_empty() {
-                super::frames::check_action(
-                    page,
+            let outcome = if target_ref.frames.is_empty() {
+                check_once(
                     &mut turn,
-                    target_ref,
-                    request.operation,
-                    request.test_id_attribute,
-                    ("drag_target", false, target_extras),
                     &argument,
                     budget,
                     (clock, progress.as_ref(), remaining),
@@ -192,8 +187,13 @@ pub(super) async fn run(
                 )
                 .await?
             } else {
-                check_once(
+                super::frames::check_action(
+                    page,
                     &mut turn,
+                    target_ref,
+                    request.operation,
+                    request.test_id_attribute,
+                    ("drag_target", false, target_extras),
                     &argument,
                     budget,
                     (clock, progress.as_ref(), remaining),

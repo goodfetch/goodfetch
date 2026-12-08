@@ -613,8 +613,7 @@ pub(super) async fn wait(
             },
             FrameTargets::Empty(observed) => match step {
                 Step::Count => {
-                    let in_bounds =
-                        bounds.0.is_none_or(|min| 0 >= min) && bounds.1.is_none_or(|max| 0 <= max);
+                    let in_bounds = bounds.0.is_none_or(|min| min == 0);
                     if in_bounds {
                         Seen::Ready { count: Some(0) }
                     } else {

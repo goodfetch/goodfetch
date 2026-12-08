@@ -5,6 +5,11 @@
 //! of the Page API reads once its Page's owner granted it ([`Reads`], from
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
+//!
+//! Size: one concern — the single read boundary (`Reads` and `Turn`) routing
+//! main-frame and child-frame document reads, isolated- and main-world
+//! evaluations, and guard script calls through `CdpPage` and `PageWorlds`
+//! while preserving C1/C2 counted-work accounting.
 
 use std::sync::Arc;
 

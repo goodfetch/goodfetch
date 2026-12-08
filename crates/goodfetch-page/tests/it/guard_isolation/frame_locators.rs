@@ -21,6 +21,10 @@ const CLEAN_UP_HOST: &str = "clean-up.test";
 /// `wait_for`, `wait_for_function`, and `evaluate_all` in both isolated and
 /// main worlds, and round-trip `contentFrame()` and `owner()`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end real-Chromium scenario exercising same-origin, nested, and cross-origin OOPIF frame locators on one loaded page"
+)]
 fn frame_locators_reach_same_origin_cross_origin_and_nested_frames() {
     let gate = RecordingGate::new();
     with_handler_page(&gate, Map::new(), async |program| {

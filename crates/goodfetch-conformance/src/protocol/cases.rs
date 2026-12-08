@@ -627,7 +627,7 @@ pub(crate) fn user_configuration(settings: &str) -> String {
 /// host, whose zstd frame asks for a window past 8 MB (ADR 0067), the
 /// consistency probe's two hosts (ADR 0074); and the delivery cases' plain
 /// host, which an engine would otherwise look up.
-const NAMED_HOSTS: [&str; 20] = [
+const NAMED_HOSTS: [&str; 21] = [
     delivery::PLAIN_HOST,
     "fetch-edge.test",
     fetch_edge::HTTP2_HOST,
@@ -643,6 +643,7 @@ const NAMED_HOSTS: [&str; 20] = [
     clean_up::PAYMENT_HOST,
     consent::HOST,
     consent::FRAME_HOST,
+    "5.navigation-frame.test",
     robots_txt::PAST_THE_SIZE_HOST,
     robots_txt::SLOW_ROBOTS_HOST,
     hostile_input::BOMBS_HOST,

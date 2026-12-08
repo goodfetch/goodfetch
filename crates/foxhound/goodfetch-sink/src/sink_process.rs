@@ -20,25 +20,32 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::mask::{Masks, Scope as MaskScope};
 use goodfetch_engine::plugin_gate::PluginFetch;
-use goodfetch_engine::plugin_host::instance::{InMemoryPlugin, PluginInstance, Scope};
-use goodfetch_engine::plugin_host::process::PluginProcess;
+use goodfetch_engine::plugin_host::instance::{
+    InMemoryPeer, InMemoryPlugin, InstanceHooks, PluginInstance, Scope,
+};
+use goodfetch_engine::plugin_host::process::{PipedProcess, PluginProcess};
 use goodfetch_engine::plugin_kinds::run_plugins::RunKindPlugin;
 use goodfetch_engine::settings::{Layers, Resolved, resolve};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::sink::{SinkType, WriteMode};
+use goodfetch_protocol::plugin::approvals::{
+    NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails,
+};
 use goodfetch_protocol::plugin::{COOKIE, COOKIE_VARIABLE, PluginManifest};
 use goodfetch_protocol::run::PluginConfinement;
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
 use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::contract::{Batch, Failure, Primitives, Probe, RunCopy, Written};
 use crate::plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
@@ -58,6 +65,10 @@ pub const ENV_PROCESS_DIR: &str = "GOODFETCH_SINK_PROCESS_DIR";
 
 /// Streaming buffer size used when hashing Sink process executables.
 const HASH_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum retained bytes per stderr diagnostic line from a Sink process.
+/// Overflow bytes through the next `\n` are drained without allocating so a
+/// noisy child cannot OOM the host or deadlock on a full stderr pipe.
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 /// Maximum retries when allocating a unique temporary filename or work dir.
 const MAX_UNIQUE_ATTEMPTS: usize = 32;
 
@@ -1185,6 +1196,7 @@ pub struct SinkProcessSink {
     version: String,
     work_dir: PathBuf,
     confinement: PluginConfinement,
+    pid: watch::Receiver<Option<u32>>,
     owner: TaskOwner,
 }
 
@@ -1274,16 +1286,28 @@ impl SinkProcessSink {
             .expect("invariant: default Foxhound settings construct PluginFetch"),
         );
 
-        let command = build_sink_process_command(&config, &work_dir, &verified_file);
+        let digest = config.binary.digest().clone();
+        let version = config.binary.version().to_owned();
+        let restart_cfg = SinkProcessRestartConfig {
+            name: config.name.clone(),
+            binary: config.binary,
+            destination: config.destination,
+            target: config.target,
+            database: config.database,
+            work_dir: work_dir.clone(),
+            masks: config.masks,
+        };
+
+        let command = build_sink_process_command(&restart_cfg, &verified_file);
         let started = PluginProcess::start_command(
             command,
             work_dir.clone(),
-            config.binary.path().to_path_buf(),
+            restart_cfg.binary.path().to_path_buf(),
         );
         // Verified descriptor is no longer needed once `fork`/`exec` ran.
         drop(verified_file);
 
-        let (process, piped) = match started {
+        let (first_process, first_piped) = match started {
             Ok(pair) => pair,
             Err(source) => {
                 #[expect(
@@ -1292,13 +1316,14 @@ impl SinkProcessSink {
                 )]
                 let _ = fs::remove_dir_all(&work_dir);
                 return Err(SinkProcessError::SpawnFailed {
-                    binary: config.binary.spec().binary_name().to_owned(),
+                    binary: restart_cfg.binary.spec().binary_name().to_owned(),
                     source,
                 });
             }
         };
 
-        let (instance, peer) = PluginInstance::start_in_memory(
+        let (pid_tx, pid_rx) = watch::channel(first_process.pid());
+        let (instance, peers_rx) = PluginInstance::start_in_memory_restarting(
             &child_owner,
             InMemoryPlugin {
                 manifest,
@@ -1308,18 +1333,21 @@ impl SinkProcessSink {
                 spend: None,
             },
             Scope::Task(None),
+            InstanceHooks::default(),
         );
 
-        wire_process_io(
-            &child_owner,
-            parent.clone(),
-            config.name.clone(),
-            config.masks,
-            work_dir.clone(),
-            process,
-            piped,
-            peer,
-        );
+        let io_starter = (*child_owner).clone();
+        let blocking_starter = parent.clone();
+        let supervisor_instance = instance.clone();
+        child_owner.spawn(supervise_generations(
+            io_starter,
+            blocking_starter,
+            supervisor_instance,
+            restart_cfg,
+            Some((first_process, first_piped)),
+            peers_rx,
+            pid_tx,
+        ));
 
         // Launched directly via `PluginProcess::start_command` without OS
         // `plugin-shim` confinement; report honestly per ADR 0033.
@@ -1343,8 +1371,6 @@ impl SinkProcessSink {
             inner = inner.with_lease(lease);
         }
 
-        let digest = config.binary.digest().clone();
-        let version = config.binary.version().to_owned();
         Ok(Self {
             name: config.name,
             inner,
@@ -1352,6 +1378,7 @@ impl SinkProcessSink {
             version,
             work_dir,
             confinement,
+            pid: pid_rx,
             owner: child_owner,
         })
     }
@@ -1380,6 +1407,13 @@ impl SinkProcessSink {
         self.confinement
     }
 
+    /// OS process ID of the active Sink process generation, or `None` between
+    /// restarts or after shutdown.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        *self.pid.borrow()
+    }
+
     /// Returns a sensible default write timeout ([`DEFAULT_WRITE_TIMEOUT`]).
     #[must_use]
     pub const fn default_write_timeout() -> Duration {
@@ -1387,65 +1421,386 @@ impl SinkProcessSink {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper wiring one launched child's stdio, stderr, and work_dir cleanup"
-)]
-fn wire_process_io(
-    child_owner: &TaskOwner,
-    cleanup_starter: TaskStarter,
-    sink_name: String,
+struct SinkProcessRestartConfig {
+    name: String,
+    binary: CachedSinkProcess,
+    destination: SecretString,
+    target: String,
+    database: Option<String>,
+    work_dir: PathBuf,
     masks: Masks,
-    cleanup_work_dir: PathBuf,
-    mut process: PluginProcess,
-    piped: goodfetch_engine::plugin_host::process::PipedProcess,
-    mut peer: goodfetch_engine::plugin_host::instance::InMemoryPeer,
+}
+
+enum GenerationStop {
+    Ended,
+    NextPeer(InMemoryPeer),
+    Shutdown,
+}
+
+fn restart_refused_error(binary: &str, err: &SinkProcessError) -> CallError {
+    let (pinned, found) = match err {
+        SinkProcessError::DigestMismatch {
+            expected, actual, ..
+        } => (Some(expected.to_string()), Some(actual.to_string())),
+        _ => (None, None),
+    };
+    CallError::new(
+        &PLUGIN_NOT_ALLOWED,
+        format!("Sink process `{binary}` refused on restart: {err}"),
+        &PluginNotAllowedDetails {
+            plugin: binary.to_owned(),
+            reason: NotAllowedReason::Digest,
+            pinned,
+            found,
+            fix: format!(
+                "reinstall `{binary}` matching the expected SHA-256 digest before retrying"
+            ),
+        },
+    )
+}
+
+enum ReplacementSpawn {
+    Started(Box<(PluginProcess, PipedProcess)>),
+    RetryNextPeer,
+    StopSupervisor,
+}
+
+async fn finish_replacement_spawn(
+    verified: Result<File, SinkProcessError>,
+    instance: &PluginInstance,
+    config: &SinkProcessRestartConfig,
+    pid_tx: &watch::Sender<Option<u32>>,
+) -> ReplacementSpawn {
+    let verified_file = match verified {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                sink = %config.name,
+                binary = config.binary.spec().binary_name(),
+                %err,
+                "refusing sink process restart after verification failure"
+            );
+            let _ = pid_tx.send(None);
+            // Stop the instance with `PLUGIN_NOT_ALLOWED` BEFORE caller drops
+            // `peer` so `PluginInstance` exits immediately with a permanent
+            // refusal rather than treating peer EOF as a transient crash.
+            instance
+                .stop_with(restart_refused_error(
+                    config.binary.spec().binary_name(),
+                    &err,
+                ))
+                .await;
+            return ReplacementSpawn::StopSupervisor;
+        }
+    };
+
+    // Spawn replacements on the async worker thread so Linux
+    // `PR_SET_PDEATHSIG` stays bound to a long-lived worker thread.
+    let command = build_sink_process_command(config, &verified_file);
+    let started = PluginProcess::start_command(
+        command,
+        config.work_dir.clone(),
+        config.binary.path().to_path_buf(),
+    );
+    drop(verified_file);
+    match started {
+        Ok(pair) => ReplacementSpawn::Started(Box::new(pair)),
+        Err(source) => {
+            tracing::warn!(
+                sink = %config.name,
+                binary = config.binary.spec().binary_name(),
+                %source,
+                "failed to spawn replacement sink process generation"
+            );
+            let _ = pid_tx.send(None);
+            ReplacementSpawn::RetryNextPeer
+        }
+    }
+}
+
+async fn supervise_generations(
+    io_starter: TaskStarter,
+    blocking_starter: TaskStarter,
+    instance: PluginInstance,
+    config: SinkProcessRestartConfig,
+    mut initial: Option<(PluginProcess, PipedProcess)>,
+    mut peers_rx: mpsc::Receiver<InMemoryPeer>,
+    pid_tx: watch::Sender<Option<u32>>,
 ) {
+    let shutdown = io_starter.child_token();
+    let mut pending_peer: Option<InMemoryPeer> = None;
+
+    loop {
+        let peer = if let Some(peer) = pending_peer.take() {
+            peer
+        } else {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                maybe_peer = peers_rx.recv() => {
+                    let Some(peer) = maybe_peer else {
+                        break;
+                    };
+                    peer
+                }
+            }
+        };
+
+        let (process, piped) = if let Some(first) = initial.take() {
+            first
+        } else {
+            // Re-verify SHA-256 via `O_NOFOLLOW` on `blocking_starter` before
+            // spawning every replacement generation so tampered binaries are
+            // refused immediately.
+            let binary_for_verify = config.binary.clone();
+            let verified = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                res = blocking_starter.blocking(move || binary_for_verify.verify_and_open()) => res,
+            };
+            match finish_replacement_spawn(verified, &instance, &config, &pid_tx).await {
+                ReplacementSpawn::Started(pair) => *pair,
+                ReplacementSpawn::RetryNextPeer => continue,
+                ReplacementSpawn::StopSupervisor => break,
+            }
+        };
+
+        let _ = pid_tx.send(process.pid());
+        match drive_generation(
+            &io_starter,
+            &config.name,
+            &config.masks,
+            process,
+            piped,
+            peer,
+            &mut peers_rx,
+        )
+        .await
+        {
+            GenerationStop::Ended => {
+                let _ = pid_tx.send(None);
+            }
+            GenerationStop::NextPeer(next) => {
+                let _ = pid_tx.send(None);
+                pending_peer = Some(next);
+            }
+            GenerationStop::Shutdown => {
+                let _ = pid_tx.send(None);
+                break;
+            }
+        }
+    }
+
+    // If shutdown arrived before peer 1 was consumed, ensure the pre-spawned
+    // child group is killed cleanly.
+    if let Some((process, _)) = initial.take() {
+        process.kill_group().await;
+    }
+    let _ = pid_tx.send(None);
+
+    // Clean up private `work_dir` only on final shutdown (preserved across restarts).
+    let work_dir = config.work_dir;
+    blocking_starter
+        .blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "removing private sink process work_dir runs on blocking threads"
+            )]
+            let _ = fs::remove_dir_all(&work_dir);
+        })
+        .await;
+}
+
+async fn drive_generation(
+    io_starter: &TaskStarter,
+    sink_name: &str,
+    masks: &Masks,
+    mut process: PluginProcess,
+    piped: PipedProcess,
+    peer: InMemoryPeer,
+    peers_rx: &mut mpsc::Receiver<InMemoryPeer>,
+) -> GenerationStop {
+    let shutdown = io_starter.child_token();
+    let gen_owner = io_starter.child();
+    let gen_token = gen_owner.token().clone();
+
+    let (stdin_tx, mut stdin_rx) = oneshot::channel::<()>();
+    let (stdout_tx, mut stdout_rx) = oneshot::channel::<()>();
+
+    let mut from_engine = peer.from_engine;
+    let mut to_engine = peer.to_engine;
     let mut child_stdin = piped.stdin;
     let mut child_stdout = piped.stdout;
     let child_stderr = piped.stderr;
 
-    child_owner.spawn(async move {
-        let _ = tokio::io::copy(&mut peer.from_engine, &mut child_stdin).await;
+    let stdin_cancel = gen_token.clone();
+    gen_owner.spawn(async move {
+        tokio::select! {
+            biased;
+            () = stdin_cancel.cancelled() => {}
+            _ = tokio::io::copy(&mut from_engine, &mut child_stdin) => {}
+        }
+        drop(child_stdin);
+        let _ = stdin_tx.send(());
     });
-    child_owner.spawn(async move {
-        let _ = tokio::io::copy(&mut child_stdout, &mut peer.to_engine).await;
+
+    let stdout_cancel = gen_token.clone();
+    gen_owner.spawn(async move {
+        tokio::select! {
+            biased;
+            () = stdout_cancel.cancelled() => {}
+            _ = tokio::io::copy(&mut child_stdout, &mut to_engine) => {}
+        }
+        drop(to_engine);
+        let _ = stdout_tx.send(());
     });
-    child_owner.spawn(async move {
-        let mut lines = BufReader::new(child_stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let masked = masks.apply(&line, MaskScope::Kept);
-            tracing::debug!(sink = %sink_name, stderr = %masked, "sink process diagnostic");
+
+    let stderr_cancel = gen_token.clone();
+    let stderr_sink = sink_name.to_owned();
+    let stderr_masks = masks.clone();
+    gen_owner.spawn(async move {
+        tokio::select! {
+            biased;
+            () = stderr_cancel.cancelled() => {}
+            () = drain_bounded_stderr(child_stderr, &stderr_sink, &stderr_masks) => {}
         }
     });
 
-    let shutdown = child_owner.token().clone();
-    child_owner.spawn(async move {
-        tokio::select! {
-            () = shutdown.cancelled() => {
-                process.kill_group().await;
-            }
-            _ = process.ended() => {
-                process.kill_group().await;
+    let outcome = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            process.kill_group().await;
+            GenerationStop::Shutdown
+        }
+        _ = &mut stdin_rx => {
+            // `from_engine` hit EOF (generation ended by `PluginInstance`) or
+            // child closed stdin: kill any hung child immediately.
+            process.kill_group().await;
+            GenerationStop::Ended
+        }
+        _ = &mut stdout_rx => {
+            process.kill_group().await;
+            GenerationStop::Ended
+        }
+        _ = process.ended() => {
+            // Child exited on its own: reap/kill any remaining group members,
+            // then let `stdout_rx` drain buffered output and close `to_engine`
+            // so `PluginInstance` observes EOF cleanly.
+            process.kill_group().await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => GenerationStop::Shutdown,
+                _ = &mut stdout_rx => GenerationStop::Ended,
             }
         }
-        cleanup_starter
-            .blocking(move || {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "removing private sink process work_dir runs on blocking threads"
-                )]
-                let _ = fs::remove_dir_all(&cleanup_work_dir);
-            })
-            .await;
-    });
+        maybe_next = peers_rx.recv() => {
+            // Fallback if `PluginInstance` already moved to the next generation
+            // while `child_stdin` was blocked on a full pipe.
+            process.kill_group().await;
+            match maybe_next {
+                Some(next) => GenerationStop::NextPeer(next),
+                None => GenerationStop::Shutdown,
+            }
+        }
+    };
+
+    gen_owner.stop().await;
+    outcome
 }
 
-fn build_sink_process_command(
-    config: &SinkProcessLaunch,
-    work_dir: &Path,
-    verified_file: &File,
-) -> Command {
+#[derive(Debug, PartialEq, Eq)]
+struct BoundedStderrLine {
+    text: String,
+    truncated: bool,
+}
+
+/// Bounded `\n`-delimited reader for child stderr lines that caps retained
+/// memory at `max_bytes` while draining any overflow bytes through `\n`.
+struct BoundedStderrReader {
+    buf: Vec<u8>,
+    truncated: bool,
+    max_bytes: usize,
+}
+
+impl BoundedStderrReader {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            truncated: false,
+            max_bytes,
+        }
+    }
+
+    async fn next_line<R: AsyncBufRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<BoundedStderrLine>> {
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.buf.is_empty() && !self.truncated {
+                    return Ok(None);
+                }
+                return Ok(Some(self.finish_line()));
+            }
+
+            let newline_pos = chunk.iter().position(|&b| b == b'\n');
+            let data = &chunk[..newline_pos.unwrap_or(chunk.len())];
+            if !self.truncated {
+                let remaining = self.max_bytes.saturating_sub(self.buf.len());
+                if data.len() <= remaining {
+                    self.buf.extend_from_slice(data);
+                } else {
+                    self.buf.extend_from_slice(&data[..remaining]);
+                    self.truncated = true;
+                }
+            }
+
+            let consumed = newline_pos.map_or(chunk.len(), |pos| pos + 1);
+            reader.consume(consumed);
+
+            if newline_pos.is_some() {
+                return Ok(Some(self.finish_line()));
+            }
+        }
+    }
+
+    fn finish_line(&mut self) -> BoundedStderrLine {
+        if !self.truncated && self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        let text = String::from_utf8_lossy(&self.buf).into_owned();
+        let truncated = self.truncated;
+        self.buf.clear();
+        self.truncated = false;
+        BoundedStderrLine { text, truncated }
+    }
+}
+
+async fn drain_bounded_stderr<R: tokio::io::AsyncRead + Unpin>(
+    stderr: R,
+    sink_name: &str,
+    masks: &Masks,
+) {
+    let mut reader = BufReader::new(stderr);
+    let mut lines = BoundedStderrReader::new(MAX_STDERR_LINE_BYTES);
+    while let Ok(Some(line)) = lines.next_line(&mut reader).await {
+        let masked = masks.apply(&line.text, MaskScope::Kept);
+        if line.truncated {
+            tracing::debug!(
+                sink = %sink_name,
+                truncated = true,
+                max_bytes = MAX_STDERR_LINE_BYTES,
+                stderr = %masked,
+                "sink process diagnostic (truncated)"
+            );
+        } else {
+            tracing::debug!(sink = %sink_name, stderr = %masked, "sink process diagnostic");
+        }
+    }
+}
+
+fn build_sink_process_command(config: &SinkProcessRestartConfig, verified_file: &File) -> Command {
     #[cfg(target_os = "linux")]
     let mut command = {
         use std::os::fd::AsRawFd as _;
@@ -1460,7 +1815,7 @@ fn build_sink_process_command(
         let _ = verified_file;
         Command::new(config.binary.path())
     };
-    command.current_dir(work_dir);
+    command.current_dir(&config.work_dir);
     command.env_clear();
     command.env(COOKIE_VARIABLE, COOKIE);
     command.env(ENV_DESTINATION, config.destination.expose_secret());
@@ -1991,5 +2346,253 @@ mod tests {
             map_sink_process_failure("mongo", PluginSinkError::Rejected("bad".into())).kind(),
             FailureKind::RejectedRecords
         );
+    }
+
+    #[test]
+    fn bounded_stderr_reader_caps_huge_lines_drains_overflow_and_continues() {
+        use tokio::io::{AsyncWriteExt as _, BufReader};
+
+        use super::{BoundedStderrLine, BoundedStderrReader};
+
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Small duplex pipe (256 B) proves draining a 128 KiB line never
+            // deadlocks the child writer and never allocates unboundedly.
+            let (mut writer, reader) = tokio::io::duplex(256);
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            owner.spawn(async move {
+                let chunk = vec![b'x'; 4096];
+                for _ in 0..32 {
+                    writer.write_all(&chunk).await.unwrap();
+                }
+                writer.write_all(b"\nafter-overflow\r\n").await.unwrap();
+                // Multi-byte UTF-8 character straddling the 64-byte cap.
+                let mut utf8_edge = vec![b'a'; 62];
+                utf8_edge.extend_from_slice("🦀tail".as_bytes());
+                utf8_edge.push(b'\n');
+                writer.write_all(&utf8_edge).await.unwrap();
+                writer.write_all(b"no-trailing-newline").await.unwrap();
+                writer.shutdown().await.unwrap();
+            });
+
+            let mut buffered = BufReader::new(reader);
+            let mut lines = BoundedStderrReader::new(64);
+
+            let huge = lines.next_line(&mut buffered).await.unwrap().unwrap();
+            assert!(huge.truncated, "128 KiB line must be marked truncated");
+            assert_eq!(huge.text.len(), 64, "retained bytes must be capped at 64");
+            assert!(huge.text.bytes().all(|b| b == b'x'));
+
+            let after = lines.next_line(&mut buffered).await.unwrap().unwrap();
+            assert_eq!(
+                after,
+                BoundedStderrLine {
+                    text: "after-overflow".to_owned(),
+                    truncated: false,
+                }
+            );
+
+            let utf8_split = lines.next_line(&mut buffered).await.unwrap().unwrap();
+            assert!(utf8_split.truncated);
+            assert!(utf8_split.text.starts_with(&"a".repeat(62)));
+
+            let tail = lines.next_line(&mut buffered).await.unwrap().unwrap();
+            assert_eq!(
+                tail,
+                BoundedStderrLine {
+                    text: "no-trailing-newline".to_owned(),
+                    truncated: false,
+                }
+            );
+
+            assert!(lines.next_line(&mut buffered).await.unwrap().is_none());
+            owner.stop().await;
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_system_bin<'a>(candidates: &[&'a str]) -> Option<&'a std::path::Path> {
+        candidates
+            .iter()
+            .copied()
+            .map(std::path::Path::new)
+            .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restarting_sink_process_preserves_work_dir_and_refuses_tampered_binary_on_restart() {
+        use crate::contract::RunCopy;
+
+        let Some(elf_path) = find_system_bin(&["/usr/bin/true", "/bin/true"]) else {
+            return;
+        };
+
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cache = SinkProcessCache::new(temp.path());
+            let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+            let elf_digest = Sha256Digest::of_file(elf_path).unwrap();
+            let cached = cache
+                .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), elf_path)
+                .unwrap();
+
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let sink = SinkProcessSink::start_async(
+                &owner,
+                SinkProcessLaunch {
+                    name: "mongo_tamper_restart".to_owned(),
+                    binary: cached.clone(),
+                    destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
+                    target: "records".to_owned(),
+                    database: None,
+                    mode: WriteMode::Append,
+                    key: None,
+                    clock: Clock::system(),
+                    write_timeout: Duration::from_secs(10),
+                    layer: SettingsLayer::Run,
+                    masks: Masks::new(),
+                    accounts: None,
+                    lease: None,
+                },
+            )
+            .await
+            .unwrap();
+            let work_dir = sink.work_dir().to_path_buf();
+
+            // Wait for generation 1 (`/usr/bin/true`) to exit so the supervisor
+            // finishes gen 1 and `PluginInstance` enters its 1s restart backoff.
+            let mut pid_watch = sink.pid.clone();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), pid_watch.wait_for(Option::is_none))
+                    .await
+                    .expect("gen 1 should exit promptly");
+            assert!(
+                work_dir.exists(),
+                "work_dir must be preserved across restart generations"
+            );
+
+            // Tamper with the cached binary on disk BEFORE generation 2 spawns.
+            std::fs::write(cached.path(), b"tampered-between-generations").unwrap();
+
+            // Calling probe queues through backoff; gen 2 re-verifies SHA-256 on
+            // `parent.blocking`, detects tampering, and stops the instance with
+            // `PLUGIN_NOT_ALLOWED` (Permanent).
+            let err = sink
+                .inner
+                .probe_async(&RunCopy {
+                    run_id: "r-tamper".into(),
+                    run_epoch: 1,
+                })
+                .await
+                .unwrap_err();
+            let call_err = err.call_error().expect("expected CallError on tamper");
+            assert_eq!(
+                call_err.code(),
+                PLUGIN_NOT_ALLOWED.name,
+                "tampered restart must fail closed with PLUGIN_NOT_ALLOWED, got: {call_err}"
+            );
+            assert_eq!(
+                map_sink_process_failure("mongo_tamper_restart", err).kind(),
+                FailureKind::Permanent
+            );
+
+            drop(sink);
+            owner.stop().await;
+            assert!(
+                !work_dir.exists(),
+                "work_dir must be cleaned up once SinkProcessSink shuts down"
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_kills_hung_child_immediately_when_from_engine_hits_eof() {
+        use goodfetch_engine::plugin_host::instance::InMemoryPeer;
+        use goodfetch_engine::plugin_host::process::PluginProcess;
+        use tokio::process::Command;
+        use tokio::sync::mpsc;
+
+        use super::{GenerationStop, drive_generation};
+
+        let Some(sleep_path) = find_system_bin(&["/usr/bin/sleep", "/bin/sleep"]) else {
+            return;
+        };
+
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+
+            let mut cmd = Command::new(sleep_path);
+            cmd.arg("60");
+            let (process, piped) = PluginProcess::start_command(
+                cmd,
+                temp.path().to_path_buf(),
+                sleep_path.to_path_buf(),
+            )
+            .unwrap();
+            let child_pid = process.pid().expect("running child pid");
+            let proc_dir = PathBuf::from(format!("/proc/{child_pid}"));
+            assert!(proc_dir.exists(), "sleep child must start alive");
+
+            let (engine_write, from_engine) = tokio::io::duplex(4096);
+            let (to_engine, _engine_read) = tokio::io::duplex(4096);
+            let peer = InMemoryPeer {
+                from_engine,
+                to_engine,
+            };
+            let (_peers_tx, mut peers_rx) = mpsc::channel::<InMemoryPeer>(1);
+            let io_starter = (*owner).clone();
+
+            // Simulate `PluginInstance` ending the generation by dropping `engine_write`
+            // (EOF on `from_engine`): `sleep 60` ignores stdin EOF, so only an immediate
+            // `process.kill_group().await` terminates it within the timeout.
+            let drive = async {
+                drive_generation(
+                    &io_starter,
+                    "hung_sink",
+                    &Masks::new(),
+                    process,
+                    piped,
+                    peer,
+                    &mut peers_rx,
+                )
+                .await
+            };
+
+            let stop_reason = tokio::time::timeout(Duration::from_secs(5), async {
+                let drop_stdin = async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(engine_write);
+                };
+                let (stop, ()) = tokio::join!(drive, drop_stdin);
+                stop
+            })
+            .await
+            .expect("drive_generation must kill hung child immediately on from_engine EOF");
+
+            assert!(matches!(stop_reason, GenerationStop::Ended));
+            assert!(
+                !proc_dir.exists(),
+                "hung child pid {child_pid} must be killed and reaped when generation ends"
+            );
+
+            owner.stop().await;
+        });
     }
 }

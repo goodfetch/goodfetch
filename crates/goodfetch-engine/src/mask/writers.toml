@@ -154,8 +154,8 @@ how = "masked: `sink_state` holds only Sink name, status enum, guarantee class a
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sink_process.rs"
-count = 10
-how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `#[cfg(test)]` unit tests write synthetic cache/tamper fixtures; child stderr lines are masked through `Masks` at `Scope::Kept` before logging"
+count = 11
+how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `#[cfg(test)]` unit tests write synthetic cache/tamper fixtures; child stderr lines are bounded to 64 KiB and masked through `Masks` at `Scope::Kept` before logging"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"

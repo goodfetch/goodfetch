@@ -424,6 +424,10 @@
           },
           {
             "commands": [],
+            "name": "aria-snapshot"
+          },
+          {
+            "commands": [],
             "name": "body"
           },
           {
@@ -570,6 +574,10 @@
           {
             "commands": [],
             "name": "count"
+          },
+          {
+            "commands": [],
+            "name": "aria-snapshot"
           }
         ],
         "name": "locator"
@@ -1177,6 +1185,10 @@
           },
           {
             "commands": [],
+            "name": "aria-snapshot"
+          },
+          {
+            "commands": [],
             "name": "body"
           },
           {
@@ -1323,6 +1335,10 @@
           {
             "commands": [],
             "name": "count"
+          },
+          {
+            "commands": [],
+            "name": "aria-snapshot"
           }
         ],
         "name": "locator"

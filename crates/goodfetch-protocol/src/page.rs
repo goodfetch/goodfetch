@@ -55,6 +55,7 @@ use crate::settings::SettingLimit;
 pub mod access_mode;
 pub mod actions;
 pub mod ai_work;
+pub mod aria_snapshot;
 pub mod borrow;
 pub mod browser_host;
 pub mod cdp_session;
@@ -2321,6 +2322,7 @@ pub const ENTRIES: Entries = Entries {
         PAGE_CONTENT,
         PAGE_FORMATS,
         read::PAGE_READ,
+        aria_snapshot::PAGE_ARIA_SNAPSHOT,
         PAGE_BODY,
         LOCATOR_CLICK,
         LOCATOR_FILL,
@@ -2343,6 +2345,7 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_IS_VISIBLE,
         LOCATOR_IS_HIDDEN,
         LOCATOR_COUNT,
+        aria_snapshot::LOCATOR_ARIA_SNAPSHOT,
         input::PAGE_KEYBOARD_DOWN,
         input::PAGE_KEYBOARD_UP,
         input::PAGE_KEYBOARD_PRESS,

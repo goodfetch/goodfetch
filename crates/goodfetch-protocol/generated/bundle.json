@@ -910,6 +910,30 @@
         }
       ]
     },
+    "AriaSnapshot": {
+      "description": "What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered\naccessibility tree text (ADR 0091).",
+      "properties": {
+        "snapshot": {
+          "arrived_in": "0.1",
+          "description": "The rendered accessibility snapshot text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "AriaSnapshotMode": {
+      "description": "The mode of an accessibility snapshot (ADR 0091).",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "Playwright's plain accessibility tree text with no Element references,\nfor a program's own use and `toMatchAriaSnapshot`.",
+          "type": "string"
+        }
+      ]
+    },
     "Artifact": {
       "additionalProperties": false,
       "description": "A published file or package.",
@@ -18122,6 +18146,55 @@
       ],
       "type": "object"
     },
+    "LocatorAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `locator.aria_snapshot` takes: the locator and optional snapshot\noptions (ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator whose matched element roots the snapshot subtree."
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        }
+      },
+      "required": [
+        "locator"
+      ],
+      "type": "object"
+    },
     "LocatorBool": {
       "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
       "properties": {
@@ -22589,6 +22662,55 @@
           "type": "string"
         }
       ]
+    },
+    "PageAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
     },
     "PageAttempt": {
       "additionalProperties": false,

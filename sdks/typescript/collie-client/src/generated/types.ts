@@ -216,6 +216,13 @@ export type AriaRole =
   | "treegrid"
   | "treeitem";
 /**
+ * The mode of an accessibility snapshot (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshotMode".
+ */
+export type AriaSnapshotMode = "default";
+/**
  * What `artifact_download_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -3065,6 +3072,19 @@ export interface Approvals {
    * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
    */
   unblocker?: boolean;
+}
+/**
+ * What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
+ * accessibility tree text (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshot".
+ */
+export interface AriaSnapshot {
+  /**
+   * The rendered accessibility snapshot text.
+   */
+  snapshot: string;
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.
@@ -8506,6 +8526,32 @@ export interface LocatorActionParams {
   locator: Locator;
 }
 /**
+ * What `locator.aria_snapshot` takes: the locator and optional snapshot
+ * options (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorAriaSnapshotParams".
+ */
+export interface LocatorAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The locator whose matched element roots the snapshot subtree.
+   */
+  locator: Locator;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+}
+/**
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
  * answers.
  *
@@ -10106,6 +10152,32 @@ export interface PolicyEntry {
   value: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `page.aria_snapshot` takes: the page and optional snapshot options
+ * (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageAriaSnapshotParams".
+ */
+export interface PageAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.body` takes: the body to read.

@@ -1731,6 +1731,15 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
+    if function == goodfetch_page::aria_snapshot::PAGE_SCRIPT {
+        return (
+            value(json!({
+                "status": "ok",
+                "snapshot": format!("- main:\n  - heading \"{document}\" [level=1]"),
+            })),
+            Vec::new(),
+        );
+    }
     if function == READ_FIELDS {
         let element = json!({ "tag": "p", "text": "read", "attributes": [] });
         let found: Vec<Value> = argument["fields"]
@@ -3318,6 +3327,16 @@ async fn on_page(
     for _ in 0..READS {
         evaluate_isolated(client, page_id).await;
     }
+    let aria = client
+        .call("page.aria_snapshot", &json!({ "page_id": page_id }))
+        .await;
+    let aria_text = aria["snapshot"]
+        .as_str()
+        .expect("page.aria_snapshot answers with a snapshot string");
+    assert!(
+        !aria_text.is_empty() && !aria_text.contains("[ref="),
+        "default-mode page.aria_snapshot must return plain text without refs: {aria_text:?}"
+    );
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
     let read_rows = READ_ROWS.into_iter().zip(before);

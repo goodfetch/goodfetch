@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::deadline::{Deadline, safe_end};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::ledger::Reservation;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -46,6 +46,10 @@ pub struct DriverCall<'a> {
     pub attempt_timeout: Option<&'a Deadline>,
     /// Enclosing call timeout (`timeout.ai`), if any.
     pub enclosing_timeout: Option<&'a Deadline>,
+    /// Monotonic start instant shared across an enclosing multi-turn operation
+    /// (such as `compile_observe` + `source.observe` + provider setup). When
+    /// `None`, `enclosing_timeout` starts when `ModelDriver::call` starts.
+    pub enclosing_started: Option<Instant>,
     /// Cancellation token stopping retries and in-flight streams.
     pub cancellation: &'a CancellationToken,
     /// Optional deterministic key for Effect-journal deduplication across
@@ -240,8 +244,10 @@ impl<P: ModelProvider> ModelDriver<P> {
         entry: &mut Option<ModelJournalEntry>,
         span: &tracing::Span,
     ) -> Result<(ModelResponse, ModelUsage), ModelFailure> {
-        let started = self.clock.now();
-        let enclosing_end = call.enclosing_timeout.map(|d| started + d.duration());
+        let started = call.enclosing_started.unwrap_or_else(|| self.clock.now());
+        let enclosing_end = call
+            .enclosing_timeout
+            .and_then(|d| safe_end(started, d.duration()));
         let mut usage = ModelUsage::default();
 
         for attempt in 1..=self.max_attempts {
@@ -252,7 +258,10 @@ impl<P: ModelProvider> ModelDriver<P> {
             if let Some(end) = enclosing_end
                 && self.clock.now() >= end
             {
-                let err = enclosing_exceeded(call.enclosing_timeout, self.clock.now() - started);
+                let err = enclosing_exceeded(
+                    call.enclosing_timeout,
+                    self.clock.now().saturating_duration_since(started),
+                );
                 finish_genai_span(span, None, attempt, "deadline_exceeded");
                 return Err(ModelFailure::DeadlineExceeded(Box::new(err)));
             }
@@ -283,8 +292,10 @@ impl<P: ModelProvider> ModelDriver<P> {
                 }
                 AttemptOutcome::EnclosingDeadline => {
                     record_failed_attempt(&mut usage, &request.model);
-                    let err =
-                        enclosing_exceeded(call.enclosing_timeout, self.clock.now() - started);
+                    let err = enclosing_exceeded(
+                        call.enclosing_timeout,
+                        self.clock.now().saturating_duration_since(started),
+                    );
                     finish_genai_span(span, None, attempt, "deadline_exceeded");
                     return Err(ModelFailure::DeadlineExceeded(Box::new(err)));
                 }
@@ -293,7 +304,7 @@ impl<P: ModelProvider> ModelDriver<P> {
                     if attempt >= self.max_attempts {
                         let err = attempt_exceeded(
                             call.attempt_timeout,
-                            self.clock.now() - attempt_started,
+                            self.clock.now().saturating_duration_since(attempt_started),
                         );
                         finish_genai_span(span, None, attempt, "deadline_exceeded");
                         return Err(ModelFailure::DeadlineExceeded(Box::new(err)));
@@ -333,42 +344,71 @@ impl<P: ModelProvider> ModelDriver<P> {
     ) -> AttemptOutcome {
         let attempt_end = call
             .attempt_timeout
-            .map(|deadline| attempt_started + deadline.duration());
+            .and_then(|deadline| safe_end(attempt_started, deadline.duration()));
         let effective_end = match (attempt_end, enclosing_end) {
             (Some(a), Some(e)) => Some(a.min(e)),
             (Some(a), None) => Some(a),
             (None, Some(e)) => Some(e),
             (None, None) => None,
         };
+        let effective_deadline = effective_end.map(|end| {
+            let remaining = end.saturating_duration_since(attempt_started);
+            let millis = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            if enclosing_end.is_some_and(|e| e == end) {
+                Deadline::given(
+                    &goodfetch_protocol::settings::TIMEOUT_AI,
+                    millis,
+                    goodfetch_protocol::settings::SettingsLayer::Run,
+                )
+            } else {
+                Deadline::given(
+                    &goodfetch_protocol::settings::TIMEOUT_MODEL,
+                    millis,
+                    goodfetch_protocol::settings::SettingsLayer::Run,
+                )
+            }
+        });
 
+        let attempt_cancel = call.cancellation.child_token();
         let ctx = CallContext {
             run: call.run,
             reservation: call.reservation,
-            deadline: call.attempt_timeout,
-            cancellation: call.cancellation,
+            deadline: effective_deadline.as_ref(),
+            cancellation: &attempt_cancel,
         };
         let work = collect_stream(self.provider.call(request, ctx), &request.model);
+        tokio::pin!(work);
 
-        let Some(end) = effective_end else {
-            return tokio::select! {
+        let fired = if let Some(end) = effective_end {
+            tokio::select! {
                 biased;
-                () = call.cancellation.cancelled() => AttemptOutcome::Error(ModelFailure::Cancelled),
-                result = work => match result {
-                    Ok(response) => AttemptOutcome::Response(response),
-                    Err(failure) => AttemptOutcome::Error(failure),
-                },
-            };
+                result = &mut work => return map_attempt_result(result, enclosing_end, self.clock.now()),
+                () = call.cancellation.cancelled() => AttemptInterrupt::Cancelled,
+                () = self.clock.sleep_until(end) => AttemptInterrupt::TimedOut(self.clock.now()),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                result = &mut work => return map_attempt_result(result, enclosing_end, self.clock.now()),
+                () = call.cancellation.cancelled() => AttemptInterrupt::Cancelled,
+            }
         };
 
+        // Give cooperative providers (such as OpenAiCompatibleAdapter settling
+        // RunCharging reservations) a brief window to finish cleanup before
+        // dropping the future.
+        attempt_cancel.cancel();
+        let settle_grace = Duration::from_millis(50);
         tokio::select! {
             biased;
-            () = call.cancellation.cancelled() => AttemptOutcome::Error(ModelFailure::Cancelled),
-            result = work => match result {
-                Ok(response) => AttemptOutcome::Response(response),
-                Err(failure) => AttemptOutcome::Error(failure),
-            },
-            () = self.clock.sleep_until(end) => {
-                if enclosing_end.is_some_and(|e| self.clock.now() >= e) {
+            _ = &mut work => {}
+            () = self.clock.sleep(settle_grace) => {}
+        }
+
+        match fired {
+            AttemptInterrupt::Cancelled => AttemptOutcome::Error(ModelFailure::Cancelled),
+            AttemptInterrupt::TimedOut(at) => {
+                if enclosing_end.is_some_and(|e| at >= e) {
                     AttemptOutcome::EnclosingDeadline
                 } else {
                     AttemptOutcome::AttemptTimeout
@@ -388,9 +428,12 @@ impl<P: ModelProvider> ModelDriver<P> {
         let jitter = self.entropy.lock().next_u64();
         let delay = retry_delay_from_wait(attempt, retry_after, jitter);
         if let Some(end) = enclosing_end
-            && self.clock.now() + delay >= end
+            && safe_end(self.clock.now(), delay).is_none_or(|wake| wake >= end)
         {
-            let err = enclosing_exceeded(call.enclosing_timeout, self.clock.now() - started);
+            let err = enclosing_exceeded(
+                call.enclosing_timeout,
+                self.clock.now().saturating_duration_since(started),
+            );
             return Err(ModelFailure::DeadlineExceeded(Box::new(err)));
         }
         tokio::select! {
@@ -398,6 +441,29 @@ impl<P: ModelProvider> ModelDriver<P> {
             () = call.cancellation.cancelled() => Err(ModelFailure::Cancelled),
             () = self.clock.sleep(delay) => Ok(()),
         }
+    }
+}
+
+enum AttemptInterrupt {
+    Cancelled,
+    TimedOut(Instant),
+}
+
+fn map_attempt_result(
+    result: Result<ModelResponse, ModelFailure>,
+    enclosing_end: Option<Instant>,
+    now: Instant,
+) -> AttemptOutcome {
+    match result {
+        Ok(response) => AttemptOutcome::Response(response),
+        Err(ModelFailure::DeadlineExceeded(_)) => {
+            if enclosing_end.is_some_and(|e| now >= e) {
+                AttemptOutcome::EnclosingDeadline
+            } else {
+                AttemptOutcome::AttemptTimeout
+            }
+        }
+        Err(failure) => AttemptOutcome::Error(failure),
     }
 }
 
@@ -564,6 +630,7 @@ mod tests {
                             reservation: &reservation,
                             attempt_timeout: Some(&timeout),
                             enclosing_timeout: None,
+                            enclosing_started: None,
                             cancellation: &cancel,
                             journal_key: None,
                         },
@@ -616,6 +683,7 @@ mod tests {
                                 reservation: &reservation,
                                 attempt_timeout: None,
                                 enclosing_timeout: None,
+                                enclosing_started: None,
                                 cancellation: &cancel,
                                 journal_key: None,
                             },
@@ -661,6 +729,7 @@ mod tests {
                             reservation: &reservation,
                             attempt_timeout: Some(&attempt),
                             enclosing_timeout: Some(&enclosing),
+                            enclosing_started: None,
                             cancellation: &cancel,
                             journal_key: None,
                         },
@@ -680,6 +749,10 @@ mod tests {
     /// issue 829).
     /// Covers: story:9-3, story:9-76
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-epoch run-state resume scenario testing journal write then replay"
+    )]
     fn killed_and_resumed_run_reuses_journaled_model_answer() {
         goodfetch_test_support::runtime().block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -721,6 +794,7 @@ mod tests {
                             reservation: &reservation,
                             attempt_timeout: None,
                             enclosing_timeout: None,
+                            enclosing_started: None,
                             cancellation: &cancel,
                             journal_key: Some("observe:step-1"),
                         },
@@ -768,6 +842,7 @@ mod tests {
                             reservation: &reservation,
                             attempt_timeout: None,
                             enclosing_timeout: None,
+                            enclosing_started: None,
                             cancellation: &cancel,
                             journal_key: Some("observe:step-1"),
                         },
@@ -784,6 +859,44 @@ mod tests {
                 drop(driver);
                 drop(state);
                 owner.stop().await;
+            })
+            .await;
+        });
+    }
+
+    /// Passing `timeout = u64::MAX` ms never panics `Instant::add` on any
+    /// platform (uses `safe_end` / `checked_add`).
+    #[test]
+    fn huge_timeout_does_not_panic_instant_add() {
+        goodfetch_test_support::runtime().block_on(async {
+            with_live_run(BTreeMap::new(), json!({}), |run| async move {
+                let scripted =
+                    ScriptedModel::new([Reply::text(r#"{"candidates":[]}"#, sample_tokens())]);
+                let clock = run.identity.clock();
+                #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
+                let driver = ModelDriver::new(scripted, clock, Entropy::seeded(19));
+                let reservation = Reservation::default();
+                let cancel = CancellationToken::new();
+                let huge_attempt = Deadline::argument(&TIMEOUT_MODEL, u64::MAX).unwrap();
+                let huge_enclosing = Deadline::argument(&TIMEOUT_AI, u64::MAX).unwrap();
+
+                let answer = driver
+                    .call(
+                        &sample_request(),
+                        DriverCall {
+                            run: &run.identity,
+                            reservation: &reservation,
+                            attempt_timeout: Some(&huge_attempt),
+                            enclosing_timeout: Some(&huge_enclosing),
+                            enclosing_started: Some(clock.now()),
+                            cancellation: &cancel,
+                            journal_key: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(answer.response.text, r#"{"candidates":[]}"#);
+                driver.provider().assert_done();
             })
             .await;
         });

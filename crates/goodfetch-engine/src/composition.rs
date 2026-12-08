@@ -487,6 +487,35 @@ impl CallContext {
         }
         Ok(None)
     }
+
+    /// Effective Run, Session/Page settings and optional enclosing call
+    /// deadline for `page_id`, asked of the contributions that own pages
+    /// (ADRs 0080, 0083 and 0087). Returns `Ok(None)` when no contribution
+    /// owns an open page with `page_id`, and `Err` when a contribution owns a
+    /// crashed or ended page (such as `page_crashed` or `closed`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the page-owner's lifecycle error (for example `page_crashed`
+    /// or `closed`) when `page_id` is known to be crashed or closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the lookup answer.
+    pub async fn page_info(&self, page_id: &str) -> Result<Option<PageCallInfo>, CallError> {
+        for runs in self.connection.runs_of_calls.iter() {
+            if let Some(found) = runs.page_info(page_id, self).await {
+                return found.map(Some);
+            }
+        }
+        Ok(self.page_run(page_id).await.map(|run_id| PageCallInfo {
+            run_id,
+            session_settings: Values::default(),
+            page_settings: Values::default(),
+            enclosing: None,
+            enclosing_observed: None,
+        }))
+    }
 }
 
 type Answer = Pin<Box<dyn Future<Output = Result<Answered, CallError>> + Send>>;
@@ -553,6 +582,31 @@ pub struct SessionSettingsInfo {
 pub type SessionSettingsAnswer<'a> =
     Pin<Box<dyn Future<Output = Option<Result<SessionSettingsInfo, CallError>>> + Send + 'a>>;
 
+/// Effective context of a live page for cross-crate page operations such as
+/// `page.observe` and `locator.observe` (ADRs 0080, 0083 and 0087): its owning
+/// Run, Session- and Page-scoped settings overlaid over the Run's, and any
+/// enclosing call deadline bounding calls on that page.
+#[derive(Clone, Debug)]
+pub struct PageCallInfo {
+    /// The Run this page belongs to.
+    pub run_id: RunId,
+    /// The page's Session-scoped settings (including any crawl Label settings
+    /// layered onto the Session), over the Run's settings.
+    pub session_settings: Values,
+    /// The page's own page-scoped settings, over its Session's settings.
+    pub page_settings: Values,
+    /// Any enclosing call deadline (such as a crawl handler's `timeout.handler`)
+    /// that bounds cancellable calls on this page (ADR 0080).
+    pub enclosing: Option<crate::deadline::Enclosing>,
+    /// Optional observation description reported in `deadline_exceeded.observed`
+    /// if `enclosing` fires before the call completes.
+    pub enclosing_observed: Option<String>,
+}
+
+/// The boxed answer of [`RunOfCall::page_info`].
+pub type PageCallInfoAnswer<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<PageCallInfo, CallError>>> + Send + 'a>>;
+
 /// What finds the Run a call names by its page or its Session, IDs only
 /// the contribution that makes them reads: the Run whose trace records a
 /// raw call (ADR 0099) that names no Run ID.
@@ -577,6 +631,19 @@ pub trait RunOfCall: Send + Sync {
         _session_id: &'a str,
         _context: &'a CallContext,
     ) -> SessionSettingsAnswer<'a> {
+        Box::pin(std::future::ready(None))
+    }
+
+    /// The live page's Run, Session/Page settings, and optional enclosing
+    /// deadline for cross-crate page operations (ADRs 0080, 0083 and 0087).
+    /// Returns `None` when this contribution does not hold `page_id`; returns
+    /// `Some(Err(..))` when `page_id` is a crashed or closed page owned by
+    /// this contribution (for example `page_crashed` or `closed`).
+    fn page_info<'a>(
+        &'a self,
+        _page_id: &'a str,
+        _context: &'a CallContext,
+    ) -> PageCallInfoAnswer<'a> {
         Box::pin(std::future::ready(None))
     }
 }

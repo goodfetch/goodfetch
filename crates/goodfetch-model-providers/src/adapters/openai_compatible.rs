@@ -35,23 +35,29 @@ use async_openai::types::chat::{
 };
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::deadline::{Deadline, safe_end};
 use goodfetch_engine::ledger::{ChargeError, Refusal, RunCharging};
 use goodfetch_engine::model_endpoint::ModelEndpoint;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::sync::Mutex;
 use goodfetch_model_provider::{CallContext, ModelProvider};
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::model::{
     ModelContent, ModelMessage, ModelReference, ModelRequest, ModelResponse, ModelResponsePart,
     ModelTokens, ModelTool, ModelToolCall, ModelToolChoice, ModelUnavailableReason,
     is_forbidden_provider_header,
 };
+use goodfetch_protocol::usage::MODEL_TOKENS;
 use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret as _, SecretString};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::oneshot;
 use tower_layer::Layer as _;
 
 use crate::classify::{ModelFailure, PartyText};
-use crate::usage::estimate_worst_case_tokens;
+use crate::usage::{
+    DEFAULT_MAX_OUTPUT_TOKENS, MAX_RESERVABLE_TOKENS, estimate_bytes_tokens, estimate_input_tokens,
+    estimate_output_tokens, estimate_worst_case_tokens,
+};
 
 mod transport;
 
@@ -59,7 +65,7 @@ mod transport;
 mod tests;
 
 use transport::{
-    ActiveReservations, AttemptError, AttemptLayer, AttemptMeta, AttemptState,
+    ActiveReservations, AttemptError, AttemptLayer, AttemptLifecycle, AttemptMeta, AttemptState,
     MAX_RESPONSE_BODY_BYTES, ParsedHttpError, build_http_client,
 };
 
@@ -255,23 +261,35 @@ impl OpenAiCompatibleAdapter {
     }
 
     /// Executes one non-streamed or streamed Chat Completions attempt, settling
-    /// any Tower-layer reservation once the response finishes.
+    /// every Tower-layer reservation cooperatively on completion, error,
+    /// timeout, cancellation, or external drop (never leaking `MODEL_CALLS` or
+    /// `MODEL_TOKENS`).
     async fn execute_attempt(
         &self,
         request: &ModelRequest,
-        cancellation: &CancellationToken,
+        context: CallContext<'_>,
     ) -> Result<CompletedAttempt, ModelFailure> {
+        let input_tokens_estimate = estimate_input_tokens(request);
         let worst_tokens = estimate_worst_case_tokens(request);
+        let started = self.clock.now();
+        let attempt_end = context
+            .deadline
+            .and_then(|deadline| safe_end(started, deadline.duration()));
         let state = Arc::new(AttemptState {
             base_url: self.config.base_url().to_owned(),
             endpoint: self.endpoint.clone(),
             streaming: self.streaming,
             charging: self.charging.clone(),
+            owner: context.run.owner().clone(),
+            input_tokens_estimate,
             worst_tokens,
-            cancellation: cancellation.clone(),
+            cancellation: context.cancellation.clone(),
             meta: Mutex::new(AttemptMeta::default()),
-            reservations: Mutex::new(None),
+            lifecycle: Mutex::new(AttemptLifecycle::default()),
         });
+        let guard = ReservationGuard {
+            state: Arc::clone(&state),
+        };
         let service = AttemptLayer {
             state: Arc::clone(&state),
         }
@@ -280,30 +298,59 @@ impl OpenAiCompatibleAdapter {
             Client::build(self.http.clone(), self.config.clone()).with_http_service(service);
 
         let chat_request = build_chat_request(request, self.streaming);
-        let outcome = if self.streaming {
-            self.run_streamed(&client, chat_request, &request.model, cancellation)
-                .await
-        } else {
-            self.run_complete(&client, chat_request, &request.model)
-                .await
+        let work = async {
+            if self.streaming {
+                self.run_streamed(&client, chat_request, &request.model, &state)
+                    .await
+            } else {
+                self.run_complete(&client, chat_request, request).await
+            }
+        };
+
+        let outcome = match attempt_end {
+            Some(end) => {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => Err(AttemptError::Cancelled.into()),
+                    res = work => res,
+                    () = self.clock.sleep_until(end) => Err(AttemptError::TimedOut.into()),
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = context.cancellation.cancelled() => Err(AttemptError::Cancelled.into()),
+                    res = work => res,
+                }
+            }
         };
 
         let meta = state.meta.lock().clone();
-        let reservations = state.reservations.lock().take();
         match outcome {
             Ok(completed) => {
                 let tokens = &completed.response.usage;
-                settle_reservations(
-                    self.charging.as_ref(),
-                    reservations,
-                    1,
-                    tokens.input_tokens.saturating_add(tokens.output_tokens),
-                )
-                .await;
+                let total_tokens = tokens
+                    .input_tokens
+                    .saturating_add(tokens.output_tokens)
+                    .min(MAX_RESERVABLE_TOKENS);
+                settle_via_owner(&state, 1, total_tokens).await;
+                drop(guard);
                 Ok(completed)
             }
             Err(error) => {
-                settle_reservations(self.charging.as_ref(), reservations, 1, 0).await;
+                let (calls_cost, tokens_cost) = fallback_settlement(&state);
+                settle_via_owner(&state, calls_cost, tokens_cost).await;
+                drop(guard);
+                if matches!(&error, OpenAIError::Boxed(b) if matches!(b.downcast_ref::<AttemptError>(), Some(AttemptError::TimedOut)))
+                {
+                    let elapsed = self.clock.now().saturating_duration_since(started);
+                    let deadline = context.deadline.cloned().unwrap_or_else(|| {
+                        Deadline::declared(&goodfetch_protocol::settings::TIMEOUT_MODEL)
+                    });
+                    return Err(ModelFailure::DeadlineExceeded(Box::new(
+                        deadline.exceeded(WaitedFor::ANSWER, elapsed),
+                    )));
+                }
                 Err(translate_error(error, &request.model, &meta, self.clock))
             }
         }
@@ -313,10 +360,10 @@ impl OpenAiCompatibleAdapter {
         &self,
         client: &Client<EndpointConfig>,
         chat_request: CreateChatCompletionRequest,
-        model_ref: &str,
+        request: &ModelRequest,
     ) -> Result<CompletedAttempt, OpenAIError> {
         let response = client.chat().create(chat_request).await?;
-        let mapped = map_complete_response(response, model_ref)?;
+        let mapped = map_complete_response(response, request)?;
         let chunk_ends = if mapped.text.is_empty() {
             Vec::new()
         } else {
@@ -333,29 +380,23 @@ impl OpenAiCompatibleAdapter {
         client: &Client<EndpointConfig>,
         chat_request: CreateChatCompletionRequest,
         _model_ref: &str,
-        cancellation: &CancellationToken,
+        state: &Arc<AttemptState>,
     ) -> Result<CompletedAttempt, OpenAIError> {
         let mut stream = client.chat().create_stream(chat_request).await?;
         let mut full_text = String::new();
         let mut chunk_ends: Vec<usize> = Vec::new();
         let mut refusal: Option<String> = None;
         let mut finish_reason: Option<String> = None;
-        let mut usage = ModelTokens::default();
+        let mut usage: Option<ModelTokens> = None;
         let mut tool_calls: BTreeMap<u32, ModelToolCall> = BTreeMap::new();
         let mut accumulated_bytes: usize = 0;
 
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(AttemptError::Cancelled.into()),
-                item = stream.next() => item,
-            };
-            let Some(chunk) = next else {
-                break;
-            };
+        while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             if let Some(chunk_usage) = chunk.usage {
-                usage = map_usage(&chunk_usage);
+                let mapped = map_usage(&chunk_usage);
+                state.lifecycle.lock().observed_usage = Some(mapped.clone());
+                usage = Some(mapped);
             }
             for choice in chunk.choices {
                 // Only primary choice index 0 belongs to the single completion;
@@ -369,12 +410,14 @@ impl OpenAiCompatibleAdapter {
                     charge_accumulated_bytes(&mut accumulated_bytes, piece.len())?;
                     full_text.push_str(&piece);
                     chunk_ends.push(full_text.len());
+                    state.lifecycle.lock().streamed_bytes = accumulated_bytes;
                 }
                 if let Some(refusal_piece) = choice.delta.refusal {
                     charge_accumulated_bytes(&mut accumulated_bytes, refusal_piece.len())?;
                     refusal
                         .get_or_insert_with(String::new)
                         .push_str(&refusal_piece);
+                    state.lifecycle.lock().streamed_bytes = accumulated_bytes;
                 }
                 if let Some(deltas) = choice.delta.tool_calls {
                     for delta in deltas {
@@ -405,6 +448,7 @@ impl OpenAiCompatibleAdapter {
                                 entry.arguments.push_str(&arguments);
                             }
                         }
+                        state.lifecycle.lock().streamed_bytes = accumulated_bytes;
                     }
                 }
                 if let Some(reason) = choice.finish_reason {
@@ -421,12 +465,21 @@ impl OpenAiCompatibleAdapter {
             )));
         };
 
+        let tool_calls_vec: Vec<ModelToolCall> = tool_calls.into_values().collect();
+        let final_usage = usage.unwrap_or_else(|| ModelTokens {
+            input_tokens: state.input_tokens_estimate,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: estimate_output_tokens(&full_text, &tool_calls_vec, refusal.as_deref()),
+            reasoning_tokens: 0,
+        });
+
         let response = ModelResponse {
             text: full_text,
-            tool_calls: tool_calls.into_values().collect(),
+            tool_calls: tool_calls_vec,
             finish_reason,
             refusal,
-            usage,
+            usage: final_usage,
         };
         Ok(CompletedAttempt {
             response,
@@ -450,7 +503,7 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         context: CallContext<'a>,
     ) -> BoxStream<'a, Result<ModelResponsePart, Box<dyn Error + Send + Sync>>> {
         let fut = async move {
-            match self.execute_attempt(request, context.cancellation).await {
+            match self.execute_attempt(request, context).await {
                 Ok(completed) => emit_completed_parts(completed),
                 Err(failure) => stream::once(std::future::ready(Err(
                     Box::new(failure) as Box<dyn Error + Send + Sync>
@@ -460,6 +513,82 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         };
         stream::once(fut).flatten().boxed()
     }
+}
+
+/// Fail-safe drop guard ensuring any unsettled `MODEL_CALLS`/`MODEL_TOKENS`
+/// reservation is returned via an owner-tracked task even if `execute_attempt`
+/// is dropped externally (for example by an enclosing deadline or `$/cancel`).
+struct ReservationGuard {
+    state: Arc<AttemptState>,
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        let (active, calls_cost, tokens_cost) = {
+            let mut lifecycle = self.state.lifecycle.lock();
+            lifecycle.abandoned = true;
+            let active = lifecycle.reservations.take();
+            let (calls_cost, tokens_cost) = compute_fallback_settlement(&lifecycle, &self.state);
+            (active, calls_cost, tokens_cost)
+        };
+        if let (Some(charging), Some(active)) = (self.state.charging.clone(), active) {
+            let worst_tokens = self.state.worst_tokens;
+            self.state.owner.spawn(async move {
+                settle_reservations(
+                    Some(&charging),
+                    Some(active),
+                    calls_cost,
+                    tokens_cost,
+                    worst_tokens,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+fn fallback_settlement(state: &Arc<AttemptState>) -> (u64, u64) {
+    let lifecycle = state.lifecycle.lock();
+    compute_fallback_settlement(&lifecycle, state)
+}
+
+fn compute_fallback_settlement(lifecycle: &AttemptLifecycle, state: &AttemptState) -> (u64, u64) {
+    if !lifecycle.sent {
+        return (0, 0);
+    }
+    if let Some(usage) = &lifecycle.observed_usage {
+        let tokens = usage
+            .input_tokens
+            .saturating_add(usage.output_tokens)
+            .min(MAX_RESERVABLE_TOKENS);
+        return (1, tokens);
+    }
+    if lifecycle.received_2xx && lifecycle.streamed_bytes > 0 {
+        let tokens = state
+            .input_tokens_estimate
+            .saturating_add(estimate_bytes_tokens(lifecycle.streamed_bytes))
+            .min(state.worst_tokens);
+        return (1, tokens);
+    }
+    (1, 0)
+}
+
+async fn settle_via_owner(state: &Arc<AttemptState>, calls: u64, tokens: u64) {
+    let active = {
+        let mut lifecycle = state.lifecycle.lock();
+        lifecycle.abandoned = true;
+        lifecycle.reservations.take()
+    };
+    let (Some(charging), Some(active)) = (state.charging.clone(), active) else {
+        return;
+    };
+    let worst_tokens = state.worst_tokens;
+    let (tx, rx) = oneshot::channel();
+    state.owner.spawn(async move {
+        settle_reservations(Some(&charging), Some(active), calls, tokens, worst_tokens).await;
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 fn emit_completed_parts(
@@ -503,6 +632,7 @@ async fn settle_reservations(
     reservations: Option<ActiveReservations>,
     calls: u64,
     tokens: u64,
+    worst_tokens: u64,
 ) {
     let (Some(charging), Some(active)) = (charging, reservations) else {
         return;
@@ -510,10 +640,24 @@ async fn settle_reservations(
     if let Err(error) = charging.settle(active.calls, calls).await {
         tracing::warn!(%error, "could not settle `model_calls` reservation");
     }
-    if let Some(token_res) = active.tokens
-        && let Err(error) = charging.settle(token_res, tokens).await
-    {
-        tracing::warn!(%error, "could not settle `model_tokens` reservation");
+    if let Some(token_res) = active.tokens {
+        let capped_tokens = tokens.min(MAX_RESERVABLE_TOKENS);
+        if let Err(error) = charging
+            .settle(token_res, capped_tokens.min(worst_tokens))
+            .await
+        {
+            tracing::warn!(%error, "could not settle `model_tokens` reservation");
+        }
+        if let Some(excess) = capped_tokens.checked_sub(worst_tokens)
+            && excess > 0
+            && let Err(error) = charging.charge(MODEL_TOKENS, excess).await
+        {
+            tracing::warn!(
+                %error,
+                excess,
+                "could not charge excess `model_tokens` beyond worst-case reservation"
+            );
+        }
     }
 }
 
@@ -547,9 +691,14 @@ fn build_chat_request(request: &ModelRequest, streaming: bool) -> CreateChatComp
                     strict: Some(true),
                 },
             });
-    let max_completion_tokens = request
-        .max_output_tokens
-        .map(|value| u32::try_from(value).unwrap_or(u32::MAX));
+    let max_completion_tokens = Some(
+        u32::try_from(
+            request
+                .max_output_tokens
+                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        )
+        .unwrap_or(u32::MAX),
+    );
 
     CreateChatCompletionRequest {
         model: wire_model,
@@ -656,12 +805,12 @@ fn map_tool(tool: &ModelTool) -> ChatCompletionTools {
 
 fn map_complete_response(
     response: CreateChatCompletionResponse,
-    _model_ref: &str,
+    request: &ModelRequest,
 ) -> Result<ModelResponse, OpenAIError> {
     let choice = response.choices.into_iter().next().ok_or_else(|| {
         OpenAIError::InvalidArgument("provider response carried no choices".to_owned())
     })?;
-    let tool_calls = choice
+    let tool_calls: Vec<ModelToolCall> = choice
         .message
         .tool_calls
         .unwrap_or_default()
@@ -679,15 +828,23 @@ fn map_complete_response(
         .finish_reason
         .map_or("stop", map_finish_reason)
         .to_owned();
-    let usage = response
-        .usage
-        .as_ref()
-        .map_or_else(ModelTokens::default, map_usage);
+    let text = choice.message.content.unwrap_or_default();
+    let refusal = choice.message.refusal;
+    let usage = response.usage.as_ref().map_or_else(
+        || ModelTokens {
+            input_tokens: estimate_input_tokens(request),
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: estimate_output_tokens(&text, &tool_calls, refusal.as_deref()),
+            reasoning_tokens: 0,
+        },
+        map_usage,
+    );
     Ok(ModelResponse {
-        text: choice.message.content.unwrap_or_default(),
+        text,
         tool_calls,
         finish_reason,
-        refusal: choice.message.refusal,
+        refusal,
         usage,
     })
 }
@@ -802,6 +959,10 @@ fn translate_attempt_error(
 ) -> ModelFailure {
     match attempt {
         AttemptError::Cancelled => ModelFailure::Cancelled,
+        AttemptError::TimedOut => ModelFailure::DeadlineExceeded(Box::new(
+            Deadline::declared(&goodfetch_protocol::settings::TIMEOUT_MODEL)
+                .exceeded(WaitedFor::ANSWER, Duration::ZERO),
+        )),
         AttemptError::Charge(ChargeError::Refused(Refusal::Reached(reached))) => {
             ModelFailure::LimitReached(reached)
         }

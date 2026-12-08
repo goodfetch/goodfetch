@@ -147,9 +147,9 @@ pub use call_error::{CallError, named};
 pub use composition::{
     AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, Composition,
     CompositionError, Contribution, Driver, Enclose, GroupMembershipContext, GroupMembershipHook,
-    Guard, GuardAnswer, Handler, LimitScopeReader, Params, PeerExtensionAnswer,
-    PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall, SampledFolderResolver,
-    SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
+    Guard, GuardAnswer, Handler, LimitScopeReader, PageCallInfo, PageCallInfoAnswer, Params,
+    PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
+    SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer};

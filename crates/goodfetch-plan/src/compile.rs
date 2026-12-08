@@ -7,21 +7,23 @@
 //! error), and returns [`ModelFailure::OutputInvalid`] if every attempt fails
 //! to parse or names unknown snapshot references.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::deadline::{Deadline, safe_end};
 use goodfetch_engine::ledger::Reservation;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_model_provider::ModelProvider;
 use goodfetch_model_providers::usage::merge_usage;
-use goodfetch_model_providers::{DriverCall, ModelDriver, ModelFailure};
+use goodfetch_model_providers::{DEFAULT_MAX_OUTPUT_TOKENS, DriverCall, ModelDriver, ModelFailure};
 use goodfetch_page::locator::{LocatorRef, render};
-use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::connection::{Form, WaitedFor};
 use goodfetch_protocol::model::{ModelContent, ModelMessage, ModelRequest, ModelToolChoice};
 use goodfetch_protocol::page::Locator;
 use goodfetch_protocol::run::ModelUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::observation::Observation;
@@ -29,6 +31,18 @@ use crate::observation::Observation;
 /// Maximum resolve-or-feedback compilation attempts for one `observe` step
 /// (ADR 0091; spec #602).
 pub const MAX_COMPILE_ATTEMPTS: u32 = 3;
+
+/// Maximum unknown element references listed verbatim in validation errors and
+/// retry feedback so hallucinated lists never amplify prompt size.
+const MAX_UNKNOWN_REFS_REPORTED: usize = 20;
+
+/// Maximum characters of a malformed assistant reply echoed back into a retry
+/// turn so oversized model replies cannot amplify retry prompts.
+const MAX_RETRY_ASSISTANT_CHARS: usize = 1_024;
+
+/// Maximum valid reference IDs listed in retry feedback (the full snapshot is
+/// already present in turn 1's user message).
+const MAX_FEEDBACK_ELEMENTS: usize = 64;
 
 /// System instructions handed to the model for `page.observe` and
 /// `locator.observe` (ADR 0091).
@@ -49,6 +63,10 @@ pub struct CompileCall<'a> {
     pub attempt_timeout: Option<&'a Deadline>,
     /// Enclosing AI verb timeout (`timeout.ai`), if any.
     pub enclosing_timeout: Option<&'a Deadline>,
+    /// Monotonic start instant shared across the whole `observe` call (including
+    /// observation capture, provider setup, and every compile turn). Defaults to
+    /// `call.run.clock().now()` when `None`.
+    pub enclosing_started: Option<Instant>,
     /// Cancellation token stopping in-flight requests and retries.
     pub cancellation: &'a CancellationToken,
     /// Optional deterministic base key for Effect-journal deduplication across
@@ -144,7 +162,7 @@ pub fn build_observe_request(
         tools: Vec::new(),
         tool_choice: ModelToolChoice::Auto,
         response_schema: Some(observe_response_schema()),
-        max_output_tokens: None,
+        max_output_tokens: Some(DEFAULT_MAX_OUTPUT_TOKENS),
     }
 }
 
@@ -174,8 +192,21 @@ pub async fn compile_observe<P: ModelProvider>(
     let mut request = build_observe_request(model, instruction, observation);
     let mut total_usage = ModelUsage::default();
     let mut all_from_journal = true;
+    let clock = call.run.clock();
+    let started = call.enclosing_started.unwrap_or_else(|| clock.now());
+    let enclosing_end = call
+        .enclosing_timeout
+        .and_then(|deadline| safe_end(started, deadline.duration()));
 
     for attempt in 1..=MAX_COMPILE_ATTEMPTS {
+        if let (Some(deadline), Some(end)) = (call.enclosing_timeout, enclosing_end)
+            && clock.now() >= end
+        {
+            return Err(ModelFailure::DeadlineExceeded(Box::new(deadline.exceeded(
+                WaitedFor::ANSWER,
+                clock.now().saturating_duration_since(started),
+            ))));
+        }
         let attempt_key = call.journal_key.map(|base| format!("{base}:a{attempt}"));
         let answer = driver
             .call(
@@ -185,6 +216,7 @@ pub async fn compile_observe<P: ModelProvider>(
                     reservation: call.reservation,
                     attempt_timeout: call.attempt_timeout,
                     enclosing_timeout: call.enclosing_timeout,
+                    enclosing_started: Some(started),
                     cancellation: call.cancellation,
                     journal_key: attempt_key.as_deref(),
                 },
@@ -212,7 +244,7 @@ pub async fn compile_observe<P: ModelProvider>(
                 }
                 let feedback = build_feedback(&problem, observation);
                 request.messages.push(ModelMessage::Assistant {
-                    text: answer.response.text,
+                    text: truncate_chars(&answer.response.text, MAX_RETRY_ASSISTANT_CHARS),
                     tool_calls: Vec::new(),
                 });
                 request.messages.push(ModelMessage::User {
@@ -237,22 +269,31 @@ fn validate_and_resolve(
     }
 
     let mut resolved = Vec::with_capacity(parsed.candidates.len());
-    let mut unknown = Vec::new();
+    let mut unknown_seen: HashSet<String> = HashSet::new();
+    let mut unknown_sample: Vec<String> = Vec::new();
     for candidate in parsed.candidates {
         if let Some(locator) = observation.elements.get(&candidate.element) {
             resolved.push(CompiledCandidate {
                 locator: locator.clone(),
                 description: candidate.description,
             });
-        } else if !unknown.contains(&candidate.element) {
-            unknown.push(candidate.element);
+        } else if unknown_seen.insert(candidate.element.clone())
+            && unknown_sample.len() < MAX_UNKNOWN_REFS_REPORTED
+        {
+            unknown_sample.push(truncate_chars(&candidate.element, 64));
         }
     }
 
-    if !unknown.is_empty() {
+    if !unknown_seen.is_empty() {
+        let omitted = unknown_seen.len().saturating_sub(unknown_sample.len());
+        let suffix = if omitted > 0 {
+            format!(" (+{omitted} more)")
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "unknown element reference(s) not present in the snapshot: {}",
-            unknown.join(", ")
+            "unknown element reference(s) not present in the snapshot: {}{suffix}",
+            unknown_sample.join(", ")
         ));
     }
 
@@ -263,18 +304,37 @@ fn build_feedback(problem: &str, observation: &Observation) -> String {
     let available = if observation.elements.is_empty() {
         "(none — return {\"candidates\":[]})".to_owned()
     } else {
-        observation
+        let total = observation.elements.len();
+        let sample: Vec<&str> = observation
             .elements
             .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
+            .take(MAX_FEEDBACK_ELEMENTS)
+            .map(String::as_str)
+            .collect();
+        if total > sample.len() {
+            format!(
+                "{}, … ({total} total refs in snapshot above)",
+                sample.join(", ")
+            )
+        } else {
+            sample.join(", ")
+        }
     };
     format!(
         "Your previous response could not be used: {problem}.\n\
          Return a JSON object `{{\"candidates\":[{{\"element\":\"<ref>\",\"description\":\"...\"}}]}}` \
          using only exact reference ids from the snapshot ({available}), or `{{\"candidates\":[]}}` if nothing fits."
     )
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}… (truncated)")
+    } else {
+        prefix
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +442,7 @@ mod tests {
                         reservation: &reservation,
                         attempt_timeout: None,
                         enclosing_timeout: None,
+                        enclosing_started: None,
                         cancellation: &cancel,
                         journal_key: None,
                     },
@@ -428,6 +489,7 @@ mod tests {
                         reservation: &reservation,
                         attempt_timeout: None,
                         enclosing_timeout: None,
+                        enclosing_started: None,
                         cancellation: &cancel,
                         journal_key: None,
                     },
@@ -477,6 +539,7 @@ mod tests {
                         reservation: &reservation,
                         attempt_timeout: None,
                         enclosing_timeout: None,
+                        enclosing_started: None,
                         cancellation: &cancel,
                         journal_key: None,
                     },
@@ -544,6 +607,7 @@ mod tests {
                         reservation: &reservation,
                         attempt_timeout: None,
                         enclosing_timeout: None,
+                        enclosing_started: None,
                         cancellation: &cancel,
                         journal_key: None,
                     },
@@ -564,6 +628,134 @@ mod tests {
                     other => panic!("expected OutputInvalid, got {other:?}"),
                 }
                 driver.provider().assert_done();
+            })
+            .await;
+        });
+    }
+
+    /// `compile_observe` shares ONE absolute enclosing deadline across all
+    /// retry turns rather than resetting `timeout.ai` per turn, and caps
+    /// unknown references + echoed assistant text + feedback ref lists.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end compile_observe test exercising feedback bounds and shared enclosing deadline"
+    )]
+    fn compile_observe_bounds_enclosing_deadline_and_retry_feedback_size() {
+        goodfetch_test_support::runtime().block_on(async {
+            with_live_run(|run| async move {
+                // Build a large observation (200 elements) and a huge hallucinated reply.
+                let page_id = PageId("page-1".to_owned());
+                let mut elements = BTreeMap::new();
+                for i in 0..200 {
+                    elements.insert(
+                        format!("e{i}"),
+                        Locator::new(page_id.clone(), format!("#item-{i}")),
+                    );
+                }
+                let obs = Observation {
+                    page_id,
+                    url: "https://shop.test/big".to_owned(),
+                    scope: None,
+                    snapshot: "snapshot".to_owned(),
+                    elements,
+                };
+                let mut bad_candidates = Vec::new();
+                for i in 0..500 {
+                    bad_candidates.push(serde_json::json!({
+                        "element": format!("bad_{i}"),
+                        "description": "x".repeat(20)
+                    }));
+                }
+                let huge_bad_reply =
+                    serde_json::json!({ "candidates": bad_candidates }).to_string();
+
+                let scripted = ScriptedModel::new([
+                    Reply::text(&huge_bad_reply, tokens(100, 100)),
+                    Reply::text(
+                        r#"{"candidates":[{"element":"e1","description":"First item"}]}"#,
+                        tokens(100, 20),
+                    ),
+                ]);
+                let clock = run.identity.clock();
+                #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
+                let driver = ModelDriver::new(scripted, clock, Entropy::seeded(9));
+                let reservation = Reservation::default();
+                let cancel = CancellationToken::new();
+
+                let compiled = compile_observe(
+                    &driver,
+                    "lab/qwen3",
+                    "Find first item",
+                    &obs,
+                    CompileCall {
+                        run: &run.identity,
+                        reservation: &reservation,
+                        attempt_timeout: None,
+                        enclosing_timeout: None,
+                        enclosing_started: None,
+                        cancellation: &cancel,
+                        journal_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(compiled.candidates.len(), 1);
+
+                let requests = driver.provider().requests();
+                assert_eq!(requests.len(), 2);
+                // Turn 2's echoed assistant text and feedback must be bounded.
+                let ModelMessage::Assistant { text, .. } = &requests[1].messages[2] else {
+                    panic!("expected assistant message at index 2");
+                };
+                assert!(
+                    text.len() < 2_048,
+                    "assistant echo must be truncated, got {} bytes",
+                    text.len()
+                );
+                let ModelMessage::User { content } = &requests[1].messages[3] else {
+                    panic!("expected feedback user message at index 3");
+                };
+                let feedback = format!("{content:?}");
+                assert!(
+                    feedback.contains("total refs in snapshot above"),
+                    "feedback must cap element list: {feedback}"
+                );
+                assert!(
+                    feedback.contains("+480 more"),
+                    "unknown ref report must cap at 20: {feedback}"
+                );
+
+                // Verify expired shared enclosing_started rejects turn 1 immediately.
+                let empty = ScriptedModel::new([]);
+                #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
+                let expired_driver = ModelDriver::new(empty, clock, Entropy::seeded(10));
+                let started = clock.now();
+                clock.sleep(std::time::Duration::from_millis(200)).await;
+                let enclosing = goodfetch_engine::deadline::Deadline::given(
+                    &goodfetch_protocol::settings::TIMEOUT_AI,
+                    100,
+                    goodfetch_protocol::settings::SettingsLayer::Run,
+                );
+                let err = compile_observe(
+                    &expired_driver,
+                    "lab/qwen3",
+                    "Too late",
+                    &obs,
+                    CompileCall {
+                        run: &run.identity,
+                        reservation: &reservation,
+                        attempt_timeout: None,
+                        enclosing_timeout: Some(&enclosing),
+                        enclosing_started: Some(started),
+                        cancellation: &cancel,
+                        journal_key: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, ModelFailure::DeadlineExceeded(_)));
+                expired_driver.provider().assert_done();
             })
             .await;
         });

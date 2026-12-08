@@ -28,6 +28,8 @@ use Service::{
 #[case::network_wait(Row::NetworkWait, Some("page.wait_for_response"), [E, R, E, S, S])]
 #[case::script(Row::Script, Some("page.evaluate"), [E, E, E, S, S])]
 #[case::layout(Row::Layout, None, [E, E, E, E, S])]
+#[case::layout_observe(Row::Layout, Some("page.observe"), [E, E, E, E, S])]
+#[case::layout_locator_observe(Row::Layout, Some("locator.observe"), [E, E, E, E, S])]
 #[case::gesture(Row::Gesture, Some("locator.click"), [E, E, E, E, S])]
 #[case::navigation(Row::Navigation, Some("page.goto"), [O, O, O, S, S])]
 #[case::request(Row::Request, Some("page.request"), [S, S, S, S, S])]
@@ -87,6 +89,26 @@ fn each_row_on_each_tier_serves_what_the_specs_table_writes(
 #[case::unserved_under_auto("page.evaluate", FetchTier::Http, false, Verdict::Escalate)]
 #[case::unserved_when_forced("page.evaluate", FetchTier::Http, true, Verdict::BrowserRequired)]
 #[case::on_the_browser_when_forced("page.evaluate", FetchTier::Browser, true, Verdict::Serve(S))]
+#[case::observe_escalates_on_http("page.observe", FetchTier::Http, false, Verdict::Escalate)]
+#[case::observe_refused_on_forced_light_browser(
+    "page.observe",
+    FetchTier::LightBrowser,
+    true,
+    Verdict::BrowserRequired
+)]
+#[case::observe_served_on_browser("page.observe", FetchTier::Browser, true, Verdict::Serve(S))]
+#[case::locator_observe_escalates_on_light_browser(
+    "locator.observe",
+    FetchTier::LightBrowser,
+    false,
+    Verdict::Escalate
+)]
+#[case::locator_observe_served_on_browser(
+    "locator.observe",
+    FetchTier::Browser,
+    true,
+    Verdict::Serve(S)
+)]
 fn a_call_is_served_or_escalates_or_is_refused_when_forced(
     #[case] call: &str,
     #[case] tier: FetchTier,

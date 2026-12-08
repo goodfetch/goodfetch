@@ -19,9 +19,12 @@ use goodfetch_engine::egress::Refused as EgressRefused;
 use goodfetch_engine::ledger::{ChargeError, Reservation, RunCharging};
 use goodfetch_engine::model_endpoint::{ModelEndpoint, ModelEndpointError};
 use goodfetch_engine::sync::Mutex;
+use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_protocol::model::ModelTokens;
 use goodfetch_protocol::usage::{MODEL_CALLS, MODEL_TOKENS};
 use http::header::HeaderMap;
 use serde::Deserialize;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tower_layer::Layer;
 use tower_service::Service;
@@ -125,10 +128,21 @@ pub(super) struct AttemptMeta {
 }
 
 /// Active reservations taken by the Tower layer before one HTTP attempt was
-/// sent, settled once the response completes or fails.
+/// sent, settled once the response completes, fails, times out or is dropped.
 pub(super) struct ActiveReservations {
     pub(super) calls: Reservation,
     pub(super) tokens: Option<Reservation>,
+}
+
+/// Cancel-safe per-attempt reservation and progress state guarded by one lock.
+#[derive(Default)]
+pub(super) struct AttemptLifecycle {
+    pub(super) reservations: Option<ActiveReservations>,
+    pub(super) abandoned: bool,
+    pub(super) sent: bool,
+    pub(super) received_2xx: bool,
+    pub(super) streamed_bytes: usize,
+    pub(super) observed_usage: Option<ModelTokens>,
 }
 
 /// Shared state between one call of [`super::OpenAiCompatibleAdapter`] and its
@@ -138,10 +152,12 @@ pub(super) struct AttemptState {
     pub(super) endpoint: ModelEndpoint,
     pub(super) streaming: bool,
     pub(super) charging: Option<RunCharging>,
+    pub(super) owner: TaskStarter,
+    pub(super) input_tokens_estimate: u64,
     pub(super) worst_tokens: u64,
     pub(super) cancellation: CancellationToken,
     pub(super) meta: Mutex<AttemptMeta>,
-    pub(super) reservations: Mutex<Option<ActiveReservations>>,
+    pub(super) lifecycle: Mutex<AttemptLifecycle>,
 }
 
 /// Structured HTTP error parsed from a non-2xx provider response without
@@ -161,6 +177,8 @@ pub(super) struct ParsedHttpError {
 pub(super) enum AttemptError {
     #[error("attempt cancelled before sending")]
     Cancelled,
+    #[error("attempt timed out")]
+    TimedOut,
     #[error("reservation refused: {0}")]
     Charge(ChargeError),
     #[error("egress refused: {0}")]
@@ -234,32 +252,13 @@ where
             if let Err(refused) = state.endpoint.judge(&state.base_url) {
                 return Err(AttemptError::EgressRefused(Box::new(refused)).into());
             }
-            if let Some(charging) = &state.charging {
-                let calls = charging
-                    .reserve(MODEL_CALLS, None, 1)
-                    .await
-                    .map_err(AttemptError::Charge)?;
-                *state.reservations.lock() = Some(ActiveReservations {
-                    calls,
-                    tokens: None,
-                });
-                let tokens = match charging
-                    .reserve(MODEL_TOKENS, None, state.worst_tokens)
-                    .await
-                {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        let taken = state.reservations.lock().take();
-                        if let Some(active) = taken {
-                            let _ = charging.settle(active.calls, 0).await;
-                        }
-                        return Err(AttemptError::Charge(error).into());
-                    }
-                };
-                if let Some(active) = state.reservations.lock().as_mut() {
-                    active.tokens = Some(tokens);
-                }
+            if let Some(charging) = state.charging.clone() {
+                reserve_via_owner(&state, charging).await?;
             }
+            if state.cancellation.is_cancelled() {
+                return Err(AttemptError::Cancelled.into());
+            }
+            state.lifecycle.lock().sent = true;
 
             let mut response = match inner.call(request).await {
                 Ok(response) => response,
@@ -282,6 +281,7 @@ where
                 let parsed = read_error_body(&mut response, status.as_u16()).await;
                 return Err(AttemptError::HttpError(Box::new(parsed)).into());
             }
+            state.lifecycle.lock().received_2xx = true;
             if response
                 .content_length()
                 .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
@@ -300,6 +300,81 @@ where
             let bounded = bounded_sse_stream(response.bytes_stream());
             rebuild_response(status, headers, reqwest::Body::wrap_stream(bounded))
         })
+    }
+}
+
+/// Reserves `MODEL_CALLS` and `MODEL_TOKENS` inside an owner-tracked task so
+/// dropping the caller future mid-reserve never leaks a `Reservation`: if the
+/// attempt was already abandoned by the time a reservation completes, the task
+/// immediately settles it back to `0`.
+async fn reserve_via_owner(
+    state: &Arc<AttemptState>,
+    charging: RunCharging,
+) -> Result<(), OpenAIError> {
+    let (tx, rx) = oneshot::channel();
+    let state_task = Arc::clone(state);
+    state.owner.spawn(async move {
+        let outcome = async {
+            let calls = charging
+                .reserve(MODEL_CALLS, None, 1)
+                .await
+                .map_err(AttemptError::Charge)?;
+            let rejected_calls = {
+                let mut lifecycle = state_task.lifecycle.lock();
+                if lifecycle.abandoned {
+                    Some(calls)
+                } else {
+                    lifecycle.reservations = Some(ActiveReservations {
+                        calls,
+                        tokens: None,
+                    });
+                    None
+                }
+            };
+            if let Some(calls) = rejected_calls {
+                let _ = charging.settle(calls, 0).await;
+                return Err(AttemptError::Cancelled);
+            }
+            let tokens = match charging
+                .reserve(MODEL_TOKENS, None, state_task.worst_tokens)
+                .await
+            {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    let taken = state_task.lifecycle.lock().reservations.take();
+                    if let Some(active) = taken {
+                        let _ = charging.settle(active.calls, 0).await;
+                    }
+                    return Err(AttemptError::Charge(error));
+                }
+            };
+            let rejected = {
+                let mut lifecycle = state_task.lifecycle.lock();
+                if lifecycle.abandoned {
+                    Some((lifecycle.reservations.take(), tokens))
+                } else if let Some(active) = lifecycle.reservations.as_mut() {
+                    active.tokens = Some(tokens);
+                    None
+                } else {
+                    Some((None, tokens))
+                }
+            };
+            if let Some((taken, tokens)) = rejected {
+                if let Some(active) = taken {
+                    let _ = charging.settle(active.calls, 0).await;
+                }
+                let _ = charging.settle(tokens, 0).await;
+                return Err(AttemptError::Cancelled);
+            }
+            Ok(())
+        }
+        .await;
+        let _ = tx.send(outcome);
+    });
+    match rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(AttemptError::Cancelled.into()),
     }
 }
 

@@ -196,10 +196,13 @@ impl Deadline {
         work: impl Future<Output = T>,
     ) -> Result<T, CallError> {
         let started = clock.now();
+        let Some(end) = safe_end(started, self.duration) else {
+            return Ok(work.await);
+        };
         tokio::select! {
             biased;
             answer = work => Ok(answer),
-            () = clock.sleep_until(started + self.duration) => {
+            () = clock.sleep_until(end) => {
                 Err(self.exceeded(waited_for, clock.now() - started))
             }
         }
@@ -342,6 +345,15 @@ impl Enclosing {
             },
         )
     }
+}
+
+/// Computes `base + duration` without panicking when `duration` overflows
+/// `Instant`'s platform range (for example `timeout: u64::MAX` ms on macOS or
+/// Windows). Returns `None` when the deadline exceeds monotonic clock range
+/// (effectively unbounded).
+#[must_use]
+pub fn safe_end(base: Instant, duration: Duration) -> Option<Instant> {
+    base.checked_add(duration)
 }
 
 /// `elapsed` in whole milliseconds, as an error's details count it.

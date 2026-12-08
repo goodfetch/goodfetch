@@ -64,10 +64,10 @@ use goodfetch_engine::runs::{
     RUN_WARNING_NOTIFICATION, ReportWarnings, RunParts,
 };
 use goodfetch_engine::secrets::Purpose;
-use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::settings::{RunSettings, Values};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Connection};
-use goodfetch_engine::{Answered, CallContext, CallError, Guard, trace, wire};
+use goodfetch_engine::{Answered, CallContext, CallError, Guard, PageCallInfo, trace, wire};
 use goodfetch_protocol::audit::{Actor, CERTIFICATE_PINNED};
 use goodfetch_protocol::catalog::{Operation, OperationKind, Product, SettingScope};
 use goodfetch_protocol::connection::{
@@ -107,8 +107,8 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CONSENT_DOMAINS, CapabilityUnavailableDetails, SettingsLayer,
-    TIMEOUT_HUMAN_PAUSE,
+    CAPABILITY_UNAVAILABLE, CONSENT_DOMAINS, CapabilityUnavailableDetails, RunOrigin,
+    SettingsLayer, TIMEOUT_HUMAN_PAUSE,
 };
 use secrecy::ExposeSecret as _;
 use serde::Serialize;
@@ -1686,6 +1686,13 @@ struct RemoteState {
     /// Closed local Page ID -> owning `RunId` (pruned when that Run closes),
     /// so repeated `page.close` is idempotent while later calls raise `closed`.
     closed_pages: BTreeMap<PageId, RunId>,
+    /// Own `settings` supplied when opening each remote Session (`run.new_session`),
+    /// kept so engine-side operations (`page.observe`/`locator.observe`) resolve
+    /// Session-scoped settings (`ai.model`, `ai.providers`, `timeout.ai`).
+    session_settings: BTreeMap<SessionId, Values>,
+    /// Own `settings` (and owning local Session ID) supplied when opening each
+    /// remote page (`run.new_page` / `session.new_page`).
+    page_settings: BTreeMap<PageId, (Option<SessionId>, Values)>,
     /// Active local Route ID -> `(link, remote Route ID)`.
     routes: BTreeMap<String, (Arc<BrowserHostLink>, String)>,
     /// Recently completed local Route IDs (bounded FIFO) so repeated answers
@@ -1792,6 +1799,7 @@ impl RemoteSessions {
     fn mark_page_closed(&self, pid: &PageId, run_id: &RunId) {
         let mut state = self.lock_state();
         if state.pages.remove(pid).is_some() {
+            state.page_settings.remove(pid);
             state.closed_pages.insert(pid.clone(), run_id.clone());
         }
     }
@@ -2035,6 +2043,36 @@ impl RemoteSessions {
             .map(|(link, _)| link.run_id.clone())
     }
 
+    /// Effective Run and Session/Page settings for a remote Browser-host page
+    /// (`RunOfCall::page_info`), returning `Some(Err(closed))` for closed
+    /// remote pages and `None` when `page_id` is not owned by any Browser host.
+    pub(crate) fn page_info(&self, page_id: &PageId) -> Option<Result<PageCallInfo, CallError>> {
+        let state = self.lock_state();
+        if let Some((link, _)) = state.pages.get(page_id) {
+            let (session_id, page_settings) = state
+                .page_settings
+                .get(page_id)
+                .cloned()
+                .unwrap_or_else(|| (link.session_id.lock().clone(), Values::default()));
+            let session_settings = session_id
+                .as_ref()
+                .and_then(|sid| state.session_settings.get(sid))
+                .cloned()
+                .unwrap_or_default();
+            return Some(Ok(PageCallInfo {
+                run_id: link.run_id.clone(),
+                session_settings,
+                page_settings,
+                enclosing: None,
+                enclosing_observed: None,
+            }));
+        }
+        if state.closed_pages.contains_key(page_id) {
+            return Some(Err(crate::errors::page_closed(page_id)));
+        }
+        None
+    }
+
     /// Returns a `Guard` that routes any page/Session operation targeting a
     /// Browser host Session over its `BrowserHostLink` as one JSON-RPC message.
     ///
@@ -2045,6 +2083,14 @@ impl RemoteSessions {
     pub(crate) fn guard(self: &Arc<Self>) -> Guard {
         let remote = Arc::clone(self);
         Arc::new(move |operation, params, _read, context| {
+            // AI observe verbs execute on the engine (which holds RunSecrets,
+            // RunCharging, ModelJournal, and ModelEndpoint), never on the
+            // Browser host, which does not register `goodfetch-plan`.
+            if operation.name == goodfetch_protocol::page::observe::PAGE_OBSERVE.name
+                || operation.name == goodfetch_protocol::page::observe::LOCATOR_OBSERVE.name
+            {
+                return None;
+            }
             let state = remote.lock_state();
             if state.is_empty() {
                 return None;
@@ -2062,6 +2108,11 @@ impl RemoteSessions {
                 .get("run_before_unload")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let opened_page_settings = if operation.name == SESSION_NEW_PAGE.name {
+                read_remote_settings(&parsed, context)
+            } else {
+                Values::default()
+            };
             if operation.name == SESSION_SAVE_IDENTITY.name
                 && let Some(name) = parsed.get("name").and_then(Value::as_str)
             {
@@ -2105,6 +2156,7 @@ impl RemoteSessions {
                             is_streaming,
                             run_before_unload,
                             permit,
+                            opened_page_settings,
                             context,
                         )
                         .await
@@ -2125,6 +2177,7 @@ impl RemoteSessions {
                         is_streaming,
                         run_before_unload,
                         None,
+                        opened_page_settings,
                         context,
                     )
                     .await
@@ -2276,14 +2329,21 @@ impl RemoteSessions {
     async fn close_run(&self, run_id: &RunId) {
         let (links, link_ids) = {
             let mut state = self.lock_state();
+            let state = &mut *state;
             state.default_sessions.remove(run_id);
             state.next_session_position.remove(run_id);
             state.blocking_off_domains.remove(run_id);
             let links = state.run_links.remove(run_id).unwrap_or_default();
             let link_ids: BTreeSet<u64> = links.iter().map(|l| l.link_id).collect();
             state.sessions.retain(|_, (l, _)| &l.run_id != run_id);
+            state
+                .session_settings
+                .retain(|sid, _| state.sessions.contains_key(sid));
             state.closed_sessions.retain(|_, owner| owner != run_id);
             state.pages.retain(|_, (l, _)| &l.run_id != run_id);
+            state
+                .page_settings
+                .retain(|pid, _| state.pages.contains_key(pid));
             state.closed_pages.retain(|_, owner| owner != run_id);
             state.routes.retain(|_, (l, _)| &l.run_id != run_id);
             state.dialogs.retain(|_, (l, _)| &l.run_id != run_id);
@@ -2299,6 +2359,11 @@ impl RemoteSessions {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "updates remote session/page state tables from one forwarded Browser host result"
+    )]
     fn record_forwarded_result(
         &self,
         operation: &'static Operation,
@@ -2306,6 +2371,7 @@ impl RemoteSessions {
         link: &Arc<BrowserHostLink>,
         run_before_unload: bool,
         page_permit: Option<Permit>,
+        opened_page_settings: Values,
         result: &mut Value,
     ) {
         let mut state = self.lock_state();
@@ -2317,6 +2383,13 @@ impl RemoteSessions {
                     .map(str::to_owned)
                 {
                     let local_pid = state.intern_page(link, &remote_pid);
+                    let owning_session = match key {
+                        RouteKey::Session(sid) => Some(sid.clone()),
+                        _ => link.session_id.lock().clone(),
+                    };
+                    state
+                        .page_settings
+                        .insert(local_pid.clone(), (owning_session, opened_page_settings));
                     obj.insert("page_id".to_owned(), Value::String(local_pid.0.clone()));
                     link.store_page_permit(local_pid, page_permit);
                 }
@@ -2352,6 +2425,7 @@ impl RemoteSessions {
             if !run_before_unload {
                 link.release_page_permit(pid);
                 state.pages.remove(pid);
+                state.page_settings.remove(pid);
                 state.closed_pages.insert(pid.clone(), link.run_id.clone());
             }
         } else if (operation.name == ROUTE_CONTINUE.name
@@ -2421,6 +2495,7 @@ impl RemoteSessions {
         is_streaming: bool,
         run_before_unload: bool,
         page_permit: Option<Permit>,
+        opened_page_settings: Values,
         context: CallContext,
     ) -> Result<Answered, CallError> {
         let mut result = if is_streaming {
@@ -2436,6 +2511,7 @@ impl RemoteSessions {
             &link,
             run_before_unload,
             page_permit,
+            opened_page_settings,
             &mut result,
         );
 
@@ -2452,6 +2528,7 @@ impl RemoteSessions {
                 let mut state = self.lock_state();
                 let state = &mut *state;
                 state.sessions.remove(sid);
+                state.session_settings.remove(sid);
                 state
                     .closed_sessions
                     .insert(sid.clone(), link.run_id.clone());
@@ -2460,6 +2537,7 @@ impl RemoteSessions {
                 }
                 state.pages.retain(|pid, (l, _)| {
                     if Arc::ptr_eq(l, &link) {
+                        state.page_settings.remove(pid);
                         state.closed_pages.insert(pid.clone(), link.run_id.clone());
                         false
                     } else {
@@ -3339,6 +3417,7 @@ pub(crate) async fn maybe_open_remote(
 
     let params_value = serde_json::to_value(params)
         .map_err(|error| CallError::protocol(ProtocolFailure::InternalError, error.to_string()))?;
+    let opened_settings = read_remote_settings(&params_value, context);
     if let Some(saved_identity) = params_value.get("saved_identity").and_then(Value::as_str) {
         *link.allowed_saved_identity.lock() = Some(saved_identity.to_owned());
     }
@@ -3363,6 +3442,26 @@ pub(crate) async fn maybe_open_remote(
     let (new_position, local_page) = remote
         .register_and_translate_opened(&mut result, &link)
         .await;
+    if operation.name == RUN_NEW_SESSION.name {
+        if let Some(local_sid) = result
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(|sid| SessionId(sid.to_owned()))
+        {
+            remote
+                .lock_state()
+                .session_settings
+                .insert(local_sid, opened_settings);
+        }
+    } else if operation.name == RUN_NEW_PAGE.name
+        && let Some(local_pid) = &local_page
+    {
+        let owning_session = link.session_id.lock().clone();
+        remote
+            .lock_state()
+            .page_settings
+            .insert(local_pid.clone(), (owning_session, opened_settings));
+    }
     if let Some(local_pid) = local_page {
         link.store_page_permit(local_pid, permit);
     }
@@ -3376,6 +3475,19 @@ pub(crate) async fn maybe_open_remote(
             .await;
     }
     Ok(Some(result))
+}
+
+fn read_remote_settings(params: &Value, context: &CallContext) -> Values {
+    let Some(map) = params.get("settings").and_then(Value::as_object) else {
+        return Values::default();
+    };
+    let mut values = Values::read(SettingsLayer::Run, map, context.identity().product)
+        .map(|values| values.from_origin(RunOrigin::Settings))
+        .unwrap_or_default();
+    if context.surface().acts_for_model() {
+        values = values.from_model();
+    }
+    values
 }
 
 #[cfg(test)]
@@ -3500,5 +3612,123 @@ mod tests {
             (pid == "bh-page-2").then(|| (2, "page-1".to_owned()))
         });
         assert_eq!(obj.get("page_id").and_then(Value::as_str), Some("page-1"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-memory JSON-RPC round-trip verifying BrowserHost::guard never intercepts observe calls"
+    )]
+    fn browser_host_guard_never_intercepts_page_or_locator_observe() {
+        use tokio::io::AsyncBufReadExt as _;
+        goodfetch_test_support::runtime().block_on(async {
+            let env = goodfetch_test_support::TestEnv::new();
+            let remote = Arc::new(RemoteSessions::default());
+            remote.lock_state().closed_pages.insert(
+                PageId("bh-page-1".to_owned()),
+                RunId::parse("bh-observe-run").unwrap(),
+            );
+            let guard = remote.guard();
+            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called_page = Arc::clone(&called);
+            let called_locator = Arc::clone(&called);
+
+            let comp = goodfetch_engine::Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(
+                    goodfetch_engine::Contribution::new("test-observe-guard")
+                        .with_handler(goodfetch_engine::Handler::new(
+                            &goodfetch_protocol::page::observe::PAGE_OBSERVE,
+                            move |_params: Value, _ctx: CallContext| {
+                                let called = Arc::clone(&called_page);
+                                async move {
+                                    called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    Ok::<Value, CallError>(serde_json::json!({ "ok": "page" }))
+                                }
+                            },
+                        ))
+                        .with_handler(goodfetch_engine::Handler::new(
+                            &goodfetch_protocol::page::observe::LOCATOR_OBSERVE,
+                            move |_params: Value, _ctx: CallContext| {
+                                let called = Arc::clone(&called_locator);
+                                async move {
+                                    called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    Ok::<Value, CallError>(serde_json::json!({ "ok": "locator" }))
+                                }
+                            },
+                        ))
+                        .guarded(&guard),
+                );
+
+            let identity = goodfetch_engine::Identity {
+                product: goodfetch_protocol::catalog::Product::Collie,
+                product_version: goodfetch_test_client::product_version(),
+                channel: goodfetch_engine::Channel::CratesIo,
+            };
+            let engine = goodfetch_engine::Engine::new(identity, &comp).unwrap();
+            let deps = goodfetch_engine::Dependencies {
+                environment: BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: goodfetch_engine::home::Home::new(env.home().to_owned()),
+                #[expect(clippy::disallowed_methods, reason = "unit test clock (ADR 0059)")]
+                clock: Clock::paused(env.start_time()),
+                #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
+                entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+                blocking: goodfetch_engine::tasks::BlockingPolicy::Inline,
+                run_state_location: goodfetch_engine::home::RunStateLocation::PerMajor,
+                run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let messages = vec![
+                goodfetch_test_client::hello(goodfetch_protocol::catalog::Product::Collie),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "page.observe",
+                    "params": { "page_id": "bh-page-1", "instruction": "Find links" }
+                }),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "locator.observe",
+                    "params": {
+                        "locator": { "page_id": "bh-page-1", "selector": "nav" },
+                        "instruction": "Find links"
+                    }
+                }),
+            ];
+            let (served, replies) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                async move {
+                    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    let mut out = Vec::new();
+                    for message in messages {
+                        let mut line = serde_json::to_vec(&message).unwrap();
+                        line.push(b'\n');
+                        tokio::io::AsyncWriteExt::write_all(&mut writer, &line)
+                            .await
+                            .unwrap();
+                        let reply = loop {
+                            let line = lines.next_line().await.unwrap().unwrap();
+                            let reply: Value = serde_json::from_str(&line).unwrap();
+                            if reply["id"] == message["id"] {
+                                break reply;
+                            }
+                        };
+                        out.push(reply);
+                    }
+                    tokio::io::AsyncWriteExt::shutdown(&mut writer)
+                        .await
+                        .unwrap();
+                    out
+                }
+            );
+            served.unwrap();
+            assert_eq!(replies[1]["result"]["ok"], "page");
+            assert_eq!(replies[2]["result"]["ok"], "locator");
+            assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
     }
 }

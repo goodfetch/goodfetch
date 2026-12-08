@@ -39,9 +39,10 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::settings::{Resolved, Values};
 use goodfetch_engine::{
-    Answered, CallContext, CallError, GuardAnswer, ReadParams, RunOfCall, named,
+    Answered, CallContext, CallError, GuardAnswer, PageCallInfo, PageCallInfoAnswer, ReadParams,
+    RunOfCall, named,
 };
 use goodfetch_extractor::fields::Found;
 use goodfetch_page::BrowserRun;
@@ -2115,6 +2116,30 @@ impl RunOfCall for FetchTiers {
 
     fn session_run(&self, _session_id: &str) -> Option<RunId> {
         None
+    }
+
+    fn page_info<'a>(
+        &'a self,
+        page_id: &'a str,
+        _context: &'a CallContext,
+    ) -> PageCallInfoAnswer<'a> {
+        let pid = PageId(page_id.to_owned());
+        let info = self.served_page(&pid).map(|page| {
+            let hand_over = page.hand_over();
+            let enclosing = self.enclosing(&pid);
+            let enclosing_observed = enclosing.as_ref().and_then(|_| {
+                self.document(&pid)
+                    .map(|document| format!("page `{page_id}` served from `{}`", document.url))
+            });
+            Ok(PageCallInfo {
+                run_id: hand_over.run().identity.id().clone(),
+                session_settings: hand_over.label_settings.clone(),
+                page_settings: Values::default(),
+                enclosing,
+                enclosing_observed,
+            })
+        });
+        Box::pin(std::future::ready(info))
     }
 }
 

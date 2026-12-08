@@ -181,3 +181,20 @@ fn declared_model_provider_requires_valid_base_url_and_secret_references() {
         );
     }
 }
+
+#[test]
+fn model_reference_rejects_overlong_input_and_provider_names() {
+    let huge = format!("lab/{}", "a".repeat(300));
+    assert!(matches!(
+        super::ModelReference::parse(&huge),
+        Err(super::ModelReferenceError::TooLong { .. })
+    ));
+
+    let long_provider = format!("{}/qwen3", "a".repeat(65));
+    assert!(matches!(
+        super::ModelReference::parse(&long_provider),
+        Err(super::ModelReferenceError::InvalidProvider(_))
+    ));
+    assert!(!super::is_valid_provider_name(&"a".repeat(65)));
+    assert!(super::is_valid_provider_name(&"a".repeat(64)));
+}

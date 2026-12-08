@@ -46,5 +46,6 @@ expression: rendered
       "candidates"
     ],
     "type": "object"
-  }
+  },
+  "max_output_tokens": 4096
 }

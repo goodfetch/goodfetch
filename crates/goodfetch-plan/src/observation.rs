@@ -55,6 +55,15 @@ pub trait ObservationSource: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UnavailableObservationSource;
 
+impl UnavailableObservationSource {
+    fn unavailable_error() -> CallError {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            "live page observation for `page.observe` / `locator.observe` is not yet wired: awaiting issue #824 (`aria_snapshot` + `get_by_ref`)",
+        )
+    }
+}
+
 impl ObservationSource for UnavailableObservationSource {
     fn observe<'a>(
         &'a self,
@@ -62,24 +71,24 @@ impl ObservationSource for UnavailableObservationSource {
         _scope: Option<&'a Locator>,
         _context: &'a CallContext,
     ) -> ObservationAnswer<'a> {
-        Box::pin(std::future::ready(Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            "live page observation for `page.observe` / `locator.observe` is not yet wired: awaiting issue #824 (`aria_snapshot` + `get_by_ref`)",
-        ))))
+        Box::pin(std::future::ready(Err(Self::unavailable_error())))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::UnavailableObservationSource;
-    use crate::observation::ObservationSource as _;
 
     #[test]
     fn unavailable_observation_source_names_issue_824() {
-        // Verify type implements ObservationSource + Send + Sync.
         fn assert_source<T: crate::observation::ObservationSource + Send + Sync>(_: &T) {}
         let source = UnavailableObservationSource;
         assert_source(&source);
-        let _ = std::any::type_name_of_val(&UnavailableObservationSource::observe);
+        let error = UnavailableObservationSource::unavailable_error();
+        assert!(
+            error.message().contains("#824"),
+            "UnavailableObservationSource must name #824: {}",
+            error.message()
+        );
     }
 }

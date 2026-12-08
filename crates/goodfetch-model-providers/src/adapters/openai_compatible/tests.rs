@@ -924,3 +924,314 @@ fn tower_layer_reserves_and_refuses_before_sending_http_request() {
         mock.assert_calls_async(1).await;
     });
 }
+
+/// Timeout and cancellation settle `MODEL_CALLS` and `MODEL_TOKENS`
+/// reservations cleanly via `ModelDriver` so retries and subsequent calls
+/// never lose `worst_tokens` from the Run's Limits or `run.usage()`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mock-server test verifying timeout and cancellation reservation settlement"
+)]
+fn timeout_and_cancellation_settle_reservations_without_leaking_budget() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let slow_mock = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/v1/chat/completions");
+                then.status(200)
+                    .delay(Duration::from_secs(5))
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "id": "chatcmpl-slow",
+                        "object": "chat.completion",
+                        "created": 1_760_000_000_u64,
+                        "model": "qwen3",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": r#"{"candidates":[]}"# },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                    }));
+            })
+            .await;
+
+        let config =
+            EndpointConfig::new(format!("{}/v1", server.base_url()), None, BTreeMap::new())
+                .unwrap();
+        // Token limit allows ~1 worst-case reservation (~500 tokens), NOT 3 leaked ones!
+        let start_params = json!({
+            "limits": [
+                { "usage_kind": "model_calls", "amount": 5 },
+                { "usage_kind": "model_tokens", "amount": 700 }
+            ]
+        });
+
+        let (timed_out, cancelled, final_ok) =
+            with_live_run(BTreeMap::new(), start_params, move |run| async move {
+                let clock = run.identity.clock();
+                let adapter = OpenAiCompatibleAdapter::new(
+                    config.clone(),
+                    ModelEndpoint::direct(clock),
+                    clock,
+                    Some(run.charging.clone()),
+                )
+                .unwrap()
+                .with_streaming(false);
+                #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
+                let driver = crate::driver::ModelDriver::new(
+                    adapter,
+                    clock,
+                    goodfetch_engine::entropy::Entropy::seeded(3),
+                )
+                .with_max_attempts(2);
+                let reservation = Reservation::default();
+                let cancel = CancellationToken::new();
+                let request = sample_request();
+                let short_attempt = goodfetch_engine::deadline::Deadline::given(
+                    &goodfetch_protocol::settings::TIMEOUT_MODEL,
+                    80,
+                    goodfetch_protocol::settings::SettingsLayer::Run,
+                );
+
+                // 2 timed-out attempts must settle their ~500-token reservations
+                // cleanly rather than leaking 1000 tokens and hitting LimitReached.
+                let err = driver
+                    .call(
+                        &request,
+                        crate::driver::DriverCall {
+                            run: &run.identity,
+                            reservation: &reservation,
+                            attempt_timeout: Some(&short_attempt),
+                            enclosing_timeout: None,
+                            enclosing_started: None,
+                            cancellation: &cancel,
+                            journal_key: None,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                let timed_out = matches!(err, ModelFailure::DeadlineExceeded(_));
+
+                // Cancellation mid-flight must also settle cleanly.
+                let cancel_token = CancellationToken::new();
+                let cancel_trigger = cancel_token.clone();
+                run.identity.owner().spawn(async move {
+                    clock.sleep(Duration::from_millis(40)).await;
+                    cancel_trigger.cancel();
+                });
+                let err_cancel = driver
+                    .call(
+                        &request,
+                        crate::driver::DriverCall {
+                            run: &run.identity,
+                            reservation: &reservation,
+                            attempt_timeout: None,
+                            enclosing_timeout: None,
+                            enclosing_started: None,
+                            cancellation: &cancel_token,
+                            journal_key: None,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                let cancelled = matches!(err_cancel, ModelFailure::Cancelled);
+
+                // Verify the 700-token budget is still available (no leak!).
+                let res = run
+                    .charging
+                    .reserve(goodfetch_protocol::usage::MODEL_TOKENS, None, 650)
+                    .await;
+                let final_ok = if let Ok(r) = res {
+                    let _ = run.charging.settle(r, 0).await;
+                    true
+                } else {
+                    false
+                };
+                (timed_out, cancelled, final_ok)
+            })
+            .await;
+
+        assert!(timed_out, "expected DeadlineExceeded on timed-out attempts");
+        assert!(cancelled, "expected Cancelled on cancelled attempt");
+        assert!(
+            final_ok,
+            "MODEL_TOKENS budget must not leak on timeout or cancellation"
+        );
+        let _ = slow_mock;
+    });
+}
+
+/// When `max_output_tokens` is `None`, the wire request still carries
+/// `max_completion_tokens` (`DEFAULT_MAX_OUTPUT_TOKENS`); when a provider omits
+/// `usage`, fallback tokens are estimated and charged (never settled to 0); and
+/// when `actual_tokens > worst_tokens`, excess tokens are charged against
+/// `RunCharging`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mock-server test verifying missing-usage estimation, max_completion_tokens, and excess token charging"
+)]
+fn missing_usage_and_excess_tokens_are_accounted_and_max_completion_tokens_is_sent() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let missing_usage_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/missing/chat/completions")
+                    .is_true(|req| {
+                        serde_json::from_slice::<serde_json::Value>(req.body().as_ref()).is_ok_and(
+                            |body| {
+                                body["max_completion_tokens"]
+                                    == crate::usage::DEFAULT_MAX_OUTPUT_TOKENS
+                            },
+                        )
+                    });
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "id": "chatcmpl-no-usage",
+                        "object": "chat.completion",
+                        "created": 1_760_000_000_u64,
+                        "model": "qwen3",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": r#"{"candidates":[{"element":"e1","description":"Sign in"}]}"# },
+                            "finish_reason": "stop"
+                        }]
+                    }));
+            })
+            .await;
+
+        let excess_mock = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/excess/chat/completions");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "id": "chatcmpl-excess",
+                        "object": "chat.completion",
+                        "created": 1_760_000_000_u64,
+                        "model": "qwen3",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": r#"{"candidates":[]}"# },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 900,
+                            "completion_tokens": 400,
+                            "total_tokens": 1300
+                        }
+                    }));
+            })
+            .await;
+
+        let missing_cfg = EndpointConfig::new(
+            format!("{}/missing", server.base_url()),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let excess_cfg = EndpointConfig::new(
+            format!("{}/excess", server.base_url()),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let (missing_tokens, excess_refused_followup) =
+            with_live_run(
+                BTreeMap::new(),
+                json!({
+                    "limits": [{ "usage_kind": "model_tokens", "amount": 5000 }]
+                }),
+                move |run| async move {
+                    let clock = run.identity.clock();
+                    let adapter = OpenAiCompatibleAdapter::new(
+                        missing_cfg,
+                        ModelEndpoint::direct(clock),
+                        clock,
+                        Some(run.charging.clone()),
+                    )
+                    .unwrap()
+                    .with_streaming(false);
+                    let reservation = Reservation::default();
+                    let cancel = CancellationToken::new();
+                    let mut req = sample_request();
+                    req.max_output_tokens = None;
+
+                    let parts: Vec<_> = adapter
+                        .call(
+                            &req,
+                            CallContext {
+                                run: &run.identity,
+                                reservation: &reservation,
+                                deadline: None,
+                                cancellation: &cancel,
+                            },
+                        )
+                        .collect()
+                        .await;
+                    let missing_tokens = parts
+                        .into_iter()
+                        .find_map(|p| match p {
+                            Ok(ModelResponsePart::Done { response }) => Some(
+                                response
+                                    .usage
+                                    .input_tokens
+                                    .saturating_add(response.usage.output_tokens),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap();
+
+                    // Second call: max_output_tokens=16 -> worst ~300, actual 1300 (> worst!).
+                    // Remaining limit after missing_tokens (~150) + 1300 is ~3550, so a 4000
+                    // reservation MUST be refused if the excess was charged.
+                    let excess_adapter = OpenAiCompatibleAdapter::new(
+                        excess_cfg,
+                        ModelEndpoint::direct(clock),
+                        clock,
+                        Some(run.charging.clone()),
+                    )
+                    .unwrap()
+                    .with_streaming(false);
+                    let mut small_req = sample_request();
+                    small_req.max_output_tokens = Some(16);
+                    let _: Vec<_> = excess_adapter
+                        .call(
+                            &small_req,
+                            CallContext {
+                                run: &run.identity,
+                                reservation: &reservation,
+                                deadline: None,
+                                cancellation: &cancel,
+                            },
+                        )
+                        .collect()
+                        .await;
+
+                    let over = run
+                        .charging
+                        .reserve(goodfetch_protocol::usage::MODEL_TOKENS, None, 4000)
+                        .await;
+                    let excess_refused_followup = over.is_err();
+                    (missing_tokens, excess_refused_followup)
+                },
+            )
+            .await;
+
+        assert!(
+            missing_tokens > 0,
+            "missing usage must estimate non-zero tokens instead of settling to 0"
+        );
+        assert!(
+            excess_refused_followup,
+            "excess actual_tokens > worst_tokens must charge against limits.model_tokens"
+        );
+        missing_usage_mock.assert_calls_async(1).await;
+        excess_mock.assert_calls_async(1).await;
+    });
+}

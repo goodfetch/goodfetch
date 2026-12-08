@@ -24,10 +24,23 @@ use super::ARRIVED_IN;
 /// `http::Uri`'s practical safety limit without accepting pathological input.
 const MAX_BASE_URL_LEN: usize = 2048;
 
+/// Maximum byte length of a [`ModelReference`] (`<provider>/<model id>`).
+const MAX_MODEL_REFERENCE_LEN: usize = 256;
+
+/// Maximum byte length of a provider name in `ai.providers.<name>` and the
+/// provider segment of a [`ModelReference`].
+const MAX_PROVIDER_NAME_LEN: usize = 64;
+
 /// Why text is not a valid [`ModelReference`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ModelReferenceError {
+    /// The reference exceeds [`MAX_MODEL_REFERENCE_LEN`] bytes.
+    #[error("model reference must be at most {max} bytes")]
+    TooLong {
+        /// Maximum permitted byte length.
+        max: usize,
+    },
     /// No `/` separates provider and model identifier.
     #[error("expected `<provider>/<model id>` such as `lab/qwen3`, missing `/`")]
     MissingSlash,
@@ -62,6 +75,11 @@ impl ModelReference {
     /// Returns [`ModelReferenceError`] when the slash is missing, the provider
     /// name is invalid, or the model ID is empty or malformed.
     pub fn parse(text: &str) -> Result<Self, ModelReferenceError> {
+        if text.len() > MAX_MODEL_REFERENCE_LEN {
+            return Err(ModelReferenceError::TooLong {
+                max: MAX_MODEL_REFERENCE_LEN,
+            });
+        }
         let Some((provider, model_id)) = text.split_once('/') else {
             return Err(ModelReferenceError::MissingSlash);
         };
@@ -142,6 +160,9 @@ impl SettingJson for ModelReference {
 /// provider segment of a [`ModelReference`].
 #[must_use]
 pub fn is_valid_provider_name(name: &str) -> bool {
+    if name.len() > MAX_PROVIDER_NAME_LEN {
+        return false;
+    }
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;

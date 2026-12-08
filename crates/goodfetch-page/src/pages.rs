@@ -58,7 +58,7 @@ use goodfetch_engine::run::{limit_not_understood, limit_reached, settings_error}
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::{
-    CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
+    CallContext, CallError, Contribution, Enclose, Guard, Handler, PageCallInfoAnswer, RunOfCall,
     SessionSettingsAnswer, named,
 };
 use goodfetch_extractor::{BuiltIn, Serialization};
@@ -317,6 +317,19 @@ impl RunOfCall for PageRuns {
         context: &'a CallContext,
     ) -> SessionSettingsAnswer<'a> {
         self.sessions.session_settings(session_id, context)
+    }
+
+    fn page_info<'a>(
+        &'a self,
+        page_id: &'a str,
+        context: &'a CallContext,
+    ) -> PageCallInfoAnswer<'a> {
+        Box::pin(async move {
+            if let Some(found) = self.sessions.page_info(page_id, context).await {
+                return Some(found);
+            }
+            self.remote.page_info(&PageId(page_id.to_owned()))
+        })
     }
 }
 

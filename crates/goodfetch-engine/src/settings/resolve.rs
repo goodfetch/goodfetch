@@ -454,6 +454,36 @@ impl Resolved {
         beneath
     }
 
+    /// The effective settings of a live page beneath this Run: overlays its
+    /// Session's own `settings` (including any crawl Label settings layered on
+    /// the Session) and then the page's own `settings` over this Run's
+    /// effective values while preserving lower-layer locks and caps (ADR 0083).
+    #[must_use]
+    pub fn for_page(&self, session: &Values, page: &Values) -> Self {
+        let mut beneath = self.clone();
+        for own in [session, page] {
+            let given = own.given();
+            for (name, value) in own.applied() {
+                let (Some(key), Some(effective)) =
+                    (keys::find(name), beneath.settings.get_mut(name))
+                else {
+                    continue;
+                };
+                let next = over(key.setting, &effective.value, value);
+                apply_effective(
+                    effective,
+                    key.setting,
+                    SettingsLayer::Run,
+                    value,
+                    next,
+                    given,
+                );
+                beneath.session_keys.insert(name);
+            }
+        }
+        beneath
+    }
+
     /// Refuses these settings when one whose feature the engine does not
     /// build yet (`Setting::unbuilt`) is set away
     /// from its default: nothing reads it, so the scope would open as if

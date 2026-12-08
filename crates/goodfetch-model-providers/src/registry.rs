@@ -48,12 +48,16 @@ pub fn resolve_model_reference(
     settings: Option<&Resolved>,
 ) -> Result<ModelReference, ModelFailure> {
     if let Some(raw) = call_model {
-        return ModelReference::parse(raw).map_err(|error| ModelFailure::SettingInvalid {
-            key: "model".to_owned(),
-            reason: format!("`{raw}` is not a valid Model reference: {error}"),
-            fix: Some(
-                "Pass `<provider>/<model id>` such as `lab/qwen3`, or set `ai.model`.".to_owned(),
-            ),
+        return ModelReference::parse(raw).map_err(|error| {
+            let preview = truncate_preview(raw, 80);
+            ModelFailure::SettingInvalid {
+                key: "model".to_owned(),
+                reason: format!("`{preview}` is not a valid Model reference: {error}"),
+                fix: Some(
+                    "Pass `<provider>/<model id>` such as `lab/qwen3`, or set `ai.model`."
+                        .to_owned(),
+                ),
+            }
         });
     }
     if let Some(reference) =
@@ -236,15 +240,30 @@ fn declared_providers(
 }
 
 /// Finds the closest provider name in `candidates` by Levenshtein distance
-/// (returning `None` when no candidate is reasonably close).
+/// (returning `None` when no candidate is reasonably close or when `target` is
+/// over-long).
 fn closest_name<'a>(target: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    if target.len() > 64 {
+        return None;
+    }
     candidates
         .iter()
         .copied()
+        .filter(|candidate| candidate.len() <= 64)
         .map(|candidate| (edit_distance(target, candidate), candidate))
         .filter(|(dist, candidate)| *dist <= target.len().max(candidate.len()).div_ceil(2).max(2))
         .min_by_key(|(dist, candidate)| (*dist, *candidate))
         .map(|(_, candidate)| candidate)
+}
+
+fn truncate_preview(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {

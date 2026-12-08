@@ -3,34 +3,47 @@
 //! (ADRs 0041, 0101 and 0132).
 
 use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_protocol::model::{ModelContent, ModelMessage, ModelRequest, ModelTokens};
-use goodfetch_protocol::run::{ModelCounts, ModelUsage, RunId};
+use goodfetch_protocol::model::{
+    ModelContent, ModelMessage, ModelRequest, ModelTokens, ModelToolCall,
+};
+use goodfetch_protocol::run::{ModelCounts, ModelUsage, RunId, UsageAmount};
 use serde_json::json;
 
-/// Default maximum output tokens reserved when a request does not specify
-/// `max_output_tokens` (spec #602: `ai.max_output_tokens` default is 4,096).
+/// Default maximum output tokens reserved and sent as `max_completion_tokens`
+/// when a request does not specify `max_output_tokens` (spec #602:
+/// `ai.max_output_tokens` default is 4,096).
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;
 
-/// Conservative token estimate per image input (ADR 0065 / Fake model parity).
-const IMAGE_TOKENS: u64 = 258;
+/// Upper bound on any single token reservation/charge so signed Usage ledger
+/// deltas (`i64`) never clamp and zero out `usage_totals` on settlement.
+pub const MAX_RESERVABLE_TOKENS: u64 = i64::MAX as u64;
 
-/// Estimates the worst-case total token count (`input + max_output_tokens`)
-/// reserved against the Run's `model_tokens` Limits before an HTTP attempt is
-/// sent (ADR 0041). Always returns at least 1.
+/// Conservative token estimate per image input covering high-resolution vision
+/// tiling across OpenAI-compatible providers.
+const IMAGE_TOKENS: u64 = 1_600;
+
+/// Per-message chat framing overhead tokens (role + delimiters).
+const MESSAGE_FRAMING_TOKENS: u64 = 4;
+
+/// Estimates a conservative upper bound on the input tokens of `request`
+/// before sending. Uses UTF-8 byte length (`>= 1` token per byte is a safe
+/// upper bound for BPE/tiktoken across ASCII, punctuation, DOM snapshots and
+/// CJK/multibyte text) plus per-message framing and image estimates, clamped
+/// to [`MAX_RESERVABLE_TOKENS`]. Always returns at least 1.
 #[must_use]
-pub fn estimate_worst_case_tokens(request: &ModelRequest) -> u64 {
-    let mut chars: usize = 0;
+pub fn estimate_input_tokens(request: &ModelRequest) -> u64 {
+    let mut bytes: usize = 0;
     let mut images: u64 = 0;
     for message in &request.messages {
         match message {
             ModelMessage::System { text } | ModelMessage::Tool { text, .. } => {
-                chars = chars.saturating_add(text.chars().count());
+                bytes = bytes.saturating_add(text.len());
             }
             ModelMessage::User { content } => {
                 for part in content {
                     match part {
                         ModelContent::Text { text } => {
-                            chars = chars.saturating_add(text.chars().count());
+                            bytes = bytes.saturating_add(text.len());
                         }
                         ModelContent::Image { .. } => {
                             images = images.saturating_add(1);
@@ -39,33 +52,77 @@ pub fn estimate_worst_case_tokens(request: &ModelRequest) -> u64 {
                 }
             }
             ModelMessage::Assistant { text, tool_calls } => {
-                chars = chars.saturating_add(text.chars().count());
+                bytes = bytes.saturating_add(text.len());
                 for call in tool_calls {
-                    chars = chars
-                        .saturating_add(call.name.chars().count())
-                        .saturating_add(call.arguments.chars().count());
+                    bytes = bytes
+                        .saturating_add(call.name.len())
+                        .saturating_add(call.arguments.len());
                 }
             }
         }
     }
     for tool in &request.tools {
-        chars = chars
-            .saturating_add(tool.name.chars().count())
-            .saturating_add(tool.description.chars().count())
-            .saturating_add(tool.parameters.to_string().chars().count());
+        bytes = bytes
+            .saturating_add(tool.name.len())
+            .saturating_add(tool.description.len())
+            .saturating_add(tool.parameters.to_string().len());
     }
     if let Some(schema) = &request.response_schema {
-        chars = chars.saturating_add(schema.to_string().chars().count());
+        bytes = bytes.saturating_add(schema.to_string().len());
     }
-    let text_tokens = u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX);
+    let text_tokens = u64::try_from(bytes).unwrap_or(MAX_RESERVABLE_TOKENS);
+    let framing_tokens = u64::try_from(request.messages.len())
+        .unwrap_or(MAX_RESERVABLE_TOKENS)
+        .saturating_mul(MESSAGE_FRAMING_TOKENS);
     let image_tokens = images.saturating_mul(IMAGE_TOKENS);
+    text_tokens
+        .saturating_add(framing_tokens)
+        .saturating_add(image_tokens)
+        .clamp(1, MAX_RESERVABLE_TOKENS)
+}
+
+/// Estimates the worst-case total token count (`input + max_output_tokens`)
+/// reserved against the Run's `model_tokens` Limits before an HTTP attempt is
+/// sent (ADR 0041). Clamped to `[1, MAX_RESERVABLE_TOKENS]`.
+#[must_use]
+pub fn estimate_worst_case_tokens(request: &ModelRequest) -> u64 {
+    let input = estimate_input_tokens(request);
     let max_output = request
         .max_output_tokens
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    text_tokens
-        .saturating_add(image_tokens)
+    input
         .saturating_add(max_output)
-        .max(1)
+        .clamp(1, MAX_RESERVABLE_TOKENS)
+}
+
+/// Estimates fallback output tokens when a provider omits `usage` (common on
+/// local OpenAI-compatible servers) or truncates a stream before sending the
+/// trailing usage chunk.
+#[must_use]
+pub fn estimate_output_tokens(
+    text: &str,
+    tool_calls: &[ModelToolCall],
+    refusal: Option<&str>,
+) -> u64 {
+    let mut bytes = text.len();
+    for call in tool_calls {
+        bytes = bytes
+            .saturating_add(call.name.len())
+            .saturating_add(call.arguments.len());
+    }
+    if let Some(refusal) = refusal {
+        bytes = bytes.saturating_add(refusal.len());
+    }
+    estimate_bytes_tokens(bytes)
+}
+
+/// Conservative token estimate for `bytes` of generated text/tool-call payload.
+#[must_use]
+pub fn estimate_bytes_tokens(bytes: usize) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    u64::try_from(bytes.div_ceil(3)).unwrap_or(MAX_RESERVABLE_TOKENS)
 }
 
 /// Adds one answered model attempt's token counts into `usage` (both total
@@ -196,6 +253,8 @@ fn add_counts(counts: &mut ModelCounts, tokens: &ModelTokens) {
 }
 
 fn merge_counts(target: &mut ModelCounts, other: &ModelCounts) {
+    let target_empty = target.calls == 0 && target.tokens == 0 && target.price.is_none();
+    let other_empty = other.calls == 0 && other.tokens == 0 && other.price.is_none();
     target.calls = target.calls.saturating_add(other.calls);
     target.tokens = target.tokens.saturating_add(other.tokens);
     target.parts.input_tokens = target
@@ -218,9 +277,15 @@ fn merge_counts(target: &mut ModelCounts, other: &ModelCounts) {
         .parts
         .reasoning_tokens
         .saturating_add(other.parts.reasoning_tokens);
-    if target.price.is_none() || other.price.is_none() {
-        target.price = None;
-    }
+    target.price = match (target_empty, other_empty, target.price.take(), &other.price) {
+        (true, _, _, other_price) => other_price.clone(),
+        (_, true, target_price, _) => target_price,
+        (false, false, Some(a), Some(b)) if a.currency == b.currency => Some(UsageAmount {
+            currency: a.currency,
+            amount: a.amount.saturating_add(b.amount),
+        }),
+        _ => None,
+    };
 }
 
 #[cfg(test)]
@@ -228,25 +293,25 @@ mod tests {
     use goodfetch_protocol::model::{
         ModelContent, ModelMessage, ModelRequest, ModelTokens, ModelToolChoice,
     };
-    use goodfetch_protocol::run::ModelUsage;
+    use goodfetch_protocol::run::{ModelCounts, ModelUsage, UsageAmount};
 
     use super::{
-        DEFAULT_MAX_OUTPUT_TOKENS, estimate_worst_case_tokens, merge_usage, record_failed_attempt,
-        record_tokens,
+        DEFAULT_MAX_OUTPUT_TOKENS, IMAGE_TOKENS, MAX_RESERVABLE_TOKENS, MESSAGE_FRAMING_TOKENS,
+        estimate_worst_case_tokens, merge_usage, record_failed_attempt, record_tokens,
     };
 
     #[test]
-    fn worst_case_token_estimate_includes_input_images_and_output_cap() {
+    fn worst_case_token_estimate_is_conservative_and_clamped_to_i64_max() {
         let request = ModelRequest {
             model: "lab/qwen3".to_owned(),
             messages: vec![
                 ModelMessage::System {
-                    text: "abcd".repeat(10), // 40 chars => 10 tokens
+                    text: "abcd".repeat(10), // 40 UTF-8 bytes
                 },
                 ModelMessage::User {
                     content: vec![
                         ModelContent::Text {
-                            text: "efgh".repeat(5), // 20 chars => 5 tokens
+                            text: "你好世界!".to_owned(), // 13 UTF-8 bytes
                         },
                         ModelContent::Image {
                             media_type: "image/png".to_owned(),
@@ -260,16 +325,74 @@ mod tests {
             response_schema: None,
             max_output_tokens: Some(500),
         };
-        assert_eq!(estimate_worst_case_tokens(&request), 10 + 5 + 258 + 500);
+        let expected_input = 40 + 13 + 2 * MESSAGE_FRAMING_TOKENS + IMAGE_TOKENS;
+        assert_eq!(estimate_worst_case_tokens(&request), expected_input + 500);
 
         let default_cap = ModelRequest {
             max_output_tokens: None,
-            ..request
+            ..request.clone()
         };
         assert_eq!(
             estimate_worst_case_tokens(&default_cap),
-            10 + 5 + 258 + DEFAULT_MAX_OUTPUT_TOKENS
+            expected_input + DEFAULT_MAX_OUTPUT_TOKENS
         );
+
+        let huge_cap = ModelRequest {
+            max_output_tokens: Some(u64::MAX),
+            ..request
+        };
+        assert_eq!(estimate_worst_case_tokens(&huge_cap), MAX_RESERVABLE_TOKENS);
+    }
+
+    #[test]
+    fn merge_usage_sums_prices_and_preserves_empty_identity() {
+        let priced = |amount: u64, currency: &str| ModelUsage {
+            counts: ModelCounts {
+                calls: 1,
+                tokens: 100,
+                parts: ModelTokens::default(),
+                price: Some(UsageAmount {
+                    currency: Some(currency.to_owned()),
+                    amount,
+                }),
+            },
+            by_model: std::collections::BTreeMap::new(),
+        };
+
+        // Empty accumulator + priced => keeps price (identity).
+        let mut acc = ModelUsage::default();
+        merge_usage(&mut acc, &priced(250, "USD"));
+        assert_eq!(acc.counts.price.as_ref().map(|p| p.amount), Some(250));
+
+        // Priced + empty (for example a journal replay) => keeps price (identity).
+        merge_usage(&mut acc, &ModelUsage::default());
+        assert_eq!(acc.counts.price.as_ref().map(|p| p.amount), Some(250));
+
+        // Priced + priced (same currency) => sums prices.
+        merge_usage(&mut acc, &priced(350, "USD"));
+        assert_eq!(acc.counts.price.as_ref().map(|p| p.amount), Some(600));
+
+        // Priced + different currency => None (never partial/mixed sum).
+        let mut diff_curr = priced(100, "USD");
+        merge_usage(&mut diff_curr, &priced(100, "EUR"));
+        assert_eq!(diff_curr.counts.price, None);
+
+        // Priced + non-empty unpriced => None (never partial sum, ADR 0101).
+        let mut unpriced = ModelUsage::default();
+        record_tokens(
+            &mut unpriced,
+            "lab/qwen3",
+            &ModelTokens {
+                input_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 5,
+                reasoning_tokens: 0,
+            },
+        );
+        let mut mixed = priced(100, "USD");
+        merge_usage(&mut mixed, &unpriced);
+        assert_eq!(mixed.counts.price, None);
     }
 
     #[test]

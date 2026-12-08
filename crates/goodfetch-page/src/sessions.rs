@@ -84,7 +84,8 @@ use goodfetch_engine::settings::{
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{
-    CALLER, CallContext, CallError, RunIndex, RunOfCall, SessionSettingsAnswer, SessionSettingsInfo,
+    CALLER, CallContext, CallError, PageCallInfo, PageCallInfoAnswer, RunIndex, RunOfCall,
+    SessionSettingsAnswer, SessionSettingsInfo,
 };
 use goodfetch_extractor::BuiltIn;
 use goodfetch_identity_profile::IdentitySeed;
@@ -1039,6 +1040,52 @@ impl RunOfCall for Sessions {
                 settings: open.settings.clone(),
                 source: open.own_source.clone(),
             }))
+        })
+    }
+
+    fn page_info<'a>(
+        &'a self,
+        page_id: &'a str,
+        _context: &'a CallContext,
+    ) -> PageCallInfoAnswer<'a> {
+        Box::pin(async move {
+            let page_id = PageId(page_id.to_owned());
+            match self.page(&page_id).await {
+                Ok(open) => {
+                    let session_settings = self
+                        .index
+                        .session(&open.session)
+                        .map(|session| session.settings.clone())
+                        .unwrap_or_default();
+                    let enclosing = open
+                        .driver
+                        .value()
+                        .lease()
+                        .filter(|lease| lease.check().is_ok())
+                        .and_then(|lease| lease.enclosing());
+                    let enclosing_observed = enclosing.as_ref().map(|_| {
+                        if open.driver.navigation_waits() {
+                            format!("a navigation under way on page `{}`", page_id.0)
+                        } else {
+                            format!("no navigation under way on page `{}`", page_id.0)
+                        }
+                    });
+                    Some(Ok(PageCallInfo {
+                        run_id: open.run.identity.id().clone(),
+                        session_settings,
+                        page_settings: open.settings.clone(),
+                        enclosing,
+                        enclosing_observed,
+                    }))
+                }
+                Err(error) => {
+                    if error.code() == goodfetch_protocol::connection::CLOSED.name {
+                        None
+                    } else {
+                        Some(Err(error))
+                    }
+                }
+            }
         })
     }
 }

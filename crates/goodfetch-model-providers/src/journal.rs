@@ -8,21 +8,54 @@
 //! the `done` row and reuses the answer without calling the provider again; an
 //! interrupted in-flight attempt is dropped via [`apply`] so resume retries it.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::effect::lifecycle::{EffectEvent, EffectState, Next, apply};
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunState, RunStateError};
+use goodfetch_engine::sync::Mutex;
 use goodfetch_protocol::model::ModelResponse;
 use goodfetch_protocol::run::ModelUsage;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 /// Key prefix keeping model-call rows distinct from program-declared and
 /// Plugin Effect keys inside `effect_journal`.
 const MODEL_KEY_PREFIX: &str = "model:";
+
+type InFlightKey = (PathBuf, u64, String);
+type InFlightTable = Mutex<BTreeMap<InFlightKey, Arc<Notify>>>;
+
+fn in_flight_table() -> &'static InFlightTable {
+    static TABLE: OnceLock<InFlightTable> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Releases an in-flight `(run_file, epoch, key)` slot and wakes waiters if the
+/// holder completes, abandons, or is cancelled/dropped.
+struct InFlightGuard {
+    key: InFlightKey,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut table = in_flight_table().lock();
+        if let Some(current) = table.get(&self.key)
+            && Arc::ptr_eq(current, &self.notify)
+        {
+            table.remove(&self.key);
+        }
+        drop(table);
+        self.notify.notify_waiters();
+    }
+}
 
 /// The answer kept in `effect_journal.output` for a completed model call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +122,42 @@ impl ModelJournal {
     /// `open` repeatable row, which the next `open` drops via `Interrupt`.
     pub async fn open(&self, call_key: &str) -> Result<JournalLookup, RunStateError> {
         let key = format!("{MODEL_KEY_PREFIX}{call_key}");
+        let flight_key: InFlightKey = (
+            self.state.path().to_path_buf(),
+            self.state.epoch(),
+            key.clone(),
+        );
+        let guard = loop {
+            let waiter = {
+                let mut table = in_flight_table().lock();
+                if let Some(existing) = table.get(&flight_key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    table.insert(flight_key.clone(), Arc::clone(&notify));
+                    break InFlightGuard {
+                        key: flight_key.clone(),
+                        notify,
+                    };
+                }
+            };
+            if let Some(notify) = waiter {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Re-check under the table lock after registering the waiter so
+                // a `Drop` + `notify_waiters()` between lookup and `enable()`
+                // can never cause a lost wakeup.
+                let still_present = in_flight_table()
+                    .lock()
+                    .get(&flight_key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &notify));
+                if still_present {
+                    notified.await;
+                }
+            }
+        };
+
         let state = self.state.clone();
         let clock = self.clock;
         let masks = self.masks.clone();
@@ -97,13 +166,17 @@ impl ModelJournal {
             .write(move |connection| open_in_tx(connection, &key))
             .await?;
         match outcome {
-            OpenRow::Replay(answer) => Ok(JournalLookup::Replay(*answer)),
+            OpenRow::Replay(answer) => {
+                drop(guard);
+                Ok(JournalLookup::Replay(*answer))
+            }
             OpenRow::Opened(entry) => Ok(JournalLookup::Perform(ModelJournalEntry {
                 entry,
                 state,
                 clock,
                 masks,
                 sent: false,
+                in_flight: guard,
             })),
         }
     }
@@ -116,6 +189,7 @@ pub struct ModelJournalEntry {
     clock: Clock,
     masks: Masks,
     sent: bool,
+    in_flight: InFlightGuard,
 }
 
 impl fmt::Debug for ModelJournalEntry {
@@ -179,7 +253,15 @@ impl ModelJournalEntry {
     /// Dropping the future before the SQLite write commits leaves the entry
     /// incomplete so resume will retry the model call.
     pub async fn complete(self, answer: &JournaledAnswer) -> Result<(), RunStateError> {
-        let current = if self.sent {
+        let Self {
+            entry,
+            state,
+            clock,
+            masks,
+            sent,
+            in_flight,
+        } = self;
+        let current = if sent {
             EffectState::SentRepeatable
         } else {
             EffectState::OpenRepeatable
@@ -188,10 +270,9 @@ impl ModelJournalEntry {
             .expect("invariant: open or sent repeatable entry accepts Return");
         let value = serde_json::to_value(answer)
             .expect("invariant: JournaledAnswer always serializes to JSON");
-        let output = self.masks.json(&value, Scope::Kept);
-        let entry = self.entry;
-        let performed_at = StoredTime(std::time::SystemTime::from(self.clock.timestamp()));
-        self.state
+        let output = masks.json(&value, Scope::Kept);
+        let performed_at = StoredTime(std::time::SystemTime::from(clock.timestamp()));
+        let res = state
             .write(move |connection| {
                 connection
                     .prepare_cached(
@@ -201,7 +282,9 @@ impl ModelJournalEntry {
                     .execute((entry, output, performed_at))?;
                 Ok(())
             })
-            .await
+            .await;
+        drop(in_flight);
+        res
     }
 
     /// Drops an uncompleted repeatable entry when the model call fails before
@@ -212,16 +295,21 @@ impl ModelJournalEntry {
     /// Dropping the future may leave the entry in `open`/`sent`, which the
     /// next `open` cleans up via `Interrupt`.
     pub async fn abandon(self) {
-        let current = if self.sent {
+        let Self {
+            entry,
+            state,
+            sent,
+            in_flight,
+            ..
+        } = self;
+        let current = if sent {
             EffectState::SentRepeatable
         } else {
             EffectState::OpenRepeatable
         };
         let _ = apply(current, EffectEvent::Fail)
             .expect("invariant: open or sent repeatable entry accepts Fail");
-        let entry = self.entry;
-        if let Err(error) = self
-            .state
+        if let Err(error) = state
             .write(move |connection| {
                 connection
                     .prepare_cached("DELETE FROM effect_journal WHERE entry = ?1")?
@@ -232,6 +320,7 @@ impl ModelJournalEntry {
         {
             tracing::warn!(entry, %error, "could not drop failed model journal entry");
         }
+        drop(in_flight);
     }
 }
 
@@ -416,6 +505,65 @@ mod tests {
                     .unwrap_or_default()
                     .contains(canary)
             );
+        });
+    }
+
+    /// Two concurrent `ModelJournal::open` calls sharing the same key never
+    /// delete each other's in-flight `open`/`sent` row: the second waits until
+    /// the first completes and then replays its committed answer.
+    #[test]
+    fn concurrent_open_waits_for_in_flight_entry_without_deleting_row() {
+        goodfetch_test_support::runtime().block_on(async {
+            with_live_run(BTreeMap::new(), json!({}), move |run| async move {
+                let journal = ModelJournal::new(
+                    run.state.clone(),
+                    run.identity.clock(),
+                    run.keys.secrets().mask().masks().clone(),
+                );
+                let JournalLookup::Perform(mut first) =
+                    journal.open("concurrent-same-key").await.unwrap()
+                else {
+                    panic!("expected Perform on first open");
+                };
+                first.mark_sent("model.call lab/qwen3").await.unwrap();
+
+                let second_journal = journal.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                run.identity.owner().spawn(async move {
+                    let _ = tx.send(second_journal.open("concurrent-same-key").await);
+                });
+                // Give the second task a chance to block on the in-flight slot.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+
+                let answer = JournaledAnswer {
+                    model: "lab/qwen3".to_owned(),
+                    response: ModelResponse {
+                        text: r#"{"candidates":[]}"#.to_owned(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".to_owned(),
+                        refusal: None,
+                        usage: ModelTokens {
+                            input_tokens: 15,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            output_tokens: 5,
+                            reasoning_tokens: 0,
+                        },
+                    },
+                    usage: ModelUsage::default(),
+                };
+                first.complete(&answer).await.unwrap();
+
+                let second = rx.await.unwrap().unwrap();
+                match second {
+                    JournalLookup::Replay(replayed) => assert_eq!(replayed, answer),
+                    JournalLookup::Perform(_) => {
+                        panic!("expected Replay after first in-flight entry completed");
+                    }
+                }
+            })
+            .await;
         });
     }
 }

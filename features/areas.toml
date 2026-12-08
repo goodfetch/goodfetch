@@ -2447,6 +2447,11 @@ number = 9
 kind = "operation"
 prefix = "page.observe"
 
+[[area]]
+number = 9
+kind = "operation"
+prefix = "locator.observe"
+
 # Area 6, Collection, Foxhound (specs #581 and #582): what the Frontier
 # answers each seed and a handler's enqueue (#828), and the call on an
 # attempt that ended, which every member of a handler's context answers

@@ -323,6 +323,8 @@ proptest! {
 #[case::go_back("page.go_back", Some(PluginAction::PageNavigate))]
 #[case::go_forward("page.go_forward", Some(PluginAction::PageNavigate))]
 #[case::read("page.read", Some(PluginAction::PageRead))]
+#[case::observe("page.observe", Some(PluginAction::PageRead))]
+#[case::locator_observe("locator.observe", Some(PluginAction::PageRead))]
 #[case::formats("page.formats", Some(PluginAction::PageRead))]
 #[case::body("page.body", Some(PluginAction::PageRead))]
 #[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]

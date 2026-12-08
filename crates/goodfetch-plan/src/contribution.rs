@@ -1,9 +1,9 @@
 //! Engine [`Contribution`] registering `page.observe` and `locator.observe`
-//! (ADRs 0087 and 0091; issue #829).
+//! (ADRs 0080, 0087 and 0091; issue #829).
 
 use std::sync::Arc;
 
-use goodfetch_engine::{CallContext, Contribution, Handler};
+use goodfetch_engine::{CallContext, Contribution, Enclose, Handler};
 use goodfetch_protocol::page::observe::{
     LOCATOR_OBSERVE, LocatorObserveParams, PAGE_OBSERVE, PageObserveParams,
 };
@@ -17,13 +17,14 @@ use crate::observe::{handle_locator_observe, handle_page_observe};
 /// issue #824.
 #[must_use]
 pub fn contribution() -> Contribution {
-    contribution_with(Arc::new(UnavailableObservationSource))
+    contribution_with(UnavailableObservationSource)
 }
 
 /// As [`contribution`], injecting `source` as the [`ObservationSource`] seam
 /// (used by tests and Slice 4's live `aria_snapshot` integration).
 #[must_use]
-pub fn contribution_with(source: Arc<dyn ObservationSource>) -> Contribution {
+pub fn contribution_with(source: impl ObservationSource + 'static) -> Contribution {
+    let source: Arc<dyn ObservationSource> = Arc::new(source);
     let page_source = Arc::clone(&source);
     let locator_source = source;
     Contribution::new("goodfetch-plan")
@@ -39,4 +40,29 @@ pub fn contribution_with(source: Arc<dyn ObservationSource>) -> Contribution {
                 handle_locator_observe(params, context, Arc::clone(&locator_source))
             },
         ))
+        .enclosed(&enclosing_observe())
+}
+
+/// Bounds `page.observe` and `locator.observe` to any enclosing call deadline
+/// on their target page (for example a Foxhound crawl handler's
+/// `timeout.handler`, ADR 0080), matching `goodfetch-page`'s `enclosing_handler`.
+fn enclosing_observe() -> Enclose {
+    Enclose::new(|_, params, context, answer| {
+        let Some(page_id) = params.page() else {
+            return answer;
+        };
+        let page_id = page_id.into_owned();
+        let context = context.clone();
+        let clock = context.engine().clock();
+        Box::pin(async move {
+            let Ok(Some(info)) = context.page_info(&page_id).await else {
+                return answer.await;
+            };
+            let Some(enclosing) = info.enclosing else {
+                return answer.await;
+            };
+            let observed = info.enclosing_observed;
+            enclosing.bound(&clock, answer, || observed).await
+        })
+    })
 }

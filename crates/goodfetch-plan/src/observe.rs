@@ -2,24 +2,30 @@
 //! issue #829).
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::Arc;
 
-use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::deadline::{Deadline, safe_end};
 use goodfetch_engine::ledger::Reservation;
-use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_model_providers::{
     ModelDriver, ModelFailure, ModelJournal, build_declared_provider, resolve_model_reference,
 };
 use goodfetch_page::locator::{LocatorRef, render, validate};
-use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::connection::{
+    CALL_CANCELLED, CLOSED, CallCancelledDetails, CancelledBy, WaitedFor,
+};
 use goodfetch_protocol::page::observe::{
     LOCATOR_OBSERVE, LocatorObserveParams, ObserveResult, Observed, PAGE_OBSERVE,
     PageObserveParams, StepReport, StepSource,
 };
 use goodfetch_protocol::page::{Locator, PageId};
 use goodfetch_protocol::settings::{TIMEOUT_AI, TIMEOUT_MODEL};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::compile::{CompileCall, compile_observe};
 use crate::observation::ObservationSource;
@@ -122,18 +128,22 @@ async fn run_observe(
         let _ = Deadline::argument(&TIMEOUT_AI, millis)?;
     }
 
-    let run_id = context.page_run(page_id.0.as_str()).await.ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("page `{}` is not open", page_id.0),
-        )
-    })?;
-    let run =
-        context.runs().live(run_id).await.map_err(|error| {
-            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
-        })?;
+    let page_info = context
+        .page_info(page_id.0.as_str())
+        .await?
+        .ok_or_else(|| page_closed(&page_id))?;
+    let run = context
+        .runs()
+        .live(page_info.run_id)
+        .await
+        .map_err(|_| page_closed(&page_id))?;
 
-    let settings = run.identity.settings().map(RunSettings::resolved);
+    let effective_settings = run.identity.settings().map(|run_settings| {
+        run_settings
+            .resolved()
+            .for_page(&page_info.session_settings, &page_info.page_settings)
+    });
+    let settings = effective_settings.as_ref();
     let scope_ai_deadline = Deadline::of_resolved(settings, &TIMEOUT_AI);
     let enclosing_timeout = timeout.resolve(&scope_ai_deadline)?;
     let attempt_timeout = Deadline::of_resolved(settings, &TIMEOUT_MODEL);
@@ -141,20 +151,29 @@ async fn run_observe(
     let reference = resolve_model_reference(model_override.as_deref(), settings)
         .map_err(ModelFailure::into_call_error)?;
 
-    let observation = source.observe(&page_id, scope.as_ref(), &context).await?;
-
     let clock = run.identity.clock();
-    let resolved_provider = build_declared_provider(
-        reference.clone(),
-        settings,
-        run.keys.secrets(),
-        Some(run.identity.id()),
-        clock,
-        run.identity.owner(),
-        Some(run.charging.clone()),
-    )
-    .await
-    .map_err(ModelFailure::into_call_error)?;
+    let cancel = context.child_cancellation();
+    let budget = EnclosingBudget::new(&clock, enclosing_timeout.as_ref(), &cancel);
+
+    let observation = budget
+        .run(source.observe(&page_id, scope.as_ref(), &context))
+        .await?;
+
+    let resolved_provider = budget
+        .run(async {
+            build_declared_provider(
+                reference.clone(),
+                settings,
+                run.keys.secrets(),
+                Some(run.identity.id()),
+                clock,
+                run.identity.owner(),
+                Some(run.charging.clone()),
+            )
+            .await
+            .map_err(ModelFailure::into_call_error)
+        })
+        .await?;
 
     let journal = ModelJournal::new(
         run.state.clone(),
@@ -172,11 +191,11 @@ async fn run_observe(
         scope.as_ref(),
         &instruction,
         reference.as_str(),
+        &observation.url,
         &observation.snapshot,
     );
 
     let reservation = Reservation::default();
-    let cancel = context.child_cancellation();
     let compiled = compile_observe(
         &driver,
         reference.as_str(),
@@ -187,6 +206,7 @@ async fn run_observe(
             reservation: &reservation,
             attempt_timeout: Some(&attempt_timeout),
             enclosing_timeout: enclosing_timeout.as_ref(),
+            enclosing_started: Some(budget.started),
             cancellation: &cancel,
             journal_key: Some(&journal_key),
         },
@@ -195,6 +215,85 @@ async fn run_observe(
     .map_err(ModelFailure::into_call_error)?;
 
     Ok(finish_observe(compiled, context.form(), reference.as_str()))
+}
+
+fn page_closed(page_id: &PageId) -> CallError {
+    CallError::new(
+        &CLOSED,
+        format!("the page `{}` is closed, or its Run ended", page_id.0),
+        &json!({ "page_id": page_id }),
+    )
+}
+
+struct EnclosingBudget<'a> {
+    clock: &'a Clock,
+    started: Instant,
+    timeout: Option<&'a Deadline>,
+    end: Option<Instant>,
+    cancel: &'a CancellationToken,
+}
+
+impl<'a> EnclosingBudget<'a> {
+    fn new(clock: &'a Clock, timeout: Option<&'a Deadline>, cancel: &'a CancellationToken) -> Self {
+        let started = clock.now();
+        let end = timeout.and_then(|deadline| safe_end(started, deadline.duration()));
+        Self {
+            clock,
+            started,
+            timeout,
+            end,
+            cancel,
+        }
+    }
+
+    async fn run<T>(
+        &self,
+        work: impl Future<Output = Result<T, CallError>>,
+    ) -> Result<T, CallError> {
+        if self.cancel.is_cancelled() {
+            return Err(call_cancelled());
+        }
+        if let (Some(deadline), Some(end)) = (self.timeout, self.end)
+            && self.clock.now() >= end
+        {
+            return Err(deadline.exceeded(
+                WaitedFor::ANSWER,
+                self.clock.now().saturating_duration_since(self.started),
+            ));
+        }
+        match (self.timeout, self.end) {
+            (Some(deadline), Some(end)) => {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => Err(call_cancelled()),
+                    answer = work => answer,
+                    () = self.clock.sleep_until(end) => Err(deadline.exceeded(
+                        WaitedFor::ANSWER,
+                        self.clock.now().saturating_duration_since(self.started),
+                    )),
+                }
+            }
+            _ => {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => Err(call_cancelled()),
+                    answer = work => answer,
+                }
+            }
+        }
+    }
+}
+
+fn call_cancelled() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "observe call was cancelled",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
 }
 
 fn finish_observe(
@@ -238,6 +337,7 @@ fn observe_journal_key(
     scope: Option<&Locator>,
     instruction: &str,
     model: &str,
+    url: &str,
     snapshot: &str,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -246,6 +346,7 @@ fn observe_journal_key(
         page_id.0.as_str(),
         model,
         instruction,
+        url,
         snapshot,
     ] {
         hasher.update(field.len().to_le_bytes());
@@ -477,6 +578,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct StaticObservationSource {
         observation: Observation,
     }
@@ -531,7 +633,7 @@ mod tests {
 
     use super::test_support::run_session;
 
-    fn test_composition(run_id: &str, source: Arc<dyn ObservationSource>) -> Composition {
+    fn test_composition(run_id: &str, source: impl ObservationSource + 'static) -> Composition {
         let page_runs = Arc::new(FixedPageRun {
             page_id: "page-1".to_owned(),
             run_id: RunId::parse(run_id).unwrap(),
@@ -610,9 +712,9 @@ mod tests {
             let env = TestEnv::new();
             let base_url = format!("{}/v1", server.base_url());
             let run_id = "observe-resume-run";
-            let source: Arc<dyn ObservationSource> = Arc::new(StaticObservationSource {
+            let source = StaticObservationSource {
                 observation: fixture_observation(),
-            });
+            };
             let start = rpc_call(1, "run.start", &provider_start_params(run_id, &base_url));
             let page_obs = rpc_call(
                 2,
@@ -622,7 +724,7 @@ mod tests {
 
             let first_replies = run_session(
                 &env,
-                test_composition(run_id, Arc::clone(&source)),
+                test_composition(run_id, source.clone()),
                 Clock::system(),
                 hello_for(Surface::SdkTypescript),
                 vec![start.clone(), page_obs.clone()],
@@ -657,7 +759,7 @@ mod tests {
             );
             let resumed_replies = run_session(
                 &env,
-                test_composition(run_id, Arc::clone(&source)),
+                test_composition(run_id, source.clone()),
                 Clock::system(),
                 hello_for(Surface::SdkPython),
                 vec![start, page_obs, loc_obs],
@@ -751,6 +853,231 @@ mod tests {
             assert!(
                 seam_message.contains("#824"),
                 "default ObservationSource must name #824: {seam_message}"
+            );
+        });
+    }
+
+    /// Unknown/closed pages return `closed` with `{ "page_id": ... }` (never
+    /// `InvalidParams`), crashed pages propagate `page_crashed`, Page -> Session
+    /// -> Run settings resolve `ai.model`/`ai.providers`/`timeout.ai`, enclosing
+    /// deadlines bound `timeout: null`, and `observation.url` separates journal
+    /// keys for identical snapshots across URLs.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-memory JSON-RPC scenario covering closed, crashed, Page->Session->Run settings, enclosing deadline, and URL journal key"
+    )]
+    fn observe_closed_crashed_scoped_settings_enclosing_and_url_journal_key() {
+        use goodfetch_engine::deadline::{Deadline, Enclosing};
+        use goodfetch_engine::settings::Values;
+        use goodfetch_engine::{CallError, PageCallInfo, PageCallInfoAnswer};
+        use goodfetch_protocol::connection::EnclosingCall;
+        use goodfetch_protocol::page::PAGE_CRASHED;
+        use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_AI};
+
+        struct ScopedPageRuns {
+            run_id: RunId,
+            session_settings: Values,
+            page_settings: Values,
+            enclosing: Option<Enclosing>,
+        }
+
+        impl RunOfCall for ScopedPageRuns {
+            fn page_run<'a>(
+                &'a self,
+                page_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
+                let found = matches!(page_id, "page-scoped" | "page-crashed" | "page-enclosed")
+                    .then(|| self.run_id.clone());
+                Box::pin(std::future::ready(found))
+            }
+
+            fn session_run(&self, _session_id: &str) -> Option<RunId> {
+                None
+            }
+
+            fn page_info<'a>(
+                &'a self,
+                page_id: &'a str,
+                _context: &'a CallContext,
+            ) -> PageCallInfoAnswer<'a> {
+                match page_id {
+                    "page-crashed" => Box::pin(std::future::ready(Some(Err(CallError::new(
+                        &PAGE_CRASHED,
+                        "page crashed",
+                        &json!({ "browser_exit": null }),
+                    ))))),
+                    "page-scoped" => Box::pin(std::future::ready(Some(Ok(PageCallInfo {
+                        run_id: self.run_id.clone(),
+                        session_settings: self.session_settings.clone(),
+                        page_settings: self.page_settings.clone(),
+                        enclosing: None,
+                        enclosing_observed: None,
+                    })))),
+                    "page-enclosed" => Box::pin(std::future::ready(Some(Ok(PageCallInfo {
+                        run_id: self.run_id.clone(),
+                        session_settings: self.session_settings.clone(),
+                        page_settings: Values::default(),
+                        enclosing: self.enclosing.clone(),
+                        enclosing_observed: Some("handler enclosing".to_owned()),
+                    })))),
+                    _ => Box::pin(std::future::ready(None)),
+                }
+            }
+        }
+
+        // 1. Journal key includes `observation.url`.
+        let pid = PageId("page-1".to_owned());
+        let key_a = super::observe_journal_key(
+            "page.observe",
+            &pid,
+            None,
+            "Find login",
+            "lab/qwen3",
+            "https://a.test/",
+            "- link [ref=e1]",
+        );
+        let key_b = super::observe_journal_key(
+            "page.observe",
+            &pid,
+            None,
+            "Find login",
+            "lab/qwen3",
+            "https://b.test/",
+            "- link [ref=e1]",
+        );
+        assert_ne!(key_a, key_b, "observation.url must affect journal key");
+
+        // 2. Closed, crashed, Page->Session->Run settings, and enclosing deadline.
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let server = MockServer::start_async().await;
+            let body = sse_completion(
+                r#"{"candidates":[{"element":"e1","description":"Page model won"}]}"#,
+                40,
+                10,
+            );
+            let mock = server
+                .mock_async(move |when, then| {
+                    when.method(POST)
+                        .path("/v1/chat/completions")
+                        .is_true(|req| {
+                            serde_json::from_slice::<Value>(req.body().as_ref())
+                                .is_ok_and(|b| b["model"] == "page-model")
+                        });
+                    then.status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(body.clone());
+                })
+                .await;
+
+            let base_url = format!("{}/v1", server.base_url());
+            let mut sess_map = serde_json::Map::new();
+            sess_map.insert("ai.model".to_owned(), json!("sess_prov/session-model"));
+            sess_map.insert(
+                "ai.providers".to_owned(),
+                json!({
+                    "sess_prov": {
+                        "format": "openai",
+                        "base_url": base_url
+                    }
+                }),
+            );
+            let session_settings =
+                Values::read(SettingsLayer::Run, &sess_map, Product::Collie).unwrap();
+
+            let mut page_map = serde_json::Map::new();
+            page_map.insert("ai.model".to_owned(), json!("sess_prov/page-model"));
+            let page_settings =
+                Values::read(SettingsLayer::Run, &page_map, Product::Collie).unwrap();
+
+            let clock = Clock::system();
+            let already_ended = clock.now();
+            let handler_deadline = Deadline::given(&TIMEOUT_AI, 10, SettingsLayer::Run);
+            let enclosing = Enclosing::new(
+                &handler_deadline,
+                EnclosingCall {
+                    operation: "crawl.handle".to_owned(),
+                    call_id: goodfetch_protocol::jsonrpc::RequestId::Number(99),
+                },
+                move || already_ended,
+            );
+
+            let run_id = "observe-scoped-run";
+            let page_runs = Arc::new(ScopedPageRuns {
+                run_id: RunId::parse(run_id).unwrap(),
+                session_settings,
+                page_settings,
+                enclosing: Some(enclosing),
+            });
+            let comp = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(Contribution::new("test-scoped-pages").with_run_of_call(page_runs))
+                .with(contribution_with(StaticObservationSource {
+                    observation: fixture_observation(),
+                }));
+
+            let env = TestEnv::new();
+            // Run itself sets NO ai.model and NO ai.providers: Session supplies
+            // `ai.providers.sess_prov` and `ai.model`, Page overrides `ai.model`.
+            let replies = run_session(
+                &env,
+                comp,
+                clock,
+                goodfetch_test_client::hello(Product::Collie),
+                vec![
+                    rpc_call(1, "run.start", &json!({ "run_id": run_id })),
+                    rpc_call(
+                        2,
+                        "page.observe",
+                        &json!({ "page_id": "missing-page", "instruction": "Find" }),
+                    ),
+                    rpc_call(
+                        3,
+                        "page.observe",
+                        &json!({ "page_id": "page-crashed", "instruction": "Find" }),
+                    ),
+                    rpc_call(
+                        4,
+                        "page.observe",
+                        &json!({ "page_id": "page-scoped", "instruction": "Find sign in" }),
+                    ),
+                    rpc_call(
+                        5,
+                        "page.observe",
+                        &json!({
+                            "page_id": "page-enclosed",
+                            "instruction": "Find sign in",
+                            "timeout": null
+                        }),
+                    ),
+                ],
+            )
+            .await;
+
+            // Missing page -> `closed` with `{ "page_id": "missing-page" }`.
+            assert_eq!(replies[2]["error"]["data"]["code"], "closed");
+            assert_eq!(replies[2]["error"]["data"]["page_id"], "missing-page");
+
+            // Crashed page -> `page_crashed`.
+            assert_eq!(replies[3]["error"]["data"]["code"], "page_crashed");
+
+            // Page -> Session -> Run settings resolved `sess_prov/page-model` using
+            // Session's `ai.providers.sess_prov`!
+            assert!(
+                replies[4].get("result").is_some(),
+                "page.observe with Session/Page settings failed: {}",
+                replies[4]
+            );
+            let scoped: ObserveResult =
+                serde_json::from_value(replies[4]["result"].clone()).unwrap();
+            assert_eq!(scoped.step.model.as_deref(), Some("sess_prov/page-model"));
+            mock.assert_calls_async(1).await;
+
+            // Enclosing deadline bounds `timeout: null` via `.enclosed(...)`.
+            assert_eq!(replies[5]["error"]["data"]["code"], "deadline_exceeded");
+            assert_eq!(
+                replies[5]["error"]["data"]["ended_by"]["operation"],
+                "crawl.handle"
             );
         });
     }

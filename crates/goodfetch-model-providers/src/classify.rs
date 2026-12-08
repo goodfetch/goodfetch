@@ -285,6 +285,14 @@ impl ModelFailure {
                     fix,
                 },
             ),
+            // Dedicated protocol Error codes for `model_not_found`,
+            // `model_unauthorized`, `model_funds_exhausted`, `model_declined`,
+            // `model_context_exceeded`, `model_request_rejected`, and
+            // `model_output_invalid` (ADR 0101 / ADR 0127) are tracked by
+            // issue #934; until that catalog slice lands, #829 defines only
+            // `model_unavailable` and `model_not_configured` and maps the
+            // remaining non-retryable variants here with their remedy-specific
+            // message.
             Self::NotFound { .. }
             | Self::Unauthorized { .. }
             | Self::FundsExhausted { .. }

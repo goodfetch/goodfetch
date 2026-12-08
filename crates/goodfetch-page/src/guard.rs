@@ -252,19 +252,24 @@ impl Action {
     }
 
     /// The row its attempt's commands count on: `C3.commands` of its kind
-    /// (ADR 0140), with human-like gestures (`Click`, `Fill`, `FillSecret`,
-    /// `PressSequentially`, `PressSequentiallySecret`, `PressAndHold`) counted
-    /// on their own action kind while direct actions keep their standard rows.
+    /// (ADR 0140), with human-like gestures (`Click`, `Tap`, `Fill`,
+    /// `FillSecret`, `PressSequentially`, `PressSequentiallySecret`,
+    /// `PressAndHold`, `Scroll`, `ScrollIntoViewIfNeeded`) counted on their
+    /// own action kind while direct actions keep their standard rows so
+    /// `C3.commands.scroll_collect` stays unpolluted.
     const fn commands(&self, human_input: bool) -> Row {
         if human_input
             && matches!(
                 self,
                 Self::Click(_)
+                    | Self::Tap
                     | Self::Fill(_)
                     | Self::FillSecret(_)
                     | Self::PressSequentially { .. }
                     | Self::PressSequentiallySecret { .. }
                     | Self::PressAndHold(_)
+                    | Self::Scroll
+                    | Self::ScrollIntoViewIfNeeded
             )
         {
             return Row::ActionHumanInputCommands;
@@ -689,7 +694,8 @@ async fn attempt(
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !request.force
-            && !request.action.mutates_in_check();
+            && (!request.action.mutates_in_check()
+                || matches!(request.action, Action::ScrollIntoViewIfNeeded));
         let slice = remaining.min(SLICE);
         let extras = CheckExtras {
             force: request.force,
@@ -1255,10 +1261,22 @@ async fn perform_pointer(
         }
         Action::Tap => {
             request.sent.mark(request.operation).await?;
+            let contact = if !forced && let Some(input) = &request.human_input {
+                input
+                    .touch_contact()
+                    .await
+                    .map(|c| crate::cdp::TouchContact {
+                        radius_x: c.radius_x,
+                        radius_y: c.radius_y,
+                        force: c.force,
+                    })
+            } else {
+                None
+            };
             let mut watch = page.watch_gesture();
             let tapped = async {
                 CdpPage::of(page)
-                    .touch_tap((target.x, target.y), turn.devices(), &call)
+                    .touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call)
                     .await?;
                 if forced {
                     settled(turn).await?;

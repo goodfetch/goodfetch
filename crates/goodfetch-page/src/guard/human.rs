@@ -46,6 +46,10 @@ impl HeldPointer {
         }
     }
 
+    fn move_to(&mut self, at: Point) {
+        self.at = at;
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -124,7 +128,8 @@ pub(super) async fn click(
     landed(turn).await
 }
 
-/// Scrolls the viewport by `delta` using human-like wheel notches.
+/// Scrolls the viewport by `delta` using cursor-anchored human-like wheel
+/// notches.
 pub(super) async fn scroll(
     turn: &Turn,
     input: &PageHumanInput,
@@ -135,9 +140,9 @@ pub(super) async fn scroll(
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
-    let notches = input.wheel(delta, budget).await;
-    let anchor = (viewport.width / 2.0, viewport.height / 2.0);
-    for notch in notches {
+    let plan = input.wheel_plan(delta, viewport, budget).await;
+    let anchor = (plan.anchor.x, plan.anchor.y);
+    for notch in plan.notches {
         pace(clock, end, notch.after).await;
         turn.pointer_wheel(anchor, notch.delta).await?;
     }
@@ -145,7 +150,9 @@ pub(super) async fn scroll(
 }
 
 /// Presses and holds `target` for `hold`, using human-like approach and
-/// micro-tremors when `input` is present, then reads where it landed.
+/// correlated Ornstein–Uhlenbeck micro-tremors when `input` is present,
+/// releasing at the final tremor coordinate without snap-back, then reads
+/// where it landed.
 pub(super) async fn press_and_hold(
     turn: &mut Turn,
     input: Option<&PageHumanInput>,
@@ -163,18 +170,25 @@ pub(super) async fn press_and_hold(
             pace(clock, end, step.after).await;
             turn.pointer_move_to(step.to.x, step.to.y).await?;
         }
-        let mut pointer_guard = HeldPointer::arm(turn.cdp(), target);
-        turn.pointer_down(target.x, target.y).await?;
+        let mut current = target;
+        let mut pointer_guard = HeldPointer::arm(turn.cdp(), current);
+        turn.pointer_down(current.x, current.y).await?;
         for tremor in plan.hold_moves {
             pace(clock, end, tremor.after).await;
-            if let Err(error) = turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
-                let _ = turn.pointer_up(target.x, target.y).await;
-                pointer_guard.disarm();
-                return Err(error);
+            match turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
+                Ok(()) => {
+                    current = tremor.to;
+                    pointer_guard.move_to(current);
+                }
+                Err(error) => {
+                    let _ = turn.pointer_up(current.x, current.y).await;
+                    pointer_guard.disarm();
+                    return Err(error);
+                }
             }
         }
         pace(clock, end, plan.release_after).await;
-        turn.pointer_up(target.x, target.y).await?;
+        turn.pointer_up(current.x, current.y).await?;
         pointer_guard.disarm();
     } else {
         turn.pointer_move_to(target.x, target.y).await?;
@@ -187,59 +201,96 @@ pub(super) async fn press_and_hold(
     landed(turn).await
 }
 
-/// Sends `key` as split `keyDown` -> `dwell` -> `keyUp` guarded by [`HeldKey`]
-/// so cancellation mid-dwell always releases the depressed key cleanly.
-async fn press_key_with_dwell(
-    turn: &Turn,
-    key: KeyPress,
-    dwell: Duration,
-    (clock, end): (&Clock, tokio::time::Instant),
-) -> Result<(), CallError> {
-    let mut held = HeldKey::arm(turn.cdp(), key);
-    turn.key_down(&held.key).await?;
-    pace(clock, end, dwell).await;
-    turn.key_up(&held.key).await?;
-    held.disarm();
-    Ok(())
+/// Resolves a [`KeyKind`] to a keyboard [`KeyPress`] when it maps to a
+/// physical key press, or `None` when it must go through `insert_text`.
+fn resolve_key(kind: KeyKind, enter_as_key: bool) -> Result<Option<KeyPress>, CallError> {
+    match kind {
+        KeyKind::Backspace => keys::events("Backspace").map(Some).map_err(|unknown| {
+            CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+        }),
+        KeyKind::Character(ch) if enter_as_key && matches!(ch, '\n' | '\r') => {
+            keys::events("Enter").map(Some).map_err(|unknown| {
+                CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+            })
+        }
+        KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+            let text = ch.to_string();
+            keys::events(&text).map(Some).map_err(|unknown| {
+                CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+            })
+        }
+        // Control characters (`\t`, `\n` in `fill`, etc.) and non-ASCII text go
+        // through `insert_text`, matching direct `fill` so `\t` never shifts
+        // focus and `\n` never submits a single-line form.
+        KeyKind::Character(_) => Ok(None),
+    }
 }
 
 /// Plays `strokes` into the focused target using split `keyDown` / `keyUp`
-/// events with log-normal dwell and cancel-safe drop guards.
+/// events with log-normal dwell, bounded digraph rollover overlap, and
+/// cancel-safe drop guards for every depressed key.
 async fn dispatch_strokes(
     turn: &mut Turn,
     strokes: Vec<Keystroke>,
     enter_as_key: bool,
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<(), CallError> {
-    for stroke in strokes {
-        pace(clock, end, stroke.after).await;
-        match stroke.kind {
-            KeyKind::Backspace => {
-                let key = keys::events("Backspace").map_err(|unknown| {
-                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-                })?;
-                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
+    let mut pending_up: Option<(HeldKey, Duration)> = None;
+    for index in 0..strokes.len() {
+        let stroke = strokes[index];
+        let next_overlap = strokes
+            .get(index + 1)
+            .filter(|next| !next.overlap.is_zero())
+            .map_or(Duration::ZERO, |next| next.overlap);
+        let key = resolve_key(stroke.kind, enter_as_key)?;
+        let Some(key) = key else {
+            if let Some((mut prev_held, rem)) = pending_up.take() {
+                pace(clock, end, rem).await;
+                turn.key_up(&prev_held.key).await?;
+                prev_held.disarm();
             }
-            KeyKind::Character(ch) if enter_as_key && matches!(ch, '\n' | '\r') => {
-                let key = keys::events("Enter").map_err(|unknown| {
-                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-                })?;
-                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
-            }
-            KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                let text = ch.to_string();
-                let key = keys::events(&text).map_err(|unknown| {
-                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-                })?;
-                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
-            }
-            // Control characters (`\t`, `\n` in `fill`, etc.) and non-ASCII
-            // text go through `insert_text`, matching direct `fill` so `\t`
-            // never shifts focus and `\n` never submits a single-line form.
-            KeyKind::Character(ch) => {
+            pace(clock, end, stroke.after).await;
+            if let KeyKind::Character(ch) = stroke.kind {
                 turn.insert_text(&ch.to_string()).await?;
             }
+            continue;
+        };
+
+        if let Some((mut prev_held, overlap_rem)) = pending_up.take() {
+            // Bounded digraph overlap: press the next key down while the
+            // previous key is still held, with both keys guarded by `HeldKey`.
+            let mut held = HeldKey::arm(turn.cdp(), key);
+            turn.key_down(&held.key).await?;
+            pace(clock, end, overlap_rem).await;
+            turn.key_up(&prev_held.key).await?;
+            prev_held.disarm();
+            let remaining_dwell = stroke.dwell.saturating_sub(overlap_rem);
+            if !next_overlap.is_zero() && next_overlap < remaining_dwell {
+                pace(clock, end, remaining_dwell.saturating_sub(next_overlap)).await;
+                pending_up = Some((held, next_overlap));
+            } else {
+                pace(clock, end, remaining_dwell).await;
+                turn.key_up(&held.key).await?;
+                held.disarm();
+            }
+        } else {
+            pace(clock, end, stroke.after).await;
+            let mut held = HeldKey::arm(turn.cdp(), key);
+            turn.key_down(&held.key).await?;
+            if !next_overlap.is_zero() && next_overlap < stroke.dwell {
+                pace(clock, end, stroke.dwell.saturating_sub(next_overlap)).await;
+                pending_up = Some((held, next_overlap));
+            } else {
+                pace(clock, end, stroke.dwell).await;
+                turn.key_up(&held.key).await?;
+                held.disarm();
+            }
         }
+    }
+    if let Some((mut prev_held, rem)) = pending_up.take() {
+        pace(clock, end, rem).await;
+        turn.key_up(&prev_held.key).await?;
+        prev_held.disarm();
     }
     Ok(())
 }

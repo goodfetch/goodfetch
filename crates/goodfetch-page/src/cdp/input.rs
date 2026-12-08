@@ -15,6 +15,14 @@ use super::keys::{self, Key};
 use crate::errors::Call;
 use crate::gesture_order::Devices;
 
+/// Optional fingertip contact geometry for a native CDP touch event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TouchContact {
+    pub(crate) radius_x: f64,
+    pub(crate) radius_y: f64,
+    pub(crate) force: f64,
+}
+
 /// Which way a mouse button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Press {
@@ -211,6 +219,28 @@ impl CdpPage {
         devices: &Devices,
         call: &Call,
     ) -> Result<(), CallError> {
+        self.touch_tap_with_contact(at, None, devices, call).await
+    }
+
+    /// Taps `at` with one finger and optional fingertip contact geometry
+    /// (`radiusX`, `radiusY`, `force`) for Android mobile stealth personas:
+    /// one `touchStart` / `touchEnd` burst.
+    ///
+    /// # Errors
+    ///
+    /// The code of `call` when the browser refuses.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future sends all of the burst or none of it, so it
+    /// leaves no touch under way.
+    pub(crate) async fn touch_tap_with_contact(
+        &self,
+        at: (f64, f64),
+        contact: Option<TouchContact>,
+        devices: &Devices,
+        call: &Call,
+    ) -> Result<(), CallError> {
         let modifiers = held_modifiers(devices);
         let touch = |kind, touch_points| DispatchTouchEventParams {
             r#type: kind,
@@ -221,10 +251,10 @@ impl CdpPage {
         let point = TouchPoint {
             x: at.0,
             y: at.1,
-            radius_x: None,
-            radius_y: None,
+            radius_x: contact.map(|c| c.radius_x),
+            radius_y: contact.map(|c| c.radius_y),
             rotation_angle: None,
-            force: None,
+            force: contact.map(|c| c.force),
             tangential_pressure: None,
             tilt_x: None,
             tilt_y: None,

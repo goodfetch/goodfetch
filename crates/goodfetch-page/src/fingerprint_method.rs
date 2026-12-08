@@ -323,6 +323,19 @@ impl FingerprintPlan {
         Some(self.identity.as_deref()?.device.as_str())
     }
 
+    /// The Identity profile's operating system, if any.
+    pub(crate) fn os(&self) -> Option<goodfetch_identity_profile::Os> {
+        Some(self.identity.as_deref()?.os)
+    }
+
+    /// Whether the Identity profile represents an Android mobile persona.
+    pub(crate) fn is_android_mobile(&self) -> bool {
+        self.identity.as_deref().is_some_and(|identity| {
+            identity.os == goodfetch_identity_profile::Os::Android
+                && identity.device == goodfetch_identity_profile::Device::Mobile
+        })
+    }
+
     /// The Identity profile's User-Agent string, if any (ADR 0035, ADR 0092).
     pub(crate) fn user_agent(&self) -> Option<&str> {
         Some(self.identity.as_deref()?.user_agent.as_str())

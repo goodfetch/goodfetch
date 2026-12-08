@@ -176,7 +176,7 @@ pub(crate) use self::followed::{
 pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents};
 pub(crate) use self::init_scripts::InitScriptId;
-pub(crate) use self::input::{Press, moves as pointer_moves};
+pub(crate) use self::input::{Press, TouchContact, moves as pointer_moves};
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,

@@ -405,7 +405,30 @@ impl Sessions {
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
         let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
-            Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
+            Some(plan) => {
+                let locale = open.effective_locale.as_deref().or_else(|| {
+                    open.fingerprint
+                        .as_ref()
+                        .and_then(FingerprintPlan::language)
+                });
+                let scroll = if open.fingerprint.as_ref().and_then(FingerprintPlan::os)
+                    == Some(goodfetch_identity_profile::Os::Macos)
+                {
+                    crate::human_input::ScrollStyle::TrackpadInertial
+                } else {
+                    crate::human_input::ScrollStyle::MouseWheel
+                };
+                let mobile_touch = open
+                    .fingerprint
+                    .as_ref()
+                    .is_some_and(FingerprintPlan::is_android_mobile);
+                let persona = crate::human_input::InputPersona {
+                    keyboard: crate::human_input::KeyboardLayout::from_locale(locale),
+                    scroll,
+                    mobile_touch,
+                };
+                Some(plan.for_page(run.entropy.fork().await, persona))
+            }
             None => None,
         };
         // Nothing awaits from here until `Ok(Adopted)` returns, so a

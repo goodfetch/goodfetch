@@ -1125,20 +1125,34 @@ fn human_fill_emits_split_key_dwell_and_verifies_value() {
             key_events.len() >= 4 && key_events.len().is_multiple_of(2),
             "{key_events:?}"
         );
-        for pair in key_events.as_chunks::<2>().0 {
-            assert!(
-                pair[0].0 == "keyDown" || pair[0].0 == "rawKeyDown",
-                "expected keyDown first: {pair:?}"
-            );
-            assert_eq!(pair[1].0, "keyUp", "expected keyUp second: {pair:?}");
-            assert_eq!(pair[0].1, pair[1].1);
-            let dwell = pair[1].2.saturating_duration_since(pair[0].2);
-            assert!(
-                (Duration::from_millis(55)..=Duration::from_millis(120)).contains(&dwell),
-                "unexpected key dwell {dwell:?} for {:?}",
-                pair[0].1
-            );
+        // Track active depressed keys by key name so bounded digraph overlap
+        // (`keyDown(a) -> keyDown(b) -> keyUp(a) -> keyUp(b)`) is validated
+        // alongside every key's mechanical dwell.
+        let mut active: std::collections::HashMap<String, tokio::time::Instant> =
+            std::collections::HashMap::new();
+        for (kind, key, at) in &key_events {
+            if kind == "keyDown" || kind == "rawKeyDown" {
+                assert!(
+                    active.len() < 2,
+                    "bounded digraph overlap must hold at most 2 keys simultaneously: {key_events:?}"
+                );
+                assert!(
+                    active.insert(key.clone(), *at).is_none(),
+                    "duplicate keyDown for {key:?}: {key_events:?}"
+                );
+            } else {
+                assert_eq!(kind, "keyUp", "unexpected key event kind: {key_events:?}");
+                let down_at = active
+                    .remove(key)
+                    .unwrap_or_else(|| panic!("keyUp without keyDown for {key:?}: {key_events:?}"));
+                let dwell = at.saturating_duration_since(down_at);
+                assert!(
+                    (Duration::from_millis(55)..=Duration::from_millis(120)).contains(&dwell),
+                    "unexpected key dwell {dwell:?} for {key:?}"
+                );
+            }
         }
+        assert!(active.is_empty(), "every pressed key must be released: {active:?}");
         let work = driver.work().clone();
         drop((turn, driver, played));
         connection.await;
@@ -1217,5 +1231,236 @@ fn human_press_sequentially_dropped_mid_dwell_releases_key_without_pending_orpha
         drop((turn, driver, played));
         connection.await;
         assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Human-like press-and-hold emits correlated OU tremor drag moves and fires
+/// `mouseReleased` at the final tremor coordinate with zero snap-back to the
+/// initial target coordinate.
+#[test]
+fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.press_and_hold").await;
+        let input = PageHumanInput::new(Entropy::seeded(11), Arc::new(Shapes::GhostCursor));
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(10);
+        let target = Point { x: 400.0, y: 300.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        let mut drag_points: Vec<(f64, f64)> = Vec::new();
+        let mut released_at: Option<(f64, f64)> = None;
+        let mut pressed = false;
+        let outcome = {
+            let action = human::press_and_hold(
+                &mut turn,
+                Some(&input),
+                (target, viewport, Duration::from_secs(2)),
+                (&clock, end),
+            );
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Input.dispatchMouseEvent" => {
+                                let kind = command["params"]["type"].as_str().unwrap();
+                                let x = command["params"]["x"].as_f64().unwrap();
+                                let y = command["params"]["y"].as_f64().unwrap();
+                                match kind {
+                                    "mousePressed" => pressed = true,
+                                    "mouseMoved" if pressed => drag_points.push((x, y)),
+                                    "mouseReleased" => released_at = Some((x, y)),
+                                    _ => {}
+                                }
+                                json!({})
+                            }
+                            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+                            "Runtime.evaluate" => {
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } })
+                            }
+                            "Runtime.callFunctionOn" => {
+                                json!({ "result": { "type": "object", "value": { "state": "landed" } } })
+                            }
+                            _ => json!({}),
+                        };
+                        played.send(&[replay::answer(&command, reply)]).await;
+                    }
+                }
+            }
+        };
+        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        let last_drag = *drag_points.last().expect("expected OU tremor drag moves");
+        assert_ne!(last_drag, (target.x, target.y));
+        assert_eq!(released_at, Some(last_drag));
+        assert_eq!(
+            input.at().await,
+            Some(Point {
+                x: last_drag.0,
+                y: last_drag.1,
+            })
+        );
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Human-like scroll anchors wheel events near the tracked pointer coordinate
+/// rather than the fixed viewport center `(640, 360)`.
+#[test]
+fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, turn, _order) =
+            scripted_turn("locator.scroll").await;
+        let input = PageHumanInput::with_persona(
+            Entropy::seeded(23),
+            Arc::new(Shapes::GhostCursor),
+            crate::human_input::InputPersona {
+                scroll: crate::human_input::ScrollStyle::TrackpadInertial,
+                ..crate::human_input::InputPersona::default()
+            },
+        );
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(10);
+        let target = Point { x: 220.0, y: 160.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        // First move pointer via a click plan so `input.at()` is anchored at `target`.
+        let _ = input
+            .click_plan(target, viewport, Duration::from_secs(2))
+            .await;
+
+        let mut wheel_events: Vec<(f64, f64, f64)> = Vec::new();
+        let outcome = {
+            let action = human::scroll(&turn, &input, (0.0, 600.0), viewport, (&clock, end));
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchMouseEvent"
+                            && command["params"]["type"] == "mouseWheel"
+                        {
+                            wheel_events.push((
+                                command["params"]["x"].as_f64().unwrap(),
+                                command["params"]["y"].as_f64().unwrap(),
+                                command["params"]["deltaY"].as_f64().unwrap(),
+                            ));
+                        }
+                        played.send(&[replay::answer(&command, json!({}))]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(wheel_events.len() >= 4, "{wheel_events:?}");
+        for &(x, y, _) in &wheel_events {
+            let dist = (x - target.x).hypot(y - target.y);
+            assert!(
+                dist <= 10.0,
+                "expected wheel anchored near {target:?}, got ({x}, {y})"
+            );
+            assert_ne!((x, y), (640.0, 360.0));
+        }
+        let sum_dy: f64 = wheel_events.iter().map(|(_, _, dy)| *dy).sum();
+        assert!((sum_dy - 600.0).abs() < 1e-6, "sum_dy={sum_dy}");
+        drop((turn, driver, played));
+        connection.await;
+    });
+}
+
+/// Human-like scroll actions route to `Row::ActionHumanInputCommands` so
+/// `C3.commands.scroll_collect` stays unpolluted when human-like input is on.
+#[test]
+fn human_scroll_actions_route_to_human_input_row_leaving_scroll_collect_clean() {
+    assert_eq!(Action::Scroll.commands(true), Row::ActionHumanInputCommands);
+    assert_eq!(
+        Action::ScrollIntoViewIfNeeded.commands(true),
+        Row::ActionHumanInputCommands
+    );
+    assert_eq!(Action::Tap.commands(true), Row::ActionHumanInputCommands);
+    assert_eq!(
+        Action::Scroll.commands(false),
+        Row::ActionScrollCollectCommands
+    );
+    assert_eq!(
+        Action::ScrollIntoViewIfNeeded.commands(false),
+        Row::ActionScrollCollectCommands
+    );
+}
+
+/// Android mobile stealth touch taps emit bounded `radiusX`, `radiusY`, and
+/// `force` on native CDP `Input.dispatchTouchEvent` (`touchStart`) without
+/// injecting page-world IMU shims.
+#[test]
+fn android_mobile_tap_emits_cdp_touch_contact_geometry() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.tap").await;
+        let input = PageHumanInput::with_persona(
+            Entropy::seeded(31),
+            Arc::new(Shapes::GhostCursor),
+            crate::human_input::InputPersona {
+                mobile_touch: true,
+                ..crate::human_input::InputPersona::default()
+            },
+        );
+        let contact = input.touch_contact().await.expect("Android touch contact");
+        let contact = crate::cdp::TouchContact {
+            radius_x: contact.radius_x,
+            radius_y: contact.radius_y,
+            force: contact.force,
+        };
+        let call = crate::errors::Call::Action {
+            operation: "locator.tap",
+        };
+        let mut touch_start = None;
+        let cdp = CdpPage::of(&driver);
+        let outcome = {
+            let action =
+                cdp.touch_tap_with_contact((180.0, 320.0), Some(contact), turn.devices(), &call);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchTouchEvent"
+                            && command["params"]["type"] == "touchStart"
+                        {
+                            touch_start = Some(command["params"]["touchPoints"][0].clone());
+                        }
+                        played.send(&[replay::answer(&command, json!({}))]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let point = touch_start.expect("touchStart point sent");
+        let rx = point["radiusX"].as_f64().expect("radiusX");
+        let ry = point["radiusY"].as_f64().expect("radiusY");
+        let force = point["force"].as_f64().expect("force");
+        assert!((8.0..=18.0).contains(&rx), "rx={rx}");
+        assert!((9.0..=20.0).contains(&ry), "ry={ry}");
+        assert!((0.25..=0.85).contains(&force), "force={force}");
+        drop((turn, driver, played));
+        connection.await;
     });
 }

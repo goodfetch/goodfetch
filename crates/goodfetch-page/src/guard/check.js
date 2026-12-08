@@ -297,6 +297,16 @@ async function check(
       const inView =
         box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth;
       if (!inView) {
+        if (human_scroll && !force) {
+          const { x, y } = centreOf(box);
+          return {
+            state: "scroll",
+            dx: x - innerWidth / 2,
+            dy: y - innerHeight / 2,
+            width: innerWidth,
+            height: innerHeight,
+          };
+        }
         element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       }
       return { state: "done" };

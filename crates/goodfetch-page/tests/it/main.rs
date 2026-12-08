@@ -34,6 +34,7 @@ mod page_events_lost;
 mod page_navigation;
 mod page_request;
 mod page_reuse;
+mod payment_and_challenge_counts;
 mod profile_directory;
 mod proxy_challenge;
 mod recovery_consent;

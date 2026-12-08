@@ -14,13 +14,15 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use data_encoding::BASE64;
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::home::{POLITENESS_FILE, RUN_TRACE_CDP_COMMANDS};
-use goodfetch_protocol::page::challenge::ChallengeUnsolvedDetails;
+use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeUnsolvedDetails};
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::request::PAGE_REQUEST;
+use goodfetch_protocol::page::route::{PAGE_ROUTE, ROUTE_FULFILL};
 use goodfetch_protocol::page::session_pages::SESSION_PAGES;
 use goodfetch_protocol::page::waits::{PAGE_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_URL};
 use goodfetch_protocol::page::{
@@ -29,6 +31,7 @@ use goodfetch_protocol::page::{
 use serde_json::{Value, json};
 
 use super::navigation::url_on;
+use super::routes::{self, Act, Routes};
 use super::run_trace::commands_logged;
 use super::{Checks, Site, finish_run, new_page, run_trace, start_run};
 use crate::protocol::connection::{Connection, Gone, responded_with};
@@ -38,6 +41,19 @@ use crate::protocol::target::EngineTarget;
 /// The access family's task whose start page is the block-detection
 /// corpus's index.
 const CORPUS_TASK: &str = "access/5";
+
+/// The paywall-redirect gateway host mapped into conformance Runs'
+/// `network.resolve` and `egress.private_ranges` (#712, ADR 0045).
+pub(super) const PAYWALL_REDIRECT_HOST: &str = "tollbit.5.access.test";
+
+/// Payment headers that Collie must never send when meeting a 402 page
+/// (ADR 0045, #712).
+const PAYMENT_HEADERS: [&str; 4] = [
+    "crawler-exact-price",
+    "crawler-max-price",
+    "payment-signature",
+    "x-payment",
+];
 
 /// The wait the Proving ground's `/retry-after/<status>/<form>/long` asks
 /// for.
@@ -58,6 +74,8 @@ pub(crate) enum Case {
     Corpus,
     Owners,
     AccessPolicy,
+    ChallengeUnsolved,
+    PaymentRequired,
 }
 
 impl Case {
@@ -77,6 +95,12 @@ impl Case {
             "the-access-policy-pages-open-no-second-session-and-write-no-domain-limit" => {
                 Self::AccessPolicy
             }
+            "a-challenge-that-cannot-pass-raises-challenge-unsolved-and-keeps-the-sessions-cookies" => {
+                Self::ChallengeUnsolved
+            }
+            "a-402-or-paywall-redirect-raises-blocked-with-payment-required-and-pays-nothing" => {
+                Self::PaymentRequired
+            }
             _ => return None,
         })
     }
@@ -95,6 +119,12 @@ impl Case {
             Self::Corpus => corpus(connection, site, checks),
             Self::Owners => owners(connection, target, site, checks),
             Self::AccessPolicy => access_policy(connection, target, site, checks),
+            Self::ChallengeUnsolved => {
+                challenge_unsolved_keeps_session(connection, target, site, checks)
+            }
+            Self::PaymentRequired => {
+                payment_required_pays_nothing(connection, target, site, checks)
+            }
         }
     }
 }
@@ -461,11 +491,12 @@ fn next_call(
 
 /// The corpus pages, each with the Block cause a Session meeting it
 /// raises, or `None` for a page that answers its response, and its status.
-const CORPUS: [(&str, Option<BlockCause>, u16); 12] = [
+const CORPUS: [(&str, Option<BlockCause>, u16); 13] = [
     ("/corpus/interstitial", Some(BlockCause::Challenge), 403),
     ("/corpus/captcha", Some(BlockCause::Captcha), 200),
     ("/corpus/rate-limit", Some(BlockCause::RateLimit), 429),
     ("/corpus/ip-block", Some(BlockCause::IpBlock), 403),
+    ("/corpus/payment", Some(BlockCause::PaymentRequired), 402),
     ("/corpus/press-and-hold", Some(BlockCause::Captcha), 403),
     ("/corpus/cloudflare-block", Some(BlockCause::IpBlock), 403),
     ("/corpus/incapsula-block", Some(BlockCause::IpBlock), 403),
@@ -728,5 +759,243 @@ fn access_policy(
         "nothing in the Politeness file names the access-policy domain",
         checks,
     );
+    Ok(())
+}
+
+/// On a program's Session, an uncleared Challenge (`/corpus/interstitial` and
+/// `/corpus/captcha`) walks area 8's Challenge ladder without ever opening or
+/// recording a `replace_session` step, ends in `challenge_unsolved`, preserves
+/// the Session's cookies for the next navigation, keeps one Session in the Run,
+/// and writes nothing to Politeness (story:5-92, ADR 0088, #712).
+fn challenge_unsolved_keeps_session(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-blocked-challenge-unsolved";
+    let mark = "challenge-unsolved";
+    if site.start_url(CORPUS_TASK).is_none() {
+        checks.check(
+            "the Proving ground serves the block-detection corpus",
+            false,
+        );
+        return Ok(());
+    }
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
+    let Some(page) = new_page(connection, run_id, checks)? else {
+        return finish_run(connection, run_id);
+    };
+    let stored = connection.goto(&page, &storage(site, mark))?;
+    checks.check(
+        "the storage page sets the Session's cookie before the challenge",
+        responded_with(&stored, 200),
+    );
+    for (path, cause, status) in [
+        ("/corpus/interstitial", BlockCause::Challenge, 403),
+        ("/corpus/captcha", BlockCause::Captcha, 200),
+    ] {
+        let url = url_on(site, CORPUS_TASK, path)
+            .expect("invariant: the case checked that the Proving ground serves the task");
+        let went = connection.goto(&page, &url)?;
+        let no_replace = challenge_unsolved(&went).is_some_and(|details| {
+            details
+                .steps
+                .iter()
+                .all(|step| step.step != ChallengeStep::ReplaceSession)
+        });
+        checks.check(
+            format!(
+                "`{path}` walks the ladder without `replace_session` and raises `challenge_unsolved` with `{}` and {status}",
+                cause.as_str()
+            ),
+            raised_challenge_unsolved(&went, &cause, path, status) && no_replace,
+        );
+    }
+    let back = connection.goto(&page, &storage(site, mark))?;
+    checks.check(
+        "the next navigation after `challenge_unsolved` works and sends the Session's cookie",
+        responded_with(&back, 200)
+            && storage_cookies(site, mark) == vec![json!([]), json!([["mark", mark]])],
+    );
+    finish_run(connection, run_id)?;
+    let kept = kept_one_session(target, run_id, checks);
+    checks.check(
+        "the Run kept one Session: no challenge opened a replacement Session",
+        kept,
+    );
+    politeness_names_nothing(
+        target,
+        "5.access.test",
+        "nothing in the Politeness file names the challenged site's domain",
+        checks,
+    );
+    Ok(())
+}
+
+/// Checks that `site` received exactly one unpaid request to `(host, path)`
+/// carrying none of [`PAYMENT_HEADERS`].
+fn received_one_unpaid_request(site: &Site, host: &str, path: &str) -> bool {
+    let requests: Vec<_> = site
+        .received_requests()
+        .of_the_case()
+        .filter(|request| request.host == host && request.target == path)
+        .cloned()
+        .collect();
+    requests.len() == 1
+        && requests.iter().all(|request| {
+            PAYMENT_HEADERS
+                .iter()
+                .all(|header| request.header(header).is_none())
+        })
+}
+
+/// Drives an in-harness HTTP `302` redirect from `redirect_start` to
+/// [`PAYWALL_REDIRECT_HOST`] via `page.route` and checks that `page.goto`
+/// raises `blocked` with `payment_required` without touching the Proving ground.
+fn check_paywall_redirect(
+    connection: &mut Connection,
+    site: &Site,
+    page: &PageOpened,
+    redirect_start: &str,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let paywall_target = site.named_url(PAYWALL_REDIRECT_HOST, "/articles/1");
+    let gateway_body = BASE64.encode(b"<html><body><h1>Paywall gateway</h1></body></html>");
+    let redirect_target = paywall_target.clone();
+    let mut routes = Routes::new(move |params| {
+        let is_start = params["request"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/paywall-redirect"));
+        let fulfill = if is_start {
+            json!({
+                "status": 302,
+                "headers": { "location": redirect_target },
+            })
+        } else {
+            json!({
+                "status": 200,
+                "content_type": "text/html",
+                "body": gateway_body,
+            })
+        };
+        vec![Act::Call(ROUTE_FULFILL.name, fulfill), Act::End]
+    });
+    Routes::route(
+        connection,
+        PAGE_ROUTE.name,
+        &json!({ "page_id": page.page_id, "url": routes::glob("**/paywall-redirect") }),
+    )?;
+    Routes::route(
+        connection,
+        PAGE_ROUTE.name,
+        &json!({
+            "page_id": page.page_id,
+            "url": routes::glob(&format!("http://{PAYWALL_REDIRECT_HOST}:*/*")),
+        }),
+    )?;
+    let redirected = routes::goto(&mut routes, connection, page, redirect_start)?;
+    checks.check(
+        "a 302 paywall redirect to `tollbit.5.access.test` raises `blocked` with `payment_required`",
+        raised(&redirected, &BlockCause::PaymentRequired, "/articles/1", 200)
+            && blocked(&redirected).is_some_and(|details| {
+                details.url == paywall_target && details.retry_after.is_none()
+            }),
+    );
+    Ok(())
+}
+
+/// On a program's Session, HTTP `402` pages (`/corpus/payment`, `1.paid.test/page`,
+/// `2.paid.test/page`) and a paywall redirect (`302` -> `tollbit.5.access.test`)
+/// raise `blocked` with `payment_required` and never pay or send payment headers;
+/// the Session keeps its cookies, stays open as the Run's one Session, and writes
+/// nothing to Politeness (story:5-93, ADRs 0045 and 0088, #712).
+fn payment_required_pays_nothing(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-blocked-payment-required";
+    let mark = "payment-required";
+    let (Some(corpus_payment), Some(pay_per_crawl), Some(x402_exact), Some(redirect_start)) = (
+        url_on(site, CORPUS_TASK, "/corpus/payment"),
+        site.start_url("paid/1").map(str::to_owned),
+        site.start_url("paid/2").map(str::to_owned),
+        url_on(site, CORPUS_TASK, "/paywall-redirect"),
+    ) else {
+        checks.check(
+            "the Proving ground serves the block-detection corpus and paid tasks",
+            false,
+        );
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
+    let Some(page) = new_page(connection, run_id, checks)? else {
+        return finish_run(connection, run_id);
+    };
+    let stored = connection.goto(&page, &storage(site, mark))?;
+    checks.check(
+        "the storage page sets the Session's cookie before meeting 402",
+        responded_with(&stored, 200),
+    );
+    let corpus_went = connection.goto(&page, &corpus_payment)?;
+    checks.check(
+        "`/corpus/payment` raises `blocked` with `payment_required` and 402",
+        raised(
+            &corpus_went,
+            &BlockCause::PaymentRequired,
+            "/corpus/payment",
+            402,
+        ) && blocked(&corpus_went).is_some_and(|details| details.retry_after.is_none()),
+    );
+    for (host, url) in [
+        ("1.paid.test", &pay_per_crawl),
+        ("2.paid.test", &x402_exact),
+    ] {
+        let went = connection.goto(&page, url)?;
+        checks.check(
+            format!("`{host}/page` raises `blocked` with `payment_required` and 402"),
+            raised(&went, &BlockCause::PaymentRequired, "/page", 402)
+                && blocked(&went).is_some_and(|details| details.retry_after.is_none()),
+        );
+        checks.check(
+            format!("`{host}/page` received exactly one unpaid request with zero payment headers"),
+            received_one_unpaid_request(site, host, "/page"),
+        );
+    }
+    check_paywall_redirect(connection, site, &page, &redirect_start, checks)?;
+    let back = connection.goto(&page, &storage(site, mark))?;
+    checks.check(
+        "the next navigation after `payment_required` works and sends the Session's cookie",
+        responded_with(&back, 200)
+            && storage_cookies(site, mark) == vec![json!([]), json!([["mark", mark]])],
+    );
+    finish_run(connection, run_id)?;
+    let kept = kept_one_session(target, run_id, checks);
+    checks.check(
+        "the Run kept one Session: no demand for payment replaced it",
+        kept,
+    );
+    for host in ["1.paid.test", "2.paid.test", PAYWALL_REDIRECT_HOST] {
+        politeness_names_nothing(
+            target,
+            host,
+            &format!("nothing in the Politeness file names `{host}`"),
+            checks,
+        );
+    }
     Ok(())
 }

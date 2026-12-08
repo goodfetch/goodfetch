@@ -1861,6 +1861,90 @@ fn documents_only_observer_skips_subresources_carries_request_fields_and_flushes
     });
 }
 
+fn redirected_document_events(loader: &str, first_url: &str, final_url: &str) -> Vec<Value> {
+    vec![
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": loader,
+                "loaderId": loader,
+                "documentURL": first_url,
+                "request": {
+                    "url": first_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": loader,
+                "loaderId": loader,
+                "documentURL": final_url,
+                "request": {
+                    "url": final_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.1,
+                "wallTime": 1.1,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "redirectResponse": {
+                    "url": first_url,
+                    "status": 302,
+                    "statusText": "Found",
+                    "headers": { "Location": final_url },
+                    "mimeType": "text/plain",
+                    "charset": "",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 0.0,
+                    "securityState": "neutral",
+                },
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": loader,
+                "loaderId": loader,
+                "timestamp": 1.2,
+                "type": "Document",
+                "response": {
+                    "url": final_url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": { "Content-Type": "text/html" },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 2.0,
+                    "encodedDataLength": 32.0,
+                    "securityState": "neutral",
+                },
+                "hasExtraInfo": false,
+                "frameId": replay::FRAME,
+            }),
+        ),
+        frame_navigated_event(replay::FRAME, loader, final_url),
+        lifecycle_event(replay::FRAME, loader, "load", 1.3),
+    ]
+}
+
 /// An unjudged main-frame document that arrived after an HTTP 302 redirect
 /// carries its `ResponseRedirect` hops on `PageResponse::redirect_chain` so
 /// `BlockClassifier` classifies paywall redirects on click-driven and waited
@@ -1880,87 +1964,7 @@ fn unjudged_redirected_document_carries_its_redirect_chain() {
             let loader = "loader-paywall";
             let first_url = "https://publisher.test/article";
             let final_url = "https://tollbit.publisher.test/article";
-            let batch = [
-                event(
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": loader,
-                        "loaderId": loader,
-                        "documentURL": first_url,
-                        "request": {
-                            "url": first_url,
-                            "method": "GET",
-                            "headers": {},
-                            "initialPriority": "VeryHigh",
-                            "referrerPolicy": "strict-origin-when-cross-origin",
-                        },
-                        "timestamp": 1.0,
-                        "wallTime": 1.0,
-                        "initiator": { "type": "other" },
-                        "redirectHasExtraInfo": false,
-                        "type": "Document",
-                        "frameId": replay::FRAME,
-                    }),
-                ),
-                event(
-                    "Network.requestWillBeSent",
-                    json!({
-                        "requestId": loader,
-                        "loaderId": loader,
-                        "documentURL": final_url,
-                        "request": {
-                            "url": final_url,
-                            "method": "GET",
-                            "headers": {},
-                            "initialPriority": "VeryHigh",
-                            "referrerPolicy": "strict-origin-when-cross-origin",
-                        },
-                        "timestamp": 1.1,
-                        "wallTime": 1.1,
-                        "initiator": { "type": "other" },
-                        "redirectHasExtraInfo": false,
-                        "redirectResponse": {
-                            "url": first_url,
-                            "status": 302,
-                            "statusText": "Found",
-                            "headers": { "Location": final_url },
-                            "mimeType": "text/plain",
-                            "charset": "",
-                            "connectionReused": false,
-                            "connectionId": 1.0,
-                            "encodedDataLength": 0.0,
-                            "securityState": "neutral",
-                        },
-                        "type": "Document",
-                        "frameId": replay::FRAME,
-                    }),
-                ),
-                event(
-                    "Network.responseReceived",
-                    json!({
-                        "requestId": loader,
-                        "loaderId": loader,
-                        "timestamp": 1.2,
-                        "type": "Document",
-                        "response": {
-                            "url": final_url,
-                            "status": 200,
-                            "statusText": "OK",
-                            "headers": { "Content-Type": "text/html" },
-                            "mimeType": "text/html",
-                            "charset": "utf-8",
-                            "connectionReused": false,
-                            "connectionId": 2.0,
-                            "encodedDataLength": 32.0,
-                            "securityState": "neutral",
-                        },
-                        "hasExtraInfo": false,
-                        "frameId": replay::FRAME,
-                    }),
-                ),
-                frame_navigated_event(replay::FRAME, loader, final_url),
-                lifecycle_event(replay::FRAME, loader, "load", 1.3),
-            ];
+            let batch = redirected_document_events(loader, first_url, final_url);
             let deadline = events
                 .wait_deadline(Some(Some(30_000)))
                 .expect("invariant: thirty seconds is a valid wait");

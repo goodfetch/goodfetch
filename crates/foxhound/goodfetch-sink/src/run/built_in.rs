@@ -20,6 +20,10 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
 use goodfetch_protocol::foxhound::sink::{SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode};
+use goodfetch_protocol::plugin::approvals::{
+    NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails, fix as plugin_fix,
+};
+use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -41,6 +45,10 @@ use crate::object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, Objec
 use crate::plugin_sink::{self, PluginSink, PluginSinkError, SinkAccounts};
 use crate::postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink};
 use crate::sftp::{SftpDestination, SftpError};
+use crate::sink_process::{
+    Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink,
+    SinkProcessSpec, default_search_dirs, first_party_sink_process,
+};
 use crate::smtp_sink::{SmtpError, SmtpSink};
 use crate::sqlite::{SqliteError, SqliteSink};
 use crate::throughput::Throughput;
@@ -87,6 +95,7 @@ pub(super) enum BuiltInSink {
     Ftp(FilesSink<FtpDestination>),
     Plugin(PluginSink),
     Bridge(BridgeSink),
+    SinkProcess(Box<SinkProcessSink>),
 }
 
 /// Errors from any [`BuiltInSink`].
@@ -102,6 +111,7 @@ pub(super) enum BuiltInError {
     Ftp(FilesError<FtpSinkError>),
     Plugin(PluginSinkError),
     Bridge(BridgeSinkError),
+    SinkProcess(PluginSinkError),
 }
 
 impl Primitives for BuiltInSink {
@@ -120,6 +130,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.probe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.probe(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.probe(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.probe(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -136,6 +147,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.reprobe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.reprobe(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.reprobe(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.reprobe(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -161,6 +173,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.write(batch).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.write(batch).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.write(batch).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.write(batch).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -203,6 +216,9 @@ impl Primitives for BuiltInSink {
             Self::Bridge(sink) => sink
                 .write_with_timeout(batch, timeout)
                 .map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink
+                .write_with_timeout(batch, timeout)
+                .map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -219,6 +235,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.finish(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.finish(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.finish(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.finish(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -253,6 +270,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.dedup_window(),
             Self::Plugin(sink) => sink.dedup_window(),
             Self::Bridge(sink) => sink.dedup_window(),
+            Self::SinkProcess(sink) => sink.dedup_window(),
         }
     }
 
@@ -269,6 +287,7 @@ impl Primitives for BuiltInSink {
             (Self::Ftp(sink), BuiltInError::Ftp(err)) => sink.map_failure(err),
             (Self::Plugin(sink), BuiltInError::Plugin(err)) => sink.map_failure(err),
             (Self::Bridge(sink), BuiltInError::Bridge(err)) => sink.map_failure(err),
+            (Self::SinkProcess(sink), BuiltInError::SinkProcess(err)) => sink.map_failure(err),
             _ => unreachable!("invariant: error matches its BuiltInSink variant"),
         }
     }
@@ -301,6 +320,9 @@ pub(super) struct Destination<'a> {
     /// Injected parent directory under `Home` or the Run folder for Bridge Sink
     /// private `0700` read-only mount directories (never `std::env::temp_dir()`).
     pub(super) bridge_dir: PathBuf,
+    /// Content-addressed digest cache directory for first-party Sink process
+    /// executables (ADR 0026; issue 1176).
+    pub(super) sink_process_cache_dir: PathBuf,
 }
 
 /// Bounds a Run-scoped [`PluginSink`] to the owning Run or operation's
@@ -347,6 +369,21 @@ impl Destination<'_> {
             None => self.open_plugin_sink(mode, secrets, owner, clock).await?,
             Some(sink_type @ (SinkType::Airbyte | SinkType::Singer)) => {
                 self.open_bridge_sink(sink_type, mode, secrets, owner, clock)
+                    .await?
+            }
+            Some(sink_type) if first_party_sink_process(sink_type).is_some() => {
+                let spec = first_party_sink_process(sink_type)
+                    .expect("invariant: matched first-party sink process above");
+                let resolved_dest = self
+                    .resolve_secret(
+                        self.settings.destination.as_deref().expect(
+                            "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
+                        ),
+                        "destination",
+                        secrets,
+                    )
+                    .await?;
+                self.open_sink_process(spec, resolved_dest, mode, secrets, owner, clock)
                     .await?
             }
             Some(_) => {
@@ -478,6 +515,91 @@ impl Destination<'_> {
             .await;
 
         Ok(BuiltInSink::Bridge(sink))
+    }
+
+    async fn open_sink_process(
+        &self,
+        spec: SinkProcessSpec,
+        resolved_dest: SecretString,
+        mode: WriteMode,
+        secrets: &RunSecrets,
+        owner: &TaskStarter,
+        clock: Clock,
+    ) -> Result<BuiltInSink, OpenError> {
+        self.judge_destination_endpoint(resolved_dest.expose_secret())
+            .await
+            .map_err(OpenError::Failed)?;
+
+        let pinned_digest = self
+            .resolved_settings
+            .value(&PLUGINS)
+            .get(spec.binary_name)
+            .and_then(|value| PluginEntry::read(value).ok())
+            .and_then(|entry| entry.digest)
+            .map(|raw| Sha256Digest::parse(&raw))
+            .transpose()
+            .map_err(|err| OpenError::Failed(err.to_string()))?;
+
+        let cache = SinkProcessCache::new(self.sink_process_cache_dir.clone());
+        let search_dirs = default_search_dirs();
+        let binary = owner
+            .blocking(move || {
+                cache.resolve_from_search_paths(spec, pinned_digest.as_ref(), &search_dirs)
+            })
+            .await
+            .map_err(|err| match err {
+                SinkProcessError::DigestMismatch {
+                    binary,
+                    expected,
+                    actual,
+                } => OpenError::Refused(CallError::new(
+                    &PLUGIN_NOT_ALLOWED,
+                    format!(
+                        "Sink process `{binary}` refused: digest `{actual}` does not match expected `{expected}`."
+                    ),
+                    &PluginNotAllowedDetails {
+                        plugin: binary.clone(),
+                        reason: NotAllowedReason::Digest,
+                        pinned: Some(expected.to_string()),
+                        found: Some(actual.to_string()),
+                        fix: plugin_fix(&binary, "digest"),
+                    },
+                )),
+                other => OpenError::Failed(other.to_string()),
+            })?;
+
+        let lease: Arc<dyn LeaseCheck> = Arc::new(RunOwnerLease {
+            sink_name: self.name.to_owned(),
+            owner: owner.clone(),
+        });
+        let target = self
+            .settings
+            .target
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(spec.default_target)
+            .to_owned();
+        let sink = SinkProcessSink::start(
+            owner,
+            SinkProcessLaunch {
+                name: self.name.to_owned(),
+                binary,
+                destination: resolved_dest,
+                target,
+                database: None,
+                mode,
+                key: self.settings.key.clone(),
+                clock,
+                write_timeout: self.write_timeout,
+                layer: self.layer,
+                masks: secrets.mask().masks().clone(),
+                accounts: self.accounts.cloned(),
+                lease: Some(lease),
+            },
+        )
+        .map_err(|err| OpenError::Failed(err.to_string()))?;
+
+        Ok(BuiltInSink::SinkProcess(Box::new(sink)))
     }
 
     #[expect(
@@ -888,6 +1010,7 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     match scheme {
         "postgres" | "postgresql" => Some(5432),
         "mysql" => Some(3306),
+        "mongodb" | "mongodb+srv" => Some(27017),
         "sftp" => Some(22),
         "ftp" => Some(21),
         "ftps" => Some(990),

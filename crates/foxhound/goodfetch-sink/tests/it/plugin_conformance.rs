@@ -32,11 +32,18 @@ use goodfetch_protocol::foxhound::sink::{
 };
 use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::run::PluginConfinement;
-use goodfetch_sink::{Driver, PluginSink, Status, dead_letters};
+use goodfetch_sink::{
+    Driver, ENGINE_VERSION, ENV_DESTINATION, ENV_TARGET, FailureKind, PluginSink, Sha256Digest,
+    SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink, Status, dead_letters,
+    first_party_sink_process, map_sink_process_failure,
+};
+use goodfetch_test_support::StrictStdout;
 use rstest::rstest;
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+use crate::containers::mongodb_sink_binary;
 use crate::faults::{Fault, Faulty};
 use crate::run_files::{commit, copy, items, run_file};
 
@@ -481,5 +488,202 @@ async fn plugin_sink_conformance_rejections_land_in_dead_letters() {
             vec![("products".to_owned(), 1), ("products".to_owned(), 3)]
         );
     }
+    owner.stop().await;
+}
+
+/// First-party `goodfetch-plugin-sink-mongodb` writes strictly JSON-RPC frames
+/// on stdout and routes all `tracing` logs (including `RUST_LOG=trace`) to
+/// stderr; [`StrictStdout`] fails on any stray byte, and missing cookie refuses
+/// startup with zero bytes on stdout (ADRs 0026 and 0033; issue 1176).
+#[test]
+fn mongodb_sink_process_strict_stdout_and_cookie_refusal() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let binary = mongodb_sink_binary();
+
+    // 1. Without GOODFETCH_PLUGIN_COOKIE, process refuses startup with 0 stdout bytes.
+    let no_cookie = Command::new(&binary)
+        .env_clear()
+        .env("RUST_LOG", "trace")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!no_cookie.status.success(), "must refuse missing cookie");
+    assert!(
+        no_cookie.stdout.is_empty(),
+        "must write nothing to stdout on cookie refusal, got: {:?}",
+        String::from_utf8_lossy(&no_cookie.stdout)
+    );
+
+    // 2. With cookie + trace logging, every stdout line must pass StrictStdout.
+    let mut child = Command::new(&binary)
+        .env_clear()
+        .env("GOODFETCH_PLUGIN_COOKIE", "goodfetch-plugin-protocol")
+        .env("RUST_LOG", "trace")
+        .env(ENV_DESTINATION, "")
+        .env(ENV_TARGET, "records")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let messages = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "hello",
+                "params": {
+                    "protocol": { "min": "0.1", "max": "0.1" },
+                    "product": "foxhound",
+                    "network_level": "direct",
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "$/ping",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel",
+                "params": { "call_id": 7, "deadline": true }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "sink.probe",
+                "params": {
+                    "run_id": "run-1",
+                    "run_epoch": 1,
+                    "write_mode": "append",
+                }
+            }),
+        ];
+        for msg in &messages {
+            writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+        }
+    }
+
+    let mut strict = StrictStdout::new(child.stdout.take().unwrap(), child.stderr.take().unwrap())
+        .within(Duration::from_secs(10));
+    let hello = strict.try_next().unwrap().expect("hello reply");
+    assert_eq!(hello["id"], json!(0));
+    assert_eq!(
+        hello["result"]["name"],
+        json!("goodfetch-plugin-sink-mongodb")
+    );
+    assert_eq!(hello["result"]["version"], json!(ENGINE_VERSION));
+    assert_eq!(hello["result"]["network_level"], json!("direct"));
+
+    let ping = strict.try_next().unwrap().expect("ping reply");
+    assert_eq!(ping["id"], json!(1));
+    assert_eq!(ping["result"], json!({}));
+
+    // Empty URI probe returns structured permanent failure without leaking anything to stdout.
+    let probe_err = strict.try_next().unwrap().expect("probe error reply");
+    assert_eq!(probe_err["id"], json!(2));
+    assert_eq!(
+        probe_err["error"]["data"]["sink_failure_kind"],
+        json!("permanent")
+    );
+    assert!(
+        strict.try_next().unwrap().is_none(),
+        "clean EOF after stdin closes"
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success(), "clean exit on stdin EOF: {status}");
+}
+
+/// First-party Sink processes are cached by SHA-256 digest at the engine's
+/// version, and any digest mismatch (on install, resolve, or tampered on-disk
+/// binary before spawn) refuses launch (ADR 0026; issue 1176).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sink_process_cached_by_digest_and_refuses_mismatch() {
+    use goodfetch_protocol::foxhound::sink::SinkType;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let binary = mongodb_sink_binary();
+    let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+    let real_digest = Sha256Digest::of_file(&binary).unwrap();
+    let bogus_digest = Sha256Digest::of_bytes(b"wrong-digest-bytes");
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SinkProcessCache::new(cache_dir.path());
+
+    // Wrong version is refused.
+    let bad_ver = cache
+        .install_from_path(spec, "0.0.0-wrong", Some(&real_digest), &binary)
+        .unwrap_err();
+    assert!(matches!(bad_ver, SinkProcessError::VersionMismatch { .. }));
+
+    // Wrong digest pin is refused.
+    let bad_pin = cache
+        .install_from_path(spec, ENGINE_VERSION, Some(&bogus_digest), &binary)
+        .unwrap_err();
+    assert!(matches!(bad_pin, SinkProcessError::DigestMismatch { .. }));
+
+    // Matching digest caches and verifies cleanly.
+    let cached = cache
+        .install_from_path(spec, ENGINE_VERSION, Some(&real_digest), &binary)
+        .unwrap();
+    assert_eq!(cached.version, ENGINE_VERSION);
+    assert_eq!(cached.digest, real_digest);
+
+    // Tampering with the cached executable on disk refuses both resolve and SinkProcessSink::start.
+    std::fs::write(&cached.path, b"corrupted-executable").unwrap();
+    let tampered_resolve = cache
+        .resolve_verified(spec, ENGINE_VERSION, &real_digest)
+        .unwrap_err();
+    assert!(matches!(
+        tampered_resolve,
+        SinkProcessError::DigestMismatch { .. }
+    ));
+
+    let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let tampered_launch = SinkProcessSink::start(
+        &owner,
+        SinkProcessLaunch {
+            name: "mongo_tampered".to_owned(),
+            binary: cached,
+            destination: SecretString::from("mongodb://127.0.0.1:27017/goodfetch".to_owned()),
+            target: "records".to_owned(),
+            database: None,
+            mode: WriteMode::Append,
+            key: None,
+            clock: Clock::system(),
+            write_timeout: Duration::from_secs(10),
+            layer: SettingsLayer::Run,
+            masks: goodfetch_engine::mask::Masks::new(),
+            accounts: None,
+            lease: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        tampered_launch,
+        SinkProcessError::DigestMismatch { .. }
+    ));
+
+    // Also prove Unrecognized failure kind maps to FailureKind::Unrecognized (ADR 0127).
+    let unrecognized_call = goodfetch_engine::CallError::new(
+        &goodfetch_protocol::foxhound::sink::SINK_HANDLER_FAILED,
+        "MongoDB sink failed (unrecognized)",
+        &json!({
+            "sink_failure_kind": "unrecognized",
+            "reason": "server error code 999999",
+        }),
+    );
+    let mapped = map_sink_process_failure(
+        "mongo_tampered",
+        goodfetch_sink::PluginSinkError::Call(unrecognized_call),
+    );
+    assert_eq!(mapped.kind(), FailureKind::Unrecognized);
+
     owner.stop().await;
 }

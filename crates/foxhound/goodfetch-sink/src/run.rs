@@ -967,6 +967,7 @@ impl Sink {
                     resolved_settings: &self.resolved_settings,
                     accounts: Some(&self.accounts),
                     bridge_dir: self.identity.folder().join("bridge-sinks"),
+                    sink_process_cache_dir: self.identity.folder().join("sink-processes"),
                 };
                 destination
                     .open(
@@ -1152,6 +1153,7 @@ fn unavailable(sink: &SinkSettings) -> Option<(&'static str, String)> {
             | SinkType::Ftp
             | SinkType::Airbyte
             | SinkType::Singer
+            | SinkType::Mongodb
     ) {
         return Some(("type", wire_name(serde_json::to_value(sink_type))));
     }

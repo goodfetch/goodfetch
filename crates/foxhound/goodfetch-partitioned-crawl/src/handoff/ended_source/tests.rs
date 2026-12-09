@@ -107,9 +107,10 @@ fn reads_wal_without_shm_with_visited_handoff_visits_domain_state_and_epoch() {
             "INSERT INTO visited (identity, crawl_request) VALUES
              ('https://alpha.test/1', 'w1'),
              ('https://alpha.test/2', 'w2'),
-             ('https://alpha.test/transferred', 'handoff'),
+             ('https://alpha.test/transferred', 'handoff:alpha.test'),
+             ('key:opaque-alpha', 'handoff:alpha.test'),
              ('https://beta.test/1', 'w3'),
-             ('https://beta.test/transferred', 'handoff')",
+             ('https://beta.test/transferred', 'handoff:beta.test')",
             [],
         )
         .unwrap();
@@ -153,6 +154,7 @@ fn reads_wal_without_shm_with_visited_handoff_visits_domain_state_and_epoch() {
             "https://alpha.test/1".to_owned(),
             "https://alpha.test/2".to_owned(),
             "https://alpha.test/transferred".to_owned(),
+            "key:opaque-alpha".to_owned(),
         ]
     );
     assert_eq!(
@@ -611,4 +613,170 @@ async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_er
         read_domain_state(&conn, "beta.test", "wall").unwrap(),
         Some(json!({ "ok": true }))
     );
+}
+
+fn create_wal_visited_only_kept_partition(
+    label: &str,
+) -> (goodfetch_test_support::TestEnv, PathBuf, PartitionMap) {
+    let env = goodfetch_test_support::TestEnv::new();
+    let folder = env.home().join(label);
+    std::fs::create_dir_all(&folder).unwrap();
+    let run_file = folder.join(RUN_FILE);
+    let crawl_id = RunId::parse("adopt-visited-crawl").unwrap();
+    let lead_slot = PartitionSlot {
+        partition: 0,
+        member: "lead".to_owned(),
+        run_id: RunId::parse("adopt-visited-crawl-p0").unwrap(),
+        peer_address: "lead:9671".to_owned(),
+    };
+    let departing_slot = PartitionSlot {
+        partition: 1,
+        member: "member-a".to_owned(),
+        run_id: RunId::parse("adopt-visited-crawl-p1").unwrap(),
+        peer_address: "member-a:9671".to_owned(),
+    };
+    let saved_map = PartitionMap::new(1, vec![lead_slot.clone(), departing_slot]);
+    let new_map = PartitionMap::new(2, vec![lead_slot]);
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE work_items (
+                id TEXT NOT NULL PRIMARY KEY,
+                url TEXT NOT NULL,
+                method TEXT NOT NULL,
+                body BLOB,
+                label TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                forefront INTEGER,
+                position INTEGER NOT NULL,
+                domain_key TEXT,
+                status TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE visited (
+                identity TEXT NOT NULL PRIMARY KEY,
+                crawl_request TEXT NOT NULL,
+                last_seen_at INTEGER
+            ) STRICT, WITHOUT ROWID;",
+        )
+        .unwrap();
+        for stmt in RUN_STATE_TABLES.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+        write_partition_membership(&conn, &crawl_id, 1, &saved_map).unwrap();
+        conn.execute(
+            "INSERT INTO work_items
+             (id, url, method, body, label, depth, priority, forefront, position, domain_key, status)
+             VALUES ('w1', 'https://visited-only.test/done', 'GET', NULL, 'page', 0, 0, NULL, 1, 'visited-only.test', 'succeeded')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO visited (identity, crawl_request) VALUES
+             ('https://visited-only.test/done', 'w1'),
+             ('key:opaque-hop-1', 'handoff:custom-group')",
+            [],
+        )
+        .unwrap();
+    }
+    let shm_file = PathBuf::from(format!("{}-shm", run_file.display()));
+    if shm_file.exists() {
+        std::fs::remove_file(&shm_file).unwrap();
+    }
+    (env, folder, new_map)
+}
+
+/// Regression for #4500: `read_kept_partition_for_adopt` and
+/// `try_distinct_domains_in_run_file` recover WAL without `-shm`, include
+/// visited-only completed and `handoff:<domain_key>` domains, preserve opaque
+/// `key:` fingerprints, propagate SQLite/JSON errors, and stay idempotent on
+/// repeated `runs adopt` via the `__goodfetch_adopted` sentinel area.
+#[tokio::test]
+async fn adopt_recovers_wal_includes_visited_only_and_is_idempotent() {
+    let (_env, folder, new_map) = create_wal_visited_only_kept_partition("kept-visited-only-wal");
+    let run_file = folder.join(RUN_FILE);
+
+    let listed = crate::handoff::try_distinct_domains_in_run_file(&run_file)
+        .expect("try_distinct_domains_in_run_file must recover WAL without -shm");
+    assert_eq!(
+        listed,
+        vec!["custom-group".to_owned(), "visited-only.test".to_owned()]
+    );
+
+    let export = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .expect("read_kept_partition_for_adopt must recover WAL without -shm")
+        .expect("kept Partition export present");
+    let by_domain: BTreeMap<String, Vec<String>> = export
+        .snapshots
+        .iter()
+        .map(|s| (s.domain_key.clone(), s.seen_fingerprints.clone()))
+        .collect();
+    assert_eq!(
+        by_domain.get("visited-only.test"),
+        Some(&vec!["https://visited-only.test/done".to_owned()])
+    );
+    assert_eq!(
+        by_domain.get("custom-group"),
+        Some(&vec!["key:opaque-hop-1".to_owned()])
+    );
+
+    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer {
+        new_map,
+        outcomes: BTreeMap::from([
+            ("visited-only.test".to_owned(), FakeHandoffOutcome::Acked),
+            ("custom-group".to_owned(), FakeHandoffOutcome::Acked),
+        ]),
+    });
+    let first = PartitionAdoptHook
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&peer),
+        )
+        .await
+        .expect("first adopt succeeds");
+    assert!(
+        matches!(first, AdoptHookOutcome::Handled { ref adopted, ref skipped } if adopted.len() == 1 && skipped.is_empty()),
+        "unexpected first adopt outcome: {first:?}"
+    );
+    let second = PartitionAdoptHook
+        .try_adopt_folder(folder, Some("member-a".to_owned()), peer)
+        .await
+        .expect("repeat adopt succeeds idempotently");
+    assert!(
+        matches!(second, AdoptHookOutcome::Handled { ref adopted, ref skipped } if adopted.is_empty() && skipped == &vec!["adopt-visited-crawl-p1".to_owned()]),
+        "repeat adopt must be idempotent for visited-only domains: {second:?}"
+    );
+}
+
+#[test]
+fn read_kept_partition_for_adopt_propagates_sqlite_and_json_errors() {
+    let (_env, folder, _new_map) =
+        create_kept_partition_folder("kept-bad-json", "alpha.test", "beta.test");
+    {
+        let conn = Connection::open(folder.join(RUN_FILE)).unwrap();
+        conn.execute(
+            "UPDATE partition_domain_state SET state_json = '{not-json' WHERE domain_key = 'alpha.test'",
+            [],
+        )
+        .unwrap();
+    }
+    let err = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .err()
+        .expect("malformed partition_domain_state JSON must propagate an error");
+    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
+
+    let (_env2, folder2, _new_map2) =
+        create_kept_partition_folder("kept-missing-table", "alpha.test", "beta.test");
+    {
+        let conn = Connection::open(folder2.join(RUN_FILE)).unwrap();
+        conn.execute_batch("DROP TABLE work_items").unwrap();
+    }
+    let err2 = crate::handoff::read_kept_partition_for_adopt(&folder2)
+        .err()
+        .expect("missing work_items table must propagate an error");
+    assert_eq!(err2.code(), ProtocolFailure::InternalError.name());
 }

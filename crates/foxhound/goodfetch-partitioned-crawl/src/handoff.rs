@@ -10,7 +10,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_crawl::partition::{DomainHandoffItem, DomainHandoffSnapshot};
+use goodfetch_crawl::partition::{
+    ADOPTED_DOMAIN_STATE_AREA, DomainHandoffItem, DomainHandoffSnapshot,
+    collect_domain_seen_fingerprints, distinct_handoff_visited_domains,
+};
 use goodfetch_engine::{
     AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook, RunIndex,
 };
@@ -18,7 +21,7 @@ use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{AdoptedRun, RunId};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -546,42 +549,54 @@ pub fn read_domain_state(
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
+fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .query_row([table], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
 /// Reads all distinct domain keys present in a Partition's run file
-/// (`work_items`, `partition_domain_state`), propagating SQLite open or query
-/// errors so callers can fail closed instead of treating a read failure as an
-/// empty domain set.
+/// (`work_items`, `partition_domain_state`, and transferred `visited` rows),
+/// recovering WAL-without-`-shm` via [`ended_source::with_offline_read`] and
+/// propagating SQLite open or query errors so callers fail closed (#4500).
 ///
 /// # Errors
 ///
 /// Returns any [`rusqlite::Error`] encountered while opening or querying
 /// `run_file`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the Partition handoff store opens a one-off read-only connection for this offline read (ADR 0138)"
-)]
 pub(crate) fn try_distinct_domains_in_run_file(run_file: &Path) -> rusqlite::Result<Vec<String>> {
-    let conn = Connection::open_with_flags(
+    ended_source::with_offline_read(
         run_file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    let mut domains = BTreeSet::new();
-    let mut work_stmt = conn.prepare(
-        "SELECT DISTINCT domain_key FROM work_items WHERE domain_key IS NOT NULL AND domain_key <> ''",
-    )?;
-    for domain in work_stmt.query_map([], |row| row.get::<_, String>(0))? {
-        domains.insert(domain?);
-    }
-    let mut state_stmt = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")?;
-    for domain in state_stmt.query_map([], |row| row.get::<_, String>(0))? {
-        domains.insert(domain?);
-    }
-    Ok(domains.into_iter().collect())
+        |conn| {
+            ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                let mut domains = BTreeSet::new();
+                let mut work_stmt = conn.prepare_cached(
+                    "SELECT DISTINCT domain_key FROM work_items
+                     WHERE domain_key IS NOT NULL AND domain_key <> ''",
+                )?;
+                for domain in work_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    domains.insert(domain?);
+                }
+                let mut state_stmt = conn.prepare_cached(
+                    "SELECT DISTINCT domain_key FROM partition_domain_state
+                     WHERE substr(area, 1, 12) <> '__goodfetch_'",
+                )?;
+                for domain in state_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    domains.insert(domain?);
+                }
+                domains.extend(distinct_handoff_visited_domains(conn)?);
+                Ok(domains.into_iter().collect())
+            })
+        },
+        ended_source::is_readonly_recovery,
+    )
 }
 
 /// Reads all distinct domain keys present in a Partition's run file
-/// (`work_items`, `partition_domain_state`), returning an empty list if the
-/// file cannot be opened or queried.
+/// (`work_items`, `partition_domain_state`, transferred `visited`), returning
+/// an empty list if the file cannot be opened or queried.
 pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
     try_distinct_domains_in_run_file(run_file).unwrap_or_default()
 }
@@ -602,20 +617,25 @@ pub struct KeptPartitionExport {
     pub refetch_stops: BTreeMap<String, Vec<TransferredRefetchStop>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum AdoptReadError {
+    #[error("{0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Call(CallError),
+}
+
 /// Inspects a kept Run `folder` on a removed Group member's volume and, if it
 /// belongs to a Partition of a Partitioned crawl, extracts all remaining
-/// pending work items, seen fingerprints, attached per-domain state, and Wall
+/// pending work items, seen fingerprints (including completed visited-only and
+/// `handoff:<domain_key>` domains), attached per-domain state, and Wall
 /// allowance refetch stops (from the kept volume's `run-index.sqlite`) so
-/// `runs adopt` can hand them to their current owners (ADRs 0052, 0054 and
-/// 0055).
+/// `runs adopt` can hand them to their current owners (ADRs 0052, 0054, 0055,
+/// #4500).
 ///
 /// # Errors
 ///
-/// SQLite errors when reading a Partition's `run.sqlite`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the Partition handoff store opens a one-off read-only connection during offline runs adopt (ADR 0138)"
-)]
+/// SQLite or JSON errors when reading a Partition's `run.sqlite`.
 pub fn read_kept_partition_for_adopt(
     folder: &Path,
 ) -> Result<Option<KeptPartitionExport>, CallError> {
@@ -623,63 +643,64 @@ pub fn read_kept_partition_for_adopt(
     if !run_file.is_file() {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
+    ended_source::with_offline_read(
         &run_file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        |conn| {
+            ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                read_kept_partition_in_txn(conn, folder)
+            })
+        },
+        |err| matches!(err, AdoptReadError::Sqlite(sql_err) if ended_source::is_readonly_recovery(sql_err)),
     )
-    .map_err(|error| {
-        CallError::protocol(
+    .map_err(|error| match error {
+        AdoptReadError::Call(call) => call,
+        AdoptReadError::Sqlite(sql_err) => CallError::protocol(
             ProtocolFailure::InternalError,
             format!(
-                "opening kept Partition run file `{}` failed: {error}",
+                "reading kept Partition run file `{}` failed: {sql_err}",
                 run_file.display()
             ),
-        )
-    })?;
-    let has_table: bool = conn
-        .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partitioned_crawl_membership'",
-        )
-        .and_then(|mut s| s.query_row([], |_| Ok(true)))
-        .unwrap_or(false);
-    if !has_table {
+        ),
+    })
+}
+
+fn read_kept_partition_in_txn(
+    conn: &Connection,
+    folder: &Path,
+) -> Result<Option<KeptPartitionExport>, AdoptReadError> {
+    if !has_sqlite_table(conn, "partitioned_crawl_membership")? {
         return Ok(None);
     }
-    let Some((crawl_id, partition_index, saved_map)) =
-        read_partition_membership(&conn).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("reading Partition membership failed: {error}"),
-            )
-        })?
-    else {
+    let Some((crawl_id, partition_index, saved_map)) = read_partition_membership(conn)? else {
         return Ok(None);
     };
     let slot = saved_map.slot(partition_index).cloned().ok_or_else(|| {
-        CallError::protocol(
+        AdoptReadError::Call(CallError::protocol(
             ProtocolFailure::InternalError,
             format!("Partition index {partition_index} not found in saved PartitionMap"),
-        )
+        ))
     })?;
 
-    // Collect all domains with remaining pending work items or attached state.
     let mut domains = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT domain_key FROM work_items
-         WHERE status IN ('pending', 'leased') AND domain_key IS NOT NULL AND domain_key <> ''",
-    ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    for domain in conn
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM work_items
+             WHERE domain_key IS NOT NULL AND domain_key <> ''",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
     {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+        domains.insert(domain?);
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    for domain in conn
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM partition_domain_state
+             WHERE substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
     {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+        domains.insert(domain?);
     }
+    domains.extend(distinct_handoff_visited_domains(conn)?);
 
     // Read Wall allowance refetch stops from sibling `run-index.sqlite` on the
     // kept volume (`<per_major>/runs/<run_id>` -> `<per_major>/run-index.sqlite`).
@@ -699,9 +720,19 @@ pub fn read_kept_partition_for_adopt(
         }
     }
 
+    for adopted in conn
+        .prepare_cached("SELECT domain_key FROM partition_domain_state WHERE area = ?1")?
+        .query_map([ADOPTED_DOMAIN_STATE_AREA], |row| row.get::<_, String>(0))?
+    {
+        let adopted = adopted?;
+        domains.remove(&adopted);
+        refetch_stops.remove(&adopted);
+    }
+
+    let has_payloads = has_sqlite_table(conn, "payloads")?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
-        snapshots.push(read_kept_domain_snapshot(&conn, domain_key));
+        snapshots.push(read_kept_domain_snapshot(conn, domain_key, has_payloads)?);
     }
 
     Ok(Some(KeptPartitionExport {
@@ -714,96 +745,92 @@ pub fn read_kept_partition_for_adopt(
     }))
 }
 
-fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHandoffSnapshot {
+fn read_kept_domain_snapshot(
+    conn: &Connection,
+    domain_key: String,
+    has_payloads: bool,
+) -> Result<DomainHandoffSnapshot, AdoptReadError> {
     let mut pending = Vec::new();
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
-                (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
-         FROM work_items AS w
-         WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
-         ORDER BY w.position",
-    ) && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<Vec<u8>>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-            row.get::<_, Option<String>>(8)?,
-        ))
-    }) {
-        for (
-            id,
+    let rows = conn
+        .prepare_cached(
+            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+             FROM work_items AS w
+             WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
+             ORDER BY w.position",
+        )?
+        .query_map([domain_key.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, url, method_str, body_bytes, label, depth, priority, forefront, visited_identity) in
+        rows
+    {
+        let payload = if has_payloads {
+            goodfetch_frontier::payload::of_request(conn, &id)?
+        } else {
+            None
+        };
+        let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
+        let body = body_bytes.map(HttpBody::new);
+        let key = visited_identity
+            .as_deref()
+            .and_then(goodfetch_frontier::declared_key_of)
+            .map(str::to_owned);
+        pending.push(DomainHandoffItem {
             url,
-            method_str,
-            body_bytes,
             label,
-            depth,
+            payload,
+            method,
+            body,
+            key,
             priority,
-            forefront,
-            visited_identity,
-        ) in rows.flatten()
-        {
-            let payload = goodfetch_frontier::payload::of_request(conn, &id)
-                .ok()
-                .flatten();
-            let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
-            let body = body_bytes.map(HttpBody::new);
-            let key = visited_identity
-                .as_deref()
-                .and_then(goodfetch_frontier::declared_key_of)
-                .map(str::to_owned);
-            pending.push(DomainHandoffItem {
-                url,
-                label,
-                payload,
-                method,
-                body,
-                key,
-                priority,
-                forefront: forefront.is_some(),
-                depth: u32::try_from(depth).unwrap_or(0),
-                domain_key: domain_key.clone(),
-            });
-        }
+            forefront: forefront.is_some(),
+            depth: u32::try_from(depth).unwrap_or(0),
+            domain_key: domain_key.clone(),
+        });
     }
 
-    let mut seen = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT v.identity
-         FROM visited AS v
-         INNER JOIN work_items AS w ON w.id = v.crawl_request
-         WHERE w.domain_key = ?1 AND w.status NOT IN ('pending', 'leased')",
-    ) && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| row.get::<_, String>(0))
-    {
-        for id in rows.flatten() {
-            seen.insert(id);
-        }
-    }
+    let seen = collect_domain_seen_fingerprints(conn, &domain_key)?;
 
     let mut domain_state = BTreeMap::new();
-    if let Ok(mut stmt) = conn
-        .prepare_cached("SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1")
-        && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
+    let state_rows = conn
+        .prepare_cached(
+            "SELECT area, state_json FROM partition_domain_state
+             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([domain_key.as_str()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-    {
-        for (area, json_str) in rows.flatten() {
-            if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
-                domain_state.insert(area, val);
-            }
-        }
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (area, json_str) in state_rows {
+        let val = serde_json::from_str::<Value>(&json_str).map_err(|error| {
+            AdoptReadError::Call(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "invalid `partition_domain_state.state_json` for domain `{domain_key}` area `{area}`: {error}"
+                ),
+            ))
+        })?;
+        domain_state.insert(area, val);
     }
 
-    DomainHandoffSnapshot {
+    Ok(DomainHandoffSnapshot {
         domain_key,
         pending,
         seen_fingerprints: seen.into_iter().collect(),
         domain_state,
-    }
+    })
 }
 
 /// [`RunAdoptHook`] registered by `goodfetch-partitioned-crawl`: completes any

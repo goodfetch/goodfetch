@@ -9,14 +9,111 @@
 //! forwarded links enter the receiving Partition through the same Run-state
 //! admission (`admit_forwarded`), never a second enqueue path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::run::LimitScope;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Prefix written to `visited.crawl_request` for fingerprints transferred into
+/// a Partition during domain handoff or `runs adopt` (`handoff:<domain_key>`,
+/// ADR 0054, #4500).
+pub const HANDOFF_VISIT_PREFIX: &str = "handoff:";
+
+/// Exclusive upper bound (`':' + 1 == ';'`) for range scans over
+/// `handoff:<domain_key>` rows in `visited`.
+pub const HANDOFF_VISIT_PREFIX_END: &str = "handoff;";
+
+/// Reserved prefix for internal `partition_domain_state.area` sentinel rows
+/// (excluded from user-attached domain state exports and domain listings).
+pub const INTERNAL_DOMAIN_STATE_PREFIX: &str = "__goodfetch_";
+
+/// Sentinel `partition_domain_state.area` recording that `domain_key` was
+/// already adopted from a kept Partition volume so repeated `runs adopt` stays
+/// idempotent for visited-only domains (#4500).
+pub const ADOPTED_DOMAIN_STATE_AREA: &str = "__goodfetch_adopted";
+
+/// Formats the `visited.crawl_request` tag for transferred fingerprints of
+/// `domain_key`.
+#[must_use]
+pub fn handoff_visit_tag(domain_key: &str) -> String {
+    format!("{HANDOFF_VISIT_PREFIX}{domain_key}")
+}
+
+/// Ensures the partial index on `visited(crawl_request)` for
+/// `handoff:<domain_key>` rows exists (created lazily on handoff install so
+/// single-node B1 crawls pay zero cost, #4500).
+///
+/// # Errors
+///
+/// SQLite errors while creating the index.
+pub fn ensure_handoff_visit_index(connection: &Connection) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "CREATE INDEX IF NOT EXISTS visited_by_handoff_domain
+             ON visited (crawl_request)
+             WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;'",
+        )?
+        .execute([])?;
+    Ok(())
+}
+
+/// Collects every already-seen Frontier fingerprint for `domain_key`: visits
+/// linked to settled `work_items` (`status NOT IN ('pending', 'leased')`) plus
+/// fingerprints previously transferred in under `crawl_request =
+/// 'handoff:<domain_key>'` (ADR 0054, #4500).
+///
+/// # Errors
+///
+/// SQLite errors while querying `visited` or `work_items`.
+pub fn collect_domain_seen_fingerprints(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut seen: BTreeSet<String> = connection
+        .prepare_cached(
+            "SELECT v.identity
+             FROM visited AS v
+             INNER JOIN work_items AS w ON w.id = v.crawl_request
+             WHERE w.domain_key = ?1 AND w.status NOT IN ('pending', 'leased')",
+        )?
+        .query_map([domain_key], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let tag = handoff_visit_tag(domain_key);
+    let transferred = connection
+        .prepare_cached(
+            "SELECT identity FROM visited
+             WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;'
+               AND crawl_request = ?1",
+        )?
+        .query_map([tag.as_str()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    seen.extend(transferred);
+    Ok(seen)
+}
+
+/// Lists every distinct domain key present only as transferred `visited` rows
+/// (`crawl_request = 'handoff:<domain_key>'`), using the partial index range
+/// predicate (`>= 'handoff:' AND < 'handoff;'`, #4500).
+///
+/// # Errors
+///
+/// SQLite errors while querying `visited`.
+pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    connection
+        .prepare_cached(
+            "SELECT DISTINCT substr(crawl_request, 9)
+             FROM visited
+             WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;'
+               AND length(crawl_request) > 8",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect()
+}
 
 /// One pending crawl work item exported from a Partition during a fenced
 /// domain handoff or `runs adopt` (ADR 0054).

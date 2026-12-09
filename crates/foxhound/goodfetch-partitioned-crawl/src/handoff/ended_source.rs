@@ -2,11 +2,13 @@
 //! live Run ended before `partition.drain_domains` or `on_removal_drain`
 //! executed (ADRs 0002, 0003, 0052, 0054 and 0140).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use goodfetch_crawl::partition::DomainHandoffSnapshot;
+use goodfetch_crawl::partition::{
+    ADOPTED_DOMAIN_STATE_AREA, DomainHandoffSnapshot, collect_domain_seen_fingerprints,
+};
 use goodfetch_engine::run_state::run_row;
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::run::Lifecycle;
@@ -72,12 +74,40 @@ pub(crate) enum EndedSourceError {
     },
 }
 
-fn is_readonly_recovery(error: &rusqlite::Error) -> bool {
+pub(super) fn is_readonly_recovery(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(ffi_err, _)
             if ffi_err.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY
     )
+}
+
+/// Opens `run_file` read-only and executes `work`, falling back to a read-write
+/// handle without `CREATE` and with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` when
+/// SQLite reports `SQLITE_READONLY_RECOVERY` (uncheckpointed WAL without `-shm`).
+pub(super) fn with_offline_read<T, E>(
+    run_file: &Path,
+    work: impl Fn(&Connection) -> Result<T, E>,
+    is_recovery: impl Fn(&E) -> bool,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    match open_read_only(run_file) {
+        Ok(conn) => match work(&conn) {
+            Err(ref error) if is_recovery(error) => {
+                drop(conn);
+                let rw_conn = open_read_write_no_create(run_file)?;
+                work(&rw_conn)
+            }
+            outcome => outcome,
+        },
+        Err(ref error) if is_readonly_recovery(error) => {
+            let rw_conn = open_read_write_no_create(run_file)?;
+            work(&rw_conn)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn open_read_only(run_file: &Path) -> rusqlite::Result<Connection> {
@@ -138,13 +168,6 @@ fn export_domains_in_txn(
             return Err(EndedSourceError::NotEnded { lifecycle });
         }
         let run_epoch = run_row::epoch(conn)?;
-        let handoff_visits: Vec<String> = if domains.is_empty() {
-            Vec::new()
-        } else {
-            conn.prepare_cached("SELECT identity FROM visited WHERE crawl_request = 'handoff'")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
 
         let mut snapshots = Vec::with_capacity(domains.len());
         for domain_key in domains {
@@ -162,24 +185,12 @@ fn export_domains_in_txn(
                 });
             }
 
-            let mut seen: BTreeSet<String> = conn
-                .prepare_cached(
-                    "SELECT v.identity
-                     FROM visited AS v
-                     INNER JOIN work_items AS w ON w.id = v.crawl_request
-                     WHERE w.domain_key = ?1 AND w.status NOT IN ('pending', 'leased')",
-                )?
-                .query_map([domain_key.as_str()], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-            for identity in &handoff_visits {
-                if identity.contains(domain_key.as_str()) {
-                    seen.insert(identity.clone());
-                }
-            }
+            let seen = collect_domain_seen_fingerprints(conn, domain_key)?;
 
             let state_rows: Vec<(String, String)> = conn
                 .prepare_cached(
-                    "SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1",
+                    "SELECT area, state_json FROM partition_domain_state
+                     WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
                 )?
                 .query_map([domain_key.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -231,21 +242,11 @@ pub(crate) fn read_ended_domain_snapshots(
     run_file: &Path,
     domains: &[String],
 ) -> Result<EndedSourceExport, EndedSourceError> {
-    match open_read_only(run_file) {
-        Ok(conn) => match export_domains_in_txn(&conn, domains) {
-            Err(EndedSourceError::Sqlite(ref error)) if is_readonly_recovery(error) => {
-                drop(conn);
-                let rw_conn = open_read_write_no_create(run_file)?;
-                export_domains_in_txn(&rw_conn, domains)
-            }
-            outcome => outcome,
-        },
-        Err(ref error) if is_readonly_recovery(error) => {
-            let rw_conn = open_read_write_no_create(run_file)?;
-            export_domains_in_txn(&rw_conn, domains)
-        }
-        Err(error) => Err(EndedSourceError::Sqlite(error)),
-    }
+    with_offline_read(
+        run_file,
+        |conn| export_domains_in_txn(conn, domains),
+        |err| matches!(err, EndedSourceError::Sqlite(sql_err) if is_readonly_recovery(sql_err)),
+    )
 }
 
 /// Deletes only the transferred `(domain_key, area)` rows from
@@ -315,6 +316,13 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String
                 conn.prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?;
             for domain_key in acked_domains {
                 state_stmt.execute([domain_key.as_str()])?;
+            }
+            let mut adopted_stmt = conn.prepare_cached(
+                "INSERT OR REPLACE INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, 'true')",
+            )?;
+            for domain_key in acked_domains {
+                adopted_stmt.execute((domain_key.as_str(), ADOPTED_DOMAIN_STATE_AREA))?;
             }
             Ok(())
         })

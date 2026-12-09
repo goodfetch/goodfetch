@@ -77,9 +77,9 @@ pub(crate) fn remove_drained_domain(
     remove_domain_pending_and_counts(connection, domain_key)
 }
 
-/// Lists every distinct domain key currently stored in `work_items` or
-/// `partition_domain_state` (after the open Run-state batch has been sealed,
-/// ADR 0054 and ADR 0142).
+/// Lists every distinct domain key currently stored in `work_items`,
+/// `partition_domain_state`, or transferred `visited` rows (after the open
+/// Run-state batch has been sealed, ADR 0054, ADR 0142, #4500).
 pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut domains: BTreeSet<String> = connection
         .prepare_cached(
@@ -90,11 +90,17 @@ pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     if has_partition_domain_state_table(connection)? {
         let state_domains = connection
-            .prepare_cached("SELECT DISTINCT domain_key FROM partition_domain_state")?
+            .prepare_cached(
+                "SELECT DISTINCT domain_key FROM partition_domain_state
+                 WHERE substr(area, 1, 12) <> '__goodfetch_'",
+            )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         domains.extend(state_domains);
     }
+    domains.extend(crate::partition::distinct_handoff_visited_domains(
+        connection,
+    )?);
     Ok(domains.into_iter().collect())
 }
 
@@ -162,7 +168,7 @@ fn export_one_domain(
         });
     }
 
-    let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
+    let seen = crate::partition::collect_domain_seen_fingerprints(connection, domain_key)?;
     let domain_state = read_domain_attached_state(connection, domain_key, has_state_table)?;
 
     Ok(crate::partition::DomainHandoffSnapshot {
@@ -171,31 +177,6 @@ fn export_one_domain(
         seen_fingerprints: seen.into_iter().collect(),
         domain_state,
     })
-}
-
-fn collect_domain_seen_fingerprints(
-    connection: &Connection,
-    domain_key: &str,
-) -> rusqlite::Result<BTreeSet<String>> {
-    let mut seen: BTreeSet<String> = connection
-        .prepare_cached(
-            "SELECT v.identity
-             FROM visited AS v
-             INNER JOIN work_items AS w ON w.id = v.crawl_request
-             WHERE w.domain_key = ?1 AND w.status <> 'pending'",
-        )?
-        .query_map([domain_key], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let handoff_visits: Vec<String> = connection
-        .prepare_cached("SELECT identity FROM visited WHERE crawl_request = 'handoff'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for identity in handoff_visits {
-        if identity.contains(domain_key) {
-            seen.insert(identity);
-        }
-    }
-    Ok(seen)
 }
 
 fn read_domain_attached_state(
@@ -209,7 +190,8 @@ fn read_domain_attached_state(
     }
     let rows: Vec<(String, String)> = connection
         .prepare_cached(
-            "SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1",
+            "SELECT area, state_json FROM partition_domain_state
+             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
         )?
         .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -304,9 +286,19 @@ pub(crate) fn install_domain_handoff(
     invariants: &Invariants,
     snapshot: &crate::partition::DomainHandoffSnapshot,
 ) -> rusqlite::Result<(Vec<Leased>, Changed)> {
-    invariants
-        .frontier()
-        .install_transferred_visits(connection, &snapshot.seen_fingerprints)?;
+    if !snapshot.seen_fingerprints.is_empty() {
+        crate::partition::ensure_handoff_visit_index(connection)?;
+        let tag = crate::partition::handoff_visit_tag(&snapshot.domain_key);
+        let mut stmt = connection.prepare_cached(
+            "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        )?;
+        for identity in &snapshot.seen_fingerprints {
+            stmt.execute((identity.as_str(), tag.as_str()))?;
+        }
+        if let Some(unwritten) = invariants.frontier().unwritten() {
+            unwritten.note_transferred_visits(&snapshot.seen_fingerprints);
+        }
+    }
 
     if !snapshot.domain_state.is_empty() && has_partition_domain_state_table(connection)? {
         let mut stmt = connection.prepare_cached(

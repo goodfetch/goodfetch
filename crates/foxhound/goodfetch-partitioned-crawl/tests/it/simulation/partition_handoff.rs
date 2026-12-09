@@ -1448,8 +1448,11 @@ fn ended_source_removal_drain_transfers_state_and_emits_tla_trace() {
     );
     let transferred_visits: i64 = lead_db
         .query_row(
-            "SELECT COUNT(*) FROM visited WHERE crawl_request = 'handoff' AND identity LIKE ?1",
-            [format!("%{peer_domain}/only-page%")],
+            "SELECT COUNT(*) FROM visited WHERE crawl_request = ?1 AND identity LIKE ?2",
+            (
+                format!("handoff:{peer_domain}"),
+                format!("%{peer_domain}/only-page%"),
+            ),
             |r| r.get(0),
         )
         .unwrap();

@@ -891,3 +891,94 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         "declared key: identity missing: {visited:?}"
     );
 }
+
+/// Regression for #4500: transferred `visited` rows store `handoff:<domain_key>`
+/// with a partial index so 2nd-hop handoffs preserve `key:<declared>` and
+/// custom `crawl.domain_keys` visits without substring matching or full scans,
+/// and `distinct_domains` discovers visited-only transferred domains.
+#[test]
+fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    let mut positions = super::Positions::of(&conn).unwrap();
+
+    // Hop 1 install: opaque `key:` identity and custom `domain_keys` URL whose
+    // text does not contain the domain key `"custom-group"`.
+    let snap_custom = crate::partition::DomainHandoffSnapshot {
+        domain_key: "custom-group".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec![
+            "key:opaque-record-42".to_owned(),
+            "https://sub.example.org/item".to_owned(),
+        ],
+        domain_state: BTreeMap::new(),
+    };
+    let snap_other = crate::partition::DomainHandoffSnapshot {
+        domain_key: "other-group".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["key:other-99".to_owned()],
+        domain_state: BTreeMap::new(),
+    };
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_custom).unwrap();
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_other).unwrap();
+
+    // Visited-only transferred domains must be discovered on hop 2.
+    let domains = super::distinct_domains(&conn).unwrap();
+    assert_eq!(
+        domains,
+        vec!["custom-group".to_owned(), "other-group".to_owned()],
+        "distinct_domains must include visited-only transferred domains"
+    );
+
+    // Hop 2 export must preserve both opaque `key:` and custom-domain-key visits
+    // without leaking `other-group`.
+    let exported = super::export_domains(&conn, &["custom-group".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].seen_fingerprints,
+        vec![
+            "https://sub.example.org/item".to_owned(),
+            "key:opaque-record-42".to_owned(),
+        ]
+    );
+
+    // Partial index must be used by SQLite query planner (no full scan) for
+    // both `collect_domain_seen_fingerprints` and `distinct_handoff_visited_domains`.
+    for query in [
+        "EXPLAIN QUERY PLAN SELECT identity FROM visited WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;' AND crawl_request = 'handoff:custom-group'",
+        "EXPLAIN QUERY PLAN SELECT DISTINCT substr(crawl_request, 9) FROM visited WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;' AND length(crawl_request) > 8",
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(query)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("visited_by_handoff_domain")),
+            "expected partial index visited_by_handoff_domain in query plan for `{query}`, got {plan:?}"
+        );
+    }
+}

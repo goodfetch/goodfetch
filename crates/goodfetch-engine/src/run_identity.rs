@@ -14,13 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{RunId, StopReason};
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use crate::clock::Clock;
 use crate::metrics::Metrics;
-use crate::settings::RunSettings;
+use crate::settings::{RunRecipe, RunSettings};
 use crate::tasks::{TaskOwner, TaskStarter};
 
 /// A live Run's identity, and the owner its tasks start on: the Run's, or
@@ -38,6 +39,10 @@ struct Identity {
     /// Whether this Run was started as a Recipe run (via a Recipe settings
     /// layer or the reserved `goodfetch.recipe` tag, ADRs 0036 and 0056).
     recipe_run: bool,
+    /// The persisted Recipe identity (`name` and `product`) recorded in run
+    /// state, restored on resume even when settings were opened without a
+    /// manifest (ADR 0096).
+    recipe: Option<RunRecipe>,
     /// The reason it was asked to stop at its next safe point, once asked,
     /// or the reason it stopped at once.
     stop: watch::Receiver<Option<StopReason>>,
@@ -53,6 +58,7 @@ pub(crate) struct Parts {
     pub(crate) clock: Clock,
     pub(crate) settings: Option<RunSettings>,
     pub(crate) recipe_run: bool,
+    pub(crate) recipe: Option<RunRecipe>,
     pub(crate) metrics: Metrics,
     /// Its `tracing` span, a root of its own (ADR 0132), which each of its
     /// tasks runs in.
@@ -81,6 +87,7 @@ impl RunIdentity {
             clock,
             settings,
             recipe_run,
+            recipe,
             metrics,
             span,
             owner,
@@ -93,6 +100,7 @@ impl RunIdentity {
                 clock,
                 settings,
                 recipe_run,
+                recipe,
                 stop,
                 metrics,
                 span,
@@ -132,6 +140,24 @@ impl RunIdentity {
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.resolved().recipe_run())
+    }
+
+    /// The Recipe whose manifest opened this Run, if any (ADR 0096).
+    pub fn recipe(&self) -> Option<&RunRecipe> {
+        self.0.recipe.as_ref().or_else(|| {
+            self.0
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.resolved().recipe())
+        })
+    }
+
+    /// Whether this Run is a Recipe run whose manifest names a Product smaller
+    /// than Foxhound (i.e. Collie), so Foxhound-only operations, Plugin kinds
+    /// and Hook stages are refused on it on both engines (ADR 0096).
+    pub fn is_collie_recipe_run(&self) -> bool {
+        self.recipe()
+            .is_some_and(|recipe| !recipe.product.contains(Product::Foxhound))
     }
 
     /// The runtime's metrics, which what the Run runs records in (ADR

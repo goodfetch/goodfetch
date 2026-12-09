@@ -16,7 +16,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -35,10 +34,6 @@ use crate::control_state::{ApplyOutcome, STORE_OPERATOR_POLICY, STORE_USER_CONFI
 use crate::group::errors::{internal, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
-
-/// How long the Lead Daemon or a catching-up Group member waits before
-/// retrying a failed control-state push or sync.
-const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The two machine settings files replicated as read-mostly control-state
 /// stores (ADR 0055).
@@ -124,7 +119,7 @@ impl Peering {
         };
         let retry = async {
             if pending {
-                self.clock.sleep(RETRY_INTERVAL).await;
+                self.clock.sleep(self.waits().peer_control_retry).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -175,7 +170,7 @@ impl Peering {
                         tracing::warn!(%error, "failed to apply synced control-state snapshots");
                         tokio::select! {
                             () = owner.token().cancelled() => return,
-                            () = self.clock.sleep(RETRY_INTERVAL) => continue,
+                            () = self.clock.sleep(self.waits().peer_control_retry) => continue,
                         }
                     }
                     return;
@@ -189,7 +184,7 @@ impl Peering {
                     );
                     tokio::select! {
                         () = owner.token().cancelled() => return,
-                        () = self.clock.sleep(RETRY_INTERVAL) => {}
+                        () = self.clock.sleep(self.waits().peer_control_retry) => {}
                     }
                 }
             }

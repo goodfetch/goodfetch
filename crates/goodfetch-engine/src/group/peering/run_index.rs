@@ -6,7 +6,6 @@
 //! to the Lead Daemon.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -27,9 +26,6 @@ use crate::run_index::IndexFile;
 use crate::sqlite_store::StoreFile as _;
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::user_store::UserStore;
-
-/// How long the live Run index feeder waits before retrying a failed report.
-const FEED_RETRY: Duration = Duration::from_millis(250);
 
 /// Streams local Run index writes on a non-lead Group member to its Lead
 /// Daemon until `owner` stops or the Daemon leaves its group.
@@ -105,7 +101,7 @@ impl Peering {
                     );
                     tokio::select! {
                         () = owner.token().cancelled() => return,
-                        () = self.clock.sleep(FEED_RETRY) => {}
+                        () = self.clock.sleep(self.waits().peer_feed_retry) => {}
                     }
                 }
             }

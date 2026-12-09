@@ -84,4 +84,24 @@ impl PoolSettings {
             trial_interval: resolved.get::<Option<Duration>>(&ESCALATION_TRIAL_INTERVAL),
         }
     }
+
+    /// Applies any tightened Operator policy caps from `resolved` downward-only
+    /// without widening a bound already held by this pool (ADR 0031).
+    pub fn tighten_from(&mut self, resolved: &Resolved) {
+        let next = Self::of(resolved);
+        self.max_size = self.max_size.min(next.max_size);
+        self.max_uses = self.max_uses.min(next.max_uses);
+        self.max_age = self.max_age.min(next.max_age);
+        self.max_error_score = self.max_error_score.min(next.max_error_score);
+        self.session_concurrency = match (self.session_concurrency, next.session_concurrency) {
+            (Some(cur), Some(cap)) => Some(cur.min(cap)),
+            (None, Some(cap)) => Some(cap),
+            (cur, None) => cur,
+        };
+        self.trial_interval = match (self.trial_interval, next.trial_interval) {
+            (Some(cur), Some(cap)) => Some(cur.min(cap)),
+            (None, Some(cap)) => Some(cap),
+            (cur, None) => cur,
+        };
+    }
 }

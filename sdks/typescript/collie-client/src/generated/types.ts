@@ -2436,6 +2436,31 @@ export type ProgressMessage = string;
  */
 export type ProxyProviderFailure = "quota_exhausted" | "sticky_session_expired" | "unrecognized";
 /**
+ * What a Recipe runs: exactly one of a program, a step list or a
+ * `CrawlDeclaration`, each a file of the package named by its path from
+ * the package's root, with `/` between its parts.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecipeEntry".
+ */
+export type RecipeEntry =
+  | {
+      program: string;
+    }
+  | {
+      steps: string;
+    }
+  | {
+      crawl: string;
+    };
+/**
+ * A language a Recipe's program may be written in.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RuntimeLanguage".
+ */
+export type RuntimeLanguage = "node" | "python" | "rust";
+/**
  * The count of redirects a fetch follows at most, and what set it (ADR
  * 0118).
  *
@@ -2510,7 +2535,7 @@ export type StoppedBy = "person" | "client" | "program" | "browser";
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StartInput".
  */
-export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording";
+export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording" | "recipe";
 /**
  * What kind of Run it is: a Collie Run its program drives, or a crawl
  * (ADR 0102), which its start's inputs name.
@@ -6626,6 +6651,27 @@ export interface SettingLimit {
   };
 }
 /**
+ * A Recipe's exposed setting (ADR 0028): its users may set it, within its
+ * bounds.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Exposure".
+ */
+export interface Exposure {
+  /**
+   * The largest value its users may give, for a count or a duration.
+   */
+  maximum?: number | null;
+  /**
+   * The smallest value its users may give, for a count or a duration.
+   */
+  minimum?: number | null;
+  /**
+   * The values its users may give, when only these.
+   */
+  oneOf?: unknown[];
+}
+/**
  * What `extract.content` reads a page's main content from: the document
  * the page holds, after the Clean-up rules, and the URL it came from.
  *
@@ -9906,6 +9952,11 @@ export interface NotInProductDetails {
    */
   productVersion: ProductVersion;
   /**
+   * The Recipe whose manifest names the Product this refusal holds its run
+   * to; absent outside a Recipe's run (ADRs 0087 and 0096).
+   */
+  recipe?: string | null;
+  /**
    * What was asked, such as an operation's name; `None` for a `hello`.
    */
   requested?: string | null;
@@ -12635,6 +12686,64 @@ export interface RecipeInvalidDetails {
   reason: string;
 }
 /**
+ * A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecipeManifest".
+ */
+export interface RecipeManifest {
+  /**
+   * What the Recipe runs.
+   */
+  entry: RecipeEntry;
+  /**
+   * The settings its users may set, by key, each with its bounds.
+   */
+  expose?: {
+    [k: string]: Exposure;
+  };
+  /**
+   * The Recipe's name.
+   */
+  name: string;
+  /**
+   * The Product the Recipe needs, which `init` writes (ADR 0096).
+   */
+  product: Product;
+  /**
+   * The runtime a program entry runs on, which a step list or a
+   * `CrawlDeclaration` names none of.
+   */
+  runtime?: Runtime | null;
+  /**
+   * The settings it declares, each locked for its users unless exposed.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The version of this format the manifest was written in.
+   */
+  version: ProtocolVersion;
+}
+/**
+ * The runtime a program entry runs on.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Runtime".
+ */
+export interface Runtime {
+  /**
+   * Its language.
+   */
+  language: RuntimeLanguage;
+  /**
+   * Its version, one of those this Product version lists for the
+   * language ([`RuntimeLanguage::versions`]).
+   */
+  version: string;
+}
+/**
  * What `recipe.start` takes.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -14189,6 +14298,10 @@ export interface RunStartParams {
    * The project configuration the Client found, layer 3 (ADR 0083).
    */
   project?: ProjectSettings | null;
+  /**
+   * The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096).
+   */
+  recipe?: RecipeManifest | null;
   /**
    * The Response recording the Run replays or records (ADR 0105): an
    * input of the Run, as `plan` is.

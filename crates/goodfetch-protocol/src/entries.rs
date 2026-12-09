@@ -284,6 +284,36 @@ pub fn product_of_value(shared_type: SharedType, name: &str) -> Option<Product> 
     })
 }
 
+/// The Product that carries the Hook stage `name`, such as
+/// `sample_crawled_page`; none for a stage neither Product knows, which a
+/// newer engine wrote (ADRs 0095 and 0096).
+pub fn product_of_hook_stage(name: &str) -> Option<Product> {
+    MODULES.into_iter().find_map(|entries| {
+        entries
+            .hook_stages
+            .iter()
+            .any(|stage| stage.name == name)
+            .then(|| Product::of_module(entries.defined_in))
+    })
+}
+
+/// The Plugin kind (name and Product) chosen by `setting_name`, such as
+/// `("fetch", Product::Foxhound)` for `fetch.backend` or
+/// `("sink", Product::Foxhound)` for `sinks`; none for a setting that does
+/// not choose a Plugin kind (ADR 0096).
+pub fn plugin_kind_chosen_by(setting_name: &str) -> Option<(&'static str, Product)> {
+    MODULES.into_iter().find_map(|entries| {
+        entries
+            .plugin_kinds
+            .iter()
+            .find(|kind| {
+                kind.chosen_by
+                    .is_some_and(|setting| setting.name == setting_name)
+            })
+            .map(|kind| (kind.name, Product::of_module(entries.defined_in)))
+    })
+}
+
 /// A setting's value split by Product (ADR 0095): what an engine of one
 /// Product applies, and the part only another Product honours.
 #[derive(Clone, Debug, PartialEq)]
@@ -353,8 +383,9 @@ pub fn others_part(setting: &Setting, value: &Value, engine: Product) -> Option<
     })
 }
 
-/// Foxhound-only fields (`labels`, `datasets`) on `hooks` entries when read on
-/// a Collie engine (ADRs 0088 and 0095; issue 954).
+/// Foxhound-only Hook stages (such as `sample_crawled_page`) and fields
+/// (`labels`, `datasets`) on `hooks` entries when read on a Collie engine or
+/// checked for a Collie-named Recipe run (ADRs 0088, 0095 and 0096; issue 954).
 fn hook_others_part(value: &Value, engine: Product) -> Option<OthersPart> {
     if engine.contains(Product::Foxhound) {
         return None;
@@ -362,29 +393,40 @@ fn hook_others_part(value: &Value, engine: Product) -> Option<OthersPart> {
     let mut kept = value.clone();
     let mut theirs = Vec::new();
     let mut first = None;
-    for entry in kept.as_array_mut().into_iter().flatten() {
-        let Some(fields) = entry.as_object_mut() else {
-            continue;
-        };
-        let mut aside = Map::new();
-        for field in plugin::hook::HookEntry::FOXHOUND_FIELDS {
-            if let Some(removed) = fields.remove(field) {
-                first.get_or_insert_with(|| field.to_owned());
-                aside.insert(field.to_owned(), removed);
+    if let Some(entries) = kept.as_array_mut() {
+        entries.retain_mut(|entry| {
+            let Some(fields) = entry.as_object_mut() else {
+                return true;
+            };
+            if let Some(stage) = fields.get("stage").and_then(Value::as_str)
+                && let Some(needs) = product_of_hook_stage(stage)
+                && !engine.contains(needs)
+            {
+                first.get_or_insert_with(|| (stage.to_owned(), needs));
+                theirs.push(entry.clone());
+                return false;
             }
-        }
-        if !aside.is_empty() {
-            if let Some(name) = fields.get("name").cloned() {
-                aside.insert("name".to_owned(), name);
+            let mut aside = Map::new();
+            for field in plugin::hook::HookEntry::FOXHOUND_FIELDS {
+                if let Some(removed) = fields.remove(field) {
+                    first.get_or_insert_with(|| (field.to_owned(), Product::Foxhound));
+                    aside.insert(field.to_owned(), removed);
+                }
             }
-            theirs.push(Value::Object(aside));
-        }
+            if !aside.is_empty() {
+                if let Some(name) = fields.get("name").cloned() {
+                    aside.insert("name".to_owned(), name);
+                }
+                theirs.push(Value::Object(aside));
+            }
+            true
+        });
     }
-    first.map(|first| OthersPart {
+    first.map(|(first, needs)| OthersPart {
         kept,
         theirs: Value::Array(theirs),
         first,
-        needs: Product::Foxhound,
+        needs,
     })
 }
 
@@ -470,6 +512,61 @@ mod tests {
             })
         );
         assert_eq!(foxhound, None);
+    }
+
+    /// A Collie engine sets a Hook entry whose stage only Foxhound carries
+    /// (`sample_crawled_page`) apart, naming the stage, and keeps Collie's and
+    /// newer-engine stages; a Foxhound engine keeps them all (ADRs 0095 and 0096).
+    #[test]
+    fn a_hooks_foxhound_stage_is_set_apart_on_a_collie_engine() {
+        use crate::plugin::hook::HOOKS;
+
+        let value = json!([
+            { "name": "ok", "stage": "before_navigation", "plugin": "nav" },
+            { "name": "crawl-only", "stage": "sample_crawled_page", "plugin": "p" },
+            { "name": "future", "stage": "future_stage", "plugin": "f" },
+        ]);
+
+        let collie = others_part(&HOOKS, &value, Product::Collie);
+        let foxhound = others_part(&HOOKS, &value, Product::Foxhound);
+
+        assert_eq!(
+            collie,
+            Some(OthersPart {
+                kept: json!([
+                    { "name": "ok", "stage": "before_navigation", "plugin": "nav" },
+                    { "name": "future", "stage": "future_stage", "plugin": "f" },
+                ]),
+                theirs: json!([
+                    { "name": "crawl-only", "stage": "sample_crawled_page", "plugin": "p" },
+                ]),
+                first: "sample_crawled_page".to_owned(),
+                needs: Product::Foxhound,
+            })
+        );
+        assert_eq!(foxhound, None);
+    }
+
+    /// Settings that choose a Plugin kind report that kind and its Product;
+    /// non-plugin Foxhound settings such as `crawl.max_requests` report none
+    /// (ADR 0096).
+    #[test]
+    fn plugin_kind_chosen_by_identifies_foxhound_plugin_settings() {
+        use super::plugin_kind_chosen_by;
+
+        assert_eq!(
+            plugin_kind_chosen_by("fetch.backend"),
+            Some(("fetch", Product::Foxhound))
+        );
+        assert_eq!(
+            plugin_kind_chosen_by("sinks"),
+            Some(("sink", Product::Foxhound))
+        );
+        assert_eq!(
+            plugin_kind_chosen_by("browser.backend"),
+            Some(("browser", Product::Collie))
+        );
+        assert_eq!(plugin_kind_chosen_by("crawl.max_requests"), None);
     }
 
     /// Adds to `found` the path of each module under `folder`, the module

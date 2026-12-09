@@ -67,7 +67,7 @@ use crate::plugin_shim::PluginShim;
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::sandbox_probe::SandboxProbe;
 use crate::secrets::{RunSecrets, SecretError};
-use crate::settings::{Layers, Resolved, resolve};
+use crate::settings::{Layers, Resolved, RunRecipe, resolve};
 use crate::tasks::TaskOwner;
 
 /// A running Plugin instance tracked by [`RunPlugins`] so revocations can
@@ -128,6 +128,7 @@ pub struct RunPlugins {
     places: Option<Arc<Places>>,
     product: Product,
     product_version: ProductVersion,
+    recipe: Option<RunRecipe>,
     run_id: RunId,
     owner: Arc<TaskOwner>,
     /// How this Run locates its `plugin-shim` launcher executable (ADR 0051,
@@ -219,6 +220,7 @@ impl RunPlugins {
             product,
             product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION"))
                 .expect("invariant: crate version is a valid ProductVersion"),
+            recipe: None,
             run_id,
             held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
             running: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
@@ -245,6 +247,14 @@ impl RunPlugins {
             sdk_handlers: None,
             sandbox_probe: None,
         }
+    }
+
+    /// Attaches the Recipe whose manifest opened this Run, if any (ADR 0096),
+    /// so runtime `not_in_product` refusals carry Recipe wording and `recipe`.
+    #[must_use]
+    pub fn with_recipe(mut self, recipe: Option<RunRecipe>) -> Self {
+        self.recipe = recipe;
+        self
     }
 
     /// Attaches the engine's shared [`SandboxProbe`] so page-layer callers can
@@ -541,6 +551,7 @@ impl RunPlugins {
                     &self.product_version,
                     name,
                     &kinds,
+                    self.recipe.as_ref(),
                 )));
             }
         };
@@ -732,6 +743,7 @@ impl RunPlugins {
                 product_version,
                 name,
                 std::slice::from_ref(kind),
+                self.recipe.as_ref(),
             ));
         }
         let store = self.store.clone();
@@ -749,6 +761,7 @@ impl RunPlugins {
                 product_version,
                 name,
                 &kinds,
+                self.recipe.as_ref(),
             ));
         }
         Ok(())
@@ -943,6 +956,7 @@ impl RunPlugins {
                 &self.product_version,
                 name,
                 &kinds,
+                self.recipe.as_ref(),
             ))),
         }
     }
@@ -2086,14 +2100,16 @@ pub fn unsupported_only_kinds(
     Some(installed.manifest.kinds.into_iter().collect())
 }
 
-/// Constructs a `not_in_product` [`CallError`] when a Collie Run asks for a
-/// Foxhound-only Plugin or Plugin kind (ADRs 0094 and 0098; issue 928).
+/// Constructs a `not_in_product` [`CallError`] when a Collie Run or a
+/// Collie-named Recipe run asks for a Foxhound-only Plugin or Plugin kind
+/// (ADRs 0094, 0096 and 0098; issue 928).
 #[must_use]
 pub fn plugin_not_in_product(
     product: Product,
     product_version: &ProductVersion,
     name: &str,
     kinds: &[PluginKindName],
+    recipe: Option<&RunRecipe>,
 ) -> CallError {
     let listed = kinds
         .iter()
@@ -2101,22 +2117,41 @@ pub fn plugin_not_in_product(
         .collect::<Vec<_>>()
         .join(", ");
     let requested = format!("plugin `{name}` (kind: {listed})");
+    let (message, fix, recipe_name) = match recipe {
+        Some(recipe) if !recipe.product.contains(Product::Foxhound) => (
+            format!(
+                "`{requested}` is part of {}, and the Recipe `{}` names {}.",
+                Product::Foxhound.name(),
+                recipe.name,
+                recipe.product.name(),
+            ),
+            format!(
+                "Name {} in `{}`'s manifest (`product = \"{}\"`).",
+                Product::Foxhound.name(),
+                recipe.name,
+                Product::Foxhound.as_str(),
+            ),
+            Some(recipe.name.clone()),
+        ),
+        _ => (
+            format!("Collie does not carry {requested}: Foxhound does."),
+            format!(
+                "Run with Foxhound instead of Collie to use {requested}; Collie keeps the Plugin in the shared store untouched."
+            ),
+            None,
+        ),
+    };
     let details = NotInProductDetails {
         product,
         product_version: product_version.clone(),
         needs: Product::Foxhound,
-        requested: Some(requested.clone()),
-        fix: format!(
-            "Run with Foxhound instead of Collie to use {requested}; Collie keeps the Plugin in the shared store untouched."
-        ),
+        requested: Some(requested),
+        fix,
         install: None,
         handover: false,
+        recipe: recipe_name,
     };
-    CallError::new(
-        &NOT_IN_PRODUCT,
-        format!("Collie does not carry {requested}: Foxhound does."),
-        &details,
-    )
+    CallError::new(&NOT_IN_PRODUCT, message, &details)
 }
 
 #[cfg(test)]

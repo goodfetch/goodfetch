@@ -200,10 +200,6 @@ use crate::tasks::{OwnerKind, TaskOwner};
 use crate::trace::{self, Link, RawCallMeta, RawMark};
 use crate::transition;
 
-/// How often a report read of a Run another engine writes, whose owner did
-/// not answer it, reads the Run's file again for its end (ADR 0102).
-const REPORT_POLL: Duration = Duration::from_secs(1);
-
 /// The identity of the machine a Goodfetch home is on, in that home: what a
 /// Run bound to its machine records (ADR 0056).
 const MACHINE_FILE: &str = "machine-id";
@@ -1668,6 +1664,7 @@ struct NewResumedRun {
     connection: Option<ConnectionId>,
     settings: Option<RunSettings>,
     tags: Tags,
+    recipe: Option<crate::settings::RunRecipe>,
     keys: Keys,
     extra_limit_scopes: Vec<LimitScope>,
 }
@@ -1925,6 +1922,12 @@ pub struct Runs {
     registry: Arc<TaskOwner>,
     /// How many Runs are live, as the registry last said.
     live: watch::Receiver<usize>,
+    /// How many live Runs are Collie-named Recipe runs (ADR 0096), checked
+    /// lock-free on the E1 JSON-RPC dispatch path so non-Recipe traffic pays
+    /// a single atomic load.
+    collie_recipes: Arc<crate::sync::AtomicU64>,
+    /// The SQLite VFS run files open through (for read-only pre-resume probes).
+    vfs: Option<String>,
     /// Becomes `true` once the registry finishes its startup writes
     /// (`write_managed`) and dead-run Slice reclaim.
     startup_done: watch::Receiver<bool>,
@@ -2289,6 +2292,7 @@ impl Runs {
     ) -> Self {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (live_count, live) = watch::channel(0);
+        let collie_recipes = Arc::new(crate::sync::AtomicU64::new(0));
         let (startup_done_tx, startup_done) = watch::channel(false);
         let readers = Arc::clone(setup.engine.owner());
         let limits = Limits {
@@ -2315,6 +2319,8 @@ impl Runs {
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
+            collie_recipes: Arc::clone(&collie_recipes),
+            vfs: setup.run_state.vfs.clone(),
             startup_done,
         };
         let mut politeness_options = setup.politeness.clone();
@@ -2342,6 +2348,7 @@ impl Runs {
             readers,
             live: BTreeMap::new(),
             live_count,
+            collie_recipes,
             ended: EndedRuns::new(),
             runs: runs.downgrade(),
             limits: Arc::clone(&runs.limits),
@@ -3688,7 +3695,10 @@ impl Runs {
                 .await?;
             match (recorded, writer) {
                 (false, _) => return Err(RunError::NotFound(run_id)),
-                (true, Some(Writer::Live)) => self.engine.clock().sleep(REPORT_POLL).await,
+                (true, Some(Writer::Live)) => {
+                    let poll = self.engine.waits().await.run_poll;
+                    self.engine.clock().sleep(poll).await;
+                }
                 (true, _) => return Err(RunError::Interrupted(run_id)),
             }
         }
@@ -4190,6 +4200,54 @@ impl Runs {
         self.live.clone()
     }
 
+    /// Whether any live Run is a Collie-named Recipe run (ADR 0096).
+    pub(crate) fn has_collie_recipe_runs(&self) -> bool {
+        self.collie_recipes.load(crate::sync::Ordering::Acquire) > 0
+    }
+
+    /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
+    /// `run.inputs` for `run_id` (from `checkpoint` when a local path is
+    /// given, otherwise from the Run's `run.sqlite`), if any (ADR 0096).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub(crate) async fn recorded_recipe(
+        &self,
+        run_id: &RunId,
+        checkpoint: Option<&str>,
+    ) -> Option<crate::settings::RunRecipe> {
+        let local_checkpoint = checkpoint
+            .filter(|raw| {
+                matches!(
+                    crate::checkpoint_storage::Location::parse(raw),
+                    Ok(crate::checkpoint_storage::Location::Local(_))
+                )
+            })
+            .map(Path::new);
+        let file = match local_checkpoint {
+            Some(path) => path.to_path_buf(),
+            None => self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
+        };
+        let vfs = self.vfs.clone();
+        let recorded = self
+            .engine
+            .owner()
+            .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+            .await
+            .ok()??;
+        parse_recorded_recipe(&recorded.inputs)
+    }
+}
+
+/// Parses a persisted [`crate::settings::RunRecipe`] from canonical `run.inputs` JSON.
+fn parse_recorded_recipe(inputs_json: &str) -> Option<crate::settings::RunRecipe> {
+    let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).ok()?;
+    let value = inputs.get(&StartInput::Recipe)?;
+    serde_json::from_value(value.clone()).ok()
+}
+
+impl Runs {
     /// Whether the engine found the Run index's lowest minor raised past
     /// itself (ADR 0098), told once it does.
     pub(crate) fn locked_out_of_the_index(&self) -> watch::Receiver<bool> {
@@ -4502,6 +4560,9 @@ struct Live {
     /// Channel feeding raw ending entries that arrive after the Run's end is
     /// decided into `Closing::end` before the trace writer stops (issue 3183).
     closing_endings: Option<mpsc::Sender<ClosingEnding>>,
+    /// Whether this Run was counted in `Registry::collie_recipes` when it
+    /// went live, stored here so `ended` decrements even after `run.take()`.
+    collie_recipe_run: bool,
 }
 
 /// A raw ending call queued for a Run whose end is already decided: either its
@@ -4527,6 +4588,7 @@ struct Erasing {
     owner: TaskOwner,
     /// What its retries wait on.
     clock: Clock,
+    lock_retry_total: std::time::Duration,
     entropy: Entropy,
     /// The VFS run files open through.
     vfs: Option<String>,
@@ -4611,6 +4673,7 @@ impl Erasing {
             owner: &self.owner,
             clock: &self.clock,
             entropy: &mut self.entropy,
+            lock_retry_total: self.lock_retry_total,
         };
         let discarded = discard::discard(
             discarding,
@@ -4690,6 +4753,8 @@ struct Registry {
     live: BTreeMap<RunId, Live>,
     /// How many Runs `live` holds, told once each command is answered.
     live_count: watch::Sender<usize>,
+    /// Shared lock-free count of live Collie-named Recipe runs (ADR 0096).
+    collie_recipes: Arc<crate::sync::AtomicU64>,
     /// What it keeps of the Runs this engine ended: nothing of most
     /// (`runs::ended`).
     ended: EndedRuns,
@@ -5562,6 +5627,10 @@ impl Registry {
             self.memory_stop = MemoryStop::After(latest + 1);
         }
         if let Some(live) = self.live.remove(&run_id) {
+            if live.collie_recipe_run {
+                self.collie_recipes
+                    .fetch_sub(1, crate::sync::Ordering::Release);
+            }
             self.setup.engine.blocking_off().clear_run(&run_id);
             // The lock goes before the report, so whoever the report wakes
             // finds the Run's writer gone.
@@ -5749,6 +5818,7 @@ impl Registry {
             Arc::clone(&self.readers),
             following,
             self.setup.engine.clock(),
+            self.setup.engine.waits_now().run_poll,
         )
     }
 
@@ -5769,6 +5839,7 @@ impl Registry {
         let erasing = Erasing {
             owner: self.for_one_run.child(),
             clock: self.setup.engine.clock(),
+            lock_retry_total: self.setup.engine.waits_now().run_lock_retry_total,
             entropy: self.setup.entropy.fork(),
             vfs: self.setup.run_state.vfs.clone(),
             install: self.setup.install.clone(),
@@ -5800,6 +5871,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            lock_retry_total: self.setup.engine.waits_now().run_lock_retry_total,
             entropy: self.setup.entropy.fork(),
             owner: self.for_one_run.child(),
         };
@@ -5883,6 +5955,10 @@ impl Registry {
     /// level `run_state.durability` names, `full` when it has none, and
     /// overwriting what it deletes unless `security.secure_delete` is off.
     fn opened_with(&self, settings: Option<&RunSettings>) -> RunStateOptions {
+        let waits = settings.map_or_else(
+            || self.setup.engine.waits_now(),
+            |settings| settings.resolved().waits(),
+        );
         RunStateOptions {
             durability: durability_of(settings),
             memory_budget: settings.map_or(self.setup.run_state.memory_budget, |settings| {
@@ -5891,6 +5967,8 @@ impl Registry {
             secure_delete: settings.map_or(self.setup.run_state.secure_delete, |settings| {
                 settings.resolved().get(&SECURITY_SECURE_DELETE)
             }),
+            switch_timeout: waits.run_state_switch,
+            wal_restart_wait: waits.wal_restart_wait,
             clock: self.setup.engine.clock(),
             ..self.setup.run_state.clone()
         }
@@ -6141,11 +6219,16 @@ impl Registry {
         (run_id, kind): (&RunId, RunKind),
         state: RunState,
         connection: Option<ConnectionId>,
-        (settings, tags): (Option<RunSettings>, &Tags),
+        (settings, tags, recipe): (
+            Option<RunSettings>,
+            &Tags,
+            Option<crate::settings::RunRecipe>,
+        ),
         keys: Keys,
         extra_limit_scopes: &[LimitScope],
     ) -> (LiveRun, watch::Sender<bool>) {
-        let recipe_run = tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
+        let recipe_run =
+            recipe.is_some() || tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
         let folder = &self.folder(run_id);
         let epoch = state.epoch();
         let progress = self.progress(run_id, Progressing::live(epoch, Lifecycle::Running, None));
@@ -6163,6 +6246,7 @@ impl Registry {
             clock: self.setup.engine.clock(),
             settings,
             recipe_run,
+            recipe,
             metrics: self.setup.metrics.clone(),
             span: tracing::info_span!(parent: None, "run", run_id = %run_id),
             owner: Arc::clone(&owner),
@@ -6333,14 +6417,18 @@ impl Registry {
         sdk_handlers: Option<SdkHandlers>,
     ) -> Arc<RunPlugins> {
         let clock = self.setup.engine.clock();
+        let effective_product = identity
+            .recipe()
+            .map_or(self.setup.product, |recipe| recipe.product);
         let plugins = Arc::new(
             RunPlugins::new(
                 self.setup.engine.home(),
                 self.setup.engine.places().cloned(),
-                self.setup.product,
+                effective_product,
                 identity.id().clone(),
                 (Arc::clone(owner), clock),
             )
+            .with_recipe(identity.recipe().cloned())
             .with_audit(self.setup.engine.audit().clone())
             .with_run_recorder(report::RunPluginRecorder::new(state.clone()))
             .with_spend(RunSpendAccountant::new(
@@ -6772,6 +6860,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            lock_retry_total: self.setup.engine.waits_now().run_lock_retry_total,
             entropy: self.setup.entropy.fork(),
             index: self.setup.engine.run_index().clone(),
             events: self.setup.events.clone(),
@@ -7036,6 +7125,7 @@ impl Registry {
             folder: self.folder(run_id),
             owner: Arc::clone(&self.disk),
             clock: self.setup.engine.clock(),
+            lock_retry_total: self.setup.engine.waits_now().run_lock_retry_total,
             vfs: self.setup.run_state.vfs.clone(),
             install: self.setup.install.clone(),
             index: self.setup.engine.run_index().clone(),
@@ -7284,7 +7374,7 @@ impl Registry {
     /// `interval`, among the live Runs, and answers its Run.
     fn went_live(
         &mut self,
-        live: Live,
+        mut live: Live,
         timeout: Option<Duration>,
         interval: Option<Duration>,
     ) -> LiveRun {
@@ -7292,6 +7382,12 @@ impl Registry {
             .run
             .clone()
             .expect("invariant: a Run goes live with its writer");
+        let collie_recipe_run = run.identity.is_collie_recipe_run();
+        if collie_recipe_run {
+            live.collie_recipe_run = true;
+            self.collie_recipes
+                .fetch_add(1, crate::sync::Ordering::Release);
+        }
         watch_safe_points(&run, timeout, live.ended_by);
         self.setup.metrics.run_live(live.kind);
         self.watch_panics(&live, &run);
@@ -7332,11 +7428,12 @@ impl Registry {
             detached,
             ..
         } = activation;
+        let recipe = parse_recorded_recipe(&inputs);
         let (run, let_finish) = self.new_run(
             (&run_id, kind),
             state,
             connection,
-            (settings, &tags),
+            (settings, &tags, recipe),
             keys,
             &extra_limit_scopes,
         );
@@ -7373,6 +7470,7 @@ impl Registry {
             _trace_sampled: trace_sampled,
             essential_folder: None,
             closing_endings: None,
+            collie_recipe_run: false,
         };
         let row = self.index_row(&live, Lifecycle::Running, None);
         let index = self.setup.engine.run_index().clone();
@@ -7427,6 +7525,7 @@ impl Registry {
             _trace_sampled: trace_sampled,
             essential_folder: None,
             closing_endings: None,
+            collie_recipe_run: false,
         };
         let row = self.index_row(&live, lifecycle, None);
         let index = self.setup.engine.run_index().clone();
@@ -7537,7 +7636,7 @@ impl Registry {
             (&params.run_id, params.kind),
             params.state,
             params.connection,
-            (params.settings, &params.tags),
+            (params.settings, &params.tags, params.recipe),
             params.keys,
             &params.extra_limit_scopes,
         );
@@ -7794,6 +7893,7 @@ impl opening::OpeningHost for Decisions {
                 checkpoint_interval,
             } = activation;
             let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
+            let recipe = parse_recorded_recipe(&recorded.inputs);
             let (run, let_finish, disk_owner) = self
                 .ask(|answer| Decision::NewResumedRun {
                     params: Box::new(NewResumedRun {
@@ -7803,6 +7903,7 @@ impl opening::OpeningHost for Decisions {
                         connection,
                         settings,
                         tags,
+                        recipe,
                         keys,
                         extra_limit_scopes,
                     }),

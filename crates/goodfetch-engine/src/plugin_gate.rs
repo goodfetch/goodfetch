@@ -152,6 +152,8 @@ pub struct PluginFetch {
     target_connections: bool,
     /// What the machine's settings let an endpoint reach and trust.
     settings: EndpointSettings,
+    /// Derived wait durations from the Run's settings (ADR 0059).
+    waits: crate::waits::Waits,
     /// `network.max_body_size`.
     max_body_size: u64,
     /// The authorities `tls.trusted_cas` lists, read on the first
@@ -199,6 +201,7 @@ impl PluginFetch {
             page: run_page.clone().for_plugin(),
             run_page,
             target_connections: false,
+            waits: settings.waits(),
             settings: EndpointSettings::of(settings, clock, blocking),
             max_body_size: Limits::of(settings).max_body_size,
             trust: OnceCell::new(),
@@ -271,6 +274,12 @@ impl PluginFetch {
     #[must_use]
     pub fn clock(&self) -> Clock {
         self.settings.clock()
+    }
+
+    /// Derived wait durations from the Run's settings (ADR 0059).
+    #[must_use]
+    pub fn waits(&self) -> crate::waits::Waits {
+        self.waits
     }
 
     /// Checks every destination configured in `values` (skipping fields in

@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::daemon::DaemonToken;
@@ -32,10 +31,6 @@ use crate::known_certificates::KeyHash;
 use crate::product::Identity;
 use crate::transport::{PeerStream, connect_peer};
 use crate::wire::request_line;
-
-/// How long a peer link has to finish its handshake and send its opening
-/// message, and a Daemon that joins or asks a peer to have its answer.
-pub(super) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest message of the peer link (aligned with the protocol's
 /// [`MAX_MESSAGE_BYTES`] so Run Checkpoints cross the peer link on scale-down
@@ -89,9 +84,10 @@ pub(in crate::group) async fn ask_to_join(
     identity: &Identity,
     clock: Clock,
 ) -> Result<Admitted, CallError> {
+    let opening_timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
     let answered = tokio::select! {
         answered = exchange(asking, identity, clock) => answered?,
-        () = clock.sleep(OPENING_TIMEOUT) => {
+        () = clock.sleep(opening_timeout) => {
             return Err(unreachable(asking.lead, "it gave no answer in time"));
         }
     };
@@ -192,9 +188,10 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
         }
         Ok(answered)
     };
+    let opening_timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
     tokio::select! {
         asked = asked => asked,
-        () = clock.sleep(OPENING_TIMEOUT) => Err(unreachable(peer_address, "it gave no answer in time")),
+        () = clock.sleep(opening_timeout) => Err(unreachable(peer_address, "it gave no answer in time")),
     }
 }
 

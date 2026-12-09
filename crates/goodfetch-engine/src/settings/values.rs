@@ -154,7 +154,7 @@ impl Values {
     }
 
     /// The entries it sets and applies, in key order.
-    pub(crate) fn applied(&self) -> impl Iterator<Item = (&'static str, &Value)> + '_ {
+    pub fn applied(&self) -> impl Iterator<Item = (&'static str, &Value)> + '_ {
         self.applied.iter().map(|(key, value)| (*key, value))
     }
 

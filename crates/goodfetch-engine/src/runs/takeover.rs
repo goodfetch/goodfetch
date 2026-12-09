@@ -39,6 +39,7 @@ pub(super) struct TakeOver {
     pub(super) run_state: RunStateOptions,
     pub(super) tables: Vec<RunStateTables>,
     pub(super) clock: Clock,
+    pub(super) lock_retry_total: std::time::Duration,
     pub(super) entropy: Entropy,
     /// The Run index, as this engine opened it.
     pub(super) index: RunIndex,
@@ -210,7 +211,13 @@ impl TakeOver {
             return Ok(Taken::Forwarded(Box::new(report)));
         }
         let (owner, folder) = (&self.owner, &self.folder);
-        let retried = retried(&self.clock, &mut self.entropy, || try_lock(owner, folder)).await;
+        let retried = retried(
+            &self.clock,
+            &mut self.entropy,
+            self.lock_retry_total,
+            || try_lock(owner, folder),
+        )
+        .await;
         match retried {
             Ok(Some(lock)) => Ok(Taken::Lock(lock)),
             Ok(None) => Ok(Taken::Busy),

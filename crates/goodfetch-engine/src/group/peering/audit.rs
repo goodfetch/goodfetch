@@ -26,9 +26,6 @@ use crate::group::errors::internal;
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
 
-/// How long the live Audit log feeder waits before retrying a failed send.
-const FEED_RETRY: Duration = Duration::from_millis(250);
-
 /// Maximum number of entries sent in a single `group.audit.append` request so
 /// catch-up replays after restarts stay well below the peer-link line limit.
 const FEED_BATCH_SIZE: usize = 64;
@@ -55,6 +52,7 @@ async fn read_entries_after_with_retry(
     audit: &AuditLog,
     owner: &TaskOwner,
     clock: Clock,
+    feed_retry: Duration,
     after: u64,
 ) -> Option<Vec<AuditEntry>> {
     loop {
@@ -69,7 +67,7 @@ async fn read_entries_after_with_retry(
                 );
                 tokio::select! {
                     () = owner.token().cancelled() => return None,
-                    () = clock.sleep(FEED_RETRY) => {}
+                    () = clock.sleep(feed_retry) => {}
                 }
             }
         }
@@ -91,7 +89,14 @@ pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
     let mut acked: u64 = 0;
 
     // Drain any entries already recorded before the feeder subscribed.
-    let Some(existing) = read_entries_after_with_retry(&audit, &owner, peering.clock, 0).await
+    let Some(existing) = read_entries_after_with_retry(
+        &audit,
+        &owner,
+        peering.clock,
+        peering.waits().peer_feed_retry,
+        0,
+    )
+    .await
     else {
         return;
     };
@@ -117,8 +122,14 @@ pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
                     continue;
                 }
                 if entry.sequence > acked + 1 {
-                    let Some(entries) =
-                        read_entries_after_with_retry(&audit, &owner, peering.clock, acked).await
+                    let Some(entries) = read_entries_after_with_retry(
+                        &audit,
+                        &owner,
+                        peering.clock,
+                        peering.waits().peer_feed_retry,
+                        acked,
+                    )
+                    .await
                     else {
                         return;
                     };
@@ -131,8 +142,14 @@ pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
                 }
             }
             Err(RecvError::Lagged(_)) => {
-                let Some(entries) =
-                    read_entries_after_with_retry(&audit, &owner, peering.clock, acked).await
+                let Some(entries) = read_entries_after_with_retry(
+                    &audit,
+                    &owner,
+                    peering.clock,
+                    peering.waits().peer_feed_retry,
+                    acked,
+                )
+                .await
                 else {
                     return;
                 };
@@ -187,7 +204,7 @@ impl Peering {
                         );
                         tokio::select! {
                             () = owner.token().cancelled() => return None,
-                            () = self.clock.sleep(FEED_RETRY) => {}
+                            () = self.clock.sleep(self.waits().peer_feed_retry) => {}
                         }
                         continue;
                     }
@@ -200,7 +217,7 @@ impl Peering {
                     );
                     tokio::select! {
                         () = owner.token().cancelled() => return None,
-                        () = self.clock.sleep(FEED_RETRY) => {}
+                        () = self.clock.sleep(self.waits().peer_feed_retry) => {}
                     }
                 }
             }

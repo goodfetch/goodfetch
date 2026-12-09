@@ -75,10 +75,6 @@ impl ExceptionKind {
     }
 }
 
-/// How long a write waits for another engine's, and a lookup while SQLite
-/// answers busy, as while a crashed writer's journal is recovered.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// The tables of this version. A newer minor only adds tables and columns,
 /// each column with a default, so these statements keep working on its
 /// files.
@@ -246,6 +242,7 @@ pub struct KnownCertificates {
 struct CertificatesFile {
     path: PathBuf,
     vfs: Option<String>,
+    settings: Option<crate::settings::Settings>,
 }
 
 /// One row as SQLite gives it, before it is read.
@@ -346,11 +343,24 @@ impl KnownCertificates {
         let file = CertificatesFile {
             path: home.known_certificates(),
             vfs,
+            settings: None,
         };
         Self {
             store: Arc::new(KeptStore::of(file, "known-certificates-writer", owner)),
             mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store)
+            && let Some(file) = store.file_mut()
+        {
+            file.settings = Some(settings);
+        }
+        self
     }
 
     /// Attaches a Browser host outgoing connection so first pins and changed
@@ -710,7 +720,7 @@ impl StoreFile for CertificatesFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(self.busy_timeout()),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: Some(Schema {
@@ -762,15 +772,22 @@ impl StoreFile for CertificatesFile {
 }
 
 impl CertificatesFile {
-    /// A connection to the store opened with `access`, waiting up to
-    /// [`BUSY_TIMEOUT`] where SQLite answers busy.
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        )
+    }
+
+    /// A connection to the store opened with `access`, waiting up to the
+    /// derived busy timeout where SQLite answers busy.
     fn connect(&self, access: Access) -> Result<Connection, KnownCertificatesError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let connection = File::new(&self.path, self.vfs.as_deref())
             .connect(access)
             .map_err(|error| failed(&error))?;
         connection
-            .busy_timeout(BUSY_TIMEOUT)
+            .busy_timeout(self.busy_timeout())
             .map_err(|error| failed(&error))?;
         Ok(connection)
     }

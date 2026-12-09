@@ -9,7 +9,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -27,10 +26,6 @@ use crate::group::errors::{internal, not_lead, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::response_cache::ErasureSyncHold;
 use crate::tasks::TaskOwner;
-
-/// How often the Lead Daemon retries erasures for Group members that were
-/// temporarily unreachable during the initial broadcast.
-const ERASURE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Pending erasure awaiting acknowledgement from one unreachable Group member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,7 +423,7 @@ impl Peering {
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,
-                () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+                () = self.clock.sleep(self.waits().peer_feed_retry) => {}
             }
             if self.sync_pending_erasures_once().await.is_ok() {
                 return;
@@ -442,7 +437,7 @@ impl Peering {
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,
-                () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+                () = self.clock.sleep(self.waits().peer_feed_retry) => {}
             }
             let Ok(pending) = self.pending_erasures.try_snapshot(&self.store).await else {
                 continue;

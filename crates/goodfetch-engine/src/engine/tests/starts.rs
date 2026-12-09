@@ -695,3 +695,523 @@ fn a_replaying_run_includes_its_recording_in_its_report() {
     assert_eq!(recording["responses_used"], json!(0));
     assert_eq!(recording["written_by"], json!("goodfetch/0.1"));
 }
+
+/// Dummy Foxhound `crawl.start` handler registered on a test Foxhound engine
+/// to verify that `check_collie_recipe_operation` intercepts calls targeted at
+/// a Collie-named Recipe run before dispatch, while non-Recipe runs reach it.
+const TEST_CRAWL_START: Operation = Operation {
+    name: "crawl.start",
+    description: "Test stub for crawl.start.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+fn collie_recipe_manifest(name: &str) -> Value {
+    json!({
+        "version": "0.1",
+        "name": name,
+        "product": "collie",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    })
+}
+
+/// On a Collie-named Recipe run, a Foxhound-only operation (`crawl.start`),
+/// Plugin kind (`fetch.backend`) and Hook stage (`sample_crawled_page`) answer
+/// `not_in_product` naming the Recipe and telling the author to name Foxhound
+/// in the manifest, on both Collie and Foxhound engines; `install` is omitted
+/// behind the gateway and on Foxhound's engine (ADR 0096).
+#[rstest]
+#[case::collie_local(Product::Collie, false, true)]
+#[case::collie_gateway(Product::Collie, true, false)]
+#[case::foxhound_local(Product::Foxhound, false, false)]
+#[case::foxhound_gateway(Product::Foxhound, true, false)]
+fn collie_recipe_run_refuses_foxhound_op_plugin_and_hook_with_recipe_wording(
+    #[case] engine_product: Product,
+    #[case] behind_gateway: bool,
+    #[case] expect_install: bool,
+) {
+    let env = TestEnv::new();
+    let extra = (engine_product == Product::Foxhound).then(|| {
+        Contribution::new("test-foxhound-crawl").with_handler(Handler::new(
+            &TEST_CRAWL_START,
+            |_params: Value, _context: CallContext| async move {
+                Ok::<Value, CallError>(json!({ "ok": true }))
+            },
+        ))
+    });
+    let (crawl_refused, plugin_refused, hook_refused, after_finish) = attached_on(
+        &engine_with(engine_product, extra),
+        &env,
+        |mut client| async move {
+            let mut hi = hello(engine_product.as_str(), "0.1");
+            if behind_gateway {
+                hi["params"]["surface"] = json!("cloud");
+            }
+            client.send(&[hi]).await;
+            client.next().await;
+
+            // Start a Collie-named Recipe run.
+            let started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "recipe-run",
+                    "recipe": collie_recipe_manifest("prices"),
+                }),
+            )
+            .await;
+            assert_eq!(started["result"]["needs"], json!("collie"), "{started}");
+
+            // Foxhound-only operation targeting that live Recipe run.
+            let crawl_refused = call(
+                &mut client,
+                2,
+                "crawl.start",
+                json!({ "run_id": "recipe-run" }),
+            )
+            .await;
+
+            // Finish the Recipe run and confirm non-Recipe crawl.start works on Foxhound.
+            let finished = call(
+                &mut client,
+                3,
+                "run.finish",
+                json!({ "run_id": "recipe-run" }),
+            )
+            .await;
+            assert!(finished.get("result").is_some(), "{finished}");
+            let after_finish = call(&mut client, 4, "crawl.start", json!({})).await;
+
+            // Foxhound Plugin kind (`fetch.backend`) on a Collie-named Recipe start.
+            let plugin_refused = call(
+                &mut client,
+                5,
+                "run.start",
+                json!({
+                    "recipe": collie_recipe_manifest("prices"),
+                    "settings": { "fetch.backend": "custom" },
+                }),
+            )
+            .await;
+
+            // Foxhound Hook stage (`sample_crawled_page`) on a Collie-named Recipe start.
+            let hook_refused = call(
+                &mut client,
+                6,
+                "run.start",
+                json!({
+                    "recipe": collie_recipe_manifest("prices"),
+                    "settings": {
+                        "hooks": [{
+                            "name": "sample",
+                            "stage": "sample_crawled_page",
+                            "plugin": "sampler",
+                        }],
+                    },
+                }),
+            )
+            .await;
+
+            (crawl_refused, plugin_refused, hook_refused, after_finish)
+        },
+    );
+
+    for (label, reply, expected_requested) in [
+        ("crawl.start", &crawl_refused, "crawl.start"),
+        ("fetch.backend", &plugin_refused, "fetch.backend"),
+        ("sample_crawled_page", &hook_refused, "sample_crawled_page"),
+    ] {
+        let data = &reply["error"]["data"];
+        assert_eq!(data["code"], json!("not_in_product"), "{label}: {reply}");
+        assert_eq!(data["product"], json!("collie"), "{label}: {reply}");
+        assert_eq!(data["needs"], json!("foxhound"), "{label}: {reply}");
+        assert_eq!(
+            data["requested"],
+            json!(expected_requested),
+            "{label}: {reply}"
+        );
+        assert_eq!(data["recipe"], json!("prices"), "{label}: {reply}");
+        assert!(
+            data["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("product = \"foxhound\"")),
+            "{label}: {reply}"
+        );
+        assert_eq!(
+            data.get("install").is_some(),
+            expect_install,
+            "{label}: {reply}"
+        );
+    }
+
+    if engine_product == Product::Foxhound {
+        assert_eq!(after_finish["result"]["ok"], json!(true), "{after_finish}");
+    }
+}
+
+/// A Foxhound-named Recipe on a local Collie engine keeps ADR 0087's `fix`
+/// (with `install` and without `recipe` in details), and a non-plugin
+/// Foxhound setting (`crawl.max_requests`) on a Collie-named Recipe on a
+/// Foxhound engine keeps ADR 0083's `setting_not_applicable` (ADR 0096).
+#[test]
+fn foxhound_recipe_on_collie_keeps_adr_0087_and_crawl_setting_on_foxhound_keeps_not_applicable() {
+    let env = TestEnv::new();
+    let foxhound_manifest = json!({
+        "version": "0.1",
+        "name": "catalog-crawl",
+        "product": "foxhound",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    });
+
+    let collie_refused = attached_call(&env, "run.start", json!({ "recipe": foxhound_manifest }));
+    let data = &collie_refused["error"]["data"];
+    assert_eq!(data["code"], json!("not_in_product"), "{collie_refused}");
+    assert_eq!(
+        data["requested"],
+        json!("catalog-crawl"),
+        "{collie_refused}"
+    );
+    assert!(data.get("recipe").is_none(), "{collie_refused}");
+    assert!(data.get("install").is_some(), "{collie_refused}");
+
+    let foxhound_refused = attached_on(
+        &engine_with(Product::Foxhound, None),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("foxhound", "0.1")]).await;
+            client.next().await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "recipe": collie_recipe_manifest("prices"),
+                    "settings": { "crawl.max_requests": 10 },
+                }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        foxhound_refused["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{foxhound_refused}"
+    );
+}
+
+const TEST_DATASET_QUERY: Operation = Operation {
+    name: "dataset.query",
+    description: "Test stub for dataset.query.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+const TEST_RECORD_SEARCH: Operation = Operation {
+    name: "record.search",
+    description: "Test stub for record.search.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+fn foxhound_ops_contribution() -> Contribution {
+    Contribution::new("test-foxhound-ops")
+        .with_handler(Handler::new(
+            &TEST_CRAWL_START,
+            |_params: Value, _context: CallContext| async move {
+                Ok::<Value, CallError>(json!({ "ok": true }))
+            },
+        ))
+        .with_handler(Handler::new(
+            &TEST_DATASET_QUERY,
+            |_params: Value, _context: CallContext| async move {
+                Ok::<Value, CallError>(json!({ "rows": [] }))
+            },
+        ))
+        .with_handler(Handler::new(
+            &TEST_RECORD_SEARCH,
+            |_params: Value, _context: CallContext| async move {
+                Ok::<Value, CallError>(json!({ "hits": [] }))
+            },
+        ))
+}
+
+fn assert_recipe_not_in_product(label: &str, reply: &Value, expected_op: &str) {
+    let data = &reply["error"]["data"];
+    assert_eq!(data["code"], json!("not_in_product"), "{label}: {reply}");
+    assert_eq!(data["recipe"], json!("prices"), "{label}: {reply}");
+    assert_eq!(data["requested"], json!(expected_op), "{label}: {reply}");
+}
+
+fn start_and_pause_collie_recipe_run(env: &TestEnv, extra: Contribution) {
+    let (started, query_before_pause, search_before_pause, paused) = attached_on(
+        &engine_with(Product::Foxhound, Some(extra)),
+        env,
+        |mut client| async move {
+            client.send(&[hello("foxhound", "0.1")]).await;
+            client.next().await;
+
+            let started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "r-resume",
+                    "recipe": collie_recipe_manifest("prices"),
+                }),
+            )
+            .await;
+            let query_before_pause = call(
+                &mut client,
+                2,
+                "dataset.query",
+                json!({ "sql": "SELECT 1", "runs": ["r-resume"] }),
+            )
+            .await;
+            let search_before_pause = call(
+                &mut client,
+                3,
+                "record.search",
+                json!({ "text": "x", "runs": ["other-run", "r-resume"] }),
+            )
+            .await;
+            let paused = call(&mut client, 4, "run.pause", json!({ "run_id": "r-resume" })).await;
+            (started, query_before_pause, search_before_pause, paused)
+        },
+    );
+    assert_eq!(started["result"]["needs"], json!("collie"), "{started}");
+    assert!(paused.get("result").is_some(), "{paused}");
+    assert_recipe_not_in_product("dataset.query", &query_before_pause, "dataset.query");
+    assert_recipe_not_in_product("record.search", &search_before_pause, "record.search");
+}
+
+fn run_collie_recipe_resume_phase(env: &TestEnv, extra: Contribution) -> [Value; 7] {
+    attached_on(
+        &engine_with(Product::Foxhound, Some(extra)),
+        env,
+        |mut client| async move {
+            client.send(&[hello("foxhound", "0.1")]).await;
+            client.next().await;
+
+            let replies = [
+                call(&mut client, 1, "run.start", json!({ "run_id": "r-resume" })).await,
+                call(
+                    &mut client,
+                    2,
+                    "run.resume",
+                    json!({ "run_id": "r-resume", "settings": { "crawl.max_requests": 10 } }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    3,
+                    "run.resume",
+                    json!({ "run_id": "r-resume", "settings": { "fetch.backend": "custom" } }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    4,
+                    "run.resume",
+                    json!({ "run_id": "r-resume" }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    5,
+                    "crawl.start",
+                    json!({ "run_id": "r-resume" }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    6,
+                    "dataset.query",
+                    json!({ "sql": "SELECT 1", "runs": ["r-resume"] }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    7,
+                    "record.search",
+                    json!({ "text": "x", "runs": ["r-resume"] }),
+                )
+                .await,
+            ];
+            let _ = call(
+                &mut client,
+                8,
+                "run.finish",
+                json!({ "run_id": "r-resume" }),
+            )
+            .await;
+            replies
+        },
+    )
+}
+
+fn assert_resumed_collie_recipe_run(env: &TestEnv, extra: Contribution) {
+    let [
+        start_omit_recipe,
+        resume_crawl_setting,
+        resume_plugin_setting,
+        resumed,
+        crawl_after_resume,
+        query_after_resume,
+        search_after_resume,
+    ] = run_collie_recipe_resume_phase(env, extra);
+
+    assert_eq!(
+        start_omit_recipe["error"]["data"]["code"],
+        json!("run_conflict"),
+        "{start_omit_recipe}"
+    );
+    assert_eq!(
+        start_omit_recipe["error"]["data"]["differences"],
+        json!(["recipe"]),
+        "{start_omit_recipe}"
+    );
+    assert_eq!(
+        resume_crawl_setting["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{resume_crawl_setting}"
+    );
+    assert_eq!(
+        resume_plugin_setting["error"]["data"]["code"],
+        json!("not_in_product"),
+        "{resume_plugin_setting}"
+    );
+    assert_eq!(
+        resume_plugin_setting["error"]["data"]["recipe"],
+        json!("prices"),
+        "{resume_plugin_setting}"
+    );
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    assert_recipe_not_in_product("crawl.start", &crawl_after_resume, "crawl.start");
+    assert_recipe_not_in_product("dataset.query", &query_after_resume, "dataset.query");
+    assert_recipe_not_in_product("record.search", &search_after_resume, "record.search");
+}
+
+/// A Collie-named Recipe run persists its `(name, product)` in run state,
+/// refuses a `run.start` resume that omits `recipe`, restores Recipe identity
+/// and `collie_recipes` on `run.resume`, and refuses Foxhound settings,
+/// plugins, and multi-run operations (`dataset.query`, `record.search` via
+/// `"runs"`) with recipe-worded `not_in_product` (ADR 0096).
+#[test]
+fn collie_recipe_run_persists_across_resume_and_intercepts_runs_array_ops() {
+    let env = TestEnv::new();
+    let extra = foxhound_ops_contribution();
+
+    // Phase 1: start and pause a Collie-named Recipe run on a Foxhound engine.
+    start_and_pause_collie_recipe_run(&env, extra.clone());
+
+    // Phase 2: fresh engine instance; verify start-without-recipe conflicts,
+    // resume refuses Foxhound settings & plugins, and resumed run still
+    // intercepts crawl.start / dataset.query / record.search.
+    assert_resumed_collie_recipe_run(&env, extra);
+}
+
+/// `run.start` validates an inline `recipe` manifest's format version, name,
+/// entry path, runtime, and Product invariants before starting a Run
+/// (ADRs 0030 and 0096).
+#[test]
+fn run_start_validates_inline_recipe_manifest() {
+    let env = TestEnv::new();
+    let cases = [
+        (
+            "bad_name",
+            json!({ "version": "0.1", "name": "../../bad\n", "product": "collie", "entry": { "steps": "s.json" } }),
+            "recipe_invalid",
+            Some("name"),
+        ),
+        (
+            "collie_crawl",
+            json!({ "version": "0.1", "name": "prices", "product": "collie", "entry": { "crawl": "shop.crawl.json" } }),
+            "recipe_invalid",
+            Some("entry.crawl"),
+        ),
+        (
+            "traversal",
+            json!({ "version": "0.1", "name": "prices", "product": "collie", "entry": { "steps": "../../../etc/passwd" } }),
+            "recipe_invalid",
+            Some("entry.steps"),
+        ),
+        (
+            "missing_runtime",
+            json!({ "version": "0.1", "name": "prices", "product": "collie", "entry": { "program": "index.js" } }),
+            "recipe_invalid",
+            Some("runtime"),
+        ),
+        (
+            "future_version",
+            json!({ "version": "99.0", "name": "prices", "product": "collie", "entry": { "steps": "s.json" } }),
+            "format_version_unsupported",
+            None,
+        ),
+    ];
+    let recipes: Vec<Value> = cases
+        .iter()
+        .map(|(_, recipe, _, _)| recipe.clone())
+        .collect();
+    let replies = attached_on(
+        &engine_with(Product::Foxhound, None),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("foxhound", "0.1")]).await;
+            client.next().await;
+            let mut replies = Vec::with_capacity(recipes.len());
+            for (index, recipe) in recipes.into_iter().enumerate() {
+                let id = i64::try_from(index + 1).unwrap();
+                replies.push(call(&mut client, id, "run.start", json!({ "recipe": recipe })).await);
+            }
+            replies
+        },
+    );
+
+    for ((label, _, expected_code, expected_field), reply) in cases.iter().zip(&replies) {
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!(expected_code),
+            "{label}: {reply}"
+        );
+        if let Some(field) = expected_field {
+            assert_eq!(
+                reply["error"]["data"]["field"],
+                json!(field),
+                "{label}: {reply}"
+            );
+        }
+    }
+}

@@ -64,11 +64,14 @@ pub async fn of_run(
     }
     if !admission.shares(settings) {
         // A Politeness of its own that its other code opened, for its
-        // robots.txt copy, is served by an actor instead.
+        // robots.txt copy, is served by an actor instead. Retain a lazy handle
+        // so a mid-run tightened `politeness.domain.*` cap can activate pacing.
         if let Some(own) = politeness.held_by_admission().await {
             politeness.serve(own)?;
         }
-        return Ok(Some(admission));
+        return Ok(Some(
+            admission.with_deferred_politeness(politeness.clone(), clock),
+        ));
     }
     // The one Politeness the Run shares, its proxies' limits included.
     let (shared, holder) = politeness.open(settings).await?;

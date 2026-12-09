@@ -37,12 +37,6 @@ use tokio::time::Instant;
 
 use crate::transition::{InvalidTransition, Refusal};
 
-/// Initial restart backoff after the first crash (ADR 0033).
-pub const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
-
-/// Maximum restart backoff cap (ADR 0033): 1 s doubling to 30 s.
-pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
-
 /// Sliding window for counting crashes toward quarantine (ADR 0033): 10 minutes.
 pub const QUARANTINE_WINDOW: Duration = Duration::from_mins(10);
 
@@ -81,29 +75,59 @@ impl CrashDecision {
 
 /// Pure crash backoff and 10-minute quarantine tracker for one Plugin
 /// instance (ADR 0033, issue 837).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CrashTracker {
     recent: VecDeque<Instant>,
     total_crashes: u32,
+    backoff_initial: Duration,
+    backoff_max: Duration,
+}
+
+impl Default for CrashTracker {
+    fn default() -> Self {
+        let waits = crate::waits::Waits::catalog_defaults();
+        Self::with_backoff(waits.plugin_backoff_initial, waits.plugin_backoff_max)
+    }
 }
 
 impl CrashTracker {
-    /// Starts with no crashes recorded.
+    /// Starts with no crashes recorded and catalog-default backoff bounds.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Computes the restart backoff for the `crash_number`-th crash (1-based):
-    /// 1 s, 2 s, 4 s, 8 s, 16 s, 30 s, 30 s, …
+    /// Starts with no crashes recorded and backoff bounds derived from
+    /// `timeout.plugin` (ADR 0059).
+    #[must_use]
+    pub fn with_backoff(backoff_initial: Duration, backoff_max: Duration) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            total_crashes: 0,
+            backoff_initial,
+            backoff_max,
+        }
+    }
+
+    /// Computes the restart backoff for the `crash_number`-th crash (1-based)
+    /// at the catalog's default `timeout.plugin`: 1 s, 2 s, 4 s, 8 s, 16 s,
+    /// 30 s, 30 s, …
     #[must_use]
     pub fn backoff(crash_number: u32) -> Duration {
+        let waits = crate::waits::Waits::catalog_defaults();
+        Self::backoff_with(
+            waits.plugin_backoff_initial,
+            waits.plugin_backoff_max,
+            crash_number,
+        )
+    }
+
+    /// Computes the restart backoff for `crash_number` (1-based) starting at
+    /// `initial` and doubling up to `max`.
+    #[must_use]
+    pub fn backoff_with(initial: Duration, max: Duration, crash_number: u32) -> Duration {
         let shift = crash_number.saturating_sub(1).min(5);
-        let secs = BACKOFF_INITIAL
-            .as_secs()
-            .saturating_mul(1_u64 << shift)
-            .min(BACKOFF_MAX.as_secs());
-        Duration::from_secs(secs)
+        initial.saturating_mul(1_u32 << shift).min(max)
     }
 
     /// Records a crash at `now`, prunes crashes older than
@@ -120,7 +144,11 @@ impl CrashTracker {
             }
         } else {
             CrashDecision::Restart {
-                wait: Self::backoff(self.total_crashes),
+                wait: Self::backoff_with(
+                    self.backoff_initial,
+                    self.backoff_max,
+                    self.total_crashes,
+                ),
             }
         }
     }

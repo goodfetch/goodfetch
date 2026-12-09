@@ -65,9 +65,9 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, Reach, SettingScope};
 use goodfetch_protocol::connection::{
-    CANCEL, CancelParams, Form, HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, PERSON_REQUIRED,
-    PanicEnded, PersonRequiredDetails, PrivateEndpoint, Surface, TIMEOUT_HELLO, TOO_MANY_CALLS,
-    TooManyCallsDetails,
+    CANCEL, CancelParams, Form, HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT,
+    PERSON_REQUIRED, PanicEnded, PersonRequiredDetails, PrivateEndpoint, Surface, TIMEOUT_HELLO,
+    TOO_MANY_CALLS, TooManyCallsDetails,
 };
 use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
@@ -156,10 +156,6 @@ pub(super) const MAX_IN_FLIGHT: usize = 256;
 
 /// How many lines wait for the writer before their senders wait.
 const OUTGOING_LINES: usize = 64;
-
-/// How long a Connection the engine closed still reads what its Client
-/// sends, waiting for the Client to close too.
-const LINGER: Duration = Duration::from_secs(2);
 
 /// What a dispatch record names a method no catalog holds.
 const UNKNOWN_METHOD: &str = "(unknown)";
@@ -572,6 +568,7 @@ async fn watch(
         masks,
         clock: engine.clock(),
         admission: live_view::Admission::of(machine.resolved().ok()),
+        linger: machine.waits().connection_linger,
         deadline: opening.deadline,
         max_open_size: opening.max_size,
         group_router: engine.group_router(),
@@ -802,6 +799,7 @@ async fn serve_carried(
             () = stop_logging.cancelled() => {}
         }
     });
+    let settings = engine.settings().clone();
     let runs = runs.for_client(client.clone());
     let (connection, state) = open_context(
         &dispatch, client, runs, events, engine, daemon, &access, log,
@@ -846,7 +844,8 @@ async fn serve_carried(
         metrics.panicked(PanicEnded::Connection);
     }
     if !ended && !panicked {
-        linger(&mut reading, clock).await;
+        let linger_for = settings.waits().await.connection_linger;
+        linger(&mut reading, clock, linger_for).await;
     }
     authenticated
 }
@@ -972,7 +971,7 @@ impl crate::response_cache::remote::RemoteCacheTransport for ClientCacheTranspor
 /// # Cancel safety
 ///
 /// Dropping the future closes the Connection at once.
-async fn linger(reading: &mut Reading, clock: Clock) {
+async fn linger(reading: &mut Reading, clock: Clock, linger_for: Duration) {
     let drained = async {
         let mut dropped = Vec::new();
         while reading.read(&mut dropped).await {
@@ -981,7 +980,7 @@ async fn linger(reading: &mut Reading, clock: Clock) {
     };
     tokio::select! {
         () = drained => {}
-        () = clock.sleep(LINGER) => {}
+        () = clock.sleep(linger_for) => {}
     }
 }
 
@@ -1837,6 +1836,30 @@ impl Session<'_> {
         Flow::Close
     }
 
+    /// Refuses any Foxhound-only operation targeted at a live Run whose
+    /// Recipe manifest names Collie (ADR 0096), on both Collie and Foxhound
+    /// engines. Zero work when no Collie-named Recipe Run is live.
+    async fn check_collie_recipe_operation(
+        &self,
+        method: &str,
+        params: Option<&str>,
+    ) -> Option<CallError> {
+        let behind_gateway = self
+            .connection
+            .behind_gateway
+            .get()
+            .copied()
+            .unwrap_or(false);
+        check_collie_recipe_operation_params(
+            &self.connection.runs,
+            &self.dispatch.identity,
+            behind_gateway,
+            method,
+            params,
+        )
+        .await
+    }
+
     async fn request(&mut self, mut id: RequestId, call: &Call) -> Flow {
         let method = call.method();
         let refusal = if method == CANCEL {
@@ -1850,6 +1873,11 @@ impl Session<'_> {
                 format!("a call with the id {id:?} is already in flight"),
             ))
         } else if let Some(error) = self.check_setup_gate(method).await {
+            Some(error)
+        } else if let Some(error) = self
+            .check_collie_recipe_operation(method, call.params())
+            .await
+        {
             Some(error)
         } else if let Some(handler) = self.dispatch.handlers.get(method) {
             if self.single_request && handler.streams() {
@@ -2464,6 +2492,18 @@ impl LocalDispatcher for RpcLocalDispatcher {
         let events = self.events.clone();
         let engine = self.engine.clone();
         Box::pin(async move {
+            if let Some(error) = check_collie_recipe_operation_params(
+                &runs,
+                &dispatch.identity,
+                call.behind_gateway,
+                call.method.as_str(),
+                call.params_raw.as_deref(),
+            )
+            .await
+            {
+                record(call.method.as_str(), Some(error.code()));
+                return failure_line(Some(call.id), &error, call.form);
+            }
             let Some(handler) = dispatch.handlers.get(call.method.as_str()).cloned() else {
                 let error = CallError::protocol(
                     ProtocolFailure::MethodNotFound,
@@ -2599,6 +2639,57 @@ fn has_partitions_param(params: Option<&str>) -> bool {
     de.deserialize_map(PartitionsVisitor).unwrap_or(false)
 }
 
+/// Refuses a Foxhound-only `method` whose raw JSON `params` targets any live
+/// Run whose Recipe manifest names Collie (ADR 0096). Zero work when no
+/// Collie-named Recipe Run is live or `method` is not Foxhound-only.
+async fn check_collie_recipe_operation_params(
+    runs: &Runs,
+    identity: &Identity,
+    behind_gateway: bool,
+    method: &str,
+    params: Option<&str>,
+) -> Option<CallError> {
+    if !runs.has_collie_recipe_runs() || !foxhound_names::OPERATIONS.contains(&method) {
+        return None;
+    }
+    let run_ids = extract_run_ids_fast(params);
+    collie_recipe_operation_error(runs, identity, behind_gateway, method, &run_ids).await
+}
+
+/// Refuses a Foxhound-only `method` targeting any live Run in `run_ids` whose
+/// Recipe manifest names Collie (ADR 0096).
+async fn collie_recipe_operation_error(
+    runs: &Runs,
+    identity: &Identity,
+    behind_gateway: bool,
+    method: &str,
+    run_ids: &[RunId],
+) -> Option<CallError> {
+    if !runs.has_collie_recipe_runs() || !foxhound_names::OPERATIONS.contains(&method) {
+        return None;
+    }
+    for run_id in run_ids {
+        let Ok(run) = runs.live(run_id.clone()).await else {
+            continue;
+        };
+        let Some(recipe) = run.identity.recipe() else {
+            continue;
+        };
+        if recipe.product.contains(Product::Foxhound) {
+            continue;
+        }
+        let (message, details) = identity.not_in_product_for_recipe(
+            &recipe.name,
+            recipe.product,
+            method,
+            Product::Foxhound,
+            behind_gateway,
+        );
+        return Some(CallError::new(&NOT_IN_PRODUCT, message, &details));
+    }
+    None
+}
+
 /// Zero-copy top-level scan of raw JSON `params` for `"run_id"` without
 /// allocating a `serde_json::Value` tree or counting `MessageDecodes` (E1).
 fn extract_run_id_fast(params: Option<&str>) -> Option<RunId> {
@@ -2630,6 +2721,76 @@ fn extract_run_id_fast(params: Option<&str>) -> Option<RunId> {
     let mut de = serde_json::Deserializer::from_str(text);
     let raw = de.deserialize_map(RunIdVisitor).ok()??;
     RunId::parse(&raw).ok()
+}
+
+/// Zero-copy top-level scan of raw JSON `params` for `"run_id"` and `"runs"`
+/// entries (used by `dataset.query` and `record.search`) without allocating a
+/// `serde_json::Value` tree or counting `MessageDecodes` (E1).
+fn extract_run_ids_fast(params: Option<&str>) -> Vec<RunId> {
+    use serde::Deserializer as _;
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct RunsSeqVisitor<'a>(&'a mut Vec<RunId>);
+    impl<'de> Visitor<'de> for RunsSeqVisitor<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of run IDs")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(item) = seq.next_element::<Option<String>>()? {
+                if let Some(raw) = item
+                    && let Ok(run_id) = RunId::parse(&raw)
+                {
+                    self.0.push(run_id);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct RunsField<'a>(&'a mut Vec<RunId>);
+    impl<'de> serde::de::DeserializeSeed<'de> for RunsField<'_> {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+            de.deserialize_seq(RunsSeqVisitor(self.0))
+        }
+    }
+
+    struct RunIdsVisitor;
+    impl<'de> Visitor<'de> for RunIdsVisitor {
+        type Value = Vec<RunId>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = Vec::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == "run_id" {
+                    if let Ok(Some(raw)) = map.next_value::<Option<String>>()
+                        && let Ok(run_id) = RunId::parse(&raw)
+                    {
+                        found.push(run_id);
+                    }
+                } else if key == "runs" {
+                    let _ = map.next_value_seed(RunsField(&mut found));
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    let Some(text) = params else {
+        return Vec::new();
+    };
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.deserialize_map(RunIdsVisitor).unwrap_or_default()
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -3317,6 +3478,27 @@ async fn serve_http_records_inner(
             Err(answer) => return answer,
         };
 
+    if let Some(error) = collie_recipe_operation_error(
+        &context.runs,
+        &context.dispatch.identity,
+        accepted.behind_gateway,
+        operation,
+        std::slice::from_ref(&request.run_id),
+    )
+    .await
+    {
+        record(operation, Some(error.code()));
+        return HttpAnswer {
+            status: HttpStatus::BadRequest,
+            body: Some(http_error_bytes(
+                &error,
+                form,
+                &context.dispatch.masks,
+                context.dispatch.work(),
+            )),
+        };
+    }
+
     let connection = http_connection_context(&context, &accepted, form).await;
     let _opened_client = context.daemon.opened(accepted.surface, accepted.holding);
 
@@ -3642,13 +3824,14 @@ mod tests {
         HandlerRequest, Operation, OperationClass, OperationKind, Product, Reach, Stability,
         schema_of,
     };
-    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::connection::{Form, ProductVersion, Surface};
+    use goodfetch_protocol::jsonrpc::RequestId;
     use goodfetch_test_support::TestEnv;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::sync::{mpsc, oneshot};
 
-    use super::{Access, Dispatch, Line, Session, open_context};
+    use super::{Access, Dispatch, ForwardedCall, Line, Session, local_dispatcher, open_context};
     use crate::client::{Client, ClientRequestError};
     use crate::clock::Clock;
     use crate::composition::{CallContext, Composition, Contribution, Handler};
@@ -3937,6 +4120,164 @@ mod tests {
         assert!(
             outgoing_closed_after_session_drop,
             "outgoing must be closed once Session finishes dropping"
+        );
+    }
+
+    static FORWARDED_CRAWL_START: Operation = Operation {
+        name: "crawl.start",
+        description: "test stub for crawl.start",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    static FORWARDED_DATASET_QUERY: Operation = Operation {
+        name: "dataset.query",
+        description: "test stub for dataset.query",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    /// A Daemon-group forwarded call arriving at `RpcLocalDispatcher::dispatch`
+    /// on a Foxhound Group member that owns a live Collie-named Recipe Run must
+    /// enforce `check_collie_recipe_operation` for both `"run_id"` and `"runs"`
+    /// params, refusing Foxhound-only operations with recipe-worded
+    fn forwarded_test_dispatch(identity: Identity) -> Arc<Dispatch> {
+        let composition = Composition::default().with(crate::contribution()).with(
+            Contribution::new("test-foxhound-fwd")
+                .with_handler(Handler::new(
+                    &FORWARDED_CRAWL_START,
+                    |_: Value, _: CallContext| async move { Ok(json!({ "ok": true })) },
+                ))
+                .with_handler(Handler::new(
+                    &FORWARDED_DATASET_QUERY,
+                    |_: Value, _: CallContext| async move { Ok(json!({ "rows": [] })) },
+                )),
+        );
+        Arc::new(Dispatch {
+            identity: Arc::new(identity),
+            handlers: composition.handlers().unwrap(),
+            drivers: Arc::new(BTreeMap::new()),
+            log_events: None,
+            masks: Masks::new(),
+            metrics: Metrics::default(),
+            runs_of_calls: Arc::from([]),
+            watched_sessions: Arc::from([]),
+            attempt_stagings: Arc::from([]),
+            http_records_operation: None,
+        })
+    }
+
+    fn forwarded_call(id: i64, method: &str, params_raw: &str) -> ForwardedCall {
+        ForwardedCall {
+            id: RequestId::Number(id),
+            method: method.to_owned(),
+            params_raw: Some(params_raw.to_owned()),
+            surface: Surface::Cli,
+            form: Form::Cli,
+            behind_gateway: false,
+            answers_as_a_person: true,
+        }
+    }
+
+    /// `not_in_product` while still allowing non-recipe Runs (ADR 0096).
+    #[test]
+    fn forwarded_call_refuses_foxhound_operation_on_collie_recipe_run() {
+        let env = TestEnv::new();
+        let (crawl_reply, query_reply, normal_reply) =
+            goodfetch_test_support::runtime().block_on(async {
+                let identity = Identity {
+                    product: Product::Foxhound,
+                    product_version: ProductVersion::parse("0.1.0").unwrap(),
+                    channel: Channel::CratesIo,
+                };
+                let SessionParts {
+                    client: _,
+                    runs,
+                    events,
+                    engine_ctx,
+                    engine_owner,
+                    mut lines,
+                    mut writer,
+                } = start_session_parts(&env, &identity).await;
+
+                for request in [
+                    json!({
+                        "jsonrpc": "2.0", "id": 10, "method": "run.start",
+                        "params": {
+                            "run_id": "r-collie-fwd",
+                            "recipe": {
+                                "version": "0.1", "name": "prices", "product": "collie",
+                                "entry": { "program": "index.js" },
+                                "runtime": { "language": "node", "version": "24" },
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 11, "method": "run.start", "params": { "run_id": "r-normal-fwd" } }),
+                ] {
+                    writer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                    let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert!(reply.get("result").is_some(), "expected ok start: {reply}");
+                }
+
+                let dispatcher = local_dispatcher(forwarded_test_dispatch(identity), runs, events, engine_ctx);
+                let crawl_bytes = dispatcher.dispatch(forwarded_call(100, "crawl.start", r#"{"run_id":"r-collie-fwd"}"#)).await;
+                let query_bytes = dispatcher.dispatch(forwarded_call(101, "dataset.query", r#"{"sql":"SELECT 1","runs":["r-collie-fwd"]}"#)).await;
+                let normal_bytes = dispatcher.dispatch(forwarded_call(102, "crawl.start", r#"{"run_id":"r-normal-fwd"}"#)).await;
+
+                for (id, run_id) in [(12, "r-collie-fwd"), (13, "r-normal-fwd")] {
+                    let finish = json!({ "jsonrpc": "2.0", "id": id, "method": "run.finish", "params": { "run_id": run_id } });
+                    writer.write_all(format!("{finish}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                    let _ = lines.next_line().await.unwrap();
+                }
+
+                drop(dispatcher);
+                drop(lines);
+                drop(writer);
+                engine_owner.wait().await;
+                (
+                    serde_json::from_slice::<Value>(&crawl_bytes).unwrap(),
+                    serde_json::from_slice::<Value>(&query_bytes).unwrap(),
+                    serde_json::from_slice::<Value>(&normal_bytes).unwrap(),
+                )
+            });
+
+        for (label, reply, expected_op) in [
+            ("crawl.start", &crawl_reply, "crawl.start"),
+            ("dataset.query", &query_reply, "dataset.query"),
+        ] {
+            let data = &reply["error"]["data"];
+            assert_eq!(data["code"], json!("not_in_product"), "{label}: {reply}");
+            assert_eq!(data["product"], json!("collie"), "{label}: {reply}");
+            assert_eq!(data["needs"], json!("foxhound"), "{label}: {reply}");
+            assert_eq!(data["recipe"], json!("prices"), "{label}: {reply}");
+            assert_eq!(data["requested"], json!(expected_op), "{label}: {reply}");
+        }
+        assert_eq!(
+            normal_reply["result"],
+            json!({ "ok": true }),
+            "non-recipe run must not be refused: {normal_reply}"
         );
     }
 }

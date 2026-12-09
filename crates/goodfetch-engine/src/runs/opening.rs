@@ -176,6 +176,7 @@ pub(super) struct DiskParts {
     pub(super) folder: PathBuf,
     pub(super) owner: Arc<TaskOwner>,
     pub(super) clock: Clock,
+    pub(super) lock_retry_total: std::time::Duration,
     pub(super) vfs: Option<String>,
     pub(super) install: Option<Arc<InstallDatabase>>,
     pub(super) index: RunIndex,
@@ -190,6 +191,8 @@ pub(super) struct Disk {
     owner: Arc<TaskOwner>,
     /// What its retries wait on.
     clock: Clock,
+    /// Total backoff budget for writer-lock retries (ADR 0059).
+    lock_retry_total: std::time::Duration,
     /// The VFS run files open through.
     vfs: Option<String>,
     /// The install database, in the per-install layout.
@@ -209,6 +212,7 @@ impl Disk {
             folder: parts.folder,
             owner: parts.owner,
             clock: parts.clock,
+            lock_retry_total: parts.lock_retry_total,
             vfs: parts.vfs,
             install: parts.install,
             index: parts.index,
@@ -366,6 +370,7 @@ impl Disk {
             owner: &self.owner,
             clock: &self.clock,
             entropy,
+            lock_retry_total: self.lock_retry_total,
         };
         let discarded = discard::discard_unclean(
             discarding,
@@ -464,7 +469,12 @@ impl Disk {
         let taken = match try_lock(owner, folder).await {
             Ok(Some(lock)) => Ok(Some(lock)),
             // Only a retry draws from the `Entropy`.
-            Ok(None) => retried(&self.clock, entropy, || try_lock(owner, folder)).await,
+            Ok(None) => {
+                retried(&self.clock, entropy, self.lock_retry_total, || {
+                    try_lock(owner, folder)
+                })
+                .await
+            }
             Err(error) => Err(error),
         };
         match taken {

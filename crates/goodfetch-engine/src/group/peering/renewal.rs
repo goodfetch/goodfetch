@@ -30,9 +30,6 @@ use crate::group::store::Certified;
 use crate::group::{GroupMemberKey, GroupMemberName, accepting, failure_line, result_line, store};
 use crate::tasks::TaskOwner;
 
-/// The least time between two tries at renewing a certificate.
-const RETRY_AT_LEAST: Duration = Duration::from_secs(1);
-
 /// Keeps the certificate of the Group member `peering` serves renewed,
 /// until `owner` stops or the Daemon is in no group.
 ///
@@ -124,7 +121,7 @@ impl Peering {
             Ok(None) => return None,
             Err(error) => {
                 tracing::warn!(%error, "the group store cannot be read; the certificate's renewal waits");
-                return Some(RETRY_AT_LEAST);
+                return Some(self.waits().peer_renewal_retry_min);
             }
         };
         let now = self.clock.wall();
@@ -143,7 +140,7 @@ impl Peering {
             );
             return None;
         };
-        let retry = (left / 10).max(RETRY_AT_LEAST);
+        let retry = (left / 10).max(self.waits().peer_renewal_retry_min);
         match self.renewed(kept, now).await {
             Ok(renewed) => {
                 tracing::info!(

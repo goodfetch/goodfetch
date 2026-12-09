@@ -883,7 +883,7 @@ impl Engine {
                 Arc::new(owner.part("engine's stores")),
                 part_stopped_with(owner, "engine's store connections"),
             ),
-            (self.metrics.counted_work().clone(), &governor),
+            (self.metrics.counted_work().clone(), &governor, &settings),
             &self.user_stores,
         );
         let needs_you =
@@ -1652,7 +1652,8 @@ async fn accept_private_connections(
     events: Events,
     context: EngineContext,
 ) {
-    let mut accepts = daemon::Accepts::new(listener, context.clock());
+    let mut accepts =
+        daemon::Accepts::new(listener, context.clock()).with_settings(context.settings().clone());
     loop {
         let connection = tokio::select! {
             () = owner.token().cancelled() => return,

@@ -62,7 +62,8 @@ fn a_retry_waits_by_its_attempt_and_jitter(
     #[case] jitter: u64,
     #[case] wait: Duration,
 ) {
-    assert_eq!(backoff(attempt, jitter), wait);
+    let total = crate::waits::Waits::catalog_defaults().run_lock_retry_total;
+    assert_eq!(backoff(attempt, jitter, total), wait);
 }
 
 proptest! {
@@ -72,9 +73,10 @@ proptest! {
     /// Covers: story:3-46
     #[test]
     fn the_retries_wait_about_a_second_in_all(jitters in prop::array::uniform5(any::<u64>())) {
+        let budget = crate::waits::Waits::catalog_defaults().run_lock_retry_total;
         let total: Duration = (1..=RETRIES)
             .zip(jitters)
-            .map(|(attempt, jitter)| backoff(attempt, jitter))
+            .map(|(attempt, jitter)| backoff(attempt, jitter, budget))
             .sum();
 
         prop_assert!(
@@ -92,6 +94,7 @@ proptest! {
         before in any::<u64>(),
         after in any::<u64>(),
     ) {
-        prop_assert!(backoff(attempt + 1, after) > backoff(attempt, before));
+        let budget = crate::waits::Waits::catalog_defaults().run_lock_retry_total;
+        prop_assert!(backoff(attempt + 1, after, budget) > backoff(attempt, before, budget));
     }
 }

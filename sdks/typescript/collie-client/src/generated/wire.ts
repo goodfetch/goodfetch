@@ -88,6 +88,7 @@ export type CollieWireType =
   | "EveryTrigger"
   | "ExplainedSetting"
   | "ExportedAuditEntry"
+  | "Exposure"
   | "ExtractHandlerFailedDetails"
   | "FieldTransform"
   | "FileWriteFailedDetails"
@@ -242,6 +243,7 @@ export type CollieWireType =
   | "ProtocolVersionUnsupportedDetails"
   | "ProxyAcquireParams"
   | "ReachedLimit"
+  | "RecipeManifest"
   | "RecipeStartParams"
   | "RecordProvenance"
   | "RecordRead"
@@ -451,6 +453,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "EveryTrigger": f(["anchor", "time"]),
     "ExplainedSetting": f("fixed_for_run", "locked_by", "user_settable", "yields_to"),
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
+    "Exposure": f("one_of"),
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
     "FieldTransform": f("time_zone"),
     "FileWriteFailedDetails": f("os_code"),
@@ -605,6 +608,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ProtocolVersionUnsupportedDetails": f("client_protocol_version", "engine_protocol_version"),
     "ProxyAcquireParams": f("session_id"),
     "ReachedLimit": f(["period", t("Period")], ["resets_at", "time"], "usage_kind"),
+    "RecipeManifest": f(["expose", v(t("Exposure"))]),
     "RecipeStartParams": f("group_member", ["limits", i(t("RunLimit"))], "recording_bytes", "run_id"),
     "RecordProvenance": f(["certificate_exception", t("CertificateExceptionMark")], "clean_up_rules", ["origin", t("ResponseOrigin")], ["payment", t("PaymentMark")], "request_id", "robots_txt", ["tier", t("TierProvenance")], "unread_fields", ["value_transforms", i(t("TransformProvenance"))]),
     "RecordRead": f(["record", t("DatasetRecord")]),
@@ -648,7 +652,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunReport": f("cache_mode", ["checkpoint", t("Checkpoint")], ["clean_up_rules", t("CleanUpRulesReport")], ["completeness_reasons", i(t("AxisReason"))], ["ended_at", "time"], ["nothing_done", t("NothingDone")], ["plan", t("PlanReport")], ["plugins", i(t("PluginRun"))], "policy_version", ["recording", t("RecordingReport")], ["redone", t("RedoneReport")], "run_id", ["settings", i(t("ExplainedSetting"))], ["started_at", "time"], ["stop_reason", t("StopReason")], ["uncertain_effects", i(t("UncertainEffect"))], ["usage", t("RunUsage")], ["verdict_reasons", i(t("AxisReason"))]),
     "RunResumeParams": f("group_member", "run_id"),
     "RunSetProgressMessageParams": f("run_id"),
-    "RunStartParams": f("accept_plugin_change", "group_member", ["limits", i(t("RunLimit"))], "recording_bytes", "run_id"),
+    "RunStartParams": f("accept_plugin_change", "group_member", ["limits", i(t("RunLimit"))], ["recipe", t("RecipeManifest")], "recording_bytes", "run_id"),
     "RunStarted": f("run_id", "started_as"),
     "RunStartedAs": f("started_as"),
     "RunStatePosition": f("journal_position", "run_epoch"),

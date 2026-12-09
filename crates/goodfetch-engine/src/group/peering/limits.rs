@@ -41,8 +41,8 @@ use crate::endpoint::same_token;
 use crate::group::errors::{internal, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::ledger::{
-    DEFAULT_REDIRECT_HEARTBEAT_TTL_MS, Ledger, LedgerError, PeerLedgerClient, Refusal, StoredLimit,
-    ThresholdCrossing, from_wire_holder, from_wire_limit, from_wire_sizing, to_wire_limit,
+    Ledger, LedgerError, PeerLedgerClient, Refusal, StoredLimit, ThresholdCrossing,
+    from_wire_holder, from_wire_limit, from_wire_sizing, to_wire_limit,
 };
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
@@ -60,9 +60,6 @@ const MAX_REDIRECT_CONNECTIONS: usize = 64;
 
 /// Maximum bytes read for a single local redirect request line (1 MiB).
 const MAX_REDIRECT_REQUEST_BYTES: u64 = 1024 * 1024;
-
-/// Maximum time a local redirect client has to send its request line.
-const REDIRECT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// File name inside the per-major folder holding the `0600` bearer token for
 /// this Group member's local redirect endpoint.
@@ -322,8 +319,12 @@ impl Peering {
         {
             return Ok(None);
         }
-        let store = AccountsStore::of(home, &self.identity.product_version)
-            .map_err(|error| internal(&error))?;
+        let store = AccountsStore::of_with_timeout(
+            home,
+            &self.identity.product_version,
+            self.waits().store_busy,
+        )
+        .map_err(|error| internal(&error))?;
         store
             .named_token(NamedTokenLookup::Sha256(token_sha256))
             .map_err(|error| internal(&error))
@@ -758,6 +759,8 @@ impl Peering {
             return None;
         }
         let now = self.clock.timestamp();
+        let heartbeat_ttl_ms =
+            u64::try_from(self.waits().peer_redirect_heartbeat_ttl.as_millis()).unwrap_or(u64::MAX);
         let row = GroupRedirectRow {
             format_version: GROUP_REDIRECT_FORMAT_VERSION,
             product: self.identity.product,
@@ -766,7 +769,7 @@ impl Peering {
             endpoint,
             token_file: token_path.to_string_lossy().into_owned(),
             heartbeat_at: now.to_string(),
-            heartbeat_ttl_ms: DEFAULT_REDIRECT_HEARTBEAT_TTL_MS,
+            heartbeat_ttl_ms,
         };
         let write_row = row.clone();
         let written = self
@@ -844,7 +847,8 @@ async fn renew_redirect_heartbeat(peering: Arc<Peering>, row: GroupRedirectRow, 
 
 impl Peering {
     async fn run_redirect_heartbeat(self: Arc<Self>, mut row: GroupRedirectRow, owner: TaskOwner) {
-        let interval = Duration::from_millis((row.heartbeat_ttl_ms / 3).max(250));
+        let min_interval = self.waits().peer_redirect_heartbeat_min;
+        let interval = Duration::from_millis(row.heartbeat_ttl_ms / 3).max(min_interval);
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,
@@ -872,12 +876,13 @@ impl Peering {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half.take(MAX_REDIRECT_REQUEST_BYTES + 1));
         let mut line = String::new();
+        let read_timeout = self.waits().peer_redirect_timeout;
         let read = tokio::select! {
             res = reader.read_line(&mut line) => match res {
                 Ok(n) => n,
                 Err(_) => return,
             },
-            () = self.clock.sleep(REDIRECT_READ_TIMEOUT) => return,
+            () = self.clock.sleep(read_timeout) => return,
         };
         if read == 0 || line.len() as u64 > MAX_REDIRECT_REQUEST_BYTES {
             return;

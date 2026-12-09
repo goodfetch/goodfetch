@@ -44,7 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use super::limits::lead_unreachable_error;
-use super::wire::{Lines, OPENING_TIMEOUT, connect_peer_tls, write};
+use super::wire::{Lines, connect_peer_tls, write};
 use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
 use crate::call_error::CallError;
 use crate::engine_context::{
@@ -72,9 +72,6 @@ const LIVE_VIEW_TOKEN_TTL: Duration = Duration::from_secs(60);
 
 /// Channel capacity for forwarded event batches and Live view relay lines.
 const RELAY_CAPACITY: usize = 64;
-
-/// How often the headroom pusher re-checks settings / retries after a failure.
-const HEADROOM_RETRY: Duration = Duration::from_millis(250);
 
 /// Cached Run and Session ownership routes held in memory by each Group member
 /// (ADR 0055). Invalidated and refreshed from the Lead Daemon when a former
@@ -362,7 +359,7 @@ impl Peering {
                             );
                             tokio::select! {
                                 () = owner.token().cancelled() => return,
-                                () = self.clock.sleep(HEADROOM_RETRY) => continue,
+                                () = self.clock.sleep(self.waits().peer_feed_retry) => continue,
                             }
                         }
                     }
@@ -1385,9 +1382,10 @@ impl Peering {
             ));
         }
         let mut lines = Lines::new();
+        let opening_timeout = self.waits().peer_opening_timeout;
         let first = tokio::select! {
             first = lines.next(&mut stream) => first,
-            () = self.clock.sleep(OPENING_TIMEOUT) => None,
+            () = self.clock.sleep(opening_timeout) => None,
         };
         let Some(Frame::Line(reply)) = first else {
             return Err(internal(
@@ -1684,9 +1682,10 @@ impl Peering {
             return Err(internal(&"peer link closed before Live view relay opened"));
         }
         let mut lines = Lines::new();
+        let opening_timeout = self.waits().peer_opening_timeout;
         let first = tokio::select! {
             first = lines.next(&mut stream) => first,
-            () = self.clock.sleep(OPENING_TIMEOUT) => None,
+            () = self.clock.sleep(opening_timeout) => None,
         };
         let Some(Frame::Line(reply)) = first else {
             return Err(internal(

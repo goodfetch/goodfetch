@@ -6,7 +6,6 @@
 //! `group lead --confirm`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::group::{
     HELLO, LEAD_EPOCH_STALE, LeadEpoch, PEER_PROTOCOL_VERSION, PeerHelloParams, PeerHelloResult,
@@ -15,9 +14,6 @@ use goodfetch_protocol::group::{
 use super::{Peering, ask_peer};
 use crate::group::{ExchangeOutcome, store};
 use crate::tasks::TaskOwner;
-
-/// How long an unconfirmed Lead Daemon waits between confirmation rounds.
-const CONFIRM_RETRY: Duration = Duration::from_millis(200);
 
 /// Exchanges lead epochs with last-known Group members until `peering` is
 /// confirmed by majority or operator, fenced by a higher epoch, or `owner`
@@ -43,7 +39,7 @@ impl Peering {
             }
             tokio::select! {
                 () = owner.token().cancelled() => return,
-                () = self.clock.sleep(CONFIRM_RETRY) => {}
+                () = self.clock.sleep(self.waits().peer_control_retry) => {}
             }
         }
     }

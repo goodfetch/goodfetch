@@ -14,10 +14,11 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
     Ending, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
-    RECOVERY, SharedRule, Step, Verdict, milliseconds,
+    SharedRule, Step, Verdict, milliseconds,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::waits::Waits;
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
@@ -181,8 +182,18 @@ fn duration_milliseconds(duration: Duration) -> i64 {
 }
 
 /// The rule governing concurrent Sessions on one cloud-browser provider key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ProviderRule;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderRule {
+    recovery: Duration,
+}
+
+impl Default for ProviderRule {
+    fn default() -> Self {
+        Self {
+            recovery: Waits::default().politeness_recovery,
+        }
+    }
+}
 
 impl PermitRule for ProviderRule {
     type State = ProviderState;
@@ -239,7 +250,7 @@ impl PermitRule for ProviderRule {
             Ending::Done => {
                 if let (Some(ceiling), Some(changed_at)) = (state.ceiling, state.ceiling_changed_at)
                     && in_flight.saturating_add(1) >= ceiling
-                    && now >= changed_at.saturating_add(duration_milliseconds(RECOVERY))
+                    && now >= changed_at.saturating_add(duration_milliseconds(self.recovery))
                 {
                     state.ceiling = Some(ceiling.saturating_add(1));
                     state.ceiling_changed_at = Some(now);
@@ -297,6 +308,7 @@ pub(crate) struct ProviderLimits {
     holder: Holder,
     key: String,
     rule: SharedRule,
+    reclaim_check: Duration,
 }
 
 impl std::fmt::Debug for ProviderLimits {
@@ -323,11 +335,12 @@ async fn take_outcome(
     rule: &SharedRule,
     clock: &Clock,
     ending: &CancellationToken,
+    reclaim_check: Duration,
 ) -> PermitOutcome<Permit> {
     if ending.is_cancelled() {
         return PermitOutcome::Cancelled;
     }
-    match taken(politeness, key, holder, rule, clock, ending).await {
+    match taken(politeness, key, holder, rule, clock, ending, reclaim_check).await {
         Some(permit) => PermitOutcome::Granted(permit),
         None if ending.is_cancelled() => PermitOutcome::Cancelled,
         None => PermitOutcome::Unlimited,
@@ -347,6 +360,7 @@ impl ProviderLimits {
     ) -> Option<Arc<Self>> {
         let key = provider_key(url, headers)?;
         let resolved = settings?;
+        let waits = resolved.waits();
         match run.politeness.open(resolved).await {
             Ok((politeness, holder)) => Some(Arc::new(Self {
                 run: run.identity.clone(),
@@ -354,7 +368,10 @@ impl ProviderLimits {
                 politeness,
                 holder,
                 key,
-                rule: SharedRule::new(ProviderRule),
+                rule: SharedRule::new(ProviderRule {
+                    recovery: waits.politeness_recovery,
+                }),
+                reclaim_check: waits.politeness_reclaim_check,
             })),
             Err(error) => {
                 tracing::warn!(%error, "the Politeness file did not open: the `cdp_url` provider goes unlimited");
@@ -373,6 +390,7 @@ impl ProviderLimits {
             &self.rule,
             &self.run.clock(),
             &self.ending,
+            self.reclaim_check,
         )
         .await
         {

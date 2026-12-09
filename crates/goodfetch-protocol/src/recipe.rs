@@ -261,13 +261,7 @@ pub fn read(document: Value) -> Result<RecipeManifest, RecipeInvalidDetails> {
         ));
     }
     let name: String = field(&mut top, "name")?.ok_or_else(|| missing("name"))?;
-    if !is_recipe_name(&name) {
-        return Err(RecipeInvalidDetails::new(
-            "name",
-            format!("`{name}` is no Recipe name"),
-            "give lowercase ASCII letters, digits, `-` and `_`, opening with a letter, at most 64 characters",
-        ));
-    }
+    check_name(&name)?;
     let product: Product = field(&mut top, "product")?.ok_or_else(|| missing("product"))?;
     let entry = entry(top.remove("entry"))?;
     let runtime: Option<Runtime> = field(&mut top, "runtime")?;
@@ -284,9 +278,26 @@ pub fn read(document: Value) -> Result<RecipeManifest, RecipeInvalidDetails> {
     Ok(manifest)
 }
 
-/// The rules between fields: a program needs a runtime this Product version
-/// lists, data names none, and a `CrawlDeclaration` needs Foxhound.
-fn check(manifest: &RecipeManifest) -> Result<(), RecipeInvalidDetails> {
+fn check_name(name: &str) -> Result<(), RecipeInvalidDetails> {
+    if !is_recipe_name(name) {
+        return Err(RecipeInvalidDetails::new(
+            "name",
+            format!("`{name}` is no Recipe name"),
+            "give lowercase ASCII letters, digits, `-` and `_`, opening with a letter, at most 64 characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a [`RecipeManifest`]'s invariants: its name, its entry path, and
+/// the rules between fields (a program needs a runtime this Product version
+/// lists, data names none, and a `CrawlDeclaration` needs Foxhound).
+///
+/// # Errors
+///
+/// `recipe_invalid`'s details for any fault, naming its field.
+pub fn check(manifest: &RecipeManifest) -> Result<(), RecipeInvalidDetails> {
+    check_name(&manifest.name)?;
     let entry = &manifest.entry;
     let field = format!("entry.{}", entry.key());
     if let Err(reason) = package_path(entry.path()) {

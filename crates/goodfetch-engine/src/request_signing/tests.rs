@@ -16,14 +16,16 @@ use secrecy::SecretString;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use url::Url;
-use web_bot_auth::components::{CoveredComponent, DerivedComponent, HTTPField};
+use web_bot_auth::components::{
+    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters,
+};
 use web_bot_auth::keyring::{JSONWebKeySet, KeyRing, Thumbprintable};
 use web_bot_auth::message_signatures::{MessageVerifier, SignedMessage};
 use web_bot_auth::{SignatureAgentLink, WebBotAuthVerifier};
 
 use super::{
-    Directory, DirectoryError, KeyError, RequestSigner, SignedHeaders, directory, new_key,
-    public_key,
+    Directory, DirectoryError, KeyError, RequestSigner, SignatureProfile, SignedHeaders, directory,
+    new_key, public_key,
 };
 use crate::entropy::Entropy;
 
@@ -55,7 +57,16 @@ fn url(url: &str) -> Url {
 }
 
 fn signer(private: &[u8; 32], agent: &str) -> RequestSigner {
-    RequestSigner::new(&private_jwk(private), agent, Entropy::seeded(1551)).expect("the key signs")
+    signer_with_profile(private, agent, SignatureProfile::Cloudflare)
+}
+
+fn signer_with_profile(
+    private: &[u8; 32],
+    agent: &str,
+    profile: SignatureProfile,
+) -> RequestSigner {
+    RequestSigner::new(&private_jwk(private), agent, profile, Entropy::seeded(1551))
+        .expect("the key signs")
 }
 
 /// A request or directory response to `authority` as a verifier receives it.
@@ -71,8 +82,26 @@ impl SignedMessage for Received {
             CoveredComponent::Derived(DerivedComponent::Authority { .. }) => {
                 vec![self.authority.clone()]
             }
-            CoveredComponent::HTTP(HTTPField { name, .. }) => match name.as_str() {
-                "signature-agent" => vec![self.headers.signature_agent.clone()],
+            CoveredComponent::HTTP(HTTPField { name, parameters }) => match name.as_str() {
+                "signature-agent" => {
+                    let key = parameters.0.iter().find_map(|parameter| match parameter {
+                        HTTPFieldParameters::Key(key) => Some(key.as_str()),
+                        _ => None,
+                    });
+                    match key {
+                        None => vec![self.headers.signature_agent.clone()],
+                        Some(key) => self
+                            .headers
+                            .signature_agent
+                            .split(',')
+                            .filter_map(|member| member.trim().split_once('='))
+                            .filter(|(member_key, _)| member_key.trim() == key)
+                            .map(|(_, value)| value.trim().to_owned())
+                            .next_back()
+                            .into_iter()
+                            .collect(),
+                    }
+                }
                 "signature-input" => vec![self.headers.signature_input.clone()],
                 "signature" => vec![self.headers.signature.clone()],
                 "content-digest" => self.content_digest.clone().into_iter().collect(),
@@ -185,6 +214,13 @@ fn the_agent_is_sent_as_a_string_and_each_signature_has_a_fresh_nonce() {
         .expect("the request signs");
 
     assert_eq!(first.signature_agent, "\"https://bot.example\"");
+    assert!(
+        first
+            .signature_input
+            .starts_with(r#"sig1=("@authority" "signature-agent");"#),
+        "{}",
+        first.signature_input
+    );
     let nonce = |headers: &SignedHeaders| {
         headers
             .signature_input
@@ -194,6 +230,33 @@ fn the_agent_is_sent_as_a_string_and_each_signature_has_a_fresh_nonce() {
     };
     assert!(nonce(&first).is_some());
     assert_ne!(nonce(&first), nonce(&second));
+}
+
+#[test]
+fn ietf_01_profile_emits_sf_dictionary_and_covers_keyed_signature_agent() {
+    let signer = signer_with_profile(&RFC_KEY, "https://bot.example", SignatureProfile::Ietf01);
+    let keys = keyring_of(&RFC_KEY);
+
+    let headers = signer
+        .sign(&url("https://identity.test:8443/observations"))
+        .expect("the request signs");
+
+    assert_eq!(headers.signature_agent, r#"sig1="https://bot.example""#);
+    assert!(
+        headers
+            .signature_input
+            .starts_with(r#"sig1=("@authority" "signature-agent";key="sig1");"#),
+        "{}",
+        headers.signature_input
+    );
+    assert_eq!(
+        verify_https("identity.test:8443", headers.clone(), &keys),
+        (
+            true,
+            Some(public_key(&private_jwk(&RFC_KEY)).expect("a key").kid)
+        )
+    );
+    assert!(!verify_https("elsewhere.test:8443", headers, &keys).0);
 }
 
 #[rstest]
@@ -209,6 +272,7 @@ fn a_key_that_cannot_sign_is_refused_without_quoting_it(
     let error = RequestSigner::new(
         &SecretString::from(key.to_owned()),
         "https://bot.example",
+        SignatureProfile::Cloudflare,
         Entropy::seeded(1551),
     )
     .expect_err("the key cannot sign");
@@ -226,8 +290,13 @@ fn a_key_that_cannot_sign_is_refused_without_quoting_it(
 #[case::a_backslash("https://bot.example/\\")]
 #[case::a_line_break("https://bot.example/\n")]
 fn an_agent_a_header_string_cannot_carry_is_refused(#[case] agent: &str) {
-    let error = RequestSigner::new(&private_jwk(&RFC_KEY), agent, Entropy::seeded(1551))
-        .expect_err("the agent cannot be sent");
+    let error = RequestSigner::new(
+        &private_jwk(&RFC_KEY),
+        agent,
+        SignatureProfile::Cloudflare,
+        Entropy::seeded(1551),
+    )
+    .expect_err("the agent cannot be sent");
 
     assert_eq!(error, KeyError::BadAgent);
 }

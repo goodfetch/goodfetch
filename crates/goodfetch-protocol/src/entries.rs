@@ -120,7 +120,7 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 71] = [
+pub const YIELDING: [&Yielding; 73] = [
     &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
@@ -168,6 +168,7 @@ pub const YIELDING: [&Yielding; 71] = [
     &page::access_mode::ITEMS_YIELD_TO_BORROWED[7],
     &page::access_mode::SIGNING_YIELDS_TO_BORROWED[0],
     &page::access_mode::SIGNING_YIELDS_TO_BORROWED[1],
+    &page::access_mode::SIGNING_YIELDS_TO_BORROWED[2],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[0],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[1],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[2],
@@ -178,6 +179,7 @@ pub const YIELDING: [&Yielding; 71] = [
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[7],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[0],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
+    &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[2],
     &foxhound::fetch::CONTACT_YIELDS_TO_THE_ACCESS_MODE,
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,

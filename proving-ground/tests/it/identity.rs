@@ -23,10 +23,11 @@ use std::time::Duration;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use ed25519_dalek::SigningKey;
 use indexmap::IndexMap;
+use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use web_bot_auth::components::{
-    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParametersSet,
+    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters, HTTPFieldParametersSet,
 };
 use web_bot_auth::keyring::{Algorithm, Thumbprintable};
 use web_bot_auth::message_signatures::{MessageSigner, UnsignedMessage};
@@ -116,6 +117,16 @@ fn field(name: &str, value: &str) -> (CoveredComponent, String) {
         CoveredComponent::HTTP(HTTPField {
             name: name.to_owned(),
             parameters: HTTPFieldParametersSet(vec![]),
+        }),
+        value.to_owned(),
+    )
+}
+
+fn keyed_field(name: &str, key: &str, value: &str) -> (CoveredComponent, String) {
+    (
+        CoveredComponent::HTTP(HTTPField {
+            name: name.to_owned(),
+            parameters: HTTPFieldParametersSet(vec![HTTPFieldParameters::Key(key.to_owned())]),
         }),
         value.to_owned(),
     )
@@ -211,6 +222,32 @@ fn signed_headers(
     ]
 }
 
+/// The headers of a request to `host`'s `path` signed by `key` for
+/// `signed_authority` under the `ietf_01` profile (`sf-dictionary` +
+/// `"signature-agent";key="sig1"`), naming the directory at `origin`.
+fn signed_ietf_01_headers(
+    key: &[u8; 32],
+    origin: &str,
+    signed_authority: &str,
+) -> Vec<(&'static str, String)> {
+    let member_value = format!("\"{origin}\"");
+    let header_value = format!("sig1={member_value}");
+    let (input, signature) = sign(
+        key,
+        "web-bot-auth",
+        "sig1",
+        IndexMap::from([
+            authority(signed_authority, false),
+            keyed_field("signature-agent", "sig1", &member_value),
+        ]),
+    );
+    vec![
+        ("Signature-Agent", header_value),
+        ("Signature-Input", input),
+        ("Signature", signature),
+    ]
+}
+
 /// The host name of task `id`.
 fn task_host(proving_ground: &ProvingGround, id: &str) -> String {
     let url = proving_ground.task(id)["start_url"]
@@ -267,6 +304,65 @@ fn a_signed_request_verifies_against_its_agents_key_directory() {
         check,
         json!({ "verified": true, "key_id": jwk(&RFC_KEY).1, "error": null })
     );
+}
+
+#[test]
+fn an_ietf_01_dictionary_signed_request_verifies_against_its_agents_key_directory() {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = directory(&[RFC_KEY], true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+
+    let check = checked(
+        &proving_ground,
+        &host,
+        "/catalog/1",
+        &signed_ietf_01_headers(&RFC_KEY, &origin, &own),
+    );
+
+    assert_eq!(
+        check,
+        json!({ "verified": true, "key_id": jwk(&RFC_KEY).1, "error": null })
+    );
+}
+
+#[rstest]
+#[case::sf_string_covered_with_key_param(false, Some("sig1"))]
+#[case::sf_dictionary_covered_without_key_param(true, None)]
+#[case::sf_dictionary_covered_with_mismatched_key(true, Some("sig2"))]
+fn a_mismatched_signature_agent_wire_form_and_covered_component_is_refused(
+    #[case] dictionary_wire: bool,
+    #[case] covered_key: Option<&str>,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = directory(&[RFC_KEY], true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+    let quoted = format!("\"{origin}\"");
+    let header_value = if dictionary_wire {
+        format!("sig1={quoted}")
+    } else {
+        quoted.clone()
+    };
+    let component = match covered_key {
+        Some(key) => keyed_field("signature-agent", key, &quoted),
+        None => field("signature-agent", &header_value),
+    };
+    let (input, signature) = sign(
+        &RFC_KEY,
+        "web-bot-auth",
+        "sig1",
+        IndexMap::from([authority(&own, false), component]),
+    );
+    let headers = vec![
+        ("Signature-Agent", header_value),
+        ("Signature-Input", input),
+        ("Signature", signature),
+    ];
+
+    let check = checked(&proving_ground, &host, "/catalog/1", &headers);
+
+    assert_eq!(check["verified"], false, "{check}");
 }
 
 #[test]

@@ -5037,8 +5037,8 @@ pub async fn open_signing_plan(
         .resolve(&plan.key, &purpose)
         .await
         .map_err(|error| secret_error(&error))?;
-    let signer =
-        RequestSigner::new(&key, &plan.agent, run.entropy.fork().await).map_err(|error| {
+    let signer = RequestSigner::new(&key, &plan.agent, plan.profile, run.entropy.fork().await)
+        .map_err(|error| {
             let setting = match error {
                 KeyError::BadAgent => &IDENTIFIED_SIGNATURE_AGENT,
                 KeyError::NotJwk

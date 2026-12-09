@@ -250,6 +250,85 @@ fn every_request_of_an_identified_session_is_signed_and_verified_and_no_output_h
     );
 }
 
+/// Covers: story:8-3, operation:run.new_page, operation:page.goto, operation:page.request
+/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
+#[test]
+fn an_identified_session_with_ietf_01_profile_emits_dictionary_signature_agent_and_verifies() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let key = Key::planted(&mut canaries);
+    encrypt(&env, KEY_FILE, &key.jwk(), &identity(&env));
+    let dir = directory(&[&key]);
+    let settings = by_area(json!({
+        "browser": { "access_mode": "identified" },
+        "identified": {
+            "signing_key": KEY_REFERENCE,
+            "signature_agent": dir,
+            "signature_profile": "ietf_01",
+        },
+    }));
+    let mut engine = started_with(&env, &cache, &proving_ground, "ietf01", &settings, |_| {});
+
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "ietf01" })));
+    let goto = engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": proving_ground.url("identity.test", "/catalog/1") }),
+    );
+    let request = engine.ask(
+        4,
+        "page.request",
+        &json!({ "page_id": page.page_id, "url": proving_ground.url("identity.test", "/catalog/2") }),
+    );
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "ietf01" }));
+    let _ = engine.finish();
+
+    let expected_agent = format!("sig1=\"{dir}\"");
+    let received = proving_ground.received_requests().unwrap();
+    let observed: Vec<_> = received
+        .of_the_case()
+        .filter(|seen| seen.host == "identity.test")
+        .collect();
+    assert_eq!(
+        (
+            &goto["result"]["response"]["status"],
+            &request["result"]["status"]
+        ),
+        (&json!(200), &json!(200))
+    );
+    for target in ["/catalog/1", "/catalog/2"] {
+        let seen = observed
+            .iter()
+            .find(|seen| seen.target == target)
+            .unwrap_or_else(|| panic!("missing {target}: {observed:?}"));
+        let signature = seen
+            .message_signature
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing signature on {target}"));
+        assert_eq!(
+            signature["signature_agent"],
+            json!(expected_agent),
+            "{signature}"
+        );
+        assert!(
+            signature["signature_input"]
+                .as_str()
+                .is_some_and(|input| input.contains(r#""signature-agent";key="sig1""#)),
+            "{signature}"
+        );
+        assert_eq!(
+            (
+                &signature["verification"]["verified"],
+                &signature["verification"]["key_id"]
+            ),
+            (&json!(true), &json!(key.id())),
+            "{signature}"
+        );
+    }
+}
+
 /// Covers: story:8-3, operation:run.new_session, setting:identified.signing_key
 /// Covers: setting:secrets.resolve_each_use
 #[test]

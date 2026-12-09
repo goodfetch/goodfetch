@@ -645,6 +645,10 @@ fn pre_merge_with_env(
         // The fixture is no repository, whose common directory holds the
         // records (ci/gate-records.sh).
         .env("GOODFETCH_GATE_RECORDS", "records")
+        // Default the disk-space floor off so ambient host disk dips never
+        // abort unrelated fixture runs; explicit low-disk tests override this
+        // through `variables`.
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .envs(variables.iter().copied())
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::fs::File::create(&stderr).unwrap())
@@ -2523,6 +2527,7 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("RUNNER_TEMP", workspace.path().join("runner-temp"))
         .env("GOODFETCH_GATE_RECORDS", "records")
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()

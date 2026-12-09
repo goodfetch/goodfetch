@@ -20,6 +20,21 @@ test.afterAll(async () => {
   await site.close();
 });
 
+// Docusaurus's `@docusaurus/theme-classic` renders `nprogress` (`#nprogress`
+// with `<div class="bar" role="bar">`) on slow client-side route transitions
+// (>200ms) and removes it after its fade-out. Wait for any in-flight progress
+// bar to detach before the `axe` fixture audits the settled page.
+test.afterEach(async ({ context }, testInfo) => {
+  if (testInfo.status !== testInfo.expectedStatus) {
+    return;
+  }
+  for (const openPage of context.pages()) {
+    if (openPage.url() !== "about:blank") {
+      await expect(openPage.locator("#nprogress")).toHaveCount(0);
+    }
+  }
+});
+
 /** Opens `path` under the base URL, and waits until React has hydrated it. */
 async function open(page: Page, path: string): Promise<void> {
   await openHydratedPage(page, site, path);
@@ -64,6 +79,8 @@ test.describe(
 
     test("leads to the other section's home when it lacks the page", async ({ page }) => {
       await open(page, "collie/install");
+      const previousHeading = (await page.getByRole("heading", { level: 1 }).textContent()) ?? "";
+      expect(previousHeading).not.toBe("");
 
       await page
         .getByRole("navigation", { name: "Product" })
@@ -71,6 +88,7 @@ test.describe(
         .click();
 
       await expect(page).toHaveURL(site.at("foxhound"));
+      await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(previousHeading);
     });
   },
 );
@@ -176,6 +194,8 @@ test.describe("search", { annotation: { type: "covers", description: "story:1-11
     // Both sections mention "Checkpoint": starting from `collie/install`,
     // pressing Enter must navigate away from `collie/install` to another Collie page.
     const box = await search(page, "collie/install", "Checkpoint");
+    const previousHeading = (await page.getByRole("heading", { level: 1 }).textContent()) ?? "";
+    expect(previousHeading).not.toBe("");
     await expect(page.getByRole("option").first()).toBeVisible();
     await expect(page.getByRole("link", { name: /^See all results within/ })).toHaveAttribute(
       "href",
@@ -186,15 +206,19 @@ test.describe("search", { annotation: { type: "covers", description: "story:1-11
 
     await expect(page).not.toHaveURL(/\/docs\/collie\/install(\?|#|$)/);
     await expect(page).toHaveURL(/\/docs\/collie\//);
+    await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(previousHeading);
   });
 
   test("from a section also finds the root pages", async ({ page }) => {
     const box = await search(page, "collie/install", "Choose a Product");
+    const previousHeading = (await page.getByRole("heading", { level: 1 }).textContent()) ?? "";
+    expect(previousHeading).not.toBe("");
     await expect(page.getByRole("option").first()).toBeVisible();
 
     await box.press("Enter");
 
     await expect(page).toHaveURL(/\/docs\/(\?|#|$)/);
+    await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(previousHeading);
   });
 
   test("from the root finds no section's page", async ({ page }) => {

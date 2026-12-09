@@ -58,7 +58,7 @@ use goodfetch_protocol::foxhound::run_handler::{
 use goodfetch_protocol::foxhound::session_pool::{ProxyTier, ServingSession};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
-    BLOCKED, PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId,
+    BLOCKED, CHALLENGE_UNSOLVED, PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId,
 };
 use goodfetch_protocol::point_in_time::to_rfc3339;
 use goodfetch_protocol::run::{
@@ -1031,6 +1031,24 @@ async fn execute_attempt(
     })
 }
 
+/// Extracts a [`BlockCause`] from `BLOCKED` (`cause`) or `CHALLENGE_UNSOLVED`
+/// (`block_cause`) error details, defaulting to [`BlockCause::Challenge`] when
+/// the cause field is absent or unrecognized.
+fn blocked_cause(code: &str, details: Option<&Map<String, Value>>) -> Option<BlockCause> {
+    let field = if code == BLOCKED.name {
+        "cause"
+    } else if code == CHALLENGE_UNSOLVED.name {
+        "block_cause"
+    } else {
+        return None;
+    };
+    let cause = details
+        .and_then(|map| map.get(field))
+        .and_then(|value| serde_json::from_value::<BlockCause>(value.clone()).ok())
+        .unwrap_or(BlockCause::Challenge);
+    Some(cause)
+}
+
 /// Classifies a `tiers.browser(...)` error into an `AttemptEnd`, propagating
 /// only setup/unrunnable/cancellation errors as RPC errors (ADR 0105).
 fn classify_browser_open_error(
@@ -1041,12 +1059,7 @@ fn classify_browser_open_error(
         return Ok(stop_to_attempt_end(stop));
     }
     let code = error.code();
-    if code == BLOCKED.name {
-        let cause = error
-            .details()
-            .and_then(|details| details.get("cause"))
-            .and_then(|value| serde_json::from_value::<BlockCause>(value.clone()).ok())
-            .unwrap_or(BlockCause::Challenge);
+    if let Some(cause) = blocked_cause(code, error.details()) {
         return Ok(AttemptEnd::Blocked { cause });
     }
     if code == EGRESS_REFUSED.name {
@@ -1435,11 +1448,7 @@ fn classify_handler_answer(
                     message: Some(handler_message),
                 };
             }
-            if code == goodfetch_protocol::page::BLOCKED.name {
-                let cause = details
-                    .get("cause")
-                    .and_then(|v| serde_json::from_value::<BlockCause>(v.clone()).ok())
-                    .unwrap_or(BlockCause::Challenge);
+            if let Some(cause) = blocked_cause(&code, Some(&details)) {
                 return AttemptEnd::Blocked { cause };
             }
             if code == SITE_PREFERENCES_REFUSED.name {
@@ -1806,6 +1815,30 @@ mod tests {
             )
             .expect("attempt end"),
             AttemptEnd::Returned
+        );
+    }
+
+    #[test]
+    fn classify_browser_open_error_maps_challenge_unsolved_to_blocked() {
+        let challenge_captcha = CallError::new(
+            &CHALLENGE_UNSOLVED,
+            "captcha unsolved",
+            &json!({ "block_cause": "captcha" }),
+        );
+        assert_eq!(
+            classify_browser_open_error(None, challenge_captcha).expect("attempt end"),
+            AttemptEnd::Blocked {
+                cause: BlockCause::Captcha
+            }
+        );
+
+        let challenge_default =
+            CallError::new(&CHALLENGE_UNSOLVED, "challenge unsolved", &json!({}));
+        assert_eq!(
+            classify_browser_open_error(None, challenge_default).expect("attempt end"),
+            AttemptEnd::Blocked {
+                cause: BlockCause::Challenge
+            }
         );
     }
 }

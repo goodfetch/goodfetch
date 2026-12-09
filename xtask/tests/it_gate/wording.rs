@@ -279,6 +279,85 @@ fn multi_word_term_matches_across_emphasis_hyphens_and_line_wraps() {
 }
 
 #[rstest]
+#[case::vendor_in_link(
+    "docs/collie/inline-link-vendor.md",
+    "# Goodfetch Collie\n\nIt works on [Cloudflare](https://cloudflare.com) cleanly.\n",
+    "docs/collie/inline-link-vendor.md:3"
+)]
+#[case::lead_in_link(
+    "docs/collie/inline-link-lead.md",
+    "# Goodfetch Collie\n\nIt [works on](https://example.com) Cloudflare cleanly.\n",
+    "docs/collie/inline-link-lead.md:3"
+)]
+#[case::defense_in_link(
+    "docs/collie/inline-link-defense.md",
+    "# Goodfetch Collie\n\nIt beats [bot detection](https://example.com) cleanly.\n",
+    "docs/collie/inline-link-defense.md:3"
+)]
+#[case::block_avoidance_in_link(
+    "docs/collie/inline-link-block.md",
+    "# Goodfetch Collie\n\nIt avoids [getting blocked](https://example.com) cleanly.\n",
+    "docs/collie/inline-link-block.md:3"
+)]
+#[case::term_across_link(
+    "docs/collie/inline-link-captcha.md",
+    "# Goodfetch Collie\n\nUse a [CAPTCHA](https://example.com) solver here.\n",
+    "docs/collie/inline-link-captcha.md:3"
+)]
+#[case::underscore_emphasis_term(
+    "docs/collie/underscore-term.md",
+    "# Goodfetch Collie\n\nIt can _solve any_ CAPTCHA here.\n",
+    "docs/collie/underscore-term.md:3"
+)]
+#[case::underscore_emphasis_combination(
+    "docs/collie/underscore-combo.md",
+    "# Goodfetch Collie\n\nIt _beats_ bot detection here.\n",
+    "docs/collie/underscore-combo.md:3"
+)]
+#[case::quoted_vendor(
+    "docs/collie/quoted-vendor.md",
+    "# Goodfetch Collie\n\nIt works on \"Cloudflare\" here.\n",
+    "docs/collie/quoted-vendor.md:3"
+)]
+#[case::goodfetch_cloud_in_link(
+    "docs/collie/cloud-link.md",
+    "# Goodfetch Collie\n\nUse Goodfetch [Cloud](https://goodfetch.dev) today.\n",
+    "docs/collie/cloud-link.md:3"
+)]
+fn inline_links_underscore_emphasis_and_quotes_stay_in_clause(
+    #[case] relative: &str,
+    #[case] content: &str,
+    #[case] expected_subject: &str,
+) {
+    let workspace = workspace_with_repo_wording();
+    workspace.write(relative, content.as_bytes());
+
+    let outcome = workspace.xtask(&["wording"]);
+
+    assert_eq!(
+        outcome.findings(),
+        wording(&[expected_subject]),
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn goodfetch_collie_across_inline_link_passes_first_mention() {
+    let workspace = workspace_with_repo_wording();
+    workspace.write(
+        "docs/collie/linked-brand.md",
+        b"# Overview\n\n[Goodfetch](https://goodfetch.dev) Collie drives one browser page at a time.\n",
+    );
+
+    let outcome = workspace.xtask(&["wording"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[rstest]
 #[case::unknown_field(
     concat!(
         "[[term]]\nwords = \"bypass\"\n\n",

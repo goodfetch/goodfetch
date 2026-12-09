@@ -413,6 +413,24 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
+        if !domains.is_empty() {
+            let domains_for_write = domains.clone();
+            live.run
+                .state()
+                .write(move |connection| {
+                    crate::partition::clear_held_incoming_domains(connection, &domains_for_write)
+                })
+                .await
+                .map_err(|error| {
+                    CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        format!(
+                            "failed clearing durable held_incoming fence on `{run_id}`: {error}"
+                        ),
+                    )
+                })?;
+            live.invariants.clear_held_incoming(&domains);
+        }
         live.asking
             .unfence_domains(domains)
             .await

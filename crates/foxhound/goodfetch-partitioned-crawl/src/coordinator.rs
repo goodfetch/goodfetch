@@ -231,6 +231,14 @@ impl State {
         }
     }
 
+    fn is_activated(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+        self.registry.read().activated_domains.contains(&(
+            run_id.clone(),
+            domain_key.to_owned(),
+            map_epoch,
+        ))
+    }
+
     fn record_activated(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
         self.registry.write().activated_domains.insert((
             run_id.clone(),

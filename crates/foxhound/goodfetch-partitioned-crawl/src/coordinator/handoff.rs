@@ -207,11 +207,38 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                     ),
                 ));
             }
+            // Step 1: Write transferred Wall allowance refetch stops to
+            // `run-index.sqlite` BEFORE committing the snapshot to `run.sqlite`
+            // (ADRs 0052 and 0054, #4502). Track only newly inserted stop
+            // domains so a subsequent `TargetNotLive` or `run.sqlite` error
+            // rolls them back cleanly without touching pre-existing rows.
+            let inserted_stop_domains = if let Some(ref run_index) = run_index {
+                install_transferred_refetch_stops(
+                    run_index,
+                    &req.to_run_id,
+                    &domain_key,
+                    req.refetch_stops,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            // Step 2: Commit snapshot + durable `__goodfetch_held_incoming`
+            // fence into `run.sqlite`. Roll back newly inserted refetch stops
+            // if the target Partition closed or failed the install.
             let installed = match state
                 .install_domain_handoff_if_live(&req.to_run_id, req.snapshot)
-                .await?
+                .await
             {
-                HandoffInstall::TargetNotLive => {
+                Ok(HandoffInstall::TargetNotLive) => {
+                    if let Some(ref run_index) = run_index {
+                        rollback_inserted_refetch_stops(
+                            run_index,
+                            &req.to_run_id,
+                            &inserted_stop_domains,
+                        )
+                        .await;
+                    }
                     tracing::warn!(
                         crawl_id = %req.crawl_id,
                         target_run_id = %req.to_run_id,
@@ -226,28 +253,19 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                     })
                     .expect("invariant: HandoffDomainResponse encodes"));
                 }
-                HandoffInstall::Installed(installed) => installed,
-            };
-            // Install Wall allowance refetch stops in the receiving member's
-            // Run index (ADR 0052 and 0054). Domain stays fenced in memory
-            // (`held_incoming`) until `activate_domain`, and snapshot install
-            // is idempotent on retry.
-            if let Some(run_index) = run_index {
-                for stop in req.refetch_stops {
-                    run_index
-                        .record_transferred_refetch_stop(stop.into_index(req.to_run_id.clone()))
-                        .await
-                        .map_err(|error| {
-                            CallError::protocol(
-                                ProtocolFailure::InternalError,
-                                format!(
-                                    "failed recording transferred refetch stop on `{}` for domain `{domain_key}`: {error}",
-                                    req.to_run_id
-                                ),
-                            )
-                        })?;
+                Ok(HandoffInstall::Installed(installed)) => installed,
+                Err(error) => {
+                    if let Some(ref run_index) = run_index {
+                        rollback_inserted_refetch_stops(
+                            run_index,
+                            &req.to_run_id,
+                            &inserted_stop_domains,
+                        )
+                        .await;
+                    }
+                    return Err(error);
                 }
-            }
+            };
             state.record_domains(&req.crawl_id, [domain_key.clone()]);
             if !req.adopted {
                 trace_ack_handoff(&domain_key, &req.from_member, &req.to_member, req.map_epoch);
@@ -279,11 +297,13 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                     format!("invalid `partition.activate_domain` payload: {error}"),
                 )
             })?;
-            if state.record_activated(&req.target_run_id, &req.domain_key, req.map_epoch) {
-                trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
+            if !state.is_activated(&req.target_run_id, &req.domain_key, req.map_epoch) {
                 state
                     .unfence_domain_if_live(&req.target_run_id, req.domain_key.clone())
                     .await?;
+                if state.record_activated(&req.target_run_id, &req.domain_key, req.map_epoch) {
+                    trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
+                }
             }
             Ok(json!({ "ok": true }))
         })
@@ -428,6 +448,67 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
             }
             Ok(json!({ "ok": true }))
         })
+    }
+}
+
+async fn install_transferred_refetch_stops(
+    run_index: &RunIndex,
+    target_run_id: &RunId,
+    domain_key: &str,
+    stops: Vec<TransferredRefetchStop>,
+) -> Result<Vec<String>, CallError> {
+    let mut inserted_stop_domains = Vec::new();
+    for stop in stops {
+        let stop_domain = stop.domain.clone();
+        let existed = match run_index
+            .refetch_stops_for_run_domain(target_run_id, &stop_domain)
+            .await
+        {
+            Ok(existing) => !existing.is_empty(),
+            Err(error) => {
+                rollback_inserted_refetch_stops(run_index, target_run_id, &inserted_stop_domains)
+                    .await;
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "failed checking existing refetch stop on `{target_run_id}` for domain `{stop_domain}`: {error}"
+                    ),
+                ));
+            }
+        };
+        if let Err(error) = run_index
+            .record_transferred_refetch_stop(stop.into_index(target_run_id.clone()))
+            .await
+        {
+            rollback_inserted_refetch_stops(run_index, target_run_id, &inserted_stop_domains).await;
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "failed recording transferred refetch stop on `{target_run_id}` for domain `{domain_key}`: {error}"
+                ),
+            ));
+        }
+        if !existed && !inserted_stop_domains.contains(&stop_domain) {
+            inserted_stop_domains.push(stop_domain);
+        }
+    }
+    Ok(inserted_stop_domains)
+}
+
+async fn rollback_inserted_refetch_stops(
+    run_index: &RunIndex,
+    target_run_id: &RunId,
+    inserted_domains: &[String],
+) {
+    for domain in inserted_domains {
+        if let Err(error) = run_index.remove_refetch_stop(target_run_id, domain).await {
+            tracing::warn!(
+                target_run_id = %target_run_id,
+                domain = %domain,
+                %error,
+                "failed rolling back newly inserted refetch stop after handoff install failure"
+            );
+        }
     }
 }
 
@@ -748,7 +829,19 @@ async fn execute_domain_handoffs(
         let payload = serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes");
         let ack = send_handoff_with_retry(peer, clock, &mv, &payload).await?;
         if ack.acked {
-            activate_acked_domain(peer, crawl_id, &mv, map_epoch).await?;
+            if let Err(error) = activate_acked_domain(peer, crawl_id, &mv, map_epoch).await {
+                tracing::warn!(
+                    crawl_id = %crawl_id,
+                    source_run_id = %source_run_id,
+                    target_run_id = %mv.to_run_id,
+                    to_member = %mv.to_member,
+                    domain = %mv.domain_key,
+                    map_epoch,
+                    %error,
+                    "failed activating acked domain on receiver; skipping source cleanup and continuing remaining handoffs"
+                );
+                continue;
+            }
             cleanup_acked_source_domain(
                 state,
                 run_index,

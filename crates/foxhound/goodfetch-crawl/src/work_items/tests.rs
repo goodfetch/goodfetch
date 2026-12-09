@@ -982,3 +982,100 @@ fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
         );
     }
 }
+
+/// Regression for #4502: `install_domain_handoff` persists a durable
+/// `__goodfetch_held_incoming` sentinel in `partition_domain_state` inside the
+/// same transaction as the snapshot install, `Invariants::read` restores it on
+/// `run.resume`, user exports and `distinct_domains` ignore the sentinel, and
+/// `clear_held_incoming_domains` removes it upon activation.
+#[test]
+fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+        crate::labels::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+        ) STRICT;",
+    )
+    .unwrap();
+
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    invariants.record(&conn).unwrap();
+    let mut positions = super::Positions::of(&conn).unwrap();
+
+    let mut domain_state = BTreeMap::new();
+    domain_state.insert(
+        "wall_allowance".to_owned(),
+        serde_json::json!({ "refetch_stopped": true }),
+    );
+    let snapshot = crate::partition::DomainHandoffSnapshot {
+        domain_key: "held.test".to_owned(),
+        pending: vec![crate::partition::DomainHandoffItem {
+            url: "https://held.test/page-1".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            method: HttpMethod::get(),
+            body: None,
+            key: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            domain_key: "held.test".to_owned(),
+        }],
+        seen_fingerprints: Vec::new(),
+        domain_state,
+    };
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snapshot).unwrap();
+
+    assert!(invariants.has_held_incoming());
+    assert!(invariants.is_held_incoming("held.test"));
+
+    // Exported user domain_state must NOT include the internal sentinel area.
+    let exported = super::export_domains(&conn, &["held.test".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].domain_state.keys().cloned().collect::<Vec<_>>(),
+        vec!["wall_allowance".to_owned()]
+    );
+
+    // Simulated `run.resume`: brand-new Invariants::read must restore `held.test`.
+    let resumed =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(resumed.has_held_incoming());
+    assert!(resumed.is_held_incoming("held.test"));
+    assert_eq!(
+        resumed.held_incoming_domains(),
+        vec!["held.test".to_owned()]
+    );
+
+    // Activation clears the durable sentinel so a later resume does not re-fence.
+    crate::partition::clear_held_incoming_domains(&conn, &["held.test".to_owned()]).unwrap();
+    resumed.clear_held_incoming(&["held.test".to_owned()]);
+    assert!(!resumed.has_held_incoming());
+    let resumed_after_clear =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!resumed_after_clear.has_held_incoming());
+}

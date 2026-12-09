@@ -667,7 +667,78 @@ async fn start_member_crawl_rpc(
         }
     };
 
-    let member_owned = member.to_owned();
+    spawn_crawl_handle_loop(owner, member.to_owned(), &cluster, lines, write);
+
+    Ok(started_result)
+}
+
+/// Calls `run.resume` followed by `crawl.serve` on `member` over one kept
+/// Connection so the resumed non-detached Partition stays attached to its
+/// client while the background loop handles `crawl_request.handle`.
+pub(super) async fn resume_and_serve_member_crawl_rpc(
+    owner: &TaskOwner,
+    member: &str,
+    resume_params: Value,
+    run_id: &str,
+    cluster: SimCluster,
+) -> Result<Value, CallError> {
+    let (mut lines, mut write) = open_rpc_connection(owner, member).await?;
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "run.resume",
+            "params": resume_params,
+        }),
+    )
+    .await?;
+    let resumed_result = loop {
+        let Some(raw) = lines
+            .next_line()
+            .await
+            .map_err(|e| internal_err(format!("run.resume read on `{member}`: {e}")))?
+        else {
+            return Err(internal_err(format!(
+                "`{member}` closed before answering `run.resume`"
+            )));
+        };
+        let msg: Value = serde_json::from_str(&raw)
+            .map_err(|e| internal_err(format!("run.resume decode: {e}")))?;
+        if msg.get("id") == Some(&json!(2)) {
+            if let Some(error) = msg.get("error") {
+                return Err(internal_err(format!(
+                    "`run.resume` on `{member}` error: {error}"
+                )));
+            }
+            break msg["result"].clone();
+        }
+    };
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "crawl.serve",
+            "params": { "run_id": run_id },
+        }),
+    )
+    .await?;
+    spawn_crawl_handle_loop(owner, member.to_owned(), &cluster, lines, write);
+    Ok(resumed_result)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single simulation handler loop driving enqueue, push, and response framing on one connection"
+)]
+fn spawn_crawl_handle_loop(
+    owner: &TaskOwner,
+    member_owned: String,
+    cluster: &SimCluster,
+    mut lines: tokio::io::Lines<BufReader<goodfetch_engine::transport::ConnectionReader>>,
+    mut write: goodfetch_engine::transport::ConnectionWriter,
+) {
     let handler = cluster.handler();
     let (on_start, on_end) = cluster.observers();
     owner.spawn(async move {
@@ -787,8 +858,6 @@ async fn start_member_crawl_rpc(
             .await;
         }
     });
-
-    Ok(started_result)
 }
 
 struct AlwaysPick;

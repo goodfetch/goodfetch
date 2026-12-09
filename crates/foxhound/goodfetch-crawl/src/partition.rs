@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::run::LimitScope;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +36,71 @@ pub const INTERNAL_DOMAIN_STATE_PREFIX: &str = "__goodfetch_";
 /// already adopted from a kept Partition volume so repeated `runs adopt` stays
 /// idempotent for visited-only domains (#4500).
 pub const ADOPTED_DOMAIN_STATE_AREA: &str = "__goodfetch_adopted";
+
+/// Sentinel `partition_domain_state.area` recording that `domain_key` was
+/// durably installed via Partition handoff and remains fenced until
+/// `partition.activate_domain` / `CrawlRuntime::unfence_domains` clears it
+/// (#4502).
+pub const HELD_INCOMING_DOMAIN_STATE_AREA: &str = "__goodfetch_held_incoming";
+
+/// Checks whether the `partition_domain_state` table exists in `connection`
+/// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
+///
+/// # Errors
+///
+/// SQLite errors while querying `sqlite_master`.
+pub(crate) fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partition_domain_state'",
+        )?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Reads every domain key durably fenced as `held_incoming` in
+/// `partition_domain_state` (`area = '__goodfetch_held_incoming'`, #4502).
+///
+/// # Errors
+///
+/// SQLite errors while querying `partition_domain_state`.
+pub(crate) fn read_held_incoming_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    if !has_partition_domain_state_table(connection)? {
+        return Ok(Vec::new());
+    }
+    connection
+        .prepare_cached(
+            "SELECT domain_key FROM partition_domain_state
+             WHERE area = ?1
+             ORDER BY domain_key",
+        )?
+        .query_map([HELD_INCOMING_DOMAIN_STATE_AREA], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect()
+}
+
+/// Deletes the durable `held_incoming` sentinel rows for `domains` from
+/// `partition_domain_state` once activation unfences them (#4502).
+///
+/// # Errors
+///
+/// SQLite errors while deleting from `partition_domain_state`.
+pub(crate) fn clear_held_incoming_domains(
+    connection: &Connection,
+    domains: &[String],
+) -> rusqlite::Result<()> {
+    if domains.is_empty() || !has_partition_domain_state_table(connection)? {
+        return Ok(());
+    }
+    let mut stmt = connection
+        .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2")?;
+    for domain in domains {
+        stmt.execute((domain.as_str(), HELD_INCOMING_DOMAIN_STATE_AREA))?;
+    }
+    Ok(())
+}
 
 /// Formats the `visited.crawl_request` tag for transferred fingerprints of
 /// `domain_key`.

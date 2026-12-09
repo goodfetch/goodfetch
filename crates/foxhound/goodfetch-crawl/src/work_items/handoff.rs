@@ -18,6 +18,7 @@ use serde_json::Value;
 use super::admission::{Adding, Positions, add};
 use super::{Changed, Leased, counted_as, leasable_added};
 use crate::invariants::{DrainedTallyDelta, Invariants};
+use crate::partition::{HELD_INCOMING_DOMAIN_STATE_AREA, has_partition_domain_state_table};
 
 /// Source-side deletions performed after a drained domain is acknowledged by
 /// its receiving Partition (#4475).
@@ -27,18 +28,6 @@ pub(crate) struct DrainedDomain {
     pub(crate) deleted_pending_visits: Vec<String>,
     /// Tally decrements for deleted pending work items and `request_counts`.
     pub(crate) tally_delta: DrainedTallyDelta,
-}
-
-/// Checks whether the `partition_domain_state` table exists in `connection`
-/// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
-fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partition_domain_state'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 /// Exports every pending work item, seen fingerprint (for already handled
@@ -300,18 +289,34 @@ pub(crate) fn install_domain_handoff(
         }
     }
 
-    if !snapshot.domain_state.is_empty() && has_partition_domain_state_table(connection)? {
-        let mut stmt = connection.prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-        )?;
-        for (area, val) in &snapshot.domain_state {
-            let encoded =
-                serde_json::to_string(val).expect("invariant: domain state value encodes as JSON");
-            stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+    if has_partition_domain_state_table(connection)? {
+        // Persist durable `held_incoming` sentinel in the same SQLite
+        // transaction as the snapshot install so receiver crash + `run.resume`
+        // before `activate_domain` keeps the domain fenced (#4502).
+        connection
+            .prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, 'true')
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?
+            .execute((
+                snapshot.domain_key.as_str(),
+                HELD_INCOMING_DOMAIN_STATE_AREA,
+            ))?;
+        if !snapshot.domain_state.is_empty() {
+            let mut stmt = connection.prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?;
+            for (area, val) in &snapshot.domain_state {
+                let encoded = serde_json::to_string(val)
+                    .expect("invariant: domain state value encodes as JSON");
+                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            }
         }
     }
+    invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
 
     let mut visited_ids = Vec::new();
     for item in &snapshot.pending {

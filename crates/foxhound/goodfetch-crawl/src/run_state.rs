@@ -816,10 +816,12 @@ impl RunState {
         self.apply_drained_tally_deltas();
         let invariants = self.stored.invariants();
         let has_draining = invariants.has_draining_out();
-        if has_draining
-            && key
-                .as_deref()
-                .is_some_and(|k| invariants.is_draining_out(k))
+        let has_held = invariants.has_held_incoming();
+        if (has_draining || has_held)
+            && key.as_deref().is_some_and(|k| {
+                (has_draining && invariants.is_draining_out(k))
+                    || (has_held && invariants.is_held_incoming(k))
+            })
         {
             return Ok(Vec::new());
         }
@@ -836,10 +838,12 @@ impl RunState {
         waiting.retain(|waiting| {
             !self.kept.holds(&waiting.id)
                 && (!has_draining || !invariants.is_draining_out(&waiting.key))
+                && (!has_held || !invariants.is_held_incoming(&waiting.key))
         });
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
         for pending in self.kept.pending(key.as_deref()) {
             if (!has_draining || !invariants.is_draining_out(&pending.key))
+                && (!has_held || !invariants.is_held_incoming(&pending.key))
                 && known.insert(pending.id.clone())
             {
                 waiting.push(pending.clone());
@@ -858,7 +862,8 @@ impl RunState {
     /// The run file's.
     pub(crate) async fn any_pending(&mut self) -> Result<bool, StateError> {
         self.apply_drained_tally_deltas();
-        if self.stored.invariants().has_draining_out() {
+        let invariants = self.stored.invariants();
+        if invariants.has_draining_out() || invariants.has_held_incoming() {
             return Ok(true);
         }
         self.kept.seen(self.stored.commits());

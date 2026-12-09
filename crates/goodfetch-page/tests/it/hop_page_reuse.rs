@@ -2,7 +2,7 @@
 //! #3266):
 //! - Reused hop page opens 0 pages after the Session's first hop, sends 4 CDP
 //!   commands per hop (`Page.navigate`, `Fetch.continueRequest`,
-//!   `Fetch.getResponseBody`, `Fetch.continueResponse`), and answers 2
+//!   `Fetch.continueResponse`, `Network.getResponseBody`), and answers 2
 //!   `Fetch.requestPaused` events per hop; never mixed with program Spare pages.
 //! - With `crawl.browser.page_reuse` off, every hop opens and closes a page.
 //! - A failed, aborted, or dropped-unread hop closes its page and the next hop
@@ -363,7 +363,7 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     (json!({ "frameId": frame_id, "loaderId": url }), Vec::new())
                 }
             }
-            "Fetch.getResponseBody" => (
+            "Network.getResponseBody" => (
                 json!({ "body": "hello-hop-ok", "base64Encoded": false }),
                 Vec::new(),
             ),
@@ -826,6 +826,37 @@ async fn run_engine<F, Fut>(
     run_engine_with(home, metrics, None, clock, None, spy, drive).await;
 }
 
+/// Asserts that browser-fetch configured durable messages and read the body
+/// via `Network.getResponseBody` after `Fetch.continueResponse`, never draining
+/// the paused `Fetch` body pipe with `Fetch.getResponseBody` (#4467).
+fn assert_hop_reads_body_after_continue(spy: &HopSpy) {
+    let commands = spy.commands.lock().expect("commands lock").clone();
+    assert!(
+        !commands
+            .iter()
+            .any(|method| method == "Fetch.getResponseBody"),
+        "browser-fetch must not call Fetch.getResponseBody: {commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|method| method == "Network.configureDurableMessages"),
+        "browser-fetch must configure durable messages on opening: {commands:?}"
+    );
+    let continue_pos = commands
+        .iter()
+        .position(|method| method == "Fetch.continueResponse")
+        .expect("Fetch.continueResponse was sent");
+    let body_pos = commands
+        .iter()
+        .position(|method| method == "Network.getResponseBody")
+        .expect("Network.getResponseBody was sent");
+    assert!(
+        continue_pos < body_pos,
+        "Fetch.continueResponse must precede Network.getResponseBody: {commands:?}"
+    );
+}
+
 /// Covers: setting:crawl.browser.page_reuse, setting:crawl.browser.spare_page, setting:crawl.browser.spare_page_idle
 #[test]
 fn kept_hop_page_reuses_target_with_zero_opens_four_commands_and_two_pauses() {
@@ -881,6 +912,7 @@ fn kept_hop_page_reuses_target_with_zero_opens_four_commands_and_two_pauses() {
             assert_eq!(work.read(Row::HopCommands) - cmds_before, 8);
             assert_eq!(work.read(Row::HopPauses) - pauses_before, 4);
             assert_eq!(spy.closed(), 0);
+            assert_hop_reads_body_after_continue(&spy);
 
             // A program page on the same Session NEVER takes the kept hop page,
             // and a hop NEVER takes a program's Spare page.

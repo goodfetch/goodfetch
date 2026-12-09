@@ -420,10 +420,9 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
 }
 
 /// Content-coding ordinals `1` and `2` fail with `navigation_failed` naming
-/// `net::ERR_CONTENT_DECODING_FAILED` on browser-fetch (ADR 0118, ADR 0119).
-/// Split out of `browser_fetch_passes_the_transport_conformance_gate` and
-/// quarantined under #4467 for the Chromium 156 Mojo `DataPipe` race so
-/// ordinals `3..=11` remain unquarantined.
+/// `net::ERR_CONTENT_DECODING_FAILED` on browser-fetch (ADR 0118, ADR 0119;
+/// regression test for #4467, where `Fetch.getResponseBody` raced Chromium 156's
+/// Mojo `DataPipe` close against `Fetch.continueResponse`).
 #[test]
 fn browser_fetch_rejects_corrupt_content_coding_ordinals_one_and_two() {
     let env = TestEnv::new();

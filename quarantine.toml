@@ -18,9 +18,3 @@
 #   vitest      its full name, suites and title joined by ` > `;
 #   playwright  its file, suites and title joined by ` › `;
 #   pytest      its node ID, `tests/test_page.py::test_title`.
-
-[[test]]
-runner = "nextest"
-id = "goodfetch-foxhound::it browser_fetch::browser_fetch_rejects_corrupt_content_coding_ordinals_one_and_two"
-issue = 4467
-date = 2026-12-05

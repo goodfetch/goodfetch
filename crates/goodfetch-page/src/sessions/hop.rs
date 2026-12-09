@@ -9,7 +9,7 @@
 //! Under `crawl.browser.page_reuse: true`, a Session keeps one hidden hop page
 //! per concurrent hop in flight, set up once (`isolate_opening`) and navigated
 //! directly by subsequent hops (`Page.navigate` + `Fetch.continueRequest` +
-//! `Fetch.getResponseBody` + `Fetch.continueResponse` = 4 commands, 2 pauses).
+//! `Fetch.continueResponse` + `Network.getResponseBody` = 4 commands, 2 pauses).
 //! Under `crawl.browser.spare_page: blank`, clean release navigates the kept
 //! hop page to `about:blank` off the hop's return path (counted in
 //! `C7.release_commands`). A hop that fails, gets a cut body, or is aborted /

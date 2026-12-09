@@ -234,8 +234,9 @@ pub(crate) struct PastAMessage;
 
 /// The body of the response `driver`'s page paused at `id`, after any
 /// content coding, read whole in one message (`Fetch.getResponseBody`):
-/// empty, and logged why, when the browser gives none or gives one whose
-/// Base64 does not decode.
+/// `Ok(None)` when the browser gave none or gave Base64 that does not decode,
+/// and `Err(PastAMessage)` when the browser's answer was past what one
+/// message carries.
 ///
 /// # Errors
 ///
@@ -245,27 +246,6 @@ pub(crate) struct PastAMessage;
 /// # Cancel safety
 ///
 /// Dropping the future loses the read; the response stays paused.
-pub(crate) async fn whole_body(driver: &PageDriver, id: &str) -> Result<Vec<u8>, PastAMessage> {
-    match read_whole(driver, id).await {
-        Ok(body) => Ok(body),
-        Err(Unread::PastAMessage) => Err(PastAMessage),
-        Err(Unread::Missing) => Ok(Vec::new()),
-    }
-}
-
-/// The body of the response `driver`'s page paused at `id`, after any
-/// content coding, as [`whole_body`] reads it: `Ok(None)` when the browser
-/// gave none or gave Base64 that does not decode, and `Err(PastAMessage)`
-/// when the browser's answer was past what one message carries.
-///
-/// # Errors
-///
-/// [`PastAMessage`] when the browser's answer was past what one message
-/// carries.
-///
-/// # Cancel safety
-///
-/// As [`whole_body`]'s.
 pub(crate) async fn whole_body_if_read(
     driver: &PageDriver,
     id: &str,

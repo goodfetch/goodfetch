@@ -92,10 +92,6 @@ pub(crate) use readers::RunStateReaders;
 /// How many writes wait for the writer before their callers wait.
 pub(crate) const MAILBOX: usize = 1024;
 
-/// How long the writer's switch of a new file to WAL waits while another
-/// connection holds the file.
-const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// The statements the writer's connection keeps prepared: more than every
 /// statement a crawl runs on its run file, the engine's and each
 /// contribution's (about 200 in all: the Frontier's admission and
@@ -335,10 +331,18 @@ pub struct RunStateOptions {
     /// Whether its writer's connections overwrite what they delete, SQLite's
     /// `secure_delete` (`security.secure_delete`, ADR 0015): on by default.
     pub secure_delete: bool,
+    /// How long the writer's switch to WAL and reader opens wait while another
+    /// connection holds the file (derived from `run_state.commit_interval`,
+    /// ADR 0059).
+    pub switch_timeout: std::time::Duration,
+    /// How long the writer's `RESTART` checkpoint waits for readers of an old
+    /// snapshot (derived from `run_state.commit_interval`, ADR 0059).
+    pub wal_restart_wait: std::time::Duration,
 }
 
 impl Default for RunStateOptions {
     fn default() -> Self {
+        let waits = crate::waits::Waits::catalog_defaults();
         Self {
             vfs: None,
             durability: Durability::default(),
@@ -348,6 +352,8 @@ impl Default for RunStateOptions {
             clock: Clock::system(),
             metrics: None,
             secure_delete: true,
+            switch_timeout: waits.run_state_switch,
+            wal_restart_wait: waits.wal_restart_wait,
         }
     }
 }
@@ -928,6 +934,7 @@ impl RunState {
             options.vfs.clone(),
             owner.blocking_threads(),
             state_owner.clone(),
+            options.switch_timeout,
         ));
         let mut writer = Writer {
             connection: WriterConnection {
@@ -1868,7 +1875,7 @@ fn open_file(
         .open(&Opening {
             folder: Folder::Exists,
             access: Access::Create,
-            wait: Wait::Switch(SWITCH_TIMEOUT),
+            wait: Wait::Switch(options.switch_timeout),
             durability: connection_durability(options.durability.synchronous(), opening),
             // Beneath every owner, so a commit beside the writer's jobs
             // counts too (ADR 0140).

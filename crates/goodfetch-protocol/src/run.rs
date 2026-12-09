@@ -735,6 +735,10 @@ pub struct RunStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub group_member: Option<String>,
+    /// The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recipe: Option<crate::recipe::RecipeManifest>,
 }
 
 /// What a start did with its Run: began it, resumed it, or found it ended
@@ -1120,6 +1124,8 @@ pub enum StartInput {
     Plan,
     /// The Response recording (ADR 0105).
     Recording,
+    /// The Recipe whose manifest opened the Run (ADR 0096).
+    Recipe,
 }
 
 /// What `run_conflict` details.

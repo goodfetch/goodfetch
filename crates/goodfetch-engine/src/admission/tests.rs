@@ -1064,3 +1064,394 @@ fn cross_domain_rewrite_attributes_backoff_and_wakeup_to_rewritten_domain() {
     assert_eq!(recorded_endings, vec![("target.test".to_owned(), true)]);
     assert_eq!(woken, Some("target.test".to_owned()));
 }
+
+#[test]
+fn apply_tightened_caps_tightens_rate_cap_downward_only() {
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let opened = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let gate = RecordingGate {
+        waiting: [("1", "a.test"), ("2", "a.test"), ("3", "a.test")]
+            .into_iter()
+            .collect(),
+        rule: SharedRule::new(BackOffRule),
+        ended_calls: Arc::default(),
+        recorded_endings: Arc::default(),
+    };
+    let mut admission = Admission::new(Box::new(gate), &opened);
+    let start = Instant::now();
+    // Uncapped: ready immediately.
+    assert!(admission.rate_held(start).is_none());
+
+    // Tighten to 60/min (1s spacing).
+    let sixty = resolve(
+        &Layers {
+            run: read(json!({ "admission": { "max_requests_per_minute": 60 } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    on_the_runtime(async |_| {
+        admission.apply_tightened_caps(&sixty).await;
+        assert!(admission.admit(start).await.is_some());
+        assert_eq!(
+            admission.rate_held(start + Duration::from_millis(500)),
+            Some(super::RateHeld {
+                until: Some(start + Duration::from_secs(1))
+            })
+        );
+
+        // Loosening to 120/min does NOT widen the tightened cap.
+        let looser = resolve(
+            &Layers {
+                run: read(json!({ "admission": { "max_requests_per_minute": 120 } })),
+                ..Layers::default()
+            },
+            Product::Collie,
+            Product::Collie,
+        )
+        .unwrap();
+        admission.apply_tightened_caps(&looser).await;
+        assert_eq!(
+            admission.rate_held(start + Duration::from_millis(500)),
+            Some(super::RateHeld {
+                until: Some(start + Duration::from_secs(1))
+            })
+        );
+
+        // Tightening to 0 admits nothing.
+        let zero = resolve(
+            &Layers {
+                run: read(json!({ "admission": { "max_requests_per_minute": 0 } })),
+                ..Layers::default()
+            },
+            Product::Collie,
+            Product::Collie,
+        )
+        .unwrap();
+        admission.apply_tightened_caps(&zero).await;
+        assert_eq!(
+            admission.rate_held(start + Duration::from_secs(10)),
+            Some(super::RateHeld { until: None })
+        );
+        assert!(
+            admission
+                .ready_at(start + Duration::from_secs(10))
+                .is_none()
+        );
+    });
+}
+
+struct ConfigurableRule(Option<u64>);
+
+impl PermitRule for ConfigurableRule {
+    type State = Stateless;
+
+    fn paces(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn concurrency(&self) -> Option<u64> {
+        self.0
+    }
+
+    fn reads(&self, _: Step) {}
+
+    fn admit(&self, _: &Stateless, in_flight: u64, _: SystemTime) -> Verdict {
+        if self.0.is_some_and(|cap| in_flight >= cap) {
+            Verdict::Busy
+        } else {
+            Verdict::Go
+        }
+    }
+
+    fn started(&self, _: &mut Stateless, _: SystemTime) {}
+
+    fn ended(
+        &self,
+        _: &mut Stateless,
+        _: u64,
+        _: Ending,
+        _: SystemTime,
+    ) -> (Option<SystemTime>, ()) {
+        (None, ())
+    }
+}
+
+struct DynamicGate {
+    waiting: std::collections::VecDeque<(&'static str, &'static str)>,
+    held: std::collections::BTreeMap<String, Instant>,
+}
+
+impl Gate for DynamicGate {
+    fn key(&self, url: &str) -> String {
+        url.to_owned()
+    }
+    fn keys(&self) -> Keys {
+        Keys::new(ToOwned::to_owned)
+    }
+    fn bound(&self) -> usize {
+        8
+    }
+    fn enqueue(&mut self, _: Waiting) -> bool {
+        false
+    }
+    fn ready_at(&self, now: Instant) -> Option<Instant> {
+        let (_, key) = self.waiting.front()?;
+        Some(self.held.get(*key).copied().map_or(now, |u| u.max(now)))
+    }
+    fn admit(&mut self, now: Instant) -> Option<Admitted> {
+        if self.ready_at(now)? > now {
+            return None;
+        }
+        let (id, key) = self.waiting.pop_front()?;
+        Some(Admitted {
+            id: id.to_owned(),
+            key: key.to_owned(),
+            drained: self.waiting.is_empty(),
+            refused_until: None,
+        })
+    }
+    fn next_key(&self, _: Instant) -> Option<String> {
+        self.waiting.front().map(|(_, key)| (*key).to_owned())
+    }
+    fn hold(&mut self, key: &str, until: Instant, _: Held) {
+        self.held.insert(key.to_owned(), until);
+    }
+    fn wake(&mut self, key: &str) {
+        self.held.remove(key);
+    }
+    fn rule(&self, settings: &Resolved) -> Option<SharedRule> {
+        let cap = settings
+            .get::<Option<u64>>(&goodfetch_protocol::politeness::POLITENESS_PROXY_CONCURRENCY);
+        Some(SharedRule::new(ConfigurableRule(cap)))
+    }
+    fn ended(&mut self, _: &str, _: Instant, _: Ended) {}
+    fn journal(&mut self, _: SystemTime, _: Instant) -> Option<Journal> {
+        None
+    }
+}
+
+#[test]
+fn apply_tightened_caps_activates_unpaced_politeness_and_never_widens_rule() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::politeness::PolitenessOptions;
+    use crate::settings::Values;
+
+    let read = |value: serde_json::Value| {
+        let map = value.as_object().unwrap().clone();
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
+    };
+    let unpaced = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": null } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let cap_one = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let cap_four = resolve(
+        &Layers {
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 4 } } })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    on_the_runtime(async |owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let gate = DynamicGate {
+            waiting: [("1", "a.test"), ("2", "a.test"), ("3", "a.test")]
+                .into_iter()
+                .collect(),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &unpaced).sharing(
+            (politeness, Some(own)),
+            Holder {
+                run_id: "run-1".to_owned(),
+                epoch: 1,
+                run_folder: std::path::PathBuf::new(),
+                delegates: false,
+            },
+            Clock::system(),
+            &unpaced,
+        );
+        // Opened unpaced: `shared` is initially None.
+        assert!(admission.shared.is_none());
+
+        // Tightening `politeness.domain.concurrency` to 1 activates `shared`!
+        admission.apply_tightened_caps(&cap_one).await;
+        assert_eq!(
+            admission.shared.as_ref().and_then(|s| s.rule.concurrency()),
+            Some(1)
+        );
+        // Trying to loosen to 4 (or null) must NEVER widen `shared.rule`.
+        admission.apply_tightened_caps(&cap_four).await;
+        assert_eq!(
+            admission.shared.as_ref().and_then(|s| s.rule.concurrency()),
+            Some(1)
+        );
+        admission.apply_tightened_caps(&unpaced).await;
+        assert_eq!(
+            admission.shared.as_ref().and_then(|s| s.rule.concurrency()),
+            Some(1)
+        );
+
+        let now = Instant::now();
+        // First request admits; second is held by the newly-activated concurrency=1 cap.
+        let first = admission.admit(now).await.expect("first admits");
+        assert!(admission.admit(now).await.is_none());
+        admission
+            .ended(&first.id, &first.key, None, now, Ended::Done)
+            .await;
+        let _ = owner;
+    });
+}
+
+fn lazy_test_politeness(
+    env: &goodfetch_test_support::TestEnv,
+    shared_owner: &std::sync::Arc<crate::tasks::TaskOwner>,
+    run_owner: &crate::tasks::TaskOwner,
+    clock: Clock,
+) -> crate::politeness::RunPoliteness {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use crate::audit::AuditLog;
+    use crate::entropy::Entropy;
+    use crate::home::Home;
+    use crate::politeness::{
+        PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use crate::secrets::{Carried, Keychain, Secrets};
+
+    let home = Home::new(env.home().to_path_buf());
+    let secrets = Secrets::new(
+        Carried {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: home.clone(),
+            entropy: Entropy::seeded(env.seed()),
+        },
+        Arc::new(AuditLog::of(&home, None, Arc::clone(shared_owner))),
+        Arc::clone(shared_owner),
+        clock,
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path: home.politeness_file(),
+        options: PolitenessOptions::default(),
+        tables: Vec::new(),
+        holder_gone: |_, _| false,
+        engine: "test-engine".to_owned(),
+        clock,
+        secrets,
+        owner: shared_owner.part("politeness"),
+    }));
+    RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: "run-cancel".to_owned(),
+        epoch: 1,
+        folder: env.home().join("runs").join("run-cancel"),
+        admits: false,
+        on_storage_failures: Box::new(|_, _| {}),
+        on_store_degraded: None,
+        owner: run_owner.state_owner(),
+    })
+}
+
+#[test]
+fn apply_tightened_caps_is_cancel_safe_across_lazy_politeness_open() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::settings::Values;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let resolve_cap = |cap: serde_json::Value| {
+        let map = json!({ "politeness": { "proxy": { "concurrency": cap } } })
+            .as_object()
+            .unwrap()
+            .clone();
+        resolve(
+            &Layers {
+                run: Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap(),
+                ..Layers::default()
+            },
+            Product::Collie,
+            Product::Collie,
+        )
+        .unwrap()
+    };
+    let (unpaced, cap_one) = (resolve_cap(json!(null)), resolve_cap(json!(1)));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::system();
+        let shared_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let run_owner = TaskOwner::root(BlockingPolicy::Threads);
+        let run_politeness = lazy_test_politeness(&env, &shared_owner, &run_owner, clock);
+        let gate = DynamicGate {
+            waiting: [("1", "a.test"), ("2", "a.test")].into_iter().collect(),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &unpaced)
+            .with_deferred_politeness(run_politeness, clock);
+
+        {
+            let mut fut = pin!(admission.apply_tightened_caps(&cap_one));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "lazy Politeness open should suspend on first poll"
+            );
+        }
+        assert!(
+            admission.shared.is_none(),
+            "dropping mid-open leaves shared uninitialized"
+        );
+
+        admission.apply_tightened_caps(&cap_one).await;
+        assert_eq!(
+            admission.shared.as_ref().and_then(|s| s.rule.concurrency()),
+            Some(1),
+            "retrying after cancel must still activate deferred Politeness"
+        );
+
+        admission.close().await;
+        run_owner.stop().await;
+        shared_owner.stop().await;
+    });
+}

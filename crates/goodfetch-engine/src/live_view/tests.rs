@@ -748,6 +748,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         masks: Masks::new(),
         clock: watched.clock,
         admission,
+        linger: crate::waits::Waits::catalog_defaults().connection_linger,
         deadline: Some(watched.clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,

@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
     Ending, Hold, Holder, KeyState, MemoryTables, Permit, PermitRule, Politeness, PolitenessTables,
-    RECLAIM_CHECK, RECOVERY, SharedRule, Step, Taken, Verdict, milliseconds, moment,
+    SharedRule, Step, Taken, Verdict, milliseconds, moment,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
@@ -204,6 +204,8 @@ pub(crate) struct ProxyRule {
     concurrency: Option<u64>,
     /// The least time between two starts, from `politeness.proxy.rate`.
     interval: Option<Duration>,
+    /// Quiet recovery window before raising a 429 ceiling (`Waits::politeness_recovery`).
+    recovery: Duration,
 }
 
 impl ProxyRule {
@@ -227,6 +229,7 @@ impl ProxyRule {
                 .get::<Option<u64>>(&POLITENESS_PROXY_RATE)
                 .filter(|rate| *rate > 0)
                 .map(|rate| Duration::from_secs(1) / u32::try_from(rate).unwrap_or(u32::MAX)),
+            recovery: settings.waits().politeness_recovery,
         })
     }
 }
@@ -312,7 +315,7 @@ impl PermitRule for ProxyRule {
                 if let (Some(ceiling), Some(changed_at)) =
                     (limits.ceiling, limits.ceiling_changed_at)
                     && in_flight.saturating_add(1) >= ceiling
-                    && now >= changed_at.saturating_add(duration_milliseconds(RECOVERY))
+                    && now >= changed_at.saturating_add(duration_milliseconds(self.recovery))
                 {
                     limits.ceiling = Some(ceiling.saturating_add(1));
                     limits.ceiling_changed_at = Some(now);
@@ -367,6 +370,7 @@ pub(crate) struct ProxyLimits {
     holder: Holder,
     key: String,
     rule: SharedRule,
+    reclaim_check: Duration,
 }
 
 impl std::fmt::Debug for ProxyLimits {
@@ -392,6 +396,7 @@ impl ProxyLimits {
         account: Account<'_>,
     ) -> Result<Option<Arc<Self>>, String> {
         let rule = ProxyRule::of(settings)?;
+        let reclaim_check = settings.waits().politeness_reclaim_check;
         Ok(match run.politeness.open(settings).await {
             Ok((politeness, holder)) => Some(Arc::new(Self {
                 run: run.identity.clone(),
@@ -400,6 +405,7 @@ impl ProxyLimits {
                 holder,
                 key: key(account),
                 rule: SharedRule::new(rule),
+                reclaim_check,
             })),
             Err(error) => {
                 tracing::warn!(%error, "the Politeness file did not open: the Session's proxy goes unlimited");
@@ -427,6 +433,7 @@ impl ProxyLimits {
             &self.rule,
             &self.run.clock(),
             &self.ending,
+            self.reclaim_check,
         )
         .await?;
         Some(ProxyPermit {
@@ -454,6 +461,7 @@ pub(crate) async fn taken(
     rule: &SharedRule,
     clock: &Clock,
     ending: &CancellationToken,
+    reclaim_check: Duration,
 ) -> Option<Permit> {
     loop {
         let mut wakes = politeness.wakes();
@@ -472,7 +480,7 @@ pub(crate) async fn taken(
                 }
             }
             Ok(Taken::Wait(None)) => {
-                let check = clock.sleep(RECLAIM_CHECK);
+                let check = clock.sleep(reclaim_check);
                 tokio::pin!(check);
                 loop {
                     tokio::select! {

@@ -582,7 +582,8 @@ fn a_stop_whose_tasks_outlive_its_cancellation_logs_how_many_and_keeps_waiting()
 
             let stopping = run.stop();
             tokio::pin!(stopping);
-            let ended_early = tokio::time::timeout(super::STOP_TOLD_AFTER * 2, &mut stopping)
+            let stop_told_after = crate::waits::Waits::catalog_defaults().task_stop_told_after;
+            let ended_early = tokio::time::timeout(stop_told_after * 2, &mut stopping)
                 .await
                 .is_ok();
             drop(release);

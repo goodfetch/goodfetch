@@ -72,7 +72,7 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::settings_error;
+use goodfetch_engine::run::{settings_error, settings_error_for_recipe};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
@@ -80,7 +80,8 @@ use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
-    RunSettings, SettingsError, Values, check_session_source, setting, value_as,
+    RunSettings, SettingsError, Values, check_recipe_entry_in_product, check_session_source,
+    setting, value_as,
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{
@@ -4136,14 +4137,23 @@ pub(crate) fn mark_session_closed(
 /// Session's own `source` argument carries its caller's model flag.
 fn read_scope_settings(
     settings: &Map<String, Value>,
+    run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
     let mut values = if settings.is_empty() {
         Values::default()
     } else {
-        Values::read(SettingsLayer::Run, settings, context.identity().product)
-            .map_err(|error| settings_error(&error, context))?
-            .from_origin(RunOrigin::Settings)
+        let recipe = run.identity.recipe();
+        let values = Values::read(SettingsLayer::Run, settings, context.identity().product)
+            .map_err(|error| settings_error_for_recipe(&error, recipe, context))?
+            .from_origin(RunOrigin::Settings);
+        if let Some(recipe) = recipe {
+            for (name, value) in values.applied() {
+                check_recipe_entry_in_product(name, value, recipe.product)
+                    .map_err(|error| settings_error_for_recipe(&error, Some(recipe), context))?;
+            }
+        }
+        values
     };
     if context.surface().acts_for_model() {
         values = values.from_model();
@@ -4156,7 +4166,7 @@ fn own_settings(
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
-    let values = read_scope_settings(settings, context)?;
+    let values = read_scope_settings(settings, run, context)?;
     if settings.is_empty() {
         return Ok(values);
     }
@@ -4240,7 +4250,7 @@ fn page_settings(
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
-    let values = read_scope_settings(settings, context)?;
+    let values = read_scope_settings(settings, run, context)?;
     if settings.is_empty() {
         return Ok(values);
     }

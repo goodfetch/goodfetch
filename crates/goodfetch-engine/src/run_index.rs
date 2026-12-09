@@ -48,9 +48,6 @@ use crate::sqlite_store::{
 use crate::stored_time::StoredTime;
 use crate::tasks::{ActorStopped, TaskOwner};
 
-/// How long a write waits for another engine's.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
 const SCHEMA: &[&str] = &[
     lowest_minor::FORMAT_TABLE,
     "CREATE TABLE IF NOT EXISTS runs (
@@ -194,6 +191,18 @@ impl RunIndex {
             written,
             mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store)
+            && let Some(file) = store.file_mut()
+        {
+            file.settings = Some(settings);
+        }
+        self
     }
 
     /// Attaches a Browser host outgoing connection so consent walls encountered
@@ -637,6 +646,7 @@ pub(crate) struct IndexFile {
     /// Set once a transaction finds the lowest minor raised past the
     /// engine.
     locked_out: Arc<watch::Sender<bool>>,
+    settings: Option<crate::settings::Settings>,
 }
 
 /// What a transaction of the index fails with: SQLite's error, or its
@@ -669,7 +679,7 @@ impl StoreFile for IndexFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(self.busy_timeout()),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: None,
@@ -733,7 +743,15 @@ impl IndexFile {
             opener,
             vfs,
             locked_out,
+            settings: None,
         }
+    }
+
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy_short,
+            |settings| settings.waits_now().store_busy_short,
+        )
     }
 
     /// Runs `work` in one transaction of `connection`, after checking the

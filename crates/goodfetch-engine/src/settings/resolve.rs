@@ -10,26 +10,38 @@
 //! one over another, so a key's authority, caps and bounds read side by
 //! side.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
+use goodfetch_protocol::audit::AUDIT_RETENTION;
+use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::{Authority, Product, Setting, ValueKind};
-use goodfetch_protocol::entries::{ANALYSIS_BUDGET_RULE, PRESET_SOURCES, PresetSource, YIELDING};
-use goodfetch_protocol::governor::{THREAD_COUNT_SHAPE, ThreadCount};
+use goodfetch_protocol::connection::TIMEOUT_HELLO;
+use goodfetch_protocol::entries::{
+    ANALYSIS_BUDGET_RULE, PRESET_SOURCES, PresetSource, YIELDING, others_part,
+    plugin_kind_chosen_by,
+};
+use goodfetch_protocol::governor::{SAMPLE_INTERVAL, THREAD_COUNT_SHAPE, ThreadCount};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::PLUGINS;
+use goodfetch_protocol::politeness::POLITENESS_DEGRADED_MAX;
 use goodfetch_protocol::recipe::RecipeManifest;
-use goodfetch_protocol::run::durability::{BATCH_THRESHOLD_SHAPE, BatchThreshold};
+use goodfetch_protocol::run::durability::{
+    BATCH_THRESHOLD_SHAPE, BatchThreshold, RUN_STATE_COMMIT_INTERVAL,
+};
 use goodfetch_protocol::run::{
     RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
+use goodfetch_protocol::secrets::TIMEOUT_SECRET;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     ExplainedSetting, Exposure, RunOrigin, SESSION_SOURCE, SettingLimit, SettingPreset,
-    SettingsExplanation, SettingsFile, SettingsLayer, WeakenedSetting,
+    SettingsExplanation, SettingsFile, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_FIRST_BYTE,
+    TIMEOUT_LAUNCH, TIMEOUT_PLUGIN, WeakenedSetting,
 };
 use serde_json::Value;
 
@@ -57,6 +69,15 @@ pub struct Policy {
     pub managed: Option<goodfetch_protocol::usage::Managed>,
 }
 
+/// Whether a setting of `kind` accepts an Operator policy cap (a count or a
+/// duration).
+const fn can_cap(kind: &ValueKind) -> bool {
+    matches!(
+        kind,
+        ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::Duration
+    )
+}
+
 impl Policy {
     /// Checks that each cap is on a count or a duration, the only kinds a
     /// cap bounds.
@@ -67,10 +88,7 @@ impl Policy {
     pub fn check_caps(&self) -> Result<(), SettingsError> {
         for name in self.cap.keys() {
             let capped = keys::find(name).map(|key| key.setting.kind);
-            if !matches!(
-                capped,
-                Some(ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::Duration)
-            ) {
+            if !capped.as_ref().is_some_and(can_cap) {
                 return Err(SettingsError::Invalid {
                     key: (*name).to_owned(),
                     layer: Some(SettingsLayer::OperatorPolicy),
@@ -82,11 +100,22 @@ impl Policy {
     }
 }
 
+/// The Recipe whose manifest opened a Run: its name and the Product its
+/// manifest declares (ADR 0096).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunRecipe {
+    /// The Recipe's name.
+    pub name: String,
+    /// The Product its manifest names.
+    pub product: Product,
+}
+
 /// A Recipe's layer: the settings it declares, locked unless exposed, and
 /// those it exposes, with their bounds (ADR 0028).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recipe {
     name: String,
+    product: Product,
     declared: Values,
     expose: BTreeMap<&'static str, Exposure>,
 }
@@ -119,18 +148,64 @@ impl Recipe {
                     needs: key.product,
                 });
             }
+            if let Some((_, needs)) = plugin_kind_chosen_by(name)
+                && !manifest.product.contains(needs)
+            {
+                return Err(SettingsError::NotInProduct {
+                    key: name.clone(),
+                    needs,
+                });
+            }
+            if !manifest.product.contains(key.product) {
+                return Err(not_applicable_for_product(
+                    name,
+                    SettingsLayer::Recipe,
+                    key.product,
+                    manifest.product,
+                ));
+            }
             expose.insert(key.setting.name, exposure.clone());
         }
         Ok(Self {
             name: manifest.name.clone(),
+            product: manifest.product,
             declared,
             expose,
+        })
+    }
+
+    /// Restores a Recipe layer carrying only its persisted identity (`name`
+    /// and `product`) for a resumed Run (ADR 0096).
+    ///
+    /// # Errors
+    ///
+    /// `not_in_product` when `engine` lacks `identity.product`.
+    pub(crate) fn from_identity(
+        identity: &RunRecipe,
+        engine: Product,
+    ) -> Result<Self, SettingsError> {
+        if !engine.contains(identity.product) {
+            return Err(SettingsError::NotInProduct {
+                key: identity.name.clone(),
+                needs: identity.product,
+            });
+        }
+        Ok(Self {
+            name: identity.name.clone(),
+            product: identity.product,
+            declared: Values::default(),
+            expose: BTreeMap::new(),
         })
     }
 
     /// The Recipe's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The Product the Recipe's manifest names (ADR 0096).
+    pub fn product(&self) -> Product {
+        self.product
     }
 }
 
@@ -245,8 +320,8 @@ pub struct Resolved {
     settings: BTreeMap<&'static str, Effective>,
     unapplied: BTreeMap<&'static str, Unapplied>,
     policy_version: Option<String>,
-    /// Whether a Recipe's layer took part.
-    recipe_run: bool,
+    /// The Recipe whose layer took part, when the Run is one's (ADR 0096).
+    recipe: Option<RunRecipe>,
     /// Whether the Client that opened the Run reached an Exposed Daemon's
     /// address (ADR 0049).
     exposed: bool,
@@ -276,6 +351,80 @@ impl Resolved {
         self.unapplied.insert(key, unapplied);
     }
 
+    /// Returns a copy of these resolved settings with any tightened Operator
+    /// policy caps in `caps` applied downward-only (ADR 0031), or `None` when
+    /// no effective value exceeds a cap in `caps`.
+    ///
+    /// Loosened or absent caps never widen a value the Run already resolved
+    /// under, and `policy_version` stays the one the Run opened with.
+    #[must_use]
+    pub fn with_tightened_caps(&self, caps: &Values) -> Option<Self> {
+        let mut tightened: Option<Self> = None;
+        for (name, cap) in caps.applied() {
+            let Some(bound) = cap.as_u64() else {
+                continue;
+            };
+            let Some(current) = self.settings.get(name) else {
+                continue;
+            };
+            if !above(&current.value, bound) {
+                continue;
+            }
+            let resolved = tightened.get_or_insert_with(|| self.clone());
+            if let Some(effective) = resolved.settings.get_mut(name) {
+                effective.value = cap.clone();
+                effective.layer = SettingsLayer::OperatorPolicy;
+                effective.origin = None;
+                effective.preset = None;
+                effective.for_model = false;
+                effective.cap = Some(cap.clone());
+                effective.weakens = keys::find(name)
+                    .and_then(|key| key.setting.weakens)
+                    .is_some_and(|weakens| weakens(&effective.value));
+            }
+        }
+        tightened
+    }
+
+    /// Merges any strictly tighter count or duration bounds from `candidate`
+    /// downward-only into `self`, preserving every other setting and never
+    /// widening an existing bound. Returns `None` when nothing tightens.
+    #[must_use]
+    pub(crate) fn tighten_from(&self, candidate: &Self) -> Option<Self> {
+        let mut tightened: Option<Self> = None;
+        for (name, incoming) in &candidate.settings {
+            let Some(key) = keys::find(name) else {
+                continue;
+            };
+            if !can_cap(&key.setting.kind) {
+                continue;
+            }
+            let Some(bound) = incoming.value.as_u64() else {
+                continue;
+            };
+            let Some(current) = self.settings.get(name) else {
+                continue;
+            };
+            if !above(&current.value, bound) {
+                continue;
+            }
+            let resolved = tightened.get_or_insert_with(|| self.clone());
+            if let Some(effective) = resolved.settings.get_mut(name) {
+                effective.value = incoming.value.clone();
+                effective.layer = incoming.layer;
+                effective.origin.clone_from(&incoming.origin);
+                effective.preset.clone_from(&incoming.preset);
+                effective.for_model = incoming.for_model;
+                effective.cap.clone_from(&incoming.cap);
+                effective.weakens = key
+                    .setting
+                    .weakens
+                    .is_some_and(|weakens| weakens(&effective.value));
+            }
+        }
+        tightened
+    }
+
     /// The layer that set the entry `entry` of `setting`, one whose layers
     /// set each entry on its own, as `plugins` does; none for an entry no
     /// layer set.
@@ -288,6 +437,25 @@ impl Resolved {
     pub fn entry_for_model(&self, setting: &Setting, entry: &str) -> bool {
         self.effective(setting)
             .is_some_and(|effective| effective.entries_for_model.contains(entry))
+    }
+
+    /// Derives every engine wait duration from these resolved settings
+    /// (ADR 0059).
+    #[must_use]
+    pub fn waits(&self) -> crate::waits::Waits {
+        crate::waits::Waits::from_inputs(crate::waits::WaitInputs {
+            timeout_hello: self.get(&TIMEOUT_HELLO),
+            timeout_close: self.get(&TIMEOUT_CLOSE),
+            timeout_launch: self.get(&TIMEOUT_LAUNCH),
+            timeout_secret: self.get(&TIMEOUT_SECRET),
+            timeout_plugin: self.get(&TIMEOUT_PLUGIN),
+            timeout_first_byte: self.get(&TIMEOUT_FIRST_BYTE),
+            max_unused_age: self.get(&MAX_UNUSED_AGE),
+            audit_retention: self.get(&AUDIT_RETENTION),
+            governor_sample_interval: self.get(&SAMPLE_INTERVAL),
+            politeness_degraded_max: self.get(&POLITENESS_DEGRADED_MAX),
+            run_state_commit_interval: self.get(&RUN_STATE_COMMIT_INTERVAL),
+        })
     }
 
     /// Each `timeout.*` Duration setting the Product honours that resolves a
@@ -483,7 +651,12 @@ impl Resolved {
 
     /// Whether the Run is a Recipe's.
     pub fn recipe_run(&self) -> bool {
-        self.recipe_run
+        self.recipe.is_some()
+    }
+
+    /// The Recipe whose manifest opened this Run, if any (ADR 0096).
+    pub fn recipe(&self) -> Option<&RunRecipe> {
+        self.recipe.as_ref()
     }
 
     /// Whether the Client that opened the Run reached an Exposed Daemon's
@@ -855,28 +1028,80 @@ fn honouring(product: Product) -> Vec<Product> {
         .collect()
 }
 
+/// Builds the `setting_not_applicable` error for a key belonging to `product`
+/// that was set explicitly on a Run of `run` (ADRs 0083 and 0096).
+fn not_applicable_for_product(
+    name: &str,
+    layer: SettingsLayer,
+    product: Product,
+    run: Product,
+) -> SettingsError {
+    SettingsError::NotApplicable {
+        key: name.to_owned(),
+        layer,
+        fix: format!(
+            "`{name}` applies to a {} Run only; leave it out of a {} Run",
+            product.name(),
+            run.name()
+        ),
+    }
+}
+
+/// Checks whether one explicit setting entry (`name`, `value`) asks for a
+/// Plugin kind or Hook stage outside a Recipe's declared Product `run`
+/// (ADR 0096).
+///
+/// Non-plugin Foxhound settings such as `crawl.max_requests` pass here so the
+/// caller keeps ADR 0083's `setting_not_applicable` on a Foxhound engine
+/// running a Collie-named Recipe.
+///
+/// # Errors
+///
+/// `not_in_product` for a setting that chooses a Plugin kind `run` lacks (such
+/// as `fetch.backend` or `sinks`), or a `hooks` entry naming a Hook stage or
+/// field `run` lacks (such as `sample_crawled_page`).
+pub fn check_recipe_entry_in_product(
+    name: &str,
+    value: &Value,
+    run: Product,
+) -> Result<(), SettingsError> {
+    if let Some((_, needs)) = plugin_kind_chosen_by(name)
+        && !run.contains(needs)
+    {
+        return Err(SettingsError::NotInProduct {
+            key: name.to_owned(),
+            needs,
+        });
+    }
+    if name == HOOKS.name
+        && let Some(part) = others_part(&HOOKS, value, run)
+    {
+        return Err(SettingsError::NotInProduct {
+            key: part.first,
+            needs: part.needs,
+        });
+    }
+    Ok(())
+}
+
 /// Resolves `layers` for a Run that needs `run` on an engine of `engine`.
 ///
 /// # Errors
 ///
-/// The first refusal, by key: `setting_locked` for a value a lower layer
-/// locked, capped or reserved, or outside a Recipe's bounds;
+/// The first refusal, by key: `not_in_product` for a Plugin kind or Hook stage
+/// outside a Recipe's declared Product (ADR 0096); `setting_locked` for a value
+/// a lower layer locked, capped or reserved, or outside a Recipe's bounds;
 /// `setting_not_applicable` for a key set in a layer that may not hold it,
 /// or on a Run of a Product that does not honour it.
 pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolved, SettingsError> {
     for (layer, values) in explicit_layers(layers) {
-        for name in values.keys() {
+        for (name, value) in values.applied() {
+            if layers.recipe.is_some() {
+                check_recipe_entry_in_product(name, value, run)?;
+            }
             let product = keys::find(name).map_or(Product::Collie, |key| key.product);
             if !run.contains(product) {
-                return Err(SettingsError::NotApplicable {
-                    key: (*name).to_owned(),
-                    layer,
-                    fix: format!(
-                        "`{name}` applies to a {} Run only; leave it out of a {} Run",
-                        product.name(),
-                        run.name()
-                    ),
-                });
+                return Err(not_applicable_for_product(name, layer, product, run));
             }
         }
     }
@@ -884,7 +1109,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
     let mut preset_selectors: Vec<(PresetSource, Effective)> = Vec::new();
     for source in PRESET_SOURCES {
         if let Some(key) = keys::find(source.setting.name).filter(honoured) {
-            let effective = resolve_key(layers, key, None)?;
+            let effective = resolve_key(layers, key, None, run)?;
             preset_selectors.push((source, effective));
         }
     }
@@ -899,7 +1124,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
             let unfolded = preset_selectors
                 .iter()
                 .find_map(|(source, effective)| unfolded(*source, effective, key));
-            resolve_key(layers, key, unfolded.as_ref())?
+            resolve_key(layers, key, unfolded.as_ref(), run)?
         };
         settings.insert(key.setting.name, effective);
     }
@@ -908,7 +1133,10 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
         settings,
         unapplied: unapplied(layers, run),
         policy_version: layers.operator_policy.version.clone(),
-        recipe_run: layers.recipe.is_some(),
+        recipe: layers.recipe.as_ref().map(|recipe| RunRecipe {
+            name: recipe.name.clone(),
+            product: recipe.product,
+        }),
         exposed: false,
         session_keys: BTreeSet::new(),
     })
@@ -998,6 +1226,17 @@ fn unapplied(layers: &Layers, run: Product) -> BTreeMap<&'static str, Unapplied>
                         product: key.product,
                     },
                 );
+            } else if name == HOOKS.name
+                && let Some(part) = others_part(&HOOKS, value, run)
+            {
+                unapplied.insert(
+                    name,
+                    Unapplied {
+                        value: part.theirs,
+                        layer,
+                        product: part.needs,
+                    },
+                );
             }
         }
     }
@@ -1059,10 +1298,24 @@ impl Unfolded {
     }
 }
 
+/// Strips parts of `value` that only a Product `run` lacks honours (Foxhound-only
+/// Hook stages and fields on `hooks`), so shared configuration layers read on a
+/// Foxhound engine match Collie's engine for a Collie-named Recipe run (ADR 0096).
+fn strip_for_run<'a>(name: &str, value: &'a Value, run: Product) -> Cow<'a, Value> {
+    if name == HOOKS.name
+        && let Some(part) = others_part(&HOOKS, value, run)
+    {
+        Cow::Owned(part.kept)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn resolve_key(
     layers: &Layers,
     key: Key,
     unfolded: Option<&Unfolded>,
+    run: Product,
 ) -> Result<Effective, SettingsError> {
     let setting = key.setting;
     let name = setting.name;
@@ -1072,7 +1325,8 @@ fn resolve_key(
     let locked = policy.lock.get(name);
     let set = locked.or_else(|| policy.settings.get(name));
     if let Some(value) = set {
-        take(&mut state, key, SettingsLayer::OperatorPolicy, value, None)?;
+        let value = strip_for_run(name, value, run);
+        take(&mut state, key, SettingsLayer::OperatorPolicy, &value, None)?;
     }
     if locked.is_some() || Unfolded::locks_at(unfolded, SettingsLayer::OperatorPolicy) {
         state.locked = Some(limit(
@@ -1083,11 +1337,12 @@ fn resolve_key(
     }
     unfold(&mut state, key, unfolded, SettingsLayer::UserConfiguration)?;
     if let Some(value) = layers.user_configuration.get(name) {
+        let value = strip_for_run(name, value, run);
         take(
             &mut state,
             key,
             SettingsLayer::UserConfiguration,
-            value,
+            &value,
             None,
         )?;
     }
@@ -1102,7 +1357,8 @@ fn resolve_key(
                 ),
             });
         }
-        take(&mut state, key, SettingsLayer::GroupMember, value, None)?;
+        let value = strip_for_run(name, value, run);
+        take(&mut state, key, SettingsLayer::GroupMember, &value, None)?;
     }
     unfold(
         &mut state,
@@ -1111,11 +1367,12 @@ fn resolve_key(
         SettingsLayer::ProjectConfiguration,
     )?;
     if let Some(value) = layers.project_configuration.get(name) {
+        let value = strip_for_run(name, value, run);
         take(
             &mut state,
             key,
             SettingsLayer::ProjectConfiguration,
-            value,
+            &value,
             Some(layers.project_configuration.given()),
         )?;
     }

@@ -32,10 +32,6 @@ use crate::sqlite_store::{
     self, Access, Durability, File, Folder, OpenError, Opening, Schema, Wait,
 };
 
-/// How long a write waits for another connection's, as a Daemon handing
-/// over to the next one's.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// The tables of this version. A newer minor only adds tables and columns,
 /// each column with a default.
 const SCHEMA: &[&str] = &[
@@ -143,7 +139,25 @@ impl AccountsStore {
     ///
     /// As [`AccountsStore::open`].
     pub fn of(home: &Home, version: &ProductVersion) -> Result<Self, AccountsStoreError> {
-        Self::open(&home.accounts_store(version), None)
+        Self::of_with_timeout(
+            home,
+            version,
+            crate::waits::Waits::catalog_defaults().store_busy,
+        )
+    }
+
+    /// Opens the store of `home`'s major of `version`, waiting up to
+    /// `busy_timeout` for another connection's lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountsStore::open`].
+    pub fn of_with_timeout(
+        home: &Home,
+        version: &ProductVersion,
+        busy_timeout: Duration,
+    ) -> Result<Self, AccountsStoreError> {
+        Self::open_with_timeout(&home.accounts_store(version), None, busy_timeout)
     }
 
     /// Opens the store at `path`, through the SQLite VFS named `vfs` (none
@@ -155,12 +169,30 @@ impl AccountsStore {
     /// `Format` for a store of a version this engine cannot read, `Sqlite`
     /// when it cannot be opened.
     pub fn open(path: &Path, vfs: Option<&str>) -> Result<Self, AccountsStoreError> {
+        Self::open_with_timeout(
+            path,
+            vfs,
+            crate::waits::Waits::catalog_defaults().store_busy,
+        )
+    }
+
+    /// Opens the store at `path`, waiting up to `busy_timeout` for another
+    /// connection's lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountsStore::open`].
+    pub fn open_with_timeout(
+        path: &Path,
+        vfs: Option<&str>,
+        busy_timeout: Duration,
+    ) -> Result<Self, AccountsStoreError> {
         let failed = |error: &dyn std::fmt::Display| sqlite_error(path, error);
         let connection = File::new(path, vfs)
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(busy_timeout),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: Some(Schema {

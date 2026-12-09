@@ -385,6 +385,7 @@ fn no_foxhound(id: &Value) -> String {
         fix: "Connect needing Collie, or to a gateway that runs Foxhound's engine.".to_owned(),
         install: None,
         handover: false,
+        recipe: None,
     };
     refusal(
         id,

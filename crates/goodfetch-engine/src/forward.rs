@@ -44,9 +44,6 @@ mod to_the_daemon;
 pub use to_the_daemon::DaemonReach;
 pub(crate) use to_the_daemon::{ThroughTheReach, answered_failure};
 
-/// How long the owner has to answer `hello`: a live owner answers at once.
-const HELLO_DEADLINE: Duration = Duration::from_secs(5);
-
 /// Why a forwarded call came to nothing.
 #[derive(Debug, thiserror::Error)]
 enum NoAnswer {
@@ -347,13 +344,14 @@ impl ToOwner {
         let (reader, mut writer) = connection.split();
         let mut lines = BufReader::new(reader).lines();
         send(&mut writer, 0, HELLO, hello).await?;
+        let hello_deadline = self.settings.waits().await.forward_hello_deadline;
         let hello_answer = tokio::select! {
             answer = reply(&mut lines, 0) => answer.map_err(|error| match error {
                 NoAnswer::Unread(io) => NoAnswer::HelloUnread(io),
                 NoAnswer::Closed => NoAnswer::HelloClosed,
                 other => other,
             })?,
-            () = self.clock.sleep(HELLO_DEADLINE) => return Err(NoAnswer::HelloUnanswered),
+            () = self.clock.sleep(hello_deadline) => return Err(NoAnswer::HelloUnanswered),
             () = cancelled(cancel) => return Err(NoAnswer::Cancelled),
         };
         hello_answer.map_err(|failure| NoAnswer::HelloRefused(failure.data.code))?;

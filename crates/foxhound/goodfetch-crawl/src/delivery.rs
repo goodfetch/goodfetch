@@ -733,6 +733,45 @@ impl Read {
             },
         }
     }
+
+    /// Applies any Operator policy caps tightened in `resolved` downward-only
+    /// without widening any bound this crawl already holds (ADR 0031).
+    fn tighten_from(&mut self, resolved: &Resolved) {
+        self.policy.tighten_from(resolved);
+        self.pool.tighten_from(resolved);
+        if let (Some(current), Some(next)) = (
+            self.longest_wait,
+            goodfetch_frontier::longest_wait(resolved),
+        ) {
+            self.longest_wait = Some(current.min(next));
+        }
+    }
+}
+
+/// Refreshes `read`, `admission`, and `wakes` from the engine's settings
+/// snapshot when its read counter advanced, applying only tightened Operator
+/// policy caps downward-only and reading no file (ADRs 0031 and 0140).
+async fn refresh_tightened_caps(
+    settings: &RunSettings,
+    seen_snapshot: &mut u64,
+    effective_resolved: &mut std::borrow::Cow<'_, Resolved>,
+    read: &mut Read,
+    admission: &mut Admission,
+    wakes: &mut Option<goodfetch_engine::admission::Wakes>,
+) {
+    let current = settings.snapshot_read();
+    if current == *seen_snapshot {
+        return;
+    }
+    *seen_snapshot = current;
+    if let Some(tightened) = settings.apply_snapshot_caps(effective_resolved.as_ref()) {
+        read.tighten_from(&tightened);
+        admission.apply_tightened_caps(&tightened).await;
+        if wakes.is_none() {
+            *wakes = admission.wakes();
+        }
+        *effective_resolved = std::borrow::Cow::Owned(tightened);
+    }
 }
 
 /// Why the delivery loop stops admitting work and ends once nothing is in
@@ -1228,13 +1267,32 @@ async fn deliver(
     let lessons = Lessons::of(run.identity(), state.frontier());
     let mut pages = Pages::new(run, in_flight, lessons);
     let (taught, mut settling) = (state.taught(), Settlements::new());
-    // Resolved once, as the Run opened: no turn reads the settings again
-    // (ADR 0138).
-    let (resolved, read) = (settings.resolved(), Read::of(settings.resolved()));
+    // Opened with the Run's resolved settings; tightened Operator policy caps
+    // reach the loop through the engine's settings snapshot with zero file
+    // reads per admission (ADRs 0031 and 0140). Initialize `seen_snapshot` from
+    // the snapshot read the Run opened under so caps written between
+    // `Settings::open` and loop entry are never skipped.
+    let mut seen_snapshot = settings.opened_snapshot_read();
+    let mut effective_resolved = std::borrow::Cow::Borrowed(settings.resolved());
+    let mut read = Read::of(&effective_resolved);
     let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
-    let (mut maintenance, mut websub) =
-        start_continuous(run, read.continuous, resolved, websub_registry).await;
+    let (mut maintenance, mut websub) = start_continuous(
+        run,
+        read.continuous,
+        effective_resolved.as_ref(),
+        websub_registry,
+    )
+    .await;
     loop {
+        refresh_tightened_caps(
+            settings,
+            &mut seen_snapshot,
+            &mut effective_resolved,
+            &mut read,
+            &mut admission,
+            &mut wakes,
+        )
+        .await;
         if let Some(maint) = &mut maintenance {
             maint.maybe_run(run, &mut state).await;
         }
@@ -1268,7 +1326,7 @@ async fn deliver(
             let serving = (&mut *servers, &mut *arrivals, in_flight);
             let continuous = (maintenance.as_ref(), websub.as_deref_mut());
             match idled(
-                (run, resolved),
+                (run, effective_resolved.as_ref()),
                 state,
                 serving,
                 continuous,
@@ -1321,7 +1379,7 @@ async fn deliver(
             ),
             websub.as_deref(),
         );
-        let shown = (resolved, read.policy);
+        let shown = (effective_resolved.as_ref(), read.policy);
         let handlers = if halt.is_some() {
             progress::HandlerRoom::Held
         } else if free {
@@ -1379,6 +1437,15 @@ async fn deliver(
             }
             moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
             ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
+                refresh_tightened_caps(
+                    settings,
+                    &mut seen_snapshot,
+                    &mut effective_resolved,
+                    &mut read,
+                    &mut admission,
+                    &mut wakes,
+                )
+                .await;
                 let state = (&mut state, fetching);
                 let settlement =
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;

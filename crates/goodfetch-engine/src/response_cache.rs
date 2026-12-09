@@ -107,10 +107,6 @@ const INDEX: &str = "index.sqlite";
 /// The body files' folder in the cache's folder.
 const BODIES: &str = "bodies";
 
-/// How long a write waits for another engine's, and a lookup while SQLite
-/// answers busy.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// A cache's commits survive a process crash; a power cut may roll the
 /// last back, which loses entries a later fetch stores again, never the
 /// file.
@@ -377,6 +373,7 @@ struct CacheFile {
     partials: Mutex<u64>,
     /// The hits' uses not written yet.
     uses: Arc<Mutex<Uses>>,
+    settings: Option<crate::settings::Settings>,
 }
 
 /// The hits' uses not written yet, and whether a flush of them is on its
@@ -451,6 +448,7 @@ impl ResponseCache {
             bodies_made: OnceLock::new(),
             partials: Mutex::owned(0, state_owner),
             uses: Arc::clone(&uses),
+            settings: None,
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -467,6 +465,18 @@ impl ResponseCache {
             has_remote: Arc::new(AtomicBool::new(false)),
             remote: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store)
+            && let Some(file) = store.file_mut()
+        {
+            file.settings = Some(settings);
+        }
+        self
     }
 
     /// Attaches a Browser host reverse transport so cache reads and writes
@@ -1425,14 +1435,21 @@ impl CacheFile {
         Ok(())
     }
 
-    /// A connection to the index opened with `access`, waiting up to
-    /// [`BUSY_TIMEOUT`] where SQLite answers busy.
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        )
+    }
+
+    /// A connection to the index opened with `access`, waiting up to the
+    /// derived busy timeout where SQLite answers busy.
     fn connect(&self, access: Access) -> Result<Connection, ResponseCacheError> {
         let connection = File::new(&self.index, self.vfs.as_deref())
             .connect(access)
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         connection
-            .busy_timeout(BUSY_TIMEOUT)
+            .busy_timeout(self.busy_timeout())
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         Ok(connection)
     }
@@ -1460,7 +1477,7 @@ impl StoreFile for CacheFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(self.busy_timeout()),
                 durability: DURABILITY,
                 counting: None,
                 schema: Some(Schema {

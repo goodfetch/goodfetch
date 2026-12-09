@@ -883,7 +883,7 @@ impl Engine {
                 Arc::new(owner.part("engine's stores")),
                 part_stopped_with(owner, "engine's store connections"),
             ),
-            (self.metrics.counted_work().clone(), &governor),
+            (self.metrics.counted_work().clone(), &governor, &settings),
             &self.user_stores,
         );
         let needs_you =
@@ -957,6 +957,7 @@ impl Engine {
                 engine: context.clone(),
                 secrets,
                 product: self.identity().product,
+                engine_identity: self.identity().clone(),
                 reached_at,
                 forwarder,
                 version: self.identity().product_version.clone(),
@@ -1216,7 +1217,7 @@ impl Engine {
         network: Network,
         dependencies: Dependencies,
     ) -> Result<(), AttachedFailure> {
-        self.attached(network, dependencies, None).await
+        Box::pin(self.attached(network, dependencies, None)).await
     }
 
     /// Runs as an Attached engine, as [`Engine::run_attached`] does, and
@@ -1240,7 +1241,7 @@ impl Engine {
         dependencies: Dependencies,
         ops: OpsOptions,
     ) -> Result<(), AttachedFailure> {
-        self.attached(network, dependencies, Some(ops)).await
+        Box::pin(self.attached(network, dependencies, Some(ops))).await
     }
 
     async fn attached(
@@ -1438,7 +1439,8 @@ async fn sync_group_redirect_config(context: &EngineContext) {
         return;
     };
     context.set_group_member(Some(row.member_name.clone()));
-    let client = crate::ledger::RedirectClient::new(row);
+    let timeout = context.waits().await.peer_redirect_timeout;
+    let client = crate::ledger::RedirectClient::new(row).with_timeout(timeout);
     let fetched = context
         .owner()
         .blocking(move || client.fetch_config())
@@ -1652,7 +1654,8 @@ async fn accept_private_connections(
     events: Events,
     context: EngineContext,
 ) {
-    let mut accepts = daemon::Accepts::new(listener, context.clock());
+    let mut accepts =
+        daemon::Accepts::new(listener, context.clock()).with_settings(context.settings().clone());
     loop {
         let connection = tokio::select! {
             () = owner.token().cancelled() => return,

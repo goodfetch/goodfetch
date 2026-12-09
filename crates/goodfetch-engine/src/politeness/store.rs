@@ -46,10 +46,6 @@ use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::dns::HostMapping;
 
-/// Default timeout for a single Politeness store command or connection
-/// attempt before it is treated as [`StoreError::Unreachable`].
-const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// The layout's frozen major: every key and channel lives under it, and a
 /// newer layout only adds.
 pub const LAYOUT_MAJOR: u32 = 0;
@@ -511,7 +507,7 @@ impl PolitenessStore {
             configuration,
             password,
             resolve,
-            DEFAULT_COMMAND_TIMEOUT,
+            crate::waits::Waits::catalog_defaults().politeness_command_timeout,
             CountedWork::default(),
         )
         .await
@@ -557,7 +553,7 @@ impl PolitenessStore {
     /// Sets the timeout for store commands and reconnection attempts.
     #[must_use]
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
-        self.command_timeout = timeout.max(Duration::from_millis(50));
+        self.command_timeout = crate::waits::at_least_one_ms(timeout);
         self
     }
 

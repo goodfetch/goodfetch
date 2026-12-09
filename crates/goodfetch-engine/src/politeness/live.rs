@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::politeness::store::{POLITENESS_STORE, PolitenessStoreConfiguration};
-use goodfetch_protocol::politeness::{
-    POLITENESS_DEGRADED_MAX, POLITENESS_DELEGATION, POLITENESS_SHARING,
-};
+use goodfetch_protocol::politeness::{POLITENESS_DELEGATION, POLITENESS_SHARING};
 use goodfetch_protocol::secrets::TIMEOUT_SECRET;
 use goodfetch_protocol::settings::{TIMEOUT_ACTION, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use tokio::sync::{OnceCell, watch};
@@ -157,14 +155,35 @@ impl SharedPoliteness {
             None => None,
         };
         let resolve = HostMapping::of(settings);
+        let waits = settings.waits();
+        let default_waits = crate::waits::Waits::catalog_defaults();
         let mut options = self.options.clone();
-        options.store_degraded_max = settings.get::<Duration>(&POLITENESS_DEGRADED_MAX);
+        if options.store_delegation_ttl == default_waits.politeness_delegation_ttl {
+            options.store_delegation_ttl = waits.politeness_delegation_ttl;
+        }
+        if options.store_permit_lease == default_waits.politeness_permit_lease {
+            options.store_permit_lease = waits.politeness_permit_lease;
+        }
+        if options.store_heartbeat_ttl == default_waits.politeness_heartbeat_ttl {
+            options.store_heartbeat_ttl = waits.politeness_heartbeat_ttl;
+        }
+        if options.store_reconnect_initial == default_waits.politeness_reconnect_initial {
+            options.store_reconnect_initial = waits.politeness_reconnect_initial;
+        }
+        options.store_degraded_max = waits.politeness_degraded_max;
+        options.store_reconnect_max = waits.politeness_reconnect_max;
+        options.store_tick_min = waits.politeness_store_tick_min;
+        options.store_tick_max = waits.politeness_store_tick_max;
+        options.busy_timeout = waits.store_busy_short;
+        options.wake_grace = waits.politeness_wake_grace;
         if longest_timeout > Duration::ZERO
-            && options.store_request_timeout == super::store_backend::DEFAULT_REQUEST_TIMEOUT
+            && options.store_request_timeout == default_waits.politeness_request_timeout
         {
             options.store_request_timeout = longest_timeout;
         }
-        let command_timeout = options.store_heartbeat_ttl.min(Duration::from_secs(5));
+        let command_timeout = options
+            .store_heartbeat_ttl
+            .min(waits.politeness_command_timeout);
         let connected =
             PolitenessStore::connect_with_resolve(configuration, password.as_ref(), &resolve)
                 .await
@@ -183,13 +202,17 @@ impl SharedPoliteness {
     }
 
     /// Opens an in-memory Politeness owned directly by a Run's admission.
-    fn open_own(&self) -> (Politeness, OwnPoliteness) {
-        Politeness::own(&self.options)
+    fn open_own(&self, settings: &Resolved) -> (Politeness, OwnPoliteness) {
+        let mut options = self.options.clone();
+        options.wake_grace = settings.waits().politeness_wake_grace;
+        Politeness::own(&options)
     }
 
     /// Opens an actor-served in-memory Politeness under the engine's store owner.
-    fn open_in_memory(&self) -> Result<Politeness, PolitenessError> {
-        Politeness::in_memory(&self.options, &self.owner)
+    fn open_in_memory(&self, settings: &Resolved) -> Result<Politeness, PolitenessError> {
+        let mut options = self.options.clone();
+        options.wake_grace = settings.waits().politeness_wake_grace;
+        Politeness::in_memory(&options, &self.owner)
     }
 
     /// Opens the shared file Politeness and registers `on_storage_failures` for
@@ -318,11 +341,11 @@ impl RunPoliteness {
                     if let OwnHolding::Before = *holding {
                         // Its admission holds it once it opens, which its
                         // driver does before any of its tasks waits on it.
-                        let (politeness, own) = this.shared.open_own();
+                        let (politeness, own) = this.shared.open_own(settings);
                         *holding = OwnHolding::Waiting(Box::new(own));
                         return Ok(politeness);
                     }
-                    return this.shared.open_in_memory();
+                    return this.shared.open_in_memory(settings);
                 }
                 if let Some(config) = &store_config {
                     let store = this.shared.store(config, settings).await?;

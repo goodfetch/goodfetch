@@ -64,6 +64,7 @@ pub(super) struct Discarding<'a> {
     pub(super) owner: &'a TaskOwner,
     pub(super) clock: &'a Clock,
     pub(super) entropy: &'a mut Entropy,
+    pub(super) lock_retry_total: std::time::Duration,
 }
 
 /// Erases the state of the Run `run_id` in `folder`, its run file opening
@@ -82,6 +83,7 @@ pub(super) async fn discard(
         owner,
         clock,
         entropy,
+        lock_retry_total,
     } = discarding;
     let (id, at, held) = (run_id.to_owned(), folder.to_owned(), install.cloned());
     let found = owner
@@ -92,7 +94,7 @@ pub(super) async fn discard(
     };
     let lock = match try_lock(owner, folder).await {
         Ok(Some(lock)) => Ok(Some(lock)),
-        Ok(None) => retried(clock, entropy, || try_lock(owner, folder)).await,
+        Ok(None) => retried(clock, entropy, lock_retry_total, || try_lock(owner, folder)).await,
         Err(error) => Err(error),
     };
     let lock = lock.map_err(DiscardError::Io)?.ok_or(DiscardError::Held)?;
@@ -108,7 +110,7 @@ pub(super) async fn discard(
         };
         let truncated = match truncate().await? {
             Some(()) => Some(()),
-            None => retried(clock, entropy, truncate).await?,
+            None => retried(clock, entropy, lock_retry_total, truncate).await?,
         };
         truncated.ok_or(DiscardError::Held)?;
     }
@@ -147,6 +149,7 @@ pub(super) async fn discard_unclean(
         owner,
         clock,
         entropy,
+        lock_retry_total,
     } = discarding;
     let file = folder.join(RUN_FILE);
     let checked = |file: std::path::PathBuf, vfs: Option<String>| {
@@ -157,7 +160,7 @@ pub(super) async fn discard_unclean(
     }
     let lock = match try_lock(owner, folder).await {
         Ok(Some(lock)) => Ok(Some(lock)),
-        Ok(None) => retried(clock, entropy, || try_lock(owner, folder)).await,
+        Ok(None) => retried(clock, entropy, lock_retry_total, || try_lock(owner, folder)).await,
         Err(error) => Err(error),
     };
     let lock = lock.map_err(DiscardError::Io)?.ok_or(DiscardError::Held)?;

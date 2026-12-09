@@ -235,3 +235,41 @@ fn the_runtime_versions_are_the_ones_the_repository_tests_and_builds_on() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn check_refuses_bad_name_and_cross_field_violations_on_deserialized_manifest() {
+    let base = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Steps("steps.json".to_owned()),
+        runtime: None,
+        settings: serde_json::Map::new(),
+        expose: BTreeMap::new(),
+    };
+    assert!(super::check(&base).is_ok());
+
+    let bad_name = RecipeManifest {
+        name: "../../bad\n".to_owned(),
+        ..base.clone()
+    };
+    assert_eq!(super::check(&bad_name).unwrap_err().field, "name");
+
+    let collie_crawl = RecipeManifest {
+        entry: RecipeEntry::Crawl("crawl.json".to_owned()),
+        ..base.clone()
+    };
+    assert_eq!(
+        super::check(&collie_crawl).unwrap_err().field,
+        "entry.crawl"
+    );
+
+    let program_no_runtime = RecipeManifest {
+        entry: RecipeEntry::Program("index.js".to_owned()),
+        ..base
+    };
+    assert_eq!(
+        super::check(&program_no_runtime).unwrap_err().field,
+        "runtime"
+    );
+}

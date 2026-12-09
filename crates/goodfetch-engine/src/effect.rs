@@ -73,10 +73,6 @@ use crate::sync::{
     AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicU64, Mutex as SyncMutex,
 };
 
-/// How often a declaration that waits for another attempt's body checks
-/// whether that attempt still holds.
-const HOLD_CHECK: Duration = Duration::from_secs(1);
-
 /// The bodies of declared Effects that run, by Run, and the answers each
 /// attempt or Connection got: one per engine, shared by the operations
 /// and the window that marks what is sent.
@@ -657,6 +653,10 @@ impl Effects {
         let until = by.map_or(closed_by, |by| by.min(closed_by));
         let deadline = clock.sleep_until(until);
         tokio::pin!(deadline);
+        let hold_check = run.settings().map_or_else(
+            || crate::waits::Waits::catalog_defaults().effect_hold_check,
+            |settings| settings.resolved().waits().effect_hold_check,
+        );
         loop {
             let judged = run_shelf.judged.notified();
             tokio::pin!(judged);
@@ -666,7 +666,7 @@ impl Effects {
             }
             tokio::select! {
                 () = judged => {}
-                () = clock.sleep(HOLD_CHECK) => {}
+                () = clock.sleep(hold_check) => {}
                 () = run.owner().cancelled() => break,
                 () = &mut deadline => break,
             }
@@ -799,7 +799,7 @@ pub fn reconcile_run_file(
     at: SystemTime,
 ) -> Result<bool, rusqlite::Error> {
     let connection = rusqlite::Connection::open(run_file)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(crate::waits::Waits::catalog_defaults().store_busy_short)?;
     let Some(entry) = entry_for_key(&connection, key)? else {
         return Ok(false);
     };
@@ -977,10 +977,14 @@ impl Shelf {
             judged.as_mut().enable();
             drop(book);
             let clock = run.clock();
+            let hold_check = run.settings().map_or_else(
+                || crate::waits::Waits::catalog_defaults().effect_hold_check,
+                |settings| settings.resolved().waits().effect_hold_check,
+            );
             tokio::select! {
                 () = judged => {}
                 () = other.gone() => {}
-                () = clock.sleep(HOLD_CHECK) => {}
+                () = clock.sleep(hold_check) => {}
                 () = context.cancelled() => return Err(cancelled()),
                 () = context.client().gone() => return Err(cancelled()),
             }

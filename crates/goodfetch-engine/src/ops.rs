@@ -21,7 +21,6 @@
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::daemon::{DaemonHealth, Unready};
@@ -151,24 +150,14 @@ fn writable(folder: &Path) -> bool {
     made.is_ok() && tempfile::NamedTempFile::new_in(folder).is_ok()
 }
 
-/// How long a connection has to send a request head, the next one's on a
-/// kept-alive connection included, before the listener closes it.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// How many ops connections may be open at once: a kubelet and a scraper
 /// need a few, and past it a new one is closed as it is accepted, so no
 /// peer that reaches `ops.address` holds the Daemon's descriptors.
 const OPEN_AT_MOST: usize = 64;
 
-/// How long the listener waits before accepting again after a failure that
-/// is not one connection's own, such as running out of descriptors
-/// (`EMFILE`, `ENFILE`), which would fail again at once; as axum's server
-/// does.
-const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
-
 /// Serves the ops listener of `options` until `owner` stops, each
 /// connection a task of its own: at most [`OPEN_AT_MOST`] at once, each
-/// closed when it sends no request head within [`HEADER_READ_TIMEOUT`].
+/// closed when it sends no request head within the derived `timeout.hello`.
 ///
 /// # Cancel safety
 ///
@@ -207,11 +196,12 @@ pub(crate) async fn serve(
                 };
                 let stopping = owner.token().clone();
                 let serving = Arc::clone(&serving);
+                let header_read_timeout = engine.waits().await.listener_header_read_timeout;
                 owner.spawn(async move {
                     let _permit = permit;
                     let connection = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .header_read_timeout(header_read_timeout)
                         .serve_connection(
                             TokioIo::new(stream),
                             hyper::service::service_fn(move |request: Request<Incoming>| {
@@ -233,9 +223,10 @@ pub(crate) async fn serve(
             Err(error) => {
                 tracing::warn!(%error, "the ops listener cannot accept a connection");
                 if !connections_own(&error) {
+                    let pause = engine.waits().await.listener_accept_pause;
                     tokio::select! {
                         () = owner.token().cancelled() => return,
-                        () = clock.sleep(ACCEPT_PAUSE) => {}
+                        () = clock.sleep(pause) => {}
                     }
                 }
             }

@@ -37,9 +37,6 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 /// Maximum concurrent client connections accepted by one [`PluginProxy`].
 const MAX_PROXY_CONNECTIONS: usize = 128;
 
-/// Maximum duration allowed for SOCKS5 or HTTP proxy handshake reads.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Which transport carried a Plugin's opaque stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -470,10 +467,11 @@ async fn with_handshake_timeout<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     let clock = shared.fetch.clock();
+    let handshake_timeout = shared.fetch.waits().plugin_proxy_handshake_timeout;
     tokio::select! {
         biased;
         () = shared.stopping.cancelled() => None,
-        () = clock.sleep(HANDSHAKE_TIMEOUT) => None,
+        () = clock.sleep(handshake_timeout) => None,
         output = fut => Some(output),
     }
 }

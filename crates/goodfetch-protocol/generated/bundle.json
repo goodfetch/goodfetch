@@ -22063,6 +22063,14 @@
           "arrived_in": "0.1",
           "description": "The running engine's Product version."
         },
+        "recipe": {
+          "arrived_in": "0.1",
+          "description": "The Recipe whose manifest names the Product this refusal holds its run\nto; absent outside a Recipe's run (ADRs 0087 and 0096).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "requested": {
           "arrived_in": "0.1",
           "description": "What was asked, such as an operation's name; `None` for a `hello`.",
@@ -33422,6 +33430,18 @@
           "arrived_in": "0.1",
           "description": "The project configuration the Client found, layer 3 (ADR 0083)."
         },
+        "recipe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeManifest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
+        },
         "recording": {
           "anyOf": [
             {
@@ -39345,6 +39365,11 @@
         {
           "const": "recording",
           "description": "The Response recording (ADR 0105).",
+          "type": "string"
+        },
+        {
+          "const": "recipe",
+          "description": "The Recipe whose manifest opened the Run (ADR 0096).",
           "type": "string"
         }
       ]

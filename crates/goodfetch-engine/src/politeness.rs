@@ -69,19 +69,6 @@ pub use live::{
 };
 pub use memory::MemoryTables;
 
-/// How long a lowered ceiling stays quiet before it grows back by one, a
-/// domain's in the Frontier as a proxy's in the Page crate: each success
-/// after a quiet 10 s raises it (ADR 0053's notes of 2026-10-21 and
-/// 2026-10-24).
-pub const RECOVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long a wait for room lasts before its key is tried again, only to
-/// find a holder that died without giving its Permits back, whose Permits
-/// are then reclaimed: a wait for room is tried again after 30 s (ADR
-/// 0053's note of 2026-10-21). Every other wait is woken or ends at its
-/// own deadline.
-pub const RECLAIM_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// How many jobs wait for the task that holds a Politeness before their
 /// callers wait.
 const MAILBOX: usize = 256;
@@ -89,14 +76,6 @@ const MAILBOX: usize = 256;
 /// How many wakes a subscriber may fall behind; one further behind reads
 /// as woken for every key.
 const WAKES: usize = 256;
-
-/// How long the room a give back freed is kept for the waiter it woke:
-/// another run counts it as in flight meanwhile.
-const WAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How long a statement waits while another engine's connection holds the
-/// file, its switch to WAL included.
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How its commits reach the disk: never synced, as it holds nothing to
 /// keep.
@@ -292,8 +271,23 @@ pub struct PolitenessOptions {
     /// heartbeats (ADR 0053).
     pub store_request_timeout: std::time::Duration,
     /// Initial backoff duration before retrying a failed Politeness store
-    /// reconnection (doubles up to 5 s, ADR 0053).
+    /// reconnection (doubles up to `store_reconnect_max`, ADR 0053).
     pub store_reconnect_initial: std::time::Duration,
+    /// Maximum backoff duration between failed Politeness store reconnection
+    /// attempts (derived from `politeness.degraded_max`, ADR 0059).
+    pub store_reconnect_max: std::time::Duration,
+    /// Minimum tick period of the Politeness store actor loop (derived from
+    /// `politeness.degraded_max`, ADR 0059).
+    pub store_tick_min: std::time::Duration,
+    /// Maximum tick period of the Politeness store actor loop (derived from
+    /// `politeness.degraded_max`, ADR 0059).
+    pub store_tick_max: std::time::Duration,
+    /// How long a Politeness file SQLite statement waits for another
+    /// connection's lock (derived from `timeout.hello`, ADR 0059).
+    pub busy_timeout: std::time::Duration,
+    /// How long freed room is kept for the woken waiter (derived from
+    /// `politeness.degraded_max`, ADR 0059).
+    pub wake_grace: std::time::Duration,
     /// Optional runtime metrics updated with `goodfetch.politeness.store_degraded`
     /// (ADRs 0050 and 0053).
     pub metrics: Option<crate::metrics::Metrics>,
@@ -301,15 +295,21 @@ pub struct PolitenessOptions {
 
 impl Default for PolitenessOptions {
     fn default() -> Self {
+        let waits = crate::waits::Waits::catalog_defaults();
         Self {
             vfs: None,
             work: CountedWork::default(),
-            store_delegation_ttl: store_backend::DEFAULT_DELEGATION_TTL,
-            store_permit_lease: store_backend::DEFAULT_PERMIT_LEASE,
-            store_heartbeat_ttl: store_backend::DEFAULT_HEARTBEAT_TTL,
-            store_degraded_max: store_backend::DEFAULT_DEGRADED_MAX,
-            store_request_timeout: store_backend::DEFAULT_REQUEST_TIMEOUT,
-            store_reconnect_initial: store_backend::DEFAULT_RECONNECT_INITIAL,
+            store_delegation_ttl: waits.politeness_delegation_ttl,
+            store_permit_lease: waits.politeness_permit_lease,
+            store_heartbeat_ttl: waits.politeness_heartbeat_ttl,
+            store_degraded_max: waits.politeness_degraded_max,
+            store_request_timeout: waits.politeness_request_timeout,
+            store_reconnect_initial: waits.politeness_reconnect_initial,
+            store_reconnect_max: waits.politeness_reconnect_max,
+            store_tick_min: waits.politeness_store_tick_min,
+            store_tick_max: waits.politeness_store_tick_max,
+            busy_timeout: waits.store_busy_short,
+            wake_grace: waits.politeness_wake_grace,
             metrics: None,
         }
     }
@@ -1076,6 +1076,8 @@ struct Context {
     engine: String,
     endpoint: Option<String>,
     holder_gone: HolderGone,
+    /// How long freed room is reserved for the woken waiter.
+    wake_grace: std::time::Duration,
     /// Where a Run's own Politeness wakes its waiters, all within the
     /// engine; none for the file, whose waiters [`Politeness::wake_turn`]
     /// wakes at their endpoints.
@@ -1309,9 +1311,10 @@ impl Politeness {
         let vfs = options.vfs.clone();
         let opened = path.clone();
         let work = options.work.clone();
+        let busy_timeout = options.busy_timeout;
         let (connection, folder, (mut listener, endpoint)) = owner
             .blocking(move || -> Result<_, PolitenessError> {
-                let connection = open_file(&opened, vfs.as_deref(), &work, &tables)?;
+                let connection = open_file(&opened, vfs.as_deref(), busy_timeout, &work, &tables)?;
                 let endpoint =
                     |error: std::io::Error| PolitenessError::WakeEndpoint(error.to_string());
                 let folder =
@@ -1328,6 +1331,7 @@ impl Politeness {
             engine,
             endpoint: Some(endpoint.clone()),
             holder_gone,
+            wake_grace: options.wake_grace,
             wakes: None,
         };
         let (mailbox, jobs) = mpsc::channel::<Job>(MAILBOX);
@@ -1381,6 +1385,7 @@ impl Politeness {
             engine: String::new(),
             endpoint: Some(IN_MEMORY_ENDPOINT.to_owned()),
             holder_gone: |_, _| false,
+            wake_grace: options.wake_grace,
             wakes: Some(wakes.clone()),
         };
         let (mailbox, jobs) = mpsc::channel::<Job>(MAILBOX);
@@ -1392,7 +1397,10 @@ impl Politeness {
             true,
         );
         let held = OwnPoliteness {
-            backend: Backend::Memory(memory::Store::default(), MemoryTables::default()),
+            backend: Backend::Memory(
+                memory::Store::with_wake_grace(options.wake_grace),
+                MemoryTables::default(),
+            ),
             context,
             jobs,
         };
@@ -2116,6 +2124,7 @@ fn sqlite_error(path: &Path, error: &(dyn std::error::Error + 'static)) -> Polit
 fn open_file(
     path: &Path,
     vfs: Option<&str>,
+    busy_timeout: std::time::Duration,
     work: &CountedWork,
     tables: &[PolitenessTables],
 ) -> Result<FileBackend, PolitenessError> {
@@ -2124,7 +2133,7 @@ fn open_file(
         .open(&Opening {
             folder: Folder::Make,
             access: Access::Create,
-            wait: Wait::Busy(BUSY_TIMEOUT),
+            wait: Wait::Busy(busy_timeout),
             durability: DURABILITY,
             counting: Some(Counting {
                 work,
@@ -2233,12 +2242,13 @@ fn next_turn(
 
 /// How many requests `run_id` counts as in flight under `key` at `now`:
 /// the Permits held, and the room kept for another run's waiter woken
-/// within [`WAKE_GRACE`] for the latest give back.
+/// within `wake_grace` for the latest give back.
 fn taken_room(
     connection: &Connection,
     key: &str,
     run_id: &str,
     now: SystemTime,
+    wake_grace: std::time::Duration,
 ) -> rusqlite::Result<u64> {
     let generation = generation(connection, key)?;
     let kept: i64 = connection.prepare_cached(KEPT_ROOM)?.query_row(
@@ -2246,7 +2256,7 @@ fn taken_room(
             key,
             run_id,
             generation,
-            milliseconds(now).saturating_sub(i64::try_from(WAKE_GRACE.as_millis()).unwrap_or(0)),
+            milliseconds(now).saturating_sub(i64::try_from(wake_grace.as_millis()).unwrap_or(0)),
         ),
         |row| row.get(0),
     )?;
@@ -2435,7 +2445,9 @@ fn taken_in<R: PermitRule>(
         }
         return Ok((Taken::Wait(None), recall));
     }
-    let taken = |transaction: &Connection| taken_room(transaction, key, &holder.run_id, now);
+    let taken = |transaction: &Connection| {
+        taken_room(transaction, key, &holder.run_id, now, context.wake_grace)
+    };
     let in_flight = taken(transaction)?;
     let mut state = R::State::load(transaction, key, rule.reads(Step::Take))?;
     let mut verdict = rule.admit(&state, in_flight, now);

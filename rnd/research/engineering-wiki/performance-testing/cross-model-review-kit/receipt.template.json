@@ -1,0 +1,47 @@
+{
+  "family": "Claude",
+  "actual_model": "REPLACE",
+  "source_session": "REPLACE with private session identifier",
+  "returned_utc": "REPLACE with ISO-8601 UTC timestamp",
+  "fresh_context": true,
+  "live_response": true,
+  "packet_sha256": "REPLACE",
+  "return": {
+    "domain": "W01",
+    "findings": [
+      {
+        "claim_id": "W01-Q1",
+        "answer": "REPLACE",
+        "assessment": "INSUFFICIENT",
+        "scope": "REPLACE",
+        "method": "unavailable",
+        "sources": [],
+        "counterexample": "REPLACE",
+        "uncertainty": "REPLACE",
+        "proposed_wording": "REPLACE"
+      },
+      {
+        "claim_id": "W01-Q2",
+        "answer": "REPLACE",
+        "assessment": "INSUFFICIENT",
+        "scope": "REPLACE",
+        "method": "unavailable",
+        "sources": [],
+        "counterexample": "REPLACE",
+        "uncertainty": "REPLACE",
+        "proposed_wording": "REPLACE"
+      },
+      {
+        "claim_id": "W01-Q3",
+        "answer": "REPLACE",
+        "assessment": "INSUFFICIENT",
+        "scope": "REPLACE",
+        "method": "unavailable",
+        "sources": [],
+        "counterexample": "REPLACE",
+        "uncertainty": "REPLACE",
+        "proposed_wording": "REPLACE"
+      }
+    ]
+  }
+}

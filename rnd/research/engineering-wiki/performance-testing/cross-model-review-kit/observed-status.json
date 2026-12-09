@@ -1,0 +1,47 @@
+{
+  "evidence_date": "2026-12-09",
+  "phase4_blind_two_family_arbitration": {
+    "status": "COMPLETED",
+    "date": "2026-12-09",
+    "families_compared": [
+      "Gemini 4 Neon (XHigh) — blind Run A",
+      "GPT-6.2-Astra (XHigh) — blind Run B via Codex CLI"
+    ],
+    "tracks": {
+      "X1_infra_silicon_os_energy": 26,
+      "X2_method_stats_languages_ledger": 42,
+      "X3_frameworks_blueprints_oss_playbooks": 32
+    },
+    "total_adjudicated_divergences": 100,
+    "verdicts": {
+      "RUN_A_WINS": 14,
+      "RUN_B_WINS": 43,
+      "BOTH_REFINED_MERGED": 35,
+      "BOTH_WRONG_CORRECTED": 8
+    },
+    "third_family_ready": "Claude (or third independent frontier family) via review.mjs"
+  },
+  "formal_review_mjs_campaign": {
+    "live_external_reviews": 0,
+    "planned_returns": 36,
+    "planned_families": [
+      "Claude",
+      "Codex/GPT",
+      "Gemini"
+    ],
+    "domains": [
+      { "domain": "W01", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W02", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W03", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W04", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W05", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W06", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W07", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W08", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W09", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W10", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W11", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" },
+      { "domain": "W12", "Claude": "NOT_RUN", "Codex/GPT": "NOT_RUN", "Gemini": "NOT_RUN" }
+    ]
+  }
+}

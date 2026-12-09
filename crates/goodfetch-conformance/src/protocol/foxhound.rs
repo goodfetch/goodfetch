@@ -6,7 +6,9 @@
 //! here, rather than a case sending an unknown method and blaming the
 //! engine.
 
-use goodfetch_protocol::foxhound_names::{HANDLER_REQUESTS, OPERATIONS, PLUGIN_KINDS, SETTINGS};
+use goodfetch_protocol::foxhound_names::{
+    HANDLER_REQUESTS, HOOK_STAGES, OPERATIONS, PLUGIN_KINDS, SETTINGS,
+};
 
 /// `crawl.start`.
 pub(crate) const CRAWL_START: &str = listed("crawl.start", OPERATIONS);
@@ -46,6 +48,12 @@ pub(crate) const CRAWL_REQUEST_HANDLE: &str = listed("crawl_request.handle", HAN
 
 /// `crawl.max_requests`, a setting only Foxhound carries.
 pub(crate) const CRAWL_MAX_REQUESTS: &str = listed("crawl.max_requests", SETTINGS);
+
+/// `fetch.backend`, the setting that picks Foxhound's Fetch backend Plugin kind.
+pub(crate) const FETCH_BACKEND: &str = listed("fetch.backend", SETTINGS);
+
+/// `sample_crawled_page`, a Hook stage only Foxhound carries.
+pub(crate) const SAMPLE_CRAWLED_PAGE: &str = listed("sample_crawled_page", HOOK_STAGES);
 
 /// `fetch`, Foxhound's Fetch backend Plugin kind.
 pub(crate) const FETCH_KIND: &str = listed("fetch", PLUGIN_KINDS);

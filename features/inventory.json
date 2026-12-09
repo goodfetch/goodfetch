@@ -24107,6 +24107,17 @@
       ]
     },
     {
+      "id": "story:14-19",
+      "kind": "story",
+      "area": 14,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:14-20",
       "kind": "story",
       "area": 14,

@@ -833,7 +833,7 @@ fn run_http(
             )
             .await
         } else {
-            serve_http_in_process(
+            Box::pin(serve_http_in_process(
                 bind,
                 auth,
                 tls,
@@ -845,7 +845,7 @@ fn run_http(
                 product_version,
                 refusal_recorder,
                 shutdown.clone(),
-            )
+            ))
             .await
         };
 
@@ -957,6 +957,8 @@ async fn serve_http_in_process(
     .await
     .map_err(|err| err.to_string())?;
 
+    let shutdown_for_ready = shutdown.clone();
+    let http_shutdown = shutdown.clone();
     let daemon_options = DaemonOptions {
         token: internal_token,
         endpoint,
@@ -980,14 +982,30 @@ async fn serve_http_in_process(
         http_listener: None,
     };
 
-    output::json(&HttpStartupRecord {
-        address: bound.url().to_owned(),
-        token: startup_token,
-    });
-
+    let address = bound.url().to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_http = async move {
+        tokio::select! {
+            () = http_shutdown.cancelled() => Ok(()),
+            ready = ready_rx => match ready {
+                Ok(()) => bound.serve().await,
+                Err(_) => Ok(()),
+            },
+        }
+    };
     let (engine_end, http_res) = tokio::join!(
-        engine.run_daemon(listener, dependencies, daemon_options),
-        bound.serve(),
+        engine.run_daemon_announcing(listener, dependencies, daemon_options, move || {
+            if shutdown_for_ready.is_cancelled() {
+                return Err(());
+            }
+            output::json(&HttpStartupRecord {
+                address,
+                token: startup_token,
+            });
+            let _ = ready_tx.send(());
+            Ok(())
+        }),
+        serve_http,
     );
     tracing::debug!(?engine_end, "in-process MCP engine stopped");
     http_res.map_err(|err| err.to_string())

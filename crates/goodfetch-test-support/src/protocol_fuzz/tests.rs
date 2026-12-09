@@ -466,9 +466,40 @@ fn an_open_string_enum_accepts_unknown_snake_case_values_and_refuses_empty_or_ma
     );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test filters the committed catalog to the 4 exercised operations so unit tests stay well under nextest quick timeout"
+)]
 fn committed_schema() -> &'static ProtocolSchema {
     static SCHEMA: OnceLock<ProtocolSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| ProtocolSchema::committed().unwrap())
+    SCHEMA.get_or_init(|| {
+        const EXERCISED: &[&str] = &[
+            "plugin.search",
+            "notification.subscribe",
+            "run.list",
+            "run.outcomes",
+        ];
+        let generated =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../goodfetch-protocol/generated");
+        let bundle_path = generated.join("bundle.json");
+        let catalog_bytes = std::fs::read(generated.join("catalog.json")).unwrap();
+        let mut catalog: Value = serde_json::from_slice(&catalog_bytes).unwrap();
+        let operations = catalog["operations"].as_array_mut().unwrap();
+        operations.retain(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| EXERCISED.contains(&name))
+        });
+        assert_eq!(
+            operations.len(),
+            EXERCISED.len(),
+            "expected all exercised operations in committed catalog"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let filtered_catalog = dir.path().join("catalog.json");
+        std::fs::write(&filtered_catalog, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        ProtocolSchema::read(&bundle_path, &filtered_catalog).unwrap()
+    })
 }
 
 #[test]

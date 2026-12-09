@@ -71,8 +71,8 @@ supported = true
 guarantees = ["no-browser-on-http", "extracts-main-content"]
 
 [scenarios.rendered]
-supported = false
-not_supported_reason = "Foxhound HTTP crawl adapter runs static HTTP tiers; rendered browser crawl routes through Collie."
+supported = true
+guarantees = ["executes-java-script"]
 
 [scenarios.browser]
 supported = false

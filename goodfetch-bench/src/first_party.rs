@@ -5,18 +5,23 @@
 //! `warm` (`--warm` NDJSON `ready` -> `run` -> `done` -> `quit`) contract as
 //! every external competitor, driving real `goodfetch-foxhound`,
 //! `goodfetch-collie`, and `goodfetch-extractor` workspace code.
+//!
+//! Size: one concern, the first-party Foxhound and Collie competitive adapter
+//! entry points, scenario settings, and JSON-RPC crawl/page drivers.
 #![expect(
     clippy::disallowed_methods,
     reason = "first-party adapter entry points manage temp homes, stdin/stdout NDJSON, and wall clocks synchronously (STYLE.md)"
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::browser_cache::{CacheLocation, Platform};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -30,6 +35,7 @@ use goodfetch_extractor::{Attempts, BuiltIn, Chosen, Context, Document, Serializ
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::page::{Asked, FormatsRequest};
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,11 +71,11 @@ pub enum EngineTransportMode {
 /// Resolved Foxhound scenario settings proving fixes `A1`-`A5`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoxhoundScenarioSettings {
-    /// Scenario name (`raw`, `polite`, `realistic`, `handled`, `auto`, `extraction`).
+    /// Scenario name (`raw`, `polite`, `rendered`, `realistic`, `handled`, `auto`, `extraction`).
     pub scenario: String,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
-    /// `fetch.tier` (`"http"` for all static scenarios, fixing `A3` handled Chrome launch).
+    /// `fetch.tier` (`"browser"` for `rendered`; `"http"` for all static scenarios, fixing `A3` handled Chrome launch).
     pub fetch_tier: &'static str,
     /// `run_state.durability` (`"off"` in `Matched`, `"batch"` in `Default` — fixing `A4` `full`).
     pub durability: &'static str,
@@ -109,6 +115,11 @@ pub fn foxhound_settings_for_scenario(
             ("extraction", GuaranteeAxis::Default) => {
                 ("http", "batch", true, "shared", false, true)
             }
+            // M1 #2183: `rendered` forces the browser tier on both axes.
+            ("rendered", GuaranteeAxis::Matched) => ("browser", "off", false, "run", false, false),
+            ("rendered", GuaranteeAxis::Default) => {
+                ("browser", "batch", true, "shared", false, false)
+            }
             // A1 (`raw`) & A3 (`handled`): HTTP tier with `durability = "off"` and zero Chrome on static HTML.
             (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
             // A4 (`auto` Default) & general Default: `durability = "batch"` (never `full`) and default switches.
@@ -119,7 +130,7 @@ pub fn foxhound_settings_for_scenario(
     for host in hosts {
         resolve_map.insert(host.clone(), json!([site_ip]));
     }
-    let politeness = if respect_robots_txt || !matched {
+    let politeness = if respect_robots_txt || !matched || scenario == "rendered" {
         json!({
             "sharing": politeness_sharing,
             "domain": { "delay": 0, "concurrency": u64::from(concurrency.max(1)) },
@@ -131,6 +142,7 @@ pub fn foxhound_settings_for_scenario(
         })
     };
     let defaults_on = !matched;
+    let filter_lists_on = defaults_on || scenario == "rendered";
 
     let crawl_obj = if scenario == "polite" {
         json!({
@@ -167,9 +179,9 @@ pub fn foxhound_settings_for_scenario(
     settings_obj.insert(
         "filter_lists".to_owned(),
         json!({
-            "ads": defaults_on,
-            "trackers": defaults_on,
-            "annoyances": defaults_on,
+            "ads": filter_lists_on,
+            "trackers": filter_lists_on,
+            "annoyances": filter_lists_on,
         }),
     );
     if tls_aligned {
@@ -375,12 +387,23 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
         source,
     })?;
     let label = format!("compare/foxhound/{}", spec.scenario);
+    let browsers_path = if cfg.fetch_tier == "browser" {
+        Some(
+            resolve_host_foxhound_browsers_path().map_err(|detail| MicroError::WorkerFailed {
+                brick: label.clone(),
+                detail,
+            })?,
+        )
+    } else {
+        None
+    };
     let crawl_result = match cfg.transport {
         EngineTransportMode::Linked => {
             let metrics = Metrics::default();
             let vfs = CountingVfs::register();
             run_foxhound_linked_crawl(
                 home.path(),
+                browsers_path.as_deref(),
                 &vfs,
                 metrics,
                 &spec.seed_url,
@@ -392,6 +415,8 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
         }
         EngineTransportMode::Attached => run_foxhound_attached_crawl(
             home.path(),
+            browsers_path.as_deref(),
+            cfg.fetch_tier,
             &spec.seed_url,
             &cfg.settings_json,
             cfg.extraction_enabled,
@@ -415,9 +440,114 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
         },
         pages_fetched,
         items: crawl_result.items,
-        browser_launched: false,
+        browser_launched: crawl_result.browser_launched,
         elapsed_ms: 0.0,
     })
+}
+
+/// Locates the Browser cache root containing a pinned Chrome for Testing build
+/// for Foxhound's `rendered` scenario.
+///
+/// Checks explicit `browsers_path` (`GOODFETCH_BROWSERS_PATH`),
+/// `$GOODFETCH_HOME/browsers`, and user cache/data roots, recognizing both the
+/// canonical ADR 0098 `<root>/browser/chrome-for-testing/<ver>/files/<exe>`
+/// layout and the flat `<root>/chrome-for-testing/<ver>/files/<exe>` layout.
+///
+/// # Errors
+///
+/// Returns a human-readable message if no pinned Chrome for Testing executable
+/// is found in any candidate root.
+pub fn resolve_foxhound_browsers_path(
+    browsers_path: Option<&Path>,
+    goodfetch_home: Option<&Path>,
+    fallback_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let Some(build_platform) = Platform::current().build_platform() else {
+        return Err(format!(
+            "unsupported platform `{}` for pinned Chrome for Testing",
+            std::env::consts::OS
+        ));
+    };
+    let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+        return Err("no pinned Chrome for Testing executable path for this platform".to_owned());
+    };
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(explicit) = browsers_path {
+        push_unique(explicit.to_path_buf());
+    }
+    if let Some(home) = goodfetch_home {
+        push_unique(CacheLocation::new(home, None).root().to_path_buf());
+        push_unique(home.to_path_buf());
+    }
+    for root in fallback_roots {
+        push_unique(CacheLocation::new(root, None).root().to_path_buf());
+        push_unique(root.clone());
+    }
+
+    for root in &candidates {
+        if cache_has_chrome_for_testing(root, rel_exe) {
+            return Ok(root.clone());
+        }
+    }
+    Err(format!(
+        "pinned Chrome for Testing not found in {candidates:?}; run `foxhound browser install`"
+    ))
+}
+
+fn cache_has_chrome_for_testing(root: &Path, rel_exe: &str) -> bool {
+    for cft_dir in [
+        root.join("browser").join("chrome-for-testing"),
+        root.join("chrome-for-testing"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&cft_dir)
+            && entries
+                .flatten()
+                .any(|entry| entry.path().join("files").join(rel_exe).is_file())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_host_foxhound_browsers_path() -> Result<PathBuf, String> {
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut fallbacks = Vec::new();
+    for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            fallbacks.push(PathBuf::from(dir).join("goodfetch"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        fallbacks.push(home.join(".cache").join("goodfetch"));
+        fallbacks.push(home.join(".local").join("share").join("goodfetch"));
+        #[cfg(target_os = "macos")]
+        {
+            fallbacks.push(home.join("Library").join("Caches").join("goodfetch"));
+            fallbacks.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("goodfetch"),
+            );
+        }
+    }
+    resolve_foxhound_browsers_path(
+        browsers_path.as_deref(),
+        goodfetch_home.as_deref(),
+        &fallbacks,
+    )
 }
 
 fn collect_scenario_hosts(scenario: &str, seed_host: &str, expected_pages: u64) -> Vec<String> {
@@ -434,14 +564,31 @@ fn collect_scenario_hosts(scenario: &str, seed_host: &str, expected_pages: u64) 
 struct FoxhoundCrawlOutcome {
     succeeded: u64,
     items: Vec<AdapterItem>,
+    report_browser_time_ms: u64,
+    browser_launched: bool,
+}
+
+fn linked_browser_launched(work: &CountedWork, report_browser_time_ms: u64) -> bool {
+    work.read(Row::ContextsCreated) > 0
+        || work.read(Row::PageOpeningCommands) > 0
+        || report_browser_time_ms > 0
+}
+
+fn attached_browser_launched(
+    fetch_tier: &str,
+    succeeded: u64,
+    report_browser_time_ms: u64,
+) -> bool {
+    report_browser_time_ms > 0 || (fetch_tier == "browser" && succeeded > 0)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "linked Foxhound crawl threads temp home, VFS, metrics, seed, settings, extraction flag, and label"
+    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, extraction flag, and label"
 )]
 fn run_foxhound_linked_crawl(
     home_dir: &Path,
+    browsers_path: Option<&Path>,
     vfs: &CountingVfs,
     metrics: Metrics,
     start_url: &str,
@@ -463,10 +610,18 @@ fn run_foxhound_linked_crawl(
             brick: label.to_owned(),
             detail: format!("Foxhound Engine::new failed: {err}"),
         })?;
+    let mut env = BTreeMap::new();
+    if let Some(root) = browsers_path {
+        env.insert(
+            OsString::from(BROWSERS_PATH_VARIABLE),
+            root.as_os_str().to_os_string(),
+        );
+    }
     let deps = Dependencies {
-        environment: BTreeMap::new(),
+        environment: env,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home: Home::new(home_dir.to_owned()),
+        home: Home::new(home_dir.to_owned())
+            .with_browsers_path(browsers_path.map(Path::to_path_buf)),
         clock: Clock::system(),
         entropy: Entropy::seeded(4174),
         blocking: BlockingPolicy::Threads,
@@ -478,12 +633,12 @@ fn run_foxhound_linked_crawl(
         },
         politeness: PolitenessOptions {
             vfs: Some(vfs.name().to_owned()),
-            work,
+            work: work.clone(),
             ..PolitenessOptions::default()
         },
     };
 
-    run_in_memory_engine(
+    let mut outcome = run_in_memory_engine(
         engine,
         deps,
         label,
@@ -499,11 +654,19 @@ fn run_foxhound_linked_crawl(
                 label,
             )
         },
-    )
+    )?;
+    outcome.browser_launched = linked_browser_launched(&work, outcome.report_browser_time_ms);
+    Ok(outcome)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attached Foxhound crawl threads temp home, browsers path, fetch tier, seed, settings, extraction flag, and label"
+)]
 fn run_foxhound_attached_crawl(
     home_dir: &Path,
+    browsers_path: Option<&Path>,
+    fetch_tier: &str,
     start_url: &str,
     settings: &Value,
     read_dataset: bool,
@@ -531,17 +694,24 @@ fn run_foxhound_attached_crawl(
 
     let runtime = build_runtime(label, 2, 2)?;
     runtime.block_on(async {
-        let mut child = tokio::process::Command::new(&foxhound_bin)
-            .arg("attached-engine")
+        let mut cmd = tokio::process::Command::new(&foxhound_bin);
+        cmd.arg("attached-engine")
             .env("GOODFETCH_HOME", home_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|source| MicroError::Io {
-                context: format!("spawning `{}` attached-engine", foxhound_bin.display()),
-                source,
-            })?;
+            .stderr(std::process::Stdio::null());
+        match browsers_path {
+            Some(root) => {
+                cmd.env(BROWSERS_PATH_VARIABLE, root);
+            }
+            None => {
+                cmd.env_remove(BROWSERS_PATH_VARIABLE);
+            }
+        }
+        let mut child = cmd.spawn().map_err(|source| MicroError::Io {
+            context: format!("spawning `{}` attached-engine", foxhound_bin.display()),
+            source,
+        })?;
         let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
             brick: label.to_owned(),
             detail: "attached goodfetch-foxhound stdin unavailable".to_owned(),
@@ -564,7 +734,11 @@ fn run_foxhound_attached_crawl(
         )
         .await;
         let _ = child.wait().await;
-        outcome
+        outcome.map(|mut out| {
+            out.browser_launched =
+                attached_browser_launched(fetch_tier, out.succeeded, out.report_browser_time_ms);
+            out
+        })
     })
 }
 
@@ -602,7 +776,7 @@ where
     let extraction_formats = if read_dataset {
         json!({ "text": true, "metadata": true })
     } else {
-        json!({ "text": true })
+        json!({})
     };
     let start = rpc_call(
         &mut lines,
@@ -665,7 +839,13 @@ where
         .or_else(|| report["pages"]["succeeded"].as_u64())
         .or_else(|| report["counts"]["succeeded"].as_u64())
         .unwrap_or(1);
-    Ok(FoxhoundCrawlOutcome { succeeded, items })
+    let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
+    Ok(FoxhoundCrawlOutcome {
+        succeeded,
+        items,
+        report_browser_time_ms,
+        browser_launched: false,
+    })
 }
 
 fn decode_dataset_page_items(page_resp: &Value) -> Vec<AdapterItem> {
@@ -934,4 +1114,140 @@ fn extract_html_title(html: &str) -> Option<String> {
 #[must_use]
 pub const fn collie_ad_hosts() -> &'static [&'static str; 6] {
     &AD_HOSTS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_foxhound_crawl_omits_extraction_formats_when_not_reading_dataset() {
+        let runtime = build_runtime("foxhound-rpc-test", 2, 1).expect("runtime");
+        runtime.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(srv_r).lines();
+                let mut seen_formats = None;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str().expect("method");
+                    if method == "crawl.start" {
+                        seen_formats = Some(msg["params"]["extraction"]["formats"].clone());
+                    }
+                    let result = match method {
+                        "run.finish" => json!({
+                            "lifecycle": "finished",
+                            "requests": { "succeeded": 5 },
+                            "usage": { "browser_time": 420 },
+                        }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    srv_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write reply");
+                    srv_w.flush().await.expect("flush reply");
+                }
+                seen_formats
+            });
+
+            let (cli_r, cli_w) = tokio::io::split(client_io);
+            let outcome = drive_foxhound_crawl(
+                cli_r,
+                cli_w,
+                "http://rendered.localhost:8080/sites/5/1",
+                &json!({}),
+                false,
+                5,
+                "test/foxhound-rpc",
+            )
+            .await
+            .expect("drive_foxhound_crawl succeeds");
+            assert_eq!(outcome.succeeded, 5);
+            assert_eq!(outcome.report_browser_time_ms, 420);
+
+            let seen_formats = srv_set
+                .join_next()
+                .await
+                .expect("server joined")
+                .expect("server task ok")
+                .expect("crawl.start seen");
+            assert_eq!(
+                seen_formats,
+                json!({}),
+                "non-extraction crawls must send empty formats object to skip unrequested Readability"
+            );
+        });
+    }
+
+    #[test]
+    fn resolve_foxhound_browsers_path_finds_nested_and_flat_layouts_with_precedence() {
+        let Some(build_platform) = Platform::current().build_platform() else {
+            return;
+        };
+        let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+            return;
+        };
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Canonical ADR 0098 layout: <cache>/browsers/browser/chrome-for-testing/<ver>/files/<exe>.
+        let cache_home = tmp.path().join("cache-goodfetch");
+        let nested_root = cache_home.join("browsers");
+        let nested_exe = nested_root
+            .join("browser")
+            .join("chrome-for-testing")
+            .join("156.0.8078.4")
+            .join("files")
+            .join(rel_exe);
+        std::fs::create_dir_all(nested_exe.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&nested_exe, b"stub").expect("write");
+        assert_eq!(
+            resolve_foxhound_browsers_path(None, None, std::slice::from_ref(&cache_home))
+                .expect("nested cache layout"),
+            nested_root
+        );
+
+        // Flat layout: <explicit>/chrome-for-testing/<ver>/files/<exe> takes precedence when explicit.
+        let explicit_root = tmp.path().join("explicit-browsers");
+        let flat_exe = explicit_root
+            .join("chrome-for-testing")
+            .join("156.0.8078.4")
+            .join("files")
+            .join(rel_exe);
+        std::fs::create_dir_all(flat_exe.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&flat_exe, b"stub").expect("write");
+        assert_eq!(
+            resolve_foxhound_browsers_path(Some(&explicit_root), None, &[cache_home])
+                .expect("explicit overrides fallback"),
+            explicit_root
+        );
+
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).expect("mkdir empty");
+        assert!(resolve_foxhound_browsers_path(Some(&empty), None, &[]).is_err());
+    }
+
+    #[test]
+    fn browser_launched_telemetry_matches_linked_and_attached_contracts() {
+        let empty = CountedWork::default();
+        assert!(!linked_browser_launched(&empty, 0));
+        assert!(linked_browser_launched(&empty, 15));
+
+        let with_ctx = CountedWork::default();
+        with_ctx.count(Row::ContextsCreated);
+        assert!(linked_browser_launched(&with_ctx, 0));
+
+        let with_open = CountedWork::default();
+        with_open.count(Row::PageOpeningCommands);
+        assert!(linked_browser_launched(&with_open, 0));
+
+        assert!(!attached_browser_launched("http", 5, 0));
+        assert!(attached_browser_launched("http", 5, 10));
+        assert!(attached_browser_launched("browser", 5, 0));
+        assert!(!attached_browser_launched("browser", 0, 0));
+    }
 }

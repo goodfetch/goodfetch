@@ -53,6 +53,8 @@ const URL_A: &str = "http://192.0.2.1/hop-a";
 const URL_B: &str = "http://192.0.2.1/hop-b";
 const URL_C: &str = "http://192.0.2.1/hop-c";
 
+type DurableConfig = (Option<i64>, Option<i64>);
+
 /// Shared spy recording hidden vs visible targets, commands, and hooks for
 /// browser-fetch hop tests.
 #[derive(Clone, Default)]
@@ -78,6 +80,7 @@ struct HopSpy {
     release_held: Arc<Notify>,
     close_notify: Arc<Notify>,
     commands: Arc<Mutex<Vec<String>>>,
+    durable_configs: Arc<Mutex<Vec<DurableConfig>>>,
 }
 
 impl HopSpy {
@@ -181,6 +184,13 @@ impl HopSpy {
         }
     }
 
+    fn durable_configs(&self) -> Vec<DurableConfig> {
+        self.durable_configs
+            .lock()
+            .expect("durable_configs lock")
+            .clone()
+    }
+
     fn release_all_held(&self) {
         self.hold_hops.store(false, Ordering::SeqCst);
         self.hold_blank.store(false, Ordering::SeqCst);
@@ -250,6 +260,12 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                 .lock()
                 .expect("invariant: lock")
                 .push(method.to_owned());
+            if method == "Network.configureDurableMessages" {
+                spy.durable_configs.lock().expect("invariant: lock").push((
+                    params["maxTotalBufferSize"].as_i64(),
+                    params["maxResourceBufferSize"].as_i64(),
+                ));
+            }
         }
 
         let (result, mut events) = match method {
@@ -1725,6 +1741,88 @@ fn cancelling_hop_reuse_while_awaiting_release_closes_target() {
             // page's Chromium target closes immediately instead of leaking.
             spy.release_all_held();
             spy.wait_for_hidden_closes(1).await;
+
+            client.close().await;
+        },
+    ));
+}
+
+#[test]
+fn hop_page_closes_past_cumulative_retained_body_ceiling_and_caps_durable_buffer() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let spy = HopSpy::default();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(run_engine(
+        home.path(),
+        Metrics::none(),
+        None,
+        spy,
+        |mut client, spy| async move {
+            let mut settings = base_settings();
+            // 30 bytes allows two 12-byte hops (24 < 30) to reuse the kept hop
+            // page; the third hop brings cumulative retained bytes to 36 >= 30,
+            // closing the page on release so Chromium drops its durable buffer.
+            settings.insert("network".to_owned(), json!({ "max_body_size": 30 }));
+            client.start_run(settings).await;
+
+            let r1 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-cap", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(r1["status"], json!(200));
+            assert_eq!(r1["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 1);
+            assert_eq!(spy.hidden_closed(), 0);
+            assert_eq!(
+                spy.durable_configs(),
+                vec![(Some(30), Some(30))],
+                "durable buffer cap must respect network.max_body_size"
+            );
+
+            // Second hop: cumulative retained = 24 < 30, reuses the kept page.
+            let r2 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-cap", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(r2["status"], json!(200));
+            assert_eq!(r2["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 1);
+            assert_eq!(spy.hidden_closed(), 0);
+
+            // Third hop: cumulative retained = 36 >= 30, page closes on release.
+            let r3 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_C, "pooled": "s-cap", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(r3["status"], json!(200));
+            assert_eq!(r3["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 1);
+            spy.wait_for_hidden_closes(1).await;
+
+            // Fourth hop opens a fresh hidden target with a clean durable buffer.
+            let r4 = client
+                .call(
+                    "test.fetch_pool_hop",
+                    &json!({ "run_id": RUN, "url": URL_A, "pooled": "s-cap", "page_reuse": true }),
+                )
+                .await;
+            assert_eq!(r4["status"], json!(200));
+            assert_eq!(r4["body_len"], json!(12));
+            assert_eq!(spy.hidden_created(), 2);
+            assert_eq!(spy.hidden_closed(), 1);
+            assert_eq!(
+                spy.durable_configs(),
+                vec![(Some(30), Some(30)), (Some(30), Some(30))],
+            );
 
             client.close().await;
         },

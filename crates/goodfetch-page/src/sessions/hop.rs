@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
+use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::tasks::TaskStarter;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +44,15 @@ fn next_hop_order() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Bounded cumulative decoded body-byte ceiling after which a reused hidden hop
+/// page closes on release so Chromium drops its target-scoped durable message
+/// buffer instead of retaining prior hops indefinitely (#4467).
+const MAX_HOP_RETAINED_BYTES: u64 = 16 * 1024 * 1024;
+
+fn hop_retained_ceiling(max_body_size: u64) -> u64 {
+    max_body_size.min(MAX_HOP_RETAINED_BYTES)
+}
+
 /// One hidden browser-fetch hop page kept idle in its Session between HTTP hops.
 pub(super) struct KeptHopPage {
     pub(super) order: u64,
@@ -50,6 +60,7 @@ pub(super) struct KeptHopPage {
     pub(super) in_browser: InBrowser,
     pub(super) owner: TaskStarter,
     pub(super) document_continued: bool,
+    pub(super) retained_body_bytes: u64,
     pub(super) cancel: CancellationToken,
     pub(super) ready: watch::Receiver<Option<bool>>,
 }
@@ -200,6 +211,7 @@ pub(super) async fn hop_engine_page(
                 owner: kept.owner,
                 document_continued: kept.document_continued,
                 isolated: true,
+                retained_body_bytes: kept.retained_body_bytes,
             });
         }
     }
@@ -219,9 +231,13 @@ pub(super) fn release_hop_page(
 ) {
     let (level, source) = *open.run.governor.share().sample_pressure().borrow();
     let memory_pressured = super::is_memory_pressure(level, source);
+    let max_body_size = Limits::of_run(open.run.identity.settings()).max_body_size;
+    let within_retained_budget = engine_page.retained_body_bytes == 0
+        || engine_page.retained_body_bytes < hop_retained_ceiling(max_body_size);
     let healthy = options.reuse
         && options.healthy
         && !memory_pressured
+        && within_retained_budget
         && engine_page.isolated
         && open.life.serves()
         && !engine_page.driver.is_lost()
@@ -239,6 +255,7 @@ pub(super) fn release_hop_page(
     let driver = engine_page.driver.clone();
     let owner = TaskStarter::clone(&engine_page.owner);
     let document_continued = engine_page.document_continued;
+    let retained_body_bytes = engine_page.retained_body_bytes;
     driver.replace_value(PageValue::empty());
     let order = next_hop_order();
     let cancel = CancellationToken::new();
@@ -249,6 +266,7 @@ pub(super) fn release_hop_page(
         in_browser,
         owner,
         document_continued,
+        retained_body_bytes,
         cancel: cancel.clone(),
         ready: ready_rx,
     };

@@ -8,11 +8,24 @@
 //! fingerprint across both tiers. A body cut once the browser read it fails
 //! each attempt on the browser-fetch tier and the browser tier (#1732).
 #![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests serve a loopback HTTP fixture on OS threads and read recorded WARC files synchronously (ADR 0060)"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "loopback HTTP fixture listens outside the engine (ADR 0060)"
+)]
+#![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
 use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use goodfetch_test_client::Attached;
@@ -22,7 +35,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::attached_with;
-use crate::frontier::{Inside, crawl_declaring};
+use crate::frontier::{Inside, crawl_declaring, crawl_from};
 
 /// The Proving ground's seed.
 const SEED: u64 = 769;
@@ -942,4 +955,319 @@ fn a_charset_sniffed_late_cut_fails_on_the_browser_tier() {
         json!(12),
         "charset verification GETs must charge usage through ledger::charging: {finished}"
     );
+}
+
+/// Minimal local HTTP/1.1 test server for real-Chromium browser-fetch edge cases
+/// (`204 No Content`, `304 Not Modified`, and cut `Content-Length` responses).
+struct EdgeHttpSite {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+const CUT_PARTIAL_BODY: &[u8] =
+    b"partial-browser-fetch-body-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
+impl EdgeHttpSite {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::spawn(move || {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/status/204" => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                        }
+                        "/status/304" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        "/cut/content-length" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.write_all(CUT_PARTIAL_BODY);
+                        }
+                        _ => {
+                            let body = b"<html><body><main>ok</main></body></html>";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+        Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for EdgeHttpSite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Real-Chromium regression test (#4467): continuing a `204 No Content` or
+/// uncached `304 Not Modified` via `Fetch.continueResponse` aborts the
+/// non-committing navigation with `net::ERR_ABORTED`. Both `PendingBody`
+/// (`browser_fetch` crawl tier) and `Load` (`page.request`) must treat
+/// `NetError::Aborted` on bodiless responses as `Body::Whole(Vec::new())`
+/// rather than `response_truncated`.
+#[test]
+fn browser_fetch_accepts_bodiless_204_and_304_on_crawl_and_page_request() {
+    let env = TestEnv::new();
+    let site = EdgeHttpSite::start();
+    let mut engine = engine(&env);
+    let url_204 = site.url("/status/204");
+    let url_304 = site.url("/status/304");
+    let url_ok = site.url("/ok");
+
+    // 1. PendingBody path: crawl 204 and 304 on `browser_fetch` tier
+    // (`consent.handling: off` skips the one-shot browser-tier consent probe).
+    let crawl_settings = json!({
+        "egress": { "private_ranges": ["127.0.0.1/32"] },
+        "fetch": { "tier": "browser_fetch" },
+        "consent": { "handling": "off" },
+        "session": { "pool": { "max_size": 1 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "retry": { "max": 0 }, "handle_statuses": [304] },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let finished = crawl_declaring(
+        &mut engine,
+        "bodiless-crawl",
+        &[
+            json!({ "url": url_204, "label": "page" }),
+            json!({ "url": url_304, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &crawl_settings,
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let crawl_outcomes = ended(&mut engine, "bodiless-crawl");
+
+    // 2. Load path: `page.request` + `response.body` for 204 and 304 from a browser page.
+    let browser_settings = json!({
+        "egress": { "private_ranges": ["127.0.0.1/32"] },
+        "fetch": { "tier": "browser" },
+        "session": { "pool": { "max_size": 1 } },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "retry": { "max": 0 } },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let mut page_req_results: BTreeMap<u64, Value> = BTreeMap::new();
+    let finished_browser = crawl_declaring(
+        &mut engine,
+        "bodiless-page-request",
+        &[json!({ "url": url_ok, "label": "page" })],
+        &json!({ "page": {} }),
+        &browser_settings,
+        &mut |inside, handle| {
+            for (expected_status, target_url) in [(204_u64, &url_204), (304_u64, &url_304)] {
+                let req = inside.call(
+                    "page.request",
+                    &json!({ "page_id": handle["page_id"], "url": target_url }),
+                );
+                assert_eq!(
+                    req["result"]["status"],
+                    json!(expected_status),
+                    "page.request {expected_status}: {req}"
+                );
+                let req_id = req["result"]["request_id"]
+                    .as_str()
+                    .expect("request_id")
+                    .to_owned();
+                let body = inside.call(
+                    "response.body",
+                    &json!({ "page_id": handle["page_id"], "request_id": req_id }),
+                );
+                page_req_results.insert(expected_status, body);
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_browser["result"]["lifecycle"], "finished",
+        "{finished_browser}"
+    );
+    assert!(engine.finished());
+
+    for url in [&url_204, &url_304] {
+        assert_eq!(
+            crawl_outcomes.get(url),
+            Some(&json!(["succeeded", null, 1])),
+            "bodiless crawl {url} must succeed (not response_truncated): {crawl_outcomes:?}"
+        );
+    }
+    for status in [204_u64, 304_u64] {
+        let body = page_req_results
+            .get(&status)
+            .expect("page.request ran for status");
+        assert!(
+            body.get("error").is_none(),
+            "response.body for {status} must not error: {body}"
+        );
+        assert_eq!(
+            body["result"]["size"],
+            json!(0),
+            "response.body for {status} must be empty: {body}"
+        );
+    }
+}
+
+fn assert_truncated_warc(path: &std::path::Path, expected_partial: &str, label: &str) {
+    let text =
+        String::from_utf8_lossy(&std::fs::read(path).expect("read recorded WARC")).into_owned();
+    assert!(
+        text.contains("WARC-Truncated: disconnect"),
+        "{label} WARC must mark truncation: {text}"
+    );
+    assert!(
+        text.contains(expected_partial),
+        "{label} WARC must record partial body bytes: {text}"
+    );
+}
+
+/// Real-Chromium regression test (#4467): on a plain `Content-Length` response
+/// cut after partial bytes (`net::ERR_CONTENT_LENGTH_MISMATCH`), Chromium 156
+/// emits zero `Network.dataReceived` events while `Network.getResponseBody`
+/// still holds the partial bytes. Both `Load` (`page.request`) and
+/// `PendingBody` (`browser_fetch` crawl tier) must recover the partial bytes so
+/// `response_truncated.details.received` is non-zero and `mode: "record"` WARC
+/// capture records the truncated partial body.
+#[test]
+fn browser_fetch_reports_cut_received_bytes_and_records_partial_body() {
+    let env = TestEnv::new();
+    let site = EdgeHttpSite::start();
+    let mut engine = engine(&env);
+    let url_cut = site.url("/cut/content-length");
+    let url_ok = site.url("/ok");
+    let expected_partial = std::str::from_utf8(CUT_PARTIAL_BODY).expect("utf8 partial body");
+
+    // 1. Load path: `page.request` + `response.body` with `mode: "record"`.
+    let page_req_warc = env.folder().join("cut-page-request.warc");
+    let mut body_result = Value::Null;
+    let finished_page = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "cut-page-request",
+            "seeds": [{ "url": url_ok, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "record", "path": page_req_warc.to_string_lossy() },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |inside, handle| {
+            let req = inside.call(
+                "page.request",
+                &json!({ "page_id": handle["page_id"], "url": url_cut }),
+            );
+            assert_eq!(req["result"]["status"], json!(200), "cut head: {req}");
+            let req_id = req["result"]["request_id"]
+                .as_str()
+                .expect("request_id")
+                .to_owned();
+            body_result = inside.call(
+                "response.body",
+                &json!({ "page_id": handle["page_id"], "request_id": req_id }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished_page["result"]["lifecycle"], "finished",
+        "{finished_page}"
+    );
+
+    // 2. PendingBody path: `browser_fetch` crawl tier with `mode: "record"`.
+    let crawl_warc = env.folder().join("cut-crawl.warc");
+    let finished_crawl = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "cut-crawl",
+            "seeds": [{ "url": url_cut, "label": "page" }],
+            "labels": { "page": {} },
+            "recording": { "mode": "record", "path": crawl_warc.to_string_lossy() },
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.1/32"] },
+                "fetch": { "tier": "browser_fetch" },
+                "consent": { "handling": "off" },
+                "session": { "pool": { "max_size": 1 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "crawl": { "retry": { "max": 0 } },
+                "politeness": { "domain": { "delay": 0 } },
+            },
+        }),
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(
+        finished_crawl["result"]["lifecycle"], "finished",
+        "{finished_crawl}"
+    );
+    let crawl_outcomes = ended(&mut engine, "cut-crawl");
+    assert!(engine.finished());
+
+    assert_eq!(
+        body_result["error"]["data"]["code"],
+        json!("response_truncated"),
+        "cut page.request must raise response_truncated: {body_result}"
+    );
+    assert_eq!(
+        body_result["error"]["data"]["received"],
+        json!(CUT_PARTIAL_BODY.len()),
+        "cut response_truncated must report exact received bytes: {body_result}"
+    );
+    assert_eq!(
+        body_result["error"]["data"]["expected"],
+        json!(1000),
+        "cut response_truncated must report declared Content-Length: {body_result}"
+    );
+    assert_truncated_warc(&page_req_warc, expected_partial, "page.request");
+
+    assert_eq!(
+        crawl_outcomes.get(&url_cut),
+        Some(&json!(["failed", "response_truncated", 1])),
+        "cut browser_fetch crawl must fail response_truncated: {crawl_outcomes:?}"
+    );
+    assert_truncated_warc(&crawl_warc, expected_partial, "browser_fetch crawl");
 }

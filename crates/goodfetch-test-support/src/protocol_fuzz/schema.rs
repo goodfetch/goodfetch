@@ -65,12 +65,17 @@ impl ProtocolSchema {
         let bundle_file: BundleFile = read_json(bundle)?;
         let catalog_file: CatalogFile = read_json(catalog)?;
         let defs = bundle_file.defs;
+        let validation_defs: Map<String, Value> = defs
+            .iter()
+            .map(|(name, definition)| (name.clone(), relax_open_string_enums(definition)))
+            .collect();
         let unexpected = |path: &Path, message: String| SchemaUnreadable::Unexpected {
             path: path.to_owned(),
             message,
         };
         let validator = |path: &Path, schema: &Value| {
-            validator(&defs, schema).map_err(|message| unexpected(path, message))
+            let relaxed = relax_open_string_enums(schema);
+            validator(&validation_defs, &relaxed).map_err(|message| unexpected(path, message))
         };
         let error_response = validator(bundle, &json!({ "$ref": "#/$defs/ErrorResponse" }))?;
         let operations = catalog_file
@@ -178,6 +183,56 @@ fn validator(defs: &Map<String, Value>, schema: &Value) -> Result<Validator, Str
         "allOf": [schema],
     });
     jsonschema::validator_for(&schema).map_err(|error| error.to_string())
+}
+
+/// Rewrites open string enumerations (`"open": true` with a `oneOf` of string
+/// constants, ADRs 0079 and 0099) so JSON Schema validation accepts unknown
+/// `snake_case` values of 1 to 63 bytes alongside the declared constants,
+/// while still refusing empty, malformed, oversized or non-string values.
+fn relax_open_string_enums(schema: &Value) -> Value {
+    match schema {
+        Value::Object(keywords) => {
+            if is_open_string_enum(keywords) {
+                let one_of = keywords.get("oneOf").cloned().unwrap_or(Value::Null);
+                return json!({
+                    "anyOf": [
+                        { "oneOf": one_of },
+                        {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_]{0,62}$"
+                        }
+                    ]
+                });
+            }
+            Value::Object(
+                keywords
+                    .iter()
+                    .map(|(key, value)| (key.clone(), relax_open_string_enums(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(relax_open_string_enums).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Whether `keywords` describes an open string enumeration: `"open": true`
+/// with a non-empty `oneOf` whose branches are string `const` schemas.
+fn is_open_string_enum(keywords: &Map<String, Value>) -> bool {
+    if keywords.get("open").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    keywords
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .is_some_and(|branches| {
+            !branches.is_empty()
+                && branches.iter().all(|branch| {
+                    branch
+                        .as_object()
+                        .is_some_and(|object| object.get("const").and_then(Value::as_str).is_some())
+                })
+        })
 }
 
 /// What the generated calls and the checks of their answers are made from.

@@ -336,3 +336,129 @@ fn a_missing_bundle_is_unreadable() {
         })
     );
 }
+
+struct OpenEnumServer {
+    accept_empty: bool,
+}
+
+impl ProtocolTransport for OpenEnumServer {
+    fn call(&mut self, request: &Value) -> Result<Value, TransportFailure> {
+        let id = &request["id"];
+        if request["method"].as_str() != Some("fixture.search") {
+            return Ok(failure(id, -32601, "method_not_found"));
+        }
+        let Some(object) = request["params"].as_object() else {
+            return Ok(failure(id, -32602, "invalid_params"));
+        };
+        if object.keys().any(|k| k != "kind") {
+            return Ok(failure(id, -32602, "invalid_params"));
+        }
+        if let Some(kind) = object.get("kind")
+            && !kind.is_null()
+        {
+            let Some(text) = kind.as_str() else {
+                return Ok(failure(id, -32602, "invalid_params"));
+            };
+            let valid_snake = !text.is_empty()
+                && text.len() <= 63
+                && text.as_bytes()[0].is_ascii_lowercase()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !(valid_snake || (self.accept_empty && text.is_empty())) {
+                return Ok(failure(id, -32602, "invalid_params"));
+            }
+        }
+        Ok(success(id, &json!({ "kind": "a_future_kind" })))
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test writes fixture schema files into a temporary directory (ADR 0062)"
+)]
+fn open_enum_schema() -> ProtocolSchema {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bundle: Value = serde_json::from_str(include_str!("fixtures/bundle.json")).unwrap();
+    bundle["$defs"]["FixtureKind"] = json!({
+        "description": "An open kind name.",
+        "open": true,
+        "oneOf": [
+            { "type": "string", "const": "hook", "description": "Hook." },
+            { "type": "string", "const": "extract", "description": "Extract." }
+        ]
+    });
+    bundle["$defs"]["FixtureSearchParams"] = json!({
+        "additionalProperties": false,
+        "description": "Search params.",
+        "properties": {
+            "kind": {
+                "anyOf": [
+                    { "$ref": "#/$defs/FixtureKind" },
+                    { "type": "null" }
+                ]
+            }
+        },
+        "type": "object"
+    });
+    bundle["$defs"]["FixtureSearchResult"] = json!({
+        "description": "Search result.",
+        "properties": {
+            "kind": { "$ref": "#/$defs/FixtureKind" }
+        },
+        "type": "object"
+    });
+    let catalog = json!({
+        "error_codes": [],
+        "operations": [
+            {
+                "name": "fixture.search",
+                "params": { "$ref": "#/$defs/FixtureSearchParams" },
+                "result": { "$ref": "#/$defs/FixtureSearchResult" }
+            }
+        ]
+    });
+    let bundle_path = dir.path().join("bundle.json");
+    let catalog_path = dir.path().join("catalog.json");
+    std::fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    std::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    ProtocolSchema::read(&bundle_path, &catalog_path).unwrap()
+}
+
+#[test]
+fn an_open_string_enum_accepts_unknown_snake_case_values_and_refuses_empty_or_malformed_ones() {
+    let schema = open_enum_schema();
+    let search = schema.contract.operation("fixture.search").unwrap();
+    assert!(search.takes(&json!({ "kind": "hook" })));
+    assert!(search.takes(&json!({ "kind": "sink" })));
+    assert!(search.takes(&json!({ "kind": "a_newer_kind_2" })));
+    assert!(search.takes(&json!({ "kind": null })));
+    assert!(!search.takes(&json!({ "kind": "" })));
+    assert!(!search.takes(&json!({ "kind": "Hook" })));
+    assert!(!search.takes(&json!({ "kind": "bad-kind" })));
+    assert!(!search.takes(&json!({ "kind": "a".repeat(64) })));
+    assert!(!search.takes(&json!({ "kind": 42 })));
+
+    let fuzz = ProtocolFuzz::new(schema).with_valid_calls(&["fixture.search"]);
+    assert_eq!(
+        fuzz.run(
+            config(),
+            || OpenEnumServer {
+                accept_empty: false
+            },
+            |_| ()
+        ),
+        Ok(())
+    );
+    let broken = fuzz.run(config(), || OpenEnumServer { accept_empty: true }, |_| ());
+    assert!(
+        matches!(
+            broken,
+            Err(ProtocolFuzzError::Broken {
+                broken: Broken::Accepted { .. },
+                ..
+            })
+        ),
+        "expected server accepting empty open-enum value to fail: {broken:?}"
+    );
+}

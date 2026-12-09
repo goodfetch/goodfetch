@@ -3301,46 +3301,15 @@ impl Runs {
                     });
                 }
                 Ok(crate::checkpoint_storage::Location::Object(object)) => {
-                    let folder = self.folder(resume.run_id.clone()).await?;
-                    let machine_snapshot;
-                    let resolved = if let Some(s) = &resume.settings {
-                        s.resolved()
-                    } else {
-                        machine_snapshot = self.engine.settings().snapshot().await;
-                        machine_snapshot
-                            .resolved()
-                            .map_err(|error| RunError::Unavailable {
-                                run_id: resume.run_id.clone(),
-                                folder: folder.clone(),
-                                error: error.to_string(),
-                            })?
-                    };
-                    let driver = crate::checkpoint_storage::Driver::from_settings(
-                        object.scheme,
-                        resolved,
+                    let staged = Box::pin(self.stage_remote_checkpoint_with_secrets(
+                        &resume.run_id,
+                        &object,
+                        resume.settings.as_ref(),
                         &secrets,
-                        Some(&resume.run_id),
-                        self.engine.clock(),
-                        self.engine.blocking_threads(),
-                    )
-                    .await
-                    .map_err(|error| RunError::Unavailable {
-                        run_id: resume.run_id.clone(),
-                        folder: folder.clone(),
-                        error: error.to_string(),
-                    })?;
-                    let nonce = self.engine.draw_u64();
-                    let staged = folder.join(format!(".resume-checkpoint-{nonce}.sqlite"));
-                    driver
-                        .download(&object, &staged, nonce)
-                        .await
-                        .map_err(|error| RunError::Unavailable {
-                            run_id: resume.run_id.clone(),
-                            folder: folder.clone(),
-                            error: error.to_string(),
-                        })?;
-                    from.path.clone_from(&staged);
-                    staged_checkpoint = Some(StagedCheckpointFile::new(staged));
+                    ))
+                    .await?;
+                    from.path = staged.path().to_path_buf();
+                    staged_checkpoint = Some(staged);
                 }
             }
         }
@@ -4245,9 +4214,100 @@ impl Runs {
         self.collie_recipes.load(crate::sync::Ordering::Acquire) > 0
     }
 
+    /// Downloads a remote object-storage Checkpoint (`s3://`, `gs://`, `az://`)
+    /// into a temporary staging file in `run_id`'s folder using `settings` (or
+    /// the machine's settings snapshot when `None`). Returns `Ok(None)` when
+    /// `raw` is not a valid object-storage URL.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Secret`] when rotating secret providers fail to validate, or
+    /// [`RunError::Unavailable`] on driver configuration or download failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight download; the temporary file
+    /// is only created on atomic write completion and removed on drop.
+    pub(crate) async fn stage_remote_checkpoint(
+        &self,
+        run_id: &RunId,
+        raw: &str,
+        settings: Option<&RunSettings>,
+    ) -> Result<Option<StagedCheckpointFile>, RunError> {
+        let Ok(crate::checkpoint_storage::Location::Object(object)) =
+            crate::checkpoint_storage::Location::parse(raw)
+        else {
+            return Ok(None);
+        };
+        let secrets = run_secrets(&self.secrets, settings);
+        secrets
+            .check_rotating_providers()
+            .map_err(|error| RunError::Secret {
+                run_id: run_id.clone(),
+                error: Box::new(error),
+            })?;
+        if let Some(client) = &self.caller {
+            secrets.answered_by(run_id.clone(), client.clone());
+        }
+        self.stage_remote_checkpoint_with_secrets(run_id, &object, settings, &secrets)
+            .await
+            .map(Some)
+    }
+
+    /// Shared staging path for [`Runs::stage_remote_checkpoint`] and
+    /// [`Runs::resume_unchained`].
+    async fn stage_remote_checkpoint_with_secrets(
+        &self,
+        run_id: &RunId,
+        object: &crate::checkpoint_storage::ObjectLocation,
+        settings: Option<&RunSettings>,
+        secrets: &RunSecrets,
+    ) -> Result<StagedCheckpointFile, RunError> {
+        let folder = self.folder(run_id.clone()).await?;
+        let machine_snapshot;
+        let resolved = if let Some(s) = settings {
+            s.resolved()
+        } else {
+            machine_snapshot = self.engine.settings().snapshot().await;
+            machine_snapshot
+                .resolved()
+                .map_err(|error| RunError::Unavailable {
+                    run_id: run_id.clone(),
+                    folder: folder.clone(),
+                    error: error.to_string(),
+                })?
+        };
+        let driver = crate::checkpoint_storage::Driver::from_settings(
+            object.scheme,
+            resolved,
+            secrets,
+            Some(run_id),
+            self.engine.clock(),
+            self.engine.blocking_threads(),
+        )
+        .await
+        .map_err(|error| RunError::Unavailable {
+            run_id: run_id.clone(),
+            folder: folder.clone(),
+            error: error.to_string(),
+        })?;
+        let nonce = self.engine.draw_u64();
+        let staged = folder.join(format!(".resume-checkpoint-{nonce}.sqlite"));
+        driver
+            .download(object, &staged, nonce)
+            .await
+            .map_err(|error| RunError::Unavailable {
+                run_id: run_id.clone(),
+                folder: folder.clone(),
+                error: error.to_string(),
+            })?;
+        Ok(StagedCheckpointFile::new(staged))
+    }
+
     /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
-    /// `run.inputs` for `run_id` (from `checkpoint` when a local path is
-    /// given, otherwise from the Run's `run.sqlite`), if any (ADR 0096).
+    /// `run.inputs` for `run_id` (from `checkpoint` when a local or staged
+    /// path is given, using `None` VFS, otherwise from the Run's `run.sqlite`
+    /// with `self.vfs`), if any (ADR 0096).
     ///
     /// # Cancel safety
     ///
@@ -4255,21 +4315,23 @@ impl Runs {
     pub(crate) async fn recorded_recipe(
         &self,
         run_id: &RunId,
-        checkpoint: Option<&str>,
+        checkpoint: Option<&Path>,
     ) -> Option<crate::settings::RunRecipe> {
-        let local_checkpoint = checkpoint
-            .filter(|raw| {
-                matches!(
-                    crate::checkpoint_storage::Location::parse(raw),
-                    Ok(crate::checkpoint_storage::Location::Local(_))
-                )
-            })
-            .map(Path::new);
-        let file = match local_checkpoint {
-            Some(path) => path.to_path_buf(),
-            None => self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
+        let (file, vfs) = match checkpoint {
+            Some(path) => match path
+                .to_str()
+                .map(crate::checkpoint_storage::Location::parse)
+            {
+                Some(Ok(crate::checkpoint_storage::Location::Object(_)) | Err(_)) => return None,
+                Some(Ok(crate::checkpoint_storage::Location::Local(_))) | None => {
+                    (path.to_path_buf(), None)
+                }
+            },
+            None => (
+                self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
+                self.vfs.clone(),
+            ),
         };
-        let vfs = self.vfs.clone();
         let recorded = self
             .engine
             .owner()
@@ -4278,6 +4340,15 @@ impl Runs {
             .ok()??;
         parse_recorded_recipe(&recorded.inputs)
     }
+}
+
+/// Whether `raw` names a remote object-storage Checkpoint (`s3://`, `gs://`,
+/// `az://`).
+pub(crate) fn is_remote_checkpoint(raw: &str) -> bool {
+    matches!(
+        crate::checkpoint_storage::Location::parse(raw),
+        Ok(crate::checkpoint_storage::Location::Object(_))
+    )
 }
 
 /// Parses a persisted [`crate::settings::RunRecipe`] from canonical `run.inputs` JSON.
@@ -8081,14 +8152,20 @@ async fn periodic_checkpoints(
 /// Removes a temporary staged Checkpoint file on async blocking threads when
 /// explicitly cleaned up, with a best-effort fallback on drop for panics or
 /// cancelled futures.
-struct StagedCheckpointFile(Option<PathBuf>);
+pub(crate) struct StagedCheckpointFile(Option<PathBuf>);
 
 impl StagedCheckpointFile {
     fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    async fn remove(mut self, blocking: &crate::tasks::BlockingThreads) {
+    pub(crate) fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("invariant: staged checkpoint path is present until removed")
+    }
+
+    pub(crate) async fn remove(mut self, blocking: &crate::tasks::BlockingThreads) {
         if let Some(path) = self.0.take() {
             #[expect(
                 clippy::disallowed_methods,

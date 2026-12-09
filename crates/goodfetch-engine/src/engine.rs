@@ -1217,7 +1217,7 @@ impl Engine {
         network: Network,
         dependencies: Dependencies,
     ) -> Result<(), AttachedFailure> {
-        self.attached(network, dependencies, None).await
+        Box::pin(self.attached(network, dependencies, None)).await
     }
 
     /// Runs as an Attached engine, as [`Engine::run_attached`] does, and
@@ -1241,7 +1241,7 @@ impl Engine {
         dependencies: Dependencies,
         ops: OpsOptions,
     ) -> Result<(), AttachedFailure> {
-        self.attached(network, dependencies, Some(ops)).await
+        Box::pin(self.attached(network, dependencies, Some(ops))).await
     }
 
     async fn attached(

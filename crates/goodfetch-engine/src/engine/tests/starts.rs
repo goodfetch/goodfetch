@@ -1215,3 +1215,414 @@ fn run_start_validates_inline_recipe_manifest() {
         }
     }
 }
+
+/// Resuming a Collie-named Recipe run from a local Checkpoint file in the
+/// per-install layout reads `recorded_recipe` without the install VFS and
+/// refuses Foxhound crawl, plugin, and hook settings before succeeding
+/// without them (ADR 0096).
+#[test]
+fn collie_recipe_resume_from_local_checkpoint_in_per_install_layout() {
+    let origin = TestEnv::new();
+    let dest = TestEnv::new();
+    let extra = foxhound_ops_contribution();
+
+    start_and_pause_collie_recipe_run(&origin, extra.clone());
+    let checkpoint = origin
+        .home()
+        .join("1")
+        .join("runs")
+        .join("r-resume")
+        .join("checkpoint.sqlite");
+    assert!(
+        checkpoint.is_file(),
+        "expected local checkpoint at {checkpoint:?}"
+    );
+
+    let checkpoint_str = checkpoint.to_str().unwrap().to_owned();
+    let [
+        crawl_setting,
+        plugin_setting,
+        hook_setting,
+        resumed,
+        crawl_after_resume,
+    ] = super::layout::per_install_on(
+        &engine_with(Product::Foxhound, Some(extra)),
+        &dest,
+        |mut talk| async move {
+            let replies = [
+                talk.reply(
+                    1,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": checkpoint_str,
+                        "settings": { "crawl.max_requests": 10 },
+                    }),
+                )
+                .await,
+                talk.reply(
+                    2,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": checkpoint_str,
+                        "settings": { "fetch.backend": "custom" },
+                    }),
+                )
+                .await,
+                talk.reply(
+                    3,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": checkpoint_str,
+                        "settings": {
+                            "hooks": [{
+                                "name": "sample",
+                                "stage": "sample_crawled_page",
+                                "plugin": "sampler",
+                            }],
+                        },
+                    }),
+                )
+                .await,
+                talk.reply(
+                    4,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": checkpoint_str,
+                    }),
+                )
+                .await,
+                talk.reply(5, "crawl.start", json!({ "run_id": "r-resume" }))
+                    .await,
+            ];
+            let _ = talk
+                .reply(6, "run.finish", json!({ "run_id": "r-resume" }))
+                .await;
+            replies
+        },
+    );
+
+    assert_eq!(
+        crawl_setting["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{crawl_setting}"
+    );
+    assert_recipe_not_in_product("fetch.backend", &plugin_setting, "fetch.backend");
+    assert_recipe_not_in_product("sample_crawled_page", &hook_setting, "sample_crawled_page");
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    assert_recipe_not_in_product("crawl.start", &crawl_after_resume, "crawl.start");
+}
+
+struct StubS3Server {
+    port: u16,
+    requests: std::sync::Arc<crate::sync::AtomicUsize>,
+    stop: std::sync::Arc<crate::sync::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubS3Server {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "unit test runs a loopback HTTP S3 stub outside the Simulation"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test runs a loopback HTTP S3 stub on a background thread"
+    )]
+    fn start(payload: Vec<u8>) -> Self {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::sync::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests_bg = Arc::clone(&requests);
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                requests_bg.fetch_add(1, Ordering::AcqRel);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(crate::sync::Ordering::Acquire)
+    }
+}
+
+impl Drop for StubS3Server {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "unit test wakes its loopback HTTP S3 stub on drop"
+    )]
+    fn drop(&mut self) {
+        self.stop.store(true, crate::sync::Ordering::Release);
+        let _ = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn leftover_staged_checkpoints(env: &TestEnv, run_id: &str) -> Vec<String> {
+    let dir = env.home().join("1").join("runs").join(run_id);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".resume-checkpoint-").then_some(name)
+        })
+        .collect()
+}
+
+fn real_time_dependencies(env: &TestEnv) -> crate::engine::Dependencies {
+    let mut deps = super::dependencies(env);
+    deps.clock = crate::clock::Clock::system();
+    deps
+}
+
+fn run_foxhound_remote_resume_phase(
+    env: &TestEnv,
+    extra: Contribution,
+    object_url: &'static str,
+    endpoint: String,
+) -> [Value; 5] {
+    super::attached_on_runtime(
+        &goodfetch_test_support::real_time_runtime(),
+        &engine_with(Product::Foxhound, Some(extra)),
+        || real_time_dependencies(env),
+        |mut client| async move {
+            let mut hi = hello("foxhound", "0.1");
+            hi["params"]["settings"] = json!({
+                "egress.private_ranges": ["127.0.0.1/32"],
+            });
+            client.send(&[hi]).await;
+            client.next().await;
+
+            let replies = [
+                call(
+                    &mut client,
+                    1,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "crawl.max_requests": 10,
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    2,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "fetch.backend": "custom",
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    3,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "hooks": [{
+                                "name": "sample",
+                                "stage": "sample_crawled_page",
+                                "plugin": "sampler",
+                            }],
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    4,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    5,
+                    "crawl.start",
+                    json!({ "run_id": "r-resume" }),
+                )
+                .await,
+            ];
+            let _ = call(
+                &mut client,
+                6,
+                "run.finish",
+                json!({ "run_id": "r-resume" }),
+            )
+            .await;
+            replies
+        },
+    )
+}
+
+/// Resuming a Collie-named Recipe run from a remote object-storage Checkpoint
+/// (`s3://`) stages the Checkpoint once via preliminary Collie-safe download
+/// settings, refuses Foxhound crawl, plugin, and hook settings with the
+/// Recipe's wording on both Foxhound and Collie engines, cleans up the staged
+/// file on both refusal and success, and succeeds without Foxhound settings
+/// without double-downloading (ADR 0096).
+#[test]
+fn collie_recipe_resume_from_remote_object_checkpoint() {
+    let origin = TestEnv::new();
+    let foxhound_dest = TestEnv::new();
+    let collie_dest = TestEnv::new();
+    let extra = foxhound_ops_contribution();
+
+    start_and_pause_collie_recipe_run(&origin, extra.clone());
+    let checkpoint_bytes = std::fs::read(
+        origin
+            .home()
+            .join("1")
+            .join("runs")
+            .join("r-resume")
+            .join("checkpoint.sqlite"),
+    )
+    .unwrap();
+    let s3 = StubS3Server::start(checkpoint_bytes);
+    let endpoint = s3.endpoint();
+    let object_url = "s3://checkpoints/runs/r-resume/cp.sqlite";
+
+    let [
+        crawl_setting,
+        plugin_setting,
+        hook_setting,
+        resumed,
+        crawl_after_resume,
+    ] = run_foxhound_remote_resume_phase(&foxhound_dest, extra, object_url, endpoint.clone());
+
+    assert_eq!(
+        crawl_setting["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "{crawl_setting}"
+    );
+    assert_recipe_not_in_product("fetch.backend", &plugin_setting, "fetch.backend");
+    assert_recipe_not_in_product("sample_crawled_page", &hook_setting, "sample_crawled_page");
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    assert_recipe_not_in_product("crawl.start", &crawl_after_resume, "crawl.start");
+    assert_eq!(
+        s3.request_count(),
+        4,
+        "expected one GET per run.resume call (no double download)"
+    );
+    assert!(
+        leftover_staged_checkpoints(&foxhound_dest, "r-resume").is_empty(),
+        "expected no leftover staged checkpoint files on Foxhound"
+    );
+
+    // On a Collie engine, preliminary download settings filter non-Collie keys
+    // so Recipe refusal wording is preserved when resuming from object storage.
+    let collie_refused = super::attached_on_runtime(
+        &goodfetch_test_support::real_time_runtime(),
+        &engine_with(Product::Collie, None),
+        || real_time_dependencies(&collie_dest),
+        |mut client| async move {
+            let mut hi = hello("collie", "0.1");
+            hi["params"]["settings"] = json!({
+                "egress.private_ranges": ["127.0.0.1/32"],
+            });
+            client.send(&[hi]).await;
+            client.next().await;
+
+            call(
+                &mut client,
+                1,
+                "run.resume",
+                json!({
+                    "run_id": "r-resume",
+                    "checkpoint": object_url,
+                    "settings": {
+                        "checkpoint.object_storage.s3.endpoint": endpoint,
+                        "fetch.backend": "custom",
+                    },
+                }),
+            )
+            .await
+        },
+    );
+    assert_recipe_not_in_product(
+        "collie remote fetch.backend",
+        &collie_refused,
+        "fetch.backend",
+    );
+    assert!(
+        collie_refused["error"]["data"].get("install").is_some(),
+        "local Collie engine should include install command: {collie_refused}"
+    );
+    assert_eq!(
+        s3.request_count(),
+        5,
+        "expected one GET for the Collie engine resume call"
+    );
+    assert!(
+        leftover_staged_checkpoints(&collie_dest, "r-resume").is_empty(),
+        "expected no leftover staged checkpoint files on Collie"
+    );
+}

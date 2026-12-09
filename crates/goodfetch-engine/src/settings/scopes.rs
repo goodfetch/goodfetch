@@ -138,6 +138,12 @@ pub fn beneath_connection(
     }
     let connection = Values::read(SettingsLayer::Run, connection, engine)?;
     let own = Values::read(SettingsLayer::Run, own, engine)?;
+    Ok(overlay_values(connection, own))
+}
+
+/// Overlays `own` on top of `connection` key by key, merging map settings such
+/// as `secrets.placeholders` via [`over`].
+fn overlay_values(connection: Values, own: Values) -> Map<String, Value> {
     let mut layer: Map<String, Value> = connection
         .into_applied()
         .map(|(key, value)| (key.to_owned(), value))
@@ -149,7 +155,7 @@ pub fn beneath_connection(
         };
         layer.insert(key.to_owned(), value);
     }
-    Ok(layer)
+    layer
 }
 
 /// Settings inherited from a Connection that do not apply to a Run's Product
@@ -196,4 +202,24 @@ pub fn beneath_connection_for_run(
         layer.insert(key.to_owned(), value);
     }
     Ok((layer, inherited_unapplied))
+}
+
+/// Preliminary run-layer settings for staging a remote Checkpoint before its
+/// recorded Recipe is read: merges `connection` beneath `own` while keeping
+/// only keys and value parts honoured by `Product::Collie` so Foxhound-only
+/// keys (such as `crawl.*`, `fetch.backend`, or Foxhound `hooks`) do not
+/// fail before the Checkpoint's Recipe is known (preserving ADR 0096 Recipe
+/// refusal wording on both Collie and Foxhound engines).
+///
+/// # Errors
+///
+/// `setting_unknown` or `setting_invalid` for any Collie-honoured key in
+/// `connection` or `own`.
+pub fn beneath_connection_for_staging(
+    connection: &Map<String, Value>,
+    own: &Map<String, Value>,
+) -> Result<Map<String, Value>, SettingsError> {
+    let connection = Values::read_for_product(SettingsLayer::Run, connection, Product::Collie)?;
+    let own = Values::read_for_product(SettingsLayer::Run, own, Product::Collie)?;
+    Ok(overlay_values(connection, own))
 }

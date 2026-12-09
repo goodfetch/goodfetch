@@ -83,7 +83,7 @@ use crate::runs::{
 use crate::secrets::secret_error;
 use crate::settings::{
     self, Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
-    beneath_connection_for_run, check_scope,
+    beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
 
 pub mod accounts;
@@ -1866,10 +1866,63 @@ async fn migrate(params: RunMigrateParams, context: CallContext) -> Result<RunRe
 }
 
 async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStarted, CallError> {
+    let staged_checkpoint = match params.checkpoint.as_deref() {
+        Some(raw) if crate::runs::is_remote_checkpoint(raw) => {
+            let staging_layer =
+                beneath_connection_for_staging(context.connection_settings(), &params.settings)
+                    .map_err(|error| settings_error(&error, &context))?;
+            let (staging_settings, _) = context
+                .engine()
+                .settings()
+                .open(Opening {
+                    run: Some(Product::Collie),
+                    project: params.project.clone(),
+                    recipe: None,
+                    settings: staging_layer,
+                    origin: Some(run_origin(context.surface())),
+                    registered: Map::new(),
+                    acting_for_model: context.surface().acts_for_model(),
+                    exposed: context.exposed(),
+                })
+                .await
+                .map_err(|error| settings_error(&error, &context))?;
+            context
+                .runs()
+                .stage_remote_checkpoint(&params.run_id, raw, Some(&staging_settings))
+                .await
+                .map_err(|error| run_error(error, &context))?
+        }
+        _ => None,
+    };
+    let effective_checkpoint = staged_checkpoint
+        .as_ref()
+        .map(|staged| staged.path().to_path_buf())
+        .or_else(|| params.checkpoint.as_ref().map(PathBuf::from));
     let recorded_recipe = context
         .runs()
-        .recorded_recipe(&params.run_id, params.checkpoint.as_deref())
+        .recorded_recipe(&params.run_id, effective_checkpoint.as_deref())
         .await;
+    let result = Box::pin(resume_with_recipe(
+        params,
+        context.clone(),
+        effective_checkpoint,
+        recorded_recipe,
+    ))
+    .await;
+    if let Some(staged) = staged_checkpoint {
+        staged
+            .remove(&context.engine().owner().blocking_threads())
+            .await;
+    }
+    result
+}
+
+async fn resume_with_recipe(
+    params: RunResumeParams,
+    context: CallContext,
+    checkpoint_path: Option<PathBuf>,
+    recorded_recipe: Option<RunRecipe>,
+) -> Result<RunStarted, CallError> {
     let engine = context.identity().product;
     let refused = |error: SettingsError| {
         settings_error_for_recipe(&error, recorded_recipe.as_ref(), &context)
@@ -1906,10 +1959,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         .await
         .map_err(refused)?;
     let settings = settings.with_unapplied(inherited_unapplied);
-    if recorded_recipe.is_some() {
-        check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context)
-            .await?;
-    }
+    check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
@@ -1918,10 +1968,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         },
         surface: context.surface(),
     });
-    let checkpoint = params.checkpoint.map(|path| FromCheckpoint {
-        path: PathBuf::from(path),
-        rollback,
-    });
+    let checkpoint = checkpoint_path.map(|path| FromCheckpoint { path, rollback });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
     resume_run(
         &context,

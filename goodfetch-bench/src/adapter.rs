@@ -31,6 +31,7 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::backend::HostBackend;
+use crate::collie_actions::CollieActionSummary;
 use crate::competitor::{
     CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping, TargetOs,
     resolve_executable_on_path,
@@ -116,6 +117,9 @@ pub struct AdapterTrialOutput {
     /// Adapter-side elapsed milliseconds (informational; harness wall clock is authoritative).
     #[serde(default)]
     pub elapsed_ms: f64,
+    /// Optional Collie actionability and Guard-off Provenance telemetry (`#2440`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collie_actions: Option<CollieActionSummary>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.

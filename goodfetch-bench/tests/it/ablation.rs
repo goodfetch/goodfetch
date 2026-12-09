@@ -166,7 +166,7 @@ fn foxhound_ablation_executes_representative_toggles_end_to_end_against_proving_
 }
 
 #[test]
-fn collie_ablation_dry_run_verifies_row0_six_toggles_pending_guard_and_both_pages() {
+fn collie_ablation_dry_run_verifies_row0_six_toggles_delegated_guard_and_both_pages() {
     let dir = TempDir::new().expect("temp dir");
     let json_path = dir.path().join("collie-dry-run.json");
     let out = run_cli(&[
@@ -225,8 +225,8 @@ fn collie_ablation_dry_run_verifies_row0_six_toggles_pending_guard_and_both_page
             serde_json::json!(false)
         );
         assert_eq!(
-            row0.resolved_settings["guard"]["ticket"],
-            serde_json::json!("#2440")
+            row0.resolved_settings["action.force"],
+            serde_json::json!(true)
         );
 
         let toggles: Vec<_> = page_rows
@@ -245,12 +245,22 @@ fn collie_ablation_dry_run_verifies_row0_six_toggles_pending_guard_and_both_page
             if toggle.plan.name == "+guard" {
                 assert!(matches!(
                     toggle.plan.status,
-                    goodfetch_bench::ablation::AblationRowStatus::Pending { ref ticket, .. }
-                    if ticket == "#2440"
+                    goodfetch_bench::ablation::AblationRowStatus::MeasuredSeparately { ref scenario, .. }
+                        if scenario == "compare --scenario collie"
                 ));
+                assert_eq!(
+                    toggle.plan.resolved_settings["action.force"],
+                    serde_json::json!(false)
+                );
             }
         }
     }
+    assert!(
+        report
+            .format_markdown_table()
+            .contains("measured via `compare --scenario collie`"),
+        "Collie ablation Markdown table must disclose that +guard is measured via `compare --scenario collie`"
+    );
 }
 
 #[test]

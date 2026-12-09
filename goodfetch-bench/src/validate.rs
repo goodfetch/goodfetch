@@ -26,6 +26,10 @@ use crate::adapter::{
     run_cold_trial,
 };
 use crate::backend::HostBackend;
+use crate::collie_actions::{
+    COLLIE_ACTION_TIMEOUT_MS, CollieGuardMode, collie_smoke_actionability_tasks,
+    verify_collie_same_work,
+};
 use crate::competitor::{
     CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ManifestError,
     ScenarioCapability, default_registry_dir, default_scaffolds_dir, default_workspace_root,
@@ -349,6 +353,7 @@ fn run_cold_validation(
         };
         let obs = pg.observations()?;
         scenario_reports.push(evaluate_smoke_trial(
+            &competitor.manifest.name,
             scenario_name,
             cap,
             &spec,
@@ -398,6 +403,7 @@ fn run_warm_validation(
                     Ok(exec) => {
                         let obs = pg.observations()?;
                         scenario_reports.push(evaluate_smoke_trial(
+                            &competitor.manifest.name,
                             scenario_name,
                             cap,
                             &spec,
@@ -478,6 +484,13 @@ pub fn build_smoke_spec(
             true,
             false,
         ),
+        "collie" => (
+            format!("http://1.actionability.test:{port}/"),
+            collie_smoke_actionability_tasks().len() as u64,
+            false,
+            true,
+            false,
+        ),
         _ => (
             format!("http://realistic.localhost:{port}/sites/{pages}/1"),
             pages,
@@ -486,6 +499,23 @@ pub fn build_smoke_spec(
             false,
         ),
     };
+
+    let mut extra = BTreeMap::new();
+    if scenario == "collie" {
+        let tasks = collie_smoke_actionability_tasks();
+        extra.insert(
+            "guard_mode".to_owned(),
+            Value::String(CollieGuardMode::GuardOn.label().to_owned()),
+        );
+        extra.insert("force".to_owned(), Value::Bool(false));
+        extra.insert(
+            "action_timeout_ms".to_owned(),
+            serde_json::json!(COLLIE_ACTION_TIMEOUT_MS),
+        );
+        if let Ok(plan_json) = serde_json::to_value(&tasks) {
+            extra.insert("plan".to_owned(), plan_json);
+        }
+    }
 
     AdapterTrialSpec {
         scenario: scenario.to_owned(),
@@ -500,11 +530,12 @@ pub fn build_smoke_spec(
         render_js,
         extract_main_content,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(30_000),
-        extra: BTreeMap::new(),
+        extra,
     }
 }
 
 fn evaluate_smoke_trial(
+    competitor_name: &str,
     scenario: &str,
     cap: &ScenarioCapability,
     spec: &AdapterTrialSpec,
@@ -546,7 +577,14 @@ fn evaluate_smoke_trial(
             .map(|i| i.url.as_str())
             .collect();
         let reported = (distinct_urls.len() as u64).max(output.pages_fetched);
-        if reported >= spec.expected_pages {
+        if scenario == "collie" {
+            same_work_ok = check_collie_smoke_same_work(
+                competitor_name,
+                spec.expected_pages,
+                output.collie_actions.as_ref(),
+                &mut violations,
+            );
+        } else if reported >= spec.expected_pages {
             same_work_ok = true;
         } else {
             violations.push(format!(
@@ -610,6 +648,29 @@ fn evaluate_smoke_trial(
         observed_pages,
         violations,
     }
+}
+
+fn check_collie_smoke_same_work(
+    competitor_name: &str,
+    expected_pages: u64,
+    collie_actions: Option<&crate::collie_actions::CollieActionSummary>,
+    violations: &mut Vec<String>,
+) -> bool {
+    let expected_mode = if matches!(competitor_name, "collie" | "playwright") {
+        CollieGuardMode::GuardOn
+    } else {
+        CollieGuardMode::GuardOff
+    };
+    let Some(summary) = collie_actions else {
+        violations
+            .push("collie scenario output omitted required `collie_actions` summary".to_owned());
+        return false;
+    };
+    let verdict = verify_collie_same_work(competitor_name, expected_mode, expected_pages, summary);
+    if let Some(reason) = verdict.reason {
+        violations.push(reason);
+    }
+    verdict.ok
 }
 
 fn check_guarantees(
@@ -722,7 +783,7 @@ fn check_js_execution_guarantee(
     observed_requests: Option<&ReceivedRequests>,
     violations: &mut Vec<String>,
 ) -> bool {
-    let must_execute_js = matches!(scenario, "rendered" | "browser")
+    let must_execute_js = matches!(scenario, "rendered" | "browser" | "collie")
         || cap
             .guarantees
             .contains(&DeclaredGuarantee::ExecutesJavaScript);
@@ -772,6 +833,7 @@ pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) ->
         "rendered" => host == "rendered.localhost" && target.starts_with("/sites/"),
         "extraction" => host == "article.localhost" && target.starts_with("/sites/"),
         "browser" => host == "page-load.test" && (target == "/plain" || target == "/ads"),
+        "collie" => host.ends_with(".actionability.test") && target == "/",
         _ => host == "realistic.localhost" && target.starts_with("/sites/"),
     }
 }

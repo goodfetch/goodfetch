@@ -43,6 +43,15 @@ pub const ADOPTED_DOMAIN_STATE_AREA: &str = "__goodfetch_adopted";
 /// (#4502).
 pub const HELD_INCOMING_DOMAIN_STATE_AREA: &str = "__goodfetch_held_incoming";
 
+/// Sentinel `partition_domain_state.area` recording that a kept Partition's
+/// committed outputs (report, usage, datasets, records) were archived on the
+/// Lead Daemon during `runs adopt` (#4501).
+pub const ARCHIVED_DOMAIN_STATE_AREA: &str = "__goodfetch_archived";
+
+/// Sentinel `partition_domain_state.domain_key` used for Partition-wide
+/// sentinel rows such as [`ARCHIVED_DOMAIN_STATE_AREA`].
+pub const PARTITION_SENTINEL_DOMAIN_KEY: &str = "__goodfetch_partition";
+
 /// Checks whether the `partition_domain_state` table exists in `connection`
 /// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
 ///

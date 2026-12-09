@@ -2,12 +2,16 @@
     clippy::disallowed_methods,
     reason = "unit tests construct fixture SQLite files directly"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "unit test fake peer records archived partitions and reroute map without holding locks across await"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use goodfetch_engine::{AdoptHookOutcome, AdoptPeerClient, CallError, RunAdoptHook};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -16,14 +20,19 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use super::{EndedSourceError, read_ended_domain_snapshots, remove_ended_domain_state};
+use super::{
+    EndedSourceError, install_ended_domain_snapshot, read_ended_domain_snapshots,
+    remove_ended_domain_state,
+};
 use crate::handoff::{
-    HandoffDomainRequest, HandoffDomainResponse, PEER_ACTIVATE_DOMAIN, PEER_HANDOFF_DOMAIN,
-    PEER_REMOVE_MEMBER_MAP, PartitionAdoptHook, RUN_FILE, RemoveMemberMapResponse,
-    attach_domain_state, read_domain_state,
+    ArchivePartitionRequest, HandoffDomainRequest, HandoffDomainResponse, PEER_ACTIVATE_DOMAIN,
+    PEER_ARCHIVE_PARTITION, PEER_HANDOFF_DOMAIN, PEER_REMOVE_MEMBER_MAP,
+    PEER_REROUTE_ADOPTED_DOMAIN, PartitionAdoptHook, RUN_FILE, RemoveMemberMapResponse,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, attach_domain_state,
+    read_domain_state,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{RUN_STATE_TABLES, write_partition_membership};
+use crate::store::{ArchivedPartition, RUN_STATE_TABLES, write_partition_membership};
 
 fn temp_run_file(label: &str) -> (goodfetch_test_support::TestEnv, PathBuf) {
     let env = goodfetch_test_support::TestEnv::new();
@@ -393,6 +402,44 @@ enum FakeHandoffOutcome {
 struct FakeAdoptPeer {
     new_map: PartitionMap,
     outcomes: BTreeMap<String, FakeHandoffOutcome>,
+    /// Optional per-member outcomes (`(member, domain) -> outcome`) for reroute tests.
+    member_outcomes: BTreeMap<(String, String), FakeHandoffOutcome>,
+    /// Members currently live for `PEER_REROUTE_ADOPTED_DOMAIN` simulation.
+    live_members: Vec<String>,
+    archived: Mutex<Vec<ArchivedPartition>>,
+    current_map: Mutex<PartitionMap>,
+}
+
+impl FakeAdoptPeer {
+    fn new(new_map: PartitionMap, outcomes: BTreeMap<String, FakeHandoffOutcome>) -> Self {
+        Self {
+            current_map: Mutex::new(new_map.clone()),
+            new_map,
+            outcomes,
+            member_outcomes: BTreeMap::new(),
+            live_members: Vec::new(),
+            archived: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_reroute(
+        new_map: PartitionMap,
+        member_outcomes: BTreeMap<(String, String), FakeHandoffOutcome>,
+        live_members: Vec<String>,
+    ) -> Self {
+        Self {
+            current_map: Mutex::new(new_map.clone()),
+            new_map,
+            outcomes: BTreeMap::new(),
+            member_outcomes,
+            live_members,
+            archived: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn archived_partitions(&self) -> Vec<ArchivedPartition> {
+        self.archived.lock().unwrap().clone()
+    }
 }
 
 impl AdoptPeerClient for FakeAdoptPeer {
@@ -403,8 +450,41 @@ impl AdoptPeerClient for FakeAdoptPeer {
     fn call_lead_extension(
         &self,
         extension_method: String,
-        _payload: Value,
+        payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        if extension_method == PEER_ARCHIVE_PARTITION {
+            let req: ArchivePartitionRequest = serde_json::from_value(payload).unwrap();
+            self.archived.lock().unwrap().push(req.archived);
+            return Box::pin(async { Ok(json!({ "ok": true })) });
+        }
+        if extension_method == PEER_REROUTE_ADOPTED_DOMAIN {
+            let req: RerouteAdoptedDomainRequest = serde_json::from_value(payload).unwrap();
+            let mut guard = self.current_map.lock().unwrap();
+            let chosen = guard
+                .ranked_owners_of(&req.domain_key)
+                .into_iter()
+                .find(|slot| {
+                    !req.excluded_partitions.contains(&slot.partition)
+                        && self.live_members.contains(&slot.member)
+                })
+                .cloned();
+            let resp = if let Some(target) = chosen {
+                let next = guard
+                    .with_domain_override(req.domain_key, target.partition)
+                    .unwrap();
+                *guard = next.clone();
+                RerouteAdoptedDomainResponse {
+                    map: Some(next),
+                    target: Some(target),
+                }
+            } else {
+                RerouteAdoptedDomainResponse {
+                    map: None,
+                    target: None,
+                }
+            };
+            return Box::pin(async move { Ok(serde_json::to_value(resp).unwrap()) });
+        }
         let map = self.new_map.clone();
         Box::pin(async move {
             assert_eq!(extension_method, PEER_REMOVE_MEMBER_MAP);
@@ -414,7 +494,7 @@ impl AdoptPeerClient for FakeAdoptPeer {
 
     fn call_member_extension(
         &self,
-        _member: String,
+        member: String,
         _peer_address: String,
         extension_method: String,
         payload: Value,
@@ -424,7 +504,10 @@ impl AdoptPeerClient for FakeAdoptPeer {
         }
         assert_eq!(extension_method, PEER_HANDOFF_DOMAIN);
         let req: HandoffDomainRequest = serde_json::from_value(payload).unwrap();
-        let outcome = self.outcomes.get(&req.snapshot.domain_key);
+        let outcome = self
+            .member_outcomes
+            .get(&(member, req.snapshot.domain_key.clone()))
+            .or_else(|| self.outcomes.get(&req.snapshot.domain_key));
         let response = match outcome {
             Some(FakeHandoffOutcome::Acked) => Ok(serde_json::to_value(HandoffDomainResponse {
                 acked: true,
@@ -526,16 +609,17 @@ fn create_kept_partition_folder(
 async fn partition_adopt_hook_partial_unacked_preserves_unacked_domain_and_populates_skipped() {
     let (_env, folder, new_map) =
         create_kept_partition_folder("kept-partial", "acked.test", "unacked.test");
-    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer {
+    let peer = Arc::new(FakeAdoptPeer::new(
         new_map,
-        outcomes: BTreeMap::from([
+        BTreeMap::from([
             ("acked.test".to_owned(), FakeHandoffOutcome::Acked),
             ("unacked.test".to_owned(), FakeHandoffOutcome::Unacked),
         ]),
-    });
+    ));
+    let peer_client: Arc<dyn AdoptPeerClient> = Arc::clone(&peer) as Arc<dyn AdoptPeerClient>;
 
     let outcome = PartitionAdoptHook
-        .try_adopt_folder(folder.clone(), Some("member-a".to_owned()), peer)
+        .try_adopt_folder(folder.clone(), Some("member-a".to_owned()), peer_client)
         .await
         .expect("partial un-acked adoption returns Handled");
     let AdoptHookOutcome::Handled { adopted, skipped } = outcome else {
@@ -571,16 +655,16 @@ async fn partition_adopt_hook_partial_unacked_preserves_unacked_domain_and_popul
 async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_error() {
     let (_env, folder, new_map) =
         create_kept_partition_folder("kept-mid-err", "alpha.test", "beta.test");
-    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer {
+    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer::new(
         new_map,
-        outcomes: BTreeMap::from([
+        BTreeMap::from([
             ("alpha.test".to_owned(), FakeHandoffOutcome::Acked),
             (
                 "beta.test".to_owned(),
                 FakeHandoffOutcome::Error("injected peer failure"),
             ),
         ]),
-    });
+    ));
 
     let err = PartitionAdoptHook
         .try_adopt_folder(folder.clone(), Some("member-a".to_owned()), peer)
@@ -723,13 +807,13 @@ async fn adopt_recovers_wal_includes_visited_only_and_is_idempotent() {
         Some(&vec!["key:opaque-hop-1".to_owned()])
     );
 
-    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer {
+    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer::new(
         new_map,
-        outcomes: BTreeMap::from([
+        BTreeMap::from([
             ("visited-only.test".to_owned(), FakeHandoffOutcome::Acked),
             ("custom-group".to_owned(), FakeHandoffOutcome::Acked),
         ]),
-    });
+    ));
     let first = PartitionAdoptHook
         .try_adopt_folder(
             folder.clone(),
@@ -779,4 +863,489 @@ fn read_kept_partition_for_adopt_propagates_sqlite_and_json_errors() {
         .err()
         .expect("missing work_items table must propagate an error");
     assert_eq!(err2.code(), ProtocolFailure::InternalError.name());
+}
+
+fn read_index_refetch_stops(index_path: &Path) -> Vec<(String, String)> {
+    let idx = Connection::open_with_flags(index_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    idx.prepare("SELECT domain, run_id FROM refetch_stops ORDER BY domain, run_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn populate_archive_run_db(folder: &Path, crawl_id: &RunId, saved_map: &PartitionMap) {
+    let conn = Connection::open(folder.join(RUN_FILE)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE run (
+            run_id TEXT NOT NULL PRIMARY KEY,
+            lifecycle TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            ended_at TEXT,
+            uncapped INTEGER NOT NULL DEFAULT 0,
+            report TEXT
+        ) STRICT;
+        CREATE TABLE usage_totals (
+            usage_kind TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (usage_kind, currency)
+        ) STRICT;
+        CREATE TABLE usage_parts (
+            usage_kind TEXT NOT NULL,
+            part TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (usage_kind, part)
+        ) STRICT;
+        CREATE TABLE work_items (
+            id TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL,
+            method TEXT NOT NULL,
+            body BLOB,
+            label TEXT NOT NULL,
+            depth INTEGER NOT NULL,
+            priority INTEGER NOT NULL,
+            forefront INTEGER,
+            position INTEGER NOT NULL,
+            domain_key TEXT,
+            status TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE visited (
+            identity TEXT NOT NULL PRIMARY KEY,
+            crawl_request TEXT NOT NULL,
+            last_seen_at INTEGER
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE request_counts (
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (kind, name)
+        ) STRICT;
+        CREATE TABLE record_counts (
+            dataset TEXT NOT NULL PRIMARY KEY,
+            committed INTEGER NOT NULL,
+            dropped INTEGER NOT NULL,
+            rejected INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT;",
+    )
+    .unwrap();
+    for stmt in goodfetch_dataset::TABLES.statements {
+        conn.execute_batch(stmt).unwrap();
+    }
+    for stmt in RUN_STATE_TABLES.statements {
+        conn.execute_batch(stmt).unwrap();
+    }
+    write_partition_membership(&conn, crawl_id, 1, saved_map).unwrap();
+    conn.execute_batch(
+        "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)
+         VALUES ('adopt-arch-crawl-p1', 'stopped', 1, NULL, 0, NULL);
+         INSERT INTO usage_totals (usage_kind, currency, amount) VALUES ('requests', '', 7);
+         INSERT INTO datasets (name, position, schema, schema_hash, key)
+         VALUES ('pages', 0, NULL, NULL, '[]');
+         INSERT INTO record_counts (dataset, committed, dropped, rejected)
+         VALUES ('pages', 1, 0, 0);
+         INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+         VALUES ('pages', 1, 'w0', 'https://acked.test/done', '2026-12-09T00:00:00Z', '{\"title\":\"kept\"}', NULL, '{\"request_id\":\"w0\"}');
+         INSERT INTO work_items
+         (id, url, method, body, label, depth, priority, forefront, position, domain_key, status)
+         VALUES
+         ('w1', 'https://acked.test/next', 'GET', NULL, 'page', 0, 0, NULL, 1, 'acked.test', 'pending'),
+         ('w2', 'https://unacked.test/next', 'GET', NULL, 'page', 0, 0, NULL, 2, 'unacked.test', 'pending');",
+    )
+    .unwrap();
+}
+
+fn create_archive_and_index_fixture() -> (
+    goodfetch_test_support::TestEnv,
+    PathBuf,
+    PathBuf,
+    PartitionMap,
+) {
+    let env = goodfetch_test_support::TestEnv::new();
+    let per_major = env.home().join("0.1");
+    let folder = per_major.join("runs").join("adopt-arch-crawl-p1");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let crawl_id = RunId::parse("adopt-arch-crawl").unwrap();
+    let lead_slot = PartitionSlot {
+        partition: 0,
+        member: "lead".to_owned(),
+        run_id: RunId::parse("adopt-arch-crawl-p0").unwrap(),
+        peer_address: "lead:9671".to_owned(),
+    };
+    let departing_slot = PartitionSlot {
+        partition: 1,
+        member: "member-a".to_owned(),
+        run_id: RunId::parse("adopt-arch-crawl-p1").unwrap(),
+        peer_address: "member-a:9671".to_owned(),
+    };
+    let saved_map = PartitionMap::new(1, vec![lead_slot.clone(), departing_slot]);
+    let new_map = PartitionMap::new(2, vec![lead_slot]);
+
+    let index_path = per_major.join("run-index.sqlite");
+    {
+        let idx = Connection::open(&index_path).unwrap();
+        idx.execute_batch(
+            "CREATE TABLE refetch_stops (
+                domain TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                cause TEXT NOT NULL,
+                project_file TEXT,
+                stopped_at TEXT NOT NULL,
+                PRIMARY KEY (domain, run_id)
+            ) STRICT;
+            INSERT INTO refetch_stops (domain, run_id, cause, project_file, stopped_at) VALUES
+             ('acked.test', 'adopt-arch-crawl-p1', 'challenge', NULL, '2026-12-09T00:00:00Z'),
+             ('unacked.test', 'adopt-arch-crawl-p1', 'challenge', NULL, '2026-12-09T00:00:00Z'),
+             ('acked.test', 'other-run', 'challenge', NULL, '2026-12-09T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    populate_archive_run_db(&folder, &crawl_id, &saved_map);
+    (env, folder, index_path, new_map)
+}
+
+#[tokio::test]
+async fn adopt_archives_departed_outputs_cleans_kept_run_index_and_is_idempotent() {
+    let (_env, folder, index_path, new_map) = create_archive_and_index_fixture();
+
+    // Pass 1: partial ack -> acked.test stop deleted, unacked.test + other-run kept, NOT archived yet.
+    let partial_peer = Arc::new(FakeAdoptPeer::new(
+        new_map.clone(),
+        BTreeMap::from([
+            ("acked.test".to_owned(), FakeHandoffOutcome::Acked),
+            ("unacked.test".to_owned(), FakeHandoffOutcome::Unacked),
+        ]),
+    ));
+    let _ = PartitionAdoptHook
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&partial_peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("partial adopt returns Handled");
+    assert_eq!(
+        partial_peer.archived_partitions(),
+        [] as [ArchivedPartition; 0]
+    );
+    assert_eq!(
+        read_index_refetch_stops(&index_path),
+        vec![
+            ("acked.test".to_owned(), "other-run".to_owned()),
+            ("unacked.test".to_owned(), "adopt-arch-crawl-p1".to_owned()),
+        ]
+    );
+
+    // Pass 2: remaining domain acks -> deletes remaining stop and archives departed Partition on Lead.
+    let full_peer = Arc::new(FakeAdoptPeer::new(
+        new_map,
+        BTreeMap::from([("unacked.test".to_owned(), FakeHandoffOutcome::Acked)]),
+    ));
+    let second = PartitionAdoptHook
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&full_peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("completing adopt succeeds");
+    assert!(matches!(
+        second,
+        AdoptHookOutcome::Handled { ref skipped, .. } if skipped.is_empty()
+    ));
+    let archived = full_peer.archived_partitions();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].run_id.as_str(), "adopt-arch-crawl-p1");
+    assert_eq!(archived[0].usage.requests, 7);
+    assert_eq!(archived[0].datasets.len(), 1);
+    assert_eq!(archived[0].datasets[0].name, "pages");
+    assert_eq!(archived[0].datasets[0].committed, 1);
+    assert_eq!(archived[0].records.get("pages").map(Vec::len), Some(1));
+    assert_eq!(
+        read_index_refetch_stops(&index_path),
+        vec![("acked.test".to_owned(), "other-run".to_owned())]
+    );
+
+    // Pass 3: repeat runs adopt is idempotent and does NOT re-archive.
+    let third = PartitionAdoptHook
+        .try_adopt_folder(
+            folder,
+            Some("member-a".to_owned()),
+            Arc::clone(&full_peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("repeat adopt succeeds idempotently");
+    assert!(matches!(
+        third,
+        AdoptHookOutcome::Handled { ref adopted, ref skipped }
+            if adopted.is_empty() && skipped == &vec!["adopt-arch-crawl-p1".to_owned()]
+    ));
+    assert_eq!(full_peer.archived_partitions().len(), 1);
+}
+
+#[test]
+fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() {
+    let (_env, run_file) = temp_run_file("offline-install-ended");
+    {
+        let _conn = create_fixture_db(&run_file, "finished", 2, true);
+    }
+    let snapshot = goodfetch_crawl::partition::DomainHandoffSnapshot {
+        domain_key: "alpha.test".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["https://alpha.test/1".to_owned(), "key:opaque-1".to_owned()],
+        domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
+    };
+    install_ended_domain_snapshot(&run_file, &snapshot)
+        .expect("offline install into finished Partition succeeds");
+
+    let conn = Connection::open_with_flags(&run_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let visits: Vec<(String, String)> = conn
+        .prepare("SELECT identity, crawl_request FROM visited ORDER BY identity")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        visits,
+        vec![
+            (
+                "https://alpha.test/1".to_owned(),
+                "handoff:alpha.test".to_owned()
+            ),
+            ("key:opaque-1".to_owned(), "handoff:alpha.test".to_owned()),
+        ]
+    );
+    assert_eq!(
+        read_domain_state(&conn, "alpha.test", "wall").unwrap(),
+        Some(json!({ "stopped": true }))
+    );
+
+    // Rejects Running lifecycle.
+    let (_env2, running_file) = temp_run_file("offline-install-running");
+    {
+        let _conn = create_fixture_db(&running_file, "running", 1, false);
+    }
+    assert!(matches!(
+        install_ended_domain_snapshot(&running_file, &snapshot),
+        Err(EndedSourceError::NotEnded {
+            lifecycle: Lifecycle::Running
+        })
+    ));
+
+    // Rejects non-empty pending items.
+    let mut with_pending = snapshot;
+    with_pending
+        .pending
+        .push(goodfetch_crawl::partition::DomainHandoffItem {
+            url: "https://alpha.test/pending".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+            body: None,
+            key: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            domain_key: "alpha.test".to_owned(),
+        });
+    assert!(matches!(
+        install_ended_domain_snapshot(&run_file, &with_pending),
+        Err(EndedSourceError::UnfinishedWorkItems { count: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partition() {
+    let (_env, folder, _) = create_kept_partition_folder("kept-reroute", "alpha.test", "beta.test");
+    let lead_slot = PartitionSlot {
+        partition: 0,
+        member: "lead".to_owned(),
+        run_id: RunId::parse("adopt-crawl-p0").unwrap(),
+        peer_address: "lead:9671".to_owned(),
+    };
+    let worker_b_slot = PartitionSlot {
+        partition: 2,
+        member: "worker-b".to_owned(),
+        run_id: RunId::parse("adopt-crawl-p2").unwrap(),
+        peer_address: "worker-b:9671".to_owned(),
+    };
+    let two_surviving = PartitionMap::new(2, vec![lead_slot, worker_b_slot]);
+    let primary_alpha = two_surviving.owner_of("alpha.test").member.clone();
+    let backup_alpha = if primary_alpha == "lead" {
+        "worker-b".to_owned()
+    } else {
+        "lead".to_owned()
+    };
+    let primary_beta = two_surviving.owner_of("beta.test").member.clone();
+    let backup_beta = if primary_beta == "lead" {
+        "worker-b".to_owned()
+    } else {
+        "lead".to_owned()
+    };
+
+    // Primary owner of alpha.test is closed (Unacked), backup is live (Acked).
+    // Both beta.test owners are handled (primary or backup live).
+    let peer = Arc::new(FakeAdoptPeer::with_reroute(
+        two_surviving,
+        BTreeMap::from([
+            (
+                (primary_alpha.clone(), "alpha.test".to_owned()),
+                FakeHandoffOutcome::Unacked,
+            ),
+            (
+                (backup_alpha.clone(), "alpha.test".to_owned()),
+                FakeHandoffOutcome::Acked,
+            ),
+            (
+                (primary_beta, "beta.test".to_owned()),
+                FakeHandoffOutcome::Acked,
+            ),
+            (
+                (backup_beta, "beta.test".to_owned()),
+                FakeHandoffOutcome::Acked,
+            ),
+        ]),
+        vec![backup_alpha.clone()],
+    ));
+
+    let outcome = PartitionAdoptHook
+        .try_adopt_folder(
+            folder,
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("rerouted adopt succeeds");
+    let AdoptHookOutcome::Handled { adopted, skipped } = outcome else {
+        panic!("expected Handled outcome, got {outcome:?}");
+    };
+    assert!(
+        skipped.is_empty(),
+        "rerouted adopt must leave nothing skipped: {skipped:?}"
+    );
+    assert!(
+        adopted
+            .iter()
+            .any(|run| run.owner == backup_alpha && run.run_epoch >= 3),
+        "alpha.test must be adopted onto live backup `{backup_alpha}` at bumped epoch: {adopted:?}"
+    );
+    assert_eq!(
+        peer.archived_partitions().len(),
+        1,
+        "completed rerouted adopt must archive departed Partition"
+    );
+}
+
+#[tokio::test]
+async fn adopt_archives_empty_kept_partition_once_when_not_yet_archived() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let folder = env.home().join("kept-empty-archive");
+    std::fs::create_dir_all(&folder).unwrap();
+    let crawl_id = RunId::parse("adopt-empty-crawl").unwrap();
+    let lead_slot = PartitionSlot {
+        partition: 0,
+        member: "lead".to_owned(),
+        run_id: RunId::parse("adopt-empty-crawl-p0").unwrap(),
+        peer_address: "lead:9671".to_owned(),
+    };
+    let departing_slot = PartitionSlot {
+        partition: 1,
+        member: "member-a".to_owned(),
+        run_id: RunId::parse("adopt-empty-crawl-p1").unwrap(),
+        peer_address: "member-a:9671".to_owned(),
+    };
+    let saved_map = PartitionMap::new(1, vec![lead_slot.clone(), departing_slot]);
+    let new_map = PartitionMap::new(2, vec![lead_slot]);
+    {
+        let conn = Connection::open(folder.join(RUN_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE run (
+                run_id TEXT NOT NULL PRIMARY KEY,
+                lifecycle TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                ended_at TEXT,
+                uncapped INTEGER NOT NULL DEFAULT 0,
+                report TEXT
+            ) STRICT;
+            CREATE TABLE usage_totals (
+                usage_kind TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                PRIMARY KEY (usage_kind, currency)
+            ) STRICT;
+            CREATE TABLE work_items (
+                id TEXT NOT NULL PRIMARY KEY,
+                url TEXT NOT NULL,
+                method TEXT NOT NULL,
+                body BLOB,
+                label TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                forefront INTEGER,
+                position INTEGER NOT NULL,
+                domain_key TEXT,
+                status TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE visited (
+                identity TEXT NOT NULL PRIMARY KEY,
+                crawl_request TEXT NOT NULL,
+                last_seen_at INTEGER
+            ) STRICT, WITHOUT ROWID;",
+        )
+        .unwrap();
+        for stmt in RUN_STATE_TABLES.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+        write_partition_membership(&conn, &crawl_id, 1, &saved_map).unwrap();
+        conn.execute(
+            "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)
+             VALUES ('adopt-empty-crawl-p1', 'finished', 1, NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_totals (usage_kind, currency, amount) VALUES ('requests', '', 4)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let peer = Arc::new(FakeAdoptPeer::new(new_map, BTreeMap::new()));
+    let first = PartitionAdoptHook
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("empty unarchived kept partition archives cleanly");
+    assert!(
+        matches!(first, AdoptHookOutcome::Handled { ref adopted, ref skipped } if adopted.is_empty() && skipped.is_empty()),
+        "expected empty skipped after archival, got {first:?}"
+    );
+    assert_eq!(peer.archived_partitions().len(), 1);
+    assert_eq!(peer.archived_partitions()[0].usage.requests, 4);
+
+    let second = PartitionAdoptHook
+        .try_adopt_folder(
+            folder,
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("repeat adopt skips already-archived empty partition");
+    assert!(
+        matches!(second, AdoptHookOutcome::Handled { ref adopted, ref skipped } if adopted.is_empty() && skipped == &vec!["adopt-empty-crawl-p1".to_owned()]),
+        "repeat adopt must skip already-archived empty partition: {second:?}"
+    );
+    assert_eq!(peer.archived_partitions().len(), 1);
 }

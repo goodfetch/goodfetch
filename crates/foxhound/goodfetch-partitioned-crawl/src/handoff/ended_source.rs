@@ -3,18 +3,33 @@
 //! executed (ADRs 0002, 0003, 0052, 0054 and 0140).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_crawl::partition::{
-    ADOPTED_DOMAIN_STATE_AREA, DomainHandoffSnapshot, collect_domain_seen_fingerprints,
+    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot,
+    PARTITION_SENTINEL_DOMAIN_KEY, collect_domain_seen_fingerprints, ensure_handoff_visit_index,
+    handoff_visit_tag,
 };
+use goodfetch_dataset::Query;
 use goodfetch_engine::run_state::run_row;
-use goodfetch_protocol::home::RUN_FILE;
-use goodfetch_protocol::run::Lifecycle;
+use goodfetch_protocol::foxhound::dataset::DatasetRecord;
+use goodfetch_protocol::foxhound::usage::PAID_FETCH;
+use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
+use goodfetch_protocol::page::proxy::PROXY_KINDS;
+use goodfetch_protocol::run::{
+    Completeness, KindUsage, Lifecycle, PluginStreamUsage, PluginUnitUsage, PluginUsage,
+    ProxyKindBytes, RunId, RunReport, RunUsage, UsageAmount,
+};
+use goodfetch_protocol::usage::{
+    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS,
+    PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
+};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use serde_json::Value;
+
+use crate::store::ArchivedPartition;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -295,11 +310,401 @@ pub(crate) fn remove_ended_domain_state(
     })
 }
 
+pub(super) fn sibling_run_index_path(folder: &Path) -> Option<PathBuf> {
+    folder
+        .parent()
+        .and_then(Path::parent)
+        .map(|per_major| per_major.join(RUN_INDEX))
+}
+
+fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .query_row([table], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn has_sqlite_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    // Only called with static internal table names (`run`).
+    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1");
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([column], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn read_offline_report(conn: &Connection) -> rusqlite::Result<Option<RunReport>> {
+    if !has_sqlite_table(conn, "run")?
+        || !has_sqlite_column(conn, "run", "report")?
+        || !has_sqlite_column(conn, "run", "ended_at")?
+    {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT report FROM run WHERE ended_at IS NOT NULL")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .flatten();
+    raw.map(|text| {
+        serde_json::from_str(&text)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    })
+    .transpose()
+}
+
+fn read_offline_usage(conn: &Connection) -> rusqlite::Result<RunUsage> {
+    let mut usage = RunUsage::default();
+    if has_sqlite_table(conn, "run")? && has_sqlite_column(conn, "run", "uncapped")? {
+        usage.uncapped = conn
+            .prepare_cached("SELECT uncapped FROM run")?
+            .query_row([], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false);
+    }
+    if has_sqlite_table(conn, "usage_parts")? {
+        populate_usage_parts(conn, &mut usage)?;
+    }
+    if !has_sqlite_table(conn, "usage_totals")? {
+        return Ok(usage);
+    }
+    let rows: Vec<(String, Option<String>, u64)> = conn
+        .prepare_cached(
+            "SELECT usage_kind, currency, amount FROM usage_totals ORDER BY usage_kind, currency",
+        )?
+        .query_map([], |row| {
+            let currency: String = row.get(1)?;
+            let amount: i64 = row.get(2)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                (!currency.is_empty()).then_some(currency),
+                u64::try_from(amount).unwrap_or(0),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (usage_kind, currency, amount) in rows {
+        match (usage_kind.as_str(), currency) {
+            (MODEL_CALLS, None) => usage.model.counts.calls = amount,
+            (MODEL_TOKENS, None) => usage.model.counts.tokens = amount,
+            (BROWSER_TIME, None) => usage.browser_time = Duration::from_millis(amount),
+            (PROXY_BYTES, None) => usage.proxy_bytes = amount,
+            (PROXY_BYTES, Some(currency)) => usage.proxy_price.push(UsageAmount {
+                currency: Some(currency),
+                amount,
+            }),
+            (REQUESTS, None) => usage.requests = amount,
+            (CACHE_HITS, None) => usage.cache_hits = amount,
+            (PAID_SOLVES, currency) => usage.paid_solves.push(UsageAmount { currency, amount }),
+            (PAID_FETCH, currency) => usage.paid_fetches.push(UsageAmount { currency, amount }),
+            (PLUGIN_CALLS | PLUGIN_TIME | PLUGIN_STREAM_BYTES | PLUGIN_STREAM_TIME, None)
+            | (PLUGIN_UNITS, _) => {}
+            (_, currency) => usage.other.push(KindUsage {
+                usage_kind,
+                currency,
+                amount,
+            }),
+        }
+    }
+    Ok(usage)
+}
+
+fn populate_usage_parts(conn: &Connection, usage: &mut RunUsage) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String, u64)> = conn
+        .prepare_cached("SELECT usage_kind, part, amount FROM usage_parts ORDER BY part")?
+        .query_map([], |row| {
+            let amount: i64 = row.get(2)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                u64::try_from(amount).unwrap_or(0),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut proxy_by_kind: Vec<ProxyKindBytes> = Vec::new();
+    let mut plugin_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut stream_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut unit_totals: BTreeMap<(String, String), PluginUnitUsage> = BTreeMap::new();
+
+    for (kind, part, amount) in rows {
+        match kind.as_str() {
+            PROXY_BYTES => proxy_by_kind.push(ProxyKindBytes {
+                kind: part,
+                bytes: amount,
+            }),
+            PLUGIN_CALLS => plugin_totals.entry(part).or_default().0 = amount,
+            PLUGIN_TIME => plugin_totals.entry(part).or_default().1 = amount,
+            PLUGIN_STREAM_BYTES => stream_totals.entry(part).or_default().0 = amount,
+            PLUGIN_STREAM_TIME => stream_totals.entry(part).or_default().1 = amount,
+            PLUGIN_UNITS => record_plugin_unit_part(&mut unit_totals, &part, amount),
+            _ => {}
+        }
+    }
+    proxy_by_kind.sort_by_key(|entry| {
+        let rank = PROXY_KINDS.iter().position(|known| *known == entry.kind);
+        (rank.is_none(), rank, entry.kind.clone())
+    });
+    usage.proxy_bytes_by_kind = proxy_by_kind;
+    usage.plugins = plugin_totals
+        .into_iter()
+        .map(|(plugin, (calls, time))| PluginUsage {
+            plugin,
+            calls,
+            time,
+        })
+        .collect();
+    usage.plugin_streams = stream_totals
+        .into_iter()
+        .map(|(destination, (bytes, time))| PluginStreamUsage {
+            destination,
+            bytes,
+            time,
+        })
+        .collect();
+    usage.plugin_units = unit_totals
+        .into_values()
+        .filter(|entry| entry.quantity > 0 || entry.price.as_ref().is_some_and(|p| p.amount > 0))
+        .collect();
+    Ok(())
+}
+
+fn record_plugin_unit_part(
+    units: &mut BTreeMap<(String, String), PluginUnitUsage>,
+    part: &str,
+    amount: u64,
+) {
+    let parsed = if let Some((plugin, unit)) =
+        part.strip_prefix("qty:").and_then(|s| s.split_once(':'))
+    {
+        Some((plugin, unit, None))
+    } else if let Some((plugin, tail)) = part.strip_prefix("price:").and_then(|s| s.split_once(':'))
+        && let Some((currency, unit)) = tail.split_once(':')
+    {
+        Some((plugin, unit, Some(currency)))
+    } else {
+        None
+    };
+    let Some((plugin, unit, currency)) = parsed else {
+        return;
+    };
+    let entry = units
+        .entry((plugin.to_owned(), unit.to_owned()))
+        .or_insert_with(|| PluginUnitUsage {
+            plugin: plugin.to_owned(),
+            unit: unit.to_owned(),
+            quantity: 0,
+            price: None,
+            from_plugin: true,
+        });
+    match currency {
+        None => entry.quantity = entry.quantity.saturating_add(amount),
+        Some(currency) => {
+            entry.price = Some(UsageAmount {
+                currency: Some(currency.to_owned()),
+                amount,
+            });
+        }
+    }
+}
+
+fn read_committed_records_on_conn(
+    conn: &Connection,
+    dataset_names: &[String],
+) -> rusqlite::Result<BTreeMap<String, Vec<DatasetRecord>>> {
+    let mut by_name = BTreeMap::new();
+    if !has_sqlite_table(conn, "records")? {
+        return Ok(by_name);
+    }
+    let names: Vec<String> = if dataset_names.is_empty() {
+        conn.prepare_cached("SELECT DISTINCT dataset FROM records ORDER BY dataset")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        dataset_names.to_vec()
+    };
+    for dataset in names {
+        let mut all = Vec::new();
+        let mut cursor = 0_u64;
+        loop {
+            let page = goodfetch_dataset::read(
+                conn,
+                Query {
+                    dataset: &dataset,
+                    after: cursor,
+                    through: None,
+                    wall: None,
+                },
+                512,
+            )?;
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                cursor = last.number;
+            }
+            all.extend(page);
+            if page_len < 512 {
+                break;
+            }
+        }
+        if !all.is_empty() {
+            by_name.insert(dataset, all);
+        }
+    }
+    Ok(by_name)
+}
+
+/// Reads committed Dataset records offline from `run_file`, recovering
+/// WAL-without-`-shm` via [`with_offline_read`].
+pub(crate) fn read_partition_records_offline(
+    run_file: &Path,
+    dataset_names: &[String],
+) -> BTreeMap<String, Vec<DatasetRecord>> {
+    with_offline_read(
+        run_file,
+        |conn| {
+            in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                read_committed_records_on_conn(conn, dataset_names)
+            })
+        },
+        is_readonly_recovery,
+    )
+    .unwrap_or_default()
+}
+
+fn normalize_adopted_report(mut report: RunReport) -> RunReport {
+    // Once `runs adopt` has handed off all remaining pending work items to
+    // surviving Partitions, a departed Partition's pre-adoption `Stopped`
+    // status (`DaemonStop` / `Pause`) and stale `pending` count no longer mean
+    // the Partitioned crawl itself stopped early or left work unfinished.
+    // Preserve `Lifecycle::Failed`, `verdict`, `usage`, settled request counts,
+    // and any non-`"stopped"` completeness reasons intact.
+    if let Some(requests) = report
+        .kind_parts
+        .get_mut("requests")
+        .and_then(Value::as_object_mut)
+    {
+        requests.remove("pending");
+    }
+    if report.lifecycle == Lifecycle::Stopped {
+        report.lifecycle = Lifecycle::Finished;
+        report.stop_reason = None;
+        report
+            .completeness_reasons
+            .retain(|reason| reason.code != "stopped");
+        if report.completeness == Completeness::Incomplete && report.completeness_reasons.is_empty()
+        {
+            report.completeness = Completeness::Complete;
+        }
+    }
+    report
+}
+
+/// Reads a kept Partition's committed report, usage, Dataset summaries, and
+/// Dataset records offline from `folder/run.sqlite` so `runs adopt` can
+/// archive them on the Lead Daemon via `partition.archive_partition` (#4501).
+pub(super) fn read_kept_partition_archive(
+    folder: &Path,
+    partition: u32,
+    member: &str,
+    run_id: &RunId,
+) -> rusqlite::Result<ArchivedPartition> {
+    let run_file = folder.join(RUN_FILE);
+    with_offline_read(
+        &run_file,
+        |conn| {
+            in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                let report = read_offline_report(conn)?.map(normalize_adopted_report);
+                let usage = match report.as_ref() {
+                    Some(parsed) => parsed.usage.clone(),
+                    None => read_offline_usage(conn)?,
+                };
+                let datasets = if has_sqlite_table(conn, "datasets")?
+                    && has_sqlite_table(conn, "request_counts")?
+                    && has_sqlite_table(conn, "record_counts")?
+                    && has_sqlite_table(conn, "record_drop_counts")?
+                {
+                    goodfetch_crawl::read_dataset_summaries(conn)?
+                } else {
+                    Vec::new()
+                };
+                let dataset_names: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
+                let records = read_committed_records_on_conn(conn, &dataset_names)?;
+                Ok(ArchivedPartition {
+                    partition,
+                    member: member.to_owned(),
+                    run_id: run_id.clone(),
+                    report,
+                    usage,
+                    datasets,
+                    records,
+                })
+            })
+        },
+        is_readonly_recovery,
+    )
+}
+
+/// Installs an adopted domain's seen fingerprints (`visited` tagged with
+/// `handoff:<domain_key>`) and attached `partition_domain_state` directly into
+/// an ended Partition's `run.sqlite` inside a single `BEGIN IMMEDIATE`
+/// transaction when `snapshot.pending` is empty (#4501).
+///
+/// Does not write `__goodfetch_held_incoming` because the target Partition is
+/// ended and carries no pending work items to fence.
+///
+/// # Errors
+///
+/// Returns [`EndedSourceError::NotEnded`] if the target Partition still reports
+/// `Lifecycle::Running`, [`EndedSourceError::UnfinishedWorkItems`] if
+/// `snapshot.pending` is non-empty, or [`EndedSourceError::Sqlite`] on any
+/// SQLite open or write error.
+pub(crate) fn install_ended_domain_snapshot(
+    run_file: &Path,
+    snapshot: &DomainHandoffSnapshot,
+) -> Result<(), EndedSourceError> {
+    if !snapshot.pending.is_empty() {
+        return Err(EndedSourceError::UnfinishedWorkItems {
+            domain_key: snapshot.domain_key.clone(),
+            count: u64::try_from(snapshot.pending.len()).unwrap_or(u64::MAX),
+        });
+    }
+    let conn = open_read_write_no_create(run_file)?;
+    in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
+        let lifecycle = run_row::lifecycle(conn)?;
+        if lifecycle == Lifecycle::Running {
+            return Err(EndedSourceError::NotEnded { lifecycle });
+        }
+        if !snapshot.seen_fingerprints.is_empty() {
+            ensure_handoff_visit_index(conn)?;
+            let tag = handoff_visit_tag(&snapshot.domain_key);
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+            )?;
+            for identity in &snapshot.seen_fingerprints {
+                stmt.execute((identity.as_str(), tag.as_str()))?;
+            }
+        }
+        if !snapshot.domain_state.is_empty() && has_sqlite_table(conn, "partition_domain_state")? {
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?;
+            for (area, val) in &snapshot.domain_state {
+                let encoded = serde_json::to_string(val)
+                    .expect("invariant: domain state value encodes as JSON");
+                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Clears handed-off pending work items & per-domain state for `acked_domains`
-/// from the kept Partition `run.sqlite` in a single `BEGIN IMMEDIATE`
-/// transaction after `runs adopt` succeeds so repeating `runs adopt` is
-/// idempotent while un-acked domains remain intact.
-pub(super) fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String]) {
+/// from the kept Partition `run.sqlite` and removes their `refetch_stops` rows
+/// from the kept volume's sibling `run-index.sqlite` in `BEGIN IMMEDIATE`
+/// transactions after `runs adopt` succeeds so repeating `runs adopt` is
+/// idempotent while un-acked domains remain intact (#4500, #4501).
+pub(super) fn mark_kept_partition_adopted(folder: &Path, run_id: &RunId, acked_domains: &[String]) {
     if acked_domains.is_empty() {
         return;
     }
@@ -333,6 +738,61 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String
             acked_count = acked_domains.len(),
             %error,
             "failed marking adopted domains on kept Partition run file"
+        );
+    }
+
+    if let Some(index_path) = sibling_run_index_path(folder)
+        && index_path.is_file()
+    {
+        let idx_outcome = open_read_write_no_create(&index_path).and_then(|conn| {
+            in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
+                if !has_sqlite_table(conn, "refetch_stops")? {
+                    return Ok(());
+                }
+                let mut stmt = conn.prepare_cached(
+                    "DELETE FROM refetch_stops WHERE run_id = ?1 AND domain = ?2",
+                )?;
+                for domain_key in acked_domains {
+                    stmt.execute((run_id.as_str(), domain_key.as_str()))?;
+                }
+                Ok(())
+            })
+        });
+        if let Err(error) = idx_outcome {
+            tracing::warn!(
+                path = %index_path.display(),
+                run_id = %run_id,
+                acked_count = acked_domains.len(),
+                %error,
+                "failed deleting adopted refetch_stops from kept volume run-index.sqlite"
+            );
+        }
+    }
+}
+
+/// Records the `__goodfetch_archived` sentinel in `partition_domain_state` on
+/// the kept Partition `run.sqlite` once `partition.archive_partition` succeeds
+/// on Lead so repeat `runs adopt` does not re-archive (#4501).
+pub(super) fn mark_kept_partition_archived(folder: &Path) {
+    let run_file = folder.join(RUN_FILE);
+    let outcome = open_read_write_no_create(&run_file).and_then(|conn| {
+        in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
+            if !has_sqlite_table(conn, "partition_domain_state")? {
+                return Ok(());
+            }
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, 'true')",
+            )?
+            .execute((PARTITION_SENTINEL_DOMAIN_KEY, ARCHIVED_DOMAIN_STATE_AREA))?;
+            Ok(())
+        })
+    });
+    if let Err(error) = outcome {
+        tracing::warn!(
+            path = %run_file.display(),
+            %error,
+            "failed marking kept Partition as archived on run file"
         );
     }
 }

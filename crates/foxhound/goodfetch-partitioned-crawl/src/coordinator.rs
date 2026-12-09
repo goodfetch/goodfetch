@@ -66,7 +66,7 @@ use tokio::sync::mpsc;
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, HandoffDomainHandler,
     HandoffInstall, ListDomainsHandler, PartitionMembershipHook, PublishMapHandler,
-    RemoveMemberMapHandler,
+    RemoveMemberMapHandler, RerouteAdoptedDomainHandler,
 };
 use crate::aggregation::{aggregate_lifecycle, aggregate_reports, running_placeholder, sum_usage};
 use crate::forwarding::{
@@ -75,9 +75,9 @@ use crate::forwarding::{
 };
 use crate::handoff::{
     PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
-    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PartitionAdoptHook,
-    distinct_domains_in_run_file, trace_assign_initial, trace_finish_fetch, trace_reroute_forward,
-    trace_start_fetch, try_distinct_domains_in_run_file,
+    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PEER_REROUTE_ADOPTED_DOMAIN,
+    PartitionAdoptHook, distinct_domains_in_run_file, trace_assign_initial, trace_finish_fetch,
+    trace_reroute_forward, trace_start_fetch, try_distinct_domains_in_run_file,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
@@ -304,6 +304,10 @@ impl State {
 
     fn run_index(&self) -> Option<RunIndex> {
         self.host.lock().run_index.clone()
+    }
+
+    fn clock(&self) -> Option<Clock> {
+        self.host.lock().clock
     }
 
     fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
@@ -1145,6 +1149,10 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
         .with_peer_extension(
             PEER_ARCHIVE_PARTITION,
             Arc::new(ArchivePartitionHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
+            PEER_REROUTE_ADOPTED_DOMAIN,
+            Arc::new(RerouteAdoptedDomainHandler(Arc::clone(&state))),
         )
         .with_group_membership_hook(Arc::new(PartitionMembershipHook(Arc::clone(&state))))
         .with_run_adopt_hook(Arc::new(PartitionAdoptHook))
@@ -2087,12 +2095,14 @@ async fn handle_report(
         if let Some(report) = &archived.report {
             reports.push(report.clone());
         } else {
-            reports.push(running_placeholder(
+            let mut placeholder = running_placeholder(
                 &archived.run_id,
                 SystemTime::UNIX_EPOCH
                     + Duration::from_millis(u64::try_from(current.created_at).unwrap_or(0)),
                 archived.usage.clone(),
-            ));
+            );
+            placeholder.lifecycle = Lifecycle::Finished;
+            reports.push(placeholder);
         }
     }
     for slot in &current.map.slots {

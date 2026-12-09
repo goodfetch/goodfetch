@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_crawl::partition::DomainHandoffSnapshot;
-use goodfetch_dataset::Query;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::{
     CallError, GroupMembershipContext, GroupMembershipHook, GroupPeer, PeerExtensionAnswer,
@@ -32,7 +31,6 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
     Lifecycle, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunId, RunProgress, RunReport, RunUsage,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use super::{PEER_PREPARE_MEMBER, PEER_REGISTER, PreparedPartition, State};
@@ -41,10 +39,12 @@ use crate::handoff::{
     EndedSourceError, HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest,
     ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
     PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
-    PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse, TransferredRefetchStop,
-    compute_moves, map_with_added_member, map_without_member, read_ended_domain_snapshots,
-    remove_ended_domain_state, trace_ack_handoff, trace_admit_domain, trace_drain_inflight,
-    trace_fence_domain, trace_publish_map, trace_send_handoff,
+    PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, TransferredRefetchStop,
+    compute_moves, install_ended_domain_snapshot, map_with_added_member, map_without_member,
+    read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
+    trace_ack_handoff, trace_admit_domain, trace_drain_inflight, trace_fence_domain,
+    trace_publish_map, trace_send_handoff,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
@@ -165,6 +165,92 @@ impl PeerExtensionHandler for DrainDomainsHandler {
 
 pub(super) struct HandoffDomainHandler(pub(super) Arc<State>);
 
+async fn install_offline_adopted_domain(
+    state: &State,
+    target_run_id: &RunId,
+    snapshot: DomainHandoffSnapshot,
+) -> Result<bool, CallError> {
+    let Some(folder) = state.resolve_run_folder(target_run_id) else {
+        return Ok(false);
+    };
+    let run_file = folder.join(RUN_FILE);
+    let clock = state.clock();
+    for attempt in 0..50_u32 {
+        let target_path = run_file.clone();
+        let snap = snapshot.clone();
+        match state
+            .run_blocking(move || install_ended_domain_snapshot(&target_path, &snap))
+            .await
+        {
+            Ok(()) => return Ok(true),
+            Err(EndedSourceError::NotEnded {
+                lifecycle: Lifecycle::Running,
+            }) if attempt + 1 < 50 && !state.runtime.is_live(target_run_id).await => {
+                let Some(clock) = clock else {
+                    return Ok(false);
+                };
+                clock.sleep(Duration::from_millis(20)).await;
+            }
+            Err(EndedSourceError::NotEnded { .. }) => return Ok(false),
+            Err(error) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "offline handoff install into ended Partition `{target_run_id}` (`{}`) failed: {error}",
+                        run_file.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn commit_handoff_snapshot_or_offline(
+    state: &State,
+    target_run_id: &RunId,
+    snapshot: DomainHandoffSnapshot,
+    initially_live: bool,
+    offline_adopt_eligible: bool,
+) -> Result<Option<usize>, CallError> {
+    if initially_live {
+        match state
+            .install_domain_handoff_if_live(target_run_id, snapshot.clone())
+            .await?
+        {
+            HandoffInstall::Installed(installed) => Ok(Some(installed)),
+            HandoffInstall::TargetNotLive if offline_adopt_eligible => Ok(
+                install_offline_adopted_domain(state, target_run_id, snapshot)
+                    .await?
+                    .then_some(0),
+            ),
+            HandoffInstall::TargetNotLive => Ok(None),
+        }
+    } else {
+        Ok(
+            install_offline_adopted_domain(state, target_run_id, snapshot)
+                .await?
+                .then_some(0),
+        )
+    }
+}
+
+fn decline_not_live_handoff(req: &HandoffDomainRequest, domain_key: &str) -> Value {
+    tracing::warn!(
+        crawl_id = %req.crawl_id,
+        target_run_id = %req.to_run_id,
+        domain = %domain_key,
+        map_epoch = req.map_epoch,
+        "declining domain handoff because target Partition is not live"
+    );
+    serde_json::to_value(HandoffDomainResponse {
+        acked: false,
+        map_epoch: req.map_epoch,
+        installed: 0,
+    })
+    .expect("invariant: HandoffDomainResponse encodes")
+}
+
 impl PeerExtensionHandler for HandoffDomainHandler {
     fn handle(
         &self,
@@ -181,20 +267,10 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                 )
             })?;
             let domain_key = req.snapshot.domain_key.clone();
-            if !state.runtime.is_live(&req.to_run_id).await {
-                tracing::warn!(
-                    crawl_id = %req.crawl_id,
-                    target_run_id = %req.to_run_id,
-                    domain = %domain_key,
-                    map_epoch = req.map_epoch,
-                    "declining domain handoff because target Partition is not live"
-                );
-                return Ok(serde_json::to_value(HandoffDomainResponse {
-                    acked: false,
-                    map_epoch: req.map_epoch,
-                    installed: 0,
-                })
-                .expect("invariant: HandoffDomainResponse encodes"));
+            let offline_adopt_eligible = req.adopted && req.snapshot.pending.is_empty();
+            let initially_live = state.runtime.is_live(&req.to_run_id).await;
+            if !initially_live && !offline_adopt_eligible {
+                return Ok(decline_not_live_handoff(&req, &domain_key));
             }
             let run_index = state.run_index();
             if !req.refetch_stops.is_empty() && run_index.is_none() {
@@ -209,28 +285,33 @@ impl PeerExtensionHandler for HandoffDomainHandler {
             }
             // Step 1: Write transferred Wall allowance refetch stops to
             // `run-index.sqlite` BEFORE committing the snapshot to `run.sqlite`
-            // (ADRs 0052 and 0054, #4502). Track only newly inserted stop
-            // domains so a subsequent `TargetNotLive` or `run.sqlite` error
-            // rolls them back cleanly without touching pre-existing rows.
+            // (ADRs 0052 and 0054, #4502).
             let inserted_stop_domains = if let Some(ref run_index) = run_index {
                 install_transferred_refetch_stops(
                     run_index,
                     &req.to_run_id,
                     &domain_key,
-                    req.refetch_stops,
+                    req.refetch_stops.clone(),
                 )
                 .await?
             } else {
                 Vec::new()
             };
-            // Step 2: Commit snapshot + durable `__goodfetch_held_incoming`
-            // fence into `run.sqlite`. Roll back newly inserted refetch stops
-            // if the target Partition closed or failed the install.
-            let installed = match state
-                .install_domain_handoff_if_live(&req.to_run_id, req.snapshot)
-                .await
+            // Step 2: Commit snapshot into live `run.sqlite` (with durable
+            // `__goodfetch_held_incoming`), or fall back to offline install for
+            // `runs adopt` when `pending.is_empty()` and the target Partition
+            // is already ended (#4501).
+            let installed = match commit_handoff_snapshot_or_offline(
+                &state,
+                &req.to_run_id,
+                req.snapshot.clone(),
+                initially_live,
+                offline_adopt_eligible,
+            )
+            .await
             {
-                Ok(HandoffInstall::TargetNotLive) => {
+                Ok(Some(installed)) => installed,
+                Ok(None) => {
                     if let Some(ref run_index) = run_index {
                         rollback_inserted_refetch_stops(
                             run_index,
@@ -239,21 +320,8 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                         )
                         .await;
                     }
-                    tracing::warn!(
-                        crawl_id = %req.crawl_id,
-                        target_run_id = %req.to_run_id,
-                        domain = %domain_key,
-                        map_epoch = req.map_epoch,
-                        "declining domain handoff because target Partition is not live"
-                    );
-                    return Ok(serde_json::to_value(HandoffDomainResponse {
-                        acked: false,
-                        map_epoch: req.map_epoch,
-                        installed: 0,
-                    })
-                    .expect("invariant: HandoffDomainResponse encodes"));
+                    return Ok(decline_not_live_handoff(&req, &domain_key));
                 }
-                Ok(HandoffInstall::Installed(installed)) => installed,
                 Err(error) => {
                     if let Some(ref run_index) = run_index {
                         rollback_inserted_refetch_stops(
@@ -447,6 +515,106 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
                 }
             }
             Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+pub(super) struct RerouteAdoptedDomainHandler(pub(super) Arc<State>);
+
+async fn is_partition_slot_live(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+) -> bool {
+    if slot.member == peer.member_name() {
+        return state.runtime.is_live(&slot.run_id).await;
+    }
+    peer.call_member_rpc(
+        slot.member.clone(),
+        slot.peer_address.clone(),
+        RUN_PROGRESS_READ.name.to_owned(),
+        json!({ "run_id": slot.run_id }),
+    )
+    .await
+    .ok()
+    .and_then(|val| serde_json::from_value::<RunProgress>(val).ok())
+    .is_some_and(|progress| progress.lifecycle == Lifecycle::Running)
+}
+
+impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: RerouteAdoptedDomainRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
+                    )
+                })?;
+            let Some(mut record) = state.get_known(&req.crawl_id) else {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!("unknown Partitioned crawl `{}`", req.crawl_id),
+                ));
+            };
+            let Some(peer) = state.peer() else {
+                return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
+                    map: None,
+                    target: None,
+                })
+                .expect("invariant: RerouteAdoptedDomainResponse encodes"));
+            };
+            let candidates: Vec<PartitionSlot> = record
+                .map
+                .ranked_owners_of(&req.domain_key)
+                .into_iter()
+                .filter(|slot| !req.excluded_partitions.contains(&slot.partition))
+                .cloned()
+                .collect();
+            let mut chosen: Option<PartitionSlot> = None;
+            for slot in candidates {
+                if is_partition_slot_live(&state, &peer, &slot).await {
+                    chosen = Some(slot);
+                    break;
+                }
+            }
+            let Some(target) = chosen else {
+                return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
+                    map: None,
+                    target: None,
+                })
+                .expect("invariant: RerouteAdoptedDomainResponse encodes"));
+            };
+            let Some(new_map) = record
+                .map
+                .with_domain_override(req.domain_key.clone(), target.partition)
+            else {
+                return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
+                    map: None,
+                    target: None,
+                })
+                .expect("invariant: RerouteAdoptedDomainResponse encodes"));
+            };
+            trace_publish_map(new_map.map_epoch);
+            record.map = new_map.clone();
+            record.known_domains.insert(req.domain_key.clone());
+            state.record_domains(&req.crawl_id, [req.domain_key.clone()]);
+            state.persist_local_sqlite(&record);
+            state.cache_record(record);
+            let mut hold_by_member = BTreeMap::new();
+            hold_by_member.insert(target.member.clone(), vec![req.domain_key]);
+            broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
+            Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
+                map: Some(new_map),
+                target: Some(target),
+            })
+            .expect("invariant: RerouteAdoptedDomainResponse encodes"))
         })
     }
 }
@@ -1515,60 +1683,6 @@ async fn finish_removal_drain(
     }
 }
 
-fn read_partition_records_from_sqlite(
-    db_path: &std::path::Path,
-    dataset_names: Vec<String>,
-) -> BTreeMap<String, Vec<DatasetRecord>> {
-    let mut by_name = BTreeMap::new();
-    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return by_name;
-    };
-    let names = if dataset_names.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the Partitioned crawl store opens a one-off read-only connection on a Partition run file (ADR 0138)"
-        )]
-        conn.prepare("SELECT DISTINCT dataset FROM records")
-            .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default()
-    } else {
-        dataset_names
-    };
-    for dataset in names {
-        let mut all = Vec::new();
-        let mut cursor = 0_u64;
-        loop {
-            let Ok(page) = goodfetch_dataset::read(
-                &conn,
-                Query {
-                    dataset: &dataset,
-                    after: cursor,
-                    through: None,
-                    wall: None,
-                },
-                512,
-            ) else {
-                break;
-            };
-            let page_len = page.len();
-            if let Some(last) = page.last() {
-                cursor = last.number;
-            }
-            all.extend(page);
-            if page_len < 512 {
-                break;
-            }
-        }
-        if !all.is_empty() {
-            by_name.insert(dataset, all);
-        }
-    }
-    by_name
-}
-
 /// Archives a departing Partition's final `RunReport`, `RunUsage`,
 /// `DatasetList`, and committed `DatasetRecord`s on the Lead Daemon so
 /// post-removal aggregation preserves all committed work (ADR 0054).
@@ -1624,10 +1738,10 @@ async fn archive_departing_partition(
     }
     let mut records: BTreeMap<String, Vec<DatasetRecord>> = BTreeMap::new();
     if let Some(folder) = state.run_folder(run_id) {
-        let db_path = folder.join("run.sqlite");
+        let db_path = folder.join(RUN_FILE);
         let dataset_names: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         records = state
-            .run_blocking(move || read_partition_records_from_sqlite(&db_path, dataset_names))
+            .run_blocking(move || read_partition_records_offline(&db_path, &dataset_names))
             .await;
     }
     let archived = ArchivedPartition {

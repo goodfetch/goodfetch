@@ -695,3 +695,185 @@ fn a_replaying_run_includes_its_recording_in_its_report() {
     assert_eq!(recording["responses_used"], json!(0));
     assert_eq!(recording["written_by"], json!("goodfetch/0.1"));
 }
+
+fn start_recipe_run_contribution() -> Contribution {
+    use goodfetch_protocol::catalog::ProtocolVersion;
+    use goodfetch_protocol::recipe::{RECIPE_MANIFEST_VERSION, RecipeEntry, RecipeManifest};
+
+    use crate::run::start_error;
+    use crate::settings::Opening;
+
+    const START_RECIPE: Operation = Operation {
+        name: "test.start_recipe_run",
+        description: "Test-only: opens settings with a RecipeManifest and calls Runs::start.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: ProtocolVersion { major: 0, minor: 1 },
+    };
+
+    Contribution::new("test-start-recipe-run").with_handler(Handler::new(
+        &START_RECIPE,
+        |params: Value, context| async move {
+            let run_id = params["run_id"]
+                .as_str()
+                .map(|id| RunId::parse(id).unwrap());
+            let recipe_digest = params["digest"].as_str().unwrap().to_owned();
+            let project = params
+                .get("project_path")
+                .and_then(Value::as_str)
+                .map(|path| goodfetch_protocol::settings::ProjectSettings {
+                    path: path.to_owned(),
+                    settings: serde_json::Map::new(),
+                });
+            let manifest = RecipeManifest {
+                version: RECIPE_MANIFEST_VERSION,
+                name: "pinned-recipe".to_owned(),
+                product: Product::Collie,
+                entry: RecipeEntry::Steps("steps.json".to_owned()),
+                runtime: None,
+                settings: serde_json::Map::new(),
+                expose: BTreeMap::new(),
+                plugins: BTreeMap::from([("kettle".to_owned(), recipe_digest)]),
+            };
+            let (settings, _) = context
+                .engine()
+                .settings()
+                .open(Opening {
+                    run: Some(Product::Collie),
+                    project,
+                    recipe: Some(manifest),
+                    ..Opening::default()
+                })
+                .await
+                .unwrap();
+            let started = context
+                .runs()
+                .start(Start {
+                    run_id,
+                    tags: Tags::default(),
+                    kind: RunKind::Collie,
+                    needs: Product::Collie,
+                    inputs: BTreeMap::new(),
+                    ended_by: EndedBy::Finish,
+                    initialize: None,
+                    policy_version: None,
+                    weakened: Vec::new(),
+                    binding: None,
+                    clean_up_digest: None,
+                    checkpoint_interval: None,
+                    timeout: None,
+                    settings: Some(settings),
+                    detached: false,
+                })
+                .await
+                .map_err(start_error)?;
+            let run_id = match started {
+                Started::New(run) => run.identity.id().to_string(),
+                Started::Interrupted(id) => id.to_string(),
+                Started::Ended(ended) => ended.run_id.to_string(),
+            };
+            Ok(json!({ "run_id": run_id }))
+        },
+    ))
+}
+
+fn install_kettle_plugin(home: &std::path::Path, digest: &str) {
+    let store = crate::plugin_store::PluginStore::new(home.join("plugins"));
+    let staging = store.staging().unwrap();
+    std::fs::write(
+        staging.path().join("goodfetch-plugin.json"),
+        json!({
+            "manifest_version": "0.1",
+            "name": "kettle",
+            "version": "1.0.0",
+            "kinds": ["extract"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    store.add("kettle", staging.path(), digest).unwrap();
+}
+
+/// Starting a Run from a Recipe whose `plugins` field pins third-party Plugins
+/// by digest succeeds when the installed Plugin matches, fails with
+/// `plugin_digest_mismatch` when it differs, and enforces Operator policy >
+/// Plugin lockfile > Recipe precedence (ADR 0033, issue 935).
+///
+/// Covers: story:7-108, error:plugin_digest_mismatch, format:recipe-manifest
+#[test]
+fn a_recipe_run_start_enforces_plugin_digest_pins_and_precedence() {
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let env = TestEnv::new();
+    install_kettle_plugin(env.home(), DIGEST_A);
+    let project_cfg = env.folder().join("goodfetch.toml");
+    let lockfile_path = env.folder().join("goodfetch-plugins.lock");
+    let policy_path = env.home().join("1").join("operator-policy.toml");
+    std::fs::write(&project_cfg, "version = \"0.1\"\n").unwrap();
+    let project_str = project_cfg.to_string_lossy().into_owned();
+    let op = "test.start_recipe_run";
+
+    let responses = attached_on(
+        &engine_with(Product::Collie, Some(start_recipe_run_contribution())),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            let req = |run_id, digest| json!({ "run_id": run_id, "digest": digest, "project_path": project_str });
+            let r1 = call(&mut client, 1, op, req("recipe-ok", DIGEST_A)).await;
+            let r2 = call(&mut client, 2, op, req("recipe-bad", DIGEST_B)).await;
+            std::fs::write(
+                &lockfile_path,
+                format!("version = \"0.1\"\n\n[[plugin]]\nname = \"kettle\"\nversion = \"1.0.0\"\ndigest = \"{DIGEST_B}\"\n"),
+            )
+            .unwrap();
+            let r3 = call(&mut client, 3, op, req("recipe-lock", DIGEST_A)).await;
+            std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &policy_path,
+                format!("version = \"0.1\"\n\n[settings.plugins.kettle]\nallow = true\ndigest = \"{DIGEST_A}\"\n"),
+            )
+            .unwrap();
+            let r4 = call(&mut client, 4, op, req("recipe-policy-ok", DIGEST_A)).await;
+            let r5 = call(&mut client, 5, op, req("recipe-policy-bad", DIGEST_B)).await;
+            [r1, r2, r3, r4, r5]
+        },
+    );
+
+    let actual: Vec<_> = responses
+        .iter()
+        .map(|r| {
+            (
+                r["result"]["run_id"].as_str(),
+                r["error"]["data"]["code"].as_str(),
+                r["error"]["data"]["locked"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            (Some("recipe-ok"), None, None),
+            (None, Some("plugin_digest_mismatch"), Some(DIGEST_B)),
+            (None, Some("plugin_digest_mismatch"), Some(DIGEST_B)),
+            (Some("recipe-policy-ok"), None, None),
+            (None, Some("plugin_digest_mismatch"), Some(DIGEST_A)),
+        ],
+        "{responses:?}"
+    );
+}

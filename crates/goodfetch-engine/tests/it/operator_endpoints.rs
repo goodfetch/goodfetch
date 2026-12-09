@@ -514,6 +514,7 @@ mod m1_stories {
                         .iter()
                         .map(|(k, v)| ((*k).to_owned(), v.clone()))
                         .collect(),
+                    plugins: std::collections::BTreeMap::new(),
                 },
                 Product::Foxhound,
             )
@@ -588,6 +589,7 @@ mod m1_stories {
             runtime: None,
             settings: Map::new(),
             expose: std::collections::BTreeMap::new(),
+            plugins: std::collections::BTreeMap::new(),
         };
         assert_eq!(
             Recipe::read(&foxhound_manifest, Product::Collie),
@@ -728,6 +730,7 @@ mod m1_stories {
                 runtime: None,
                 settings: table(json!({ "egress": { "private_ranges": ["127.0.0.1/32"] } })),
                 expose: std::collections::BTreeMap::new(),
+                plugins: std::collections::BTreeMap::new(),
             },
             Product::Foxhound,
         )
@@ -888,6 +891,7 @@ mod m1_stories {
                             runtime: None,
                             settings: table(upper),
                             expose: std::collections::BTreeMap::new(),
+                            plugins: std::collections::BTreeMap::new(),
                         },
                         Product::Foxhound,
                     )
@@ -945,6 +949,7 @@ mod m1_stories {
                     json!({ "session": { "source": { "kind": "saved_identity", "name": "work" } } }),
                 ),
                 expose: std::collections::BTreeMap::new(),
+                plugins: std::collections::BTreeMap::new(),
             },
             Product::Foxhound,
         )

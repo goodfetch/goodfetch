@@ -57,8 +57,80 @@ fn a_program_manifest_reads_with_its_runtime_and_settings() {
                 .unwrap()
                 .clone(),
             expose: BTreeMap::default(),
+            plugins: BTreeMap::default(),
         }
     );
+}
+
+/// A Recipe manifest declares third-party Plugins it needs by name and
+/// `sha256:` digest, and the schema accepts it.
+///
+/// Covers: format:recipe-manifest, story:7-108
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test's own validator, on no Shared path (ADR 0140)"
+)]
+fn a_manifest_reads_plugins_pinned_by_sha256_digest() {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let raw = format!(
+        "version = \"0.1\"\nname = \"price-watch\"\nproduct = \"collie\"\nentry.steps = \"s.json\"\n\n[plugins]\nkettle = \"{digest}\"\n"
+    );
+    let doc = document(&raw);
+    let manifest = read(doc.clone()).unwrap();
+
+    assert_eq!(
+        manifest.plugins,
+        BTreeMap::from([("kettle".to_owned(), digest)])
+    );
+    let schema = serde_json::to_value(schemars::schema_for!(RecipeManifest)).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&doc));
+}
+
+/// Malformed plugin names or non-`sha256:<64 lowercase hex>` digests in a
+/// Recipe's `plugins` table are refused with `recipe_invalid` naming the
+/// offending `plugins.<name>` field.
+///
+/// Covers: error:recipe_invalid, format:recipe-manifest, story:7-108
+#[rstest]
+#[case::missing_prefix(
+    "kettle",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)]
+#[case::short_hex("kettle", "sha256:abcd")]
+#[case::uppercase_hex(
+    "kettle",
+    "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+)]
+#[case::non_hex(
+    "kettle",
+    "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+)]
+#[case::empty_digest("kettle", "")]
+#[case::path_traversal(
+    "../kettle",
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)]
+#[case::slash_in_name(
+    "vendor/kettle",
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)]
+#[case::empty_name(
+    "",
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)]
+fn invalid_recipe_plugin_entries_are_refused(#[case] name: &str, #[case] digest: &str) {
+    let doc = json!({
+        "version": "0.1",
+        "name": "price-watch",
+        "product": "collie",
+        "entry": { "steps": "s.json" },
+        "plugins": { name: digest },
+    });
+
+    let err = read(doc).expect_err("invalid plugins entry must be refused");
+    assert_eq!(err.field, format!("plugins.{name}"));
 }
 
 /// A Recipe made of data holds no source and names no runtime.

@@ -35,6 +35,9 @@ maximum = 60000
 
 [expose."security.audit_chain"]
 one_of = [true]
+
+[plugins]
+kettle = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 "#;
 
 /// A step list, which names no runtime.

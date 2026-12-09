@@ -2676,6 +2676,9 @@ impl Runs {
         mut start: Start,
         extra_limit_scopes: Vec<LimitScope>,
     ) -> Result<Started, StartError> {
+        if let Some(settings) = start.settings.as_ref() {
+            self.validate_recipe_plugins_at_start(settings).await?;
+        }
         // A binding is never ignored (ADR 0044): local addresses that give
         // no Session an address refuse the Run before it begins.
         if let Some(rotation) = start
@@ -2717,6 +2720,128 @@ impl Runs {
                 .await;
         }
         started
+    }
+
+    /// Validates every third-party Plugin digest pinned by a Recipe's `plugins`
+    /// field before a Run starts (ADR 0033, issue 935): Operator policy >
+    /// Plugin lockfile > Recipe. Zero disk I/O when the Run did not open from
+    /// a Recipe with `plugins`.
+    async fn validate_recipe_plugins_at_start(
+        &self,
+        settings: &RunSettings,
+    ) -> Result<(), StartError> {
+        let recipe_plugins = settings.recipe_plugins();
+        if recipe_plugins.is_empty() {
+            return Ok(());
+        }
+        let recipe_plugins = recipe_plugins.clone();
+        let mut operator_policy_digests = BTreeMap::new();
+        if let Some(table) = settings
+            .resolved()
+            .value(&goodfetch_protocol::plugin::settings::PLUGINS)
+            .as_object()
+        {
+            for (name, value) in table {
+                if let Ok(entry) = goodfetch_protocol::plugin::settings::PluginEntry::read(value)
+                    && let Some(digest) = entry.digest
+                {
+                    operator_policy_digests.insert(name.clone(), digest);
+                }
+            }
+        }
+        let beside = match settings.project_path() {
+            Some(path) => Path::new(path),
+            None => self.engine.settings().files().user_configuration(),
+        };
+        let lockfile_path = beside
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(goodfetch_protocol::plugin::lockfile::LOCKFILE_NAME);
+        let plugins_dir = self.engine.home().plugins();
+        self.limits
+            .owner
+            .blocking(move || {
+                let lockfile = Self::read_recipe_lockfile(&lockfile_path)?;
+                let label = lockfile_path.display().to_string();
+                crate::plugin_store::PluginStore::new(plugins_dir)
+                    .validate_recipe_plugins(
+                        &recipe_plugins,
+                        &operator_policy_digests,
+                        &lockfile,
+                        &label,
+                    )
+                    .map_err(|mismatch| {
+                        let mismatch = *mismatch;
+                        StartError::Refused(Box::new(CallError::new(
+                            &goodfetch_protocol::plugin::add::PLUGIN_DIGEST_MISMATCH,
+                            mismatch.to_string(),
+                            &goodfetch_protocol::plugin::add::PluginDigestMismatchDetails {
+                                name: mismatch.name,
+                                locked: mismatch.locked,
+                                found: mismatch.found,
+                                lockfile: mismatch.source_label,
+                                fix: mismatch.fix,
+                            },
+                        )))
+                    })
+            })
+            .await
+    }
+
+    /// Reads the Plugin lockfile at `path` for Recipe plugin-digest validation at
+    /// Run start, returning an empty lockfile when the file does not exist and
+    /// failing closed on unreadable, malformed, or unsupported-version lockfiles.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called exclusively inside owner.blocking() when a Recipe pins third-party Plugins"
+    )]
+    fn read_recipe_lockfile(
+        path: &Path,
+    ) -> Result<goodfetch_protocol::plugin::lockfile::PluginLockfile, StartError> {
+        use goodfetch_protocol::formats::PLUGIN_LOCKFILE;
+        use goodfetch_protocol::plugin::add::PLUGIN_LOCKFILE_INVALID;
+        use goodfetch_protocol::plugin::lockfile::PluginLockfile;
+
+        let invalid = |reason: String| {
+            StartError::Refused(Box::new(CallError::new(
+                &PLUGIN_LOCKFILE_INVALID,
+                format!("The Plugin lockfile is refused: {reason}."),
+                &(),
+            )))
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PluginLockfile::empty());
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "the Plugin lockfile {} cannot be read: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let document: toml_edit::DocumentMut =
+            text.parse().map_err(|error: toml_edit::TomlError| {
+                invalid(format!("it is not TOML: {}", error.message()))
+            })?;
+        let document = crate::settings::json_of_table(document.as_table());
+        let found =
+            PluginLockfile::version_of(&document).map_err(|error| invalid(error.to_string()))?;
+        match PLUGIN_LOCKFILE
+            .rule
+            .compatibility(PLUGIN_LOCKFILE.version, found)
+        {
+            Compatibility::Compatible => {
+                PluginLockfile::read(document).map_err(|error| invalid(error.to_string()))
+            }
+            compatibility => Err(StartError::Format {
+                format: PLUGIN_LOCKFILE.name,
+                found: found.to_string(),
+                compatibility,
+                install: None,
+            }),
+        }
     }
 
     /// What the Clean-up rules `rules` are told of a Run of the kind `kind`

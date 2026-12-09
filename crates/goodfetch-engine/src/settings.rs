@@ -27,6 +27,7 @@ mod scopes;
 mod tests;
 mod values;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
@@ -623,6 +624,11 @@ impl Settings {
             )?,
             None => Values::default(),
         };
+        let recipe_plugins = opening
+            .recipe
+            .as_ref()
+            .map(|manifest| manifest.plugins.clone())
+            .unwrap_or_default();
         let recipe = opening
             .recipe
             .as_ref()
@@ -663,6 +669,7 @@ impl Settings {
             RunSettings {
                 resolved,
                 project: opening.project,
+                recipe_plugins,
             },
             machine,
         ))
@@ -676,12 +683,26 @@ impl Settings {
 pub struct RunSettings {
     resolved: Resolved,
     project: Option<ProjectSettings>,
+    recipe_plugins: BTreeMap<String, String>,
 }
 
 impl RunSettings {
     /// What the Run opened with.
     pub fn resolved(&self) -> &Resolved {
         &self.resolved
+    }
+
+    /// Third-party Plugins pinned by the Recipe's `plugins` field when this
+    /// Run opened from a Recipe (ADR 0033, issue 935); empty otherwise.
+    #[must_use]
+    pub fn recipe_plugins(&self) -> &BTreeMap<String, String> {
+        &self.recipe_plugins
+    }
+
+    /// The path of the project configuration the Run opened with, if any.
+    #[must_use]
+    pub fn project_path(&self) -> Option<&str> {
+        self.project.as_ref().map(|project| project.path.as_str())
     }
 
     /// Records a setting inherited from a higher scope (such as a Connection's

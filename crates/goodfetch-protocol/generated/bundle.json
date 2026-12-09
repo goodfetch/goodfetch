@@ -28473,6 +28473,14 @@
           "pattern": "^[a-z][a-z0-9_-]{0,63}$",
           "type": "string"
         },
+        "plugins": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Third-party Plugins this Recipe needs, by name and multi-platform OCI\nimage index digest (`sha256:<64 lowercase hex>`, ADR 0033).",
+          "type": "object"
+        },
         "product": {
           "$ref": "#/$defs/Product",
           "arrived_in": "0.1",

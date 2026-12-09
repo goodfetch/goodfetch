@@ -1,3 +1,8 @@
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+
 use std::fs;
 use std::path::Path;
 
@@ -271,5 +276,205 @@ fn a_secret_provider_resolves_by_scheme_and_a_second_claiming_it_is_refused() {
             super::StoreError::SchemeConflict { ref scheme, .. } if scheme == "corp-vault"
         ),
         "{resolve_conflict:?}"
+    );
+}
+
+/// Recipe `plugins` fail closed when a pinned Plugin is missing, unpinned, or
+/// installed at a different digest (ADR 0033, issue 935).
+///
+/// Covers: story:7-108, error:plugin_digest_mismatch
+#[test]
+fn recipe_plugin_digests_fail_closed_when_missing_unpinned_or_mismatched() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::plugin::lockfile::PluginLockfile;
+
+    use super::RecipePinSource;
+
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let home = tempfile::tempdir().unwrap();
+    let store = PluginStore::new(home.path().join("plugins"));
+    let empty_policy = BTreeMap::new();
+    let empty_lock = PluginLockfile::empty();
+    let recipe_a = BTreeMap::from([("kettle".to_owned(), DIGEST_A.to_owned())]);
+
+    let missing = store
+        .validate_recipe_plugins(
+            &recipe_a,
+            &empty_policy,
+            &empty_lock,
+            "goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            missing.name.as_str(),
+            missing.locked.as_str(),
+            missing.pin_source
+        ),
+        ("kettle", DIGEST_A, RecipePinSource::Recipe)
+    );
+
+    installed(store.folder(), "kettle", "1.0.0", &manifest("kettle"));
+    let unpinned = store
+        .validate_recipe_plugins(
+            &recipe_a,
+            &empty_policy,
+            &empty_lock,
+            "goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            unpinned.locked.as_str(),
+            unpinned.found.as_str(),
+            unpinned.pin_source
+        ),
+        (DIGEST_A, "unpinned", RecipePinSource::Recipe)
+    );
+
+    store.remove("kettle").unwrap();
+    let stage_a = staged(&store, &manifest("kettle"));
+    store.add("kettle", stage_a.path(), DIGEST_A).unwrap();
+    assert!(
+        store
+            .validate_recipe_plugins(
+                &recipe_a,
+                &empty_policy,
+                &empty_lock,
+                "goodfetch-plugins.lock"
+            )
+            .is_ok()
+    );
+
+    let recipe_b = BTreeMap::from([("kettle".to_owned(), DIGEST_B.to_owned())]);
+    let mismatch = store
+        .validate_recipe_plugins(
+            &recipe_b,
+            &empty_policy,
+            &empty_lock,
+            "goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            mismatch.locked.as_str(),
+            mismatch.found.as_str(),
+            mismatch.pin_source
+        ),
+        (DIGEST_B, DIGEST_A, RecipePinSource::Recipe)
+    );
+}
+
+/// Recipe `plugins` digest pinning precedence (ADR 0033, issue 935):
+/// Operator policy > Plugin lockfile > Recipe.
+///
+/// Covers: story:7-108, error:plugin_digest_mismatch
+#[test]
+fn recipe_plugin_digests_follow_policy_over_lockfile_over_recipe_precedence() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::plugin::lockfile::{LOCKFILE_VERSION, LockedPlugin, PluginLockfile};
+
+    use super::RecipePinSource;
+
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DIGEST_C: &str =
+        "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    let home = tempfile::tempdir().unwrap();
+    let store = PluginStore::new(home.path().join("plugins"));
+    let stage_a = staged(&store, &manifest("kettle"));
+    store.add("kettle", stage_a.path(), DIGEST_A).unwrap();
+
+    let empty_policy = BTreeMap::new();
+    let recipe_a = BTreeMap::from([("kettle".to_owned(), DIGEST_A.to_owned())]);
+    let recipe_b = BTreeMap::from([("kettle".to_owned(), DIGEST_B.to_owned())]);
+    let lock_b = PluginLockfile {
+        version: LOCKFILE_VERSION,
+        plugins: vec![LockedPlugin {
+            name: "kettle".to_owned(),
+            version: "1.0.0".to_owned(),
+            digest: DIGEST_B.to_owned(),
+            signer: None,
+            approvals: None,
+        }],
+    };
+
+    let lock_wins = store
+        .validate_recipe_plugins(
+            &recipe_a,
+            &empty_policy,
+            &lock_b,
+            "/proj/goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            lock_wins.locked.as_str(),
+            lock_wins.found.as_str(),
+            lock_wins.pin_source,
+            lock_wins.source_label.as_str()
+        ),
+        (
+            DIGEST_B,
+            DIGEST_A,
+            RecipePinSource::Lockfile,
+            "/proj/goodfetch-plugins.lock"
+        )
+    );
+
+    let lock_installed = store
+        .validate_recipe_plugins(
+            &recipe_b,
+            &empty_policy,
+            &lock_b,
+            "/proj/goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            lock_installed.locked.as_str(),
+            lock_installed.found.as_str(),
+            lock_installed.pin_source
+        ),
+        (DIGEST_B, DIGEST_A, RecipePinSource::Lockfile)
+    );
+
+    let policy_a = BTreeMap::from([("kettle".to_owned(), DIGEST_A.to_owned())]);
+    assert!(
+        store
+            .validate_recipe_plugins(
+                &recipe_a,
+                &policy_a,
+                &lock_b,
+                "/proj/goodfetch-plugins.lock"
+            )
+            .is_ok()
+    );
+
+    let policy_c = BTreeMap::from([("kettle".to_owned(), DIGEST_C.to_owned())]);
+    let policy_wins = store
+        .validate_recipe_plugins(
+            &recipe_a,
+            &policy_c,
+            &lock_b,
+            "/proj/goodfetch-plugins.lock",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            policy_wins.locked.as_str(),
+            policy_wins.found.as_str(),
+            policy_wins.pin_source
+        ),
+        (DIGEST_C, DIGEST_A, RecipePinSource::OperatorPolicy)
     );
 }

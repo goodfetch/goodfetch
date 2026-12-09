@@ -22,6 +22,7 @@
     reason = "the store is read on the tasks module's blocking policy, never on an async worker"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -30,9 +31,11 @@ use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, Pinner};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::formats::{Compatibility, Rule};
 use goodfetch_protocol::plugin::index::{ConformanceResult, SignerIdentity};
+use goodfetch_protocol::plugin::lockfile::PluginLockfile;
 use goodfetch_protocol::plugin::{
     FILE_NAME, MANIFEST_VERSION, ManifestError, PluginKindName, PluginManifest, Runtime,
 };
+use goodfetch_protocol::recipe::RECIPE_MANIFEST_FILE;
 use goodfetch_protocol::settings::PluginSettingsSchema;
 
 /// The Plugin store at one folder.
@@ -241,6 +244,43 @@ pub enum StoreError {
         /// The installed Plugin(s) already claiming it.
         existing: String,
     },
+}
+
+/// Which source pinned a Plugin's expected digest when validating a Recipe's
+/// `plugins` field (ADR 0033, issue 935).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipePinSource {
+    /// Operator policy (`plugins.<name>.digest`) pinned the digest and won
+    /// over both the lockfile and the Recipe.
+    OperatorPolicy,
+    /// The Plugin lockfile (`goodfetch-plugins.lock`) pinned the digest and
+    /// won over the Recipe.
+    Lockfile,
+    /// Neither Operator policy nor the lockfile pinned the Plugin, so the
+    /// Recipe's own digest is the pin.
+    Recipe,
+}
+
+/// Why a Recipe's `plugins` digest pin failed validation against Operator
+/// policy, the Plugin lockfile, and the Plugin store (ADR 0033, issue 935).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Plugin `{name}` pinned to `{locked}` by {source_label} does not match `{found}`")]
+pub struct RecipePluginMismatch {
+    /// The Plugin's name.
+    pub name: String,
+    /// The winning pinned digest (Operator policy > lockfile > Recipe).
+    pub locked: String,
+    /// The mismatching digest (either the Recipe's digest when checked against
+    /// Operator policy/lockfile, the installed Plugin's digest, or a reason
+    /// such as `unpinned` / missing installation).
+    pub found: String,
+    /// Which source supplied `locked`.
+    pub pin_source: RecipePinSource,
+    /// Human-readable label naming the pin source (e.g. `"operator_policy"`,
+    /// the lockfile path, or `"goodfetch-recipe.toml"`).
+    pub source_label: String,
+    /// Actionable fix hint.
+    pub fix: String,
 }
 
 impl PluginStore {
@@ -695,6 +735,110 @@ impl PluginStore {
             signer,
             conformance,
         })
+    }
+
+    /// Validates every third-party Plugin digest named in a Recipe's `plugins`
+    /// field when a Run starts from the Recipe (ADR 0033, issue 935).
+    ///
+    /// Precedence is fail-closed: **Operator policy > Plugin lockfile > Recipe**.
+    /// - When Operator policy (`operator_policy_digests`) or `lockfile` pins
+    ///   `name` to digest `P`, their pin wins: the Recipe's digest `R` must
+    ///   equal `P` AND the installed Plugin's digest `I` must equal `P`.
+    /// - When neither pins `name`, the Recipe's digest `R` is the pin and `I`
+    ///   must equal `R`.
+    /// - Missing, unreadable, or unpinned (no `.digest` record) installations
+    ///   fail closed with [`RecipePluginMismatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipePluginMismatch`] (translated to `plugin_digest_mismatch`
+    /// at Run start) for the first Plugin whose Recipe pin or installed bundle
+    /// disagrees with the winning pin.
+    pub fn validate_recipe_plugins(
+        &self,
+        recipe_plugins: &BTreeMap<String, String>,
+        operator_policy_digests: &BTreeMap<String, String>,
+        lockfile: &PluginLockfile,
+        lockfile_label: &str,
+    ) -> Result<(), Box<RecipePluginMismatch>> {
+        for (name, recipe_digest) in recipe_plugins {
+            let (pin_source, pinned, source_label) =
+                if let Some(policy_digest) = operator_policy_digests.get(name) {
+                    (
+                        RecipePinSource::OperatorPolicy,
+                        policy_digest.as_str(),
+                        "operator_policy".to_owned(),
+                    )
+                } else if let Some(locked) = lockfile.locked(name) {
+                    (
+                        RecipePinSource::Lockfile,
+                        locked.digest.as_str(),
+                        lockfile_label.to_owned(),
+                    )
+                } else {
+                    (
+                        RecipePinSource::Recipe,
+                        recipe_digest.as_str(),
+                        RECIPE_MANIFEST_FILE.to_owned(),
+                    )
+                };
+
+            if recipe_digest != pinned {
+                return Err(Box::new(RecipePluginMismatch {
+                    name: name.clone(),
+                    locked: pinned.to_owned(),
+                    found: recipe_digest.clone(),
+                    pin_source,
+                    source_label,
+                    fix: format!(
+                        "Update the Recipe's `plugins.{name}` to `{pinned}`, or update the higher-precedence pin to `{recipe_digest}`."
+                    ),
+                }));
+            }
+
+            let installed = match self.installed(name) {
+                Ok(installed) => installed,
+                Err(error) => {
+                    return Err(Box::new(RecipePluginMismatch {
+                        name: name.clone(),
+                        locked: pinned.to_owned(),
+                        found: error.to_string(),
+                        pin_source,
+                        source_label,
+                        fix: format!(
+                            "Install `{name}` at `{pinned}` with `plugin add <reference>@{pinned}`."
+                        ),
+                    }));
+                }
+            };
+
+            let Some(installed_digest) = installed.digest.as_deref() else {
+                return Err(Box::new(RecipePluginMismatch {
+                    name: name.clone(),
+                    locked: pinned.to_owned(),
+                    found: "unpinned".to_owned(),
+                    pin_source,
+                    source_label,
+                    fix: format!(
+                        "Reinstall `{name}` at `{pinned}` with `plugin add <reference>@{pinned}`."
+                    ),
+                }));
+            };
+
+            if installed_digest != pinned {
+                return Err(Box::new(RecipePluginMismatch {
+                    name: name.clone(),
+                    locked: pinned.to_owned(),
+                    found: installed_digest.to_owned(),
+                    pin_source,
+                    source_label,
+                    fix: format!(
+                        "Install `{name}` at `{pinned}` with `plugin update` or `plugin add <reference>@{pinned}`."
+                    ),
+                }));
+            }
+        }
+        Ok(())
     }
 }
 

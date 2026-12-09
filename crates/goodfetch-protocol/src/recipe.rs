@@ -86,6 +86,11 @@ pub struct RecipeManifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub expose: BTreeMap<String, Exposure>,
+    /// Third-party Plugins this Recipe needs, by name and multi-platform OCI
+    /// image index digest (`sha256:<64 lowercase hex>`, ADR 0033).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugins: BTreeMap<String, String>,
 }
 
 /// What a Recipe runs: exactly one of a program, a step list or a
@@ -221,8 +226,8 @@ impl RecipeInvalidDetails {
 }
 
 /// The manifest's fields, in the order the schema lists them.
-const FIELDS: [&str; 7] = [
-    "version", "name", "product", "entry", "runtime", "settings", "expose",
+const FIELDS: [&str; 8] = [
+    "version", "name", "product", "entry", "runtime", "settings", "expose", "plugins",
 ];
 
 /// The version a manifest's document, its TOML as JSON, was written in,
@@ -279,6 +284,7 @@ pub fn read(document: Value) -> Result<RecipeManifest, RecipeInvalidDetails> {
         runtime,
         settings: field(&mut top, "settings")?.unwrap_or_default(),
         expose: field(&mut top, "expose")?.unwrap_or_default(),
+        plugins: field(&mut top, "plugins")?.unwrap_or_default(),
     };
     check(&manifest)?;
     Ok(manifest)
@@ -304,21 +310,23 @@ fn check(manifest: &RecipeManifest) -> Result<(), RecipeInvalidDetails> {
         ));
     }
     match (entry, &manifest.runtime) {
-        (RecipeEntry::Program(_), None) => Err(RecipeInvalidDetails::new(
-            "runtime",
-            "a program entry names no runtime to run on",
-            format!(
-                "add `[runtime]` with a `language`, one of {}, and its `version`",
-                listed(&RuntimeLanguage::ALL.map(RuntimeLanguage::as_str))
-            ),
-        )),
+        (RecipeEntry::Program(_), None) => {
+            return Err(RecipeInvalidDetails::new(
+                "runtime",
+                "a program entry names no runtime to run on",
+                format!(
+                    "add `[runtime]` with a `language`, one of {}, and its `version`",
+                    listed(&RuntimeLanguage::ALL.map(RuntimeLanguage::as_str))
+                ),
+            ));
+        }
         (RecipeEntry::Program(_), Some(runtime))
             if !runtime
                 .language
                 .versions()
                 .contains(&runtime.version.as_str()) =>
         {
-            Err(RecipeInvalidDetails::new(
+            return Err(RecipeInvalidDetails::new(
                 "runtime.version",
                 format!(
                     "`{}` is no {} version this Product version runs",
@@ -326,18 +334,46 @@ fn check(manifest: &RecipeManifest) -> Result<(), RecipeInvalidDetails> {
                     runtime.language.as_str()
                 ),
                 format!("give one of {}", listed(runtime.language.versions())),
-            ))
+            ));
         }
-        (RecipeEntry::Steps(_) | RecipeEntry::Crawl(_), Some(_)) => Err(RecipeInvalidDetails::new(
-            "runtime",
-            format!(
-                "a `{}` entry is data, run with no program, so it names no runtime",
-                entry.key()
-            ),
-            "remove `[runtime]`",
-        )),
-        _ => Ok(()),
+        (RecipeEntry::Steps(_) | RecipeEntry::Crawl(_), Some(_)) => {
+            return Err(RecipeInvalidDetails::new(
+                "runtime",
+                format!(
+                    "a `{}` entry is data, run with no program, so it names no runtime",
+                    entry.key()
+                ),
+                "remove `[runtime]`",
+            ));
+        }
+        _ => {}
     }
+    for (name, digest) in &manifest.plugins {
+        if !is_recipe_name(name) {
+            return Err(RecipeInvalidDetails::new(
+                format!("plugins.{name}"),
+                format!("`{name}` is no Plugin name"),
+                "give lowercase ASCII letters, digits, `-` and `_`, opening with a letter, at most 64 characters",
+            ));
+        }
+        if !is_sha256_digest(digest) {
+            return Err(RecipeInvalidDetails::new(
+                format!("plugins.{name}"),
+                format!("`{digest}` is no `sha256:` image index digest"),
+                "give `sha256:` followed by 64 lowercase hexadecimal digits",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `digest` is `sha256:` followed by 64 lowercase ASCII hexadecimal
+/// digits.
+#[must_use]
+pub fn is_sha256_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Whether `name` is a Recipe name ([`RECIPE_NAME_PATTERN`]).

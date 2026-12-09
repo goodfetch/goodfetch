@@ -60,6 +60,7 @@ fn recipe(settings: Value, expose: &[(&str, Exposure)]) -> Recipe {
                 .iter()
                 .map(|(key, exposure)| ((*key).to_owned(), exposure.clone()))
                 .collect(),
+            plugins: std::collections::BTreeMap::new(),
         },
         Product::Foxhound,
     )
@@ -2282,6 +2283,7 @@ fn a_collie_engine_refuses_a_recipe_that_names_foxhound() {
         runtime: None,
         settings: Map::new(),
         expose: std::collections::BTreeMap::new(),
+        plugins: std::collections::BTreeMap::new(),
     };
 
     let refused = Recipe::read(&manifest, Product::Collie);

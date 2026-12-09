@@ -48,6 +48,7 @@ fn hooks_append_in_layer_order_and_lower_layer_never_removes() {
         runtime: None,
         settings: hooks_map(&json!([entry("h-recipe", "after_navigation", "p-recipe")])),
         expose: BTreeMap::from([("hooks".to_owned(), Exposure::default())]),
+        plugins: BTreeMap::new(),
     };
     let layers = Layers {
         operator_policy: Policy {

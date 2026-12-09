@@ -87,19 +87,48 @@ for image in "${images[@]}"; do
 done
 
 # The job's container lives as long as the VM, so what `just fetch` installs
-# before the deny serves every later step. CAP_SYS_ADMIN, inside rootless
-# containerd's user namespace, lets `DnsNamespace` make its user, network
-# and mount namespaces there as the container's root (ADR 0067), the way the
-# job declares. No seccomp profile: goodfetch-confinement's probes assert the
-# kernel's own answers unconfined as their positive controls, which the
-# default profile replaces (`ENOSYS` to `io_uring_setup` and `add_key`).
+# before the deny serves every later step. It boots systemd as PID 1 so
+# ci/os-services.sh starts the user's manager there, as in ci/hosted/start.sh
+# (#1586, #3380): `daemon install`'s tests and Collie's governor test need it.
+# A privileged container in a private cgroup namespace gives systemd a writable
+# cgroup tree of its own, gives `DnsNamespace` its user, network and mount
+# namespaces as the container's root (ADR 0067), gives `tc` CAP_NET_ADMIN, and
+# leaves seccomp unconfined for goodfetch-confinement's positive-control probes.
+#
+# The boot is awaited from the VM without joining the container's cgroup, never
+# through `nerdctl exec` before boot ends (same reason as ci/hosted/start.sh: a
+# process in the container's root cgroup keeps systemd from enabling the memory
+# controller). Under Lima's rootless containerd (`containerd.user: true`), the
+# container runs in a child user namespace, so `nsenter` passes `--user` when
+# the target's user namespace differs from the VM's.
 for image in "${images[@]}"; do
   [[ "$image" == ci ]] || continue
   vm_shell nerdctl run --detach --name "$CONTAINER" --platform linux/amd64 \
-    --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+    --privileged --cgroupns private --tmpfs /run --tmpfs /run/lock \
     --volume /work:/work --volume "/cache:/cache:$cache_flag" \
     --env CI=true --env "GOODFETCH_CACHE_MODE=$cache_mode" \
     --env GOODFETCH_TEST_DNS_NAMESPACE=user_namespace \
-    "$CI_IMAGE" sleep infinity
+    "$CI_IMAGE" /sbin/init >/dev/null
+  # systemd's own socket comes first; then the boot ends, `degraded` when a
+  # unit a container cannot run (loading kernel modules) failed.
+  vm_shell bash -euo pipefail -s -- "$CONTAINER" <<'EOF'
+container=$1
+pid=$(nerdctl inspect --format '{{.State.Pid}}' "$container")
+state=
+if [[ -n "$pid" && "$pid" -gt 0 ]] &&
+  timeout 120 bash -c 'until sudo test -S "/proc/$1/root/run/systemd/private"; do sudo test -d "/proc/$1" || exit 1; sleep 0.2; done' _ "$pid"; then
+  nsenter_args=(--target "$pid" --mount --pid)
+  if [[ "$(sudo readlink "/proc/$pid/ns/user")" != "$(readlink /proc/self/ns/user)" ]]; then
+    nsenter_args+=(--user)
+  fi
+  state=$(timeout 120 sudo nsenter "${nsenter_args[@]}" -- systemctl is-system-running --wait) || true
+fi
+if [[ "$state" != running && "$state" != degraded ]]; then
+  echo "error: systemd did not boot in the job's container (${state:-no answer})" >&2
+  nerdctl logs "$container" >&2 || true
+  nerdctl exec "$container" systemctl --failed --no-pager >&2 || true
+  exit 1
+fi
+EOF
   vm_shell nerdctl exec "$CONTAINER" /work/ci/vm/in-container.sh prepare
 done

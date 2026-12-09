@@ -70,15 +70,21 @@
       );
     });
   });
-  test("software_renderer", () => {
-    const gl = document.createElement("canvas").getContext("webgl");
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl") || canvas.getContext("webgl2");
     if (!gl) {
-      return false;
+      signals.push("missing_webgl");
+    } else {
+      const info = gl.getExtension("WEBGL_debug_renderer_info");
+      const renderer = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+      if (/SwiftShader|llvmpipe|Software/i.test(String(renderer))) {
+        signals.push("software_renderer");
+      }
     }
-    const info = gl.getExtension("WEBGL_debug_renderer_info");
-    const renderer = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
-    return /SwiftShader|llvmpipe|Software/i.test(String(renderer));
-  });
+  } catch {
+    signals.push("software_renderer_threw");
+  }
 
   const run = async () => {
     if (navigator.permissions && "Notification" in window) {
@@ -91,8 +97,8 @@
         // No permission to compare.
       }
     }
-    await send("ran", "content");
     await Promise.all(signals.map((signal) => send(check, signal)));
+    await send("ran", "content");
   };
   void run();
 })();

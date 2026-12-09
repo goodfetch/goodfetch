@@ -128,6 +128,24 @@ impl Chain {
         self.accounts.clone()
     }
 
+    /// Restores the local chain to its initial block height, timestamp,
+    /// deterministic seeded balances, and empty nonces/receipts/tx counters.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.lock();
+        state.block_number = 1;
+        state.block_timestamp = INITIAL_TIMESTAMP;
+        state.balances.clear();
+        state
+            .balances
+            .insert(self.accounts.payer_address.clone(), INITIAL_PAYER_BALANCE);
+        state
+            .balances
+            .insert(self.accounts.payee_address.clone(), 0);
+        state.nonces.clear();
+        state.receipts.clear();
+        state.tx_counter = 0;
+    }
+
     /// Returns `(network, token, payee_address)` for x402 payment requirements.
     pub(crate) fn x402_terms(&self) -> (&str, &str, &str) {
         (

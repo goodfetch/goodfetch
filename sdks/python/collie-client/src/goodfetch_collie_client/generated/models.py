@@ -15,6 +15,7 @@ from goodfetch_collie_client.generated.open_values import (
     CancelledBy,
     Claim,
     ClosedValue,
+    EdgeHandlerKind,
     FetchTier,
     ListEnded,
     ModelUnavailableReason,
@@ -342,6 +343,29 @@ class AriaRole(StrEnum):
     """ARIA `treegrid` role."""
     treeitem = "treeitem"
     """ARIA `treeitem` role."""
+
+
+class AriaSnapshot(BaseModel):
+    """
+    What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
+    accessibility tree text (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    snapshot: str
+    """The rendered accessibility snapshot text."""
+
+
+class AriaSnapshotMode(StrEnum):
+    """The mode of an accessibility snapshot (ADR 0091)."""
+
+    default = "default"
+    """
+    Playwright's plain accessibility tree text with no Element references,
+    for a program's own use and `toMatchAriaSnapshot`.
+    """
 
 
 class ArtifactKind(StrEnum):
@@ -1682,7 +1706,7 @@ class DownloadSaved(BaseModel):
 
 
 class EdgeRuntime(StrEnum):
-    """The edge runtime a program runs on (ADR 0049), told by its marker."""
+    """The edge or serverless runtime a program runs on (ADR 0049), told by its marker."""
 
     cloudflare_workers = "cloudflare_workers"
     """
@@ -1691,6 +1715,11 @@ class EdgeRuntime(StrEnum):
     """
     vercel_edge = "vercel_edge"
     """Vercel's edge runtime, which sets the `EdgeRuntime` global."""
+    vercel_functions = "vercel_functions"
+    """
+    Vercel Functions on the Node.js runtime, whose environment holds
+    `VERCEL`.
+    """
     deno_deploy = "deno_deploy"
     """Deno Deploy, whose environment holds `DENO_DEPLOYMENT_ID`."""
 
@@ -9918,7 +9947,13 @@ class EdgeHandlersUnsupportedDetails(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
+    handler_kind: EdgeHandlerKind
+    """
+    What kind of handler was refused (an open value type; Collie's values
+    are `plugin`, `model_provider` and `resolve_secret`).
+    """
     runtime: EdgeRuntime
     """The edge runtime the program runs on."""
 
@@ -11491,6 +11526,28 @@ class NotificationPayload(BaseModel):
     `notification.` and the Notification's event, such as
     `notification.run_failed`.
     """
+
+
+class PageAriaSnapshotParams(BaseModel):
+    """
+    What `page.aria_snapshot` takes: the page and optional snapshot options
+    (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    boxes: bool | None = None
+    """
+    When `true`, appends each element's viewport bounding box as
+    `[box=x,y,width,height]`; `false` when absent.
+    """
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Maximum depth of the snapshot tree; unlimited when absent."""
+    mode: AriaSnapshotMode | None = None
+    """The snapshot mode; `default` when absent."""
+    page_id: PageId
+    """The page."""
 
 
 class PageBodyParams(BaseModel):
@@ -15163,6 +15220,28 @@ class LocatorActionParams(BaseModel):
     )
     locator: Locator
     """The locator."""
+
+
+class LocatorAriaSnapshotParams(BaseModel):
+    """
+    What `locator.aria_snapshot` takes: the locator and optional snapshot
+    options (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    boxes: bool | None = None
+    """
+    When `true`, appends each element's viewport bounding box as
+    `[box=x,y,width,height]`; `false` when absent.
+    """
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Maximum depth of the snapshot tree; unlimited when absent."""
+    locator: Locator
+    """The locator whose matched element roots the snapshot subtree."""
+    mode: AriaSnapshotMode | None = None
+    """The snapshot mode; `default` when absent."""
 
 
 class LocatorEvaluateAllParams(BaseModel):

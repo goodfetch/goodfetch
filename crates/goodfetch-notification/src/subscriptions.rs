@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 use data_encoding::BASE64;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_state::RunState;
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{RunEndCheck, RunEndHandler, RunEndObserver, RunEndedContext};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::webhook_signing::{Signer, SigningKey};
@@ -133,6 +134,7 @@ impl SubscriptionStore {
         &self,
         message: &Message,
         run_state: &RunState,
+        trace: Option<&RunTrace>,
         endpoint: &NotificationEndpoint,
         rate_limit: &Arc<RateLimit>,
         clock: &goodfetch_engine::clock::Clock,
@@ -147,7 +149,8 @@ impl SubscriptionStore {
             return Ok(Vec::new());
         }
         let ledger = Ledger::new(run_state.clone());
-        let driver = Driver::new(ledger, Arc::clone(rate_limit), *clock);
+        let driver =
+            Driver::new(ledger, Arc::clone(rate_limit), *clock).with_trace_opt(trace.cloned());
         let mut outcomes = Vec::with_capacity(subscriptions.len());
         for sub in subscriptions {
             let Ok(channel) = Webhook::new(
@@ -291,6 +294,33 @@ async fn resolve_run_end_settings(context: &RunEndedContext<'_>) -> Option<Resol
     }
 }
 
+async fn deliver_configured_channels(
+    matching_channels: &[(String, goodfetch_protocol::notifications::ChannelSettings)],
+    event: NotificationEvent,
+    context: &RunEndedContext<'_>,
+    inputs: &BuildInputs<'_>,
+    driver: &Driver,
+    message: &Message,
+) {
+    for (name, cfg) in matching_channels {
+        if !cfg.receives_for(event, context.product) {
+            continue;
+        }
+        let BuildOutcome::Built(channel) = build_channel(name, cfg, inputs).await else {
+            continue;
+        };
+        if let Err(error) = channel.deliver_now(driver, message).await {
+            tracing::warn!(
+                %error,
+                channel = %name,
+                run_id = %context.report.run_id,
+                event = event.as_str(),
+                "failed to record notification delivery for run end"
+            );
+        }
+    }
+}
+
 impl RunEndHandler for SubscriptionRunEndObserver {
     fn has_work<'a>(
         &'a self,
@@ -356,7 +386,8 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                 Ledger::new(context.state.clone()),
                 Arc::clone(rate_limit),
                 clock,
-            );
+            )
+            .with_trace(context.trace.clone());
             let needs_process_plugin = matching_channels
                 .iter()
                 .any(|(_, cfg)| matches!(cfg.target(), Some(ChannelTarget::Other(_))));
@@ -379,7 +410,14 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                 if has_subscriptions
                     && let Err(error) = self
                         .store
-                        .deliver(&message, context.state, &endpoint, rate_limit, &clock)
+                        .deliver(
+                            &message,
+                            context.state,
+                            Some(context.trace),
+                            &endpoint,
+                            rate_limit,
+                            &clock,
+                        )
                         .await
                 {
                     tracing::warn!(
@@ -389,24 +427,15 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                         "failed to record subscription notification delivery for run end"
                     );
                 }
-                for (name, cfg) in &matching_channels {
-                    if !cfg.receives_for(event, context.product) {
-                        continue;
-                    }
-                    let BuildOutcome::Built(channel) = build_channel(name, cfg, &inputs).await
-                    else {
-                        continue;
-                    };
-                    if let Err(error) = channel.deliver_now(&driver, &message).await {
-                        tracing::warn!(
-                            %error,
-                            channel = %name,
-                            run_id = %report.run_id,
-                            event = event.as_str(),
-                            "failed to record notification delivery for run end"
-                        );
-                    }
-                }
+                deliver_configured_channels(
+                    &matching_channels,
+                    event,
+                    context,
+                    &inputs,
+                    &driver,
+                    &message,
+                )
+                .await;
             }
             if let Some((plugin_owner, _)) = plugin_scope {
                 plugin_owner.stop().await;

@@ -57,6 +57,7 @@ const DOCS_SITE_AXE_GREP = /every page of next passes axe/;
 const docsSiteProjects = (browserNames: readonly ("chromium" | "firefox" | "webkit")[]) =>
   browserNames.map((browserName) => ({
     name: browserName === "chromium" ? "docs-site" : `docs-site-${browserName}`,
+    testDir: "website/tests",
     testMatch: docsSiteTests,
     testIgnore:
       browserName === "chromium"
@@ -113,11 +114,13 @@ const liveProjects: ServedProject[] =
     ? [
         {
           name: "docs-external-links",
+          testDir: "website/tests",
           testMatch: new RegExp(`^${root}/website/tests/live/external-links\\.live\\.ts$`),
           dependencies: docsSitePrebuilt ? [] : ["docs-site-build"],
         },
         {
           name: "docs-deploy-smoke",
+          testDir: "website/tests",
           testMatch: new RegExp(`^${root}/website/tests/live/deploy-smoke\\.live\\.ts$`),
         },
       ]
@@ -147,7 +150,9 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   use: { trace: "retain-on-failure" },
   projects: [
     { name: "default", testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests] },
-    ...(docsSitePrebuilt ? [] : [{ name: "docs-site-build", testMatch: docsSiteBuild }]),
+    ...(docsSitePrebuilt
+      ? []
+      : [{ name: "docs-site-build", testDir: "website/tests", testMatch: docsSiteBuild }]),
     ...docsSiteProjects(["chromium"]),
     ...releaseProjects,
     ...liveProjects,

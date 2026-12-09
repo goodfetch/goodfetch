@@ -21,13 +21,13 @@
 //! kind: C3's units. The actions on a page come after its reads, so no
 //! gesture falls in a read's window.
 //!
-//! C2's reads are locator waits the browser answers as ready at once and
-//! isolated-world `page.evaluate` calls running in the page-functions world
-//! kept per frame and document with its walker installed once per context
-//! (C2-4), done once the Session's work after each navigation ended: the
-//! rows of [`READ_ROWS`] are what those reads counted, never the reads a
-//! navigation judges its document with, which are C4's outcome. After them the
-//! program reads each document's formats once, a serialization of the page
+//! C2's reads are locator waits the browser answers as ready at once,
+//! default-mode `page.aria_snapshot` reads (#2464), and isolated-world
+//! `page.evaluate` calls running in the page-functions world kept per frame and
+//! document with its walker installed once per context (C2-4), done once the
+//! Session's work after each navigation ended: the rows of [`READ_ROWS`] are
+//! what those reads counted, never the reads a navigation judges its document
+//! with, which are C4's outcome. After them the program reads each document's formats once, a serialization of the page
 //! (`DOM.getDocument`, `DOM.getOuterHTML`), its own outcome: the browser counts
 //! each `DOM.getOuterHTML` and the commands sent meanwhile, and
 //! [`SERIALIZATION_ROWS`] are what that read counted. Then it reads the
@@ -333,12 +333,13 @@ const READ_FIELDS: &str = include_str!("../src/fields/read.js");
 /// The rows C3's actions count, read over the actions alone: each of the
 /// program's reads is a wait, whose checks count on these rows too, and are
 /// C2's outcome, not an action's.
-const ACTION_ROWS: [Row; 7] = [
+const ACTION_ROWS: [Row; 8] = [
     Row::ActionScriptSends,
     Row::ActionCheckCommands,
     Row::ActionClickCommands,
     Row::ActionFillCommands,
     Row::ActionPressCommands,
+    Row::ActionScrollCollectCommands,
     Row::ActionHumanInputCommands,
     Row::ActionOwnerRoundTrips,
 ];
@@ -401,10 +402,11 @@ const SET_VALUE_MARKER: &str = "function setValue(";
 const FIELD: &str = "#field";
 
 /// Each guarded action of the program on each page, by its kind: C3's.
-const ACTIONS: [(&str, &str); 3] = [
+const ACTIONS: [(&str, &str); 4] = [
     ("click", "locator.click"),
     ("fill", "locator.fill"),
     ("press", "locator.press"),
+    ("scroll_collect", "locator.scroll_collect"),
 ];
 
 /// How many fills the program sends at once on each page: two, which the
@@ -634,6 +636,7 @@ pub(crate) struct Page {
     worlds: BTreeMap<u64, (String, String)>,
     walkers: BTreeMap<String, (String, String, u64)>,
     guards: BTreeMap<String, (String, String, u64)>,
+    scroll_collect_steps: u64,
 }
 
 impl Page {
@@ -652,6 +655,7 @@ impl Page {
         self.next_loader += 1;
         url.clone_into(&mut self.url);
         self.loader = format!("loader-{}", self.next_loader);
+        self.scroll_collect_steps = 0;
         self.loader.clone()
     }
 
@@ -663,6 +667,7 @@ impl Page {
         self.worlds.clear();
         self.walkers.clear();
         self.guards.clear();
+        self.scroll_collect_steps = 0;
     }
 }
 
@@ -1666,6 +1671,7 @@ fn call_function_on(
                 let state = match argument["action"].as_str() {
                     Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
                     Some("fill" | "text") => json!({ "state": "focused" }),
+                    Some("scroll") => json!({ "state": "scrolled" }),
                     _ => json!({ "state": "ready" }),
                 };
                 return Ok((value(state), Vec::new()));
@@ -1679,6 +1685,36 @@ fn call_function_on(
             return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
         }
         gone_walker(page, object_id)?;
+        let function = params["functionDeclaration"].as_str().unwrap_or_default();
+        if function.contains("this.collect") {
+            page.scroll_collect_steps += 1;
+            let (rows, matched) = if page.scroll_collect_steps == 1 {
+                (json!([{ "key": "r-1", "value": 1 }]), 1)
+            } else {
+                (
+                    json!([
+                        { "key": "r-1", "value": 1 },
+                        { "key": "r-2", "value": 2 }
+                    ]),
+                    2,
+                )
+            };
+            return Ok((
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": {
+                            "value": {
+                                "rows": rows,
+                                "matched": matched,
+                                "declared": 2
+                            }
+                        }
+                    }
+                }),
+                Vec::new(),
+            ));
+        }
         return Ok((
             json!({ "result": { "type": "object", "value": { "value": "ok" } } }),
             Vec::new(),
@@ -1723,6 +1759,26 @@ fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
     Ok(())
 }
 
+/// Answers a `READ_FIELDS` call with one placeholder element per requested field.
+fn called_read_fields(argument: &Value, document: &str) -> Value {
+    let element = json!({ "tag": "p", "text": "read", "attributes": [] });
+    let found: Vec<Value> = argument["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|field| match field["kind"].as_str() {
+            Some("list") => json!([element]),
+            Some("rows") => {
+                let row = vec![element.clone(); field["fields"].as_array().map_or(0, Vec::len)];
+                json!([row])
+            }
+            _ => element.clone(),
+        })
+        .collect();
+    json!({ "baseUrl": document, "found": found })
+}
+
 /// What a function called in an isolated world of `document` answers, and
 /// the events it sends: a locator wait finds its state at once, the
 /// Page check's read finds each match, the Consent prompt runner's bundle
@@ -1733,26 +1789,23 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == READ_FIELDS {
-        let element = json!({ "tag": "p", "text": "read", "attributes": [] });
-        let found: Vec<Value> = argument["fields"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .map(|field| match field["kind"].as_str() {
-                Some("list") => json!([element]),
-                Some("rows") => {
-                    let row = vec![element.clone(); field["fields"].as_array().map_or(0, Vec::len)];
-                    json!([row])
-                }
-                _ => element.clone(),
-            })
-            .collect();
+    if function == goodfetch_page::aria_snapshot::PAGE_SCRIPT {
         return (
-            value(json!({ "baseUrl": document, "found": found })),
+            value(json!({
+                "status": "ok",
+                "tree": {
+                    "r": "fragment",
+                    "c": [{
+                        "r": "main",
+                        "c": [{ "r": "heading", "n": document, "l": 1 }],
+                    }],
+                },
+            })),
             Vec::new(),
         );
+    }
+    if function == READ_FIELDS {
+        return (value(called_read_fields(argument, document)), Vec::new());
     }
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
@@ -2207,7 +2260,8 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
     }
     if method == "Runtime.callFunctionOn" {
         let function = params["functionDeclaration"].as_str().unwrap_or_default();
-        if function.contains("async function walk(") {
+        if function.contains("async function walk(") || function.contains("function collect(read)")
+        {
             reading.walker_source_sends.fetch_add(1, Ordering::Relaxed);
         }
         if function.contains(CHECK_MARKER)
@@ -3317,9 +3371,9 @@ async fn warmup_worlds(
 
 /// Reads `page_id`'s document, its formats and its fields, adding what each
 /// counted to `during_reads` and, by the number of fields, to `by_fields`,
-/// then, on each page but the Consent prompt's, clicks, fills and presses,
-/// adding each to `attempts`: the prompt's page is C4's, and its runner's work
-/// no action's.
+/// then, on each page but the Consent prompt's, clicks, fills, presses and
+/// scroll-collects, adding each to `attempts`: the prompt's page is C4's, and
+/// its runner's work no action's.
 async fn on_page(
     client: &mut Client,
     (page_id, url): (&Value, &str),
@@ -3349,6 +3403,16 @@ async fn on_page(
     for _ in 0..READS {
         evaluate_isolated(client, page_id).await;
     }
+    let aria = client
+        .call("page.aria_snapshot", &json!({ "page_id": page_id }))
+        .await;
+    let aria_text = aria["snapshot"]
+        .as_str()
+        .expect("page.aria_snapshot answers with a snapshot string");
+    assert!(
+        !aria_text.is_empty() && !aria_text.contains("[ref="),
+        "default-mode page.aria_snapshot must return plain text without refs: {aria_text:?}"
+    );
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
     let read_rows = READ_ROWS.into_iter().zip(before);
@@ -3398,10 +3462,27 @@ async fn on_page(
     if url == CONSENT_PAGE {
         return;
     }
+    run_actions(client, &locator, attempts).await;
+}
+
+/// Runs each guarded action of [`ACTIONS`] on `locator`, recording each
+/// attempt in `attempts`.
+async fn run_actions(
+    client: &mut Client,
+    locator: &Value,
+    attempts: &mut BTreeMap<&'static str, u64>,
+) {
     for (kind, operation) in ACTIONS {
         let params = match kind {
             "fill" => json!({ "locator": locator, "value": "typed" }),
             "press" => json!({ "locator": locator, "key": "Enter" }),
+            "scroll_collect" => json!({
+                "locator": locator,
+                "function": "(row) => ({ key: row.id, value: row.id })",
+                "max_rows": 2,
+                "idle_steps": 1,
+                "step_wait": 1,
+            }),
             _ => json!({ "locator": locator }),
         };
         // The fills go two at once, so the page's Gesture order takes the
@@ -3417,6 +3498,13 @@ async fn on_page(
                 message.get("result").is_some(),
                 "`{operation}` failed: {message}"
             );
+            if kind == "scroll_collect" {
+                assert_eq!(
+                    message["result"],
+                    json!({ "rows": [1, 2], "ended": "max_rows", "declared": 2 }),
+                    "`locator.scroll_collect` returned unexpected rows: {message}"
+                );
+            }
             *attempts.entry(kind).or_insert(0) += 1;
         }
     }

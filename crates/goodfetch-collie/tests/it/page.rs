@@ -738,6 +738,77 @@ fn the_browser_runs_over_a_pipe_never_enables_runtime_and_hides_the_guards_world
     );
 }
 
+/// Mandatory positive control for the CDP probe (#4605): when `Runtime.enable`
+/// is explicitly sent over CDP to real pinned Chromium, `/cdp-probe` must
+/// report `runtime_enable` so V8 patches cannot silently neutralize the probe.
+#[cfg(unix)]
+#[test]
+fn the_cdp_probe_reports_runtime_enable_when_runtime_domain_is_enabled() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut settings = Map::new();
+    settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "probe-pos",
+        &settings,
+        |_| {},
+    );
+
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "probe-pos" })));
+    let session = engine.ask(
+        3,
+        "page.new_cdp_session",
+        &json!({ "page_id": page.page_id }),
+    );
+    let cdp_session_id = session["result"]["cdp_session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected cdp_session_id: {session}"))
+        .to_owned();
+    let enabled = engine.ask(
+        4,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_session_id,
+            "method": "Runtime.enable",
+            "params": {},
+        }),
+    );
+    assert!(
+        enabled.get("result").is_some(),
+        "Runtime.enable failed: {enabled}"
+    );
+    let went = engine.ask(
+        5,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": proving_ground.url("access.test", "/cdp-probe") }),
+    );
+    let _ = probe_reports(&proving_ground);
+    let _ = engine.ask(
+        6,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_session_id }),
+    );
+    let _ = engine.ask(7, "run.finish", &json!({ "run_id": "probe-pos" }));
+    let _ = engine.finish();
+    let methods = traced_methods(&env, "probe-pos");
+    let reports = probe_reports(&proving_ground);
+
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    assert!(methods.contains("Runtime.enable"), "{methods:?}");
+    assert!(
+        reports.contains(&("ran".to_owned(), "content".to_owned())),
+        "{reports:?}"
+    );
+    assert!(
+        reports.contains(&("cdp".to_owned(), "runtime_enable".to_owned())),
+        "expected runtime_enable report when Runtime.enable was sent; got {reports:?}"
+    );
+}
+
 /// A launched browser holds a shared lock on its build until it exits, so
 /// the Browser cache's clean-up refuses to delete it meanwhile (ADR 0098).
 /// Covers: story:5-61

@@ -882,6 +882,30 @@
         }
       ]
     },
+    "AriaSnapshot": {
+      "description": "What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered\naccessibility tree text (ADR 0091).",
+      "properties": {
+        "snapshot": {
+          "arrived_in": "0.1",
+          "description": "The rendered accessibility snapshot text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "AriaSnapshotMode": {
+      "description": "The mode of an accessibility snapshot (ADR 0091).",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "Playwright's plain accessibility tree text with no Element references,\nfor a program's own use and `toMatchAriaSnapshot`.",
+          "type": "string"
+        }
+      ]
+    },
     "ArtifactDownloadFailedDetails": {
       "description": "What `artifact_download_failed` details.",
       "oneOf": [
@@ -8866,12 +8890,38 @@
       ],
       "type": "object"
     },
+    "EdgeHandlerKind": {
+      "description": "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+      "oneOf": [
+        {
+          "const": "plugin",
+          "description": "A Plugin kind's SDK handler map on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "model_provider",
+          "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "resolve_secret",
+          "description": "A `resolveSecret` callback on `connect()`.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
     "EdgeHandlersUnsupportedDetails": {
       "description": "What `edge_handlers_unsupported` details.",
       "properties": {
+        "handler_kind": {
+          "$ref": "#/$defs/EdgeHandlerKind",
+          "arrived_in": "0.1",
+          "description": "What kind of handler was refused (an open value type; Collie's values\nare `plugin`, `model_provider` and `resolve_secret`)."
+        },
         "operation": {
           "arrived_in": "0.1",
-          "description": "The call that asked for the handlers, by its catalog name, such as\n`crawl.start`.",
+          "description": "The registering call that asked for the handlers, by its catalog name,\nsuch as `connect` or `crawl.start`.",
           "type": "string"
         },
         "runtime": {
@@ -8881,13 +8931,14 @@
         }
       },
       "required": [
+        "handler_kind",
         "runtime",
         "operation"
       ],
       "type": "object"
     },
     "EdgeRuntime": {
-      "description": "The edge runtime a program runs on (ADR 0049), told by its marker.",
+      "description": "The edge or serverless runtime a program runs on (ADR 0049), told by its marker.",
       "oneOf": [
         {
           "const": "cloudflare_workers",
@@ -8897,6 +8948,11 @@
         {
           "const": "vercel_edge",
           "description": "Vercel's edge runtime, which sets the `EdgeRuntime` global.",
+          "type": "string"
+        },
+        {
+          "const": "vercel_functions",
+          "description": "Vercel Functions on the Node.js runtime, whose environment holds\n`VERCEL`.",
           "type": "string"
         },
         {
@@ -14869,6 +14925,55 @@
       ],
       "type": "object"
     },
+    "LocatorAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `locator.aria_snapshot` takes: the locator and optional snapshot\noptions (ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator whose matched element roots the snapshot subtree."
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        }
+      },
+      "required": [
+        "locator"
+      ],
+      "type": "object"
+    },
     "LocatorBool": {
       "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
       "properties": {
@@ -18425,6 +18530,55 @@
           "type": "string"
         }
       ]
+    },
+    "PageAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
     },
     "PageAttempt": {
       "additionalProperties": false,
@@ -36472,7 +36626,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
+        "description": "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
         "details": {
           "$ref": "#/$defs/EdgeHandlersUnsupportedDetails"
         },
@@ -41355,6 +41509,25 @@
       {
         "arrived_in": "0.1",
         "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+        "events": [],
+        "kind": "round_trip",
+        "name": "locator.aria_snapshot",
+        "params": {
+          "$ref": "#/$defs/LocatorAriaSnapshotParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/AriaSnapshot"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
         "class": "effect",
         "deprecated": null,
         "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
@@ -42024,6 +42197,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/InitScriptEnded"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+        "events": [],
+        "kind": "round_trip",
+        "name": "page.aria_snapshot",
+        "params": {
+          "$ref": "#/$defs/PageAriaSnapshotParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/AriaSnapshot"
         },
         "stability": "experimental"
       },
@@ -59603,6 +59795,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+        "name": "model_provider",
+        "product": "collie",
+        "type": "edge_handler_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "Model tokens a run used, input and output (ADR 0101).",
         "name": "model_tokens",
         "product": "collie",
@@ -59698,6 +59897,13 @@
         "name": "personal_data_notice",
         "product": "collie",
         "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Plugin kind's SDK handler map on `connect()`.",
+        "name": "plugin",
+        "product": "collie",
+        "type": "edge_handler_kind"
       },
       {
         "arrived_in": "0.1",
@@ -59922,6 +60128,13 @@
         "name": "requests",
         "product": "collie",
         "type": "usage_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A `resolveSecret` callback on `connect()`.",
+        "name": "resolve_secret",
+        "product": "collie",
+        "type": "edge_handler_kind"
       },
       {
         "arrived_in": "0.1",

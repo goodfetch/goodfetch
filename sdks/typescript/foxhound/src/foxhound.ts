@@ -423,11 +423,16 @@ export class Foxhound implements Connection {
     options.signal?.throwIfAborted();
     const crawl = target instanceof Crawl ? target : undefined;
     if (crawl !== undefined) {
-      refuseHandlersOnEdge({
-        operation: "crawl.start",
-        names: foxhound.operationNames,
-        handlers: "the crawl's handlers",
-      });
+      const runtime = this.#connection.edgeRuntime();
+      if (runtime !== undefined) {
+        refuseHandlersOnEdge({
+          operation: "crawl.start",
+          names: foxhound.operationNames,
+          handlerKind: "crawl_handler",
+          handlers: "the crawl's handlers",
+          runtime,
+        });
+      }
     }
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {

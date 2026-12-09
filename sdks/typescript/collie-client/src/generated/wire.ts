@@ -73,6 +73,7 @@ export type CollieWireType =
   | "DownloadProgress"
   | "DownloadSaveAsParams"
   | "DragToParams"
+  | "EdgeHandlersUnsupportedDetails"
   | "EffectAttempt"
   | "EffectCloseParams"
   | "EffectClosed"
@@ -140,6 +141,7 @@ export type CollieWireType =
   | "ListField"
   | "Locator"
   | "LocatorActionParams"
+  | "LocatorAriaSnapshotParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
@@ -180,6 +182,7 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "PageAriaSnapshotParams"
   | "PageAttempt"
   | "PageBodyParams"
   | "PageCloseParams"
@@ -433,6 +436,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
     "DragToParams": f(["locator", t("Locator")], ["target", t("Locator")]),
+    "EdgeHandlersUnsupportedDetails": f("handler_kind"),
     "EffectAttempt": f("crawl_request_id", "lease_epoch"),
     "EffectCloseParams": f("run_id"),
     "EffectClosed": f(["effect", t("UncertainEffect")], ["performed_at", "time"]),
@@ -500,6 +504,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ListField": f(["list", t("ValueField")]),
     "Locator": f(["by", t("LocatorBy")], "page_id", ["steps", i(t("LocatorStep"))]),
     "LocatorActionParams": f(["locator", t("Locator")]),
+    "LocatorAriaSnapshotParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
@@ -540,6 +545,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": f("event_id", "exception_message", "exception_stack", "exception_type"),
     "NotificationPayload": f(["data", t("NotificationData")], ["timestamp", "time"]),
     "NotificationSendParams": f("event_id"),
+    "PageAriaSnapshotParams": f("page_id"),
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
     "PageCloseParams": f("page_id", "run_before_unload"),
@@ -750,6 +756,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "key_value_store.keys": t("KeyValueStoreKeysParams"),
     "key_value_store.set": t("KeyValueStoreSetParams"),
     "key_value_store.set_bytes": t("KeyValueStoreSetBytesParams"),
+    "locator.aria_snapshot": t("LocatorAriaSnapshotParams"),
     "locator.blur": t("LocatorActionParams"),
     "locator.check": t("ForceLocatorParams"),
     "locator.clear": t("ForceLocatorParams"),
@@ -777,6 +784,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.wait_for_count": t("WaitForCountParams"),
     "locator.wait_for_function": t("LocatorWaitForFunctionParams"),
     "page.add_init_script": t("AddInitScriptParams"),
+    "page.aria_snapshot": t("PageAriaSnapshotParams"),
     "page.body": t("PageBodyParams"),
     "page.close": t("PageCloseParams"),
     "page.content": t("PageContentParams"),

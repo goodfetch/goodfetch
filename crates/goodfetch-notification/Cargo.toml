@@ -30,6 +30,7 @@ goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+goodfetch-counted-work.workspace = true
 goodfetch-runtime.workspace = true
 goodfetch-test-support.workspace = true
 httpmock.workspace = true

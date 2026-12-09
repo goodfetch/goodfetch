@@ -11,6 +11,8 @@
 #[path = "../../benches/session.rs"]
 pub(crate) mod session;
 
+mod payment_and_challenge;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -178,15 +180,16 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
 }
 
 /// On each of the three documents with actions, a click, two fills sent at
-/// once and a press each wait for one check, which sends one command on the
-/// document's kept guard bundle handle (`objectId`) and sends no script
-/// source (`C3.script_sends == 0`, #1893). The guard bundle is evaluated
-/// once per document (four times across the four non-blocked documents), and
-/// neither `check.js`, `disarm.js`, nor `set_value.js` is sent again. Each
-/// kind's commands: the click checks, moves, presses and releases the pointer
-/// and disarms; each fill checks and inserts its text, the second in its turn
-/// after the first, which costs it no command more; the press checks, sends
-/// its key down and up, and waits for the renderer.
+/// once, a press and a scroll collection each wait for one check, which sends
+/// one command on the document's kept guard bundle handle (`objectId`) and
+/// sends no script source (`C3.script_sends == 0`, #1893). The guard bundle is
+/// evaluated once per document (four times across the four non-blocked
+/// documents), and neither `check.js`, `disarm.js`, nor `set_value.js` is sent
+/// again. Each kind's commands: the click checks, moves, presses and releases
+/// the pointer and disarms; each fill checks and inserts its text, the second
+/// in its turn after the first, which costs it no command more; the press
+/// checks, sends its key down and up, and waits for the renderer; each scroll
+/// collection's scroll checks and scrolls the last match in one command (#807).
 #[test]
 fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     let counted = run(None);
@@ -194,9 +197,14 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
 
     assert_eq!(
         counted.attempts,
-        BTreeMap::from([("click", 3), ("fill", 6), ("press", 3)])
+        BTreeMap::from([
+            ("click", 3),
+            ("fill", 6),
+            ("press", 3),
+            ("scroll_collect", 3)
+        ])
     );
-    assert_eq!(checks, 12);
+    assert_eq!(checks, 15);
     assert_eq!(counted.count(Row::ActionScriptSends), 0);
     assert_eq!(counted.count(Row::ActionCheckCommands), checks);
     assert_eq!(counted.guard_installs, counted.documents);
@@ -206,12 +214,13 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
             Row::ActionClickCommands,
             Row::ActionFillCommands,
             Row::ActionPressCommands,
+            Row::ActionScrollCollectCommands,
         ]
         .map(|row| counted.count(row)),
-        [15, 12, 12]
+        [15, 12, 12, 3]
     );
     // Each attempt asks its Page's owner for its turn, once.
-    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 12);
+    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 15);
 }
 
 /// A page with no `page.on` listener formats no page event even when every
@@ -315,17 +324,18 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame (locator wait or isolated-world page function)
-/// sends one command in the kept isolated world of that frame's document,
-/// making no world once the document's world was made, once its Page's owner
-/// answered its one ask (ADR 0146): every command sent while the program read
-/// is a read's, and four reads (two locator waits and two isolated evaluates)
-/// ran in each of the four non-blocked documents.
+/// Each engine read in a frame (locator wait, default-mode `page.aria_snapshot`,
+/// or isolated-world page function) sends one command in the kept isolated world
+/// of that frame's document, making no world once the document's world was made,
+/// once its Page's owner answered its one ask (ADR 0146): every command sent
+/// while the program read is a read's, and five reads (two locator waits, one
+/// default-mode `page.aria_snapshot`, and two isolated evaluates) ran in each of
+/// the four non-blocked documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (16, 4));
+    assert_eq!((counted.reads, counted.documents), (20, 4));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]
@@ -333,17 +343,17 @@ fn each_read_counts_its_commands_its_world_and_its_ask() {
     assert_eq!(counted.read_commands, counted.count(Row::PageReadCommands));
 }
 
-/// Isolated-world `page.evaluate` calls run in the page-functions world kept
-/// per frame and document (`Page.createIsolatedWorld` once per document,
-/// never per call) and install the result walker once per context, calling it
-/// by remote-object handle on every evaluation without resending `walk.js`
-/// (ADR 0140's C2, case C2-4, #3238).
+/// Isolated-world `page.evaluate` and `locator.scroll_collect` calls run in the
+/// page-functions world kept per frame and document (`Page.createIsolatedWorld`
+/// once per document, never per call) and install the result walker once per
+/// context, calling it by remote-object handle on every evaluation without
+/// resending `walk.js` or `collect.js` (ADR 0140's C2, case C2-4, #3238, #807).
 #[test]
 fn isolated_evaluate_creates_one_world_and_installs_walker_once_per_document() {
     let counted = run(None);
 
     assert_eq!(counted.documents, 4);
-    assert_eq!(counted.isolated_evaluates, 12);
+    assert_eq!(counted.isolated_evaluates, 18);
     assert_eq!(counted.isolated_world_creations, counted.documents);
     assert_eq!(counted.walker_installs, counted.documents);
     assert_eq!(counted.walker_source_sends, counted.walker_installs);
@@ -433,6 +443,7 @@ fn a_planted_unit_adds_one_a_read(#[case] row: Row, #[case] per_read: u64) {
 #[case::click_commands(Row::ActionClickCommands)]
 #[case::fill_commands(Row::ActionFillCommands)]
 #[case::press_commands(Row::ActionPressCommands)]
+#[case::scroll_collect_commands(Row::ActionScrollCollectCommands)]
 #[case::owner_round_trips(Row::ActionOwnerRoundTrips)]
 fn a_planted_unit_adds_one_a_command_to_an_actions_row(#[case] row: Row) {
     let unplanted = run(None);

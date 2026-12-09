@@ -1233,7 +1233,8 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C3.commands.click", 6),
         ("C3.commands.fill", 2),
         ("C3.commands.press", 4),
-        ("C3.owner_round_trips", 3),
+        ("C3.commands.scroll_collect", 1),
+        ("C3.owner_round_trips", 4),
         ("C4.detection_reads", 12),
         ("C4.compilations", 0),
         ("C4.script_compilations", 0),
@@ -1250,7 +1251,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"attempts\":3,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1,\"attempts\":4,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 
@@ -1617,7 +1618,7 @@ fn c3_rows() -> String {
             "C3.commands",
             "B2",
             None,
-            "{ by_kind = { click = 6, fill = 2, press = 4 } }",
+            "{ by_kind = { click = 6, fill = 2, press = 4, scroll_collect = 1 } }",
         ),
         ("C3.owner_round_trips", "B2", Some("1"), "1"),
     ])
@@ -1630,7 +1631,7 @@ fn c3_benchmark(workspace: &Workspace, click: u64) -> String {
         workspace,
         "B2.sh",
         &format!(
-            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4}}}}'\n"
+            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4,\"C3.commands.scroll_collect\":1}}}}'\n"
         ),
     );
     format!("B2={}", path.display())

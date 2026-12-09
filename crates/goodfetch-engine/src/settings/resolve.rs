@@ -71,7 +71,7 @@ pub struct Policy {
 
 /// Whether a setting of `kind` accepts an Operator policy cap (a count or a
 /// duration).
-const fn is_cappable(kind: &ValueKind) -> bool {
+const fn can_cap(kind: &ValueKind) -> bool {
     matches!(
         kind,
         ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::Duration
@@ -88,7 +88,7 @@ impl Policy {
     pub fn check_caps(&self) -> Result<(), SettingsError> {
         for name in self.cap.keys() {
             let capped = keys::find(name).map(|key| key.setting.kind);
-            if !capped.as_ref().is_some_and(is_cappable) {
+            if !capped.as_ref().is_some_and(can_cap) {
                 return Err(SettingsError::Invalid {
                     key: (*name).to_owned(),
                     layer: Some(SettingsLayer::OperatorPolicy),
@@ -396,7 +396,7 @@ impl Resolved {
             let Some(key) = keys::find(name) else {
                 continue;
             };
-            if !is_cappable(&key.setting.kind) {
+            if !can_cap(&key.setting.kind) {
                 continue;
             }
             let Some(bound) = incoming.value.as_u64() else {

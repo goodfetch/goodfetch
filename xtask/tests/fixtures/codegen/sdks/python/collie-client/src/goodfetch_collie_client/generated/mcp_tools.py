@@ -1003,7 +1003,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
         idempotent=False,
         open_world=False,
         cancellable=False,
-        input_schema={"additionalProperties": False, "properties": {"kind": {"anyOf": [{"enum": ["hook", "browser", "extract", "model", "decision", "secret", "challenge", "proxy", "search", "code", "notification"], "type": "string"}, {"type": "null"}], "description": "Optional filter restricting results to Plugins implementing this kind."}, "query": {"description": "Optional case-insensitive text query matching a Plugin's name, kinds\nor signer identity; omitted lists every Plugin in the index.", "type": ["string", "null"]}}, "type": "object"},
+        input_schema={"additionalProperties": False, "properties": {"kind": {"anyOf": [{"enum": ["hook", "browser", "extract", "model", "decision", "secret", "challenge", "proxy", "search", "code", "notification"], "pattern": "^[a-z][a-z0-9_]{0,62}$", "type": "string"}, {"type": "null"}], "description": "Optional filter restricting results to Plugins implementing this kind."}, "query": {"description": "Optional case-insensitive text query matching a Plugin's name, kinds\nor signer identity; omitted lists every Plugin in the index.", "type": ["string", "null"]}}, "type": "object"},
     ),
     "recipe_start": McpToolSpec(
         name="recipe_start",

@@ -115,7 +115,7 @@ for image in "${images[@]}"; do
 container=$1
 pid=$(nerdctl inspect --format '{{.State.Pid}}' "$container")
 state=
-if [[ -n "$pid" && "$pid" -gt 0 ]] &&
+if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
   timeout 120 bash -c 'until sudo test -S "/proc/$1/root/run/systemd/private"; do sudo test -d "/proc/$1" || exit 1; sleep 0.2; done' _ "$pid"; then
   nsenter_args=(--target "$pid" --mount --pid)
   if [[ "$(sudo readlink "/proc/$pid/ns/user")" != "$(readlink /proc/self/ns/user)" ]]; then

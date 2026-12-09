@@ -165,7 +165,7 @@ case $part in
     # Verify `service_manager::` tests left no `goodfetch-daemon-*` unit behind
     # in systemd's user manager (#1586).
     if ! ci/os-services.sh check-units; then
-      [[ $status -ne 0 ]] || status=1
+      status=1
     fi
     echo "$status" >"$out/status-$shard"
     exit "$status"

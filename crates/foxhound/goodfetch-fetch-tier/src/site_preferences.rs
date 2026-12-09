@@ -61,7 +61,7 @@ use url::Url;
 
 use crate::use_signals::{
     ParsedRsl, Purpose, SignalFiles, TdmRepOutcome, TdmReservation, UseSignals,
-    content_signals_refusing, tdmrep_location,
+    content_signals_refusing, rsl_location, tdmrep_location,
 };
 
 /// What a request is, as a site's preferences judge it.
@@ -311,6 +311,19 @@ const MAX_RECORDED_UNAVAILABLE: usize = 256;
 /// bounded).
 const MAX_ROBOTS_CONTENT_USAGE: usize = 64;
 
+/// Bounded LRU cache of already-read robots.txt copies whose applicable groups
+/// declare `Content-Usage:` rules, plus whether any entry has been evicted.
+#[derive(Default)]
+struct RobotsContentUsageCache {
+    /// Keyed by robots.txt location URL in LRU order (at most
+    /// [`MAX_ROBOTS_CONTENT_USAGE`] entries).
+    entries: VecDeque<(String, Arc<Fetched>)>,
+    /// Set once an origin with `Content-Usage:` rules is evicted from
+    /// `entries`, so [`SitePreferences::document_judged`] falls back to
+    /// [`RobotsTxtCopies`] on a cache miss instead of failing open.
+    evicted: bool,
+}
+
 /// Unmarks an origin's in-progress `unavailable` Provenance record if the
 /// [`SitePreferences::read_robots_txt`] future is dropped before
 /// `trace.provenance` finishes (STYLE.md / ADR 0148: uses `lock_on_drop` so
@@ -366,8 +379,9 @@ pub struct SitePreferences {
     /// `Content-Usage:` rules, keyed by robots.txt location URL in LRU order
     /// (bounded by [`MAX_ROBOTS_CONTENT_USAGE`]) so [`Self::document_judged`]
     /// combines them with HTTP `Content-Usage` without re-reading the
-    /// Politeness store (ADR 0140 `E6`).
-    robots_content_usage: crate::sync::Mutex<VecDeque<(String, Arc<Fetched>)>>,
+    /// Politeness store (ADR 0140 `E6`), falling back to [`RobotsTxtCopies`]
+    /// if an entry was evicted.
+    robots_content_usage: crate::sync::Mutex<RobotsContentUsageCache>,
 }
 
 impl SitePreferences {
@@ -389,7 +403,7 @@ impl SitePreferences {
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
             unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
-            robots_content_usage: crate::sync::Mutex::new(VecDeque::new()),
+            robots_content_usage: crate::sync::Mutex::new(RobotsContentUsageCache::default()),
         }
     }
 
@@ -590,49 +604,89 @@ impl SitePreferences {
     /// declares `Content-Usage:` rules, so [`Self::document_judged`] can combine
     /// them with HTTP `Content-Usage` without re-reading the Politeness store.
     fn remember_robots_content_usage(&self, reading: &Reading) {
-        let has_usage = match reading.copy() {
+        self.remember_robots_content_usage_copy(reading.location().as_str(), reading.shared_copy());
+    }
+
+    /// Updates the bounded LRU cache of robots.txt copies declaring
+    /// `Content-Usage:` rules for `location`.
+    fn remember_robots_content_usage_copy(&self, location: &str, copy: &Arc<Fetched>) {
+        let has_usage = match copy.as_ref() {
             Fetched::File(file) => applying_groups(file, self.operator.as_ref())
                 .into_iter()
                 .any(|group| !group.content_usage().is_empty()),
             _ => false,
         };
-        let location = reading.location().as_str();
-        let mut entries = self.robots_content_usage.lock();
+        let mut cache = self.robots_content_usage.lock();
         if has_usage {
-            if let Some(position) = entries.iter().position(|(stored, _)| stored == location) {
-                entries.remove(position);
-            } else if entries.len() == MAX_ROBOTS_CONTENT_USAGE {
-                entries.pop_front();
+            if let Some(position) = cache
+                .entries
+                .iter()
+                .position(|(stored, _)| stored == location)
+            {
+                cache.entries.remove(position);
+            } else if cache.entries.len() == MAX_ROBOTS_CONTENT_USAGE {
+                cache.entries.pop_front();
+                cache.evicted = true;
             }
-            entries.push_back((location.to_owned(), Arc::clone(reading.shared_copy())));
-        } else if !entries.is_empty() {
-            entries.retain(|(stored, _)| stored != location);
+            cache
+                .entries
+                .push_back((location.to_owned(), Arc::clone(copy)));
+        } else if !cache.entries.is_empty() {
+            cache.entries.retain(|(stored, _)| stored != location);
         }
     }
 
     /// Effective `robots.txt` `Content-Usage:` preferences for `url`, read
-    /// from the copy remembered during [`Self::judged`].
-    fn robots_content_usage_for(&self, url: &Url) -> Vec<(String, bool)> {
+    /// from the LRU cache remembered during [`Self::judged`] and falling back
+    /// to `robots_txt` (or `fetch` when no shared copies handle was passed) if
+    /// an earlier `Content-Usage:` entry was evicted, so LRU eviction never
+    /// fails open.
+    async fn robots_content_usage_for<F, Fut>(
+        &self,
+        url: &Url,
+        robots_txt: Option<&RobotsTxtCopies>,
+        fetch: &mut F,
+    ) -> Vec<(String, bool)>
+    where
+        F: FnMut(Url) -> Fut + Send,
+        Fut: Future<Output = Answer> + Send,
+    {
         let Some(location) = robots_txt::location(url) else {
             return Vec::new();
         };
-        let copy = {
-            let mut entries = self.robots_content_usage.lock();
-            if entries.is_empty() {
-                return Vec::new();
-            }
-            let Some(position) = entries
+        let cached = {
+            let mut cache = self.robots_content_usage.lock();
+            if let Some(position) = cache
+                .entries
                 .iter()
                 .position(|(stored, _)| stored == location.as_str())
-            else {
-                return Vec::new();
-            };
-            let entry = entries
-                .remove(position)
-                .expect("invariant: position came from entries");
-            let copy = Arc::clone(&entry.1);
-            entries.push_back(entry);
-            copy
+            {
+                let entry = cache
+                    .entries
+                    .remove(position)
+                    .expect("invariant: position came from entries");
+                let copy = Arc::clone(&entry.1);
+                cache.entries.push_back(entry);
+                Ok(copy)
+            } else {
+                Err(cache.evicted)
+            }
+        };
+        let copy = match cached {
+            Ok(copy) => copy,
+            Err(false) => return Vec::new(),
+            Err(true) => {
+                let recovered = match robots_txt {
+                    Some(copies) => {
+                        let at = location.clone();
+                        let fetching: Fetch<'_> = Box::pin(async move { fetch(at).await });
+                        copies.read().copy(&location, fetching).await
+                    }
+                    None => Arc::new(fetch(location.clone()).await.fetched()),
+                };
+                self.remember_robots_content_usage_copy(location.as_str(), &recovered);
+                recovered
+            }
         };
         let Fetched::File(file) = copy.as_ref() else {
             return Vec::new();
@@ -715,6 +769,7 @@ impl SitePreferences {
         &self,
         url: &str,
         signals: &UseSignals,
+        robots_txt: Option<&RobotsTxtCopies>,
         mut fetch: F,
     ) -> Result<(), NotAllowed>
     where
@@ -742,14 +797,17 @@ impl SitePreferences {
             }
             _ => TdmReservation::Unset,
         };
-        let robots_usage = parsed_url
-            .as_ref()
-            .map(|parsed| self.robots_content_usage_for(parsed))
-            .unwrap_or_default();
+        let robots_usage = match parsed_url.as_ref() {
+            Some(parsed) => {
+                self.robots_content_usage_for(parsed, robots_txt, &mut fetch)
+                    .await
+            }
+            None => Vec::new(),
+        };
         if let Some(signal) = signals.refusing_with(purpose, origin_tdm, &robots_usage) {
             return Err(refused(signal).into());
         }
-        let Some(license) = signals.license() else {
+        let Some(license) = signals.license().and_then(|url| rsl_location(&url)) else {
             return Ok(());
         };
         match self

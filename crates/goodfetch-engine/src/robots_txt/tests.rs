@@ -261,6 +261,26 @@ fn content_usage_lines_parse_group_and_path_rules_with_strict_rfc9651_keys() {
     r#"train-ai="y""#,
     &[][..],
 )]
+#[case::display_string_trailing_backslash_does_not_desync_lenient_parser(
+    r#"train-ai=n, Upper=1, ext=%"\", x=",train-ai=y,z=""#,
+    &[("train-ai", false)][..],
+)]
+#[case::display_string_trailing_backslash_does_not_swallow_following_opt_out(
+    r#"Upper=1, ext=%"\", train-ai=n"#,
+    &[("train-ai", false)][..],
+)]
+#[case::leading_htab_with_display_string_does_not_desync(
+    "\ttrain-ai=n, ext=%\"\\\", x=\",train-ai=y,z=\"",
+    &[("train-ai", false)][..],
+)]
+#[case::unclosed_non_base64_colon_does_not_steal_quoted_string_colon_to_invert(
+    r#"train-ai=n, bad=:x, note="https://a,train-ai=y,b""#,
+    &[("train-ai", false)][..],
+)]
+#[case::unclosed_non_base64_colon_does_not_drop_following_opt_out(
+    r#"bad=:x, train-ai=n, note="https://example.com""#,
+    &[("train-ai", false)][..],
+)]
 fn content_usage_dictionary_ignores_commas_and_semicolons_inside_structured_values(
     #[case] input: &str,
     #[case] expected: &[(&str, bool)],

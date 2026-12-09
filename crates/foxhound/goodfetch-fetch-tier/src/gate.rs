@@ -1210,9 +1210,12 @@ impl NavigationGate for Gate {
             };
             of_run
                 .site_preferences
-                .document_judged(response.url, &signals, |location| {
-                    self.0.site_file(location)
-                })
+                .document_judged(
+                    response.url,
+                    &signals,
+                    Some(&of_run.robots_txt),
+                    |location| self.0.site_file(location),
+                )
                 .await
                 .map_err(|not_allowed| {
                     if let Ok(url) = Url::parse(response.url) {

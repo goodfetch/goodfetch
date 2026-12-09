@@ -14,7 +14,7 @@ use url::Url;
 
 use super::{
     MAX_SIGNAL_FILES, Purpose, SignalFiles, SignalNames, TdmReservation, UseSignals,
-    content_signals_refusing, names_signals, tdmrep_location,
+    content_signals_refusing, names_signals, rsl_location, tdmrep_location,
 };
 use crate::headers::Headers;
 use crate::untouched::{UntouchedDemand, UntouchedReaders};
@@ -714,6 +714,28 @@ fn tdmrep_location_normalizes_http_origins_and_rejects_other_schemes(
     );
 }
 
+#[rstest]
+#[case::https_strips_userinfo_and_fragment_preserving_path_and_query(
+    "https://alice:secret@example.test:8443/licenses/rsl.xml?v=1#frag",
+    Some("https://example.test:8443/licenses/rsl.xml?v=1")
+)]
+#[case::http_strips_username_only_and_fragment(
+    "http://user@example.test/license.xml#section",
+    Some("http://example.test/license.xml")
+)]
+#[case::ftp_rejected("ftp://example.test/license.xml", None)]
+#[case::data_rejected("data:application/rsl+xml,<rsl/>", None)]
+#[case::file_rejected("file:///etc/hosts", None)]
+fn rsl_location_normalizes_http_urls_and_rejects_other_schemes(
+    #[case] input: &str,
+    #[case] expected: Option<&str>,
+) {
+    assert_eq!(
+        rsl_location(&url(input)).as_ref().map(Url::as_str),
+        expected
+    );
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test drives async SignalFiles fragment-stripping checks"
@@ -723,19 +745,35 @@ fn tdmrep_location_normalizes_http_origins_and_rejects_other_schemes(
     reason = "test uses AtomicUsize to count fetch invocations"
 )]
 #[tokio::test]
-async fn signal_files_strips_rsl_fragments_while_preserving_queries() {
+async fn signal_files_strips_rsl_fragments_and_userinfo_while_preserving_queries() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let files = SignalFiles::default();
     let rsl_body = license(r#"<prohibits type="usage">ai-train</prohibits>"#);
 
-    // `#fragment` variations on the same RSL URL (with or without query) share one cache entry,
-    // while distinct query strings stay separate.
+    // Non-HTTP(S) schemes are ignored without invoking `fetch`.
+    for non_http in [
+        "ftp://example.test/license.xml",
+        "file:///etc/hosts",
+        "data:application/rsl+xml,<rsl/>",
+    ] {
+        assert!(
+            files
+                .rsl(&url(non_http), async {
+                    panic!("non-HTTP RSL URL must never be fetched: {non_http}");
+                })
+                .await
+                .is_none()
+        );
+    }
+
+    // `#fragment` and userinfo variations on the same RSL URL (with or without query) share one
+    // cache entry, while distinct query strings stay separate.
     let frag_fetches = Arc::new(AtomicUsize::new(0));
     for candidate in [
-        "https://example.test/license.xml#first",
-        "https://example.test/license.xml#second",
+        "https://alice:secret@example.test/license.xml#first",
+        "https://bob:other@example.test/license.xml#second",
         "https://example.test/license.xml",
     ] {
         let fetched = files
@@ -755,7 +793,7 @@ async fn signal_files_strips_rsl_fragments_while_preserving_queries() {
 
     let query_fetches = Arc::new(AtomicUsize::new(0));
     for candidate in [
-        "https://example.test/license.xml?v=1#a",
+        "https://user:pw@example.test/license.xml?v=1#a",
         "https://example.test/license.xml?v=1#b",
         "https://example.test/license.xml?v=2#a",
     ] {

@@ -58,6 +58,21 @@ pub(crate) fn tdmrep_location(url: &Url) -> Option<Url> {
     Some(location)
 }
 
+/// The normalized HTTP(S) URL of an RSL license file: requires an `http:` or
+/// `https:` scheme and a host, preserves path and query, and strips userinfo
+/// and any `#fragment` so credentials are never forwarded and equivalent URLs
+/// share one cache entry.
+pub(crate) fn rsl_location(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    let mut location = url.clone();
+    location.set_fragment(None);
+    location.set_username("").ok()?;
+    location.set_password(None).ok()?;
+    Some(location)
+}
+
 /// The media type of an RSL license.
 const RSL_TYPE: &str = "application/rsl+xml";
 
@@ -680,9 +695,10 @@ impl SignalFiles {
         .clone()
     }
 
-    /// The parsed RSL license list at `url` (stripped of any `#fragment`):
+    /// The parsed RSL license list at `url` (normalized via [`rsl_location`]):
     /// kept, or fetched with `fetch` and parsed by the first reader, every
-    /// concurrent reader waiting for that fetch and parse.
+    /// concurrent reader waiting for that fetch and parse. Returns `None`
+    /// without invoking `fetch` for non-HTTP(S) URLs.
     ///
     /// # Cancel safety
     ///
@@ -694,8 +710,8 @@ impl SignalFiles {
     where
         F: Future<Output = Option<Vec<u8>>>,
     {
-        let key = &url[..Position::AfterQuery];
-        let cell = lru_cell(&self.rsl, key);
+        let location = rsl_location(url)?;
+        let cell = lru_cell(&self.rsl, location.as_str());
         cell.get_or_init(|| async { fetch.await.and_then(|body| parse_rsl_file(&body)) })
             .await
             .clone()

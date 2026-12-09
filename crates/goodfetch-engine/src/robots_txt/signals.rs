@@ -144,12 +144,15 @@ pub fn is_rfc9651_key(key: &str) -> bool {
 /// structured-value-aware fallback recovers valid lowercase entries without
 /// allowing embedded delimiters to inject preferences.
 pub fn parse_content_usage_dictionary(value: &str) -> Vec<(String, bool)> {
+    // Strip HTTP OWS (SP / HTAB, RFC 9110 §5.6.3) so `sfv::Parser` accepts
+    // valid RFC 9651 dictionaries padded with leading/trailing tabs.
+    let trimmed = value.trim_matches([' ', '\t']);
     if let Ok(preferences) =
-        sfv::Parser::new(value).parse_dictionary_with_visitor(ContentUsageVisitor::default())
+        sfv::Parser::new(trimmed).parse_dictionary_with_visitor(ContentUsageVisitor::default())
     {
         return preferences;
     }
-    parse_content_usage_dictionary_lenient(value)
+    parse_content_usage_dictionary_lenient(trimmed)
 }
 
 #[derive(Default)]
@@ -253,16 +256,24 @@ fn parse_content_usage_dictionary_lenient(mut rest: &str) -> Vec<(String, bool)>
 }
 
 /// Finds the first occurrence of `target` outside RFC 9651 quoted strings
-/// (honoring `\` escapes), parenthesized inner lists, and `:...:` byte
+/// (honoring `\` escapes), RFC 9651 §3.3.8 display strings (`%"..."`, where
+/// `\` is literal), parenthesized inner lists, and valid `:base64:` byte
 /// sequences.
 fn find_top_level_byte(value: &str, target: u8, value_start: bool) -> Option<usize> {
     let bytes = value.as_bytes();
     let mut in_string = false;
+    let mut in_display_string = false;
     let mut escaped = false;
     let mut in_byte_seq = false;
     let mut paren_depth: usize = 0;
 
     for (index, &byte) in bytes.iter().enumerate() {
+        if in_display_string {
+            if byte == b'"' {
+                in_display_string = false;
+            }
+            continue;
+        }
         if in_string {
             if escaped {
                 escaped = false;
@@ -280,10 +291,11 @@ fn find_top_level_byte(value: &str, target: u8, value_start: bool) -> Option<usi
             continue;
         }
         match byte {
+            b'"' if index > 0 && bytes[index - 1] == b'%' => in_display_string = true,
             b'"' => in_string = true,
             b':' if ((index == 0 && value_start)
                 || (index > 0 && matches!(bytes[index - 1], b'=' | b'(' | b' ' | b'\t')))
-                && bytes[index + 1..].contains(&b':') =>
+                && has_valid_byte_sequence_end(&bytes[index + 1..]) =>
             {
                 in_byte_seq = true;
             }
@@ -294,6 +306,17 @@ fn find_top_level_byte(value: &str, target: u8, value_start: bool) -> Option<usi
         }
     }
     None
+}
+
+/// Whether `rest` (the bytes strictly after an opening `:`) contains a closing
+/// `:` preceded exclusively by valid RFC 9651 §3.3.5 base64 octets.
+fn has_valid_byte_sequence_end(rest: &[u8]) -> bool {
+    let Some(end) = rest.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    rest[..end]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Parses one `Content-Usage:` line's `value` (`aipref-attach-05`): either a

@@ -151,7 +151,12 @@ impl On<'_> {
         self.hand_over
             .of_run
             .site_preferences
-            .document_judged(url, signals, |location| self.hand_over.site_file(location))
+            .document_judged(
+                url,
+                signals,
+                Some(&self.hand_over.of_run.robots_txt),
+                |location| self.hand_over.site_file(location),
+            )
             .await
             .err()
             .map(|not_allowed| match not_allowed {

@@ -406,6 +406,43 @@ const fn widens_concurrency(current: Option<u64>, next: Option<u64>) -> bool {
     }
 }
 
+/// Opens a lazy [`crate::politeness::RunPoliteness`] handle by value so
+/// [`Admission::apply_tightened_caps`] stays `Send` (holding no `&Admission`
+/// across `.await`) and cancel-safe (leaving `deferred_sharing` intact on drop).
+async fn open_lazy_sharing(
+    run_politeness: crate::politeness::RunPoliteness,
+    clock: Clock,
+    effective_settings: Resolved,
+) -> (
+    Politeness,
+    Option<OwnPoliteness>,
+    Option<crate::politeness::RunPoliteness>,
+    Holder,
+    Clock,
+) {
+    match run_politeness.open(&effective_settings).await {
+        Ok((politeness, holder)) => {
+            let own = run_politeness.held_by_admission().await;
+            (politeness, own, Some(run_politeness), holder, clock)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not open shared Politeness for tightened cap; falling back to local in-memory Politeness"
+            );
+            let (politeness, own) =
+                Politeness::own(&crate::politeness::PolitenessOptions::default());
+            let holder = Holder {
+                run_id: String::new(),
+                epoch: 0,
+                run_folder: std::path::PathBuf::new(),
+                delegates: false,
+            };
+            (politeness, Some(own), None, holder, clock)
+        }
+    }
+}
+
 /// The Politeness a Run shares, and the Permits its requests in flight
 /// hold.
 struct Shared {
@@ -741,39 +778,31 @@ impl Admission {
             }
             return;
         }
-        let Some(deferred) = self.deferred_sharing.take() else {
-            return;
+        let lazy = match self.deferred_sharing.as_ref() {
+            Some(DeferredSharing::Lazy { politeness, clock }) => {
+                Some((politeness.clone(), *clock, self.effective_settings.clone()))
+            }
+            _ => None,
         };
-        let (politeness, own, run_politeness, holder, clock) = match deferred {
-            DeferredSharing::Ready {
-                politeness,
-                own,
-                holder,
-                clock,
-            } => (politeness, own.map(|b| *b), None, holder, clock),
-            DeferredSharing::Lazy {
-                politeness: run_politeness,
-                clock,
-            } => match run_politeness.open(&self.effective_settings).await {
-                Ok((politeness, holder)) => {
-                    let own = run_politeness.held_by_admission().await;
-                    (politeness, own, Some(run_politeness), holder, clock)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "could not open shared Politeness for tightened cap; falling back to local in-memory Politeness"
-                    );
-                    let (politeness, own) =
-                        Politeness::own(&crate::politeness::PolitenessOptions::default());
-                    let holder = Holder {
-                        run_id: String::new(),
-                        epoch: 0,
-                        run_folder: std::path::PathBuf::new(),
-                        delegates: false,
-                    };
-                    (politeness, Some(own), None, holder, clock)
-                }
+        let opened = match lazy {
+            Some((run_politeness, clock, effective)) => {
+                Some(open_lazy_sharing(run_politeness, clock, effective).await)
+            }
+            None => None,
+        };
+        let (politeness, own, run_politeness, holder, clock) = match opened {
+            Some(opened) => {
+                self.deferred_sharing = None;
+                opened
+            }
+            None => match self.deferred_sharing.take() {
+                Some(DeferredSharing::Ready {
+                    politeness,
+                    own,
+                    holder,
+                    clock,
+                }) => (politeness, own.map(|b| *b), None, holder, clock),
+                _ => return,
             },
         };
         let wakes = Some(politeness.wakes());

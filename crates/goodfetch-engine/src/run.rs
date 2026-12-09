@@ -1222,11 +1222,12 @@ fn key_mismatch(run_id: RunId, reference: &SecretReference, wrapped_by: String) 
 }
 
 /// Refuses a Collie Run or a Collie-named Recipe run (on either engine) whose
-/// resolved `plugins` setting across all layers (connection, project, Recipe,
-/// run, and machine configuration) names an enabled installed Plugin whose
-/// kinds are all outside Collie (such as a Foxhound Sink or Fetch backend
-/// Plugin) with `not_in_product`, leaving the shared Plugin store untouched
-/// (ADRs 0094, 0096 and 0098; issue 928).
+/// explicit `plugins` setting (Recipe manifest or Run/Connection settings; never
+/// shared Operator policy, user, group-member, or project configuration files
+/// per ADRs 0087 and 0098) names an installed Plugin whose kinds are all outside
+/// Collie (such as a Foxhound Sink or Fetch backend Plugin) with
+/// `not_in_product`, leaving the shared Plugin store untouched (ADRs 0094, 0096
+/// and 0098; issue 928).
 async fn check_run_plugins_in_product(
     resolved: &crate::settings::Resolved,
     recipe: Option<&RunRecipe>,
@@ -1238,15 +1239,14 @@ async fn check_run_plugins_in_product(
     }
     let names: Vec<String> = match resolved.value(&goodfetch_protocol::plugin::settings::PLUGINS) {
         Value::Object(plugins) => plugins
-            .iter()
-            .filter_map(|(name, config)| {
-                let enabled = config
-                    .as_object()
-                    .and_then(|obj| obj.get("enabled"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                enabled.then(|| name.clone())
+            .keys()
+            .filter(|name| {
+                matches!(
+                    resolved.entry_layer(&goodfetch_protocol::plugin::settings::PLUGINS, name),
+                    Some(SettingsLayer::Recipe | SettingsLayer::Run)
+                )
             })
+            .cloned()
             .collect(),
         _ => Vec::new(),
     };
@@ -1270,29 +1270,13 @@ async fn check_run_plugins_in_product(
         })
         .await;
     if let Some((name, kinds)) = refused {
-        let listed = kinds
-            .iter()
-            .map(goodfetch_protocol::plugin::PluginKindName::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let requested = format!("plugin {name} (kind: {listed})");
-        let (message, details) = match recipe {
-            Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
-                context.identity().not_in_product_for_recipe(
-                    &recipe.name,
-                    recipe.product,
-                    &requested,
-                    Product::Foxhound,
-                    context.behind_gateway(),
-                )
-            }
-            _ => context.identity().not_in_product(
-                Requested::Name(&requested),
-                Product::Foxhound,
-                context.behind_gateway(),
-            ),
-        };
-        return Err(CallError::new(&NOT_IN_PRODUCT, message, &details));
+        return Err(crate::plugin_kinds::run_plugins::plugin_not_in_product(
+            context.identity(),
+            context.behind_gateway(),
+            &name,
+            &kinds,
+            recipe,
+        ));
     }
     Ok(())
 }

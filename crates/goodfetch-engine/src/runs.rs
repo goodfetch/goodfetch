@@ -355,6 +355,10 @@ pub(crate) struct RunsSetup {
     /// The engine's Product, which a Run must not need more than for the
     /// engine to take its writer role (ADR 0098).
     pub(crate) product: Product,
+    /// The engine's full identity (Product, version, and install channel),
+    /// threaded into each Run's [`RunPlugins`] for `not_in_product` wording
+    /// (ADRs 0087 and 0096).
+    pub(crate) engine_identity: crate::product::Identity,
     /// Where other engines reach this one, which the Run index names as
     /// the owner of its live Runs: a Daemon's endpoint, or an Attached
     /// engine's private endpoint; none when it has neither.
@@ -1564,7 +1568,7 @@ enum DrainCause {
 enum Command {
     Start(
         Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
-        Option<ConnectionId>,
+        (Option<ConnectionId>, bool),
         oneshot::Sender<Result<Started, StartError>>,
     ),
     Finish(
@@ -1616,7 +1620,7 @@ enum Command {
     ),
     Resume(
         Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
-        Option<ConnectionId>,
+        (Option<ConnectionId>, bool),
         oneshot::Sender<Result<Resumed, RunError>>,
     ),
     StoredKey(
@@ -1662,6 +1666,7 @@ struct NewResumedRun {
     kind: RunKind,
     state: RunState,
     connection: Option<ConnectionId>,
+    behind_gateway: bool,
     settings: Option<RunSettings>,
     tags: Tags,
     recipe: Option<crate::settings::RunRecipe>,
@@ -1899,7 +1904,12 @@ pub struct Runs {
     commands: mpsc::Sender<Command>,
     /// What the engine gives its Runs.
     engine: EngineContext,
+    /// The engine's identity (Product, version, and install channel).
+    engine_identity: crate::product::Identity,
     connection: Option<ConnectionId>,
+    /// Whether this handle's Connection sits behind Goodfetch Cloud's gateway
+    /// (ADR 0096).
+    behind_gateway: Arc<crate::sync::AtomicBool>,
     /// The Client of the Connection this handle serves, which answers `caller:`
     /// Secret references for Runs started or resumed through it (ADR 0092).
     caller: Option<crate::client::Client>,
@@ -2308,7 +2318,9 @@ impl Runs {
         let runs = Self {
             commands,
             engine: setup.engine.clone(),
+            engine_identity: setup.engine_identity.clone(),
             connection: None,
+            behind_gateway: Arc::new(crate::sync::AtomicBool::new(false)),
             caller: None,
             limits: Arc::new(limits),
             secrets: setup.secrets.clone(),
@@ -2449,6 +2461,10 @@ impl Runs {
                 self.limits.product,
                 run_id,
                 (Arc::clone(owner), self.engine.clock()),
+            )
+            .with_engine_identity(
+                self.engine_identity.clone(),
+                self.behind_gateway.load(crate::sync::Ordering::Acquire),
             )
             .with_audit(self.engine.audit().clone())
             .with_shim(self.engine.plugin_shim().clone())
@@ -2879,7 +2895,10 @@ impl Runs {
         self.commands
             .send(Command::Start(
                 Box::new((start, extra_limit_scopes, secrets, Link::to_current())),
-                self.connection,
+                (
+                    self.connection,
+                    self.behind_gateway.load(crate::sync::Ordering::Acquire),
+                ),
                 answer,
             ))
             .await
@@ -3352,7 +3371,10 @@ impl Runs {
                     Unlocked { secrets, key },
                     stored,
                 )),
-                self.connection,
+                (
+                    self.connection,
+                    self.behind_gateway.load(crate::sync::Ordering::Acquire),
+                ),
                 answer,
             ))
             .await
@@ -4034,6 +4056,7 @@ impl Runs {
     pub(crate) fn on_connection(&self, connection: ConnectionId) -> Self {
         Self {
             connection: Some(connection),
+            behind_gateway: Arc::new(crate::sync::AtomicBool::new(false)),
             ..self.clone()
         }
     }
@@ -4043,6 +4066,23 @@ impl Runs {
     pub(crate) fn for_client(&self, client: crate::client::Client) -> Self {
         Self {
             caller: Some(client),
+            behind_gateway: Arc::new(crate::sync::AtomicBool::new(false)),
+            ..self.clone()
+        }
+    }
+
+    /// Records whether this handle's Connection sits behind Goodfetch Cloud's
+    /// gateway (ADR 0096).
+    pub(crate) fn set_behind_gateway(&self, behind_gateway: bool) {
+        self.behind_gateway
+            .store(behind_gateway, crate::sync::Ordering::Release);
+    }
+
+    /// The same Runs, with an independent `behind_gateway` flag set to
+    /// `behind_gateway` (ADR 0096).
+    pub(crate) fn with_behind_gateway(&self, behind_gateway: bool) -> Self {
+        Self {
+            behind_gateway: Arc::new(crate::sync::AtomicBool::new(behind_gateway)),
             ..self.clone()
         }
     }
@@ -4996,7 +5036,9 @@ impl Registry {
                 let _ = answer.send(Err(RunError::Draining(resume.run_id)));
             }
             Command::Drain(cause, answer) => _ = answer.send(self.drain(cause).await),
-            Command::Start(start, connection, answer) => self.start(start, connection, answer),
+            Command::Start(start, (connection, behind_gateway), answer) => {
+                self.start(start, (connection, behind_gateway), answer);
+            }
             Command::Finish(run_id, letting, _, answer) => {
                 let finished = self.finish(&run_id, letting).await;
                 self.reply(&run_id, finished, answer);
@@ -5054,8 +5096,8 @@ impl Registry {
             Command::StoredKey(run_id, checkpoint, answer) => {
                 self.stored_key(run_id, checkpoint, answer);
             }
-            Command::Resume(resume, connection, answer) => {
-                self.resume(resume, connection, answer);
+            Command::Resume(resume, (connection, behind_gateway), answer) => {
+                self.resume(resume, (connection, behind_gateway), answer);
             }
             Command::Machine(answer) => self.machine(answer),
             Command::SafeStop(run_id, by, timeout, raw, answer) => {
@@ -6218,7 +6260,7 @@ impl Registry {
         &mut self,
         (run_id, kind): (&RunId, RunKind),
         state: RunState,
-        connection: Option<ConnectionId>,
+        (connection, behind_gateway): (Option<ConnectionId>, bool),
         (settings, tags, recipe): (
             Option<RunSettings>,
             &Tags,
@@ -6305,7 +6347,7 @@ impl Registry {
                     &warnings,
                     &trace,
                     &state,
-                    self.sdk_handlers.get(&connection).cloned(),
+                    (self.sdk_handlers.get(&connection).cloned(), behind_gateway),
                 ),
                 charging,
                 keys,
@@ -6414,7 +6456,7 @@ impl Registry {
         warnings: &ReportWarnings,
         trace: &run_trace::RunTrace,
         state: &RunState,
-        sdk_handlers: Option<SdkHandlers>,
+        (sdk_handlers, behind_gateway): (Option<SdkHandlers>, bool),
     ) -> Arc<RunPlugins> {
         let clock = self.setup.engine.clock();
         let effective_product = identity
@@ -6428,6 +6470,7 @@ impl Registry {
                 identity.id().clone(),
                 (Arc::clone(owner), clock),
             )
+            .with_engine_identity(self.setup.engine_identity.clone(), behind_gateway)
             .with_recipe(identity.recipe().cloned())
             .with_audit(self.setup.engine.audit().clone())
             .with_run_recorder(report::RunPluginRecorder::new(state.clone()))
@@ -7143,7 +7186,7 @@ impl Registry {
     fn opening(
         &mut self,
         run_id: &RunId,
-        connection: Option<ConnectionId>,
+        (connection, behind_gateway): (Option<ConnectionId>, bool),
         essential: Vec<PathBuf>,
         settings: Option<&RunSettings>,
     ) -> opening::Opening {
@@ -7154,6 +7197,7 @@ impl Registry {
             entropy: self.setup.entropy.fork(),
             host: Arc::new(self.decisions()),
             connection,
+            behind_gateway,
             limits: Arc::clone(&self.limits),
             governor: self.setup.governor.clone(),
             essential,
@@ -7173,7 +7217,7 @@ impl Registry {
     fn start(
         &mut self,
         start: Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
-        connection: Option<ConnectionId>,
+        connection: (Option<ConnectionId>, bool),
         answer: oneshot::Sender<Result<Started, StartError>>,
     ) {
         let (mut start, extra_limit_scopes, secrets, link) = *start;
@@ -7235,7 +7279,7 @@ impl Registry {
     fn resume(
         &mut self,
         resume: Box<(Resume, Link, Unlocked, Option<StoredKey>)>,
-        connection: Option<ConnectionId>,
+        connection: (Option<ConnectionId>, bool),
         answer: oneshot::Sender<Result<Resumed, RunError>>,
     ) {
         let (resume, link, unlocked, stored) = *resume;
@@ -7411,6 +7455,7 @@ impl Registry {
             state,
             charging,
             connection,
+            behind_gateway,
             settings,
             keys,
             extra_limit_scopes,
@@ -7432,7 +7477,7 @@ impl Registry {
         let (run, let_finish) = self.new_run(
             (&run_id, kind),
             state,
-            connection,
+            (connection, behind_gateway),
             (settings, &tags, recipe),
             keys,
             &extra_limit_scopes,
@@ -7635,7 +7680,7 @@ impl Registry {
         let (run, let_finish) = self.new_run(
             (&params.run_id, params.kind),
             params.state,
-            params.connection,
+            (params.connection, params.behind_gateway),
             (params.settings, &params.tags, params.recipe),
             params.keys,
             &params.extra_limit_scopes,
@@ -7876,6 +7921,7 @@ impl opening::OpeningHost for Decisions {
                 folder,
                 state,
                 connection,
+                behind_gateway,
                 settings,
                 keys,
                 extra_limit_scopes,
@@ -7901,6 +7947,7 @@ impl opening::OpeningHost for Decisions {
                         kind,
                         state,
                         connection,
+                        behind_gateway,
                         settings,
                         tags,
                         recipe,

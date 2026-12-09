@@ -26,7 +26,7 @@ use goodfetch_confinement::launch::Launch;
 use goodfetch_confinement::policy::{Instance, Policy};
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{NOT_IN_PRODUCT, NotInProductDetails, ProductVersion};
+use goodfetch_protocol::connection::{NOT_IN_PRODUCT, ProductVersion};
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::plugin::approvals::{
     Origin, PLUGIN_DIRECT_STARTED, PLUGIN_NOT_ALLOWED, PLUGIN_REDUCED_CONFINEMENT, Permission,
@@ -127,7 +127,13 @@ pub struct RunPlugins {
     instances: PathBuf,
     places: Option<Arc<Places>>,
     product: Product,
-    product_version: ProductVersion,
+    /// The engine's own identity (its Product, version, and install channel),
+    /// used to word `not_in_product` refusals accurately for Collie Runs and
+    /// Collie-named Recipes (ADRs 0087 and 0096).
+    engine_identity: crate::product::Identity,
+    /// Whether this Run's Connection sits behind Goodfetch Cloud's gateway
+    /// (omitting install commands from `not_in_product` details, ADR 0096).
+    behind_gateway: bool,
     recipe: Option<RunRecipe>,
     run_id: RunId,
     owner: Arc<TaskOwner>,
@@ -218,8 +224,13 @@ impl RunPlugins {
             instances: home.plugin_instances(),
             places,
             product,
-            product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION"))
-                .expect("invariant: crate version is a valid ProductVersion"),
+            engine_identity: crate::product::Identity {
+                product,
+                product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+                    .expect("invariant: crate version is a valid ProductVersion"),
+                channel: crate::product::Channel::Installer,
+            },
+            behind_gateway: false,
             recipe: None,
             run_id,
             held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
@@ -254,6 +265,21 @@ impl RunPlugins {
     #[must_use]
     pub fn with_recipe(mut self, recipe: Option<RunRecipe>) -> Self {
         self.recipe = recipe;
+        self
+    }
+
+    /// Attaches the running engine's [`crate::product::Identity`] and whether
+    /// this Run's Connection sits behind Goodfetch Cloud's gateway so runtime
+    /// `not_in_product` refusals carry the channel's install command on a local
+    /// Collie engine and omit it behind a gateway or on Foxhound (ADR 0096).
+    #[must_use]
+    pub fn with_engine_identity(
+        mut self,
+        engine_identity: crate::product::Identity,
+        behind_gateway: bool,
+    ) -> Self {
+        self.engine_identity = engine_identity;
+        self.behind_gateway = behind_gateway;
         self
     }
 
@@ -547,8 +573,8 @@ impl RunPlugins {
             }
             Err(Err(kinds)) => {
                 return Err(StartError::Refused(plugin_not_in_product(
-                    self.product,
-                    &self.product_version,
+                    &self.engine_identity,
+                    self.behind_gateway,
                     name,
                     &kinds,
                     self.recipe.as_ref(),
@@ -737,10 +763,14 @@ impl RunPlugins {
         kind: &PluginKindName,
         product_version: &ProductVersion,
     ) -> Result<(), CallError> {
+        let identity = crate::product::Identity {
+            product_version: product_version.clone(),
+            ..self.engine_identity.clone()
+        };
         if !kind.in_product(self.product) {
             return Err(plugin_not_in_product(
-                self.product,
-                product_version,
+                &identity,
+                self.behind_gateway,
                 name,
                 std::slice::from_ref(kind),
                 self.recipe.as_ref(),
@@ -757,8 +787,8 @@ impl RunPlugins {
         {
             let kinds: Vec<PluginKindName> = installed.manifest.kinds.into_iter().collect();
             return Err(plugin_not_in_product(
-                self.product,
-                product_version,
+                &identity,
+                self.behind_gateway,
                 name,
                 &kinds,
                 self.recipe.as_ref(),
@@ -952,8 +982,8 @@ impl RunPlugins {
                 Err(StartError::Refused(unavailable(name)))
             }
             Err(Err(kinds)) => Err(StartError::Refused(plugin_not_in_product(
-                self.product,
-                &self.product_version,
+                &self.engine_identity,
+                self.behind_gateway,
                 name,
                 &kinds,
                 self.recipe.as_ref(),
@@ -2105,8 +2135,8 @@ pub fn unsupported_only_kinds(
 /// (ADRs 0094, 0096 and 0098; issue 928).
 #[must_use]
 pub fn plugin_not_in_product(
-    product: Product,
-    product_version: &ProductVersion,
+    identity: &crate::product::Identity,
+    behind_gateway: bool,
     name: &str,
     kinds: &[PluginKindName],
     recipe: Option<&RunRecipe>,
@@ -2116,40 +2146,21 @@ pub fn plugin_not_in_product(
         .map(PluginKindName::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let requested = format!("plugin `{name}` (kind: {listed})");
-    let (message, fix, recipe_name) = match recipe {
-        Some(recipe) if !recipe.product.contains(Product::Foxhound) => (
-            format!(
-                "`{requested}` is part of {}, and the Recipe `{}` names {}.",
-                Product::Foxhound.name(),
-                recipe.name,
-                recipe.product.name(),
+    let requested = format!("plugin {name} (kind: {listed})");
+    let (message, details) = match recipe {
+        Some(recipe) if !recipe.product.contains(Product::Foxhound) => identity
+            .not_in_product_for_recipe(
+                &recipe.name,
+                recipe.product,
+                &requested,
+                Product::Foxhound,
+                behind_gateway,
             ),
-            format!(
-                "Name {} in `{}`'s manifest (`product = \"{}\"`).",
-                Product::Foxhound.name(),
-                recipe.name,
-                Product::Foxhound.as_str(),
-            ),
-            Some(recipe.name.clone()),
+        _ => identity.not_in_product(
+            crate::product::Requested::Name(&requested),
+            Product::Foxhound,
+            behind_gateway,
         ),
-        _ => (
-            format!("Collie does not carry {requested}: Foxhound does."),
-            format!(
-                "Run with Foxhound instead of Collie to use {requested}; Collie keeps the Plugin in the shared store untouched."
-            ),
-            None,
-        ),
-    };
-    let details = NotInProductDetails {
-        product,
-        product_version: product_version.clone(),
-        needs: Product::Foxhound,
-        requested: Some(requested),
-        fix,
-        install: None,
-        handover: false,
-        recipe: recipe_name,
     };
     CallError::new(&NOT_IN_PRODUCT, message, &details)
 }

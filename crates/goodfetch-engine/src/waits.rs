@@ -176,6 +176,10 @@ pub struct Waits {
     /// Plugin resource sample polling interval: `governor.sample_interval / 20`
     /// (default 50 ms).
     pub plugin_resource_poll: Duration,
+    /// Plugin heartbeat (`$/ping`) interval: `timeout.plugin / 6` (default 5 s,
+    /// matching `goodfetch_protocol::plugin::PING_INTERVAL` at the catalog
+    /// default; ADRs 0033 and 0059).
+    pub plugin_ping_interval: Duration,
     /// Plugin crash restart initial backoff: `timeout.plugin / 30`
     /// (default 1 s).
     pub plugin_backoff_initial: Duration,
@@ -286,6 +290,7 @@ impl Waits {
             secret_longest_wait: secret_longest_wait(inputs.timeout_secret),
             plugin_proxy_handshake_timeout: plugin_proxy_handshake_timeout(inputs.timeout_plugin),
             plugin_resource_poll: plugin_resource_poll(inputs.governor_sample_interval),
+            plugin_ping_interval: plugin_ping_interval(inputs.timeout_plugin),
             plugin_backoff_initial: plugin_backoff_initial(inputs.timeout_plugin),
             plugin_backoff_max: plugin_backoff_max(inputs.timeout_plugin),
             checkpoint_base_backoff: checkpoint_base_backoff(inputs.timeout_first_byte),
@@ -515,6 +520,13 @@ pub fn plugin_proxy_handshake_timeout(timeout_plugin: Duration) -> Duration {
 #[must_use]
 pub fn plugin_resource_poll(sample_interval: Duration) -> Duration {
     divide(sample_interval, 20)
+}
+
+/// Plugin heartbeat (`$/ping`) interval derived from `timeout.plugin`
+/// (default 5 s, matching `goodfetch_protocol::plugin::PING_INTERVAL`).
+#[must_use]
+pub fn plugin_ping_interval(timeout_plugin: Duration) -> Duration {
+    divide(timeout_plugin, 6)
 }
 
 /// Plugin crash restart initial backoff derived from `timeout.plugin`

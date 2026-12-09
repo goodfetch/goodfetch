@@ -28,7 +28,7 @@ use goodfetch_protocol::settings::SettingsLayer;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
+use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::control_state::{ApplyOutcome, STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
 use crate::group::errors::{internal, store_failed};
@@ -153,13 +153,9 @@ impl Peering {
                 lead_epoch,
                 versions,
             };
-            match ask_lead::<PeerControlStateSyncResult>(
-                &kept,
-                self.clock,
-                CONTROL_STATE_SYNC,
-                &params,
-            )
-            .await
+            match self
+                .ask_lead::<PeerControlStateSyncResult>(&kept, CONTROL_STATE_SYNC, &params)
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {
@@ -266,15 +262,15 @@ impl Peering {
                 lead_epoch,
                 snapshots,
             };
-            match ask_peer::<PeerControlStatePushResult>(
-                &kept,
-                &member.name,
-                &member.peer_address,
-                self.clock,
-                CONTROL_STATE_PUSH,
-                &params,
-            )
-            .await
+            match self
+                .ask_peer::<PeerControlStatePushResult>(
+                    &kept,
+                    &member.name,
+                    &member.peer_address,
+                    CONTROL_STATE_PUSH,
+                    &params,
+                )
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {

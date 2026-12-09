@@ -18,7 +18,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{Asked, Peering, ask_lead, presented_name};
+use super::{Asked, Peering, presented_name};
 use crate::audit::{AuditLog, MemberAppendOutcome, is_local_maintenance_kind};
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -193,7 +193,8 @@ impl Peering {
                 member: kept.name.clone(),
                 entries: entries.clone(),
             };
-            match ask_lead::<PeerAuditAppendResult>(&kept, self.clock, GROUP_AUDIT_APPEND, &params)
+            match self
+                .ask_lead::<PeerAuditAppendResult>(&kept, GROUP_AUDIT_APPEND, &params)
                 .await
             {
                 Ok(reply) => {
@@ -439,8 +440,9 @@ mod tests {
                 entries: vec![peer_entry_from(e1.clone()), peer_entry_from(e2.clone())],
             };
 
+            let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
             let first: PeerAuditAppendResult =
-                ask_lead(&member_a, clock, GROUP_AUDIT_APPEND, &params)
+                ask_lead(&member_a, clock, timeout, GROUP_AUDIT_APPEND, &params)
                     .await
                     .unwrap();
             assert_eq!(first.appended, 2);
@@ -448,7 +450,7 @@ mod tests {
 
             // Re-sending the same entries must deduplicate with 0 newly appended.
             let retry: PeerAuditAppendResult =
-                ask_lead(&member_a, clock, GROUP_AUDIT_APPEND, &params)
+                ask_lead(&member_a, clock, timeout, GROUP_AUDIT_APPEND, &params)
                     .await
                     .unwrap();
             assert_eq!(retry.appended, 0);
@@ -459,9 +461,14 @@ mod tests {
                 member: "member-b".to_owned(),
                 ..params
             };
-            let refused =
-                ask_lead::<PeerAuditAppendResult>(&member_a, clock, GROUP_AUDIT_APPEND, &spoofed)
-                    .await;
+            let refused = ask_lead::<PeerAuditAppendResult>(
+                &member_a,
+                clock,
+                timeout,
+                GROUP_AUDIT_APPEND,
+                &spoofed,
+            )
+            .await;
             assert!(refused.is_err(), "spoofed member name must be refused");
 
             // Lead's Audit log holds both entries tagged with member-a and verifies intact.
@@ -522,9 +529,11 @@ mod tests {
                         chained: true,
                     }],
                 };
+                let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
                 let refused = ask_lead::<PeerAuditAppendResult>(
                     &member_a,
                     clock,
+                    timeout,
                     GROUP_AUDIT_APPEND,
                     &forged,
                 )
@@ -555,6 +564,7 @@ mod tests {
             let fenced = ask_lead::<PeerAuditAppendResult>(
                 &member_a,
                 clock,
+                crate::waits::Waits::catalog_defaults().peer_opening_timeout,
                 GROUP_AUDIT_APPEND,
                 &higher_epoch,
             )

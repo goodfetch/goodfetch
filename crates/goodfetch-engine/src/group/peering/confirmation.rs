@@ -11,7 +11,7 @@ use goodfetch_protocol::group::{
     HELLO, LEAD_EPOCH_STALE, LeadEpoch, PEER_PROTOCOL_VERSION, PeerHelloParams, PeerHelloResult,
 };
 
-use super::{Peering, ask_peer};
+use super::Peering;
 use crate::group::{ExchangeOutcome, store};
 use crate::tasks::TaskOwner;
 
@@ -67,15 +67,15 @@ impl Peering {
             if !unconfirmed.contains(&member.name) || !self.is_unconfirmed() {
                 continue;
             }
-            match ask_peer::<PeerHelloResult>(
-                &kept,
-                &member.name,
-                &member.peer_address,
-                self.clock,
-                HELLO,
-                &params,
-            )
-            .await
+            match self
+                .ask_peer::<PeerHelloResult>(
+                    &kept,
+                    &member.name,
+                    &member.peer_address,
+                    HELLO,
+                    &params,
+                )
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {

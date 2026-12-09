@@ -21,7 +21,7 @@ use goodfetch_protocol::group::{PEER_PROTOCOL_VERSION, PeerRenewParams, PeerRene
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
 
-use super::{Asked, Peering, ask_lead, presented_name, public_key_of};
+use super::{Asked, Peering, presented_name, public_key_of};
 use crate::call_error::CallError;
 use crate::clock::rfc3339;
 use crate::group::errors::{internal, store_failed};
@@ -229,7 +229,7 @@ impl Peering {
             name: kept.name.clone(),
             public_key: BASE64.encode(key.public_key().raw()),
         };
-        let answered: PeerRenewResult = ask_lead(kept, self.clock, RENEW, &params).await?;
+        let answered: PeerRenewResult = self.ask_lead(kept, RENEW, &params).await?;
         let _ = self.admit_epoch(answered.lead_epoch).await?;
         let decoded = |text: &str| {
             BASE64.decode(text.as_bytes()).map_err(|_| {

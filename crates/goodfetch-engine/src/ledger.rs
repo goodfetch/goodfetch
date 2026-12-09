@@ -439,6 +439,13 @@ impl Ledger {
         )
     }
 
+    fn redirect_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().peer_redirect_timeout,
+            |settings| settings.waits_now().peer_redirect_timeout,
+        )
+    }
+
     /// Installs or clears the group [`SliceAuthority`] used by a non-lead
     /// Group member (ADR 0055).
     pub fn set_authority(&self, authority: Option<Arc<dyn SliceAuthority>>) {
@@ -571,7 +578,9 @@ impl Ledger {
                 continue;
             }
             check_redirect_heartbeat(row, &parsed, now)?;
-            return Ok(Some(Arc::new(RedirectClient::new(parsed))));
+            return Ok(Some(Arc::new(
+                RedirectClient::new(parsed).with_timeout(self.redirect_timeout()),
+            )));
         }
         Ok(None)
     }

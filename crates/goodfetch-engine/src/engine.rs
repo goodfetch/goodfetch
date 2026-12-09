@@ -957,6 +957,7 @@ impl Engine {
                 engine: context.clone(),
                 secrets,
                 product: self.identity().product,
+                engine_identity: self.identity().clone(),
                 reached_at,
                 forwarder,
                 version: self.identity().product_version.clone(),
@@ -1438,7 +1439,8 @@ async fn sync_group_redirect_config(context: &EngineContext) {
         return;
     };
     context.set_group_member(Some(row.member_name.clone()));
-    let client = crate::ledger::RedirectClient::new(row);
+    let timeout = context.waits().await.peer_redirect_timeout;
+    let client = crate::ledger::RedirectClient::new(row).with_timeout(timeout);
     let fetched = context
         .owner()
         .blocking(move || client.fetch_config())

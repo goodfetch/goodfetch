@@ -21,7 +21,8 @@ fn a_group_member_that_leaves_is_revoked_and_refused_at_its_next_link() {
         let worker = lead.admitted("worker", now()).await;
         let member = joined(&worker, clock).await;
 
-        ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock)
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock, timeout)
             .await
             .unwrap();
 
@@ -49,7 +50,8 @@ fn a_revoked_group_member_leaves_too() {
             Revocation::Revoked(_)
         ));
 
-        ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock)
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock, timeout)
             .await
             .expect("a Lead Daemon that revoked a Group member removed it already");
     });
@@ -67,7 +69,8 @@ fn a_group_member_cannot_leave_under_another_ones_name() {
             ..worker
         };
 
-        let refused = ask_to_leave(&asking, LeadEpoch::new(1), &identity(), clock)
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        let refused = ask_to_leave(&asking, LeadEpoch::new(1), &identity(), clock, timeout)
             .await
             .unwrap_err();
 
@@ -85,7 +88,8 @@ fn a_group_member_whose_lead_daemon_is_out_of_reach_cannot_leave() {
             ..lead.admitted("worker", now()).await
         };
 
-        let refused = ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock)
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        let refused = ask_to_leave(&worker, LeadEpoch::new(1), &identity(), clock, timeout)
             .await
             .unwrap_err();
 

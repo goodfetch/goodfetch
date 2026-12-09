@@ -1202,6 +1202,46 @@ impl Peering {
             .map_or_else(crate::waits::Waits::catalog_defaults, Settings::waits_now)
     }
 
+    /// Sends `method` with `params` to `peer_name` at `peer_address` using
+    /// this engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn ask_peer<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        peer_name: &str,
+        peer_address: &str,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::ask_peer(
+            kept,
+            peer_name,
+            peer_address,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
+    /// Sends `method` with `params` to this member's Lead Daemon using this
+    /// engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn ask_lead<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::ask_lead(
+            kept,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
     /// Answers the peer link `stream` until it closes: a Group member's
     /// messages or its one `group.renew` or `group.leave`, or a Daemon's
     /// one `group.join`.
@@ -1875,10 +1915,12 @@ pub use handoff::{AdoptedSummary, adopt_runs, adopt_runs_with_hooks};
 pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};
 pub use run_index::reindex_to_lead;
+use wire::ask_lead;
+#[cfg(test)]
+use wire::ask_peer;
 pub(super) use wire::{Asking, ask_to_join};
 #[cfg(test)]
 use wire::{ask, connect_peer_tls};
-use wire::{ask_lead, ask_peer};
 
 #[cfg(test)]
 mod loopback;

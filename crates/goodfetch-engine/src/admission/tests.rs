@@ -1231,9 +1231,8 @@ impl Gate for DynamicGate {
         self.held.remove(key);
     }
     fn rule(&self, settings: &Resolved) -> Option<SharedRule> {
-        let cap = settings.get::<Option<u64>>(
-            &goodfetch_protocol::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY,
-        );
+        let cap = settings
+            .get::<Option<u64>>(&goodfetch_protocol::politeness::POLITENESS_PROXY_CONCURRENCY);
         Some(SharedRule::new(ConfigurableRule(cap)))
     }
     fn ended(&mut self, _: &str, _: Instant, _: Ended) {}
@@ -1254,33 +1253,33 @@ fn apply_tightened_caps_activates_unpaced_politeness_and_never_widens_rule() {
 
     let read = |value: serde_json::Value| {
         let map = value.as_object().unwrap().clone();
-        Values::read(SettingsLayer::Run, &map, Product::Foxhound).unwrap()
+        Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap()
     };
     let unpaced = resolve(
         &Layers {
-            run: read(json!({ "politeness": { "domain": { "concurrency": null } } })),
+            run: read(json!({ "politeness": { "proxy": { "concurrency": null } } })),
             ..Layers::default()
         },
-        Product::Foxhound,
-        Product::Foxhound,
+        Product::Collie,
+        Product::Collie,
     )
     .unwrap();
     let cap_one = resolve(
         &Layers {
-            run: read(json!({ "politeness": { "domain": { "concurrency": 1 } } })),
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 1 } } })),
             ..Layers::default()
         },
-        Product::Foxhound,
-        Product::Foxhound,
+        Product::Collie,
+        Product::Collie,
     )
     .unwrap();
     let cap_four = resolve(
         &Layers {
-            run: read(json!({ "politeness": { "domain": { "concurrency": 4 } } })),
+            run: read(json!({ "politeness": { "proxy": { "concurrency": 4 } } })),
             ..Layers::default()
         },
-        Product::Foxhound,
-        Product::Foxhound,
+        Product::Collie,
+        Product::Collie,
     )
     .unwrap();
 
@@ -1332,5 +1331,127 @@ fn apply_tightened_caps_activates_unpaced_politeness_and_never_widens_rule() {
             .ended(&first.id, &first.key, None, now, Ended::Done)
             .await;
         let _ = owner;
+    });
+}
+
+fn lazy_test_politeness(
+    env: &goodfetch_test_support::TestEnv,
+    shared_owner: &std::sync::Arc<crate::tasks::TaskOwner>,
+    run_owner: &crate::tasks::TaskOwner,
+    clock: Clock,
+) -> crate::politeness::RunPoliteness {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use crate::audit::AuditLog;
+    use crate::entropy::Entropy;
+    use crate::home::Home;
+    use crate::politeness::{
+        PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness,
+        SharedPolitenessParts,
+    };
+    use crate::secrets::{Carried, Keychain, Secrets};
+
+    let home = Home::new(env.home().to_path_buf());
+    let secrets = Secrets::new(
+        Carried {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: home.clone(),
+            entropy: Entropy::seeded(env.seed()),
+        },
+        Arc::new(AuditLog::of(&home, None, Arc::clone(shared_owner))),
+        Arc::clone(shared_owner),
+        clock,
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path: home.politeness_file(),
+        options: PolitenessOptions::default(),
+        tables: Vec::new(),
+        holder_gone: |_, _| false,
+        engine: "test-engine".to_owned(),
+        clock,
+        secrets,
+        owner: shared_owner.part("politeness"),
+    }));
+    RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: "run-cancel".to_owned(),
+        epoch: 1,
+        folder: env.home().join("runs").join("run-cancel"),
+        admits: false,
+        on_storage_failures: Box::new(|_, _| {}),
+        on_store_degraded: None,
+        owner: run_owner.state_owner(),
+    })
+}
+
+#[test]
+fn apply_tightened_caps_is_cancel_safe_across_lazy_politeness_open() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::settings::Values;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let resolve_cap = |cap: serde_json::Value| {
+        let map = json!({ "politeness": { "proxy": { "concurrency": cap } } })
+            .as_object()
+            .unwrap()
+            .clone();
+        resolve(
+            &Layers {
+                run: Values::read(SettingsLayer::Run, &map, Product::Collie).unwrap(),
+                ..Layers::default()
+            },
+            Product::Collie,
+            Product::Collie,
+        )
+        .unwrap()
+    };
+    let (unpaced, cap_one) = (resolve_cap(json!(null)), resolve_cap(json!(1)));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::system();
+        let shared_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let run_owner = TaskOwner::root(BlockingPolicy::Threads);
+        let run_politeness = lazy_test_politeness(&env, &shared_owner, &run_owner, clock);
+        let gate = DynamicGate {
+            waiting: [("1", "a.test"), ("2", "a.test")].into_iter().collect(),
+            held: BTreeMap::new(),
+        };
+        let mut admission = Admission::new(Box::new(gate), &unpaced)
+            .with_deferred_politeness(run_politeness, clock);
+
+        {
+            let mut fut = pin!(admission.apply_tightened_caps(&cap_one));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "lazy Politeness open should suspend on first poll"
+            );
+        }
+        assert!(
+            admission.shared.is_none(),
+            "dropping mid-open leaves shared uninitialized"
+        );
+
+        admission.apply_tightened_caps(&cap_one).await;
+        assert_eq!(
+            admission.shared.as_ref().and_then(|s| s.rule.concurrency()),
+            Some(1),
+            "retrying after cancel must still activate deferred Politeness"
+        );
+
+        admission.close().await;
+        run_owner.stop().await;
+        shared_owner.stop().await;
     });
 }

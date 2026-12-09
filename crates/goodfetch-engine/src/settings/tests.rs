@@ -3728,6 +3728,60 @@ fn with_tightened_caps_tightens_downward_only() {
 }
 
 #[test]
+fn tighten_from_tightens_count_up_to_downward_only() {
+    use goodfetch_protocol::response_limits::NETWORK_MAX_JSON_DEPTH;
+
+    let opened = resolve(
+        &Layers {
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 200 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let looser = resolve(
+        &Layers {
+            operator_policy: Policy {
+                cap: values(
+                    SettingsLayer::OperatorPolicy,
+                    json!({ "network.max_json_depth": 300 }),
+                ),
+                ..Policy::default()
+            },
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 250 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert!(opened.tighten_from(&looser).is_none());
+
+    let tighter = resolve(
+        &Layers {
+            operator_policy: Policy {
+                cap: values(
+                    SettingsLayer::OperatorPolicy,
+                    json!({ "network.max_json_depth": 32 }),
+                ),
+                ..Policy::default()
+            },
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 32 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let tightened = opened
+        .tighten_from(&tighter)
+        .expect("tighter CountUpTo cap must tighten Resolved");
+    assert_eq!(tightened.get::<u64>(&NETWORK_MAX_JSON_DEPTH), 32);
+    assert!(tightened.tighten_from(&looser).is_none());
+}
+
+#[test]
 fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads() {
     use goodfetch_counted_work::{CountedWork, Row};
     use goodfetch_protocol::settings::TIMEOUT_ACTION;
@@ -4162,4 +4216,58 @@ fn collie_recipe_expose_refuses_foxhound_key_on_foxhound_engine() {
         ..collie_manifest
     };
     assert!(Recipe::read(&foxhound_manifest, Product::Foxhound).is_ok());
+}
+
+/// On Foxhound's engine, a Collie-named Recipe exposing a non-plugin Foxhound
+/// crawl key (`crawl.max_requests`) returns `setting_not_applicable` (consistent
+/// with `manifest.settings` and ADR 0096 / AC 5), while on Collie's engine it
+/// returns `not_in_product`, and Plugin-kind keys (`fetch.backend`, `sinks`)
+/// keep `not_in_product` on both engines.
+#[test]
+fn collie_recipe_expose_crawl_key_returns_not_applicable_on_foxhound_engine() {
+    let mut expose = std::collections::BTreeMap::new();
+    expose.insert("crawl.max_requests".to_owned(), Exposure::default());
+
+    let collie_manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Steps("steps.json".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose,
+    };
+
+    assert_eq!(
+        Recipe::read(&collie_manifest, Product::Collie),
+        Err(SettingsError::NotInProduct {
+            key: "crawl.max_requests".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
+    assert_eq!(
+        Recipe::read(&collie_manifest, Product::Foxhound),
+        Err(SettingsError::NotApplicable {
+            key: "crawl.max_requests".to_owned(),
+            layer: SettingsLayer::Recipe,
+            fix:
+                "`crawl.max_requests` applies to a Foxhound Run only; leave it out of a Collie Run"
+                    .to_owned(),
+        })
+    );
+
+    // Plugin-kind keys (`sinks`) in `manifest.expose` still return `not_in_product`.
+    let mut plugin_expose = std::collections::BTreeMap::new();
+    plugin_expose.insert("sinks".to_owned(), Exposure::default());
+    let plugin_manifest = RecipeManifest {
+        expose: plugin_expose,
+        ..collie_manifest
+    };
+    assert_eq!(
+        Recipe::read(&plugin_manifest, Product::Foxhound),
+        Err(SettingsError::NotInProduct {
+            key: "sinks".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
 }

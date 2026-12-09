@@ -15,6 +15,7 @@ use goodfetch_protocol::run::{RunIndexRow, RunOwner};
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::wire::offline_opening_timeout;
 use super::{Asked, Peering, ask_lead, presented_name};
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -84,7 +85,8 @@ impl Peering {
                 rows: rows.clone(),
                 claim: false,
             };
-            match ask_lead::<PeerRunIndexReportResult>(&kept, self.clock, RUN_INDEX_REPORT, &params)
+            match self
+                .ask_lead::<PeerRunIndexReportResult>(&kept, RUN_INDEX_REPORT, &params)
                 .await
             {
                 Ok(answered) => {
@@ -226,9 +228,16 @@ pub async fn reindex_to_lead(
         rows,
         claim: false,
     };
-    let answered = ask_lead::<PeerRunIndexReportResult>(&kept, clock, RUN_INDEX_REPORT, &params)
-        .await
-        .map_err(|error| error.to_string())?;
+    let opening_timeout = offline_opening_timeout(home, identity, &owner).await;
+    let answered = ask_lead::<PeerRunIndexReportResult>(
+        &kept,
+        clock,
+        opening_timeout,
+        RUN_INDEX_REPORT,
+        &params,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     if answered.lead_epoch > lead_epoch {
         let _ = store::admit_epoch(&store, answered.lead_epoch).await;
     }

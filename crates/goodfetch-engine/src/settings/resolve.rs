@@ -69,6 +69,15 @@ pub struct Policy {
     pub managed: Option<goodfetch_protocol::usage::Managed>,
 }
 
+/// Whether a setting of `kind` accepts an Operator policy cap (a count or a
+/// duration).
+const fn is_cappable(kind: &ValueKind) -> bool {
+    matches!(
+        kind,
+        ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::Duration
+    )
+}
+
 impl Policy {
     /// Checks that each cap is on a count or a duration, the only kinds a
     /// cap bounds.
@@ -79,10 +88,7 @@ impl Policy {
     pub fn check_caps(&self) -> Result<(), SettingsError> {
         for name in self.cap.keys() {
             let capped = keys::find(name).map(|key| key.setting.kind);
-            if !matches!(
-                capped,
-                Some(ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::Duration)
-            ) {
+            if !capped.as_ref().is_some_and(is_cappable) {
                 return Err(SettingsError::Invalid {
                     key: (*name).to_owned(),
                     layer: Some(SettingsLayer::OperatorPolicy),
@@ -136,11 +142,27 @@ impl Recipe {
                 layer: Some(SettingsLayer::Recipe),
                 closest: keys::closest(name).map(str::to_owned),
             })?;
-            if !manifest.product.contains(key.product) {
+            if !engine.contains(key.product) {
                 return Err(SettingsError::NotInProduct {
                     key: name.clone(),
                     needs: key.product,
                 });
+            }
+            if let Some((_, needs)) = plugin_kind_chosen_by(name)
+                && !manifest.product.contains(needs)
+            {
+                return Err(SettingsError::NotInProduct {
+                    key: name.clone(),
+                    needs,
+                });
+            }
+            if !manifest.product.contains(key.product) {
+                return Err(not_applicable_for_product(
+                    name,
+                    SettingsLayer::Recipe,
+                    key.product,
+                    manifest.product,
+                ));
             }
             expose.insert(key.setting.name, exposure.clone());
         }
@@ -374,7 +396,7 @@ impl Resolved {
             let Some(key) = keys::find(name) else {
                 continue;
             };
-            if !matches!(key.setting.kind, ValueKind::Count | ValueKind::Duration) {
+            if !is_cappable(&key.setting.kind) {
                 continue;
             }
             let Some(bound) = incoming.value.as_u64() else {
@@ -1006,6 +1028,25 @@ fn honouring(product: Product) -> Vec<Product> {
         .collect()
 }
 
+/// Builds the `setting_not_applicable` error for a key belonging to `product`
+/// that was set explicitly on a Run of `run` (ADRs 0083 and 0096).
+fn not_applicable_for_product(
+    name: &str,
+    layer: SettingsLayer,
+    product: Product,
+    run: Product,
+) -> SettingsError {
+    SettingsError::NotApplicable {
+        key: name.to_owned(),
+        layer,
+        fix: format!(
+            "`{name}` applies to a {} Run only; leave it out of a {} Run",
+            product.name(),
+            run.name()
+        ),
+    }
+}
+
 /// Checks whether one explicit setting entry (`name`, `value`) asks for a
 /// Plugin kind or Hook stage outside a Recipe's declared Product `run`
 /// (ADR 0096).
@@ -1060,15 +1101,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
             }
             let product = keys::find(name).map_or(Product::Collie, |key| key.product);
             if !run.contains(product) {
-                return Err(SettingsError::NotApplicable {
-                    key: (*name).to_owned(),
-                    layer,
-                    fix: format!(
-                        "`{name}` applies to a {} Run only; leave it out of a {} Run",
-                        product.name(),
-                        run.name()
-                    ),
-                });
+                return Err(not_applicable_for_product(name, layer, product, run));
             }
         }
     }

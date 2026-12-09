@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::daemon::DaemonToken;
@@ -83,11 +84,11 @@ pub(in crate::group) async fn ask_to_join(
     asking: &Asking<'_>,
     identity: &Identity,
     clock: Clock,
+    timeout: Duration,
 ) -> Result<Admitted, CallError> {
-    let opening_timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
     let answered = tokio::select! {
         answered = exchange(asking, identity, clock) => answered?,
-        () = clock.sleep(opening_timeout) => {
+        () = clock.sleep(timeout) => {
             return Err(unreachable(asking.lead, "it gave no answer in time"));
         }
     };
@@ -177,6 +178,7 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
     peer_name: &str,
     peer_address: &str,
     clock: Clock,
+    timeout: Duration,
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
@@ -188,10 +190,9 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
         }
         Ok(answered)
     };
-    let opening_timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
     tokio::select! {
         asked = asked => asked,
-        () = clock.sleep(opening_timeout) => Err(unreachable(peer_address, "it gave no answer in time")),
+        () = clock.sleep(timeout) => Err(unreachable(peer_address, "it gave no answer in time")),
     }
 }
 
@@ -207,6 +208,7 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
 pub(super) async fn ask_lead<T: DeserializeOwned>(
     kept: &KeptIdentity,
     clock: Clock,
+    timeout: Duration,
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
@@ -215,10 +217,35 @@ pub(super) async fn ask_lead<T: DeserializeOwned>(
         &kept.lead_name,
         &kept.lead_address,
         clock,
+        timeout,
         method,
         params,
     )
     .await
+}
+
+/// Resolves the peer opening timeout from `home`'s machine settings for
+/// offline CLI commands that have no running [`crate::group::peering::Peering`]
+/// (ADR 0059), falling back to the catalog default when machine settings cannot
+/// be loaded.
+pub(super) async fn offline_opening_timeout(
+    home: &crate::home::Home,
+    identity: &Identity,
+    owner: &crate::tasks::TaskOwner,
+) -> Duration {
+    let files = crate::settings::SettingsFiles::of(home, &identity.product_version);
+    let product = identity.product;
+    owner
+        .blocking(move || {
+            files
+                .load(product)
+                .and_then(|layers| layers.resolve(product))
+                .map_or_else(
+                    |_| crate::waits::Waits::catalog_defaults().peer_opening_timeout,
+                    |resolved| resolved.waits().peer_opening_timeout,
+                )
+        })
+        .await
 }
 
 /// Sends the peer at `address` the one request `method` with `params` on

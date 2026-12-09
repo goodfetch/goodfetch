@@ -66,6 +66,10 @@ fn catalog_defaults_preserve_every_existing_wait_duration() {
         Duration::from_secs(10)
     );
     assert_eq!(waits.plugin_resource_poll, Duration::from_millis(50));
+    assert_eq!(
+        waits.plugin_ping_interval,
+        goodfetch_protocol::plugin::PING_INTERVAL
+    );
     assert_eq!(waits.plugin_backoff_initial, Duration::from_secs(1));
     assert_eq!(waits.plugin_backoff_max, Duration::from_secs(30));
     assert_eq!(waits.checkpoint_base_backoff, Duration::from_millis(100));
@@ -138,6 +142,7 @@ fn shortened_settings_scale_derived_waits() {
     assert_eq!(waits.politeness_recovery, Duration::from_millis(100));
     assert_eq!(waits.politeness_reclaim_check, Duration::from_millis(300));
     assert_eq!(waits.peer_feed_retry, Duration::from_millis(25));
+    assert_eq!(waits.plugin_ping_interval, Duration::from_millis(150));
 }
 
 #[test]
@@ -180,6 +185,7 @@ fn zero_duration_inputs_clamp_to_at_least_one_ms_and_preserve_initial_le_max() {
         waits.secret_longest_wait,
         waits.plugin_proxy_handshake_timeout,
         waits.plugin_resource_poll,
+        waits.plugin_ping_interval,
         waits.plugin_backoff_initial,
         waits.plugin_backoff_max,
         waits.checkpoint_base_backoff,

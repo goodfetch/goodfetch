@@ -32,7 +32,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use super::{Asked, Peering, ask_lead, presented_name};
+use super::{Asked, Peering, presented_name};
 use crate::accounts::{AccountsStore, NamedTokenLookup};
 use crate::call_error::CallError;
 use crate::control_state::STORE_USAGE_LIMITS;
@@ -279,7 +279,8 @@ impl Peering {
             member: self.name.clone(),
             token_sha256: token_sha256.to_owned(),
         };
-        match ask_lead::<PeerTokenCheckResult>(&kept.0, self.clock, GROUP_TOKEN_CHECK, &params)
+        match self
+            .ask_lead::<PeerTokenCheckResult>(&kept.0, GROUP_TOKEN_CHECK, &params)
             .await
         {
             Ok(answered) => {
@@ -488,7 +489,10 @@ impl Peering {
             member: self.name.clone(),
             action: action.clone(),
         };
-        match ask_lead::<PeerLedgerResult>(&kept, self.clock, GROUP_LEDGER, &params).await {
+        match self
+            .ask_lead::<PeerLedgerResult>(&kept, GROUP_LEDGER, &params)
+            .await
+        {
             Ok(answered) => {
                 if answered.lead_epoch > lead_epoch {
                     let _ = self.admit_epoch(answered.lead_epoch).await;

@@ -1628,6 +1628,9 @@ impl Session<'_> {
             .as_ref()
             .map(|daemon| daemon.opened(surface, holding));
         let _ = self.connection.behind_gateway.set(accepted.behind_gateway);
+        self.connection
+            .runs
+            .set_behind_gateway(accepted.behind_gateway);
         if let Access::Attached(private_endpoint) = &self.access {
             accepted
                 .result
@@ -2488,7 +2491,7 @@ struct RpcLocalDispatcher {
 impl LocalDispatcher for RpcLocalDispatcher {
     fn dispatch(&self, call: ForwardedCall) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
         let dispatch = Arc::clone(&self.dispatch);
-        let runs = self.runs.clone();
+        let runs = self.runs.with_behind_gateway(call.behind_gateway);
         let events = self.events.clone();
         let engine = self.engine.clone();
         Box::pin(async move {
@@ -3736,7 +3739,10 @@ async fn http_connection_context(
         drivers: Arc::clone(&context.dispatch.drivers),
         attempt_stagings: Arc::clone(&context.dispatch.attempt_stagings),
         runs_of_calls: Arc::clone(&context.dispatch.runs_of_calls),
-        runs: context.runs.for_client(client),
+        runs: context
+            .runs
+            .for_client(client)
+            .with_behind_gateway(accepted.behind_gateway),
         events: context.events.clone(),
         engine: context.engine.clone(),
         daemon: Some(Arc::clone(&context.daemon)),

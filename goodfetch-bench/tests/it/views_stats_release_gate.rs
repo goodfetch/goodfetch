@@ -91,6 +91,7 @@ fn make_trial(
         redo_seed: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
+        collie_actions: None,
     }
 }
 

@@ -28,7 +28,7 @@ row_class = "main"
 pgo = "none"
 symbol_ordering = false
 env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-matched" }
-notes = "Base x Matched: all 4 controls off (A6/A7), Guard off Pending(#2440)."
+notes = "Base x Matched: all controls off including Guard off via action.force = true (A6/A7, #2440)."
 
 [profiles.peak_default]
 allocator = "mimalloc"
@@ -44,7 +44,7 @@ row_class = "main"
 pgo = "held-out"
 symbol_ordering = true
 env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-matched" }
-notes = "Peak x Matched: strictly held-out PGO, all 4 controls off (A6/A7), Guard off Pending(#2440)."
+notes = "Peak x Matched: strictly held-out PGO, all controls off including Guard off via action.force = true (A6/A7, #2440)."
 
 [scenarios.extraction]
 supported = true
@@ -53,6 +53,10 @@ guarantees = ["no-browser-on-http", "extracts-main-content"]
 [scenarios.browser]
 supported = true
 guarantees = []
+
+[scenarios.collie]
+supported = true
+guarantees = ["executes-java-script"]
 
 [scenarios.raw]
 supported = false

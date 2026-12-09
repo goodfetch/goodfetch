@@ -287,6 +287,42 @@ impl ProvingGroundHandle {
         Ok((status, decoded))
     }
 
+    /// Posts a JSON payload to a Proving ground control endpoint asynchronously
+    /// inside an existing Tokio runtime (for example `POST /oracle`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the in-flight HTTP request without corrupting
+    /// local state; the Proving ground may already have recorded the submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on serialization, HTTP, or response decoding failure.
+    pub async fn post_json_async<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<(u16, R), MicroError> {
+        let bytes = serde_json::to_vec(payload).map_err(|source| MicroError::Json {
+            context: format!("encoding JSON body for `{path}`"),
+            source,
+        })?;
+        let (status, resp) = http_request_async(
+            self.address,
+            Method::POST,
+            None,
+            path,
+            Some("application/json"),
+            bytes,
+        )
+        .await?;
+        let decoded = serde_json::from_slice(&resp).map_err(|source| MicroError::Json {
+            context: format!("decoding JSON response from `{path}` (HTTP {status})"),
+            source,
+        })?;
+        Ok((status, decoded))
+    }
+
     /// Fetches and deserializes a JSON control endpoint (such as `/corpus-answers/<n>`).
     ///
     /// # Errors

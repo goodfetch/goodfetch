@@ -16,6 +16,9 @@
 #                    missing service to <file> and prints the test-name
 #                    patterns that skip the tests needing it (ci/tool.sh's rule).
 #   addresses        prints the extra loopback addresses, one per line.
+#   check-units      on Linux, fails if any `goodfetch-daemon-*` systemd user
+#                    unit file or loaded unit remains after a test run, or if
+#                    systemd's user manager does not answer.
 #
 # What each OS gets:
 #   - Linux: a D-Bus session bus and gnome-keyring-daemon's Secret Service,
@@ -273,6 +276,30 @@ setup_macos() {
   setup_macos_keychain
 }
 
+# Fails when any Goodfetch daemon unit remains registered with systemd's user
+# manager after a test run (`goodfetch-daemon-*`, ADR 0024), or when
+# `systemctl --user` cannot reach the user manager.
+check_units() {
+  [[ "$(uname -s)" == Linux ]] || return 0
+  local unit_files units leftover_files leftover_units
+  if ! unit_files=$(systemctl --user list-unit-files --no-legend --no-pager); then
+    echo "error: systemctl --user list-unit-files failed" >&2
+    exit 1
+  fi
+  if ! units=$(systemctl --user list-units --all --no-legend --no-pager); then
+    echo "error: systemctl --user list-units failed" >&2
+    exit 1
+  fi
+  leftover_files=$(printf '%s\n' "$unit_files" | grep -E '^[[:space:]]*goodfetch-daemon-' || true)
+  leftover_units=$(printf '%s\n' "$units" | grep -E '(^|[[:space:]])goodfetch-daemon-' || true)
+  if [[ -n "$leftover_files" || -n "$leftover_units" ]]; then
+    echo "error: Goodfetch systemd user unit(s) were left behind:" >&2
+    [[ -z "$leftover_files" ]] || printf '%s\n' "$leftover_files" >&2
+    [[ -z "$leftover_units" ]] || printf '%s\n' "$leftover_units" >&2
+    exit 1
+  fi
+}
+
 case "${1:-}" in
   setup)
     if [[ "${2:-}" == --without-service-manager ]]; then
@@ -307,8 +334,11 @@ case "${1:-}" in
   addresses)
     printf '%s\n' "${addresses[@]}"
     ;;
+  check-units)
+    check_units
+    ;;
   *)
-    echo "usage: ci/os-services.sh setup [--without-service-manager]|skipped <file>|addresses" >&2
+    echo "usage: ci/os-services.sh setup [--without-service-manager]|skipped <file>|addresses|check-units" >&2
     exit 2
     ;;
 esac

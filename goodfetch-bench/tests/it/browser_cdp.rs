@@ -1,19 +1,32 @@
 //! End-to-end CLI tests for the Collie `browser-cdp` Layer 1 brick family
 //! (#4167), parameterized with `rstest` named cases.
 
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use goodfetch_bench::competitor::{
-    GuaranteeAxis, LifecycleKind, default_registry_dir, default_workspace_root,
+use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec};
+use goodfetch_bench::compare::collie::{
+    COLLIE_ACTION_TIMEOUT_MS, COLLIE_GUARD_OFF_ARM, COLLIE_GUARD_ON_ARM, COLLIE_SCENARIO_NAME,
+    CollieGuardMode, collie_actionability_tasks, collie_smoke_actionability_tasks,
+    verify_collie_same_work,
 };
+use goodfetch_bench::competitor::{
+    CompileAxis, GuaranteeAxis, LifecycleKind, default_registry_dir, default_workspace_root,
+    load_competitor_dir, resolve_executable_on_path,
+};
+use goodfetch_bench::proving_ground::ProvingGroundHandle;
 use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
 use goodfetch_test_support::{BrowserCacheError, TestEnv, browser_cache};
 use rstest::rstest;
+use serde_json::json;
+use tempfile::TempDir;
 
-use crate::run_and_parse;
+use crate::{bench_bin, run_and_parse};
 
 #[rstest]
 #[case::c1_encode_decode("browser-cdp/c1-encode-decode", 16)]
@@ -171,4 +184,399 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
         assert_eq!(scenario.surviving_children, 0);
         assert!(scenario.observed_pages >= 5);
     }
+}
+
+fn collie_smoke_spec(
+    pg: &ProvingGroundHandle,
+    expected_pages: u64,
+    plan_json: serde_json::Value,
+    mode: CollieGuardMode,
+) -> AdapterTrialSpec {
+    let mut extra = BTreeMap::new();
+    extra.insert("guard_mode".to_owned(), json!(mode.label()));
+    extra.insert("force".to_owned(), json!(mode.force()));
+    extra.insert(
+        "action_timeout_ms".to_owned(),
+        json!(COLLIE_ACTION_TIMEOUT_MS),
+    );
+    extra.insert("plan".to_owned(), plan_json);
+    AdapterTrialSpec {
+        scenario: COLLIE_SCENARIO_NAME.to_owned(),
+        seed_url: pg.url("1.actionability.test", "/"),
+        proving_ground_addr: pg.address().to_string(),
+        expected_pages,
+        concurrency: 1,
+        compile_axis: CompileAxis::Base,
+        guarantee_axis: GuaranteeAxis::Matched,
+        profile_name: "base-matched".to_owned(),
+        respect_robots: false,
+        render_js: true,
+        extract_main_content: false,
+        timeout_ms: u64::try_from(Duration::from_secs(60).as_millis()).unwrap_or(60_000),
+        extra,
+    }
+}
+
+fn run_collie_smoke_mode(
+    pg: &ProvingGroundHandle,
+    browsers_path: &Path,
+    expected_pages: u64,
+    plan_json: &serde_json::Value,
+    mode: CollieGuardMode,
+) -> AdapterTrialOutput {
+    pg.reset_observations().expect("reset observations");
+    let tmp = TempDir::new().expect("temp dir");
+    let spec_path = tmp.path().join("spec.json");
+    let out_path = tmp.path().join("out.json");
+    let spec = collie_smoke_spec(pg, expected_pages, plan_json.clone(), mode);
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).expect("spec")).expect("write");
+    let output = std::process::Command::new(bench_bin())
+        .args([
+            "__competitor-collie",
+            "--spec",
+            spec_path.to_str().expect("utf-8"),
+            "--out",
+            out_path.to_str().expect("utf-8"),
+        ])
+        .env("GOODFETCH_BROWSERS_PATH", browsers_path)
+        .output()
+        .expect("spawn __competitor-collie");
+    assert!(
+        output.status.success(),
+        "__competitor-collie ({mode:?}) failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(&out_path).expect("read out")).expect("decode")
+}
+
+fn run_playwright_smoke_mode(
+    pg: &ProvingGroundHandle,
+    adapter_path: &Path,
+    expected_pages: u64,
+    plan_json: &serde_json::Value,
+    mode: CollieGuardMode,
+) -> AdapterTrialOutput {
+    pg.reset_observations().expect("reset observations");
+    let tmp = TempDir::new().expect("temp dir");
+    let spec_path = tmp.path().join("spec.json");
+    let out_path = tmp.path().join("out.json");
+    let spec = collie_smoke_spec(pg, expected_pages, plan_json.clone(), mode);
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).expect("spec")).expect("write");
+    let output = std::process::Command::new("node")
+        .arg(adapter_path)
+        .args([
+            "--spec",
+            spec_path.to_str().expect("utf-8"),
+            "--out",
+            out_path.to_str().expect("utf-8"),
+        ])
+        .output()
+        .expect("spawn playwright adapter.mjs");
+    assert!(
+        output.status.success(),
+        "playwright ({mode:?}) failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(&out_path).expect("read pw out")).expect("decode")
+}
+
+fn verify_live_playwright_pair(
+    pg: &ProvingGroundHandle,
+    expected_pages: u64,
+    plan_json: &serde_json::Value,
+) {
+    if resolve_executable_on_path("node").is_none() {
+        return;
+    }
+    let ws = default_workspace_root();
+    let pw = load_competitor_dir(&default_registry_dir(&ws).join("playwright"), &ws)
+        .expect("load playwright manifest");
+    if !pw.dir.join("node_modules").is_dir() {
+        return;
+    }
+    let adapter = pw.dir.join("adapter.mjs");
+    let pw_on = run_playwright_smoke_mode(
+        pg,
+        &adapter,
+        expected_pages,
+        plan_json,
+        CollieGuardMode::GuardOn,
+    );
+    let pw_off = run_playwright_smoke_mode(
+        pg,
+        &adapter,
+        expected_pages,
+        plan_json,
+        CollieGuardMode::GuardOff,
+    );
+    let pw_on_sum = pw_on.collie_actions.as_ref().expect("pw_on collie_actions");
+    let pw_off_sum = pw_off
+        .collie_actions
+        .as_ref()
+        .expect("pw_off collie_actions");
+    assert_eq!(pw_on_sum.actionability_pages_ran, expected_pages);
+    assert_eq!(pw_off_sum.actionability_pages_ran, expected_pages);
+    assert!(pw_on_sum.actionability_pages_right > pw_off_sum.actionability_pages_right);
+}
+
+fn stage_isolated_chrome_cache(env: &TestEnv) -> Option<PathBuf> {
+    Platform::current()
+        .build_platform()
+        .and_then(BuildPlatform::chrome_for_testing_executable)?;
+    match browser_cache(env) {
+        Ok(root) => Some(root),
+        Err(BrowserCacheError::NoBuild) => None,
+        Err(BrowserCacheError::NotInstalled(path)) => {
+            crate::skip_or_fail_missing_tool(
+                "collie guard-off live smoke",
+                &format!("Chrome for Testing not installed at {}", path.display()),
+            );
+            None
+        }
+        Err(err) => panic!("failed to stage isolated pinned browser cache: {err}"),
+    }
+}
+
+#[test]
+fn live_collie_and_playwright_guard_off_smoke_verifies_provenance_unguarded_and_actionability_counts()
+ {
+    let env = TestEnv::new();
+    let Some(isolated_browsers_path) = stage_isolated_chrome_cache(&env) else {
+        return;
+    };
+
+    let pg = ProvingGroundHandle::start(2440, None).expect("start proving ground");
+    let smoke_tasks = collie_smoke_actionability_tasks();
+    let expected_pages = smoke_tasks.len() as u64;
+    let plan_json = serde_json::to_value(&smoke_tasks).expect("serialize smoke plan");
+
+    let collie_on = run_collie_smoke_mode(
+        &pg,
+        &isolated_browsers_path,
+        expected_pages,
+        &plan_json,
+        CollieGuardMode::GuardOn,
+    );
+    assert!(
+        collie_on.ok,
+        "collie guard-on failed: {:?}",
+        collie_on.error
+    );
+    let on_sum = collie_on
+        .collie_actions
+        .as_ref()
+        .expect("on collie_actions");
+    assert_eq!(on_sum.actionability_pages_ran, expected_pages);
+    assert_eq!(on_sum.provenance_unguarded_actions, Some(0));
+    assert!(
+        verify_collie_same_work(
+            COLLIE_GUARD_ON_ARM,
+            CollieGuardMode::GuardOn,
+            expected_pages,
+            on_sum
+        )
+        .ok
+    );
+    assert!(
+        on_sum
+            .actionability_results
+            .iter()
+            .any(|r| r.task == "actionability/8" && r.verified)
+    );
+
+    let collie_off = run_collie_smoke_mode(
+        &pg,
+        &isolated_browsers_path,
+        expected_pages,
+        &plan_json,
+        CollieGuardMode::GuardOff,
+    );
+    assert!(
+        collie_off.ok,
+        "collie guard-off failed: {:?}",
+        collie_off.error
+    );
+    let off_sum = collie_off
+        .collie_actions
+        .as_ref()
+        .expect("off collie_actions");
+    assert_eq!(off_sum.actionability_pages_ran, expected_pages);
+    assert!(off_sum.actions_succeeded > 0);
+    assert!(
+        off_sum
+            .provenance_unguarded_actions
+            .is_some_and(|n| n >= off_sum.actions_succeeded)
+    );
+    assert!(
+        verify_collie_same_work(
+            COLLIE_GUARD_OFF_ARM,
+            CollieGuardMode::GuardOff,
+            expected_pages,
+            off_sum
+        )
+        .ok
+    );
+    assert!(
+        off_sum
+            .actionability_results
+            .iter()
+            .any(|r| r.task == "actionability/8" && !r.verified)
+    );
+    assert!(
+        off_sum
+            .actionability_results
+            .iter()
+            .any(|r| r.task == "actionability/9" && r.verified)
+    );
+    assert!(on_sum.actionability_pages_right > off_sum.actionability_pages_right);
+
+    verify_live_playwright_pair(&pg, expected_pages, &plan_json);
+}
+
+fn verify_live_collie_actionability_26_default_proxy(
+    pg: &ProvingGroundHandle,
+    isolated_browsers_path: &Path,
+    plan_json: &serde_json::Value,
+) {
+    pg.reset_observations().expect("reset observations");
+    let tmp = TempDir::new().expect("temp dir");
+    let spec_path = tmp.path().join("spec-26.json");
+    let out_path = tmp.path().join("out-26.json");
+    let mut spec = collie_smoke_spec(pg, 1, plan_json.clone(), CollieGuardMode::GuardOff);
+    spec.compile_axis = CompileAxis::Peak;
+    spec.guarantee_axis = GuaranteeAxis::Default;
+    "peak-default".clone_into(&mut spec.profile_name);
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).expect("spec")).expect("write");
+    let output = std::process::Command::new(bench_bin())
+        .args([
+            "__competitor-collie",
+            "--spec",
+            spec_path.to_str().expect("utf-8"),
+            "--out",
+            out_path.to_str().expect("utf-8"),
+        ])
+        .env("GOODFETCH_BROWSERS_PATH", isolated_browsers_path)
+        .output()
+        .expect("spawn __competitor-collie");
+    assert!(
+        output.status.success(),
+        "__competitor-collie (peak-default, actionability/26) failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let collie_out: AdapterTrialOutput =
+        serde_json::from_slice(&std::fs::read(&out_path).expect("read out")).expect("decode");
+    assert!(collie_out.ok, "collie_out error: {:?}", collie_out.error);
+    let sum = collie_out
+        .collie_actions
+        .as_ref()
+        .expect("collie_actions summary");
+    let page26 = sum
+        .actionability_results
+        .iter()
+        .find(|r| r.task == "actionability/26")
+        .expect("actionability/26 result");
+    assert_eq!(page26.actions_attempted, 50);
+    assert_eq!(page26.actions_succeeded, 50);
+    assert!(
+        page26.verified,
+        "actionability/26 under Peak x Default egress proxy must verify cleanly (zero false_success), got outcome={}",
+        page26.oracle_outcome
+    );
+}
+
+fn verify_live_warm_puppeteer_symmetry(pg: &ProvingGroundHandle, plan_json: serde_json::Value) {
+    if resolve_executable_on_path("node").is_none() {
+        return;
+    }
+    let ws = default_workspace_root();
+    let pup = load_competitor_dir(&default_registry_dir(&ws).join("puppeteer-stagehand"), &ws)
+        .expect("load puppeteer-stagehand manifest");
+    if !pup.dir.join("node_modules").is_dir() {
+        return;
+    }
+    let adapter = pup.dir.join("adapter.mjs");
+    let mut child = std::process::Command::new("node")
+        .arg(&adapter)
+        .arg("--warm")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("spawn puppeteer --warm");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).expect("read ready");
+    let ready: serde_json::Value = serde_json::from_str(&line).expect("parse ready");
+    assert_eq!(ready["type"], "ready");
+
+    pg.reset_observations().expect("reset observations");
+    let mut pup_spec = collie_smoke_spec(pg, 1, plan_json, CollieGuardMode::GuardOff);
+    pup_spec.compile_axis = CompileAxis::Base;
+    pup_spec.guarantee_axis = GuaranteeAxis::Matched;
+    let run_msg = json!({ "type": "run", "id": "trial-1", "spec": pup_spec });
+    writeln!(stdin, "{run_msg}").expect("write run");
+    stdin.flush().expect("flush run");
+
+    line.clear();
+    std::io::BufRead::read_line(&mut reader, &mut line).expect("read done");
+    let done: serde_json::Value = serde_json::from_str(&line).expect("parse done");
+    assert_eq!(done["type"], "done");
+    let pup_out: AdapterTrialOutput =
+        serde_json::from_value(done["result"].clone()).expect("decode puppeteer output");
+    assert!(pup_out.ok, "puppeteer error: {:?}", pup_out.error);
+    let pup_page26 = pup_out
+        .collie_actions
+        .as_ref()
+        .expect("puppeteer collie_actions")
+        .actionability_results
+        .iter()
+        .find(|r| r.task == "actionability/26")
+        .expect("puppeteer actionability/26");
+    assert!(
+        pup_page26.verified,
+        "puppeteer actionability/26 must verify cleanly, got {}",
+        pup_page26.oracle_outcome
+    );
+
+    // Before `quit`, the warm Node adapter must hold zero lingering browser
+    // child processes (`browser.close()` ran at end of trial).
+    #[cfg(target_os = "linux")]
+    {
+        let child_pid = child.id();
+        let children_path = format!("/proc/{child_pid}/task/{child_pid}/children");
+        if let Ok(children) = std::fs::read_to_string(&children_path) {
+            assert!(
+                children.trim().is_empty(),
+                "puppeteer --warm retained child browser process(es) `{}` across collie trials",
+                children.trim()
+            );
+        }
+    }
+
+    writeln!(stdin, "{}", json!({ "type": "quit" })).expect("write quit");
+    stdin.flush().expect("flush quit");
+    drop(stdin);
+    let status = child.wait().expect("wait puppeteer --warm");
+    assert!(status.success(), "puppeteer --warm exited with {status}");
+}
+
+#[test]
+fn live_collie_actionability_26_default_proxy_and_warm_puppeteer_symmetry() {
+    let env = TestEnv::new();
+    let Some(isolated_browsers_path) = stage_isolated_chrome_cache(&env) else {
+        return;
+    };
+
+    let pg = ProvingGroundHandle::start(2440, None).expect("start proving ground");
+    let clicks_task: Vec<_> = collie_actionability_tasks()
+        .into_iter()
+        .filter(|t| t.task == "actionability/26")
+        .collect();
+    assert_eq!(clicks_task.len(), 1);
+    let plan_json = serde_json::to_value(&clicks_task).expect("serialize actionability/26 plan");
+
+    verify_live_collie_actionability_26_default_proxy(&pg, &isolated_browsers_path, &plan_json);
+    verify_live_warm_puppeteer_symmetry(&pg, plan_json);
 }

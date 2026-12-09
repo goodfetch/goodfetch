@@ -8842,7 +8842,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "EdgeHandlersUnsupportedDetails": {
       "description": "What `edge_handlers_unsupported` details.",
@@ -17838,7 +17839,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "NotificationHandlerFailedDetails": {
       "description": "What `notification_handler_failed` details.",
@@ -21328,7 +21330,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "PluginLimitExceededDetails": {
       "description": "What `plugin_limit_exceeded` details (ADR 0033).",

@@ -46,8 +46,208 @@ function findChromiumExecutable() {
   return undefined;
 }
 
+const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
+
+function installEffectsTracker() {
+  if (window.gfEffectsTracker) return;
+  const state = { started: 0, pending: 0, waiters: [] };
+  const orig = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    state.started += 1;
+    state.pending += 1;
+    const p = orig(...args);
+    const settle = () => {
+      state.pending -= 1;
+      if (state.pending === 0) {
+        queueMicrotask(() => {
+          if (state.pending === 0) {
+            const ws = state.waiters.splice(0);
+            for (const w of ws) w();
+          }
+        });
+      }
+    };
+    p.then(settle, settle);
+    return p;
+  };
+  window.gfEffectsTracker = state;
+}
+
+function waitForEffectsAndDone(timeoutMs) {
+  return new Promise((resolve) => {
+    const state = window.gfEffectsTracker;
+    if (
+      document.querySelector("#done")?.textContent === "done" &&
+      (!state || state.pending === 0)
+    ) {
+      resolve(true);
+      return;
+    }
+    if (state && state.started === 0) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (observer) observer.disconnect();
+      resolve(ok);
+    };
+    const check = () => {
+      const done = document.querySelector("#done")?.textContent === "done";
+      if (done && (!state || state.pending === 0)) {
+        finish(true);
+      } else if (state && state.pending === 0) {
+        queueMicrotask(() => {
+          if (!state || state.pending === 0) {
+            finish(document.querySelector("#done")?.textContent === "done");
+          }
+        });
+      }
+    };
+    const doneEl = document.querySelector("#done");
+    const observer = doneEl ? new MutationObserver(check) : null;
+    if (observer && doneEl) {
+      observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
+    }
+    if (state) state.waiters.push(check);
+    const timer = setTimeout(
+      () => finish(document.querySelector("#done")?.textContent === "done"),
+      timeoutMs,
+    );
+    check();
+  });
+}
+
+// Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
+// keep the adapter process warm across `--warm` trials, but launch and close a
+// fresh Chromium instance per trial so no adapter skips browser launch cost.
+async function runCollieActionabilityTrial(spec, started) {
+  const executablePath = findChromiumExecutable();
+  const pgAddr = spec.proving_ground_addr;
+  const hostIp = pgAddr.slice(0, pgAddr.lastIndexOf(":"));
+  const force = Boolean(spec.extra?.force);
+  const guardMode = force ? "guard-off" : "guard-on";
+  const actionTimeout = Math.max(100, Number(spec.extra?.action_timeout_ms || 1000));
+  const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
+
+  const tasksRes = await fetch(`http://${pgAddr}/tasks`);
+  if (!tasksRes.ok) {
+    throw new Error(`GET /tasks returned HTTP ${tasksRes.status}`);
+  }
+  const tasksPayload = await tasksRes.json();
+  const taskUrls = new Map();
+  for (const t of tasksPayload.tasks || []) {
+    if (t.id && t.start_url) {
+      taskUrls.set(t.id, t.start_url);
+    }
+  }
+
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath,
+    args: [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`],
+  });
+
+  const items = [];
+  const results = [];
+  let totalAttempted = 0;
+  let totalSucceeded = 0;
+
+  try {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    for (const entry of plan) {
+      const url = taskUrls.get(entry.task);
+      if (!url) {
+        throw new Error(`Proving ground /tasks missing ${entry.task}`);
+      }
+      await page.goto(url, { waitUntil: "load", timeout: spec.timeout_ms || 30000 });
+      await page.evaluate(installEffectsTracker);
+      items.push({ url, status: 200, bytes: 0 });
+
+      let attempted = 0;
+      let succeeded = 0;
+      let toolSucceeded = true;
+      for (const step of entry.steps || []) {
+        attempted += 1;
+        totalAttempted += 1;
+        try {
+          if (step.action === "click") {
+            await page.locator(step.selector).click({ force, timeout: actionTimeout });
+          } else if (step.action === "fill") {
+            await page.locator(step.selector).fill(step.value, { force, timeout: actionTimeout });
+          } else if (step.action === "press") {
+            await page.locator(step.selector).press(step.key, { timeout: actionTimeout });
+          }
+          succeeded += 1;
+          totalSucceeded += 1;
+        } catch {
+          toolSucceeded = false;
+          break;
+        }
+      }
+
+      if (toolSucceeded) {
+        await page.evaluate(waitForEffectsAndDone, COLLIE_DONE_WAIT_TIMEOUT_MS);
+      }
+
+      const oracleRes = await fetch(`http://${pgAddr}/oracle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: entry.task,
+          status: toolSucceeded ? "success" : "failure",
+          records: [],
+          files: [],
+        }),
+      });
+      const oracleJson = await oracleRes.json();
+      const outcome = String(oracleJson.outcome || "unknown");
+      results.push({
+        task: entry.task,
+        tool_succeeded: toolSucceeded,
+        oracle_outcome: outcome,
+        verified: outcome === "verified",
+        actions_attempted: attempted,
+        actions_succeeded: succeeded,
+      });
+    }
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+
+  const pagesRight = results.filter((r) => r.verified).length;
+  return {
+    ok: true,
+    error: null,
+    pages_fetched: results.length,
+    items,
+    browser_launched: true,
+    elapsed_ms: performance.now() - started,
+    collie_actions: {
+      guard_mode: guardMode,
+      force,
+      actions_attempted: totalAttempted,
+      actions_succeeded: totalSucceeded,
+      actionability_pages_ran: results.length,
+      actionability_pages_right: pagesRight,
+      actionability_results: results,
+      provenance_unguarded_actions: null,
+      provenance_forced_missing_unguarded: 0,
+      cdp_commands: null,
+    },
+  };
+}
+
 async function runTrial(spec) {
   const started = performance.now();
+  if (spec.scenario === "collie") {
+    return runCollieActionabilityTrial(spec, started);
+  }
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const executablePath = findChromiumExecutable();
   const pgAddr = spec.proving_ground_addr;

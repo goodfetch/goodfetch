@@ -90,7 +90,15 @@ pub(crate) struct Settlement {
     pub(crate) transaction: String,
     pub(crate) network: String,
     pub(crate) payer: String,
+    #[serde(serialize_with = "serialize_u128_as_str")]
     pub(crate) settled_amount: u128,
+}
+
+fn serialize_u128_as_str<S: serde::Serializer>(
+    value: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&value.to_string())
 }
 
 /// Why a payment failed verification or settlement.
@@ -339,7 +347,12 @@ async fn handle_http(
             let Some(req) = read_body(request).await else {
                 return http::json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({"success": false, "errorReason": "malformed"}),
+                    &json!({
+                        "success": false,
+                        "errorReason": "malformed",
+                        "transaction": "",
+                        "network": NETWORK,
+                    }),
                 );
             };
             match facilitator.settle(&req.payment_payload, &req.payment_requirements) {
@@ -353,6 +366,8 @@ async fn handle_http(
                     &json!({
                         "success": false,
                         "errorReason": reason.code(),
+                        "transaction": "",
+                        "network": NETWORK,
                     }),
                 ),
             }

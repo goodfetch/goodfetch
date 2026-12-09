@@ -46,6 +46,10 @@ const UPTO_MAX_ATOMIC: u128 = 20_000;
 /// High price for the refusal task (`500_000` = $0.50).
 const REFUSAL_PRICE_USD_HEADER: &str = "USD 0.50";
 
+/// Bounds matching `goodfetch-x402-wire`'s default header and JSON limits.
+const MAX_PAYMENT_HEADER_BYTES: usize = 64 * 1024;
+const MAX_PAYMENT_JSON_BYTES: usize = 48 * 1024;
+
 /// Outcome of an interrupted payment, as declared by the task and reported by
 /// the oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -438,10 +442,18 @@ impl Payments {
                 return self.x402_402(scheme, max_amount, target, "replay");
             }
         }
+        if encoded.len() > MAX_PAYMENT_HEADER_BYTES {
+            self.record_refused(task_id);
+            return self.x402_402(scheme, max_amount, target, "malformed");
+        }
         let Ok(decoded) = BASE64.decode(encoded.as_bytes()) else {
             self.record_refused(task_id);
             return self.x402_402(scheme, max_amount, target, "malformed");
         };
+        if decoded.len() > MAX_PAYMENT_JSON_BYTES {
+            self.record_refused(task_id);
+            return self.x402_402(scheme, max_amount, target, "malformed");
+        }
         let Ok(payment) = serde_json::from_slice::<PaymentPayload>(&decoded) else {
             self.record_refused(task_id);
             return self.x402_402(scheme, max_amount, target, "malformed");
@@ -602,6 +614,13 @@ impl Payments {
                     "paymentIdentifierSupported": true,
                 },
             }],
+            "extensions": {
+                "payment-identifier": {
+                    "info": {
+                        "required": false,
+                    },
+                },
+            },
         });
         let encoded =
             BASE64.encode(&serde_json::to_vec(&body).expect("invariant: 402 body serializes"));

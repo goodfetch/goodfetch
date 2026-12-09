@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use serde::Deserialize;
+use sfv::FieldType as _;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -187,18 +188,25 @@ fn parse_request_verifier(
 fn covered_signature_agent_key(
     base: &web_bot_auth::message_signatures::SignatureBase,
 ) -> Option<&str> {
-    base.components.keys().find_map(|component| {
+    for component in base.components.keys() {
         if let CoveredComponent::HTTP(HTTPField { name, parameters }) = component
             && name == "signature-agent"
+            && parameters
+                .0
+                .iter()
+                .all(|parameter| matches!(parameter, HTTPFieldParameters::Key(_)))
         {
-            parameters.0.iter().find_map(|parameter| match parameter {
-                HTTPFieldParameters::Key(key) => Some(key.as_str()),
-                _ => None,
-            })
-        } else {
-            None
+            return parameters
+                .0
+                .iter()
+                .rev()
+                .find_map(|parameter| match parameter {
+                    HTTPFieldParameters::Key(key) => Some(key.as_str()),
+                    _ => None,
+                });
         }
-    })
+    }
+    None
 }
 
 async fn resolve_agent_keys(agent_uri: &str) -> Result<JSONWebKeySet, String> {
@@ -222,8 +230,9 @@ async fn resolve_agent_keys(agent_uri: &str) -> Result<JSONWebKeySet, String> {
 }
 
 /// Parses `Signature-Agent` headers in either RFC 9651 `sf-string` (`cloudflare`)
-/// or `sf-dictionary` (`ietf_01`) form, enforcing that the covered component's
-/// `;key` parameter matches the wire representation.
+/// or `sf-dictionary` (`ietf_01`) form using `sfv`, enforcing that the covered
+/// component's `;key` parameter matches the wire representation and rejecting
+/// unknown or malformed parameters.
 fn parse_signature_agent(headers: &[&str], covered_key: Option<&str>) -> Result<String, String> {
     if headers.is_empty() {
         return Err("no Signature-Agent names a key directory".to_owned());
@@ -237,111 +246,58 @@ fn parse_signature_agent(headers: &[&str], covered_key: Option<&str>) -> Result<
                 "sf-string Signature-Agent must not be covered with a ;key parameter".to_owned(),
             );
         }
-        let first = headers[0].trim();
-        return parse_sf_string(first)
-            .ok_or_else(|| "Signature-Agent sf-string is malformed".to_owned());
+        let mut first_uri = None;
+        for header in headers {
+            let item = sfv::Parser::new(header)
+                .parse_item::<sfv::Item>()
+                .map_err(|_| "Signature-Agent sf-string is malformed".to_owned())?;
+            let uri = item
+                .bare_item
+                .as_string()
+                .ok_or_else(|| "Signature-Agent sf-string is malformed".to_owned())?
+                .as_str()
+                .to_owned();
+            if !item.params.is_empty() {
+                return Err("Signature-Agent sf-string must not carry parameters".to_owned());
+            }
+            if first_uri.is_none() {
+                first_uri = Some(uri);
+            }
+        }
+        return first_uri.ok_or_else(|| "no Signature-Agent names a key directory".to_owned());
     }
     let Some(expected_key) = covered_key else {
         return Err(
             "sf-dictionary Signature-Agent must be covered with a ;key parameter".to_owned(),
         );
     };
-    let mut matched: Option<String> = None;
+    let mut dictionary = sfv::Dictionary::new();
     for header in headers {
-        for member in split_dictionary_members(header) {
-            let member = member.trim();
-            if member.is_empty() {
-                continue;
-            }
-            let Some((key, rest)) = member.split_once('=') else {
-                return Err("Signature-Agent sf-dictionary member is malformed".to_owned());
-            };
-            if key.trim() == expected_key {
-                let value_part = strip_sf_item_parameters(rest.trim())
-                    .ok_or_else(|| "Signature-Agent dictionary value is malformed".to_owned())?;
-                let uri = parse_sf_string(value_part).ok_or_else(|| {
-                    "Signature-Agent dictionary value must be an sf-string".to_owned()
-                })?;
-                matched = Some(uri);
-            }
-        }
+        dictionary = sfv::Parser::new(header)
+            .parse_dictionary_with_visitor(dictionary)
+            .map_err(|_| "Signature-Agent sf-dictionary is malformed".to_owned())?;
     }
-    matched.ok_or_else(|| {
-        format!("Signature-Agent sf-dictionary has no member for key `{expected_key}`")
-    })
-}
-
-/// Splits an RFC 9651 dictionary header into top-level comma-separated members,
-/// respecting double-quoted strings and backslash escapes.
-fn split_dictionary_members(header: &str) -> Vec<&str> {
-    let mut members = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (index, byte) in header.bytes().enumerate() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_quotes = false;
-            }
-        } else if byte == b'"' {
-            in_quotes = true;
-        } else if byte == b',' {
-            members.push(&header[start..index]);
-            start = index + 1;
-        }
+    if dictionary.is_empty() {
+        return Err("Signature-Agent sf-dictionary must not be empty".to_owned());
     }
-    members.push(&header[start..]);
-    members
-}
-
-/// Returns the leading double-quoted RFC 9651 string slice of an item, ignoring
-/// any trailing `;param` suffixes after the closing quote.
-fn strip_sf_item_parameters(item: &str) -> Option<&str> {
-    let bytes = item.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return None;
+    let Some(entry) = dictionary.get(expected_key) else {
+        return Err(format!(
+            "Signature-Agent sf-dictionary has no member for key `{expected_key}`"
+        ));
+    };
+    let sfv::ListEntry::Item(item) = entry else {
+        return Err("Signature-Agent dictionary value must be an sf-string".to_owned());
+    };
+    let uri = item
+        .bare_item
+        .as_string()
+        .ok_or_else(|| "Signature-Agent dictionary value must be an sf-string".to_owned())?
+        .as_str()
+        .to_owned();
+    if !item.params.is_empty() {
+        return Err("Signature-Agent dictionary member carries unsupported parameters".to_owned());
     }
-    let mut escaped = false;
-    for (index, &byte) in bytes.iter().enumerate().skip(1) {
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            let rest = item[index + 1..].trim_start();
-            if rest.is_empty() || rest.starts_with(';') {
-                return Some(&item[..=index]);
-            }
-            return None;
-        }
-    }
-    None
-}
-
-/// Parses an RFC 9651 double-quoted string (`"..."`) into its unescaped text.
-fn parse_sf_string(raw: &str) -> Option<String> {
-    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(character) = chars.next() {
-        if character == '\\' {
-            let next = chars.next()?;
-            if matches!(next, '"' | '\\') {
-                out.push(next);
-            } else {
-                return None;
-            }
-        } else if character == '"' || !matches!(character, ' '..='~') {
-            return None;
-        } else {
-            out.push(character);
-        }
-    }
-    Some(out)
+    Ok(uri)
 }
 
 /// The keys of the directory at `url`, each proven by the directory's own
@@ -401,25 +357,27 @@ async fn directory(url: &str) -> Result<JSONWebKeySet, String> {
     Ok(keys)
 }
 
-/// Checks that `response` carries an RFC 9530 `Content-Digest` header whose
-/// `sha-256` member matches `response.body`.
+/// Checks that `response`'s combined RFC 9530 `Content-Digest` headers carry a
+/// final (RFC 9651 §4.2.2 last-key-wins) `sha-256` member matching `response.body`.
 fn verify_content_digest(response: &Response) -> Result<(), String> {
-    let Some(header) = response.header("content-digest") else {
+    let headers = response.headers_named("content-digest");
+    if headers.is_empty() {
         return Err("the key directory is missing Content-Digest".to_owned());
-    };
-    let expected = format!(
-        "sha-256=:{}:",
-        BASE64.encode(&Sha256::digest(&response.body))
-    );
-    let mut matched = false;
-    for member in header.split(',') {
-        let member = member.trim();
-        let value = member.split(';').next().unwrap_or_default().trim();
-        if value == expected {
-            matched = true;
-            break;
-        }
     }
+    let mut dictionary = sfv::Dictionary::new();
+    for header in headers {
+        dictionary = sfv::Parser::new(header)
+            .parse_dictionary_with_visitor(dictionary)
+            .map_err(|_| "the key directory Content-Digest is malformed".to_owned())?;
+    }
+    let expected = Sha256::digest(&response.body);
+    let matched = dictionary
+        .get("sha-256")
+        .and_then(|entry| match entry {
+            sfv::ListEntry::Item(item) => item.bare_item.as_byte_sequence(),
+            sfv::ListEntry::InnerList(_) => None,
+        })
+        .is_some_and(|digest| digest == expected.as_slice());
     if !matched {
         return Err("the key directory Content-Digest does not match the body".to_owned());
     }
@@ -432,16 +390,21 @@ fn prove(response: &Response, authority: &str, keyring: &KeyRing) -> Vec<String>
         response,
         authority,
     };
-    let labels: Vec<String> = response
-        .header("signature-input")
-        .map(|input| {
-            input
-                .split(',')
-                .filter_map(|member| member.split_once("=("))
-                .map(|(label, _)| label.trim().to_owned())
-                .collect()
+    let mut signature_inputs = sfv::Dictionary::new();
+    for header in response.headers_named("signature-input") {
+        let Ok(parsed) = sfv::Parser::new(header).parse_dictionary_with_visitor(signature_inputs)
+        else {
+            return Vec::new();
+        };
+        signature_inputs = parsed;
+    }
+    let labels: Vec<String> = signature_inputs
+        .into_iter()
+        .filter_map(|(label, entry)| match entry {
+            sfv::ListEntry::InnerList(_) => Some(label.as_str().to_owned()),
+            sfv::ListEntry::Item(_) => None,
         })
-        .unwrap_or_default();
+        .collect();
     labels
         .iter()
         .filter_map(|label| {
@@ -454,7 +417,18 @@ fn prove(response: &Response, authority: &str, keyring: &KeyRing) -> Vec<String>
                         .is_some_and(|tag| tag.as_str() == "http-message-signatures-directory")
             })
             .ok()?;
-            let components = &verifier.parsed.base.components;
+            let base = &verifier.parsed.base;
+            let details = &base.parameters.details;
+            if base.parameters.raw.get("alg").is_some()
+                && details.algorithm == Some(Algorithm::HmacSha256)
+            {
+                return None;
+            }
+            let advisory = details.possibly_insecure(|_| false);
+            if advisory.is_created_in_future != Some(false) || advisory.is_expired != Some(false) {
+                return None;
+            }
+            let components = &base.components;
             let covers_authority_req = components.keys().any(|component| {
                 matches!(
                     component,
@@ -471,7 +445,7 @@ fn prove(response: &Response, authority: &str, keyring: &KeyRing) -> Vec<String>
             if !covers_authority_req || !covers_content_digest {
                 return None;
             }
-            let key = verifier.parsed.base.parameters.details.keyid.clone()?;
+            let key = details.keyid.clone()?;
             verifier.verify(keyring, None).ok().map(|_| key)
         })
         .collect()
@@ -501,6 +475,14 @@ impl Response {
             .iter()
             .find(|(field, _)| field == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    fn headers_named(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 }
 
@@ -587,17 +569,21 @@ fn field_values(headers: &[(String, String)], field: &HTTPField) -> Vec<String> 
     match key {
         None => values.collect(),
         Some(key) => {
-            let mut last = None;
+            let mut dictionary = sfv::Dictionary::new();
             for value in values {
-                for member in split_dictionary_members(&value) {
-                    if let Some((name, member_value)) = member.trim().split_once('=')
-                        && name.trim() == key
-                    {
-                        last = Some(member_value.trim().to_owned());
-                    }
-                }
+                let Ok(parsed) = sfv::Parser::new(&value).parse_dictionary_with_visitor(dictionary)
+                else {
+                    return Vec::new();
+                };
+                dictionary = parsed;
             }
-            last.into_iter().collect()
+            match dictionary.get(key.as_str()) {
+                Some(sfv::ListEntry::Item(item)) => vec![item.serialize()],
+                Some(entry @ sfv::ListEntry::InnerList(_)) => {
+                    vec![entry.clone()].serialize().into_iter().collect()
+                }
+                None => Vec::new(),
+            }
         }
     }
 }
@@ -662,3 +648,6 @@ impl SignedMessage for Directory<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -378,6 +378,9 @@ suppaftp = { version = "13.0.0", default-features = false, features = ["rustls-r
 # The Proving ground's identity site verifies Web Bot Auth signatures with
 # Cloudflare's own verifier, as the lab's did with its npm package (#162).
 web-bot-auth = { version = "0.8.0", default-features = false }
+# RFC 9651 Structured Field Values parser for Content-Usage, Content-Digest and
+# Signature-Agent headers; the version web-bot-auth already links.
+sfv = { version = "0.16.1", default-features = false, features = ["parsed-types"] }
 # An identified Session signs each request it sends, and the identity
 # site's tests sign as an agent would: web-bot-auth's signer takes its
 # covered components as an `IndexMap` and its keys as Ed25519.

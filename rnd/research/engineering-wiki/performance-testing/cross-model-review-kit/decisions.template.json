@@ -1,0 +1,18 @@
+{
+  "grouped_sha256": "REPLACE with printed grouped SHA-256",
+  "decisions": [
+    {
+      "claim_id": "W01-Q1",
+      "disposition": "CONFIRMED",
+      "rationale": "REPLACE with scope-specific explanation, evidence weighing, and why competing evidence or remaining limits matter",
+      "sources": [
+        {
+          "url": "https://example.org",
+          "locator": "REPLACE with immutable source and claim-specific locator"
+        }
+      ],
+      "dissent": "REPLACE with alias-specific dissent or explicit none",
+      "edits": []
+    }
+  ]
+}

@@ -797,11 +797,32 @@ impl RunState {
     /// # Errors
     ///
     /// The run file's.
+    fn apply_drained_tally_deltas(&mut self) {
+        let deltas = self.stored.invariants().take_drained_tally_deltas();
+        if deltas.is_empty() {
+            return;
+        }
+        let tally = Arc::make_mut(&mut self.tally);
+        for delta in deltas {
+            tally.apply_drained_domain(delta.deleted_pending, &delta.outcome_decrements);
+        }
+    }
+
     pub(crate) async fn waiting(
         &mut self,
         key: Option<String>,
         bound: usize,
     ) -> Result<Vec<Waiting>, StateError> {
+        self.apply_drained_tally_deltas();
+        let invariants = self.stored.invariants();
+        let has_draining = invariants.has_draining_out();
+        if has_draining
+            && key
+                .as_deref()
+                .is_some_and(|k| invariants.is_draining_out(k))
+        {
+            return Ok(Vec::new());
+        }
         self.kept.seen(self.stored.commits());
         // Those it leaves out could take a key's whole bound: it reads
         // past them.
@@ -811,10 +832,16 @@ impl RunState {
         } else {
             self.stored.waiting(key.clone(), read, true).await?
         };
-        waiting.retain(|waiting| !self.kept.holds(&waiting.id));
+        let invariants = self.stored.invariants();
+        waiting.retain(|waiting| {
+            !self.kept.holds(&waiting.id)
+                && (!has_draining || !invariants.is_draining_out(&waiting.key))
+        });
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
         for pending in self.kept.pending(key.as_deref()) {
-            if known.insert(pending.id.clone()) {
+            if (!has_draining || !invariants.is_draining_out(&pending.key))
+                && known.insert(pending.id.clone())
+            {
                 waiting.push(pending.clone());
             }
         }
@@ -830,6 +857,10 @@ impl RunState {
     ///
     /// The run file's.
     pub(crate) async fn any_pending(&mut self) -> Result<bool, StateError> {
+        self.apply_drained_tally_deltas();
+        if self.stored.invariants().has_draining_out() {
+            return Ok(true);
+        }
         self.kept.seen(self.stored.commits());
         if self.kept.pending(None).next().is_some() {
             return Ok(true);

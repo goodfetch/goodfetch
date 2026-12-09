@@ -216,9 +216,9 @@ pub struct HandoffDomainRequest {
 pub struct HandoffDomainResponse {
     /// `true` once state (including any Wall allowance refetch stops) is
     /// durably installed on a live target Partition; `false` when the target
-    /// Partition is no longer live (nothing was written; ended sources retain
-    /// `partition_domain_state`, `visited`, and `refetch_stops` for
-    /// `runs adopt`, while live sources retain `refetch_stops` pending #4475).
+    /// Partition is no longer live (nothing was written; both live and ended
+    /// sources retain pending `work_items`, `payloads`, `visited`,
+    /// `partition_domain_state`, and `refetch_stops` for `runs adopt`).
     pub acked: bool,
     /// Map epoch confirmed by the new owner.
     pub map_epoch: u64,

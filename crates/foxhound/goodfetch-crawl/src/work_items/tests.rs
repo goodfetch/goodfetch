@@ -545,12 +545,14 @@ proptest! {
     }
 }
 
-/// Regression for `#249` (`P20`):
-/// 1. `remove_domain_pending_and_counts` decodes `o.outcome` JSON and decrements
-///    only the handed-off domain's exact `(kind, name)` row in `request_counts`,
-///    leaving other domains' `skipped`/`blocked` counts untouched.
-/// 2. `export_and_remove_domains` evicts deleted pending identities from
-///    in-memory `UnwrittenVisits`.
+/// Regression for `#249` (`P20`) and `#4475`:
+/// 1. `export_domains` is read-only and leaves pending `work_items`,
+///    `payloads`, `visited`, `partition_domain_state`, and `request_counts`
+///    intact pre-RPC.
+/// 2. `remove_drained_domain` deletes pending rows & attached state, decodes
+///    `o.outcome` JSON to decrement only the handed-off domain's exact
+///    `(kind, name)` row in `request_counts`, and returns deleted pending
+///    identities so `forget_visited` evicts them from `UnwrittenVisits`.
 /// 3. `install_domain_handoff` computes canonical `visited.identity` (POST body
 ///    SHA-256 and declared `key:`) via `Key::of` + `Fixed::of`.
 ///
@@ -801,12 +803,37 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             expected_declared_identity.clone(),
         ]);
 
-    // Export & remove `moving.test`:
-    let snapshots =
-        super::export_and_remove_domains(&conn, &invariants, &["moving.test".to_owned()]).unwrap();
+    // Export `moving.test` read-only (#4475): zero rows deleted pre-RPC.
+    let snapshots = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap();
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].pending.len(), 2);
     assert_eq!(snapshots[0].pending[1].key.as_deref(), Some("custom-k1"));
+    let pending_before_commit: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_items WHERE domain_key = 'moving.test' AND status = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending_before_commit, 2,
+        "export_domains must leave pending work_items intact pre-RPC"
+    );
+    let visited_before_commit: i64 = conn
+        .query_row("SELECT COUNT(*) FROM visited", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        visited_before_commit, 2,
+        "export_domains must leave pending visited rows intact pre-RPC"
+    );
+
+    // Post-ack removal deletes pending rows, decrements request_counts, and
+    // evicts deleted pending visits from `UnwrittenVisits`.
+    let drained = super::remove_drained_domain(&conn, "moving.test").unwrap();
+    assert_eq!(drained.tally_delta.deleted_pending, 2);
+    invariants
+        .frontier()
+        .forget_visited(&drained.deleted_pending_visits);
 
     // 1. Exact request_counts preserved for `kept.test`, decremented for `moving.test`.
     let counts: BTreeMap<(String, String), i64> = conn

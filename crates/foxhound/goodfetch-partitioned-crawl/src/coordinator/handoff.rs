@@ -581,35 +581,49 @@ async fn cleanup_acked_source_domain(
             "failed removing transferred refetch stop from source after ack"
         );
     }
-    if let SourceCleanup::Ended {
-        run_file,
-        run_epoch,
-    } = cleanup
-        && !transferred_areas.is_empty()
-    {
-        let cleanup_path = run_file.clone();
-        let expected_run_epoch = *run_epoch;
-        let domain = domain_key.to_owned();
-        if let Err(error) = state
-            .run_blocking(move || {
-                remove_ended_domain_state(
-                    &cleanup_path,
-                    expected_run_epoch,
-                    &domain,
-                    &transferred_areas,
-                )
-            })
-            .await
-        {
-            tracing::warn!(
-                run_id = %source_run_id,
-                domain = %domain_key,
-                path = %run_file.display(),
-                expected_run_epoch,
-                %error,
-                "failed removing transferred partition_domain_state from ended source after ack"
-            );
+    match cleanup {
+        SourceCleanup::Live => {
+            if let Err(error) = state
+                .commit_drained_domain_if_live(source_run_id, domain_key.to_owned())
+                .await
+            {
+                tracing::warn!(
+                    run_id = %source_run_id,
+                    domain = %domain_key,
+                    %error,
+                    "failed committing drained domain rows on live source after ack"
+                );
+            }
         }
+        SourceCleanup::Ended {
+            run_file,
+            run_epoch,
+        } if !transferred_areas.is_empty() => {
+            let cleanup_path = run_file.clone();
+            let expected_run_epoch = *run_epoch;
+            let domain = domain_key.to_owned();
+            if let Err(error) = state
+                .run_blocking(move || {
+                    remove_ended_domain_state(
+                        &cleanup_path,
+                        expected_run_epoch,
+                        &domain,
+                        &transferred_areas,
+                    )
+                })
+                .await
+            {
+                tracing::warn!(
+                    run_id = %source_run_id,
+                    domain = %domain_key,
+                    path = %run_file.display(),
+                    expected_run_epoch,
+                    %error,
+                    "failed removing transferred partition_domain_state from ended source after ack"
+                );
+            }
+        }
+        SourceCleanup::Ended { .. } => {}
     }
 }
 
@@ -639,7 +653,7 @@ fn log_unacked_domain_handoff(
                 target_run_id = %target_run_id,
                 domain = %domain_key,
                 map_epoch,
-                "receiver returned acked=false for live-source domain handoff; retaining refetch_stops (pending items and domain state already drained pre-RPC per #4475)"
+                "receiver returned acked=false for live-source domain handoff; retaining pending work_items, payloads, visited, partition_domain_state, and refetch_stops"
             );
         }
     }
@@ -734,6 +748,7 @@ async fn execute_domain_handoffs(
         let payload = serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes");
         let ack = send_handoff_with_retry(peer, clock, &mv, &payload).await?;
         if ack.acked {
+            activate_acked_domain(peer, crawl_id, &mv, map_epoch).await?;
             cleanup_acked_source_domain(
                 state,
                 run_index,
@@ -744,7 +759,6 @@ async fn execute_domain_handoffs(
                 transferred_areas,
             )
             .await;
-            activate_acked_domain(peer, crawl_id, &mv, map_epoch).await?;
             handed_off.push(mv.domain_key);
         } else {
             log_unacked_domain_handoff(

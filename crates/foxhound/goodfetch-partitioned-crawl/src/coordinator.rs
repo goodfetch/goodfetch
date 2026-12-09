@@ -518,6 +518,18 @@ impl State {
         }
     }
 
+    async fn commit_drained_domain_if_live(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+    ) -> Result<(), CallError> {
+        match self.runtime.commit_drained_domain(run_id, domain_key).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn fence_live_domains(&self, source_run_id: &RunId, domains: Vec<String>) {
         if self.runtime.is_live(source_run_id).await {
             let _ = self.runtime.fence_domains(source_run_id, domains).await;

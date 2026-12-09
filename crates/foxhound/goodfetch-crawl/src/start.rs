@@ -293,9 +293,10 @@ impl CrawlRuntime {
     }
 
     /// Fences `domains` on live Partition `run_id`, waits for their in-flight
-    /// requests to end, seals the current Run-state batch, extracts their
-    /// pending URLs, seen fingerprints and per-domain state, and removes them
-    /// from `run_id` (ADR 0054 and ADR 0142).
+    /// requests to end, seals the current Run-state batch, and exports their
+    /// pending URLs, seen fingerprints and per-domain state without deleting
+    /// source rows until [`Self::commit_drained_domain`] runs post-ack (ADR
+    /// 0054, ADR 0142, #4475).
     ///
     /// # Errors
     ///
@@ -304,7 +305,7 @@ impl CrawlRuntime {
     /// # Cancel safety
     ///
     /// Not cancel-safe: dropping the future after the command is sent may
-    /// leave the domains fenced or already drained without returning their
+    /// leave the domains fenced or draining out without returning their
     /// handoff snapshots to the caller.
     pub async fn fence_and_drain_domains(
         &self,
@@ -416,6 +417,61 @@ impl CrawlRuntime {
             .unfence_domains(domains)
             .await
             .map_err(|error| map_handoff_state_error(run_id, "unfence domains", &error))
+    }
+
+    /// Commits a previously drained domain's source-side deletion on live
+    /// Partition `run_id` after the receiving Partition durably acknowledged
+    /// and activated the handoff (#4475): deletes pending `work_items`,
+    /// `payloads`, pending `visited`, and `partition_domain_state`, updates
+    /// `request_counts`, evicts deleted pending visits from in-memory
+    /// `UnwrittenVisits`, lifts the draining-out fence, and wakes the delivery
+    /// loop so an emptied Partition can finish.
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; a queued delete
+    /// on the Run-state writer may still commit.
+    pub async fn commit_drained_domain(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(partition_not_live(run_id));
+        };
+        let domain_for_write = domain_key.clone();
+        let drained = live
+            .run
+            .state()
+            .write(move |connection| {
+                work_items::remove_drained_domain(connection, &domain_for_write)
+            })
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!(
+                        "failed committing drained domain `{domain_key}` on `{run_id}`: {error}"
+                    ),
+                )
+            })?;
+        live.invariants
+            .frontier()
+            .forget_visited(&drained.deleted_pending_visits);
+        live.invariants
+            .commit_draining_out(&domain_key, drained.tally_delta);
+        if let Err(error) = live.asking.unfence_domains(vec![domain_key]).await {
+            tracing::debug!(
+                %error,
+                run_id = %run_id,
+                "delivery loop closed before commit_drained_domain wake arrived"
+            );
+        }
+        Ok(())
     }
 }
 

@@ -198,8 +198,8 @@ struct Rules {
 enum Gap {
     /// First token in the scanned text.
     Start,
-    /// Separated only by spaces/tabs, a single non-heading line wrap, or
-    /// Markdown emphasis (`*`).
+    /// Separated only by spaces/tabs, a single non-heading line wrap,
+    /// Markdown emphasis (`*`, `_`), or quotation marks.
     Space,
     /// Separated by a single hyphen (`-`) with no surrounding punctuation.
     Hyphen,
@@ -395,14 +395,13 @@ fn read_rules(root: &Path) -> Result<Rules> {
         }
         let mut between = Vec::with_capacity(entry.between.len());
         for raw in &entry.between {
-            let parsed = tokens(raw);
-            if parsed.len() != 1 {
+            let Ok([token]): Result<[Token; 1], _> = tokens(raw).try_into() else {
                 bail!(
                     "{LIST}: combination {:?} between entry {raw:?} must be a single word",
                     entry.name
                 );
-            }
-            between.push(parsed.into_iter().next().expect("len == 1").word);
+            };
+            between.push(token.word);
         }
         combinations.push(Combination {
             name: entry.name,
@@ -865,9 +864,13 @@ fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<
 }
 
 fn is_soft_gap(separator: &str) -> bool {
-    separator
-        .chars()
-        .all(|character| character.is_whitespace() || character == '*')
+    separator.chars().all(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '*' | '_' | '"' | '\u{201c}' | '\u{201d}' | '\'' | '\u{2018}' | '\u{2019}'
+            )
+    })
 }
 
 /// The words of a text, lowercased: runs of letters and digits, with the gap
@@ -1060,36 +1063,86 @@ pub(crate) fn blank_code_spans(text: &str) -> String {
     output
 }
 
-/// Blanks each link destination, `[text](destination)`, and each autolink,
-/// `<scheme:…>`.
+/// Blanks each Markdown link's destination and surrounding link delimiters
+/// (`[text](destination)` -> ` text             `) while keeping link text
+/// contiguous inside its clause, and blanks each autolink's interior
+/// (`<scheme:…>`).
 fn blank_links(text: &str) -> String {
     let characters: Vec<char> = text.chars().collect();
     let mut output = characters.clone();
     let mut index = 0;
     while index < characters.len() {
-        let closing = match characters[index] {
-            '(' if index > 0 && characters[index - 1] == ']' => ')',
-            '<' if is_autolink(&characters[index + 1..]) => '>',
-            _ => {
-                index += 1;
+        if characters[index] == '(' && index > 0 && characters[index - 1] == ']' {
+            let mut paren_depth = 0usize;
+            let mut end = None;
+            for (pos, &ch) in characters.iter().enumerate().skip(index + 1) {
+                match ch {
+                    '\n' => break,
+                    '(' => paren_depth += 1,
+                    ')' if paren_depth == 0 => {
+                        end = Some(pos);
+                        break;
+                    }
+                    ')' => paren_depth -= 1,
+                    _ => {}
+                }
+            }
+            if let Some(end) = end {
+                if let Some(open) = find_link_label_open(&characters, index - 1) {
+                    output[open] = ' ';
+                    for character in &mut output[index - 1..=end] {
+                        *character = ' ';
+                    }
+                } else {
+                    for character in &mut output[index + 1..end] {
+                        *character = ' ';
+                    }
+                }
+                index = end + 1;
                 continue;
             }
-        };
-        let end = characters[index + 1..]
-            .iter()
-            .position(|&c| c == closing || c == '\n')
-            .map(|offset| index + 1 + offset);
-        match end {
-            Some(end) if characters[end] == closing => {
+        } else if characters[index] == '<' && is_autolink(&characters[index + 1..]) {
+            let end = characters[index + 1..]
+                .iter()
+                .position(|&c| c == '>' || c == '\n')
+                .map(|offset| index + 1 + offset);
+            if let Some(end) = end
+                && characters[end] == '>'
+            {
                 for character in &mut output[index + 1..end] {
                     *character = ' ';
                 }
                 index = end + 1;
+                continue;
             }
-            _ => index += 1,
         }
+        index += 1;
     }
     output.into_iter().collect()
+}
+
+/// Finds the matching opening `[` for a Markdown link label closing at
+/// `close_bracket`, allowing single line wraps inside the label and stopping
+/// at blank lines.
+fn find_link_label_open(characters: &[char], close_bracket: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut pos = close_bracket;
+    while pos > 0 {
+        pos -= 1;
+        let escaped = pos > 0 && characters[pos - 1] == '\\';
+        match characters[pos] {
+            '\n' if pos > 0 && characters[pos - 1] == '\n' => return None,
+            ']' if !escaped => depth += 1,
+            '[' if !escaped => {
+                if depth == 0 {
+                    return Some(pos);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether text after a `<` opens an autolink: a scheme, then a colon.

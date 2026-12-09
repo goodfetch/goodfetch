@@ -42,7 +42,10 @@
 //! PIE relocation cost on glibc bench binaries is covered instead by the
 //! shipped musl `DT_RELR` 10 ms hyperfine startup SLO (`just targets`) and
 //! ADR 0057 binary size budgets, keeping Callgrind `Ir` focused on Collie's
-//! own startup code path.
+//! own startup code path. Because this changes the Callgrind counting window,
+//! the gungraun group is named `startup_code` (ADR 0071) so `xtask perf`
+//! admits it fresh and does not compare it against untoggled `startup`
+//! reference figures.
 //! In the other, the probe forked early: the forked child's count starts
 //! from Callgrind's counts of every thread at the fork, so an early fork
 //! counts fewer instructions. No Callgrind option leaves those inherited
@@ -165,8 +168,8 @@ fn version() -> gungraun::Command {
 }
 
 binary_benchmark_group!(
-    name = startup,
+    name = startup_code,
     benchmarks = [attached_engine_answers_hello, engine_info_on_auto, version]
 );
 
-main!(binary_benchmark_groups = startup);
+main!(binary_benchmark_groups = startup_code);

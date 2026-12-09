@@ -6,7 +6,9 @@
 # `Informational`, failing when `Enforced`, where a figure over 1.10 times it
 # goes to the owner with its cause and the pin is not moved to a later commit
 # to pass); a broken reference measurement (`drift-reference-not-measured`)
-# always fails.
+# always fails. Startup Callgrind benches use the `startup_code` group (ADR 0071
+# / ADR 0140 note of 2026-12-09), so their toggled figures are not compared to
+# `5d900125ec`'s untoggled `startup` figures until the pin moves.
 #
 # With no revision, the check reports that it has not run yet. `xtask perf build`
 # fails when this file is missing.

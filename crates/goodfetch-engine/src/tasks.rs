@@ -41,7 +41,6 @@ use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Deref};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use goodfetch_counted_work::{CountedWork, Row};
@@ -55,10 +54,6 @@ mod cpu_pool;
 mod state_actor;
 
 pub(crate) use state_actor::{ActorStopped, StateActor};
-
-/// How long a stop waits for its cancelled tasks before it logs that some
-/// still run (issue 2525).
-const STOP_TOLD_AFTER: Duration = Duration::from_secs(10);
 
 /// Where an owner runs blocking work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +185,7 @@ impl TaskOwner {
                 analyses: Arc::new(cpu_pool::CpuPool::new(
                     cpu_pool::THREAD_NAME,
                     cores.get(),
-                    cpu_pool::KEEP_ALIVE,
+                    cpu_pool::keep_alive(),
                 )),
                 panics: Panics::new(OwnerKind::Engine),
             },
@@ -280,9 +275,12 @@ impl TaskOwner {
     pub async fn stop(&self) {
         self.cancel();
         self.tracker.close();
-        if tokio::time::timeout(STOP_TOLD_AFTER, self.tracker.wait())
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            crate::waits::Waits::catalog_defaults().task_stop_told_after,
+            self.tracker.wait(),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!(
                 owner = self.panics.kind().as_str(),
@@ -694,7 +692,7 @@ where
 {
     let pool = LOOKUPS.get_or_init(|| {
         let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        cpu_pool::CpuPool::new(LOOKUP_THREAD, cores.get(), cpu_pool::KEEP_ALIVE)
+        cpu_pool::CpuPool::new(LOOKUP_THREAD, cores.get(), cpu_pool::keep_alive())
     });
     let (answer, answered) = oneshot::channel();
     let job: cpu_pool::Job = Box::new(move || {

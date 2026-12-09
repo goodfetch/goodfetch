@@ -73,6 +73,12 @@ impl<F: StoreFile> KeptStore<F> {
         }
     }
 
+    /// Exclusive access to the store's file descriptor before the store is
+    /// shared or opened.
+    pub(crate) fn file_mut(&mut self) -> Option<&mut F> {
+        Arc::get_mut(&mut self.file)
+    }
+
     /// Starts the writer actor now if it is not running, so later writes on a
     /// Shared path pay no actor start (ADR 0140).
     pub(crate) fn start(&self) {

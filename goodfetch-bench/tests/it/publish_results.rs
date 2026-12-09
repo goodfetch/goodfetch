@@ -300,6 +300,7 @@ fn make_trial(
         redo_seed: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
+        collie_actions: None,
     }
 }
 
@@ -395,6 +396,7 @@ fn build_synthetic_run(
         standings,
         marginal_callgrind: Vec::new(),
         targets_summary: TargetsSummary::default(),
+        collie_scenario: None,
         total_trial_records: trials.len(),
     };
 

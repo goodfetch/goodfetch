@@ -65,12 +65,6 @@ use crate::sqlite_store::{
 };
 use crate::tasks::{StateActor, TaskOwner};
 
-/// How often the log prunes, after its pass as the engine starts.
-const PRUNE_EVERY: Duration = Duration::from_hours(24);
-
-/// How long an append waits for another engine's.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// How its commits reach the disk: as a synced per-user store's, but for its
 /// tables' commit, unsynced (#2117).
 ///
@@ -550,7 +544,11 @@ impl AuditLog {
             {
                 tracing::warn!(%error, "the Audit log could not be pruned; it tries again in a day");
             }
-            clock.sleep(PRUNE_EVERY).await;
+            let every = match &self.store.retained_under {
+                Some(settings) => settings.waits().await.audit_prune_every,
+                None => crate::waits::Waits::catalog_defaults().audit_prune_every,
+            };
+            clock.sleep(every).await;
         }
     }
 
@@ -1242,10 +1240,14 @@ impl Store {
         } else {
             (Row::AuditOpens, Row::AuditTransactions)
         };
+        let busy_timeout = self.retained_under.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        );
         let connection = File::new(&self.path, self.vfs.as_deref()).open(&Opening {
             folder,
             access,
-            wait: Wait::Busy(BUSY_TIMEOUT),
+            wait: Wait::Busy(busy_timeout),
             durability: DURABILITY,
             // Beneath every caller, so the set-up's opens and commits count
             // too (ADR 0140), on the log's row or the entry's.

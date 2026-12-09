@@ -2487,7 +2487,8 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
                 requests.mark_service_worker_closed();
                 counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
             }
-            if method == "Network.getResponseBody" {
+            let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
+            if method == "Network.getResponseBody" && !on_hop {
                 counts.units.body_reads.fetch_add(1, Ordering::Relaxed);
             }
         }

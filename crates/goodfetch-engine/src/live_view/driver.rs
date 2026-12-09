@@ -21,9 +21,6 @@ use super::{FrameSize, FrameSource, SourceFrame, VideoOutput, WatchFailure, Watc
 use crate::clock::Clock;
 use crate::tasks::{OwnerKind, TaskOwner};
 
-/// How long a tier has to start, and a stopped one to say it stopped.
-const START_WITHIN: Duration = Duration::from_secs(10);
-
 /// How many consecutive `FellBehind` restarts a tier gets without publishing
 /// a frame before the driver falls back to the next tier.
 const MAX_FELL_BEHIND_RESTARTS: u32 = 3;
@@ -39,7 +36,17 @@ struct Inner {
     sessions: Arc<[Arc<dyn WatchedSessions>]>,
     owner: TaskOwner,
     clock: Clock,
+    settings: Option<crate::settings::Settings>,
     watches: Mutex<Watches>,
+}
+
+impl Inner {
+    fn start_within(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().live_view_start_within,
+            |settings| settings.waits_now().live_view_start_within,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -201,10 +208,22 @@ impl LiveView {
     /// The Live view of `sessions`, its feeds tasks of an owner under
     /// `owner`, whose panic ends what they feed and not the engine
     /// (ADR 0148).
+    #[cfg(test)]
     pub(crate) fn new(
         sessions: Arc<[Arc<dyn WatchedSessions>]>,
         owner: &TaskOwner,
         clock: Clock,
+    ) -> Self {
+        Self::with_settings(sessions, owner, clock, None)
+    }
+
+    /// As [`LiveView::new`], deriving capture start/stop timeouts from
+    /// `settings` (`timeout.launch`, ADR 0059).
+    pub(crate) fn with_settings(
+        sessions: Arc<[Arc<dyn WatchedSessions>]>,
+        owner: &TaskOwner,
+        clock: Clock,
+        settings: Option<crate::settings::Settings>,
     ) -> Self {
         let live_owner = owner.child_for(OwnerKind::LiveView);
         let watches = Mutex::owned(Watches::default(), live_owner.state_owner());
@@ -212,6 +231,7 @@ impl LiveView {
             sessions,
             owner: live_owner,
             clock,
+            settings,
             watches,
         }))
     }
@@ -447,17 +467,19 @@ impl Feed {
         shown
     }
 
-    /// Starts capturing `page` at `size`, within [`START_WITHIN`].
+    /// Starts capturing `page` at `size`, within the derived capture timeout.
     async fn start(&mut self, page: &PageId, size: FrameSize) -> Result<(), WatchFailure> {
         let clock = self.kept.inner.clock;
+        let within = self.kept.inner.start_within();
         tokio::select! {
             biased;
             started = self.source.start(page, size) => started,
-            () = clock.sleep(START_WITHIN) => Err(WatchFailure::CaptureTimedOut),
+            () = clock.sleep(within) => Err(WatchFailure::CaptureTimedOut),
         }
     }
 
-    /// Stops the capture, if one started, waiting at most [`START_WITHIN`].
+    /// Stops the capture, if one started, waiting at most the derived capture
+    /// timeout.
     async fn stop_capture(&mut self) {
         if self.capturing.take().is_some() {
             self.stop_source().await;
@@ -466,10 +488,11 @@ impl Feed {
 
     async fn stop_source(&mut self) {
         let clock = self.kept.inner.clock;
+        let within = self.kept.inner.start_within();
         tokio::select! {
             biased;
             () = self.source.stop() => {}
-            () = clock.sleep(START_WITHIN) => {}
+            () = clock.sleep(within) => {}
         }
     }
 

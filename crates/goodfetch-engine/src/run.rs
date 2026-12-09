@@ -82,8 +82,8 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection,
-    beneath_connection_for_run, check_scope,
+    self, Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
+    beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
 
 pub mod accounts;
@@ -167,6 +167,48 @@ pub fn format_refusal(format: &Format, found: &str, compatibility: Compatibility
             fix,
         },
     )
+}
+
+/// Turns [`goodfetch_protocol::recipe::RecipeInvalidDetails`] into a
+/// `recipe_invalid` [`CallError`].
+pub(crate) fn recipe_invalid(
+    details: &goodfetch_protocol::recipe::RecipeInvalidDetails,
+) -> CallError {
+    let message = format!(
+        "The Recipe is not valid: `{}`: {}. Fix: {}.",
+        details.field, details.reason, details.fix
+    );
+    CallError::new(
+        &goodfetch_protocol::recipe::RECIPE_INVALID,
+        message,
+        details,
+    )
+}
+
+/// Validates an already-deserialized
+/// [`goodfetch_protocol::recipe::RecipeManifest`] (such as one passed inline
+/// to `run.start`): checks its format version under the registry's rule for
+/// `recipe-manifest` (ADR 0030), then its name, entry, runtime, and Product
+/// invariants via [`goodfetch_protocol::recipe::check`].
+///
+/// # Errors
+///
+/// `format_version_unsupported` for a manifest of a version this engine does
+/// not read; `recipe_invalid` for any invalid field or cross-field rule.
+pub(crate) fn validate_recipe_manifest(
+    manifest: &goodfetch_protocol::recipe::RecipeManifest,
+) -> Result<(), CallError> {
+    let format = &goodfetch_protocol::formats::RECIPE_MANIFEST;
+    match format.rule.compatibility(format.version, manifest.version) {
+        Compatibility::Compatible => {
+            goodfetch_protocol::recipe::check(manifest).map_err(|details| recipe_invalid(&details))
+        }
+        refused => Err(format_refusal(
+            format,
+            &manifest.version.to_string(),
+            refused,
+        )),
+    }
 }
 
 /// The refusal of a shared store of `format` at the version `found` whose
@@ -359,6 +401,32 @@ fn draining(run_id: Option<RunId>) -> CallError {
 /// Product rather than an install that would not help there (ADR 0096).
 pub fn settings_error(error: &SettingsError, context: &CallContext) -> CallError {
     translated(error, context.identity(), context.behind_gateway())
+}
+
+/// The failure a call on `context`'s Connection answers with for a refused
+/// setting during a Recipe's run (ADR 0096): a `not_in_product` refusal whose
+/// needed Product is outside `recipe`'s declared Product names the Recipe and
+/// tells the author to name that Product in the manifest (adding the install
+/// command only on a local engine that lacks it). A Recipe that names Foxhound
+/// on a local Collie engine keeps ADR 0087's `fix`.
+pub fn settings_error_for_recipe(
+    error: &SettingsError,
+    recipe: Option<&RunRecipe>,
+    context: &CallContext,
+) -> CallError {
+    if let (SettingsError::NotInProduct { key, needs }, Some(recipe)) = (error, recipe)
+        && !recipe.product.contains(*needs)
+    {
+        let (message, details) = context.identity().not_in_product_for_recipe(
+            &recipe.name,
+            recipe.product,
+            key,
+            *needs,
+            context.behind_gateway(),
+        );
+        return CallError::new(&NOT_IN_PRODUCT, message, &details);
+    }
+    settings_error(error, context)
 }
 
 /// The run layer of a Run that `context`'s Connection starts or resumes,
@@ -1153,24 +1221,35 @@ fn key_mismatch(run_id: RunId, reference: &SecretReference, wrapped_by: String) 
     )
 }
 
-/// Refuses a Collie Run whose run-layer `plugins` setting names an installed
-/// Plugin whose kinds are all outside Collie (such as a Foxhound Sink or
-/// Fetch backend Plugin) with `not_in_product`, leaving the shared Plugin
-/// store untouched (ADRs 0094 and 0098; issue 928).
+/// Refuses a Collie Run or a Collie-named Recipe run (on either engine) whose
+/// explicit `plugins` setting (Recipe manifest or Run/Connection settings; never
+/// shared Operator policy, user, group-member, or project configuration files
+/// per ADRs 0087 and 0098) names an installed Plugin whose kinds are all outside
+/// Collie (such as a Foxhound Sink or Fetch backend Plugin) with
+/// `not_in_product`, leaving the shared Plugin store untouched (ADRs 0094, 0096
+/// and 0098; issue 928).
 async fn check_run_plugins_in_product(
-    settings: &Map<String, Value>,
+    resolved: &crate::settings::Resolved,
+    recipe: Option<&RunRecipe>,
     context: &CallContext,
 ) -> Result<(), CallError> {
-    let product = context.identity().product;
-    if product == Product::Foxhound {
+    let effective_product = recipe.map_or(context.identity().product, |recipe| recipe.product);
+    if effective_product == Product::Foxhound {
         return Ok(());
     }
-    let Some(Value::Object(plugins)) =
-        settings.get(goodfetch_protocol::plugin::settings::PLUGINS.name)
-    else {
-        return Ok(());
+    let names: Vec<String> = match resolved.value(&goodfetch_protocol::plugin::settings::PLUGINS) {
+        Value::Object(plugins) => plugins
+            .keys()
+            .filter(|name| {
+                matches!(
+                    resolved.entry_layer(&goodfetch_protocol::plugin::settings::PLUGINS, name),
+                    Some(SettingsLayer::Recipe | SettingsLayer::Run)
+                )
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
     };
-    let names: Vec<String> = plugins.keys().cloned().collect();
     if names.is_empty() {
         return Ok(());
     }
@@ -1182,7 +1261,7 @@ async fn check_run_plugins_in_product(
                 if let Some(kinds) = crate::plugin_kinds::run_plugins::unsupported_only_kinds(
                     folder.clone(),
                     &name,
-                    product,
+                    effective_product,
                 ) {
                     return Some((name, kinds));
                 }
@@ -1191,18 +1270,13 @@ async fn check_run_plugins_in_product(
         })
         .await;
     if let Some((name, kinds)) = refused {
-        let listed = kinds
-            .iter()
-            .map(goodfetch_protocol::plugin::PluginKindName::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let requested = format!("plugin {name} (kind: {listed})");
-        let (message, details) = context.identity().not_in_product(
-            Requested::Name(&requested),
-            Product::Foxhound,
+        return Err(crate::plugin_kinds::run_plugins::plugin_not_in_product(
+            context.identity(),
             context.behind_gateway(),
-        );
-        return Err(CallError::new(&NOT_IN_PRODUCT, message, &details));
+            &name,
+            &kinds,
+            recipe,
+        ));
     }
     Ok(())
 }
@@ -1263,26 +1337,35 @@ fn check_accept_plugin_change_surface(
 
 async fn open_collie_run_settings(
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    recipe: Option<goodfetch_protocol::recipe::RecipeManifest>,
     raw_settings: &serde_json::Map<String, serde_json::Value>,
     context: &CallContext,
 ) -> Result<crate::settings::RunSettings, CallError> {
     let engine = context.identity().product;
-    let refused = |error: SettingsError| settings_error(&error, context);
+    let run_recipe = recipe.as_ref().map(|manifest| RunRecipe {
+        name: manifest.name.clone(),
+        product: manifest.product,
+    });
+    let run_product = recipe
+        .as_ref()
+        .map_or(Product::Collie, |manifest| manifest.product);
+    let refused =
+        |error: SettingsError| settings_error_for_recipe(&error, run_recipe.as_ref(), context);
     check_scope(raw_settings, SettingScope::Run, engine).map_err(refused)?;
     let (collie_settings, inherited_unapplied) = beneath_connection_for_run(
         context.connection_settings(),
         raw_settings,
         engine,
-        Product::Collie,
+        run_product,
     )
     .map_err(refused)?;
     let (settings, _) = context
         .engine()
         .settings()
         .open(Opening {
-            run: Some(Product::Collie),
+            run: Some(run_product),
             project,
-            recipe: None,
+            recipe: recipe.clone(),
             settings: collie_settings,
             origin: Some(run_origin(context.surface())),
             registered: context.registered_settings().clone(),
@@ -1290,15 +1373,18 @@ async fn open_collie_run_settings(
             exposed: context.exposed(),
         })
         .await
-        .map_err(|error| settings_error(&error, context))?;
+        .map_err(refused)?;
     let settings = settings.with_unapplied(inherited_unapplied);
-    check_run_plugins_in_product(raw_settings, context).await?;
+    check_run_plugins_in_product(settings.resolved(), run_recipe.as_ref(), context).await?;
     check_run_extractor_known(settings.resolved(), context).await?;
     Ok(settings)
 }
 
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
     check_accept_plugin_change_surface(&params.accept_plugin_change, &context)?;
+    if let Some(manifest) = &params.recipe {
+        validate_recipe_manifest(manifest)?;
+    }
     let run_id = run_id(params.run_id.as_deref())?;
     client_tags(&params.tags)?;
     // A `timeout` of 0 is refused before any Run starts; one given is the
@@ -1313,9 +1399,14 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .transpose()?;
     let recording_mode = params.recording.clone();
     let recording_bytes = params.recording_bytes;
-    let inputs = start_inputs(params.plan, params.recording);
+    let inputs = start_inputs(params.plan, params.recording, params.recipe.as_ref());
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
-    let settings = open_collie_run_settings(params.project, &params.settings, &context).await?;
+    let run_product = params
+        .recipe
+        .as_ref()
+        .map_or(Product::Collie, |manifest| manifest.product);
+    let settings =
+        open_collie_run_settings(params.project, params.recipe, &params.settings, &context).await?;
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,
@@ -1330,7 +1421,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
             run_id,
             tags: params.tags,
             kind: RunKind::Collie,
-            needs: Product::Collie,
+            needs: run_product,
             inputs,
             ended_by: EndedBy::Finish,
             initialize: None,
@@ -1352,7 +1443,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 run_id: run.identity.id().clone(),
                 started_as: StartedAs::New,
                 lifecycle: goodfetch_protocol::run::Lifecycle::Running,
-                needs: Product::Collie,
+                needs: run_product,
             }
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
@@ -1506,9 +1597,13 @@ impl PreparedRecording {
 }
 
 /// A Collie Run's inputs, which a start naming it again gives unchanged
-/// (ADR 0102): its Plan file's path and its Response recording, each when
-/// given.
-fn start_inputs(plan: Option<String>, recording: Option<Recording>) -> BTreeMap<StartInput, Value> {
+/// (ADR 0102): its Plan file's path, its Response recording, and its Recipe
+/// identity (`name`, `product`, ADR 0096), each when given.
+fn start_inputs(
+    plan: Option<String>,
+    recording: Option<Recording>,
+    recipe: Option<&goodfetch_protocol::recipe::RecipeManifest>,
+) -> BTreeMap<StartInput, Value> {
     let mut inputs = BTreeMap::new();
     if let Some(plan) = plan {
         inputs.insert(StartInput::Plan, Value::String(plan));
@@ -1517,6 +1612,16 @@ fn start_inputs(plan: Option<String>, recording: Option<Recording>) -> BTreeMap<
         inputs.insert(
             StartInput::Recording,
             serde_json::to_value(recording).expect("invariant: a recording encodes as JSON"),
+        );
+    }
+    if let Some(recipe) = recipe {
+        inputs.insert(
+            StartInput::Recipe,
+            serde_json::to_value(RunRecipe {
+                name: recipe.name.clone(),
+                product: recipe.product,
+            })
+            .expect("invariant: a RunRecipe encodes as JSON"),
         );
     }
     inputs
@@ -1761,21 +1866,100 @@ async fn migrate(params: RunMigrateParams, context: CallContext) -> Result<RunRe
 }
 
 async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStarted, CallError> {
+    let staged_checkpoint = match params.checkpoint.as_deref() {
+        Some(raw) if crate::runs::is_remote_checkpoint(raw) => {
+            let staging_layer =
+                beneath_connection_for_staging(context.connection_settings(), &params.settings)
+                    .map_err(|error| settings_error(&error, &context))?;
+            let (staging_settings, _) = context
+                .engine()
+                .settings()
+                .open(Opening {
+                    run: Some(Product::Collie),
+                    project: params.project.clone(),
+                    recipe: None,
+                    settings: staging_layer,
+                    origin: Some(run_origin(context.surface())),
+                    registered: Map::new(),
+                    acting_for_model: context.surface().acts_for_model(),
+                    exposed: context.exposed(),
+                })
+                .await
+                .map_err(|error| settings_error(&error, &context))?;
+            context
+                .runs()
+                .stage_remote_checkpoint(&params.run_id, raw, Some(&staging_settings))
+                .await
+                .map_err(|error| run_error(error, &context))?
+        }
+        _ => None,
+    };
+    let effective_checkpoint = staged_checkpoint
+        .as_ref()
+        .map(|staged| staged.path().to_path_buf())
+        .or_else(|| params.checkpoint.as_ref().map(PathBuf::from));
+    let recorded_recipe = context
+        .runs()
+        .recorded_recipe(&params.run_id, effective_checkpoint.as_deref())
+        .await;
+    let result = Box::pin(resume_with_recipe(
+        params,
+        context.clone(),
+        effective_checkpoint,
+        recorded_recipe,
+    ))
+    .await;
+    if let Some(staged) = staged_checkpoint {
+        staged
+            .remove(&context.engine().owner().blocking_threads())
+            .await;
+    }
+    result
+}
+
+async fn resume_with_recipe(
+    params: RunResumeParams,
+    context: CallContext,
+    checkpoint_path: Option<PathBuf>,
+    recorded_recipe: Option<RunRecipe>,
+) -> Result<RunStarted, CallError> {
+    let engine = context.identity().product;
+    let refused = |error: SettingsError| {
+        settings_error_for_recipe(&error, recorded_recipe.as_ref(), &context)
+    };
+    let (run_settings_map, inherited_unapplied) = match &recorded_recipe {
+        Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
+            check_scope(&params.settings, SettingScope::Run, engine).map_err(refused)?;
+            beneath_connection_for_run(
+                context.connection_settings(),
+                &params.settings,
+                engine,
+                recipe.product,
+            )
+            .map_err(refused)?
+        }
+        _ => (run_layer(&params.settings, &context)?, Vec::new()),
+    };
     let (settings, _) = context
         .engine()
         .settings()
-        .open(Opening {
-            run: None,
-            project: params.project,
-            recipe: None,
-            settings: run_layer(&params.settings, &context)?,
-            origin: Some(run_origin(context.surface())),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
+        .open_resumed(
+            Opening {
+                run: recorded_recipe.as_ref().map(|recipe| recipe.product),
+                project: params.project,
+                recipe: None,
+                settings: run_settings_map,
+                origin: Some(run_origin(context.surface())),
+                registered: context.registered_settings().clone(),
+                acting_for_model: context.surface().acts_for_model(),
+                exposed: context.exposed(),
+            },
+            recorded_recipe.clone(),
+        )
         .await
-        .map_err(|error| settings_error(&error, &context))?;
+        .map_err(refused)?;
+    let settings = settings.with_unapplied(inherited_unapplied);
+    check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
@@ -1784,10 +1968,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         },
         surface: context.surface(),
     });
-    let checkpoint = params.checkpoint.map(|path| FromCheckpoint {
-        path: PathBuf::from(path),
-        rollback,
-    });
+    let checkpoint = checkpoint_path.map(|path| FromCheckpoint { path, rollback });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
     resume_run(
         &context,

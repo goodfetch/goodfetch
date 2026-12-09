@@ -144,6 +144,29 @@ fn the_first_connection_to_the_installed_services_socket_starts_the_daemon() {
     let uninstalled = json_in_session(&env, COLLIE, &["daemon", "uninstall", "--json"]);
     let after = json_in_session(&env, COLLIE, &["daemon", "status", "--json"]);
 
+    #[cfg(target_os = "linux")]
+    {
+        let unit_prefix = service["name"].as_str().unwrap();
+        let listed = std::process::Command::new("systemctl")
+            .args(["--user", "list-unit-files", "--no-legend", "--no-pager"])
+            .output()
+            .unwrap();
+        assert!(
+            listed.status.success(),
+            "systemctl --user list-unit-files failed: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let unit_files = String::from_utf8_lossy(&listed.stdout);
+        let leftover: Vec<&str> = unit_files
+            .lines()
+            .filter(|line| line.trim_start().starts_with(unit_prefix))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "daemon uninstall left systemd unit file(s) behind for {unit_prefix}: {leftover:?}"
+        );
+    }
+
     validate(&installed, "DaemonStatus");
     validate(&uninstalled, "DaemonUninstallOutput");
     let files: Vec<bool> = service["files"]

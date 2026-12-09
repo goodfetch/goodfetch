@@ -734,6 +734,11 @@ pub struct NotInProductDetails {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub handover: bool,
+    /// The Recipe whose manifest names the Product this refusal holds its run
+    /// to; absent outside a Recipe's run (ADRs 0087 and 0096).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recipe: Option<String>,
 }
 
 /// The answer to a call someone other than its caller stopped, a

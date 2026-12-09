@@ -87,18 +87,6 @@ use crate::transport::{Connection, DaemonListener, TransportError};
 use self::program_tokens::ProgramTokens;
 use self::setup::{DaemonSetup, SetupConfig, setup_required_error};
 
-/// How long a Daemon asked to stop waits for the asking Client to read the
-/// answer and close before it closes that Connection itself.
-const STOP_GRACE: Duration = Duration::from_secs(5);
-
-/// How long a Daemon waits before it accepts again once a second accept in
-/// a row failed, doubling with each further failure up to
-/// [`LONGEST_ACCEPT_WAIT`].
-const FIRST_ACCEPT_WAIT: Duration = Duration::from_millis(10);
-
-/// The longest a Daemon waits between two attempts to accept.
-const LONGEST_ACCEPT_WAIT: Duration = Duration::from_secs(1);
-
 /// How many ended Connections wait for the Daemon's loop to receive them
 /// before the next one's task waits for room.
 const ENDED_CONNECTIONS: usize = 16;
@@ -971,7 +959,8 @@ pub(crate) async fn serve(
     let mut open: BTreeMap<ConnectionId, Closing> = BTreeMap::new();
     let idle = shared.wait_until_idle(clock);
     tokio::pin!(idle);
-    let mut accepts = Accepts::new(listener, clock);
+    let mut accepts =
+        Accepts::new(listener, clock).with_settings(serving.engine.settings().clone());
     let (mut idled, mut drain_asked, mut panic_told) = (false, false, false);
     let mut panicked = std::pin::pin!(owner.panicked());
     let mut lockout = shared.lockout();
@@ -1034,7 +1023,8 @@ pub(crate) async fn serve(
     };
     decide_no_more(&mut asked_of_the_loop);
     drop((accepts, live_view_accepts));
-    let end = closed_for(end, &open, &mut endings_of_connections, clock).await;
+    let stop_grace = serving.engine.waits().await.daemon_stop_grace;
+    let end = closed_for(end, &open, &mut endings_of_connections, clock, stop_grace).await;
     finish(end, &connections_owner, &shared).await
 }
 
@@ -1072,6 +1062,7 @@ async fn closed_for(
     open: &BTreeMap<ConnectionId, Closing>,
     ended: &mut mpsc::Receiver<ConnectionId>,
     clock: Clock,
+    stop_grace: Duration,
 ) -> DaemonEnd {
     match ending {
         Ending::HandOver(begun, asking) => {
@@ -1083,12 +1074,12 @@ async fn closed_for(
                     None,
                     "the Daemon handed over to its major's pick on another Client's refused `hello`, closing the call's Connection",
                 );
-                close_all_but(open, asking, &closing, ended, clock).await;
+                close_all_but(open, asking, &closing, ended, clock, stop_grace).await;
             }
             DaemonEnd::HandedOver(begun)
         }
         Ending::Stop(asking, closing) => {
-            close_all_but(open, asking, &closing, ended, clock).await;
+            close_all_but(open, asking, &closing, ended, clock, stop_grace).await;
             DaemonEnd::Stopped
         }
     }
@@ -1211,6 +1202,7 @@ pub(crate) enum NoMoreConnections {
 pub(crate) struct Accepts {
     listener: DaemonListener,
     clock: Clock,
+    settings: Option<crate::settings::Settings>,
     /// Whether the listener gives no Connection any more.
     ended: bool,
     /// How many accepts failed in a row.
@@ -1224,10 +1216,19 @@ impl Accepts {
         Self {
             listener,
             clock,
+            settings: None,
             ended: false,
             failed: 0,
             again_at: None,
         }
+    }
+
+    /// Attaches the engine's settings so accept-error retry backoffs derive
+    /// from `governor.sample_interval` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     /// The next Connection. A failed accept ends that attempt alone: it is
@@ -1263,13 +1264,22 @@ impl Accepts {
                 }
                 Err(TransportError::Accept(error)) => {
                     self.failed = self.failed.saturating_add(1);
-                    let wait = wait_after(self.failed);
+                    let waits = self.settings.as_ref().map_or_else(
+                        crate::waits::Waits::catalog_defaults,
+                        crate::settings::Settings::waits_now,
+                    );
+                    let wait = wait_after(
+                        self.failed,
+                        waits.daemon_first_accept_wait,
+                        waits.daemon_longest_accept_wait,
+                    );
                     tracing::warn!(
                         %error,
                         retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                         "an accept failed: the listener goes on accepting"
                     );
-                    self.again_at = (!wait.is_zero()).then(|| self.clock.now() + wait);
+                    self.again_at = (!wait.is_zero())
+                        .then(|| crate::waits::saturating_deadline(self.clock.now(), wait));
                 }
                 // `EngineGone` is a dialer's, never an accept's.
                 Err(error @ (TransportError::ListenerClosed(_) | TransportError::EngineGone)) => {
@@ -1283,15 +1293,15 @@ impl Accepts {
 
 /// How long a Daemon waits before it accepts again once `failed` accepts
 /// failed in a row: no time after the first, since one failed attempt says
-/// nothing of the next, then [`FIRST_ACCEPT_WAIT`] doubled by each further
-/// failure, up to [`LONGEST_ACCEPT_WAIT`].
-fn wait_after(failed: u32) -> Duration {
+/// nothing of the next, then `first` doubled by each further failure, up to
+/// `longest`.
+fn wait_after(failed: u32, first: Duration, longest: Duration) -> Duration {
     match failed.checked_sub(2) {
         None => Duration::ZERO,
         Some(doublings) => 1_u32
             .checked_shl(doublings)
-            .and_then(|factor| FIRST_ACCEPT_WAIT.checked_mul(factor))
-            .map_or(LONGEST_ACCEPT_WAIT, |wait| wait.min(LONGEST_ACCEPT_WAIT)),
+            .and_then(|factor| first.checked_mul(factor))
+            .map_or(longest, |wait| wait.min(longest)),
     }
 }
 
@@ -1307,10 +1317,11 @@ fn live_view_of(
     clock: Clock,
     at: Option<LiveViewAt>,
 ) -> (LiveView, Option<SocketAddr>, LiveViewAccepts) {
-    let live_view = LiveView::new(
+    let live_view = LiveView::with_settings(
         Arc::clone(&serving.dispatch.watched_sessions),
         &owner.part("Live view"),
         clock,
+        Some(serving.engine.settings().clone()),
     );
     serving
         .engine
@@ -1318,7 +1329,7 @@ fn live_view_of(
     let address = at.as_ref().map(LiveViewAt::address);
     let accepts = match at {
         Some(LiveViewAt::Address(listener, address)) => Some((
-            Accepts::new(listener, clock),
+            Accepts::new(listener, clock).with_settings(serving.engine.settings().clone()),
             Arc::new(Authorities::loopback(address)),
         )),
         Some(LiveViewAt::Listener(_)) | None => None,
@@ -1440,6 +1451,7 @@ async fn close_all_but(
     closing: &CallError,
     endings_of_connections: &mut mpsc::Receiver<ConnectionId>,
     clock: Clock,
+    stop_grace: Duration,
 ) {
     for (connection, closed) in open {
         if *connection != asking {
@@ -1455,7 +1467,7 @@ async fn close_all_but(
     };
     tokio::select! {
         () = closed => {}
-        () = clock.sleep(STOP_GRACE) => {}
+        () = clock.sleep(stop_grace) => {}
     }
 }
 

@@ -5005,7 +5005,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "EdgeHandlersUnsupportedDetails": {
       "description": "What `edge_handlers_unsupported` details.",
@@ -6004,6 +6005,39 @@
         "details",
         "hash"
       ],
+      "type": "object"
+    },
+    "Exposure": {
+      "additionalProperties": false,
+      "description": "A Recipe's exposed setting (ADR 0028): its users may set it, within its\nbounds.",
+      "properties": {
+        "maximum": {
+          "arrived_in": "0.1",
+          "description": "The largest value its users may give, for a count or a duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "The smallest value its users may give, for a count or a duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "one_of": {
+          "arrived_in": "0.1",
+          "description": "The values its users may give, when only these.",
+          "items": true,
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "ExtractContentParams": {
@@ -11743,6 +11777,14 @@
           "arrived_in": "0.1",
           "description": "The running engine's Product version."
         },
+        "recipe": {
+          "arrived_in": "0.1",
+          "description": "The Recipe whose manifest names the Product this refusal holds its run\nto; absent outside a Recipe's run (ADRs 0087 and 0096).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "requested": {
           "arrived_in": "0.1",
           "description": "What was asked, such as an operation's name; `None` for a `hello`.",
@@ -12049,7 +12091,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "NotificationHandlerFailedDetails": {
       "description": "What `notification_handler_failed` details.",
@@ -15282,7 +15325,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "PluginLimitExceededDetails": {
       "description": "What `plugin_limit_exceeded` details (ADR 0033).",
@@ -16988,6 +17032,53 @@
       ],
       "type": "object"
     },
+    "RecipeEntry": {
+      "description": "What a Recipe runs: exactly one of a program, a step list or a\n`CrawlDeclaration`, each a file of the package named by its path from\nthe package's root, with `/` between its parts.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A program: its main source file, run on the manifest's runtime.",
+          "properties": {
+            "program": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "program"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A step list (issue 1685), replayed with no program.",
+          "properties": {
+            "steps": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "steps"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A `CrawlDeclaration` (issue 1514), a crawl as data, which only\nFoxhound runs.",
+          "properties": {
+            "crawl": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "crawl"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RecipeInvalidDetails": {
       "description": "What `recipe_invalid` details.",
       "properties": {
@@ -17011,6 +17102,66 @@
         "field",
         "reason",
         "fix"
+      ],
+      "type": "object"
+    },
+    "RecipeManifest": {
+      "additionalProperties": false,
+      "description": "A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).",
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/RecipeEntry",
+          "arrived_in": "0.1",
+          "description": "What the Recipe runs."
+        },
+        "expose": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Exposure"
+          },
+          "arrived_in": "0.1",
+          "description": "The settings its users may set, by key, each with its bounds.",
+          "type": "object"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Recipe's name.",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "type": "string"
+        },
+        "product": {
+          "$ref": "#/$defs/Product",
+          "arrived_in": "0.1",
+          "description": "The Product the Recipe needs, which `init` writes (ADR 0096)."
+        },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Runtime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The runtime a program entry runs on, which a step list or a\n`CrawlDeclaration` names none of."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The settings it declares, each locked for its users unless exposed.",
+          "type": "object"
+        },
+        "version": {
+          "$ref": "#/$defs/ProtocolVersion",
+          "arrived_in": "0.1",
+          "description": "The version of this format the manifest was written in."
+        }
+      },
+      "required": [
+        "version",
+        "name",
+        "product",
+        "entry"
       ],
       "type": "object"
     },
@@ -19771,6 +19922,18 @@
           "arrived_in": "0.1",
           "description": "The project configuration the Client found, layer 3 (ADR 0083)."
         },
+        "recipe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeManifest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
+        },
         "recording": {
           "anyOf": [
             {
@@ -20332,6 +20495,47 @@
         {
           "const": "none",
           "description": "Nothing works it, as after a crash, until a start with its Run ID\nresumes it.",
+          "type": "string"
+        }
+      ]
+    },
+    "Runtime": {
+      "additionalProperties": false,
+      "description": "The runtime a program entry runs on.",
+      "properties": {
+        "language": {
+          "$ref": "#/$defs/RuntimeLanguage",
+          "arrived_in": "0.1",
+          "description": "Its language."
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "Its version, one of those this Product version lists for the\nlanguage ([`RuntimeLanguage::versions`]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language",
+        "version"
+      ],
+      "type": "object"
+    },
+    "RuntimeLanguage": {
+      "description": "A language a Recipe's program may be written in.",
+      "oneOf": [
+        {
+          "const": "node",
+          "description": "Node.js, for a TypeScript or JavaScript program.",
+          "type": "string"
+        },
+        {
+          "const": "python",
+          "description": "CPython.",
+          "type": "string"
+        },
+        {
+          "const": "rust",
+          "description": "Rust's toolchain.",
           "type": "string"
         }
       ]
@@ -23446,6 +23650,11 @@
         {
           "const": "recording",
           "description": "The Response recording (ADR 0105).",
+          "type": "string"
+        },
+        {
+          "const": "recipe",
+          "description": "The Recipe whose manifest opened the Run (ADR 0096).",
           "type": "string"
         }
       ]

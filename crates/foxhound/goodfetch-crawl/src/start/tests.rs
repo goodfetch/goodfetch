@@ -1525,59 +1525,137 @@ fn a_crawls_settings_shape_its_attempts() {
     );
 }
 
-/// An Operator policy's cap tightened while a crawl goes on reaches the next
-/// crawl, not the one going: a Run resolves its settings once, as it opens
-/// (ADR 0138), so the crawl going makes the retries its settings allowed,
-/// and a crawl started after the change makes none.
+/// An Operator policy's cap tightened through the engine's own write
+/// (`config.policy_write`) while a crawl goes on reaches the running crawl at
+/// its next admission point through the engine's settings snapshot, reading no
+/// configuration file per admission (ADRs 0031 and 0140): the crawl going stops
+/// retrying under the tightened cap, and a crawl started after also runs under
+/// it.
 ///
 /// Covers: story:3-88, story:12-98, setting:crawl.retry.max, setting:crawl.handler.concurrency, setting:crawl.retry.handler_failed, setting:timeout.handler
 #[test]
-fn an_operator_policy_cap_tightened_during_a_crawl_reaches_the_next_crawl() {
+fn an_operator_policy_cap_tightened_during_a_crawl_reaches_the_running_crawl() {
+    use goodfetch_counted_work::Row;
+
     let env = TestEnv::new();
-    let policy = env.home().join("1").join("operator-policy.toml");
     let started =
         |run_id: &str| json!({ "run_id": run_id, "seeds": seeds(1), "labels": { "page": {} } });
 
-    crawl(
-        || default_dependencies(&env, RunStateOptions::default()),
-        async |client| {
+    goodfetch_test_support::runtime().block_on(async {
+        let dependencies = default_dependencies(&env, RunStateOptions::default());
+        let (network, dialer) = transport::in_memory();
+        let metrics = goodfetch_engine::metrics::Metrics::none();
+        let work = metrics.counted_work().clone();
+        let engine = engine().with_metrics(metrics);
+        let client = async {
+            let mut client = Client::dialed(&dialer).await;
+            let hello = client
+                .call(
+                    "hello",
+                    json!({
+                        "protocol_version": "0.1",
+                        "surface": "cli",
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(hello["result"]["product"], "foxhound");
+
+            // First: a multi-seed crawl with no policy writes counts zero
+            // configuration reads across all admissions after `crawl.start`.
+            client
+                .call(
+                    "crawl.start",
+                    json!({ "run_id": "steady", "seeds": seeds(5), "labels": { "page": {} } }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let reads_before_admissions = work.read(Row::ConfigurationReads);
+            client
+                .call("run.finish", json!({ "run_id": "steady" }), &mut |_| {
+                    Reply::Records(Vec::new())
+                })
+                .await;
+            assert_eq!(
+                work.read(Row::ConfigurationReads),
+                reads_before_admissions,
+                "admissions read no configuration file"
+            );
+
+            // Second: start `"going"`, then tighten `crawl.retry.max` to 0 via
+            // `config.policy_write` during its first attempt.
+            let read = client
+                .call("config.policy_read", json!({}), &mut |_| Reply::Silent)
+                .await;
+            let digest = read["result"]["digest"].clone();
             client
                 .call("crawl.start", started("going"), &mut |_| Reply::Silent)
                 .await;
-            let mut tighten = |_: &Value| {
-                std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
-                std::fs::write(&policy, "version = \"0.1\"\n\n[cap.crawl.retry]\nmax = 0\n")
-                    .unwrap();
-                Reply::Fails("retry_requested", true)
-            };
+            let mut tighten = tighten_retry_cap_on_first_attempt(digest);
             client
                 .call("run.finish", json!({ "run_id": "going" }), &mut tighten)
                 .await;
+            assert_eq!(
+                client.replies.len(),
+                1,
+                "config.policy_write reply expected"
+            );
+            assert!(
+                client.replies[0].get("result").is_some(),
+                "{}",
+                client.replies[0]
+            );
+
             client
                 .call("crawl.start", started("after"), &mut |_| Reply::Silent)
                 .await;
-            let mut fails = |_: &Value| Reply::Fails("retry_requested", true);
             client
-                .call("run.finish", json!({ "run_id": "after" }), &mut fails)
-                .await
-        },
-    );
+                .call("run.finish", json!({ "run_id": "after" }), &mut |_| {
+                    Reply::Fails("retry_requested", true)
+                })
+                .await;
+            client.close().await;
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            client
+        );
+        served.unwrap();
+    });
 
-    let failed = |attempts| {
-        vec![(
-            "1".to_owned(),
-            "failed".to_owned(),
-            attempts,
-            Some("retry_requested".to_owned()),
-        )]
-    };
+    let failed = vec![(
+        "1".to_owned(),
+        "failed".to_owned(),
+        1,
+        Some("retry_requested".to_owned()),
+    )];
     assert_eq!(
         (
             work_items(&run_file(&env, "going")),
             work_items(&run_file(&env, "after"))
         ),
-        (failed(3), failed(1))
+        (failed.clone(), failed)
     );
+}
+
+fn tighten_retry_cap_on_first_attempt(digest: Value) -> impl FnMut(&Value) -> Reply {
+    let mut tightened = false;
+    move |_: &Value| {
+        if tightened {
+            return Reply::Fails("retry_requested", true);
+        }
+        tightened = true;
+        let write = json!({
+            "digest": digest,
+            "changes": [{ "table": "cap", "key": "crawl.retry.max", "value": 0 }],
+        });
+        Reply::Calls(
+            vec![("config.policy_write", write)],
+            Box::new(Reply::Fails("retry_requested", true)),
+        )
+    }
 }
 
 /// An Operator policy's cap loosened while a crawl goes on does not reach

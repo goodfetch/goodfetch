@@ -18,7 +18,7 @@ use goodfetch_protocol::home::RESPONSE_CACHE;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::identity::{IDENTITY_DELETE, IDENTITY_IMPORT};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE};
-use goodfetch_protocol::page::{BLOCKED, PAGE_CHECK_FAILED, PageOpened};
+use goodfetch_protocol::page::{CHALLENGE_UNSOLVED, PAGE_CHECK_FAILED, PageOpened};
 use goodfetch_protocol::response_cache::CACHE_STATS;
 use goodfetch_protocol::run::RUN_START;
 use serde_json::{Value, json};
@@ -458,9 +458,9 @@ fn check_blocked_and_page_check_exclusions(
     )? {
         let second_block = connection.goto(&second_page, &blocked_url)?;
         checks.check(
-            "a Block cause raises `blocked` both times and is never served from cache",
-            code_of(&first_block).as_str() == Some(BLOCKED.name)
-                && code_of(&second_block).as_str() == Some(BLOCKED.name)
+            "a Block cause raises `challenge_unsolved` both times and is never served from cache",
+            code_of(&first_block).as_str() == Some(CHALLENGE_UNSOLVED.name)
+                && code_of(&second_block).as_str() == Some(CHALLENGE_UNSOLVED.name)
                 && received(site, HOST, blocked_path) == 2,
         );
         close_session(connection, &second_sid)?;
@@ -521,6 +521,8 @@ fn exclusions_never_cached(
     let replay_settings = json!({
         "cache": { "mode": "replay" },
         "tls": { "accept_invalid_certs": { HOST: null } },
+        "timeout": { "challenge_wait": 100 },
+        "session": { "recovery": { "human_pause": false } },
     });
     start_run(connection, site, run_id, &replay_settings, checks)?;
     let Some(page) = new_page(connection, run_id, checks)? else {

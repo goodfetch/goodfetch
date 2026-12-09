@@ -370,6 +370,7 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
             region: "us-east-1".to_owned(),
             credentials: None,
         }),
+        waits: resolved.waits(),
         s3_part_size: S3_MULTIPART_THRESHOLD,
         azure_block_size: super::AZURE_BLOCK_THRESHOLD,
     };
@@ -446,6 +447,7 @@ fn azure_block_cutoff_never_commits_block_list() {
             account: Some("devstoreaccount1".to_owned()),
             auth: None,
         }),
+        waits: resolved.waits(),
         s3_part_size: super::S3_MULTIPART_THRESHOLD,
         azure_block_size: AZURE_BLOCK_THRESHOLD,
     };

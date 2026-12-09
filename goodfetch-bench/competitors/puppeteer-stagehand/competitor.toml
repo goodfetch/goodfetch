@@ -43,6 +43,10 @@ guarantees = ["executes-java-script"]
 supported = true
 guarantees = ["executes-java-script"]
 
+[scenarios.collie]
+supported = true
+guarantees = ["executes-java-script"]
+
 [scenarios.raw]
 supported = false
 not_supported_reason = "Puppeteer/Stagehand is a Chromium browser automation arm, not a static HTTP crawler."

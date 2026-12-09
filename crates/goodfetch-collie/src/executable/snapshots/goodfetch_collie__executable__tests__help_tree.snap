@@ -1201,10 +1201,12 @@ Options:
           The Run's Plan file (ADR 0091), on the program's machine, relative to its working directory: an input of the Run, which a start that names the Run again gives unchanged, else it fails with `run_conflict`
       --project <PROJECT>
           The project configuration the Client found, layer 3 (ADR 0083)
-      --recording <RECORDING>
-          The Response recording the Run replays or records (ADR 0105): an input of the Run, as `plan` is
+      --recipe <RECIPE>
+          The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --recording <RECORDING>
+          The Response recording the Run replays or records (ADR 0105): an input of the Run, as `plan` is
       --recording-bytes <RECORDING_BYTES>
           The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --run-id <RUN_ID>

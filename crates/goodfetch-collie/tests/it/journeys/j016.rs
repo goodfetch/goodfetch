@@ -170,6 +170,14 @@ fn read_http_request(
     ))
 }
 
+/// Whether `entry` is a `limit_threshold` Notification.
+fn is_limit_threshold(entry: &Received) -> bool {
+    matches!(
+        &entry.payload.data,
+        NotificationData::Full(full) if full.event == NotificationEvent::LIMIT_THRESHOLD
+    )
+}
+
 /// Extracts the percentage number from a `limit_threshold` Notification title.
 fn percent_of(payload: &NotificationPayload) -> u64 {
     let NotificationData::Full(full) = &payload.data else {
@@ -421,6 +429,7 @@ fn cli() {
         |_| {
             let percentages: Vec<u64> = deliveries
                 .iter()
+                .filter(|entry| is_limit_threshold(entry))
                 .map(|entry| percent_of(&entry.payload))
                 .collect();
             assert_eq!(percentages, vec![50, 80, 100]);
@@ -430,8 +439,15 @@ fn cli() {
     run.check(
         "The 50 % and 80 % Notifications arrived while both runs were still going on",
         |_| {
+            let limit_deliveries: Vec<&Received> = deliveries
+                .iter()
+                .filter(|entry| is_limit_threshold(entry))
+                .collect();
             assert_eq!(
-                (deliveries[0].active_runs, deliveries[1].active_runs),
+                (
+                    limit_deliveries[0].active_runs,
+                    limit_deliveries[1].active_runs
+                ),
                 (2, 2),
                 "expected both runs active when 50 % and 80 % Notifications arrived"
             );

@@ -31,6 +31,7 @@ pub(super) struct Editing {
     pub(super) run_state: RunStateOptions,
     pub(super) tables: Vec<RunStateTables>,
     pub(super) clock: Clock,
+    pub(super) lock_retry_total: std::time::Duration,
     pub(super) entropy: Entropy,
     /// Under whose blocking policy it runs.
     pub(super) owner: TaskOwner,
@@ -121,7 +122,15 @@ impl Editing {
         let (owner, folder) = (&self.owner, &self.folder);
         let lock = match try_lock(owner, folder).await {
             Ok(Some(lock)) => Ok(Some(lock)),
-            Ok(None) => retried(&self.clock, &mut self.entropy, || try_lock(owner, folder)).await,
+            Ok(None) => {
+                retried(
+                    &self.clock,
+                    &mut self.entropy,
+                    self.lock_retry_total,
+                    || try_lock(owner, folder),
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         let Some(lock) = lock.map_err(|error| self.unavailable(&error))? else {
@@ -162,16 +171,7 @@ impl Editing {
         self.truncate_with_retry(&file, self.run_state.vfs.clone())
             .await?;
         if forget_exports {
-            let (at, vfs) = (file.clone(), self.run_state.vfs.clone());
-            let truncated = self
-                .owner
-                .blocking(move || vacuum_file(&at, vfs.as_deref()))
-                .await
-                .map_err(|error| self.unavailable(&error))?;
-            if !truncated {
-                self.truncate_with_retry(&file, self.run_state.vfs.clone())
-                    .await?;
-            }
+            self.vacuum_and_truncate(&file).await?;
         }
         let checkpoint_count = if let Some(checkpoint_work) = checkpoint_work {
             let (updated, count) = self.run_checkpoint(written, checkpoint_work).await?;
@@ -199,6 +199,20 @@ impl Editing {
             .await
             .map_err(|error| self.unavailable(&error))?;
         Ok((written, checkpoint_count))
+    }
+
+    async fn vacuum_and_truncate(&mut self, file: &std::path::Path) -> Result<(), RunError> {
+        let (at, vfs) = (file.to_path_buf(), self.run_state.vfs.clone());
+        let truncated = self
+            .owner
+            .blocking(move || vacuum_file(&at, vfs.as_deref()))
+            .await
+            .map_err(|error| self.unavailable(&error))?;
+        if !truncated {
+            self.truncate_with_retry(file, self.run_state.vfs.clone())
+                .await?;
+        }
+        Ok(())
     }
 
     async fn run_checkpoint<T, C>(
@@ -240,9 +254,14 @@ impl Editing {
         };
         let truncated = match truncate().await.map_err(|error| self.of_state(error))? {
             Some(()) => Some(()),
-            None => retried(&self.clock, &mut self.entropy, truncate)
-                .await
-                .map_err(|error| self.of_state(error))?,
+            None => retried(
+                &self.clock,
+                &mut self.entropy,
+                self.lock_retry_total,
+                truncate,
+            )
+            .await
+            .map_err(|error| self.of_state(error))?,
         };
         if truncated.is_none() {
             return Err(self.in_use());

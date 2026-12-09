@@ -1187,6 +1187,10 @@
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
+          "recipe": {
+            "default": null,
+            "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
+          },
           "recording": {
             "default": null,
             "description": "The Response recording the Run replays or records (ADR 0105): an\ninput of the Run, as `plan` is."
@@ -2498,6 +2502,10 @@
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+          },
+          "recipe": {
+            "default": null,
+            "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
           },
           "recording": {
             "default": null,
@@ -4145,6 +4153,10 @@
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+          },
+          "recipe": {
+            "default": null,
+            "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
           },
           "recording": {
             "default": null,
@@ -7396,6 +7408,10 @@
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
+          "recipe": {
+            "default": null,
+            "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
+          },
           "recording": {
             "default": null,
             "description": "The Response recording the Run replays or records (ADR 0105): an\ninput of the Run, as `plan` is."
@@ -8383,6 +8399,10 @@
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+          },
+          "recipe": {
+            "default": null,
+            "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
           },
           "recording": {
             "default": null,

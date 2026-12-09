@@ -47,7 +47,7 @@ use rustls::pki_types::CertificateDer;
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
-use super::wire::{ask_lead, ask_peer};
+use super::wire::{ask_peer, offline_opening_timeout};
 use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::checkpoint::{self, CHECKPOINT_FILE, Held};
@@ -270,7 +270,7 @@ impl Peering {
         send_handoff_to_route(
             kept,
             &self.identity,
-            self.clock,
+            (self.clock, self.waits().peer_opening_timeout),
             lead_epoch,
             &route,
             prepared,
@@ -465,7 +465,7 @@ impl Peering {
                 claim: true,
             };
             let answered: PeerRunIndexReportResult =
-                ask_lead(&kept, self.clock, RUN_INDEX_REPORT, &params).await?;
+                self.ask_lead(&kept, RUN_INDEX_REPORT, &params).await?;
             if answered.lead_epoch > lead_epoch {
                 let _ = self.admit_epoch(answered.lead_epoch).await;
             }
@@ -548,13 +548,13 @@ impl Peering {
                 member: kept.name.clone(),
                 for_member: self.name.clone(),
             };
-            match ask_lead::<PeerRunIndexListAssignedResult>(
-                &kept,
-                self.clock,
-                GROUP_RUN_INDEX_LIST_ASSIGNED,
-                &params,
-            )
-            .await
+            match self
+                .ask_lead::<PeerRunIndexListAssignedResult>(
+                    &kept,
+                    GROUP_RUN_INDEX_LIST_ASSIGNED,
+                    &params,
+                )
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {
@@ -641,6 +641,7 @@ struct KeptAdoptPeerClient {
     kept: KeptIdentity,
     identity: Identity,
     clock: Clock,
+    opening_timeout: Duration,
     lead_epoch: LeadEpoch,
 }
 
@@ -672,6 +673,7 @@ impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
         let kept = self.kept.clone();
         let identity = self.identity.clone();
         let clock = self.clock;
+        let opening_timeout = self.opening_timeout;
         let lead_epoch = self.lead_epoch;
         Box::pin(async move {
             let params = PeerExtensionParams {
@@ -688,6 +690,7 @@ impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
                 &member,
                 &peer_address,
                 clock,
+                opening_timeout,
                 GROUP_PEER_EXTENSION,
                 &params,
             )
@@ -764,11 +767,13 @@ pub async fn adopt_runs_with_hooks(
         ));
     };
 
+    let opening_timeout = offline_opening_timeout(home, identity, &owner).await;
     let peer_client: Arc<dyn crate::engine_context::AdoptPeerClient> =
         Arc::new(KeptAdoptPeerClient {
             kept: kept.clone(),
             identity: identity.clone(),
             clock,
+            opening_timeout,
             lead_epoch,
         });
 
@@ -792,7 +797,7 @@ pub async fn adopt_runs_with_hooks(
         adopt_prepared_run(
             &kept,
             identity,
-            clock,
+            (clock, opening_timeout),
             lead_epoch,
             from_member,
             &prepared,
@@ -806,7 +811,7 @@ pub async fn adopt_runs_with_hooks(
 async fn adopt_prepared_run(
     kept: &KeptIdentity,
     identity: &Identity,
-    clock: Clock,
+    (clock, opening_timeout): (Clock, Duration),
     lead_epoch: LeadEpoch,
     from_member: Option<&str>,
     prepared: &PreparedCheckpoint,
@@ -825,8 +830,14 @@ async fn adopt_prepared_run(
             "This Run is bound to the removed Group member's machine and cannot be adopted.",
         ));
     }
-    let current_owner =
-        lookup_owner_for_adopt(kept, identity, clock, lead_epoch, &prepared.run_id).await?;
+    let current_owner = lookup_owner_for_adopt(
+        kept,
+        identity,
+        (clock, opening_timeout),
+        lead_epoch,
+        &prepared.run_id,
+    )
+    .await?;
     if let (Some(expected_from), Some(current)) = (from_member, &current_owner)
         && current != expected_from
     {
@@ -842,7 +853,7 @@ async fn adopt_prepared_run(
     let placed = place_for_adopt(
         kept,
         identity,
-        clock,
+        (clock, opening_timeout),
         lead_epoch,
         PlacementRequest {
             receiving_member: kept.name.clone(),
@@ -855,7 +866,7 @@ async fn adopt_prepared_run(
     let answered = send_handoff_to_route(
         kept,
         identity,
-        clock,
+        (clock, opening_timeout),
         lead_epoch,
         &placed,
         prepared,
@@ -901,7 +912,7 @@ async fn try_adopt_with_hooks(
 async fn lookup_owner_for_adopt(
     kept: &KeptIdentity,
     identity: &Identity,
-    clock: Clock,
+    (clock, opening_timeout): (Clock, Duration),
     lead_epoch: LeadEpoch,
     run_id: &RunId,
 ) -> Result<Option<String>, CallError> {
@@ -919,6 +930,7 @@ async fn lookup_owner_for_adopt(
         &kept.lead_name,
         &kept.lead_address,
         clock,
+        opening_timeout,
         GROUP_RUN_INDEX_LOOKUP,
         &params,
     )
@@ -929,7 +941,7 @@ async fn lookup_owner_for_adopt(
 async fn place_for_adopt(
     kept: &KeptIdentity,
     identity: &Identity,
-    clock: Clock,
+    (clock, opening_timeout): (Clock, Duration),
     lead_epoch: LeadEpoch,
     request: PlacementRequest,
 ) -> Result<MemberRoute, CallError> {
@@ -946,6 +958,7 @@ async fn place_for_adopt(
         &kept.lead_name,
         &kept.lead_address,
         clock,
+        opening_timeout,
         GROUP_RUN_PLACE,
         &params,
     )
@@ -960,7 +973,7 @@ async fn place_for_adopt(
 async fn send_handoff_to_route(
     kept: &KeptIdentity,
     identity: &Identity,
-    clock: Clock,
+    (clock, opening_timeout): (Clock, Duration),
     lead_epoch: LeadEpoch,
     route: &MemberRoute,
     prepared: &PreparedCheckpoint,
@@ -984,6 +997,7 @@ async fn send_handoff_to_route(
         &route.member,
         &route.peer_address,
         clock,
+        opening_timeout,
         GROUP_RUN_HANDOFF,
         &params,
     )

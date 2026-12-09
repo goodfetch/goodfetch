@@ -1109,6 +1109,7 @@ fn execute_live_layer3_profiles(
             seed: DEFAULT_COMPARE_SEED,
             trial_timeout: Duration::from_secs(60),
             redo_ledger: None,
+            collie_ablation: None,
             registry_dir: None,
             workspace_root: None,
             proving_ground_bin: None,
@@ -1239,6 +1240,7 @@ fn synthesize_baseline_0_layer3_trials(
                     redo_seed: None,
                     extraction_f1: None,
                     extraction_rouge_lsum: None,
+                    collie_actions: None,
                 });
             }
         }

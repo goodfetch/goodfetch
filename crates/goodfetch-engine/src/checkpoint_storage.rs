@@ -65,15 +65,6 @@ const AZURE_BLOCK_THRESHOLD: usize = 4 * 1024 * 1024;
 /// Maximum retry attempts on retryable responses (`Throttled`, `Transient`, `Network`).
 const MAX_ATTEMPTS: usize = 4;
 
-/// Base backoff when no `Retry-After` header is present.
-const BASE_BACKOFF: Duration = Duration::from_millis(100);
-
-/// Cap on `Retry-After` / backoff waits for one attempt.
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Per-request timeout.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Which object store produced a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreKind {
@@ -231,6 +222,7 @@ pub struct Driver {
     clock: Clock,
     blocking: BlockingThreads,
     config: StoreConfig,
+    waits: crate::waits::Waits,
     s3_part_size: usize,
     azure_block_size: usize,
 }
@@ -280,6 +272,7 @@ impl Driver {
             clock,
             blocking,
             config,
+            waits: settings.waits(),
             s3_part_size: S3_MULTIPART_THRESHOLD,
             azure_block_size: AZURE_BLOCK_THRESHOLD,
         })
@@ -347,8 +340,9 @@ impl Driver {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future cancels the download before renaming; `destination`
-    /// is never partially written.
+    /// Dropping the future cancels any in-flight HTTP download; once the local
+    /// blocking write has started, it finishes atomically on the blocking
+    /// thread so `destination` is never partially written.
     pub async fn download(
         &self,
         object: &ObjectLocation,
@@ -657,8 +651,12 @@ impl Driver {
                         return Err(error);
                     }
                     let backoff = retry_after_wait
-                        .unwrap_or_else(|| BASE_BACKOFF.saturating_mul(1_u32 << attempt))
-                        .min(MAX_BACKOFF);
+                        .unwrap_or_else(|| {
+                            self.waits
+                                .checkpoint_base_backoff
+                                .saturating_mul(1_u32 << attempt)
+                        })
+                        .min(self.waits.checkpoint_max_backoff);
                     self.clock.sleep(backoff).await;
                 }
             }
@@ -677,7 +675,7 @@ impl Driver {
     {
         let request = build().map_err(|e| Box::new((e, None)))?;
         let sent = tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            self.waits.checkpoint_request_timeout,
             self.endpoint.send_whole(
                 ConfiguredKind::CheckpointStorage,
                 request,
@@ -900,7 +898,7 @@ async fn resolve_azure_config(
     })
 }
 
-fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     durable::create_folder(parent)?;
     durable::replace(destination, bytes)

@@ -332,12 +332,30 @@ async fn a_wait_for_room_through_a_proxy_ends_once_its_run_is_cancelled() {
     };
     let rule = SharedRule::new(concurrency(1));
     let ending = CancellationToken::new();
-    let held = taken(&politeness, KEY, &holder, &rule, &clock, &ending).await;
+    let reclaim_check = goodfetch_engine::waits::Waits::catalog_defaults().politeness_reclaim_check;
+    let held = taken(
+        &politeness,
+        KEY,
+        &holder,
+        &rule,
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await;
 
     let (waited, ()) = tokio::join!(
         tokio::time::timeout(
             Duration::from_secs(600),
-            taken(&politeness, KEY, &holder, &rule, &clock, &ending),
+            taken(
+                &politeness,
+                KEY,
+                &holder,
+                &rule,
+                &clock,
+                &ending,
+                reclaim_check,
+            ),
         ),
         async {
             clock.sleep(Duration::from_secs(45)).await;

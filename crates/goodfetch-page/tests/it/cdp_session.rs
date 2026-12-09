@@ -422,8 +422,10 @@ fn cdp_session_raises_capability_unavailable_on_firefox_and_webkit() {
         let home = tempfile::tempdir().unwrap();
         let fake_cdp = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product(product))
             .expect("CertifiedFakeCdp WebSocket starts");
-        let cdp_url = fake_cdp.url().to_owned();
-        let eng = engine(Metrics::none(), Launcher::Executable);
+        let eng = engine(
+            Metrics::none(),
+            Launcher::cdp_endpoint(fake_cdp.url(), None),
+        );
 
         let rt = goodfetch_runtime::current_thread()
             .enable_all()
@@ -434,17 +436,12 @@ fn cdp_session_raises_capability_unavailable_on_firefox_and_webkit() {
             let driver = async {
                 let mut rpc = RpcClient::connect(&dialer).await;
                 let _ = rpc
-                    .call("run.start", json!({ "run_id": RUN, "settings": {} }))
-                    .await;
-                let session = rpc
                     .call(
-                        "run.new_session",
-                        json!({
-                            "run_id": RUN,
-                            "source": { "kind": "cdp_url", "url": cdp_url }
-                        }),
+                        "run.start",
+                        json!({ "run_id": RUN, "settings": { "browser": { "headless": false } } }),
                     )
                     .await;
+                let session = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
                 assert!(
                     session.get("result").is_some(),
                     "run.new_session on CertifiedFakeCdp({product}) failed: {session}"

@@ -1213,3 +1213,63 @@ async fn filter_broker_stop_ends_dependent_instances_under_crash_rules_while_non
     none_instance.stop().await;
     root.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_ping_interval_scales_with_timeout_plugin() {
+    use goodfetch_engine::settings::Values;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+    let root = TaskOwner::root(BlockingPolicy::Threads);
+    let manifest_json = json!({
+        "manifest_version": "0.1",
+        "name": "ping-scaled",
+        "version": "1.0.0",
+        "kinds": ["proxy"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+        "limits": { "concurrency": 2 },
+    });
+    let manifest = PluginManifest::read(manifest_json.to_string().as_bytes()).unwrap();
+    let run_map = json!({ "timeout": { "plugin": 600 } })
+        .as_object()
+        .unwrap()
+        .clone();
+    let settings = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Collie).unwrap(),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let fetch = PluginFetch::of(&settings, "ping-scaled", clock, root.blocking_threads()).unwrap();
+    let (instance, mut peers) = PluginInstance::start_in_memory_restarting(
+        &root,
+        InMemoryPlugin {
+            manifest,
+            product: Product::Collie,
+            fetch: Arc::new(fetch),
+            clock,
+            spend: None,
+        },
+        Scope::Task(None),
+        InstanceHooks::default(),
+    );
+    let mut peer = next_peer(&mut peers).await;
+    peer.accept_hello().await;
+
+    // With timeout.plugin = 600ms, plugin_ping_interval = 600ms / 6 = 100ms
+    // (instead of hardcoded 5s PING_INTERVAL). Await the first $/ping bounded
+    // to 500ms on the paused clock so the instance first processes `hello`,
+    // enters Ready, and fires its 100ms ping well under the 5s default.
+    let ping = tokio::time::timeout(Duration::from_millis(500), peer.read())
+        .await
+        .expect("$/ping should arrive at 100ms when timeout.plugin = 600ms");
+    assert_eq!(ping["method"], json!("$/ping"));
+
+    instance.stop().await;
+    root.stop().await;
+}

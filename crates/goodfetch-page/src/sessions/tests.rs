@@ -2405,6 +2405,215 @@ fn resumed_session_keeps_inheriting_run_source_when_own_source_omitted() {
     assert!(finished["result"].is_object(), "{finished}");
 }
 
+fn scripted_calls_on_product<const N: usize>(
+    env: &TestEnv,
+    product: Product,
+    behind_gateway: bool,
+    sent: [(&str, Value); N],
+) -> [Value; N] {
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let identity = Identity {
+        product,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let engine = {
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(crate::contribution_with(
+                (Vec::new(), launcher),
+                ProgramPages,
+                Arc::new(crate::blocks::NoBlocks),
+            ));
+        Engine::new(identity, &composition).unwrap()
+    };
+    let version_text = version.to_string();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    let answers = rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let served_task = async move {
+            let result = engine
+                .run_attached(Network::InMemory(network), dependencies(env, false))
+                .await;
+            drop(engine);
+            result
+        };
+        let client_task = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut reply = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = reply(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": if behind_gateway { "cloud" } else { "rust" },
+                    "needs": product.as_str(),
+                    "product_version": version_text,
+                    "settings": { "browser": { "headless": false } },
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], product.as_str(), "{hello}");
+            let mut answers = Vec::with_capacity(N);
+            for (id, (method, params)) in (1_i64..).zip(sent) {
+                answers.push(reply(id, method, params).await);
+            }
+            drop(reply);
+            writer.shutdown().await.unwrap();
+            <[Value; N]>::try_from(answers).unwrap()
+        };
+        let (served, answers) = tokio::join!(served_task, client_task);
+        served.unwrap();
+        answers
+    });
+    drop(fake);
+    answers
+}
+
+/// On a Collie-named Recipe run, Session and page `settings` refuse Foxhound
+/// Plugin kinds (`fetch.backend`) and Hook stages (`sample_crawled_page`) with
+/// Recipe-worded `not_in_product` on both Collie and Foxhound engines, while a
+/// non-plugin Foxhound setting (`crawl.max_requests`) keeps
+/// `setting_not_applicable` on Foxhound's engine (ADR 0096).
+#[rstest]
+#[case::collie_local(Product::Collie, false, true)]
+#[case::collie_gateway(Product::Collie, true, false)]
+#[case::foxhound_gateway(Product::Foxhound, true, false)]
+fn collie_recipe_scope_settings_refuse_foxhound_plugin_and_hook(
+    #[case] engine_product: Product,
+    #[case] behind_gateway: bool,
+    #[case] expect_install: bool,
+) {
+    let env = TestEnv::new();
+    let manifest = json!({
+        "version": "0.1",
+        "name": "prices",
+        "product": "collie",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    });
+    let [
+        started,
+        plugin_refused,
+        hook_refused,
+        crawl_setting,
+        opened,
+        page_plugin_refused,
+        finished,
+    ] = scripted_calls_on_product(
+        &env,
+        engine_product,
+        behind_gateway,
+        [
+            (
+                "run.start",
+                json!({ "run_id": "recipe-scope", "recipe": manifest }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "recipe-scope",
+                    "settings": { "fetch": { "backend": "custom" } },
+                }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "recipe-scope",
+                    "settings": {
+                        "hooks": [{
+                            "name": "sample",
+                            "stage": "sample_crawled_page",
+                            "plugin": "sampler",
+                        }],
+                    },
+                }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "recipe-scope",
+                    "settings": { "crawl": { "max_requests": 10 } },
+                }),
+            ),
+            ("run.new_session", json!({ "run_id": "recipe-scope" })),
+            (
+                "session.new_page",
+                json!({
+                    "session_id": "recipe-scope.session-1",
+                    "settings": { "fetch": { "backend": "custom" } },
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "recipe-scope" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
+    assert!(finished["result"].is_object(), "{finished}");
+
+    for (label, reply, expected_requested) in [
+        ("session fetch.backend", &plugin_refused, "fetch.backend"),
+        (
+            "session sample_crawled_page",
+            &hook_refused,
+            "sample_crawled_page",
+        ),
+        ("page fetch.backend", &page_plugin_refused, "fetch.backend"),
+    ] {
+        let data = &reply["error"]["data"];
+        assert_eq!(data["code"], json!("not_in_product"), "{label}: {reply}");
+        assert_eq!(data["product"], json!("collie"), "{label}: {reply}");
+        assert_eq!(data["needs"], json!("foxhound"), "{label}: {reply}");
+        assert_eq!(
+            data["requested"],
+            json!(expected_requested),
+            "{label}: {reply}"
+        );
+        assert_eq!(data["recipe"], json!("prices"), "{label}: {reply}");
+        assert!(
+            data["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("product = \"foxhound\"")),
+            "{label}: {reply}"
+        );
+        assert_eq!(
+            data.get("install").is_some(),
+            expect_install,
+            "{label}: {reply}"
+        );
+    }
+
+    if engine_product == Product::Foxhound {
+        assert_eq!(
+            crawl_setting["error"]["data"]["code"],
+            json!("setting_not_applicable"),
+            "{crawl_setting}"
+        );
+    }
+}
+
 async fn pooled_source_origin(params: Value, context: CallContext) -> Result<Value, CallError> {
     use goodfetch_protocol::settings::session_source::SessionSource;
 

@@ -4,9 +4,9 @@ expression: summary
 ---
 1 x received request crawl_hook.handle, 293 bytes
 1 x received request crawl_request.handle, 636 bytes
-3 x received response, 172753 bytes
+3 x received response, 173476 bytes
 1 x sent request crawl.start, 271 bytes
 1 x sent request hello, 417 bytes
 1 x sent request run.report, 92 bytes
 2 x sent response, 96 bytes
-totals: sent_requests=3 received_answers=3 received_events=0 sent_bytes=876 received_bytes=173682
+totals: sent_requests=3 received_answers=3 received_events=0 sent_bytes=876 received_bytes=174405

@@ -60,8 +60,8 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::politeness::{
-    Ending, Hold, Holder, OwnPoliteness, Permit, Politeness, PolitenessError, RECLAIM_CHECK,
-    SharedRule, Taken, Wake,
+    Ending, Hold, Holder, OwnPoliteness, Permit, Politeness, PolitenessError, SharedRule, Taken,
+    Wake,
 };
 use crate::run_state::SealedBatch;
 use crate::settings::Resolved;
@@ -352,11 +352,41 @@ pub struct Admission {
     gate: Box<dyn Gate>,
     /// Shared with its second copies, which each take a share of it too.
     rate: SharedRate,
+    /// Monotonically tightened settings driving shared Politeness rules.
+    effective_settings: Resolved,
+    /// Fallback check interval for shared Politeness holds/reclaims, derived
+    /// from the Run's settings (`Waits::politeness_reclaim_check`).
+    reclaim_check: Duration,
+    /// Whether `permit_after_hooks` was requested on this Admission (retained
+    /// so lazily-activated shared Politeness honors it too).
+    permit_after_hooks: bool,
     shared: Option<Shared>,
+    /// Deferred Politeness context held when the Run opened unpaced so a
+    /// mid-run tightened `politeness.domain.*` cap can activate pacing without
+    /// opening Politeness up front (ADRs 0031 and 0138).
+    deferred_sharing: Option<DeferredSharing>,
     /// The keys whose site asked for a time further away than the Run
     /// waits, judged when it asked: until when their requests are refused,
     /// and that time ([`Admission::refuse`]).
     refused: BTreeMap<String, (Instant, SystemTime)>,
+}
+
+/// Deferred shared Politeness inputs retained while an unpaced Run has no
+/// active [`Shared`] state.
+enum DeferredSharing {
+    /// Already-opened Politeness handle passed to [`Admission::sharing`].
+    Ready {
+        politeness: Politeness,
+        own: Option<Box<OwnPoliteness>>,
+        holder: Holder,
+        clock: Clock,
+    },
+    /// Lazy [`crate::politeness::RunPoliteness`] handle attached by [`of_run`];
+    /// opened only if a tightened Operator policy cap enables pacing mid-run.
+    Lazy {
+        politeness: crate::politeness::RunPoliteness,
+        clock: Clock,
+    },
 }
 
 /// A Run's rate cap, which its admission and its second copies share.
@@ -365,6 +395,52 @@ type SharedRate = Arc<Mutex<Option<RateCap>>>;
 /// Locks `rate`, ending its owner if an earlier panic interrupted it.
 fn lock(rate: &SharedRate) -> MutexGuard<'_, Option<RateCap>> {
     rate.lock()
+}
+
+/// Whether `next` widens an existing concurrency bound `current`.
+const fn widens_concurrency(current: Option<u64>, next: Option<u64>) -> bool {
+    match (current, next) {
+        (Some(_), None) => true,
+        (Some(cur), Some(new)) => new > cur,
+        (None, _) => false,
+    }
+}
+
+/// Opens a lazy [`crate::politeness::RunPoliteness`] handle by value so
+/// [`Admission::apply_tightened_caps`] stays `Send` (holding no `&Admission`
+/// across `.await`) and cancel-safe (leaving `deferred_sharing` intact on drop).
+async fn open_lazy_sharing(
+    run_politeness: crate::politeness::RunPoliteness,
+    clock: Clock,
+    effective_settings: Resolved,
+) -> (
+    Politeness,
+    Option<OwnPoliteness>,
+    Option<crate::politeness::RunPoliteness>,
+    Holder,
+    Clock,
+) {
+    match run_politeness.open(&effective_settings).await {
+        Ok((politeness, holder)) => {
+            let own = run_politeness.held_by_admission().await;
+            (politeness, own, Some(run_politeness), holder, clock)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not open shared Politeness for tightened cap; falling back to local in-memory Politeness"
+            );
+            let (politeness, own) =
+                Politeness::own(&crate::politeness::PolitenessOptions::default());
+            let holder = Holder {
+                run_id: String::new(),
+                epoch: 0,
+                run_folder: std::path::PathBuf::new(),
+                delegates: false,
+            };
+            (politeness, Some(own), None, holder, clock)
+        }
+    }
 }
 
 /// The Politeness a Run shares, and the Permits its requests in flight
@@ -537,7 +613,11 @@ impl Admission {
         Self {
             gate,
             rate: Arc::new(Mutex::new(rate_cap_of(settings).map(RateCap::per_minute))),
+            effective_settings: settings.clone(),
+            reclaim_check: settings.waits().politeness_reclaim_check,
+            permit_after_hooks: false,
             shared: None,
+            deferred_sharing: None,
             refused: BTreeMap::new(),
         }
     }
@@ -550,7 +630,11 @@ impl Admission {
                 rate_cap_of(settings).map(RateCap::per_minute),
                 owner,
             )),
+            effective_settings: settings.clone(),
+            reclaim_check: settings.waits().politeness_reclaim_check,
+            permit_after_hooks: false,
             shared: None,
+            deferred_sharing: None,
             refused: BTreeMap::new(),
         }
     }
@@ -559,7 +643,8 @@ impl Admission {
     /// names for `settings`, reading the wall time from `clock`, holding
     /// `own` when it is a Politeness of the Run's own that `politeness` is
     /// the handle of; unchanged when the gate names none, or one that
-    /// paces nothing.
+    /// paces nothing (retaining the handle for deferred activation if a
+    /// mid-run tightened cap later enables pacing).
     fn sharing(
         mut self,
         (politeness, own): (Politeness, Option<OwnPoliteness>),
@@ -577,11 +662,33 @@ impl Admission {
                 rule,
                 clock,
                 permits: BTreeMap::new(),
-                unpermitted: None,
+                unpermitted: self.permit_after_hooks.then(BTreeMap::new),
                 waiting: BTreeSet::new(),
                 turns: BTreeSet::new(),
                 wakes,
             });
+        } else {
+            self.deferred_sharing = Some(DeferredSharing::Ready {
+                politeness,
+                own: own.map(Box::new),
+                holder,
+                clock,
+            });
+        }
+        self
+    }
+
+    /// Retains a lazy [`crate::politeness::RunPoliteness`] handle on an
+    /// initially unpaced Run so a mid-run tightened `politeness.domain.*` cap
+    /// can open and activate shared Politeness without opening it up front
+    /// (ADRs 0031 and 0138).
+    pub(crate) fn with_deferred_politeness(
+        mut self,
+        politeness: crate::politeness::RunPoliteness,
+        clock: Clock,
+    ) -> Self {
+        if self.shared.is_none() {
+            self.deferred_sharing = Some(DeferredSharing::Lazy { politeness, clock });
         }
         self
     }
@@ -608,6 +715,7 @@ impl Admission {
     /// its gate holding it for nothing. Nothing changes when it shares no
     /// Politeness.
     pub fn permit_after_hooks(&mut self) {
+        self.permit_after_hooks = true;
         if let Some(shared) = &mut self.shared {
             shared.unpermitted.get_or_insert_with(BTreeMap::new);
         }
@@ -619,6 +727,98 @@ impl Admission {
         self.shared
             .as_ref()
             .is_some_and(|shared| shared.unpermitted.is_some())
+    }
+
+    /// Applies tightened Operator policy caps from `settings` to this Run's
+    /// rate cap and shared Politeness rule without widening any existing bound
+    /// or reading any file (ADRs 0031 and 0140). When the Run opened unpaced
+    /// and a tightened `politeness.domain.*` cap enables pacing mid-run,
+    /// activates shared Politeness from its deferred handle.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before a lazy Politeness open finishes leaves the
+    /// rate cap tightened and `shared` uninitialized until the next call.
+    pub async fn apply_tightened_caps(&mut self, settings: &Resolved) {
+        if let Some(per_minute) = rate_cap_of(settings) {
+            let next_interval = interval(per_minute);
+            let mut rate = lock(&self.rate);
+            match rate.as_mut() {
+                None => *rate = Some(RateCap::per_minute(per_minute)),
+                Some(current) => {
+                    let tighter = match (current.interval, next_interval) {
+                        (None, _) => false,
+                        (Some(_), None) => true,
+                        (Some(cur), Some(new)) => new > cur,
+                    };
+                    if tighter {
+                        current.interval = next_interval;
+                    }
+                }
+            }
+        }
+        self.reclaim_check = self
+            .reclaim_check
+            .min(settings.waits().politeness_reclaim_check);
+        if let Some(tightened) = self.effective_settings.tighten_from(settings) {
+            self.effective_settings = tightened;
+        } else if self.shared.is_some() {
+            return;
+        }
+        let Some(rule) = self
+            .gate
+            .rule(&self.effective_settings)
+            .filter(SharedRule::paces)
+        else {
+            return;
+        };
+        if let Some(shared) = &mut self.shared {
+            if !widens_concurrency(shared.rule.concurrency(), rule.concurrency()) {
+                shared.rule = rule;
+            }
+            return;
+        }
+        let lazy = match self.deferred_sharing.as_ref() {
+            Some(DeferredSharing::Lazy { politeness, clock }) => {
+                Some((politeness.clone(), *clock, self.effective_settings.clone()))
+            }
+            _ => None,
+        };
+        let opened = match lazy {
+            Some((run_politeness, clock, effective)) => {
+                Some(open_lazy_sharing(run_politeness, clock, effective).await)
+            }
+            None => None,
+        };
+        let (politeness, own, run_politeness, holder, clock) = match opened {
+            Some(opened) => {
+                self.deferred_sharing = None;
+                opened
+            }
+            None => match self.deferred_sharing.take() {
+                Some(DeferredSharing::Ready {
+                    politeness,
+                    own,
+                    holder,
+                    clock,
+                }) => (politeness, own.map(|b| *b), None, holder, clock),
+                _ => return,
+            },
+        };
+        let wakes = Some(politeness.wakes());
+        self.shared = Some(Shared {
+            politeness,
+            own,
+            run_politeness,
+            holder,
+            rule,
+            clock,
+            permits: BTreeMap::new(),
+            unpermitted: self.permit_after_hooks.then(BTreeMap::new),
+            waiting: BTreeSet::new(),
+            turns: BTreeSet::new(),
+            wakes,
+        });
     }
 
     /// Whether its gate names a rule of shared Politeness under
@@ -761,6 +961,7 @@ impl Admission {
                 admitted.refused_until = Some(asked);
                 return Some(admitted);
             }
+            let reclaim_check = self.reclaim_check;
             let Some(shared) = &mut self.shared else {
                 return self.admit_from_gate(now);
             };
@@ -770,7 +971,7 @@ impl Admission {
                     // The key is not free: its next request waits for one
                     // of the Run's own to end, whose ending wakes it.
                     shared.waiting.insert(key.clone());
-                    self.gate.hold(&key, now + RECLAIM_CHECK, Held::Concurrency);
+                    self.gate.hold(&key, now + reclaim_check, Held::Concurrency);
                     continue;
                 }
                 let admitted = self.admit_from_gate(now)?;
@@ -791,7 +992,7 @@ impl Admission {
                 // asks. Its first refused take still makes it a waiter, so
                 // another engine that waits after it never goes first.
                 shared.waiting.insert(key.clone());
-                self.gate.hold(&key, now + RECLAIM_CHECK, Held::Concurrency);
+                self.gate.hold(&key, now + reclaim_check, Held::Concurrency);
                 continue;
             }
             // A grant that fills the key while another of its requests
@@ -831,12 +1032,12 @@ impl Admission {
                 Ok(Taken::Wait(None)) => {
                     shared.turns.insert(key.clone());
                     shared.waiting.insert(key.clone());
-                    self.gate.hold(&key, now + RECLAIM_CHECK, Held::Concurrency);
+                    self.gate.hold(&key, now + reclaim_check, Held::Concurrency);
                 }
                 Err(error) => {
                     tracing::warn!(%error, run_id = %shared.holder.run_id, "the Politeness file refused a take; its key waits");
                     self.gate
-                        .hold(&key, now + RECLAIM_CHECK, Held::PolitenessFile);
+                        .hold(&key, now + reclaim_check, Held::PolitenessFile);
                 }
             }
         }
@@ -857,6 +1058,7 @@ impl Admission {
         if let Some(asked) = self.refused_at(key, now) {
             return PermitAnswer::Refused(asked);
         }
+        let reclaim_check = self.reclaim_check;
         let Some(shared) = &mut self.shared else {
             return PermitAnswer::Granted(None);
         };
@@ -892,14 +1094,14 @@ impl Admission {
                 wakes: None,
             },
             Ok(Taken::Wait(None)) => PermitAnswer::Wait {
-                until: now + RECLAIM_CHECK,
+                until: now + reclaim_check,
                 wakes: Some(wakes),
             },
             Ok(Taken::Refused(until)) => PermitAnswer::Refused(until),
             Err(error) => {
                 tracing::warn!(%error, run_id = %shared.holder.run_id, "the Politeness file refused a take; its request waits");
                 PermitAnswer::Wait {
-                    until: now + RECLAIM_CHECK,
+                    until: now + reclaim_check,
                     wakes: None,
                 }
             }

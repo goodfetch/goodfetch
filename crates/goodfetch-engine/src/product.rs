@@ -143,6 +143,52 @@ impl Identity {
             fix,
             install: (!behind_gateway).then_some(install),
             handover: false,
+            recipe: None,
+        };
+        (message, details)
+    }
+
+    /// The message and details of `not_in_product` for a Foxhound-only
+    /// operation, Plugin kind or Hook stage requested on the run of a Recipe
+    /// whose manifest names a smaller Product `manifest_product` (ADR 0096).
+    ///
+    /// Names the Recipe and its manifest's Product, and tells the author to
+    /// name `needs` in the manifest; adds the install command only on a local
+    /// engine whose own Product lacks `needs` (`!behind_gateway &&
+    /// !self.product.contains(needs)`).
+    pub fn not_in_product_for_recipe(
+        &self,
+        recipe: &str,
+        manifest_product: Product,
+        requested: &str,
+        needs: Product,
+        behind_gateway: bool,
+    ) -> (String, NotInProductDetails) {
+        let (manifest, needed) = (manifest_product.name(), needs.name());
+        let install = (!behind_gateway && !self.product.contains(needs))
+            .then(|| self.channel.install_command(needs));
+        let fix = match &install {
+            Some(cmd) => format!(
+                "Name {needed} in `{recipe}`'s manifest (`product = \"{}\"`), and run it with {needed}, which contains everything {manifest} does (`{cmd}`).",
+                needs.as_str(),
+            ),
+            None => format!(
+                "Name {needed} in `{recipe}`'s manifest (`product = \"{}\"`).",
+                needs.as_str(),
+            ),
+        };
+        let message = format!(
+            "`{requested}` is part of {needed}, and the Recipe `{recipe}` names {manifest}."
+        );
+        let details = NotInProductDetails {
+            product: manifest_product,
+            product_version: self.product_version.clone(),
+            needs,
+            requested: Some(requested.to_owned()),
+            fix,
+            install,
+            handover: false,
+            recipe: Some(recipe.to_owned()),
         };
         (message, details)
     }
@@ -172,6 +218,7 @@ impl Identity {
             ),
             install: Some(install),
             handover: false,
+            recipe: None,
         };
         (
             format!(
@@ -179,5 +226,88 @@ impl Identity {
             ),
             details,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+
+    use super::{Channel, Identity};
+
+    fn identity(product: Product) -> Identity {
+        Identity {
+            product,
+            product_version: ProductVersion::parse("0.1.0").expect("valid version"),
+            channel: Channel::Npm,
+        }
+    }
+
+    #[test]
+    fn recipe_refusal_on_local_collie_engine_names_manifest_and_install() {
+        let (message, details) = identity(Product::Collie).not_in_product_for_recipe(
+            "prices",
+            Product::Collie,
+            "crawl.start",
+            Product::Foxhound,
+            false,
+        );
+        assert!(message.contains("crawl.start"));
+        assert!(message.contains("prices"));
+        assert_eq!(details.product, Product::Collie);
+        assert_eq!(details.needs, Product::Foxhound);
+        assert_eq!(details.requested.as_deref(), Some("crawl.start"));
+        assert_eq!(details.recipe.as_deref(), Some("prices"));
+        assert_eq!(
+            details.install.as_deref(),
+            Some("npm install @goodfetch/foxhound")
+        );
+        assert_eq!(
+            details.fix,
+            "Name Foxhound in `prices`'s manifest (`product = \"foxhound\"`), and run it with Foxhound, which contains everything Collie does (`npm install @goodfetch/foxhound`)."
+        );
+    }
+
+    #[test]
+    fn recipe_refusal_behind_gateway_omits_install_on_collie_engine() {
+        let (_, details) = identity(Product::Collie).not_in_product_for_recipe(
+            "prices",
+            Product::Collie,
+            "fetch.backend",
+            Product::Foxhound,
+            true,
+        );
+        assert_eq!(details.product, Product::Collie);
+        assert_eq!(details.needs, Product::Foxhound);
+        assert_eq!(details.requested.as_deref(), Some("fetch.backend"));
+        assert_eq!(details.recipe.as_deref(), Some("prices"));
+        assert_eq!(details.install, None);
+        assert_eq!(
+            details.fix,
+            "Name Foxhound in `prices`'s manifest (`product = \"foxhound\"`)."
+        );
+    }
+
+    #[test]
+    fn recipe_refusal_on_foxhound_engine_omits_install_locally_and_behind_gateway() {
+        for behind_gateway in [false, true] {
+            let (_, details) = identity(Product::Foxhound).not_in_product_for_recipe(
+                "prices",
+                Product::Collie,
+                "sample_crawled_page",
+                Product::Foxhound,
+                behind_gateway,
+            );
+            assert_eq!(details.product, Product::Collie);
+            assert_eq!(details.needs, Product::Foxhound);
+            assert_eq!(details.requested.as_deref(), Some("sample_crawled_page"));
+            assert_eq!(details.recipe.as_deref(), Some("prices"));
+            assert_eq!(details.install, None);
+            assert_eq!(
+                details.fix,
+                "Name Foxhound in `prices`'s manifest (`product = \"foxhound\"`)."
+            );
+        }
     }
 }

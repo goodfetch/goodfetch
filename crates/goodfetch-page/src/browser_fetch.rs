@@ -15,17 +15,20 @@
 //! them failed unsent (ADR 0092).
 //!
 //! Its response is paused once it arrives: a 3xx is counted against the
-//! request's count of redirects; any other is read whole, its raw bytes
-//! after any content coding, and then sent on to the page as plain text, so
-//! nothing renders it or downloads it, while the browser still reports how
-//! its body ended: whole, cut (a length mismatch, a chunked stream or a
-//! connection ending early), or a content coding that failed to decode
-//! (ADR 0118's note on the pinned Chromium's signals). A body is cut too,
-//! whatever its framing or content coding, when the browser lost that
-//! failure and finished the load with no bytes counted, as the network
-//! never finishes a whole one so (ADR 0118's notes on fix-queue NEW-2 and
-//! #1732). The Set-Cookie
-//! headers it carries are the browser's to keep, in the Session's context.
+//! request's count of redirects; any other is sent on to the page as plain
+//! text with `X-Content-Type-Options: nosniff` without draining its `Fetch`
+//! body pipe first, so committable documents load without HTML parsing while
+//! the browser reports how its body ended without racing
+//! `Fetch.continueResponse` against Chromium's Mojo `DataPipe` close on
+//! network or decoding failures (#4467).
+//! Once `Network.loadingFinished` confirms the load ended whole, the raw
+//! decoded bytes are read from the network service via
+//! `Network.configureDurableMessages` + `Network.getResponseBody`, bypassing
+//! Blink's `TextResourceDecoder`. A body is cut too, whatever its framing or
+//! content coding, when the browser lost that failure and finished the load
+//! with no bytes counted, as the network never finishes a whole one so (ADR
+//! 0118's notes on fix-queue NEW-2 and #1732). The Set-Cookie headers it
+//! carries are the browser's to keep, in the Session's context.
 //!
 //! The body is judged by the Run's limits on what the engine reads (SC-05):
 //! one whose `Content-Length` is past `network.max_body_size`, with no
@@ -64,12 +67,12 @@ use goodfetch_protocol::page::{
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
-    cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes, redirects,
-    short_of_declared, whole_body,
+    bodiless, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes, redirects,
+    short_of_declared,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
-    PausedId, PausedRequest,
+    PausedId, PausedRequest, durable_body_cap,
 };
 use crate::errors::{gate_refused, network_error};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
@@ -111,9 +114,89 @@ fn replay_body(
     }
 }
 
-/// The headers the page's copy of the response loses, so that nothing
-/// renders it or turns it into a download.
-const SHOWN_AS_TEXT: [&str; 2] = ["content-type", "content-disposition"];
+/// The headers the page's copy of the response loses so Blink commits a
+/// committable document (such as HTML) inline as plain text without HTML
+/// parsing or subresource fetches.
+const SHOWN_AS_TEXT: [&str; 3] = [
+    "content-type",
+    "content-disposition",
+    "x-content-type-options",
+];
+
+/// Builds the response headers handed to Blink on `Fetch.continueResponse` so
+/// committable documents (such as HTML) finish inline as plain text without
+/// HTML parsing or subresource fetches; raw decoded bytes are read from the
+/// network service via `Network.configureDurableMessages` +
+/// `Network.getResponseBody`. Chromium computes `mime_type` before
+/// `Fetch.requestPaused`, so non-committable responses (e.g.
+/// `application/octet-stream`, `text/csv`, `Content-Disposition: attachment`,
+/// or NUL-containing `text/plain`) may still abort with `net::ERR_ABORTED`.
+fn inline_text_headers(paused: &PausedRequest) -> Vec<Header> {
+    let mut headers = paused.response_headers_without(&SHOWN_AS_TEXT);
+    headers.push(Header {
+        name: "Content-Type".to_owned(),
+        value: "text/plain".to_owned(),
+    });
+    headers.push(Header {
+        name: "X-Content-Type-Options".to_owned(),
+        value: "nosniff".to_owned(),
+    });
+    headers
+}
+
+/// Reads the completed body of `network_id` from Chromium's network service
+/// durable buffer after `Network.loadingFinished`.
+async fn read_finished_body(
+    page: &CdpPage,
+    network_id: &str,
+    method: Option<&str>,
+    response: &PageResponse,
+    limits: &Limits,
+    received_decoded: u64,
+) -> Result<Vec<u8>, CallError> {
+    if bodiless(method, response.status) {
+        return Ok(Vec::new());
+    }
+    match page.response_body(network_id, None).await {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => {
+            if received_decoded == 0 {
+                return Ok(Vec::new());
+            }
+            let durable_cap =
+                u64::try_from(durable_body_cap(limits.max_body_size)).unwrap_or(u64::MAX);
+            if received_decoded > limits.max_body_size || received_decoded > durable_cap {
+                return Err(limits.past_the_size(&response.url).error());
+            }
+            tracing::warn!(
+                url.origin = goodfetch_engine::log::origin(&response.url),
+                status = response.status,
+                received_decoded,
+                "Network.getResponseBody returned no body after LoadingFinished"
+            );
+            Err(network_error(
+                &response.url,
+                "the browser held no body for the finished response",
+            ))
+        }
+        Err(_) => Err(limits.past_the_size(&response.url).error()),
+    }
+}
+
+/// Best-effort read of any partial decoded body Chromium buffered for a cut
+/// response (`network_id`), falling back to `received_decoded` when no body is
+/// available (#4467).
+async fn read_cut_body(page: &CdpPage, network_id: &str, received_decoded: u64) -> (Vec<u8>, u64) {
+    match page.response_body(network_id, None).await {
+        Ok(Some(bytes)) => {
+            let received = u64::try_from(bytes.len())
+                .unwrap_or(u64::MAX)
+                .max(received_decoded);
+            (bytes, received)
+        }
+        Ok(None) | Err(_) => (Vec::new(), received_decoded),
+    }
+}
 
 /// Whether `bytes`, the body of `response` to a request of `method`, are
 /// fewer than the `Content-Length` it declared with no content coding: the
@@ -122,18 +205,26 @@ fn short_of_its_length(method: Option<&str>, response: &PageResponse, bytes: usi
     short_of_declared(method, response.status, &response.headers, bytes)
 }
 
+/// The body of `response`, which broke off after `received` decoded bytes.
+fn cut_body_bytes(response: &PageResponse, received: u64) -> Body {
+    let expected = declared_length(&response.headers);
+    Body::Cut { received, expected }
+}
+
 /// The body of `response`, which broke off after `bytes`, decoded.
 fn cut_body(response: &PageResponse, bytes: &[u8]) -> Body {
-    let expected = declared_length(&response.headers);
-    Body::Cut {
-        received: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        expected,
-    }
+    cut_body_bytes(response, u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
 /// `response`, whose body broke off after `bytes`, decoded.
 fn cut(response: PageResponse, bytes: &[u8]) -> Fetched {
     let body = cut_body(&response, bytes);
+    Fetched { response, body }
+}
+
+/// `response`, whose body broke off after `received` decoded bytes.
+fn cut_count(response: PageResponse, received: u64) -> Fetched {
+    let body = cut_body_bytes(&response, received);
     Fetched { response, body }
 }
 
@@ -229,6 +320,7 @@ pub(crate) struct PendingBody {
     limits: Limits,
     relay_mark: Option<u64>,
     from_the_network: bool,
+    received_decoded: u64,
     recording_request: Option<CacheRequest>,
     caching: Option<Arc<Caching>>,
 }
@@ -244,8 +336,9 @@ impl PendingBody {
         self.paused.as_ref().map(PausedRequest::id)
     }
 
-    /// Reads the paused response body whole from the browser, verifies how the
-    /// load ended, and records it if recording.
+    /// Continues the paused response without draining its `Fetch` body pipe
+    /// first, waits for Chromium's network completion, and reads the raw
+    /// decoded body via `Network.getResponseBody` on `LoadingFinished` (#4467).
     pub(crate) async fn read(
         mut self,
         driver: &PageDriver,
@@ -258,15 +351,7 @@ impl PendingBody {
             ));
         };
         let page = CdpPage::of(driver);
-        let Ok(bytes) = whole_body(driver, paused.id().as_str()).await else {
-            went(page.fail(paused.id(), AbortReason::Aborted).await);
-            return Err(self.limits.past_the_size(&self.response.url).error());
-        };
-        let mut headers = paused.response_headers_without(&SHOWN_AS_TEXT);
-        headers.push(Header {
-            name: "Content-Type".to_owned(),
-            value: "text/plain".to_owned(),
-        });
+        let headers = inline_text_headers(&paused);
         match page.continue_response_with(&paused, headers).await {
             Ok(()) => {
                 *document_continued = true;
@@ -275,18 +360,17 @@ impl PendingBody {
                 tracing::debug!(%failure, "the response went before it was sent on");
             }
         }
-        self.wait_for_finish(driver, &page, document_continued, bytes)
+        self.wait_for_finish(driver, &page, document_continued)
             .await
     }
 
     /// Follows `self.events` until `LoadingFinished`, `LoadingFailed`, or
-    /// target loss confirms how `bytes` ended.
+    /// target loss confirms how the body ended.
     async fn wait_for_finish(
         &mut self,
         driver: &PageDriver,
         page: &CdpPage,
         document_continued: &mut bool,
-        bytes: Vec<u8>,
     ) -> Result<Body, CallError> {
         let lost = driver.lost();
         let mut lost = std::pin::pin!(lost);
@@ -301,28 +385,42 @@ impl PendingBody {
                         *document_continued = false;
                         return Err(network_error(&self.request_url, "the browser closed the request's page"));
                     };
-                    if let Some(ended) = self.finish_event(driver, page, event, &bytes).await {
-                        return ended.map(|whole| if whole { Body::Whole(bytes) } else { cut_body(&self.response, &bytes) });
+                    if let Some(ended) = self.finish_event(driver, page, event).await {
+                        return ended;
                     }
                 }
             }
         }
     }
 
-    /// Handles one post-continue event; answers `Some(Ok(true))` when the body
-    /// finished whole within limits, `Some(Ok(false))` when cut, or `Some(Err)`
-    /// on failure.
+    /// Handles one post-continue event; answers `Some` once the body ended.
     async fn finish_event(
         &mut self,
         driver: &PageDriver,
         page: &CdpPage,
         event: HopEvent,
-        bytes: &[u8],
-    ) -> Option<Result<bool, CallError>> {
+    ) -> Option<Result<Body, CallError>> {
         match event {
             HopEvent::Paused(other) => {
                 driver.work().count(Row::HopPauses);
-                went(page.fail(other.id(), AbortReason::BlockedByClient).await);
+                if other.network_id() == self.network_id.as_ref()
+                    && other.at_response()
+                    && !other.responded()
+                {
+                    went(
+                        page.continue_request(ContinueRequest {
+                            id: other.id().clone(),
+                            url: None,
+                            method: None,
+                            post_data: None,
+                            headers: None,
+                            intercept_response: false,
+                        })
+                        .await,
+                    );
+                } else {
+                    went(page.fail(other.id(), AbortReason::BlockedByClient).await);
+                }
                 None
             }
             HopEvent::ResponseReceived {
@@ -334,60 +432,129 @@ impl PendingBody {
                 }
                 None
             }
+            HopEvent::DataReceived {
+                network_id,
+                data_length,
+            } => {
+                if self.ours(&network_id) {
+                    self.received_decoded = self.received_decoded.saturating_add(data_length);
+                    if self.received_decoded > self.limits.max_body_size {
+                        went(page.stop_loading().await);
+                        return Some(Err(self.limits.past_the_size(&self.response.url).error()));
+                    }
+                }
+                None
+            }
             HopEvent::LoadingFinished {
                 network_id,
                 encoded,
             } if self.ours(&network_id) => {
-                let raw_headers = std::mem::take(&mut self.raw_headers);
-                let is_cut = cut_though_finished(
-                    self.method.as_deref(),
-                    self.response.status,
-                    self.from_the_network,
-                    encoded,
-                );
-                record_hop(
-                    self.caching.as_ref(),
-                    None,
-                    &mut self.recording_request,
-                    self.response.status,
-                    raw_headers,
-                    bytes,
-                    is_cut,
-                )
-                .await;
-                if is_cut {
-                    return Some(Ok(false));
-                }
-                Some(within_limits(&self.limits, &self.response, bytes, encoded).map(|()| true))
+                Some(self.finish_loading(page, &network_id, encoded).await)
             }
             HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
-                let raw_headers = std::mem::take(&mut self.raw_headers);
+                let network_id = failed.network_id().to_owned();
                 let error = failed.error();
-                if cut_after_sent_on(&error) {
-                    record_hop(
-                        self.caching.as_ref(),
-                        None,
-                        &mut self.recording_request,
-                        self.response.status,
-                        raw_headers,
-                        bytes,
-                        true,
-                    )
-                    .await;
-                    return Some(Ok(false));
-                }
-                Some(Err(translate_network_failure(
-                    driver,
-                    &self.chain,
-                    &self.request_url,
-                    self.relay_mark,
-                    &error,
-                )))
+                Some(self.finish_failed(driver, page, &network_id, &error).await)
             }
             HopEvent::AuthRequired(_)
             | HopEvent::LoadingFinished { .. }
             | HopEvent::LoadingFailed(_) => None,
         }
+    }
+
+    /// Reads and verifies the completed body after `Network.loadingFinished`.
+    async fn finish_loading(
+        &mut self,
+        page: &CdpPage,
+        network_id: &str,
+        encoded: f64,
+    ) -> Result<Body, CallError> {
+        let raw_headers = std::mem::take(&mut self.raw_headers);
+        let is_cut = cut_though_finished(
+            self.method.as_deref(),
+            self.response.status,
+            self.from_the_network,
+            encoded,
+        );
+        if is_cut {
+            let (partial, received) = read_cut_body(page, network_id, self.received_decoded).await;
+            record_hop(
+                self.caching.as_ref(),
+                None,
+                &mut self.recording_request,
+                self.response.status,
+                raw_headers,
+                &partial,
+                true,
+            )
+            .await;
+            return Ok(cut_body_bytes(&self.response, received));
+        }
+        let bytes = read_finished_body(
+            page,
+            network_id,
+            self.method.as_deref(),
+            &self.response,
+            &self.limits,
+            self.received_decoded,
+        )
+        .await?;
+        record_hop(
+            self.caching.as_ref(),
+            None,
+            &mut self.recording_request,
+            self.response.status,
+            raw_headers,
+            &bytes,
+            false,
+        )
+        .await;
+        within_limits(&self.limits, &self.response, &bytes, encoded).map(|()| Body::Whole(bytes))
+    }
+
+    /// Classifies `Network.loadingFailed` after `Fetch.continueResponse`.
+    async fn finish_failed(
+        &mut self,
+        driver: &PageDriver,
+        page: &CdpPage,
+        network_id: &str,
+        error: &NetError,
+    ) -> Result<Body, CallError> {
+        let raw_headers = std::mem::take(&mut self.raw_headers);
+        if *error == NetError::Aborted && bodiless(self.method.as_deref(), self.response.status) {
+            record_hop(
+                self.caching.as_ref(),
+                None,
+                &mut self.recording_request,
+                self.response.status,
+                raw_headers,
+                &[],
+                false,
+            )
+            .await;
+            return Ok(Body::Whole(Vec::new()));
+        }
+        if cut_after_sent_on(error) {
+            let (partial, received) = read_cut_body(page, network_id, self.received_decoded).await;
+            record_hop(
+                self.caching.as_ref(),
+                None,
+                &mut self.recording_request,
+                self.response.status,
+                raw_headers,
+                &partial,
+                true,
+            )
+            .await;
+            return Ok(cut_body_bytes(&self.response, received));
+        }
+        Err(translate_network_failure(
+            driver,
+            &self.chain,
+            &self.request_url,
+            self.relay_mark,
+            error,
+        ))
     }
 
     /// Fails the paused response unread on `driver`.
@@ -416,7 +583,7 @@ pub(crate) async fn open(
     let page = CdpPage::of(driver);
     let mut events = page.hop_events();
     if !*isolated {
-        page.isolate_opening().await?;
+        page.isolate_opening(request.limits.max_body_size).await?;
         *isolated = true;
     }
     let outcome = Load::new((driver, &page, document_continued), sender, request, true)
@@ -451,6 +618,7 @@ pub(crate) async fn open(
                 limits: request.limits,
                 relay_mark,
                 from_the_network,
+                received_decoded: 0,
                 recording_request,
                 caching: sender.caching().cloned(),
             });
@@ -497,7 +665,7 @@ pub(crate) async fn send(
 ) -> Result<Fetched, CallError> {
     let page = CdpPage::of(driver);
     let mut events = page.hop_events();
-    page.isolate_opening().await?;
+    page.isolate_opening(request.limits.max_body_size).await?;
     // A wait for the navigation gate's permits counts against no timeout.
     let outcome = driver
         .within_navigation_deadline(
@@ -564,11 +732,13 @@ struct Load<'a> {
     /// Where the Session's egress relay's refusals stood as the load
     /// began, if it has a relay.
     relay_mark: Option<u64>,
-    /// The response, once it arrived, and its bytes, once read.
-    answered: Option<(PageResponse, Vec<u8>)>,
+    /// The response, once it arrived and was continued onto the page.
+    answered: Option<PageResponse>,
     /// Whether the page was handed the response from the network, not
     /// from the cache: so until the browser says otherwise.
     from_the_network: bool,
+    /// Decoded bytes observed via `Network.dataReceived` for the active response.
+    received_decoded: u64,
     /// The permit the page's navigation gate gave the hop under way, held
     /// until its response arrives.
     permit: Option<Permit>,
@@ -606,6 +776,7 @@ impl<'a> Load<'a> {
             relay_mark: driver.relay().map(crate::egress_relay::EgressRelay::mark),
             answered: None,
             from_the_network: true,
+            received_decoded: 0,
             permit: None,
             recording_request: None,
             recording_headers: Vec::new(),
@@ -670,6 +841,25 @@ impl<'a> Load<'a> {
                 }
                 None
             }
+            HopEvent::DataReceived {
+                network_id,
+                data_length,
+            } => {
+                if self.ours(&network_id)
+                    && let Some(response) = self.answered.as_ref()
+                {
+                    self.received_decoded = self.received_decoded.saturating_add(data_length);
+                    if self.received_decoded > self.request.limits.max_body_size {
+                        went(self.page.stop_loading().await);
+                        return Some(Err(self
+                            .request
+                            .limits
+                            .past_the_size(&response.url)
+                            .error()));
+                    }
+                }
+                None
+            }
             HopEvent::LoadingFinished {
                 network_id,
                 encoded,
@@ -677,40 +867,17 @@ impl<'a> Load<'a> {
                 if !self.ours(&network_id) {
                     return None;
                 }
-                let (response, bytes) = self.answered.take()?;
-                let raw_headers = std::mem::take(&mut self.recording_headers);
-                let is_cut = cut_though_finished(
-                    self.request.method,
-                    response.status,
-                    self.from_the_network,
-                    encoded,
-                );
-                self.record_hop(response.status, raw_headers, &bytes, is_cut)
-                    .await;
-                if is_cut {
-                    return Some(Ok(FollowOutcome::Ready(cut(response, &bytes))));
-                }
-                Some(
-                    within_limits(&self.request.limits, &response, &bytes, encoded).map(|()| {
-                        FollowOutcome::Ready(Fetched {
-                            response,
-                            body: Body::Whole(bytes),
-                        })
-                    }),
-                )
+                let response = self.answered.take()?;
+                Some(self.loading_finished(&network_id, response, encoded).await)
             }
             HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
-                let raw_headers = std::mem::take(&mut self.recording_headers);
+                let network_id = failed.network_id().to_owned();
                 let error = failed.error();
-                if let Some((response, bytes)) = self.answered.as_ref()
-                    && cut_after_sent_on(&error)
-                {
-                    let status = response.status;
-                    let bytes_copy = bytes.clone();
-                    self.record_hop(status, raw_headers, &bytes_copy, true)
-                        .await;
-                }
-                Some(self.failed(&error).map(FollowOutcome::Ready))
+                Some(
+                    self.failed(&network_id, &error)
+                        .await
+                        .map(FollowOutcome::Ready),
+                )
             }
             HopEvent::LoadingFailed(_) => None,
         }
@@ -719,6 +886,46 @@ impl<'a> Load<'a> {
     /// Whether `network_id` names the load.
     fn ours(&self, network_id: &str) -> bool {
         self.network_id.as_ref().map(NetworkId::as_str) == Some(network_id)
+    }
+
+    /// Reads and verifies the completed body after `Network.loadingFinished`.
+    async fn loading_finished(
+        &mut self,
+        network_id: &str,
+        response: PageResponse,
+        encoded: f64,
+    ) -> Result<FollowOutcome, CallError> {
+        let raw_headers = std::mem::take(&mut self.recording_headers);
+        let is_cut = cut_though_finished(
+            self.request.method,
+            response.status,
+            self.from_the_network,
+            encoded,
+        );
+        if is_cut {
+            let (partial, received) =
+                read_cut_body(self.page, network_id, self.received_decoded).await;
+            self.record_hop(response.status, raw_headers, &partial, true)
+                .await;
+            return Ok(FollowOutcome::Ready(cut_count(response, received)));
+        }
+        let bytes = read_finished_body(
+            self.page,
+            network_id,
+            self.request.method,
+            &response,
+            &self.request.limits,
+            self.received_decoded,
+        )
+        .await?;
+        self.record_hop(response.status, raw_headers, &bytes, false)
+            .await;
+        within_limits(&self.request.limits, &response, &bytes, encoded).map(|()| {
+            FollowOutcome::Ready(Fetched {
+                response,
+                body: Body::Whole(bytes),
+            })
+        })
     }
 
     /// Acts on a paused request or response; answers the outcome once the
@@ -1194,17 +1401,10 @@ impl<'a> Load<'a> {
             };
             return Some(fetched);
         }
-        let bytes = match self.whole(paused.id(), &response.url).await {
-            Ok(bytes) => bytes,
-            Err(refused) => return Some(Err(refused)),
-        };
-        let mut headers = paused.response_headers_without(&SHOWN_AS_TEXT);
-        headers.push(Header {
-            name: "Content-Type".to_owned(),
-            value: "text/plain".to_owned(),
-        });
+        let headers = inline_text_headers(&paused);
         self.recording_headers = raw_headers;
-        self.answered = Some((response, bytes));
+        self.received_decoded = 0;
+        self.answered = Some(response);
         match self.page.continue_response_with(&paused, headers).await {
             Ok(()) => {
                 *self.document_continued = true;
@@ -1240,12 +1440,32 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// The outcome of a load the browser failed with `error`: a body that
-    /// broke off after its response arrived is cut, one whose content coding
-    /// failed to decode, or a request with no response, fails.
-    fn failed(&mut self, error: &NetError) -> Result<Fetched, CallError> {
+    /// The outcome of a load the browser failed with `error`: a bodiless
+    /// response (`204`, `304`, `HEAD`, `1xx`) whose non-committing navigation
+    /// Chromium aborted with `NetError::Aborted` is whole and empty; any other
+    /// body that broke off after its response arrived is cut; one whose content
+    /// coding failed to decode, or a request with no response, fails.
+    async fn failed(&mut self, network_id: &str, error: &NetError) -> Result<Fetched, CallError> {
+        let raw_headers = std::mem::take(&mut self.recording_headers);
         match self.answered.take() {
-            Some((response, bytes)) if cut_after_sent_on(error) => Ok(cut(response, &bytes)),
+            Some(response)
+                if *error == NetError::Aborted
+                    && bodiless(self.request.method, response.status) =>
+            {
+                self.record_hop(response.status, raw_headers, &[], false)
+                    .await;
+                Ok(Fetched {
+                    response,
+                    body: Body::Whole(Vec::new()),
+                })
+            }
+            Some(response) if cut_after_sent_on(error) => {
+                let (partial, received) =
+                    read_cut_body(self.page, network_id, self.received_decoded).await;
+                self.record_hop(response.status, raw_headers, &partial, true)
+                    .await;
+                Ok(cut_count(response, received))
+            }
             _ => Err(translate_network_failure(
                 self.driver,
                 &self.chain,
@@ -1254,22 +1474,6 @@ impl<'a> Load<'a> {
                 error,
             )),
         }
-    }
-
-    /// The body of `url`'s response paused at `id`, read whole in one
-    /// message: empty, and logged why, when the browser gives none.
-    ///
-    /// # Errors
-    ///
-    /// `response_limit_exceeded` naming `network.max_body_size` when the
-    /// browser's answer was past what one message carries: the body
-    /// decoded far past what any limit reads whole, and the request fails.
-    async fn whole(&self, id: &PausedId, url: &str) -> Result<Vec<u8>, CallError> {
-        let Ok(bytes) = whole_body(self.driver, id.as_str()).await else {
-            self.fail(id, AbortReason::Aborted).await;
-            return Err(self.request.limits.past_the_size(url).error());
-        };
-        Ok(bytes)
     }
 
     /// `response` with `bytes`, its body read from the browser's stream,

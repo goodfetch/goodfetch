@@ -9,7 +9,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -20,17 +19,13 @@ use rustls::pki_types::CertificateDer;
 
 use crate::sync::AsyncMutex as Mutex;
 
-use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
+use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::engine_context::ErasureBroadcaster;
 use crate::group::errors::{internal, not_lead, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::response_cache::ErasureSyncHold;
 use crate::tasks::TaskOwner;
-
-/// How often the Lead Daemon retries erasures for Group members that were
-/// temporarily unreachable during the initial broadcast.
-const ERASURE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Pending erasure awaiting acknowledgement from one unreachable Group member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,8 +198,9 @@ impl Peering {
                 broadcast: true,
                 target,
             };
-            let answered =
-                ask_lead::<PeerErasureResult>(&kept, self.clock, GROUP_ERASURE, &params).await?;
+            let answered = self
+                .ask_lead::<PeerErasureResult>(&kept, GROUP_ERASURE, &params)
+                .await?;
             if answered.lead_epoch > lead_epoch {
                 let _ = self.admit_epoch(answered.lead_epoch).await;
             }
@@ -232,15 +228,15 @@ impl Peering {
                 broadcast: false,
                 target: target.clone(),
             };
-            match ask_peer::<PeerErasureResult>(
-                &kept,
-                &member.name,
-                &member.peer_address,
-                self.clock,
-                GROUP_ERASURE,
-                &params,
-            )
-            .await
+            match self
+                .ask_peer::<PeerErasureResult>(
+                    &kept,
+                    &member.name,
+                    &member.peer_address,
+                    GROUP_ERASURE,
+                    &params,
+                )
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {
@@ -388,9 +384,9 @@ impl Peering {
                 member: self.name.clone(),
                 acknowledged: std::mem::take(&mut acknowledged),
             };
-            let answered =
-                ask_lead::<PeerErasureSyncResult>(&kept, self.clock, GROUP_ERASURE_SYNC, &params)
-                    .await?;
+            let answered = self
+                .ask_lead::<PeerErasureSyncResult>(&kept, GROUP_ERASURE_SYNC, &params)
+                .await?;
             let _ = self.admit_epoch(answered.lead_epoch).await?;
             if answered.pending.is_empty() {
                 return Ok(());
@@ -428,7 +424,7 @@ impl Peering {
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,
-                () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+                () = self.clock.sleep(self.waits().peer_feed_retry) => {}
             }
             if self.sync_pending_erasures_once().await.is_ok() {
                 return;
@@ -442,7 +438,7 @@ impl Peering {
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,
-                () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+                () = self.clock.sleep(self.waits().peer_feed_retry) => {}
             }
             let Ok(pending) = self.pending_erasures.try_snapshot(&self.store).await else {
                 continue;
@@ -476,15 +472,15 @@ impl Peering {
                     broadcast: false,
                     target: item.target.clone(),
                 };
-                if let Ok(answered) = ask_peer::<PeerErasureResult>(
-                    &kept,
-                    &member.name,
-                    &member.peer_address,
-                    self.clock,
-                    GROUP_ERASURE,
-                    &params,
-                )
-                .await
+                if let Ok(answered) = self
+                    .ask_peer::<PeerErasureResult>(
+                        &kept,
+                        &member.name,
+                        &member.peer_address,
+                        GROUP_ERASURE,
+                        &params,
+                    )
+                    .await
                 {
                     if answered.lead_epoch > lead_epoch {
                         let _ = self.admit_epoch(answered.lead_epoch).await;

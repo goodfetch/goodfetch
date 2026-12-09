@@ -48,12 +48,13 @@ pub use files::{
 pub use hosts::HostEntry;
 pub(crate) use keys::fixed_keys;
 pub use resolve::{
-    Effective, HostDefaults, Layers, Policy, Recipe, Resolved, SettingValue, Unapplied,
-    catalog_default, catalog_value, check_recipe_may_set, get_or_default, resolve, value_as,
+    Effective, HostDefaults, Layers, Policy, Recipe, Resolved, RunRecipe, SettingValue, Unapplied,
+    catalog_default, catalog_value, check_recipe_entry_in_product, check_recipe_may_set,
+    get_or_default, resolve, value_as,
 };
 pub use scopes::{
-    InheritedUnapplied, beneath_connection, beneath_connection_for_run, check_client_bounds,
-    check_scope,
+    InheritedUnapplied, beneath_connection, beneath_connection_for_run,
+    beneath_connection_for_staging, check_client_bounds, check_scope,
 };
 pub(crate) use values::by_entry;
 pub use values::{
@@ -144,6 +145,15 @@ impl MachineSettings {
     /// As [`SettingsFiles::load`] and [`MachineLayers::resolve`].
     pub fn resolved(&self) -> Result<&Resolved, &SettingsError> {
         self.resolved.as_ref()
+    }
+
+    /// Derived wait durations from this snapshot's resolved settings, falling
+    /// back to the catalog defaults when the machine settings failed to load
+    /// (ADR 0059).
+    #[must_use]
+    pub fn waits(&self) -> crate::waits::Waits {
+        self.resolved()
+            .map_or_else(|_| crate::waits::Waits::catalog_defaults(), Resolved::waits)
     }
 
     /// Configured `saved_identity.max_unused_age` from this snapshot's
@@ -428,6 +438,19 @@ impl Settings {
     }
 
     /// Reads the machine's layers now, and keeps them as the engine's
+    /// snapshot, returning the snapshot read number alongside the layers.
+    async fn machine_with_read(&self) -> Result<(MachineLayers, u64), SettingsError> {
+        let settings = self.clone();
+        self.0
+            .owner
+            .blocking(move || {
+                let (machine, read) = settings.read_blocking_with_read();
+                machine.layers.clone().map(|layers| (layers, read))
+            })
+            .await
+    }
+
+    /// Reads the machine's layers now, and keeps them as the engine's
     /// snapshot.
     ///
     /// # Errors
@@ -485,6 +508,33 @@ impl Settings {
             .expect("invariant: the first call keeps a read before it answers")
     }
 
+    /// Derived wait durations from the currently kept settings snapshot,
+    /// reading no file and performing no I/O (ADR 0059, ADR 0140). Falls back
+    /// to [`crate::waits::Waits::catalog_defaults`] before the first snapshot
+    /// load completes.
+    #[must_use]
+    pub fn waits_now(&self) -> crate::waits::Waits {
+        self.0
+            .snapshot
+            .kept
+            .borrow()
+            .machine
+            .as_ref()
+            .map_or_else(crate::waits::Waits::catalog_defaults, |machine| {
+                machine.waits()
+            })
+    }
+
+    /// Derived wait durations from the engine's settings snapshot, loading the
+    /// snapshot on first call (ADR 0059, ADR 0140).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Settings::snapshot`].
+    pub async fn waits(&self) -> crate::waits::Waits {
+        self.snapshot().await.waits()
+    }
+
     /// Reads the machine's layers again into the snapshot: what the engine
     /// does after it wrote its own settings files.
     ///
@@ -511,6 +561,12 @@ impl Settings {
     /// this one was kept first, each read counted on
     /// `F2.configuration_reads` whoever asked (ADR 0140). Blocking.
     fn read_blocking(&self) -> Arc<MachineSettings> {
+        self.read_blocking_with_read().0
+    }
+
+    /// As [`Self::read_blocking`], returning the monotonic snapshot read ticket
+    /// assigned to this read alongside the loaded layers. Blocking.
+    fn read_blocking_with_read(&self) -> (Arc<MachineSettings>, u64) {
         self.0.work.count(Row::ConfigurationReads);
         let kept = &self.0.snapshot.kept;
         let mut ticket = 0;
@@ -532,7 +588,7 @@ impl Settings {
             }
             later
         });
-        machine
+        (machine, ticket)
     }
 
     /// The defaults this host gives in place of the catalog's, those only
@@ -583,7 +639,7 @@ impl Settings {
         opening: Opening,
     ) -> Result<(RunSettings, MachineLayers), SettingsError> {
         let host = self.host_defaults().await;
-        self.open_under(opening, host).await
+        self.open_under(opening, None, host).await
     }
 
     /// Resolves the settings of a scope that opens with `opening`, against
@@ -605,15 +661,35 @@ impl Settings {
         opening: Opening,
     ) -> Result<(RunSettings, MachineLayers), SettingsError> {
         let host = self.opening_defaults().await;
-        self.open_under(opening, host).await
+        self.open_under(opening, None, host).await
+    }
+
+    /// As [`Self::open`], restoring a persisted [`RunRecipe`] identity on
+    /// resume when the original [`RecipeManifest`] is not supplied (ADR 0096).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future resolves nothing.
+    pub async fn open_resumed(
+        &self,
+        opening: Opening,
+        recipe_identity: Option<RunRecipe>,
+    ) -> Result<(RunSettings, MachineLayers), SettingsError> {
+        let host = self.opening_defaults().await;
+        self.open_under(opening, recipe_identity, host).await
     }
 
     async fn open_under(
         &self,
         opening: Opening,
+        recipe_identity: Option<RunRecipe>,
         host: HostDefaults,
     ) -> Result<(RunSettings, MachineLayers), SettingsError> {
-        let machine = self.machine().await?;
+        let (machine, opened_snapshot_read) = self.machine_with_read().await?;
         let engine = self.0.product;
         let mut project = match &opening.project {
             Some(project) => Values::read(
@@ -623,11 +699,13 @@ impl Settings {
             )?,
             None => Values::default(),
         };
-        let recipe = opening
-            .recipe
-            .as_ref()
-            .map(|manifest| Recipe::read(manifest, engine))
-            .transpose()?;
+        let recipe = match &opening.recipe {
+            Some(manifest) => Some(Recipe::read(manifest, engine)?),
+            None => recipe_identity
+                .as_ref()
+                .map(|identity| Recipe::from_identity(identity, engine))
+                .transpose()?,
+        };
         let registered = Values::read(SettingsLayer::Run, &opening.registered, engine)?;
         let mut run = Values::read(SettingsLayer::Run, &opening.settings, engine)?;
         if let Some(origin) = opening.origin {
@@ -643,6 +721,11 @@ impl Settings {
             project = project.with_run_authority();
         }
         let group_member = machine.group_member_values();
+        let run_product = recipe
+            .as_ref()
+            .map(Recipe::product)
+            .or(opening.run)
+            .unwrap_or(engine);
         let layers = Layers {
             host: machine.defaults_under(host),
             operator_policy: machine.operator_policy.clone(),
@@ -653,7 +736,7 @@ impl Settings {
             registered,
             run,
         };
-        let mut resolved = resolve(&layers, engine, opening.run.unwrap_or(engine))
+        let mut resolved = resolve(&layers, engine, run_product)
             .and_then(|resolved| resolved.refuse_unbuilt().map(|()| resolved))
             .map_err(|error| self.0.files.named_in(error))?;
         if opening.exposed {
@@ -663,25 +746,58 @@ impl Settings {
             RunSettings {
                 resolved,
                 project: opening.project,
+                snapshot: self.0.snapshot.kept.subscribe(),
+                opened_snapshot_read,
             },
             machine,
         ))
     }
 }
 
-/// One Run's resolved settings, resolved once, as it opens: a Run reads the
-/// machine's layers no more, so a change to them, a tightened Operator
-/// policy cap included, reaches the next Run (ADR 0138).
+/// One Run's resolved settings, resolved when it opens, with a handle to the
+/// engine's settings snapshot so a tightened Operator policy cap reaches the
+/// running Run at its next admission point without reading any file
+/// (ADRs 0031 and 0140).
 #[derive(Clone)]
 pub struct RunSettings {
     resolved: Resolved,
     project: Option<ProjectSettings>,
+    snapshot: tokio::sync::watch::Receiver<Kept>,
+    opened_snapshot_read: u64,
 }
 
 impl RunSettings {
     /// What the Run opened with.
     pub fn resolved(&self) -> &Resolved {
         &self.resolved
+    }
+
+    /// Monotonic read number of the engine's settings snapshot that this Run
+    /// opened under. Callers initialize their tracked snapshot read from this
+    /// value so Operator policy caps tightened between [`Settings::open`] and
+    /// admission loop entry are never skipped (ADRs 0031 and 0140).
+    #[must_use]
+    pub fn opened_snapshot_read(&self) -> u64 {
+        self.opened_snapshot_read
+    }
+
+    /// Monotonic read number of the engine's settings snapshot as it stands
+    /// now, reading no file. Callers compare this against the last number they
+    /// applied before calling [`Self::apply_snapshot_caps`].
+    #[must_use]
+    pub fn snapshot_read(&self) -> u64 {
+        self.snapshot.borrow().read
+    }
+
+    /// Applies any Operator policy caps tightened in the engine's current
+    /// settings snapshot downward-only onto `current`, reading no file
+    /// (ADRs 0031 and 0140). Returns `None` when nothing tightens.
+    #[must_use]
+    pub fn apply_snapshot_caps(&self, current: &Resolved) -> Option<Resolved> {
+        let kept = self.snapshot.borrow();
+        let machine = kept.machine.as_ref()?;
+        let layers = machine.layers().ok()?;
+        current.with_tightened_caps(&layers.operator_policy.cap)
     }
 
     /// Records a setting inherited from a higher scope (such as a Connection's

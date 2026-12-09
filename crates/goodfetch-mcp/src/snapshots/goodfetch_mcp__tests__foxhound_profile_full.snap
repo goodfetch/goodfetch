@@ -1503,6 +1503,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "limits",
         "plan",
         "project",
+        "recipe",
         "recording",
         "recording_bytes",
         "run_id",
@@ -1793,5 +1794,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 238592
+  "tools_list_bytes": 240111
 }

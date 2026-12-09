@@ -9,25 +9,25 @@ use crate::locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 
 impl From<&Locator> for LocatorQuery {
     fn from(locator: &Locator) -> Self {
-        locator.id().query()
+        Self::from(&locator.inner)
     }
 }
 
 impl From<Locator> for LocatorQuery {
     fn from(locator: Locator) -> Self {
-        locator.id().query()
+        Self::from(locator.inner)
     }
 }
 
 impl From<&Locator> for PauseUntil {
     fn from(locator: &Locator) -> Self {
-        Self::from(locator.id())
+        Self::from(&locator.inner)
     }
 }
 
 impl From<Locator> for PauseUntil {
     fn from(locator: Locator) -> Self {
-        Self::from(locator.id())
+        Self::from(locator.inner)
     }
 }
 

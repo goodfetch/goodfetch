@@ -52,7 +52,7 @@ describe("pauseUntilOnWire", () => {
 
     expect(pauseUntilOnWire(/\/account\/\d+/i)).toEqual({
       kind: "url",
-      url: { kind: "regex", pattern: "(?i:/account/\\d+)" },
+      url: { kind: "regex", pattern: "(?i:/account/(?-u:\\d)+)" },
     } satisfies types.PauseUntil);
 
     expect(pauseUntilOnWire({ kind: "glob", pattern: "https://example.test/**" })).toEqual({

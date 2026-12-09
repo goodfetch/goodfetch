@@ -1755,8 +1755,24 @@ fn human_pause_stops_enclosing_one_second_action_timeout_across_five_second_paus
     {
         let env = TestEnv::new();
         let cache = browser_cache(&env).expect("Chrome for Testing is installed");
-        let fake_cdp =
-            CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).expect("CertifiedFakeCdp starts");
+        let fake_cdp = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(|cmd, _cdp| {
+                if cmd.method == "Input.dispatchKeyEvent" {
+                    let mut reply = json!({ "id": cmd.id, "result": {} });
+                    if let Some(session_id) = cmd.session_id.as_deref() {
+                        reply["sessionId"] = json!(session_id);
+                    }
+                    CdpPipeAction::Respond {
+                        messages: vec![reply],
+                        close_transport: false,
+                    }
+                } else {
+                    CdpPipeAction::Forward
+                }
+            }),
+        )
+        .expect("CertifiedFakeCdp starts");
         let cdp_url = fake_cdp.url().to_owned();
         let engine = real_collie_engine(RecordingGate::new());
 
@@ -1815,20 +1831,24 @@ fn human_pause_stops_enclosing_one_second_action_timeout_across_five_second_paus
                         &json!({ "page_id": page_id, "key": "a" }),
                     )
                     .await;
-                // Round-trip a read so the queued Gesture has entered the engine's pause hold.
+                // Round-trip a read and yield so the queued Gesture has entered
+                // the engine's pause hold before the paused clock advances.
                 let _ = client
                     .call(
-                        "page.evaluate",
-                        &json!({ "page_id": page_id, "function": "() => 1" }),
+                        "session.pages",
+                        &json!({ "session_id": session["session_id"] }),
                     )
                     .await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
 
                 // Advance the paused clock by 5 full seconds (5x timeout.action).
                 hold.advance(Duration::from_secs(5)).await;
                 let _ = client
                     .call(
-                        "page.evaluate",
-                        &json!({ "page_id": page_id, "function": "() => 2" }),
+                        "session.pages",
+                        &json!({ "session_id": session["session_id"] }),
                     )
                     .await;
                 assert!(

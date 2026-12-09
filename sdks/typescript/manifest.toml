@@ -5643,3 +5643,13 @@ entry = "none"
 reason = "Reads `count()` once without waiting or timeout and returns one `nth(i)` locator per match (ADR 0085)."
 words = ["all"]
 form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "PauseUntilInput"
+entry = "none"
+reason = "What `page.pause({ until })` accepts: a `Locator`, a URL glob string, a `RegExp`, a `UrlMatcher`, or a wire `PauseUntil` (ADR 0092)."
+only = "Rust accepts `impl Into<PauseUntil>` directly on `PagePauseCall::until` (ADR 0092)."
+words = ["pause", "until", "input"]
+form = "type"

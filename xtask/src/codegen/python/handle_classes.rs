@@ -454,6 +454,27 @@ fn spell_parameter(
     Ok((spelled, name.to_owned()))
 }
 
+fn pause_until_optional(mode: Mode, name: &str, imports: &mut Imports) -> (String, String) {
+    let input = if mode.prefix == ASYNC.prefix {
+        "AsyncPauseUntilInput"
+    } else {
+        "PauseUntilInput"
+    };
+    imports.pause.insert(input);
+    imports.pause.insert("pause_until_on_wire");
+    (
+        format!("{input} | None"),
+        format!("pause_until_on_wire({name})"),
+    )
+}
+
+fn write_from_import(text: &mut String, module: &str, names: &BTreeSet<&str>) {
+    if !names.is_empty() {
+        let listed = names.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {module} import {}", listed.join(", "));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input of the one signature, which a struct would only rename"
@@ -537,17 +558,7 @@ fn signature(
                 if composed_locators
                     && super::super::handles::is_pause_until_param(layer, model, name) =>
             {
-                let input = if mode.prefix == ASYNC.prefix {
-                    "AsyncPauseUntilInput"
-                } else {
-                    "PauseUntilInput"
-                };
-                imports.pause.insert(input);
-                imports.pause.insert("pause_until_on_wire");
-                (
-                    format!("{input} | None"),
-                    format!("pause_until_on_wire({name})"),
-                )
+                pause_until_optional(mode, name, imports)
             }
             (None, None) => spell(name, imports)?,
         };
@@ -1161,30 +1172,11 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     );
     text.push_str(&markers_import(&imports.markers));
     let _ = writeln!(text, "from {RAW_CALL_MODULE} import AsyncHandle, Handle");
-    if !imports.response.is_empty() {
-        let classes = imports.response.iter().copied().collect::<Vec<_>>();
-        let _ = writeln!(text, "from {RESPONSE_MODULE} import {}", classes.join(", "));
-    }
-    if !imports.run_copies.is_empty() {
-        let classes = imports.run_copies.iter().copied().collect::<Vec<_>>();
-        let _ = writeln!(
-            text,
-            "from {RUN_COPIES_MODULE} import {}",
-            classes.join(", ")
-        );
-    }
-    if !imports.secrets.is_empty() {
-        let classes = imports.secrets.iter().copied().collect::<Vec<_>>();
-        let _ = writeln!(text, "from {SECRETS_MODULE} import {}", classes.join(", "));
-    }
-    if !imports.locator_bases.is_empty() {
-        let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
-        let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
-    }
-    if !imports.pause.is_empty() {
-        let names = imports.pause.iter().copied().collect::<Vec<_>>();
-        let _ = writeln!(text, "from {PAUSE_MODULE} import {}", names.join(", "));
-    }
+    write_from_import(&mut text, RESPONSE_MODULE, &imports.response);
+    write_from_import(&mut text, RUN_COPIES_MODULE, &imports.run_copies);
+    write_from_import(&mut text, SECRETS_MODULE, &imports.secrets);
+    write_from_import(&mut text, LOCATOR_MODULE, &imports.locator_bases);
+    write_from_import(&mut text, PAUSE_MODULE, &imports.pause);
     if !imports.settings.is_empty() {
         let _ = writeln!(
             text,

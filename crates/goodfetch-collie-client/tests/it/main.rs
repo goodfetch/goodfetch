@@ -30,7 +30,6 @@ mod file_saving;
 mod frame_logs;
 mod handler_requests;
 mod handlerless_starts;
-mod human_pause;
 mod identities;
 mod limits;
 mod logging;

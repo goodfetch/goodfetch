@@ -1366,6 +1366,7 @@ pub(super) fn has_composed_locators(layer: &Layer, handles: &[Handle<'_>]) -> bo
 /// Whether `property` of `params_type` in `layer` refers to the protocol's
 /// `PauseUntil` union (directly or beside `null`).
 pub(super) fn is_pause_until_param(layer: &Layer, params_type: &str, property: &str) -> bool {
+    const REF: &str = "#/$defs/PauseUntil";
     let Some(schema) = layer
         .definitions
         .get(params_type)
@@ -1373,7 +1374,6 @@ pub(super) fn is_pause_until_param(layer: &Layer, params_type: &str, property: &
     else {
         return false;
     };
-    const REF: &str = "#/$defs/PauseUntil";
     if schema["$ref"].as_str() == Some(REF) {
         return true;
     }

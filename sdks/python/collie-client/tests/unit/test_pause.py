@@ -103,7 +103,7 @@ def test_none_and_url_inputs() -> None:
 
 
 def test_plain_and_composed_locators_and_raw_pause_until() -> None:
-    """Both async and sync locators (plain and composed) lower to visible `PauseUntil`."""
+    """Async and sync locators (plain and composed) lower to visible `PauseUntil`."""
     async_page = _async_page()
     sync_page = _sync_page()
 
@@ -118,7 +118,7 @@ def test_plain_and_composed_locators_and_raw_pause_until() -> None:
         sync_page.get_by_role("heading", name="Welcome").first
     )
     assert composed is not None
-    assert composed.model_dump(mode="json", exclude_none=True) == {
+    assert composed.model_dump(mode="json", exclude_unset=True) == {
         "kind": "visible",
         "by": {"kind": "role", "role": "heading", "name": "Welcome"},
         "steps": [{"kind": "first"}],

@@ -11,6 +11,8 @@
 
 use std::time::{Duration, SystemTime};
 
+mod human_pause;
+
 use goodfetch_collie_client::{Error, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::connection::DaemonEndpoint;

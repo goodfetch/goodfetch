@@ -94,9 +94,15 @@ async fn play_async(endpoint: DaemonEndpoint) -> Outcomes {
 }
 
 fn play_blocking(endpoint: DaemonEndpoint) -> Outcomes {
+    let one = std::num::NonZeroUsize::MIN;
+    let owned = goodfetch_runtime::named(goodfetch_runtime::Threads {
+        workers: Some(one),
+        blocking: one,
+    })
+    .unwrap();
     let connection = real_time_runtime().block_on(async {
         let (connection, _said) = ClientConnection::open(
-            ConnectionRuntime::owned().unwrap(),
+            ConnectionRuntime::owned(owned),
             &Network::Os,
             &Endpoint::Daemon(endpoint),
             daemon_hello(),

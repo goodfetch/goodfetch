@@ -915,6 +915,28 @@ fn member(
     Ok(text)
 }
 
+fn pause_import(layer: &Layer, handles: &[Handle<'_>], composed_locators: bool) -> String {
+    let has_pause_until = composed_locators
+        && handles.iter().any(|handle| {
+            handle
+                .members
+                .iter()
+                .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+                .any(|member| {
+                    member.parameters.optional.iter().any(|name| {
+                        handles::is_pause_until_param(layer, &member.operation.params.0, name)
+                    })
+                })
+        });
+    if has_pause_until {
+        format!(
+            "import {{ {PAUSE_UNTIL_ON_WIRE}, type {PAUSE_UNTIL_INPUT} }} from \"{PAUSE_MODULE}\";\n"
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// The handles module's header and imports: the field values' types only
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
@@ -1007,25 +1029,7 @@ fn handles_imports(
     } else {
         String::new()
     };
-    let has_pause_until = composed_locators
-        && handles.iter().any(|handle| {
-            handle
-                .members
-                .iter()
-                .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-                .any(|member| {
-                    member.parameters.optional.iter().any(|name| {
-                        handles::is_pause_until_param(layer, &member.operation.params.0, name)
-                    })
-                })
-        });
-    let pause = if has_pause_until {
-        format!(
-            "import {{ {PAUSE_UNTIL_ON_WIRE}, type {PAUSE_UNTIL_INPUT} }} from \"{PAUSE_MODULE}\";\n"
-        )
-    } else {
-        String::new()
-    };
+    let pause = pause_import(layer, handles, composed_locators);
     Ok(format!(
         "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}{pause}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))

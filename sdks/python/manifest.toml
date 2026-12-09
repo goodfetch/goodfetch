@@ -6471,3 +6471,32 @@ entry = "none"
 reason = "Sync twin of `AsyncLocator.all` (ADRs 0081, 0085)."
 words = ["all"]
 form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.pause"
+receiver = "(module)"
+member = "pause_until_on_wire"
+entry = "none"
+reason = "Lowers a Human pause `until` input (`Locator`, URL glob, `re.Pattern`, `UrlMatcher`, or `PauseUntil`) to the wire `PauseUntil` model (ADR 0092)."
+words = ["pause", "until", "on", "wire"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "AsyncPauseUntilInput"
+entry = "none"
+reason = "What `AsyncPage.pause(until=...)` accepts: an `AsyncLocator`, a URL glob string, a `re.Pattern`, a `UrlMatcher`, or a wire `PauseUntil` (ADR 0092)."
+only = "Python's async twin (ADR 0081): TypeScript is async only (`PauseUntilInput`), and Rust accepts `impl Into<PauseUntil>` directly."
+words = ["async", "pause", "until", "input"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "PauseUntilInput"
+entry = "none"
+reason = "What `Page.pause(until=...)` accepts: a `Locator`, a URL glob string, a `re.Pattern`, a `UrlMatcher`, or a wire `PauseUntil` (ADR 0092)."
+only = "Rust accepts `impl Into<PauseUntil>` directly on `PagePauseCall::until` (ADR 0092)."
+words = ["pause", "until", "input"]
+form = "type"

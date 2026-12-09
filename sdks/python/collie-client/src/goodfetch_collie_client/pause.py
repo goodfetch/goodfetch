@@ -11,7 +11,6 @@ import re
 from typing import TYPE_CHECKING, TypeAlias, Union
 
 from goodfetch_collie_client.generated import models
-from goodfetch_collie_client.locator import AsyncLocatorMethods, LocatorMethods
 from goodfetch_collie_client.raw_call import carried_id
 from goodfetch_collie_client.url_pattern import translate_regex_pattern
 
@@ -60,18 +59,15 @@ def pause_until_on_wire(
         return value
     if isinstance(value, models.UrlMatcher):
         return models.PauseUntil.model_validate({"kind": "url", "url": value})
-    if isinstance(value, (AsyncLocatorMethods, LocatorMethods)):
-        raw = carried_id(value)
-        if not isinstance(raw, models.Locator):
-            msg = f"expected models.Locator, got {type(raw).__name__}"
-            raise TypeError(msg)
-        payload: dict[str, object] = {"kind": "visible"}
-        if raw.selector:
-            payload["selector"] = raw.selector
-        if raw.by is not None:
-            payload["by"] = raw.by
-        if raw.steps:
-            payload["steps"] = list(raw.steps)
-        return models.PauseUntil.model_validate(payload)
-    msg = f"unsupported pause until condition: {type(value).__name__}"
-    raise TypeError(msg)
+    raw = carried_id(value)
+    if not isinstance(raw, models.Locator):
+        msg = f"expected models.Locator, got {type(raw).__name__}"
+        raise TypeError(msg)
+    payload: dict[str, object] = {"kind": "visible"}
+    if raw.selector:
+        payload["selector"] = raw.selector
+    if raw.by is not None:
+        payload["by"] = raw.by
+    if raw.steps:
+        payload["steps"] = list(raw.steps)
+    return models.PauseUntil.model_validate(payload)

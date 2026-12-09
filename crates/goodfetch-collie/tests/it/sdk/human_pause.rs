@@ -12,6 +12,10 @@
 
 use std::future::ready;
 use std::sync::Arc;
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test step counter for scripted pause handler"
+)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -25,9 +29,8 @@ use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_engine::{CallContext, CallError, Composition, Contribution, Handler};
 use goodfetch_protocol::catalog::{ErrorGroup, Product};
 use goodfetch_protocol::connection::{CALL_CANCELLED, DEADLINE_EXCEEDED};
-use goodfetch_protocol::page::RUN_NEW_PAGE;
-use goodfetch_protocol::page::locator::{LocatorBy, LocatorStep, LocatorText};
 use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PAGE_PAUSE, PagePauseParams};
+use goodfetch_protocol::page::{LocatorBy, LocatorStep, LocatorText, RUN_NEW_PAGE};
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_test_support::{
     TestEnv, browser_cache_in_home, case_logs, chrome_for_testing_debugged, real_time_runtime,
@@ -44,6 +47,116 @@ fn failure<T: std::fmt::Debug>(answer: Result<T, Error>) -> Error {
     error
 }
 
+fn script_pause_step(
+    current: usize,
+    params: &PagePauseParams,
+) -> Result<HumanPauseResult, CallError> {
+    match current {
+        0 => {
+            assert_eq!(params.reason.as_deref(), Some("Complete sign-in"));
+            assert_eq!(
+                params.until,
+                Some(PauseUntil::Url {
+                    url: UrlMatcher::Glob {
+                        pattern: "**/account".to_owned(),
+                    },
+                })
+            );
+            assert_eq!(params.timeout, None);
+            Ok(HumanPauseResult {
+                resolved_by: PauseResolvedBy::Person,
+                person: Some("alice".to_owned()),
+                waited: Duration::from_millis(5_250),
+            })
+        }
+        1 => {
+            assert_eq!(params.reason, None);
+            assert_eq!(
+                params.until,
+                Some(PauseUntil::Visible {
+                    selector: String::new(),
+                    by: Some(LocatorBy::Role {
+                        role: AriaRole::Heading,
+                        name: Some(LocatorText::Text("Welcome".to_owned())),
+                        exact: None,
+                        checked: None,
+                        disabled: None,
+                        expanded: None,
+                        include_hidden: None,
+                        level: None,
+                        pressed: None,
+                        selected: None,
+                    }),
+                    steps: vec![LocatorStep::First],
+                })
+            );
+            assert_eq!(params.timeout, None);
+            Ok(HumanPauseResult {
+                resolved_by: PauseResolvedBy::Condition,
+                person: None,
+                waited: Duration::from_millis(1_500),
+            })
+        }
+        2 => {
+            assert_eq!(params.reason.as_deref(), Some("Approve transfer"));
+            assert_eq!(
+                params.until,
+                Some(PauseUntil::Url {
+                    url: UrlMatcher::Regex {
+                        pattern: r"/confirm$".to_owned(),
+                    },
+                })
+            );
+            Err(CallError::new(
+                &HUMAN_PAUSE_DECLINED,
+                "A person declined the Human pause.",
+                &json!({
+                    "operation": "page.pause",
+                    "person": "alice",
+                    "note": "wrong account",
+                }),
+            ))
+        }
+        3 => {
+            assert_eq!(params.reason.as_deref(), Some("Solve challenge"));
+            assert_eq!(params.timeout, Some(Some(5_000)));
+            Err(CallError::new(
+                &DEADLINE_EXCEEDED,
+                "The Human pause timed out after 5000 ms (`timeout.human_pause`).",
+                &json!({
+                    "operation": "page.pause",
+                    "limit": {
+                        "key": "timeout.human_pause",
+                        "value": 5_000,
+                        "layer": "run",
+                        "origin": "argument",
+                    },
+                    "elapsed": 5_000,
+                    "waited_for": "answer",
+                }),
+            ))
+        }
+        4 => {
+            assert_eq!(params.reason.as_deref(), Some("Sign in in browser window"));
+            assert_eq!(params.timeout, Some(None));
+            Err(CallError::new(
+                &CALL_CANCELLED,
+                "The page was closed in the browser while waiting in a Human pause.",
+                &json!({
+                    "operation": "page.pause",
+                    "by": "browser",
+                    "closed": "page",
+                }),
+            ))
+        }
+        other => panic!("unexpected page.pause step {other}"),
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test step counter for scripted pause handler"
+)]
 fn pause_script_composition() -> Composition {
     let step = Arc::new(AtomicUsize::new(0));
     Composition::default()
@@ -59,110 +172,7 @@ fn pause_script_composition() -> Composition {
                     &PAGE_PAUSE,
                     move |params: PagePauseParams, _: CallContext| {
                         let current = step.fetch_add(1, Ordering::SeqCst);
-                        let outcome = match current {
-                            0 => {
-                                assert_eq!(params.reason.as_deref(), Some("Complete sign-in"));
-                                assert_eq!(
-                                    params.until,
-                                    Some(PauseUntil::Url {
-                                        url: UrlMatcher::Glob {
-                                            pattern: "**/account".to_owned(),
-                                        },
-                                    })
-                                );
-                                assert_eq!(params.timeout, None);
-                                Ok(HumanPauseResult {
-                                    resolved_by: PauseResolvedBy::Person,
-                                    person: Some("alice".to_owned()),
-                                    waited: Duration::from_millis(5_250),
-                                })
-                            }
-                            1 => {
-                                assert_eq!(params.reason, None);
-                                assert_eq!(
-                                    params.until,
-                                    Some(PauseUntil::Visible {
-                                        selector: String::new(),
-                                        by: Some(LocatorBy::Role {
-                                            role: AriaRole::Heading,
-                                            name: Some(LocatorText::Text("Welcome".to_owned())),
-                                            exact: None,
-                                            checked: None,
-                                            disabled: None,
-                                            expanded: None,
-                                            include_hidden: None,
-                                            level: None,
-                                            pressed: None,
-                                            selected: None,
-                                        }),
-                                        steps: vec![LocatorStep::First],
-                                    })
-                                );
-                                assert_eq!(params.timeout, None);
-                                Ok(HumanPauseResult {
-                                    resolved_by: PauseResolvedBy::Condition,
-                                    person: None,
-                                    waited: Duration::from_millis(1_500),
-                                })
-                            }
-                            2 => {
-                                assert_eq!(params.reason.as_deref(), Some("Approve transfer"));
-                                assert_eq!(
-                                    params.until,
-                                    Some(PauseUntil::Url {
-                                        url: UrlMatcher::Regex {
-                                            pattern: r"/confirm$".to_owned(),
-                                        },
-                                    })
-                                );
-                                Err(CallError::new(
-                                    &HUMAN_PAUSE_DECLINED,
-                                    "A person declined the Human pause.",
-                                    &json!({
-                                        "operation": "page.pause",
-                                        "person": "alice",
-                                        "note": "wrong account",
-                                    }),
-                                ))
-                            }
-                            3 => {
-                                assert_eq!(params.reason.as_deref(), Some("Solve challenge"));
-                                assert_eq!(params.timeout, Some(Some(5_000)));
-                                Err(CallError::new(
-                                    &DEADLINE_EXCEEDED,
-                                    "The Human pause timed out after 5000 ms (`timeout.human_pause`).",
-                                    &json!({
-                                        "operation": "page.pause",
-                                        "limit": {
-                                            "key": "timeout.human_pause",
-                                            "value": 5_000,
-                                            "layer": "run",
-                                            "origin": "argument",
-                                        },
-                                        "elapsed": 5_000,
-                                        "waited_for": "answer",
-                                    }),
-                                ))
-                            }
-                            4 => {
-                                assert_eq!(
-                                    params.reason.as_deref(),
-                                    Some("Sign in in browser window")
-                                );
-                                assert_eq!(params.timeout, Some(None));
-                                Err(CallError::new(
-                                    &CALL_CANCELLED,
-                                    "The page was closed in the browser while waiting in a Human pause.",
-                                    &json!({
-                                        "operation": "page.pause",
-                                        "by": "browser",
-                                        "closed": "page",
-                                    }),
-                                ))
-                            }
-                            other => panic!("unexpected page.pause step {other}"),
-                        };
-                        ready(outcome)
+                        ready(script_pause_step(current, &params))
                     },
                 )),
         )
@@ -284,6 +294,10 @@ fn human_pause_and_ending() {
 /// `closed: "page"`, never `human_pause_declined` (ADR 0113).
 ///
 /// Covers: story:11-96, operation:page.pause, error:call_cancelled
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test creates temporary Chrome profile dir and drives blocking tungstenite CDP close"
+)]
 #[test]
 fn real_browser_tab_close_during_human_pause_gives_call_cancelled_by_browser() {
     let env = TestEnv::new();
@@ -314,67 +328,62 @@ fn real_browser_tab_close_during_human_pause_gives_call_cancelled_by_browser() {
             .unwrap();
 
         let mut progress = run.progress();
-        let pause_page = page.clone();
-        let pause_handle = tokio::spawn(async move {
-            pause_page
-                .pause()
-                .reason("Close tab externally")
-                .no_timeout()
-                .await
-        });
-
-        // Wait until the engine reports the active pause on `run.progress`.
-        while let Some(next) = progress.next().await {
-            let item = next.unwrap();
-            if !item.pauses.is_empty() {
-                break;
+        let pause_future = page.pause().reason("Close tab externally").no_timeout();
+        let close_tab_future = async {
+            // Wait until the engine reports the active pause on `run.progress`.
+            while let Some(next) = progress.next().await {
+                let item = next.unwrap();
+                if !item.pauses.is_empty() {
+                    break;
+                }
             }
-        }
-        drop(progress);
+            drop(progress);
 
-        // Close that tab directly over Chromium's CDP socket (outside every Client).
-        let url_for_close = cdp_url.clone();
-        std::thread::spawn(move || {
-            let (mut ws, _) = tungstenite::connect(url_for_close.as_str()).unwrap();
-            ws.send(Message::Text(
-                json!({ "id": 1, "method": "Target.getTargets", "params": {} })
+            // Close that tab directly over Chromium's CDP socket (outside every Client).
+            let url_for_close = cdp_url.clone();
+            std::thread::spawn(move || {
+                let (mut ws, _) = tungstenite::connect(url_for_close.as_str()).unwrap();
+                ws.send(Message::Text(
+                    json!({ "id": 1, "method": "Target.getTargets", "params": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+                let target_id = loop {
+                    let Message::Text(txt) = ws.read().unwrap() else {
+                        continue;
+                    };
+                    let msg: Value = serde_json::from_str(txt.as_str()).unwrap();
+                    if msg.get("id") == Some(&json!(1)) {
+                        break msg["result"]["targetInfos"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|t| t["title"] == json!("gf-sdk-pause-close-target"))
+                            .expect("tagged target exists")["targetId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                    }
+                };
+                ws.send(Message::Text(
+                    json!({
+                        "id": 2,
+                        "method": "Target.closeTarget",
+                        "params": { "targetId": target_id },
+                    })
                     .to_string()
                     .into(),
-            ))
+                ))
+                .unwrap();
+                let _ = ws.close(None);
+            })
+            .join()
             .unwrap();
-            let target_id = loop {
-                let Message::Text(txt) = ws.read().unwrap() else {
-                    continue;
-                };
-                let msg: Value = serde_json::from_str(txt.as_str()).unwrap();
-                if msg.get("id") == Some(&json!(1)) {
-                    break msg["result"]["targetInfos"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|t| t["title"] == json!("gf-sdk-pause-close-target"))
-                        .expect("tagged target exists")["targetId"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned();
-                }
-            };
-            ws.send(Message::Text(
-                json!({
-                    "id": 2,
-                    "method": "Target.closeTarget",
-                    "params": { "targetId": target_id },
-                })
-                .to_string()
-                .into(),
-            ))
-            .unwrap();
-            let _ = ws.close(None);
-        })
-        .join()
-        .unwrap();
+        };
 
-        let error = failure(pause_handle.await.unwrap());
+        let (pause_outcome, ()) = tokio::join!(pause_future, close_tab_future);
+        let error = failure(pause_outcome);
         assert_eq!(
             (error.code(), error.group(), error.retryable()),
             (ErrorCode::CALL_CANCELLED, ErrorGroup::Unavailable, false),

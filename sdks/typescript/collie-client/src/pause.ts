@@ -47,8 +47,8 @@ export function pauseUntilOnWire(
     case "url":
       return value;
     default: {
-      const _exhaustive: never = value;
-      return _exhaustive;
+      const exhaustive: never = value;
+      return exhaustive;
     }
   }
 }

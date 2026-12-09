@@ -33,16 +33,19 @@ async fn list(params: DatasetListParams, context: CallContext) -> Result<Dataset
     reader.read(listed).await.map_err(failed)
 }
 
-/// The Datasets the run file `connection` declares, with their counts.
-fn listed(connection: &Connection) -> rusqlite::Result<DatasetList> {
+/// Reads the Dataset declarations and their latest committed/dropped/rejected
+/// counts from a crawl run file `connection` (ADRs 0054 and 0103).
+///
+/// # Errors
+///
+/// SQLite errors while reading Dataset declarations or ended counts.
+pub fn read_dataset_summaries(connection: &Connection) -> rusqlite::Result<Vec<DatasetSummary>> {
     let declarations = Declarations::read(connection)?;
     if declarations.declarations().is_empty() {
-        return Ok(DatasetList {
-            datasets: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
     let (_, counted) = crate::report::ended(connection)?;
-    let datasets = declarations
+    Ok(declarations
         .declarations()
         .iter()
         .map(|declared| {
@@ -58,6 +61,12 @@ fn listed(connection: &Connection) -> rusqlite::Result<DatasetList> {
                 rejected: counts.map_or(0, |counts| counts.rejected),
             }
         })
-        .collect();
-    Ok(DatasetList { datasets })
+        .collect())
+}
+
+/// The Datasets the run file `connection` declares, with their counts.
+fn listed(connection: &Connection) -> rusqlite::Result<DatasetList> {
+    Ok(DatasetList {
+        datasets: read_dataset_summaries(connection)?,
+    })
 }

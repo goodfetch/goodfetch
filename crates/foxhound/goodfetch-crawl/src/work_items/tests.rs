@@ -545,12 +545,14 @@ proptest! {
     }
 }
 
-/// Regression for `#249` (`P20`):
-/// 1. `remove_domain_pending_and_counts` decodes `o.outcome` JSON and decrements
-///    only the handed-off domain's exact `(kind, name)` row in `request_counts`,
-///    leaving other domains' `skipped`/`blocked` counts untouched.
-/// 2. `export_and_remove_domains` evicts deleted pending identities from
-///    in-memory `UnwrittenVisits`.
+/// Regression for `#249` (`P20`) and `#4475`:
+/// 1. `export_domains` is read-only and leaves pending `work_items`,
+///    `payloads`, `visited`, `partition_domain_state`, and `request_counts`
+///    intact pre-RPC.
+/// 2. `remove_drained_domain` deletes pending rows & attached state, decodes
+///    `o.outcome` JSON to decrement only the handed-off domain's exact
+///    `(kind, name)` row in `request_counts`, and returns deleted pending
+///    identities so `forget_visited` evicts them from `UnwrittenVisits`.
 /// 3. `install_domain_handoff` computes canonical `visited.identity` (POST body
 ///    SHA-256 and declared `key:`) via `Key::of` + `Fixed::of`.
 ///
@@ -801,12 +803,37 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             expected_declared_identity.clone(),
         ]);
 
-    // Export & remove `moving.test`:
-    let snapshots =
-        super::export_and_remove_domains(&conn, &invariants, &["moving.test".to_owned()]).unwrap();
+    // Export `moving.test` read-only (#4475): zero rows deleted pre-RPC.
+    let snapshots = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap();
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].pending.len(), 2);
     assert_eq!(snapshots[0].pending[1].key.as_deref(), Some("custom-k1"));
+    let pending_before_commit: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_items WHERE domain_key = 'moving.test' AND status = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending_before_commit, 2,
+        "export_domains must leave pending work_items intact pre-RPC"
+    );
+    let visited_before_commit: i64 = conn
+        .query_row("SELECT COUNT(*) FROM visited", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        visited_before_commit, 2,
+        "export_domains must leave pending visited rows intact pre-RPC"
+    );
+
+    // Post-ack removal deletes pending rows, decrements request_counts, and
+    // evicts deleted pending visits from `UnwrittenVisits`.
+    let drained = super::remove_drained_domain(&conn, "moving.test").unwrap();
+    assert_eq!(drained.tally_delta.deleted_pending, 2);
+    invariants
+        .frontier()
+        .forget_visited(&drained.deleted_pending_visits);
 
     // 1. Exact request_counts preserved for `kept.test`, decremented for `moving.test`.
     let counts: BTreeMap<(String, String), i64> = conn
@@ -863,4 +890,264 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         visited.contains(&expected_declared_identity),
         "declared key: identity missing: {visited:?}"
     );
+}
+
+/// Regression for #4500: transferred `visited` rows store `handoff:<domain_key>`
+/// with a partial index so 2nd-hop handoffs preserve `key:<declared>` and
+/// custom `crawl.domain_keys` visits without substring matching or full scans,
+/// and `distinct_domains` discovers visited-only transferred domains.
+#[test]
+fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    let mut positions = super::Positions::of(&conn).unwrap();
+
+    // Hop 1 install: opaque `key:` identity and custom `domain_keys` URL whose
+    // text does not contain the domain key `"custom-group"`.
+    let snap_custom = crate::partition::DomainHandoffSnapshot {
+        domain_key: "custom-group".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec![
+            "key:opaque-record-42".to_owned(),
+            "https://sub.example.org/item".to_owned(),
+        ],
+        domain_state: BTreeMap::new(),
+    };
+    let snap_other = crate::partition::DomainHandoffSnapshot {
+        domain_key: "other-group".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["key:other-99".to_owned()],
+        domain_state: BTreeMap::new(),
+    };
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_custom).unwrap();
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_other).unwrap();
+
+    // Visited-only transferred domains must be discovered on hop 2.
+    let domains = super::distinct_domains(&conn).unwrap();
+    assert_eq!(
+        domains,
+        vec!["custom-group".to_owned(), "other-group".to_owned()],
+        "distinct_domains must include visited-only transferred domains"
+    );
+
+    // Hop 2 export must preserve both opaque `key:` and custom-domain-key visits
+    // without leaking `other-group`.
+    let exported = super::export_domains(&conn, &["custom-group".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].seen_fingerprints,
+        vec![
+            "https://sub.example.org/item".to_owned(),
+            "key:opaque-record-42".to_owned(),
+        ]
+    );
+
+    // Partial index must be used by SQLite query planner (no full scan) for
+    // both `collect_domain_seen_fingerprints` and `distinct_handoff_visited_domains`.
+    for query in [
+        "EXPLAIN QUERY PLAN SELECT identity FROM visited WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;' AND crawl_request = 'handoff:custom-group'",
+        "EXPLAIN QUERY PLAN SELECT DISTINCT substr(crawl_request, 9) FROM visited WHERE crawl_request >= 'handoff:' AND crawl_request < 'handoff;' AND length(crawl_request) > 8",
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(query)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("visited_by_handoff_domain")),
+            "expected partial index visited_by_handoff_domain in query plan for `{query}`, got {plan:?}"
+        );
+    }
+}
+
+/// Regression for #4502: `install_domain_handoff` persists a durable
+/// `__goodfetch_held_incoming` sentinel in `partition_domain_state` inside the
+/// same transaction as the snapshot install, `Invariants::read` restores it on
+/// `run.resume`, user exports and `distinct_domains` ignore the sentinel, and
+/// `clear_held_incoming_domains` removes it upon activation.
+#[test]
+fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+        crate::labels::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+        ) STRICT;",
+    )
+    .unwrap();
+
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    invariants.record(&conn).unwrap();
+    let mut positions = super::Positions::of(&conn).unwrap();
+
+    let mut domain_state = BTreeMap::new();
+    domain_state.insert(
+        "wall_allowance".to_owned(),
+        serde_json::json!({ "refetch_stopped": true }),
+    );
+    let snapshot = crate::partition::DomainHandoffSnapshot {
+        domain_key: "held.test".to_owned(),
+        pending: vec![crate::partition::DomainHandoffItem {
+            url: "https://held.test/page-1".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            method: HttpMethod::get(),
+            body: None,
+            key: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            domain_key: "held.test".to_owned(),
+        }],
+        seen_fingerprints: Vec::new(),
+        domain_state,
+    };
+    super::install_domain_handoff(&conn, &mut positions, &invariants, &snapshot).unwrap();
+
+    assert!(invariants.has_held_incoming());
+    assert!(invariants.is_held_incoming("held.test"));
+
+    // Exported user domain_state must NOT include the internal sentinel area.
+    let exported = super::export_domains(&conn, &["held.test".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].domain_state.keys().cloned().collect::<Vec<_>>(),
+        vec!["wall_allowance".to_owned()]
+    );
+
+    // Simulated `run.resume`: brand-new Invariants::read must restore `held.test`.
+    let resumed =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(resumed.has_held_incoming());
+    assert!(resumed.is_held_incoming("held.test"));
+    assert_eq!(
+        resumed.held_incoming_domains(),
+        vec!["held.test".to_owned()]
+    );
+
+    // Activation clears the durable sentinel so a later resume does not re-fence.
+    crate::partition::clear_held_incoming_domains(&conn, &["held.test".to_owned()]).unwrap();
+    resumed.clear_held_incoming(&["held.test".to_owned()]);
+    assert!(!resumed.has_held_incoming());
+    let resumed_after_clear =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!resumed_after_clear.has_held_incoming());
+}
+
+/// Regression for #4475 / #4502 (Disprove #2 & #3): `mark_draining_out_domain`
+/// persists `__goodfetch_draining_out` in `partition_domain_state`,
+/// `Invariants::read` restores it on `run.resume`, user exports and
+/// `distinct_domains` ignore it, `clear_draining_out_domains` removes it on
+/// rollback, and `remove_drained_domain` removes it atomically on commit.
+#[test]
+fn draining_out_sentinel_persists_across_resume_and_clears_on_rollback_or_commit() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+        crate::labels::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+        ) STRICT;",
+    )
+    .unwrap();
+
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    invariants.record(&conn).unwrap();
+
+    crate::partition::mark_draining_out_domain(&conn, "drain.test").unwrap();
+    assert!(
+        super::distinct_domains(&conn).unwrap().is_empty(),
+        "__goodfetch_draining_out sentinel must not appear in distinct_domains"
+    );
+    let resumed =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(resumed.has_draining_out());
+    assert!(resumed.is_draining_out("drain.test"));
+    assert_eq!(
+        resumed.draining_out_domains(),
+        vec!["drain.test".to_owned()]
+    );
+
+    // Rollback clears the durable sentinel.
+    crate::partition::clear_draining_out_domains(&conn, &["drain.test".to_owned()]).unwrap();
+    resumed.clear_draining_out(&["drain.test".to_owned()]);
+    assert!(!resumed.has_draining_out());
+    let after_rollback =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!after_rollback.has_draining_out());
+
+    // Re-mark and verify `remove_drained_domain` removes it atomically.
+    crate::partition::mark_draining_out_domain(&conn, "drain.test").unwrap();
+    let _ = super::remove_drained_domain(&conn, "drain.test").unwrap();
+    let after_commit =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!after_commit.has_draining_out());
 }

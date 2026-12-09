@@ -27,6 +27,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_state::install::InstallDatabase;
 use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::{
@@ -667,7 +668,78 @@ async fn start_member_crawl_rpc(
         }
     };
 
-    let member_owned = member.to_owned();
+    spawn_crawl_handle_loop(owner, member.to_owned(), &cluster, lines, write);
+
+    Ok(started_result)
+}
+
+/// Calls `run.resume` followed by `crawl.serve` on `member` over one kept
+/// Connection so the resumed non-detached Partition stays attached to its
+/// client while the background loop handles `crawl_request.handle`.
+pub(super) async fn resume_and_serve_member_crawl_rpc(
+    owner: &TaskOwner,
+    member: &str,
+    resume_params: Value,
+    run_id: &str,
+    cluster: SimCluster,
+) -> Result<Value, CallError> {
+    let (mut lines, mut write) = open_rpc_connection(owner, member).await?;
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "run.resume",
+            "params": resume_params,
+        }),
+    )
+    .await?;
+    let resumed_result = loop {
+        let Some(raw) = lines
+            .next_line()
+            .await
+            .map_err(|e| internal_err(format!("run.resume read on `{member}`: {e}")))?
+        else {
+            return Err(internal_err(format!(
+                "`{member}` closed before answering `run.resume`"
+            )));
+        };
+        let msg: Value = serde_json::from_str(&raw)
+            .map_err(|e| internal_err(format!("run.resume decode: {e}")))?;
+        if msg.get("id") == Some(&json!(2)) {
+            if let Some(error) = msg.get("error") {
+                return Err(internal_err(format!(
+                    "`run.resume` on `{member}` error: {error}"
+                )));
+            }
+            break msg["result"].clone();
+        }
+    };
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "crawl.serve",
+            "params": { "run_id": run_id },
+        }),
+    )
+    .await?;
+    spawn_crawl_handle_loop(owner, member.to_owned(), &cluster, lines, write);
+    Ok(resumed_result)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single simulation handler loop driving enqueue, push, and response framing on one connection"
+)]
+fn spawn_crawl_handle_loop(
+    owner: &TaskOwner,
+    member_owned: String,
+    cluster: &SimCluster,
+    mut lines: tokio::io::Lines<BufReader<goodfetch_engine::transport::ConnectionReader>>,
+    mut write: goodfetch_engine::transport::ConnectionWriter,
+) {
     let handler = cluster.handler();
     let (on_start, on_end) = cluster.observers();
     owner.spawn(async move {
@@ -787,8 +859,6 @@ async fn start_member_crawl_rpc(
             .await;
         }
     });
-
-    Ok(started_result)
 }
 
 struct AlwaysPick;
@@ -847,7 +917,7 @@ impl RunningMember {
 
 /// Boots a real Foxhound `Engine::run_daemon` + `goodfetch-crawl` +
 /// `goodfetch-partitioned-crawl` + `transport` peer-extension listener on a
-/// `turmoil` host.
+/// `turmoil` host with the default per-major per-run storage layout.
 pub(super) async fn start_member_host(
     member: &str,
     seed: u64,
@@ -855,10 +925,46 @@ pub(super) async fn start_member_host(
     host: &Host,
     cluster: SimCluster,
 ) -> Result<RunningMember, Box<dyn std::error::Error>> {
+    start_member_host_with_storage(
+        member,
+        seed,
+        home_dir,
+        host,
+        cluster,
+        RunStateLocation::PerMajor,
+        false,
+    )
+    .await
+}
+
+/// Boots a real Foxhound `Engine::run_daemon` on a `turmoil` host with an
+/// explicit [`RunStateLocation`] and optional `per_install` [`InstallDatabase`]
+/// (`#4504`).
+pub(super) async fn start_member_host_with_storage(
+    member: &str,
+    seed: u64,
+    home_dir: PathBuf,
+    host: &Host,
+    cluster: SimCluster,
+    run_state_location: RunStateLocation,
+    per_install: bool,
+) -> Result<RunningMember, Box<dyn std::error::Error>> {
     let product_version = ProductVersion::parse("0.1.0")?;
     let home = Home::new(home_dir);
     let per_major = home.per_major(&product_version);
     std::fs::create_dir_all(&per_major)?;
+    let runs_dir = run_state_location.folder(&home, &product_version);
+    std::fs::create_dir_all(&runs_dir)?;
+    let install = if per_install {
+        Some(InstallDatabase::of(
+            &home,
+            &product_version,
+            &run_state_location,
+            &RunStateOptions::default(),
+        )?)
+    } else {
+        None
+    };
 
     let peer = Arc::new(SimGroupPeer::new(
         member,
@@ -951,7 +1057,7 @@ pub(super) async fn start_member_host(
         clock: *host.clock(),
         entropy: Entropy::seeded(seed),
         blocking: BlockingPolicy::Inline,
-        run_state_location: RunStateLocation::PerMajor,
+        run_state_location,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
         environment: BTreeMap::new(),
@@ -970,7 +1076,7 @@ pub(super) async fn start_member_host(
             asked: Some(daemon_drain.child_token()),
             grace: Duration::from_secs(5),
         },
-        install: None,
+        install,
         ops: Ops::default(),
         websocket: None,
         accounts: None,

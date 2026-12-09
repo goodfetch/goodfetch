@@ -84,6 +84,25 @@ impl Tally {
         }
     }
 
+    /// Subtracts pending work items and outcome counts removed post-ack for a
+    /// drained Partition domain (#4475).
+    pub(crate) fn apply_drained_domain(
+        &mut self,
+        deleted_pending: i64,
+        outcome_decrements: &[(String, String, i64)],
+    ) {
+        self.left = self.left.saturating_sub(deleted_pending);
+        for (kind_str, name, count) in outcome_decrements {
+            let Some(kind) = OutcomeKind::ALL
+                .into_iter()
+                .find(|known| known.as_str() == kind_str)
+            else {
+                continue;
+            };
+            self.count(&(kind, name.clone()), -*count);
+        }
+    }
+
     /// Counts `by` more requests ended as `ended`, less when negative.
     fn count(&mut self, (kind, name): &CountedAs, by: i64) {
         let of_kind = self.ended.entry(kind.clone()).or_default();

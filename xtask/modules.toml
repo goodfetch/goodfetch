@@ -336,6 +336,7 @@ skills = []
 special_purpose = []
 test_support = []
 typescript = ["handles", "layer", "open_values", "settings_tree"]
+wire_vectors = []
 
 # Which of `features`'s own modules may import which.
 [submodules.features]

@@ -37,6 +37,7 @@ i18n-embed = { version = "0.15", features = ["filesystem-assets", "fluent-system
 icu_locale_core = { version = "2", default-features = false, features = ["zerovec"] }
 icu_provider = { version = "2", default-features = false, features = ["baked"] }
 idna = { version = "1" }
+macro_magic = { version = "0.5", features = ["proc_support"] }
 memchr = { version = "2" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
 nom = { version = "7", default-features = false, features = ["std"] }
@@ -49,7 +50,7 @@ proc-macro2 = { version = "1" }
 psl = { version = "2" }
 quick-xml = { version = "0.41" }
 quote = { version = "1" }
-rand = { version = "0.8", default-features = false, features = ["small_rng"] }
+rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", default-features = false, features = ["small_rng"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }

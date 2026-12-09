@@ -774,3 +774,5 @@ pub(crate) fn dependencies(home: &Path, cache: &Path, clock: Clock) -> Dependenc
         politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
     }
 }
+
+mod aria_snapshot;

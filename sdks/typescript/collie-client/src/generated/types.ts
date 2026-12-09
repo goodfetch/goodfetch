@@ -216,6 +216,13 @@ export type AriaRole =
   | "treegrid"
   | "treeitem";
 /**
+ * The mode of an accessibility snapshot (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshotMode".
+ */
+export type AriaSnapshotMode = "default";
+/**
  * What `artifact_download_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1051,12 +1058,25 @@ export type DialogId = string;
  */
 export type DownloadId = string;
 /**
- * The edge runtime a program runs on (ADR 0049), told by its marker.
+ * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `plugin`: A Plugin kind's SDK handler map on `connect()`.
+ * - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
+ * - `resolve_secret`: A `resolveSecret` callback on `connect()`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "EdgeHandlerKind".
+ */
+export type EdgeHandlerKind = "plugin" | "model_provider" | "resolve_secret" | (string & {});
+/**
+ * The edge or serverless runtime a program runs on (ADR 0049), told by its marker.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EdgeRuntime".
  */
-export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "deno_deploy";
+export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "vercel_functions" | "deno_deploy";
 /**
  * How an Effect's body ended.
  *
@@ -3110,6 +3130,19 @@ export interface Approvals {
    * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
    */
   unblocker?: boolean;
+}
+/**
+ * What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
+ * accessibility tree text (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshot".
+ */
+export interface AriaSnapshot {
+  /**
+   * The rendered accessibility snapshot text.
+   */
+  snapshot: string;
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.
@@ -6019,6 +6052,11 @@ export interface DragToParams {
  */
 export interface EdgeHandlersUnsupportedDetails {
   /**
+   * What kind of handler was refused (an open value type; Collie's values
+   * are `plugin`, `model_provider` and `resolve_secret`).
+   */
+  handlerKind: EdgeHandlerKind;
+  /**
    * The edge runtime the program runs on.
    */
   runtime: EdgeRuntime;
@@ -8594,6 +8632,32 @@ export interface LocatorActionParams {
   locator: Locator;
 }
 /**
+ * What `locator.aria_snapshot` takes: the locator and optional snapshot
+ * options (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorAriaSnapshotParams".
+ */
+export interface LocatorAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The locator whose matched element roots the snapshot subtree.
+   */
+  locator: Locator;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+}
+/**
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
  * answers.
  *
@@ -10194,6 +10258,32 @@ export interface PolicyEntry {
   value: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `page.aria_snapshot` takes: the page and optional snapshot options
+ * (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageAriaSnapshotParams".
+ */
+export interface PageAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.body` takes: the body to read.

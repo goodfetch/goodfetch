@@ -12,14 +12,19 @@ use std::time::Duration;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
-use goodfetch_engine::mask::Reach;
+use goodfetch_engine::mask::{Mask, Reach};
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunPlugins, StartError};
 use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
+use goodfetch_protocol::egress::EGRESS_NO_PRIVATE_ENDPOINTS;
 use goodfetch_protocol::foxhound::sink::{SINK_KIND, SINKS, SinkSettings, SinkType, WriteMode};
+use goodfetch_protocol::plugin::approvals::{
+    NotAllowedReason, PLUGIN_NOT_ALLOWED, PluginNotAllowedDetails, fix as plugin_fix,
+};
+use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -41,6 +46,10 @@ use crate::object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, Objec
 use crate::plugin_sink::{self, PluginSink, PluginSinkError, SinkAccounts};
 use crate::postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink};
 use crate::sftp::{SftpDestination, SftpError};
+use crate::sink_process::{
+    Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink,
+    SinkProcessSpec, default_search_dirs, first_party_sink_process,
+};
 use crate::smtp_sink::{SmtpError, SmtpSink};
 use crate::sqlite::{SqliteError, SqliteSink};
 use crate::throughput::Throughput;
@@ -87,6 +96,7 @@ pub(super) enum BuiltInSink {
     Ftp(FilesSink<FtpDestination>),
     Plugin(PluginSink),
     Bridge(BridgeSink),
+    SinkProcess(Box<SinkProcessSink>),
 }
 
 /// Errors from any [`BuiltInSink`].
@@ -102,6 +112,7 @@ pub(super) enum BuiltInError {
     Ftp(FilesError<FtpSinkError>),
     Plugin(PluginSinkError),
     Bridge(BridgeSinkError),
+    SinkProcess(PluginSinkError),
 }
 
 impl Primitives for BuiltInSink {
@@ -120,6 +131,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.probe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.probe(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.probe(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.probe(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -136,6 +148,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.reprobe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.reprobe(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.reprobe(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.reprobe(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -161,6 +174,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.write(batch).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.write(batch).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.write(batch).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.write(batch).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -203,6 +217,9 @@ impl Primitives for BuiltInSink {
             Self::Bridge(sink) => sink
                 .write_with_timeout(batch, timeout)
                 .map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink
+                .write_with_timeout(batch, timeout)
+                .map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -219,6 +236,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.finish(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.finish(run).map_err(BuiltInError::Plugin),
             Self::Bridge(sink) => sink.finish(run).map_err(BuiltInError::Bridge),
+            Self::SinkProcess(sink) => sink.finish(run).map_err(BuiltInError::SinkProcess),
         }
     }
 
@@ -253,6 +271,7 @@ impl Primitives for BuiltInSink {
             Self::Ftp(sink) => sink.dedup_window(),
             Self::Plugin(sink) => sink.dedup_window(),
             Self::Bridge(sink) => sink.dedup_window(),
+            Self::SinkProcess(sink) => sink.dedup_window(),
         }
     }
 
@@ -269,6 +288,7 @@ impl Primitives for BuiltInSink {
             (Self::Ftp(sink), BuiltInError::Ftp(err)) => sink.map_failure(err),
             (Self::Plugin(sink), BuiltInError::Plugin(err)) => sink.map_failure(err),
             (Self::Bridge(sink), BuiltInError::Bridge(err)) => sink.map_failure(err),
+            (Self::SinkProcess(sink), BuiltInError::SinkProcess(err)) => sink.map_failure(err),
             _ => unreachable!("invariant: error matches its BuiltInSink variant"),
         }
     }
@@ -301,6 +321,9 @@ pub(super) struct Destination<'a> {
     /// Injected parent directory under `Home` or the Run folder for Bridge Sink
     /// private `0700` read-only mount directories (never `std::env::temp_dir()`).
     pub(super) bridge_dir: PathBuf,
+    /// Content-addressed digest cache directory for first-party Sink process
+    /// executables (ADR 0026; issue 1176).
+    pub(super) sink_process_cache_dir: PathBuf,
 }
 
 /// Bounds a Run-scoped [`PluginSink`] to the owning Run or operation's
@@ -347,6 +370,21 @@ impl Destination<'_> {
             None => self.open_plugin_sink(mode, secrets, owner, clock).await?,
             Some(sink_type @ (SinkType::Airbyte | SinkType::Singer)) => {
                 self.open_bridge_sink(sink_type, mode, secrets, owner, clock)
+                    .await?
+            }
+            Some(sink_type) if first_party_sink_process(sink_type).is_some() => {
+                let spec = first_party_sink_process(sink_type)
+                    .expect("invariant: matched first-party sink process above");
+                let resolved_dest = self
+                    .resolve_secret(
+                        self.settings.destination.as_deref().expect(
+                            "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
+                        ),
+                        "destination",
+                        secrets,
+                    )
+                    .await?;
+                self.open_sink_process(spec, resolved_dest, mode, secrets, owner, clock)
                     .await?
             }
             Some(_) => {
@@ -478,6 +516,73 @@ impl Destination<'_> {
             .await;
 
         Ok(BuiltInSink::Bridge(sink))
+    }
+
+    async fn open_sink_process(
+        &self,
+        spec: SinkProcessSpec,
+        resolved_dest: SecretString,
+        mode: WriteMode,
+        secrets: &RunSecrets,
+        owner: &TaskStarter,
+        clock: Clock,
+    ) -> Result<BuiltInSink, OpenError> {
+        self.judge_destination_endpoint(resolved_dest.expose_secret())
+            .await
+            .map_err(OpenError::Failed)?;
+
+        let pinned_digest = self
+            .resolved_settings
+            .value(&PLUGINS)
+            .get(spec.binary_name())
+            .and_then(|value| PluginEntry::read(value).ok())
+            .and_then(|entry| entry.digest)
+            .map(|raw| Sha256Digest::parse(&raw))
+            .transpose()
+            .map_err(|err| OpenError::Failed(err.to_string()))?;
+
+        let cache = SinkProcessCache::new(self.sink_process_cache_dir.clone());
+        let search_dirs = default_search_dirs();
+        let binary = owner
+            .blocking(move || {
+                cache.resolve_from_search_paths(spec, pinned_digest.as_ref(), &search_dirs)
+            })
+            .await
+            .map_err(map_sink_process_open_error)?;
+
+        let lease: Arc<dyn LeaseCheck> = Arc::new(RunOwnerLease {
+            sink_name: self.name.to_owned(),
+            owner: owner.clone(),
+        });
+        let target = self
+            .settings
+            .target
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(spec.default_target())
+            .to_owned();
+        let sink = SinkProcessSink::start_async(
+            owner,
+            SinkProcessLaunch {
+                name: self.name.to_owned(),
+                binary,
+                destination: resolved_dest,
+                target,
+                database: None,
+                mode,
+                key: self.settings.key.clone(),
+                clock,
+                write_timeout: self.write_timeout,
+                layer: self.layer,
+                masks: secrets.mask().masks().clone(),
+                accounts: self.accounts.cloned(),
+                lease: Some(lease),
+            },
+        )
+        .await
+        .map_err(map_sink_process_open_error)?;
+
+        Ok(BuiltInSink::SinkProcess(Box::new(sink)))
     }
 
     #[expect(
@@ -651,57 +756,8 @@ impl Destination<'_> {
     }
 
     async fn judge_destination_endpoint(&self, destination: &str) -> Result<(), String> {
-        let Ok(url) = Url::parse(destination) else {
-            return self.judge_libpq_dsn(destination).await;
-        };
-        let endpoint_param = url
-            .query_pairs()
-            .find(|(k, _)| k == "endpoint" || k == "emulator_host")
-            .map(|(_, v)| v.into_owned());
-        if let Some(ep) = endpoint_param
-            && let Ok(ep_url) = Url::parse(&ep).or_else(|_| Url::parse(&format!("http://{ep}")))
-            && matches!(ep_url.scheme(), "http" | "https")
-        {
-            self.endpoint
-                .judge(&ep_url)
-                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
-            if let Some(host) = ep_url.host_str() {
-                let port = ep_url
-                    .port_or_known_default()
-                    .unwrap_or(if ep_url.scheme() == "https" { 443 } else { 80 });
-                self.endpoint
-                    .judge_host(ep_url.as_str(), host, port)
-                    .await
-                    .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
-            }
-            return Ok(());
-        }
-        if let Some(default_port) = default_port_for_scheme(url.scheme())
-            && let Some(host) = url.host_str()
-        {
-            let port = url.port().unwrap_or(default_port);
-            let named = format!("{}://{host}:{port}", url.scheme());
-            self.endpoint
-                .judge_host(&named, host, port)
-                .await
-                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
-        }
-        Ok(())
-    }
-
-    async fn judge_libpq_dsn(&self, destination: &str) -> Result<(), String> {
-        let (hosts, port) = parse_libpq_hosts_and_port(destination);
-        for host in hosts {
-            if host.is_empty() || host.starts_with('/') {
-                continue;
-            }
-            let named = format!("postgres://{host}:{port}");
-            self.endpoint
-                .judge_host(&named, &host, port)
-                .await
-                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
-        }
-        Ok(())
+        let no_private_endpoints = self.resolved_settings.get(&EGRESS_NO_PRIVATE_ENDPOINTS);
+        judge_destination_endpoint_with(self.endpoint, no_private_endpoints, destination).await
     }
 
     async fn open_files_sink(
@@ -793,7 +849,7 @@ impl Destination<'_> {
                 format!("its `{key_suffix}` (`{raw_reference}`) did not resolve: {error}")
             })?;
         if key_suffix == "destination" {
-            mask_destination_components(&placeholder, resolved.expose_secret(), secrets);
+            mask_destination_components(&placeholder, resolved.expose_secret(), secrets.mask());
         }
         Ok(resolved)
     }
@@ -884,10 +940,257 @@ impl Destination<'_> {
     }
 }
 
+async fn judge_destination_endpoint_with(
+    endpoint: &NotificationEndpoint,
+    no_private_endpoints: bool,
+    destination: &str,
+) -> Result<(), String> {
+    let trimmed = destination.trim();
+    if let Some(is_srv) = mongodb_uri_scheme(trimmed) {
+        return judge_mongodb_uri_with(endpoint, no_private_endpoints, trimmed, is_srv).await;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        return judge_libpq_dsn_with(endpoint, trimmed).await;
+    };
+    let endpoint_param = url
+        .query_pairs()
+        .find(|(k, _)| k == "endpoint" || k == "emulator_host")
+        .map(|(_, v)| v.into_owned());
+    if let Some(ep) = endpoint_param
+        && let Ok(ep_url) = Url::parse(&ep).or_else(|_| Url::parse(&format!("http://{ep}")))
+        && matches!(ep_url.scheme(), "http" | "https")
+    {
+        endpoint
+            .judge(&ep_url)
+            .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+        if let Some(host) = ep_url.host_str() {
+            let port = ep_url
+                .port_or_known_default()
+                .unwrap_or(if ep_url.scheme() == "https" { 443 } else { 80 });
+            endpoint
+                .judge_host(ep_url.as_str(), host, port)
+                .await
+                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+        }
+        return Ok(());
+    }
+    if let Some(default_port) = default_port_for_scheme(url.scheme())
+        && let Some(host) = url.host_str()
+    {
+        let port = url.port().unwrap_or(default_port);
+        let named = format!("{}://{host}:{port}", url.scheme());
+        endpoint
+            .judge_host(&named, host, port)
+            .await
+            .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Returns `Some(true)` for `mongodb+srv://`, `Some(false)` for `mongodb://`,
+/// and `None` for any other scheme.
+fn mongodb_uri_scheme(trimmed: &str) -> Option<bool> {
+    let (scheme, _) = trimmed.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("mongodb+srv") {
+        Some(true)
+    } else if scheme.eq_ignore_ascii_case("mongodb") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_nonzero_port(raw: &str) -> Result<u16, String> {
+    let port = raw
+        .parse::<u16>()
+        .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+    if port == 0 {
+        return Err("Sink destination endpoint refused by egress policy".to_owned());
+    }
+    Ok(port)
+}
+
+fn parse_mongodb_query_proxy(query: &str) -> Result<Option<(String, u16)>, String> {
+    let mut proxy_host: Option<String> = None;
+    let mut proxy_port: Option<u16> = None;
+    for pair in query.split('&') {
+        if let Some((raw_key, raw_val)) = pair.split_once('=') {
+            let key = crate::contract::percent_decode(raw_key);
+            if key.eq_ignore_ascii_case("proxyhost") && !raw_val.is_empty() {
+                let decoded = crate::contract::percent_decode(raw_val);
+                let host = decoded
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&decoded);
+                if host.is_empty() || host.contains('/') {
+                    return Err("Sink destination endpoint refused by egress policy".to_owned());
+                }
+                proxy_host = Some(host.to_owned());
+            } else if key.eq_ignore_ascii_case("proxyport") && !raw_val.is_empty() {
+                let decoded = crate::contract::percent_decode(raw_val);
+                proxy_port = Some(parse_nonzero_port(decoded.trim())?);
+            }
+        }
+    }
+    Ok(proxy_host.map(|host| (host, proxy_port.unwrap_or(1080))))
+}
+
+enum MongoHostEntry {
+    Tcp(String, u16),
+    UnixSocket,
+}
+
+fn parse_mongodb_host_entry(entry: &str, refused: &str) -> Result<MongoHostEntry, String> {
+    if entry.is_empty() {
+        return Err(refused.to_owned());
+    }
+    if let Some(rest) = entry.strip_prefix('[') {
+        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
+            return Err(refused.to_owned());
+        };
+        if ipv6.is_empty() {
+            return Err(refused.to_owned());
+        }
+        let port = if after_bracket.is_empty() {
+            27017
+        } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+            parse_nonzero_port(port_str)?
+        } else {
+            return Err(refused.to_owned());
+        };
+        return Ok(MongoHostEntry::Tcp(ipv6.to_owned(), port));
+    }
+    let decoded = crate::contract::percent_decode(entry);
+    if decoded.starts_with('/')
+        || std::path::Path::new(&decoded)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"))
+        || decoded.eq_ignore_ascii_case(".sock")
+    {
+        return Ok(MongoHostEntry::UnixSocket);
+    }
+    let (raw_name, port) = if let Some((h, p)) = entry.split_once(':') {
+        if p.contains(':') {
+            return Err(refused.to_owned());
+        }
+        (h, parse_nonzero_port(p)?)
+    } else {
+        (entry, 27017)
+    };
+    let host = crate::contract::percent_decode(raw_name);
+    if host.is_empty() || host.contains('/') {
+        return Err(refused.to_owned());
+    }
+    Ok(MongoHostEntry::Tcp(host, port))
+}
+
+/// Explicitly parses and judges `mongodb://` (including multi-host replica-set
+/// seed lists, IPv6 literals, Unix sockets, and `proxyHost`/`proxyPort`) and
+/// `mongodb+srv://` URIs without ever falling through to `judge_libpq_dsn`.
+async fn judge_mongodb_uri_with(
+    endpoint: &NotificationEndpoint,
+    no_private_endpoints: bool,
+    trimmed: &str,
+    is_srv: bool,
+) -> Result<(), String> {
+    const REFUSED: &str = "Sink destination endpoint refused by egress policy";
+    let (_, after_scheme) = trimmed
+        .split_once("://")
+        .ok_or_else(|| REFUSED.to_owned())?;
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let seed_list = match authority.rfind('@') {
+        Some(at_pos) => &authority[at_pos + 1..],
+        None => authority,
+    };
+    let seed_list = seed_list.split_once('#').map_or(seed_list, |(h, _)| h);
+    if seed_list.is_empty() {
+        return Err(REFUSED.to_owned());
+    }
+
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    let mut saw_unix_socket = false;
+
+    if is_srv {
+        if seed_list.contains(',')
+            || seed_list.contains(':')
+            || seed_list.contains('[')
+            || seed_list.contains(']')
+        {
+            return Err(REFUSED.to_owned());
+        }
+        let host = crate::contract::percent_decode(seed_list);
+        if host.is_empty() || host.contains('/') {
+            return Err(REFUSED.to_owned());
+        }
+        if no_private_endpoints {
+            return Err(format!(
+                "{REFUSED}: mongodb+srv:// is disallowed under egress.no_private_endpoints"
+            ));
+        }
+        targets.push((host, 27017));
+    } else {
+        for entry in seed_list.split(',') {
+            match parse_mongodb_host_entry(entry, REFUSED)? {
+                MongoHostEntry::UnixSocket => {
+                    if no_private_endpoints {
+                        return Err(REFUSED.to_owned());
+                    }
+                    saw_unix_socket = true;
+                }
+                MongoHostEntry::Tcp(host, port) => targets.push((host, port)),
+            }
+        }
+        if targets.is_empty() && !saw_unix_socket {
+            return Err(REFUSED.to_owned());
+        }
+    }
+
+    if let Some(q_offset) = after_scheme[authority_end..].find('?') {
+        let query = &after_scheme[authority_end + q_offset + 1..];
+        if let Some(proxy_target) = parse_mongodb_query_proxy(query)? {
+            targets.push(proxy_target);
+        }
+    }
+
+    let scheme_label = if is_srv { "mongodb+srv" } else { "mongodb" };
+    for (host, port) in targets {
+        let named = if host.contains(':') {
+            format!("{scheme_label}://[{host}]:{port}")
+        } else {
+            format!("{scheme_label}://{host}:{port}")
+        };
+        endpoint
+            .judge_host(&named, &host, port)
+            .await
+            .map_err(|_| REFUSED.to_owned())?;
+    }
+    Ok(())
+}
+
+async fn judge_libpq_dsn_with(
+    endpoint: &NotificationEndpoint,
+    destination: &str,
+) -> Result<(), String> {
+    let (hosts, port) = parse_libpq_hosts_and_port(destination);
+    for host in hosts {
+        if host.is_empty() || host.starts_with('/') {
+            continue;
+        }
+        let named = format!("postgres://{host}:{port}");
+        endpoint
+            .judge_host(&named, &host, port)
+            .await
+            .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+    }
+    Ok(())
+}
+
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     match scheme {
         "postgres" | "postgresql" => Some(5432),
         "mysql" => Some(3306),
+        "mongodb" | "mongodb+srv" => Some(27017),
         "sftp" => Some(22),
         "ftp" => Some(21),
         "ftps" => Some(990),
@@ -974,56 +1277,339 @@ fn parse_libpq_hosts_and_port(dsn: &str) -> (Vec<String>, u16) {
 /// that an upstream error echoing only the password or query token is still
 /// redacted in Notifications, dead letters and logs without over-masking normal
 /// Run outputs or Records (ADRs 0015 and 0067).
-fn mask_destination_components(placeholder: &str, destination: &str, secrets: &RunSecrets) {
-    let Ok(url) = Url::parse(destination) else {
+fn join_secret_variants(mask: &Mask, placeholder: &str, raw: &str) {
+    if raw.is_empty() {
         return;
-    };
-    let mask = secrets.mask();
-    if let Some(password) = url.password()
-        && !password.is_empty()
-    {
+    }
+    mask.join(
+        placeholder,
+        &SecretString::from(raw.to_owned()),
+        Reach::Value,
+    );
+    let decoded = crate::contract::percent_decode(raw);
+    if !decoded.is_empty() && decoded != raw {
+        mask.join(placeholder, &SecretString::from(decoded), Reach::Value);
+    }
+}
+
+fn is_credential_query_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "token"
+            | "secret"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "access_token"
+            | "auth"
+            | "sig"
+            | "signature"
+            | "sas"
+            | "secret_access_key"
+            | "aws_secret_access_key"
+            | "aws_session_token"
+            | "client_secret"
+            | "credentials"
+            | "service_account_key"
+            | "tlscertificatekeyfilepassword"
+            | "proxypassword"
+    )
+}
+
+fn mask_query_secret(mask: &Mask, placeholder: &str, raw_key: &str, raw_value: &str) {
+    if raw_value.is_empty() {
+        return;
+    }
+    let lower = crate::contract::percent_decode(raw_key).to_ascii_lowercase();
+    if lower == "authmechanismproperties" {
+        for candidate in [
+            raw_value.to_owned(),
+            crate::contract::percent_decode(raw_value),
+        ] {
+            for prop in candidate.split(',') {
+                if let Some((prop_key, prop_val)) = prop.split_once(':') {
+                    let prop_lower = prop_key.trim().to_ascii_lowercase();
+                    if prop_lower == "aws_session_token"
+                        || prop_lower.contains("token")
+                        || prop_lower.contains("secret")
+                        || prop_lower.contains("password")
+                        || prop_lower.contains("credential")
+                        || prop_lower.contains("key")
+                    {
+                        join_secret_variants(mask, placeholder, prop_val.trim());
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if is_credential_query_key(&lower) {
+        join_secret_variants(mask, placeholder, raw_value);
+    }
+}
+
+fn mask_destination_components(placeholder: &str, destination: &str, mask: &Mask) {
+    let trimmed = destination.trim();
+    if !trimmed.is_empty() && trimmed != destination {
         mask.join(
             placeholder,
-            &SecretString::from(password.to_owned()),
+            &SecretString::from(trimmed.to_owned()),
             Reach::Value,
         );
-        let decoded = crate::contract::percent_decode(password);
-        if decoded != password && !decoded.is_empty() {
-            mask.join(placeholder, &SecretString::from(decoded), Reach::Value);
+    }
+    let is_mongodb = mongodb_uri_scheme(trimmed).is_some();
+    if is_mongodb && let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some((user, pass)) = userinfo.split_once(':') {
+                join_secret_variants(mask, placeholder, user);
+                join_secret_variants(mask, placeholder, pass);
+                if let Some((_, suffix)) = pass.split_once('#') {
+                    join_secret_variants(mask, placeholder, suffix);
+                }
+            } else {
+                join_secret_variants(mask, placeholder, userinfo);
+            }
+        }
+        if let Some(q_offset) = after_scheme[authority_end..].find('?') {
+            let query = &after_scheme[authority_end + q_offset + 1..];
+            for pair in query.split('&') {
+                if let Some((key, value)) = pair.split_once('=') {
+                    mask_query_secret(mask, placeholder, key, value);
+                }
+            }
         }
     }
+    let Ok(url) = Url::parse(trimmed) else {
+        return;
+    };
+    if is_mongodb && !url.username().is_empty() {
+        join_secret_variants(mask, placeholder, url.username());
+    }
+    if let Some(password) = url.password() {
+        join_secret_variants(mask, placeholder, password);
+    }
     for (key, value) in url.query_pairs() {
-        if value.is_empty() {
-            continue;
+        mask_query_secret(mask, placeholder, &key, &value);
+    }
+}
+
+fn map_sink_process_open_error(err: SinkProcessError) -> OpenError {
+    match err {
+        SinkProcessError::DigestMismatch {
+            binary,
+            expected,
+            actual,
+        } => OpenError::Refused(CallError::new(
+            &PLUGIN_NOT_ALLOWED,
+            format!(
+                "Sink process `{binary}` refused: digest `{actual}` does not match expected `{expected}`."
+            ),
+            &PluginNotAllowedDetails {
+                plugin: binary.clone(),
+                reason: NotAllowedReason::Digest,
+                pinned: Some(expected.to_string()),
+                found: Some(actual.to_string()),
+                fix: plugin_fix(&binary, "digest"),
+            },
+        )),
+        other => OpenError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::mask::{Masks, Redaction, Scope as MaskScope};
+    use goodfetch_engine::notification_endpoint::NotificationEndpoint;
+    use goodfetch_engine::settings::{Layers, Policy, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use super::{
+        OpenError, Sha256Digest, SinkProcessError, judge_destination_endpoint_with,
+        map_sink_process_open_error, mask_destination_components,
+    };
+
+    #[test]
+    fn sink_process_digest_mismatch_maps_to_plugin_not_allowed() {
+        let expected = Sha256Digest::of_bytes(b"expected");
+        let actual = Sha256Digest::of_bytes(b"tampered");
+        let mapped = map_sink_process_open_error(SinkProcessError::DigestMismatch {
+            binary: "goodfetch-plugin-sink-mongodb".to_owned(),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        });
+        match mapped {
+            OpenError::Refused(call_err) => {
+                assert_eq!(call_err.code(), PLUGIN_NOT_ALLOWED.name);
+                assert!(call_err.message().contains(actual.as_str()));
+                assert!(call_err.message().contains(expected.as_str()));
+            }
+            OpenError::Failed(msg) => panic!("expected Refused(PLUGIN_NOT_ALLOWED), got: {msg}"),
         }
-        let lower = key.to_ascii_lowercase();
-        let is_credential_key = matches!(
-            lower.as_str(),
-            "token"
-                | "secret"
-                | "key"
-                | "api_key"
-                | "apikey"
-                | "password"
-                | "passwd"
-                | "pass"
-                | "pwd"
-                | "access_token"
-                | "auth"
-                | "sig"
-                | "signature"
-                | "sas"
-                | "secret_access_key"
-                | "aws_secret_access_key"
-                | "client_secret"
-                | "credentials"
-                | "service_account_key"
-        );
-        if is_credential_key {
-            mask.join(
-                placeholder,
-                &SecretString::from(value.into_owned()),
-                Reach::Value,
+    }
+
+    fn endpoint_with_policy(no_private_endpoints: bool) -> NotificationEndpoint {
+        let policy_val = if no_private_endpoints {
+            json!({ "egress": { "no_private_endpoints": true } })
+        } else {
+            json!({})
+        };
+        let serde_json::Value::Object(policy) = policy_val else {
+            unreachable!("object");
+        };
+        let layers = Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Foxhound)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+        NotificationEndpoint::of(
+            &resolved,
+            Clock::system(),
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        )
+    }
+
+    #[test]
+    fn mongodb_egress_judge_blocks_multihost_ssrf_and_srv_under_no_private_endpoints() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict = endpoint_with_policy(true);
+            let relaxed = endpoint_with_policy(false);
+
+            // Multi-host replica set with a private/loopback/metadata second member must be refused.
+            for refused_uri in [
+                "mongodb://127.0.0.1:27017/goodfetch",
+                "mongodb://93.184.216.34:27017,127.0.0.1:27017/goodfetch",
+                "mongodb://93.184.216.34:27017,10.0.0.1:27017/goodfetch",
+                "  mongodb://user:p%23ss@93.184.216.34:27017,169.254.169.254:27017/goodfetch?replicaSet=rs0  ",
+                "mongodb://93.184.216.34:27017,[::1]:27017/goodfetch",
+                "mongodb://93.184.216.34:27017/goodfetch?proxyHost=127.0.0.1&proxyPort=1080",
+                "mongodb://93.184.216.34:27017/goodfetch?appName=a#b&proxyHost=127.0.0.1&proxyPort=1080",
+                "mongodb+srv://cluster0.example.net/goodfetch",
+                "MONGODB+SRV://cluster0.example.net/goodfetch",
+                "mongodb://%2Ftmp%2Fmongodb-27017.sock/goodfetch",
+                "mongodb://mongodb-27017.sock/goodfetch",
+                "mongodb://run%2Fmongodb-27017.sock/goodfetch",
+                "mongodb:///goodfetch",
+                "mongodb://93.184.216.34:0/goodfetch",
+                "mongodb://93.184.216.34:notaport/goodfetch",
+            ] {
+                assert!(
+                    judge_destination_endpoint_with(&strict, true, refused_uri)
+                        .await
+                        .is_err(),
+                    "must refuse `{refused_uri}` under egress.no_private_endpoints"
+                );
+            }
+
+            // Invalid multi-host SRV URI is refused even when no_private_endpoints is off.
+            assert!(
+                judge_destination_endpoint_with(
+                    &relaxed,
+                    false,
+                    "mongodb+srv://a.example.net,b.example.net/goodfetch",
+                )
+                .await
+                .is_err(),
+                "multi-host mongodb+srv must be refused"
+            );
+
+            // All-public multi-host URI is allowed under strict egress policy.
+            judge_destination_endpoint_with(
+                &strict,
+                true,
+                "mongodb://93.184.216.34:27017,93.184.216.35:27018/goodfetch?replicaSet=rs0",
+            )
+            .await
+            .expect("public multi-host mongodb URI must be allowed");
+
+            // Loopback multi-host and SRV are allowed when no_private_endpoints is off.
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "mongodb://127.0.0.1:27017,127.0.0.1:27018/goodfetch",
+            )
+            .await
+            .expect("loopback multi-host allowed when no_private_endpoints is false");
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "mongodb+srv://cluster0.example.net/goodfetch",
+            )
+            .await
+            .expect("mongodb+srv allowed when no_private_endpoints is false");
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "mongodb://mongodb-27017.sock/goodfetch",
+            )
+            .await
+            .expect("relative .sock Unix socket allowed when no_private_endpoints is false");
+        });
+    }
+
+    #[test]
+    fn mask_destination_components_scrubs_multihost_mongodb_credentials_and_query_secrets() {
+        let masks = Masks::new();
+        let run_mask = masks.for_run(Redaction::On);
+        let uri = "  mongodb://user_canary_991:pass%23word_canary_772@host1.example:27017,host2.example:27017/goodfetch?tlsCertificateKeyFilePassword=tls_secret_canary_331&proxyPassword=proxy_secret_canary_442&authMechanismProperties=AWS_SESSION_TOKEN:aws_session_canary_553,SERVICE_NAME:mongodb  ";
+        mask_destination_components("sinks.mongo.destination", uri, &run_mask);
+
+        for secret in [
+            "user_canary_991",
+            "pass%23word_canary_772",
+            "pass#word_canary_772",
+            "tls_secret_canary_331",
+            "proxy_secret_canary_442",
+            "aws_session_canary_553",
+        ] {
+            let line = format!("echo {secret} end");
+            let masked_kept = masks.apply(&line, MaskScope::Kept);
+            assert!(
+                !masked_kept.contains(secret),
+                "Kept mask leaked `{secret}`: {masked_kept}"
+            );
+            let masked_ret = masks.apply(&line, MaskScope::Returned);
+            assert!(
+                !masked_ret.contains(secret),
+                "Returned mask leaked `{secret}`: {masked_ret}"
+            );
+        }
+
+        // Unescaped `#` in password on multi-host URI, and `#` inside query values before secrets.
+        let masks2 = Masks::new();
+        let run_mask2 = masks2.for_run(Redaction::On);
+        let hash_uri = "mongodb://user_hash_881:raw#pass_canary_882@h1.example:27017,h2.example:27017/db?appName=a#b&authMechanismProperties=AWS_SESSION_TOKEN:aws_after_hash_canary_664";
+        mask_destination_components("sinks.mongo.destination", hash_uri, &run_mask2);
+        for secret in [
+            "user_hash_881",
+            "raw#pass_canary_882",
+            "pass_canary_882",
+            "aws_after_hash_canary_664",
+        ] {
+            let line = format!("err {secret}");
+            let masked = masks2.apply(&line, MaskScope::Kept);
+            assert!(
+                !masked.contains(secret),
+                "hash URI mask leaked `{secret}`: {masked}"
             );
         }
     }

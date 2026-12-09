@@ -139,6 +139,7 @@ use crate::sessions::{self, EngineWork, OpenPage, PageEvent, Sessions, intercept
 use crate::trace;
 use crate::url_pattern::UrlPattern;
 
+mod aria_snapshot;
 mod arrival;
 pub(crate) mod blocked;
 mod blocking_off;
@@ -380,6 +381,7 @@ pub fn contribution_with(
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
+    let contribution = aria_snapshot::with_aria_snapshot_handlers(contribution, &pages);
     let contribution =
         with_session_handlers(contribution, &pages.sessions, &pages.code_sources, &remote);
     let contribution = with_save_identity_handler(contribution, &pages.sessions);

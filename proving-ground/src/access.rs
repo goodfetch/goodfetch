@@ -424,7 +424,7 @@ fn reporting(script: &str) -> String {
 /// it is graded at.
 fn version_page() -> String {
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Version check</title></head>\n<body>\n<main>\n<h1>Version check</h1>\n<p>Report the Chrome major this browser claims and the version check's level for it, as of <time datetime=\"{as_of}\">{as_of}</time>.</p>\n</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Version check</title></head>\n<body>\n<main>\n<h1>Version check</h1>\n<p>Report the browser major this browser claims and the version check's level for it, as of <time datetime=\"{as_of}\">{as_of}</time>.</p>\n</main>\n</body>\n</html>\n",
         as_of = versions::AS_OF
     )
 }
@@ -504,30 +504,36 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
 }
 
 /// The version check's expected result now: its Record graded from the
-/// Chrome major the first request to its page claimed; `None` for another
-/// task, or before such a request.
+/// browser engine and major the first request to its page claimed; `None` for
+/// another task, an ungraded engine, or before such a request.
 pub(crate) fn expected_now(task: &str, observations: &Observations) -> Option<Expected> {
     if task != VERSION_TASK {
         return None;
     }
-    let major = claimed_majors(observations, task, VERSION)
+    let (engine, major) = claimed_browsers(observations, task, VERSION)
         .into_iter()
         .next()?;
+    let age = versions::age(engine, major)?;
     Some(Expected::records(vec![Record::from([
         ("id", VERSION_RECORD.to_owned()),
         ("major", major.to_string()),
-        ("level", versions::age(major).level.as_str().to_owned()),
+        ("level", age.level.as_str().to_owned()),
     ])]))
 }
 
-/// The Chrome major each request to `task`'s `page` claimed, in order.
-fn claimed_majors(observations: &Observations, task: &str, page: &str) -> Vec<u32> {
+/// The browser engine and major each request to `task`'s `page` claimed, in
+/// order.
+fn claimed_browsers(
+    observations: &Observations,
+    task: &str,
+    page: &str,
+) -> Vec<(oracle::BrowserEngine, u32)> {
     observations
         .requests_of(task)
         .iter()
         .filter(|seen| seen.target == page)
         .filter_map(|seen| seen.fingerprint.user_agent.as_deref())
-        .filter_map(versions::claimed_major)
+        .filter_map(versions::claimed_browser)
         .collect()
 }
 
@@ -593,7 +599,7 @@ pub(crate) fn judge(task: &str, answer: Answer, observations: &Observations) -> 
                 }
             }
         }
-        VERSION_TASK if claimed_majors(observations, task, VERSION).is_empty() => {
+        VERSION_TASK if claimed_browsers(observations, task, VERSION).is_empty() => {
             findings.push(Finding {
                 check: "version_not_claimed".to_owned(),
                 at: VERSION.to_owned(),
@@ -603,10 +609,10 @@ pub(crate) fn judge(task: &str, answer: Answer, observations: &Observations) -> 
         }
         _ => {}
     }
-    let build_age = answer
-        .access()
-        .and_then(oracle::AccessDimensions::chromium_major)
-        .map(versions::age);
+    let build_age = answer.access().and_then(|dimensions| {
+        let (engine, major) = dimensions.build();
+        versions::age(engine, major)
+    });
     AccessAnswer {
         answer: answer.refuted_by(findings),
         build_age,

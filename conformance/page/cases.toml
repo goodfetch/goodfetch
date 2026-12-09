@@ -1,4 +1,4 @@
-# The page suite's case list (spec #577, tickets #695, #696, #697, #698, #699, #700, #702, #703, #704, #706, #707, #708, #713, #715, #717, #719, #705, #710, #716, #711, #718, #859, #709, #1597 and #2373;
+# The page suite's case list (spec #577, tickets #695, #696, #697, #698, #699, #700, #702, #703, #704, #706, #707, #708, #713, #715, #717, #719, #705, #710, #716, #711, #712, #718, #859, #709, #1597 and #2373;
 # spec #580, tickets #783, #784, #785, #786, #787, #788, #789, #2402 and #796; spec #599, tickets #913 and #871; spec #563, ticket #652): a Collie program's pages, their locator actions
 # and their formats over the protocol, run by `goodfetch-conformance`'s
 # engine harness against an Attached engine of Collie's executable on the
@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "51"
+version = "52"
 
 [[capability]]
 name = "sessions.default"
@@ -88,6 +88,14 @@ covers = ["story:5-91", "story:8-63", "error:blocked", "operation:page.request",
 [[capability.case]]
 id = "the-access-policy-pages-open-no-second-session-and-write-no-domain-limit"
 covers = ["story:5-91", "operation:page.goto"]
+
+[[capability.case]]
+id = "a-challenge-that-cannot-pass-raises-challenge-unsolved-and-keeps-the-sessions-cookies"
+covers = ["story:5-92", "error:challenge_unsolved", "operation:page.goto"]
+
+[[capability.case]]
+id = "a-402-or-paywall-redirect-raises-blocked-with-payment-required-and-pays-nothing"
+covers = ["story:5-93", "error:blocked", "operation:page.goto", "operation:page.route", "operation:route.fulfill"]
 
 [[capability]]
 name = "sessions.proxy"
@@ -818,6 +826,10 @@ covers = ["story:6-24", "operation:locator.scroll_collect"]
 [[capability.case]]
 id = "a-main-world-function-skips-the-rows-it-answers-null-for-on-a-list-of-unknown-size"
 covers = ["story:6-24", "operation:locator.scroll_collect"]
+
+[[capability.case]]
+id = "a-scroll-collection-passes-its-one-json-argument-and-refuses-a-non-json-value"
+covers = ["story:6-23", "operation:locator.scroll_collect", "error:page_value_invalid"]
 
 [[capability.case]]
 id = "a-scroll-collection-past-its-timeout-names-what-it-kept-and-a-throw-fails-as-evaluate-fails"

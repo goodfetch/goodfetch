@@ -39,6 +39,8 @@ mysql_async.workspace = true
 # Object-store Sinks (S3, GCS, Azure Blob) in Files mode (ADR 0026).
 object_store = { workspace = true, features = ["aws", "gcp", "azure"] }
 rusqlite.workspace = true
+# SHA-256 digest verification for cached first-party Sink processes (ADR 0026).
+sha2.workspace = true
 # SFTP and FTP Files-mode Sinks (ADR 0026; issue 1159).
 russh.workspace = true
 russh-sftp.workspace = true
@@ -60,17 +62,23 @@ url.workspace = true
 webpki-roots.workspace = true
 goodfetch-workspace-hack.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW verification and fd-backed execution for cached Sink processes (ADR 0026; issue 1176).
+libc.workspace = true
+
 [dev-dependencies]
 flate2.workspace = true
+goodfetch-runtime.workspace = true
 goodfetch-simulation.workspace = true
 goodfetch-test-support.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true
 hyper-util.workspace = true
+# MongoDB container conformance IT reads back delivered documents (issue 1176).
+mongodb.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
 rstest.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 zstd.workspace = true

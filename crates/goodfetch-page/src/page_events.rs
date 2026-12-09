@@ -112,7 +112,8 @@ use goodfetch_protocol::page::events::{
     WebSocketFrame,
 };
 use goodfetch_protocol::page::{
-    BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseTruncatedDetails,
+    BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseRedirect,
+    ResponseTruncatedDetails,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -550,6 +551,9 @@ struct Tracked {
     /// Whether this request is a navigation on the page's main frame (not a
     /// subresource or subframe).
     is_main_frame_document: bool,
+    /// HTTP redirect hops that led to this request, copied onto its final
+    /// `PageResponse::redirect_chain` when its response arrives (ADR 0118).
+    redirect_hops: Vec<ResponseRedirect>,
     /// The session its events came on: an out-of-process frame's, where
     /// the browser holds its body; none for the page's own.
     session: Option<TargetSession>,
@@ -1977,7 +1981,8 @@ fn take_in_locked(
         FollowedEvent::RequestSent(sent) => return sent_request(shared, state, sent, session),
         FollowedEvent::ResponseReceived(received) => {
             let tracked = state.requests.get_mut(received.network_id())?;
-            let response = received.response().of(&tracked.request.request_id);
+            let mut response = received.response().of(&tracked.request.request_id);
+            response.redirect_chain.clone_from(&tracked.redirect_hops);
             tracked.from_the_network = received.response().came_from_the_network();
             tracked.response = Some(response);
             tracked.answered_at = Some(shared.clock.wall());
@@ -2123,6 +2128,68 @@ fn finished_request(
     job
 }
 
+/// Records the redirected prior hop's response and finished events, returning
+/// any queued response-observer job for that hop.
+fn finish_redirected_hop(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    sent: &RequestSent,
+    prior_id: &str,
+) -> Option<(Arc<Observing>, ObserveJob)> {
+    let emit_response = will_emit(state, PageEventName::Response);
+    let emit_finished = will_emit(state, PageEventName::RequestFinished);
+    let needs_exchange = emit_response.is_some()
+        || state.observing.is_some()
+        || !state.response_waiters.is_empty()
+        || !state.waiters.is_empty();
+    if !needs_exchange && emit_finished.is_none() {
+        return None;
+    }
+    let prior = state
+        .requests
+        .get(sent.network_id())
+        .expect("invariant: redirected request is tracked");
+    let (prior_request, prior_is_main_frame_document) =
+        (prior.request.clone(), prior.is_main_frame_document);
+    if !needs_exchange {
+        if let Some(permit) = emit_finished {
+            send_encoded(state, permit, &PAGE_REQUEST_FINISHED, &prior_request);
+        }
+        return None;
+    }
+    let redirect = sent
+        .redirect()
+        .expect("invariant: finish_redirected_hop called only for a redirect");
+    let exchange = PageExchange {
+        request: prior_request,
+        response: redirect.of(prior_id),
+    };
+    let job = observe_job(
+        state,
+        &exchange.request,
+        &exchange.response,
+        prior_is_main_frame_document,
+        redirect.came_from_the_network(),
+        None,
+        None,
+    );
+    answer_armed(
+        &mut state.response_waiters,
+        &exchange.request.url,
+        &exchange,
+        state.human_pause_depth > 0,
+    );
+    if let Some(permit) = emit_response {
+        send_encoded(state, permit, &PAGE_RESPONSE, &exchange);
+    }
+    if let Some(permit) = emit_finished {
+        send_encoded(state, permit, &PAGE_REQUEST_FINISHED, &exchange.request);
+    }
+    let (request, response) = (exchange.request, exchange.response);
+    answer_waiters(shared, state, request, response, None, None);
+    job
+}
+
 /// A request sent on `session`, the page's when none, or its next hop
 /// after a redirect: the hop before got the redirect as its response, and
 /// finished, which its finished waiters hear.
@@ -2133,6 +2200,7 @@ fn sent_request(
     session: Option<&TargetSession>,
 ) -> Option<(Arc<Observing>, ObserveJob)> {
     let mut chain = Vec::new();
+    let mut redirect_hops = Vec::new();
     let mut from = None;
     let mut job = None;
     if let Some(redirect) = sent.redirect()
@@ -2140,54 +2208,12 @@ fn sent_request(
     {
         chain.clone_from(&before.request.redirect_chain);
         chain.push(before.request.url.clone());
+        redirect_hops.clone_from(&before.redirect_hops);
+        redirect_hops.push(redirect.redirect_hop());
         let prior_id = before.request.request_id.clone();
         let prior_url = before.request.url.clone();
         from = Some(prior_id.clone());
-        let emit_response = will_emit(state, PageEventName::Response);
-        let emit_finished = will_emit(state, PageEventName::RequestFinished);
-        let needs_exchange = emit_response.is_some()
-            || state.observing.is_some()
-            || !state.response_waiters.is_empty()
-            || !state.waiters.is_empty();
-        if needs_exchange || emit_finished.is_some() {
-            let prior = state
-                .requests
-                .get(sent.network_id())
-                .expect("invariant: redirected request is tracked");
-            let (prior_request, prior_is_main_frame_document) =
-                (prior.request.clone(), prior.is_main_frame_document);
-            if needs_exchange {
-                let exchange = PageExchange {
-                    request: prior_request,
-                    response: redirect.of(&prior_id),
-                };
-                job = observe_job(
-                    state,
-                    &exchange.request,
-                    &exchange.response,
-                    prior_is_main_frame_document,
-                    redirect.came_from_the_network(),
-                    None,
-                    None,
-                );
-                answer_armed(
-                    &mut state.response_waiters,
-                    &exchange.request.url,
-                    &exchange,
-                    state.human_pause_depth > 0,
-                );
-                if let Some(permit) = emit_response {
-                    send_encoded(state, permit, &PAGE_RESPONSE, &exchange);
-                }
-                if let Some(permit) = emit_finished {
-                    send_encoded(state, permit, &PAGE_REQUEST_FINISHED, &exchange.request);
-                }
-                let (request, response) = (exchange.request, exchange.response);
-                answer_waiters(shared, state, request, response, None, None);
-            } else if let Some(permit) = emit_finished {
-                send_encoded(state, permit, &PAGE_REQUEST_FINISHED, &prior_request);
-            }
-        }
+        job = finish_redirected_hop(shared, state, &sent, &prior_id);
         state.redirected.keep(prior_id, prior_url);
     }
     let request = PageRequest {
@@ -2221,6 +2247,7 @@ fn sent_request(
         Tracked {
             request,
             is_main_frame_document,
+            redirect_hops,
             session: session.cloned(),
             response: None,
             answered_at: None,

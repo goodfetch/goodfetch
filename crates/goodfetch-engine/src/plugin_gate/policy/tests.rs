@@ -325,6 +325,8 @@ proptest! {
 #[case::read("page.read", Some(PluginAction::PageRead))]
 #[case::formats("page.formats", Some(PluginAction::PageRead))]
 #[case::body("page.body", Some(PluginAction::PageRead))]
+#[case::page_aria_snapshot("page.aria_snapshot", Some(PluginAction::PageRead))]
+#[case::locator_aria_snapshot("locator.aria_snapshot", Some(PluginAction::PageRead))]
 #[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]
 #[case::is_hidden("locator.is_hidden", Some(PluginAction::PageRead))]
 #[case::count("locator.count", Some(PluginAction::PageRead))]

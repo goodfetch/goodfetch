@@ -5,7 +5,8 @@
 //! failure sends again on the Standard Webhooks schedule, honouring the
 //! destination's `Retry-After`, until the attempts run out. A permanent
 //! failure fails the delivery at once. Each failure is logged at `warn`,
-//! with its name and never the party's text.
+//! with its name and never the party's text, and counted in the Run trace
+//! (`trace/notifications.jsonl`) when a [`RunTrace`] is attached.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_state::RunStateError;
+use goodfetch_engine::run_trace::{NotificationFailure, RunTrace};
 
 use crate::failure::Failure;
 use crate::ledger::{Claim, Entry, Ledger, Settled};
@@ -70,6 +72,7 @@ pub struct Driver {
     ledger: Ledger,
     rate_limit: Arc<RateLimit>,
     clock: Clock,
+    trace: Option<RunTrace>,
 }
 
 impl Driver {
@@ -80,6 +83,55 @@ impl Driver {
             ledger,
             rate_limit,
             clock,
+            trace: None,
+        }
+    }
+
+    /// Attaches `trace` so each failed delivery attempt is counted in the Run's
+    /// Notification failure log (`trace/notifications.jsonl`, ADRs 0027 and
+    /// 0129; issue 3892).
+    #[must_use]
+    pub fn with_trace(mut self, trace: RunTrace) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// Attaches `trace` when present so each failed delivery attempt is counted
+    /// in the Run's Notification failure log (`trace/notifications.jsonl`).
+    #[must_use]
+    pub fn with_trace_opt(mut self, trace: Option<RunTrace>) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    async fn record_failure(
+        &self,
+        channel: &str,
+        message: &Message,
+        attempt: u32,
+        failure: &Failure,
+    ) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let record = NotificationFailure {
+            channel: channel.to_owned(),
+            failure: failure.name().to_owned(),
+            event_id: message.event_id.as_str().to_owned(),
+            event: message.event.as_str().to_owned(),
+            attempt,
+            transient: failure.is_transient(),
+            occurred_at: self.clock.wall(),
+        };
+        if let Err(error) = trace.notification_failure(&record).await {
+            tracing::warn!(
+                %error,
+                channel,
+                event = message.event_id.as_str(),
+                attempt,
+                failure = failure.name(),
+                "a Notification delivery failure could not be written to the Run trace"
+            );
         }
     }
 
@@ -189,6 +241,7 @@ impl Driver {
                     let at = self.clock.point_in_time_after(delay);
                     let retry = Settled::RetryAt { attempt: next, at };
                     self.ledger.settle(event, name, retry).await?;
+                    self.record_failure(name, message, attempt, &failure).await;
                     if !wait_for_retries && !delay.is_zero() {
                         return Ok(Entry::Waiting { attempt: next, at });
                     }
@@ -196,6 +249,7 @@ impl Driver {
                 _ => {
                     let failed = Settled::Failed(failure.name());
                     self.ledger.settle(event, name, failed).await?;
+                    self.record_failure(name, message, attempt, &failure).await;
                     return Ok(Entry::Failed {
                         attempt,
                         failure: failure.name().to_owned(),

@@ -41,7 +41,7 @@ pub(crate) fn findings(requests: &[&Seen]) -> Vec<Finding> {
             .fingerprint
             .user_agent
             .as_deref()
-            .and_then(versions::claimed_major);
+            .and_then(versions::claimed_chrome_major);
         let hinted = request
             .fingerprint
             .client_hints

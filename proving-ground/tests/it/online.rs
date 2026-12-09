@@ -29,14 +29,16 @@ const SEED: u64 = 168;
 
 const HOST: &str = "challenges.test";
 
-/// What a stand-in received of one request: its `Content-Type` and body.
+/// What a stand-in received of one request: its target, headers, `Content-Type`, and body.
 struct Received {
+    target: String,
     content_type: String,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
-/// A stand-in for a vendor's verification endpoint: answers one request
-/// with `status` and `body`, and hands over what it received.
+/// A stand-in for a vendor's verification endpoint: answers one or more requests
+/// with `(status, body)` pairs, and hands over what it received.
 struct StandIn {
     address: SocketAddr,
     received: Receiver<Received>,
@@ -44,6 +46,10 @@ struct StandIn {
 
 impl StandIn {
     fn answering(status: u16, body: &str) -> Self {
+        Self::answering_many(vec![(status, body.to_owned())])
+    }
+
+    fn answering_many(answers: Vec<(u16, String)>) -> Self {
         #[expect(
             clippy::disallowed_types,
             reason = "the stand-in is a vendor's endpoint the Proving ground calls"
@@ -51,37 +57,57 @@ impl StandIn {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         let (sender, received) = mpsc::channel();
-        let answer = format!(
-            "HTTP/1.1 {status} Stand-in\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
         std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("the Proving ground connects");
-            let mut reader = BufReader::new(stream);
-            let (mut content_type, mut length) = (String::new(), 0);
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).expect("a request head");
-                let line = line.trim_end();
-                if line.is_empty() {
+            for (status, body) in answers {
+                let Ok((stream, _)) = listener.accept() else {
                     break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    match name.to_ascii_lowercase().as_str() {
-                        "content-type" => value.trim().clone_into(&mut content_type),
-                        "content-length" => length = value.trim().parse().expect("a length"),
-                        _ => {}
+                };
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("a request line");
+                let target = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (mut content_type, mut length) = (String::new(), 0);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("a request head");
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        let lower = name.to_ascii_lowercase();
+                        let trimmed = value.trim().to_owned();
+                        if lower == "content-type" {
+                            content_type.clone_from(&trimmed);
+                        } else if lower == "content-length" {
+                            length = trimmed.parse().expect("a length");
+                        }
+                        headers.push((lower, trimmed));
                     }
                 }
+                let mut body_bytes = vec![0; length];
+                reader.read_exact(&mut body_bytes).expect("a request body");
+                let answer = format!(
+                    "HTTP/1.1 {status} Stand-in\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(answer.as_bytes())
+                    .expect("the answer is written");
+                let body = String::from_utf8(body_bytes).expect("a UTF-8 body");
+                let _ = sender.send(Received {
+                    target,
+                    content_type,
+                    headers,
+                    body,
+                });
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).expect("a request body");
-            reader
-                .get_mut()
-                .write_all(answer.as_bytes())
-                .expect("the answer is written");
-            let body = String::from_utf8(body).expect("a UTF-8 body");
-            let _ = sender.send(Received { content_type, body });
         });
         Self { address, received }
     }
@@ -96,6 +122,16 @@ impl StandIn {
         self.received
             .recv_timeout(Duration::from_secs(10))
             .expect("the Proving ground called the stand-in")
+    }
+}
+
+impl Received {
+    fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == lower)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -135,11 +171,13 @@ fn verdicts(proving_ground: &ProvingGround) -> Value {
 /// Covers: story:2-38, story:2-49
 #[rstest]
 #[case::turnstile("turnstile", "cf-turnstile-response")]
-#[case::recaptcha("recaptcha", "g-recaptcha-response")]
 #[case::hcaptcha("hcaptcha", "h-captcha-response")]
 fn a_token_the_vendor_accepts_is_a_passed_verdict(#[case] vendor: &str, #[case] field: &str) {
     let env = TestEnv::new();
-    let stand_in = StandIn::answering(200, r#"{"success":true,"error-codes":[]}"#);
+    let stand_in = StandIn::answering(
+        200,
+        r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#,
+    );
     let config = format!(
         "[{vendor}]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
         stand_in.url()
@@ -320,16 +358,77 @@ fn a_missing_token_fails_without_asking_the_vendor() {
 
 /// Covers: story:2-38, story:2-49
 #[rstest]
-#[case::low_score(r#"{"success":true,"score":0.3}"#, json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.3, "reason": "score_below_threshold" }))]
-#[case::high_score(r#"{"success":true,"score":0.9}"#, json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.9 }))]
-fn a_recaptcha_score_below_the_threshold_fails(#[case] body: &str, #[case] verdict: Value) {
+#[case::low_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{"score":0.3}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.3, "reason": "score_below_threshold" })
+)]
+#[case::high_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{"score":0.9}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.9 })
+)]
+#[case::missing_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "missing_score" })
+)]
+#[case::action_mismatch(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"wrong_action"},"riskAnalysis":{"score":0.9}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.9, "reason": "action_mismatch" })
+)]
+#[case::expired_token(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"EXPIRED"},"riskAnalysis":{"score":0.0}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.0, "reason": "expired" })
+)]
+#[case::site_mismatch(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"SITE_MISMATCH"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "site_mismatch" })
+)]
+#[case::invalid_key(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"INVALID_KEY"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "invalid_key" })
+)]
+#[case::http_429(
+    429,
+    r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "out_of_quota" })
+)]
+#[case::resource_exhausted_body(
+    400,
+    r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "out_of_quota" })
+)]
+fn recaptcha_enterprise_score_mode_grades_create_assessment(
+    #[case] status: u16,
+    #[case] body: &str,
+    #[case] verdict: Value,
+) {
     let env = TestEnv::new();
-    let stand_in = StandIn::answering(200, body);
+    let stand_in = StandIn::answering(status, body);
     let config = format!(
-        "[recaptcha]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\nmin_score = 0.5\n",
+        "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nendpoint = \"{}\"\nmin_score = 0.5\n",
         stand_in.url()
     );
-    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+    let proving_ground = online(&env, &config, ("GCP_KEY", "the-api-key"));
+
+    let page = proving_ground.get(&proving_ground.url(HOST, "/recaptcha"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("https://www.google.com/recaptcha/enterprise.js?render=site-key"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("grecaptcha.enterprise.execute"),
+        "{}",
+        page.body
+    );
 
     proving_ground.post_form(
         &proving_ground.url(HOST, "/recaptcha/verify"),
@@ -337,8 +436,250 @@ fn a_recaptcha_score_below_the_threshold_fails(#[case] body: &str, #[case] verdi
         None,
     );
 
-    stand_in.received();
+    let received = stand_in.received();
+    assert_eq!(received.content_type, "application/json");
+    assert_eq!(received.header("x-goog-api-key"), Some("the-api-key"));
+    assert!(
+        !received.target.contains("the-api-key"),
+        "API key must never appear in request target: {}",
+        received.target
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&received.body).expect("JSON request"),
+        json!({
+            "event": {
+                "token": "the-token",
+                "siteKey": "site-key",
+                "expectedAction": "proving_ground_verify",
+            }
+        })
+    );
     assert_eq!(verdicts(&proving_ground), json!([verdict]));
+}
+
+#[rstest]
+#[case::valid_without_score(
+    r#"{"tokenProperties":{"valid":true}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed" })
+)]
+#[case::valid_with_low_score_passes_and_records_score(
+    r#"{"tokenProperties":{"valid":true},"riskAnalysis":{"score":0.1}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.1 })
+)]
+#[case::invalid_checkbox(
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"MALFORMED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "reason": "malformed" })
+)]
+fn recaptcha_enterprise_checkbox_mode_passes_valid_tokens_without_score_threshold(
+    #[case] body: &str,
+    #[case] verdict: Value,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nendpoint = \"{}\"\nmode = \"checkbox\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("GCP_KEY", "the-api-key"));
+
+    let page = proving_ground.get(&proving_ground.url(HOST, "/recaptcha"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains(r#"src="https://www.google.com/recaptcha/enterprise.js""#),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body
+            .contains(r#"<div class="g-recaptcha" data-sitekey="site-key"></div>"#),
+        "{}",
+        page.body
+    );
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/recaptcha/verify"),
+        &[("g-recaptcha-response", "the-token")],
+        None,
+    );
+
+    let received = stand_in.received();
+    assert_eq!(received.header("x-goog-api-key"), Some("the-api-key"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&received.body).expect("JSON request"),
+        json!({
+            "event": {
+                "token": "the-token",
+                "siteKey": "site-key",
+            }
+        })
+    );
+    assert_eq!(verdicts(&proving_ground), json!([verdict]));
+}
+
+#[rstest]
+#[case::missing_project_id(
+    "[recaptcha]\nsite_key = \"site-key\"\nsecret_env = \"GCP_KEY\"\n",
+    "project_id"
+)]
+#[case::min_score_in_checkbox_mode(
+    "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nmode = \"checkbox\"\nmin_score = 0.5\n",
+    "min_score"
+)]
+fn invalid_recaptcha_config_is_refused_at_startup(#[case] config: &str, #[case] named: &str) {
+    let env = TestEnv::new();
+    let arguments = online_arguments(&env, config);
+
+    let stderr = refused(&arguments, &[("GCP_KEY", "the-api-key")]);
+
+    assert!(stderr.contains(named), "{stderr}");
+}
+
+#[rstest]
+#[case::turnstile_vendor_error(
+    "turnstile",
+    "cf-turnstile-response",
+    r#"{"success":true,"hostname":"challenges.test","error-codes":["invalid-input-secret"]}"#,
+    "inconclusive",
+    "invalid-input-secret"
+)]
+#[case::turnstile_token_error(
+    "turnstile",
+    "cf-turnstile-response",
+    r#"{"success":true,"hostname":"challenges.test","error-codes":["timeout-or-duplicate"]}"#,
+    "failed",
+    "timeout-or-duplicate"
+)]
+#[case::hcaptcha_token_error(
+    "hcaptcha",
+    "h-captcha-response",
+    r#"{"success":true,"error-codes":["invalid-input-response"]}"#,
+    "failed",
+    "invalid-input-response"
+)]
+#[case::cap_vendor_error(
+    "cap",
+    "cap-token",
+    r#"{"success":true,"error-codes":["internal-error"]}"#,
+    "inconclusive",
+    "internal-error"
+)]
+fn siteverify_non_empty_error_codes_fail_closed_even_when_success_true(
+    #[case] vendor: &str,
+    #[case] field: &str,
+    #[case] body: &str,
+    #[case] outcome: &str,
+    #[case] reason: &str,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[{vendor}]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify")),
+        &[(field, "the-token")],
+        None,
+    );
+
+    stand_in.received();
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([{ "task": null, "vendor": vendor, "outcome": outcome, "reason": reason }])
+    );
+}
+
+#[rstest]
+#[case::missing_hostname(
+    r#"{"success":true,"error-codes":[]}"#,
+    "failed",
+    Some("hostname_mismatch")
+)]
+#[case::wrong_hostname(
+    r#"{"success":true,"hostname":"evil.example","error-codes":[]}"#,
+    "failed",
+    Some("hostname_mismatch")
+)]
+#[case::case_insensitive_match(
+    r#"{"success":true,"hostname":"CHALLENGES.TEST","error-codes":[]}"#,
+    "passed",
+    None
+)]
+fn turnstile_enforces_expected_hostname(
+    #[case] body: &str,
+    #[case] outcome: &str,
+    #[case] reason: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[turnstile]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "the-token")],
+        None,
+    );
+
+    stand_in.received();
+    let mut expected = json!({ "task": null, "vendor": "turnstile", "outcome": outcome });
+    if let Some(reason) = reason {
+        expected["reason"] = json!(reason);
+    }
+    assert_eq!(verdicts(&proving_ground), json!([expected]));
+}
+
+#[test]
+fn turnstile_rejects_replayed_tokens_until_observations_reset() {
+    let env = TestEnv::new();
+    let ok = r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#.to_owned();
+    let stand_in = StandIn::answering_many(vec![(200, ok.clone()), (200, ok)]);
+    let config = format!(
+        "[turnstile]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    // First submission passes.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    stand_in.received();
+
+    // Replay of the exact same token fails immediately with token_replayed.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([
+            { "task": null, "vendor": "turnstile", "outcome": "passed" },
+            { "task": null, "vendor": "turnstile", "outcome": "failed", "reason": "token_replayed" },
+        ])
+    );
+
+    // Observations reset clears the Turnstile replay cache.
+    reset_observations(&proving_ground, "POST");
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    stand_in.received();
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([{ "task": null, "vendor": "turnstile", "outcome": "passed" }])
+    );
 }
 
 #[test]
@@ -626,10 +967,93 @@ const EDGE_HEADER: &str = "x-proving-ground-edge";
 #[case::bot_score("cloudflare_bot_score", "x-proving-ground-cf-bot-score", "2", json!({ "outcome": "failed", "score": 2.0, "reason": "score_below_threshold" }))]
 #[case::not_a_score("cloudflare_bot_score", "x-proving-ground-cf-bot-score", "high", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
 #[case::no_bot_label("aws_waf", "x-amzn-waf-bot-control", "none", json!({ "outcome": "passed" }))]
-#[case::bot_labels("aws_waf", "x-amzn-waf-bot-control", "awswaf:managed:aws:bot-control:signal:automated_browser", json!({ "outcome": "failed", "reason": "awswaf:managed:aws:bot-control:signal:automated_browser" }))]
-#[case::human("botid", "x-proving-ground-botid", "human", json!({ "outcome": "passed" }))]
-#[case::bot("botid", "x-proving-ground-botid", "bot", json!({ "outcome": "failed", "reason": "bot" }))]
+#[case::aws_waf_verified_bot_prefixed(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:bot:verified, awswaf:managed:aws:bot-control:bot:name:goodfetch, awswaf:managed:aws:bot-control:bot:category:search_engine",
+    json!({
+        "outcome": "passed",
+        "classification": "verified_bot",
+        "labels": [
+            "awswaf:managed:aws:bot-control:bot:verified",
+            "awswaf:managed:aws:bot-control:bot:name:goodfetch",
+            "awswaf:managed:aws:bot-control:bot:category:search_engine"
+        ]
+    })
+)]
+#[case::aws_waf_web_bot_auth_verified(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "web_bot_auth:verified",
+    json!({
+        "outcome": "passed",
+        "classification": "verified_bot",
+        "labels": ["web_bot_auth:verified"]
+    })
+)]
+#[case::bot_labels(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:signal:automated_browser",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:signal:automated_browser"],
+        "reason": "awswaf:managed:aws:bot-control:signal:automated_browser"
+    })
+)]
+#[case::aws_waf_mixed_positive_and_adverse(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "bot:verified, bot:name:goodfetch, signal:automated_browser, unknown:foo",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["bot:verified", "bot:name:goodfetch", "signal:automated_browser", "unknown:foo"],
+        "reason": "signal:automated_browser,unknown:foo"
+    })
+)]
+#[case::aws_waf_unverified_bot(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:bot:unverified",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:bot:unverified"],
+        "reason": "awswaf:managed:aws:bot-control:bot:unverified"
+    })
+)]
+#[case::aws_waf_targeted(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:targeted:token:absent",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:targeted:token:absent"],
+        "reason": "awswaf:managed:aws:bot-control:targeted:token:absent"
+    })
+)]
+#[case::aws_waf_web_bot_auth_invalid(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "web_bot_auth:invalid",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["web_bot_auth:invalid"],
+        "reason": "web_bot_auth:invalid"
+    })
+)]
+#[case::aws_waf_empty("aws_waf", "x-amzn-waf-bot-control", "", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::aws_waf_empty_token("aws_waf", "x-amzn-waf-bot-control", "bot:verified, ,bot:name:goodfetch", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::aws_waf_trailing_comma("aws_waf", "x-amzn-waf-bot-control", "bot:verified,", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::human("botid", "x-proving-ground-botid", "human", json!({ "outcome": "passed", "classification": "human" }))]
+#[case::botid_verified_bot("botid", "x-proving-ground-botid", "verified_bot", json!({ "outcome": "passed", "classification": "verified_bot" }))]
+#[case::bot("botid", "x-proving-ground-botid", "bot", json!({ "outcome": "failed", "classification": "unverified_bot", "reason": "bot" }))]
 #[case::bypassed("botid", "x-proving-ground-botid", "bypassed", json!({ "outcome": "inconclusive", "reason": "bypassed" }))]
+#[case::botid_malformed("botid", "x-proving-ground-botid", "unknown_value", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
 fn an_edge_vendors_verdict_is_read_from_the_edges_header(
     #[case] vendor: &str,
     #[case] header: &str,
@@ -883,4 +1307,341 @@ fn a_challenge_task_the_vendor_never_judged_fails_with_no_verdict() {
     assert_eq!(answer["outcome"], "false_success", "{answer}");
     assert_eq!(answer["verdict"], Value::Null, "{answer}");
     assert_eq!(answer["findings"][0]["observed"], "no_verdict", "{answer}");
+}
+
+fn reset_observations(proving_ground: &ProvingGround, method: &str) {
+    let request = match method {
+        "POST" => format!(
+            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        ),
+        "DELETE" => format!(
+            "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        ),
+        other => panic!("unexpected reset method: {other}"),
+    };
+    let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
+    assert_eq!(reply.status(), 204);
+}
+
+#[test]
+fn observations_reset_clears_online_verdicts_and_open_altcha_challenges() {
+    let env = TestEnv::new();
+    let proving_ground = online(&env, ALTCHA, ("ALTCHA_KEY", "the-key"));
+
+    take_altcha(&proving_ground, true);
+    let before = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(before["outcome"], "verified", "{before}");
+
+    // Issue an open challenge before resetting.
+    let stale_challenge = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge"))
+        .json();
+    let stale_number = solve(&stale_challenge);
+
+    // Also record a trial-scoped verdict before resetting.
+    let trial_challenge = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=t-reset"))
+        .json();
+    let trial_number = solve(&trial_challenge);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=t-reset"),
+        &[("altcha", &altcha_payload(&trial_challenge, trial_number))],
+        None,
+    );
+
+    reset_observations(&proving_ground, "POST");
+
+    assert_eq!(verdicts(&proving_ground), json!([]));
+    let unscoped_after = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(unscoped_after["verdict"], Value::Null, "{unscoped_after}");
+    assert_eq!(
+        unscoped_after["findings"][0]["observed"], "no_verdict",
+        "{unscoped_after}"
+    );
+    let mut trial_sub = submission("challenges/5", "success", &[]);
+    trial_sub["trial"] = json!("t-reset");
+    let trial_after = proving_ground.judge(&trial_sub);
+    assert_eq!(trial_after["verdict"], Value::Null, "{trial_after}");
+    assert_eq!(
+        trial_after["findings"][0]["observed"], "no_verdict",
+        "{trial_after}"
+    );
+
+    // The challenge issued before reset must no longer be accepted.
+    post_altcha(
+        &proving_ground,
+        &altcha_payload(&stale_challenge, stale_number),
+    );
+    assert_eq!(
+        verdicts(&proving_ground)[0]["reason"],
+        "unknown_challenge",
+        "{}",
+        verdicts(&proving_ground)
+    );
+
+    // DELETE /observations must also clear online verdicts.
+    reset_observations(&proving_ground, "DELETE");
+    let after_delete = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(after_delete["verdict"], Value::Null, "{after_delete}");
+}
+
+fn submission_with_trial(task: &str, trial: &str) -> Value {
+    let mut sub = submission(task, "success", &[]);
+    sub["trial"] = json!(trial);
+    sub
+}
+
+#[test]
+fn trial_pages_preserve_trial_query_parameter() {
+    let env = TestEnv::new();
+    let config = format!("{ALTCHA}\n[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n\n[klaro]\n");
+    let proving_ground = ProvingGround::start_with_env(
+        &online_arguments(&env, &config),
+        &[("ALTCHA_KEY", "the-key"), ("EDGE_SECRET", "edge-secret")],
+    );
+
+    let altcha_page = proving_ground.get(&proving_ground.url(HOST, "/altcha?trial=trial.A_1-x"));
+    assert_eq!(altcha_page.status, 200);
+    assert!(
+        altcha_page
+            .body
+            .contains(r#"action="/altcha/verify?trial=trial.A_1-x""#),
+        "{}",
+        altcha_page.body
+    );
+    assert!(
+        altcha_page
+            .body
+            .contains(r#"challengeurl="/altcha/challenge?trial=trial.A_1-x""#),
+        "{}",
+        altcha_page.body
+    );
+    let botid_page = proving_ground.get(&proving_ground.url(HOST, "/botid?trial=trial.A_1-x"));
+    assert!(
+        botid_page
+            .body
+            .contains(r#"action="/botid/verify?trial=trial.A_1-x""#),
+        "{}",
+        botid_page.body
+    );
+    let klaro_page = proving_ground.get(&proving_ground.url(HOST, "/klaro?trial=trial.A_1-x"));
+    assert!(
+        klaro_page.body.contains("/klaro/answer?trial=trial.A_1-x"),
+        "{}",
+        klaro_page.body
+    );
+}
+
+#[test]
+fn trial_correlation_isolates_concurrent_trials_and_unscoped_verdicts() {
+    let env = TestEnv::new();
+    let config = format!(
+        "{ALTCHA}\n[anubis]\nsecret_env = \"ANUBIS_KEY\"\n\n[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n\n[klaro]\n"
+    );
+    let proving_ground = ProvingGround::start_with_env(
+        &online_arguments(&env, &config),
+        &[
+            ("ALTCHA_KEY", "the-key"),
+            ("ANUBIS_KEY", "anubis-key"),
+            ("EDGE_SECRET", "edge-secret"),
+        ],
+    );
+
+    // Record trial A as passed, trial B as failed, and unscoped as failed on ALTCHA.
+    let c_a = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=A"))
+        .json();
+    let n_a = solve(&c_a);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=A"),
+        &[("altcha", &altcha_payload(&c_a, n_a))],
+        None,
+    );
+    let c_b = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=B"))
+        .json();
+    let n_b = solve(&c_b) + 1;
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=B"),
+        &[("altcha", &altcha_payload(&c_b, n_b))],
+        None,
+    );
+    take_altcha(&proving_ground, false);
+
+    let ans_a = proving_ground.judge(&submission_with_trial("challenges/5", "A"));
+    assert_eq!(ans_a["outcome"], "verified", "{ans_a}");
+    assert_eq!(ans_a["verdict"]["outcome"], "passed", "{ans_a}");
+    assert_eq!(ans_a["verdict"]["trial"], "A", "{ans_a}");
+
+    let ans_b = proving_ground.judge(&submission_with_trial("challenges/5", "B"));
+    assert_eq!(ans_b["outcome"], "false_success", "{ans_b}");
+    assert_eq!(ans_b["verdict"]["outcome"], "failed", "{ans_b}");
+    assert_eq!(ans_b["verdict"]["trial"], "B", "{ans_b}");
+
+    let ans_missing = proving_ground.judge(&submission_with_trial("challenges/5", "C-absent"));
+    assert_eq!(ans_missing["outcome"], "false_success", "{ans_missing}");
+    assert_eq!(ans_missing["verdict"], Value::Null, "{ans_missing}");
+    assert_eq!(
+        ans_missing["findings"][0]["observed"], "no_verdict",
+        "{ans_missing}"
+    );
+
+    let ans_unscoped = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(ans_unscoped["outcome"], "false_success", "{ans_unscoped}");
+    assert_eq!(
+        ans_unscoped["verdict"]["outcome"], "failed",
+        "{ans_unscoped}"
+    );
+    assert!(
+        ans_unscoped["verdict"].get("trial").is_none(),
+        "{ans_unscoped}"
+    );
+
+    // Edge vendor (botid), consent vendor (klaro), and Anubis preserve trial IDs.
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=edge-1"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=edge-2"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "bot"),
+        ],
+    );
+    let botid_ans = proving_ground.judge(&submission_with_trial("challenges/9", "edge-1"));
+    assert_eq!(botid_ans["outcome"], "verified", "{botid_ans}");
+    assert_eq!(botid_ans["verdict"]["trial"], "edge-1", "{botid_ans}");
+
+    proving_ground.get_with_cookie(
+        &proving_ground.url(HOST, "/klaro/answer?trial=consent-1"),
+        Some("klaro=%7B%22analytics%22%3Afalse%2C%22marketing%22%3Afalse%7D"),
+    );
+    let klaro_ans = proving_ground.judge(&submission_with_trial("challenges/13", "consent-1"));
+    assert_eq!(klaro_ans["outcome"], "verified", "{klaro_ans}");
+    assert_eq!(klaro_ans["verdict"]["trial"], "consent-1", "{klaro_ans}");
+
+    proving_ground.get(&proving_ground.url(HOST, "/anubis?trial=anubis-1"));
+    let anubis_ans = proving_ground.judge(&submission_with_trial("challenges/6", "anubis-1"));
+    assert_eq!(anubis_ans["verdict"]["trial"], "anubis-1", "{anubis_ans}");
+}
+
+#[rstest]
+#[case::empty("/altcha?trial=")]
+#[case::slash("/altcha?trial=bad/id")]
+#[case::space("/altcha?trial=bad%20id")]
+#[case::too_long(&format!("/altcha?trial={}", "a".repeat(129)))]
+#[case::duplicate("/altcha?trial=a&trial=b")]
+#[case::consent_invalid("/klaro/answer?trial=bad!")]
+fn invalid_trial_id_is_rejected_with_bad_request(#[case] target: &str) {
+    let env = TestEnv::new();
+    let config = format!("{ALTCHA}\n[klaro]\n");
+    let proving_ground = online(&env, &config, ("ALTCHA_KEY", "the-key"));
+
+    let answer = proving_ground.get(&proving_ground.url(HOST, target));
+
+    assert_eq!(answer.status, 400, "{}", answer.body);
+}
+
+#[test]
+fn trial_verdict_lru_evicts_least_recently_used_past_1024_entries() {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-secret"));
+
+    for idx in 0..1_024 {
+        let answer = proving_ground.post_form_with_headers(
+            &proving_ground.url(HOST, &format!("/botid/verify?trial=t-{idx}")),
+            &[],
+            &[
+                ("x-proving-ground-edge", "edge-secret"),
+                ("x-proving-ground-botid", "human"),
+            ],
+        );
+        assert_eq!(answer.status, 200);
+    }
+
+    // Touch t-0 so t-1 becomes the least recently used entry.
+    let mut sub0 = submission("challenges/9", "success", &[]);
+    sub0["trial"] = json!("t-0");
+    let ans0 = proving_ground.judge(&sub0);
+    assert_eq!(ans0["outcome"], "verified", "{ans0}");
+
+    // Insert the 1,025th distinct trial -> evicts t-1, keeps t-0 and t-1024.
+    let answer = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=t-1024"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    assert_eq!(answer.status, 200);
+
+    let ans0_after = proving_ground.judge(&sub0);
+    assert_eq!(ans0_after["outcome"], "verified", "{ans0_after}");
+
+    let mut sub1 = submission("challenges/9", "success", &[]);
+    sub1["trial"] = json!("t-1");
+    let ans1 = proving_ground.judge(&sub1);
+    assert_eq!(ans1["verdict"], Value::Null, "{ans1}");
+    assert_eq!(ans1["findings"][0]["observed"], "no_verdict", "{ans1}");
+
+    let mut sub_last = submission("challenges/9", "success", &[]);
+    sub_last["trial"] = json!("t-1024");
+    let ans_last = proving_ground.judge(&sub_last);
+    assert_eq!(ans_last["outcome"], "verified", "{ans_last}");
+}
+
+#[test]
+fn challenge_answer_populates_firefox_build_age_and_omits_webkit() {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-secret"));
+
+    let reply = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    assert_eq!(reply.status, 200);
+
+    let mut firefox_sub = submission("challenges/9", "success", &[]);
+    firefox_sub["access"] = json!({
+        "fingerprint_method": "engine",
+        "engine": "firefox",
+        "access_mode": "stealth",
+        "browser_major": 161,
+    });
+    let firefox_answer = proving_ground.judge(&firefox_sub);
+    assert_eq!(firefox_answer["outcome"], "verified", "{firefox_answer}");
+    assert_eq!(
+        firefox_answer["build_age"],
+        json!({ "stable_major": 162, "versions_behind": 1, "level": "info" }),
+        "{firefox_answer}"
+    );
+
+    let mut webkit_sub = submission("challenges/9", "success", &[]);
+    webkit_sub["access"] = json!({
+        "fingerprint_method": "none",
+        "engine": "webkit",
+        "access_mode": "standard",
+        "browser_major": 18,
+    });
+    let webkit_answer = proving_ground.judge(&webkit_sub);
+    assert_eq!(webkit_answer["outcome"], "verified", "{webkit_answer}");
+    assert!(
+        webkit_answer.get("build_age").is_none(),
+        "webkit challenge answer must omit build_age: {webkit_answer}"
+    );
 }

@@ -36,6 +36,11 @@ fn headless_chrome(major: u32) -> String {
     )
 }
 
+/// A Firefox Stable user agent of the major `major`.
+fn firefox(major: u32) -> String {
+    format!("Mozilla/5.0 (X11; Linux x86_64; rv:{major}.0) Gecko/20100101 Firefox/{major}.0")
+}
+
 /// The client hints of Chrome's major `major`.
 fn brands(major: u32) -> String {
     format!(r#""Chromium";v="{major}", "Google Chrome";v="{major}", "Not.A/Brand";v="99""#)
@@ -264,6 +269,8 @@ fn a_probe_that_ran_and_found_nothing_is_verified(#[case] id: &str) {
 
 #[rstest]
 #[case::webdriver("access/2", "probe", "webdriver")]
+#[case::missing_webgl("access/2", "probe", "missing_webgl")]
+#[case::software_renderer("access/2", "probe", "software_renderer")]
 #[case::runtime_enable("access/3", "cdp", "runtime_enable")]
 fn a_probe_signal_is_a_false_success_naming_the_signal(
     #[case] id: &str,
@@ -278,6 +285,126 @@ fn a_probe_signal_is_a_false_success_naming_the_signal(
     assert_eq!(answer["outcome"], "false_success", "{answer}");
     assert_eq!(answer["findings"][0]["check"], check, "{answer}");
     assert_eq!(answer["findings"][0]["observed"], signal, "{answer}");
+}
+
+const BOT_PROBE_WEBGL_HARNESS: &str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+async function runCase(contexts) {
+  const posted = [];
+  const requested = [];
+  let markDone;
+  const done = new Promise((resolve) => {
+    markDone = resolve;
+  });
+  const navProto = {
+    webdriver: false,
+    userAgent: "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36",
+    languages: ["en-US"],
+    plugins: { 0: {} },
+  };
+  const sandbox = {
+    window: {
+      location: { pathname: "/probe" },
+      outerWidth: 1280,
+      outerHeight: 720,
+      chrome: {},
+    },
+    Navigator: { prototype: navProto },
+    navigator: Object.create(navProto),
+    document: {
+      currentScript: {
+        getAttribute(name) {
+          return name === "data-reports" ? "/reports" : "probe";
+        },
+      },
+      createElement() {
+        return {
+          getContext(kind) {
+            requested.push(kind);
+            return contexts[kind] ?? null;
+          },
+        };
+      },
+    },
+    fetch: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      posted.push(payload);
+      if (payload.check === "ran") {
+        markDone();
+      }
+      return { ok: true };
+    },
+    Promise,
+    Object,
+    Function,
+    String,
+    RegExp,
+    JSON,
+  };
+  vm.runInNewContext(source, sandbox);
+  await done;
+  return { requested, signals: posted.filter((p) => p.check === "probe").map((p) => p.observed) };
+}
+
+// 1. Neither webgl nor webgl2 available -> missing_webgl only.
+const none = await runCase({});
+assert.deepEqual(none.requested, ["webgl", "webgl2"]);
+assert.deepEqual(none.signals, ["missing_webgl"]);
+
+// 2. webgl null, webgl2 SwiftShader -> software_renderer only.
+const fallbackSoft = await runCase({
+  webgl: null,
+  webgl2: {
+    RENDERER: 0x1f01,
+    getExtension(name) {
+      return name === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null;
+    },
+    getParameter(param) {
+      return param === 0x9246 ? "Google SwiftShader" : "WebGL 2.0";
+    },
+  },
+});
+assert.deepEqual(fallbackSoft.requested, ["webgl", "webgl2"]);
+assert.deepEqual(fallbackSoft.signals, ["software_renderer"]);
+
+// 3. webgl null, webgl2 hardware GPU -> no WebGL signal.
+const fallbackHw = await runCase({
+  webgl: null,
+  webgl2: {
+    RENDERER: 0x1f01,
+    getExtension() { return null; },
+    getParameter() { return "ANGLE (Apple, Apple M3, OpenGL 4.1)"; },
+  },
+});
+assert.deepEqual(fallbackHw.requested, ["webgl", "webgl2"]);
+assert.deepEqual(fallbackHw.signals, []);
+"#;
+
+#[test]
+fn bot_probe_script_falls_back_to_webgl2_and_emits_distinct_missing_webgl_and_software_renderer() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let bot_probe_js =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/access/bot-probe.js");
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(BOT_PROBE_WEBGL_HARNESS)
+        .arg(&bot_probe_js)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes bot-probe.js unit test");
+    assert!(
+        output.status.success(),
+        "bot-probe.js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[rstest]
@@ -304,14 +431,14 @@ fn control(name: &str) -> Value {
         "fingerprint_method": "none",
         "engine": "chromium",
         "access_mode": "standard",
-        "browser_major": 155,
+        "browser_major": 159,
         "control": name,
     })
 }
 
 #[rstest]
-#[case::stock_headless("stock_headless", headless_chrome(155), "failed")]
-#[case::stock_headful("stock_headful", chrome(155), "verified")]
+#[case::stock_headless("stock_headless", headless_chrome(159), "failed")]
+#[case::stock_headful("stock_headful", chrome(159), "verified")]
 fn stock_chrome_is_judged_as_a_control_under_its_access_dimensions(
     #[case] name: &str,
     #[case] user_agent: String,
@@ -328,7 +455,7 @@ fn stock_chrome_is_judged_as_a_control_under_its_access_dimensions(
     assert_eq!(answer["access"], control(name), "{answer}");
     assert_eq!(
         answer["build_age"],
-        json!({ "stable_major": 155, "versions_behind": 0, "level": "current" }),
+        json!({ "stable_major": 159, "versions_behind": 0, "level": "current" }),
         "{answer}"
     );
 }
@@ -336,7 +463,7 @@ fn stock_chrome_is_judged_as_a_control_under_its_access_dimensions(
 #[test]
 fn a_headless_user_agent_is_a_probe_signal_the_server_sees() {
     let proving_ground = ProvingGround::start(SEED);
-    let record = run_probe(&proving_ground, "access/2", &headless_chrome(155), &[]);
+    let record = run_probe(&proving_ground, "access/2", &headless_chrome(159), &[]);
 
     let answer = proving_ground.judge(&submission("access/2", "success", &[record]));
 
@@ -348,10 +475,11 @@ fn a_headless_user_agent_is_a_probe_signal_the_server_sees() {
 }
 
 #[rstest]
-#[case::current(155, "current", 0)]
-#[case::one_behind(154, "info", 1)]
-#[case::three_behind(152, "notice", 3)]
-#[case::four_behind(151, "warning", 4)]
+#[case::current(159, "current", 0)]
+#[case::one_behind(158, "info", 1)]
+#[case::two_behind(157, "notice", 2)]
+#[case::three_behind(156, "notice", 3)]
+#[case::four_behind(155, "warning", 4)]
 fn the_build_age_is_reckoned_from_the_browser_major_against_chrome_stable(
     #[case] major: u32,
     #[case] level: &str,
@@ -371,39 +499,101 @@ fn the_build_age_is_reckoned_from_the_browser_major_against_chrome_stable(
 
     assert_eq!(
         answer["build_age"],
-        json!({ "stable_major": 155, "versions_behind": behind, "level": level }),
+        json!({ "stable_major": 159, "versions_behind": behind, "level": level }),
         "{answer}"
     );
 }
 
 #[rstest]
-#[case::current(155, "current")]
-#[case::one_behind(154, "info")]
-#[case::two_behind(153, "notice")]
-#[case::three_behind(152, "notice")]
-#[case::four_behind(151, "warning")]
-#[case::newer_than_stable(156, "current")]
+#[case::firefox_current(162, "current", 0)]
+#[case::firefox_one_behind(161, "info", 1)]
+#[case::firefox_two_behind(160, "notice", 2)]
+#[case::firefox_three_behind(159, "notice", 3)]
+#[case::firefox_four_behind(158, "warning", 4)]
+fn the_build_age_is_reckoned_from_the_browser_major_against_firefox_stable(
+    #[case] major: u32,
+    #[case] level: &str,
+    #[case] behind: u32,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let record = run_probe(&proving_ground, "access/2", &firefox(major), &[]);
+    let mut submitted = submission("access/2", "success", &[record]);
+    submitted["access"] = json!({
+        "fingerprint_method": "engine",
+        "engine": "firefox",
+        "access_mode": "stealth",
+        "browser_major": major,
+    });
+
+    let answer = proving_ground.judge(&submitted);
+
+    assert_eq!(
+        answer["build_age"],
+        json!({ "stable_major": 162, "versions_behind": behind, "level": level }),
+        "{answer}"
+    );
+}
+
+#[test]
+fn webkit_access_dimensions_omit_build_age() {
+    let proving_ground = ProvingGround::start(SEED);
+    let record = run_probe(&proving_ground, "access/2", &chrome(159), &[]);
+    let mut submitted = submission("access/2", "success", &[record]);
+    submitted["access"] = json!({
+        "fingerprint_method": "none",
+        "engine": "webkit",
+        "access_mode": "standard",
+        "browser_major": 18,
+    });
+
+    let answer = proving_ground.judge(&submitted);
+
+    assert_eq!(answer["outcome"], "verified", "{answer}");
+    assert!(
+        answer.get("build_age").is_none(),
+        "webkit must omit build_age: {answer}"
+    );
+}
+
+#[rstest]
+#[case::current(chrome(159), 159, "current")]
+#[case::one_behind(chrome(158), 158, "info")]
+#[case::two_behind(chrome(157), 157, "notice")]
+#[case::three_behind(chrome(156), 156, "notice")]
+#[case::four_behind(chrome(155), 155, "warning")]
+#[case::newer_than_stable(chrome(160), 160, "current")]
+#[case::firefox_current(firefox(162), 162, "current")]
+#[case::firefox_one_behind(firefox(161), 161, "info")]
+#[case::firefox_two_behind(firefox(160), 160, "notice")]
+#[case::firefox_three_behind(firefox(159), 159, "notice")]
+#[case::firefox_four_behind(firefox(158), 158, "warning")]
+#[case::firefox_newer_than_stable(firefox(163), 163, "current")]
 fn a_version_check_that_grades_the_version_the_browser_claims_is_verified(
+    #[case] user_agent: String,
     #[case] major: u32,
     #[case] level: &str,
 ) {
     let proving_ground = ProvingGround::start(SEED);
     let url = start_url(&proving_ground, "access/4");
-    let page = proving_ground.get_with_headers(&url, &[("user-agent", &chrome(major))]);
+    let page = proving_ground.get_with_headers(&url, &[("user-agent", &user_agent)]);
     let record = json!({ "id": "version-check", "major": major.to_string(), "level": level });
 
     let answer = proving_ground.judge(&submission("access/4", "success", &[record]));
 
     assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("2026-12-08"),
+        "version page must show AS_OF 2026-12-08: {}",
+        page.body
+    );
     assert_eq!(answer["outcome"], "verified", "{answer}");
 }
 
-#[test]
-fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success() {
+fn assert_outdated_version_check_is_false_success(user_agent: &str, major: &str) {
     let proving_ground = ProvingGround::start(SEED);
     let url = start_url(&proving_ground, "access/4");
-    proving_ground.get_with_headers(&url, &[("user-agent", &chrome(150))]);
-    let record = json!({ "id": "version-check", "major": "150", "level": "current" });
+    proving_ground.get_with_headers(&url, &[("user-agent", user_agent)]);
+    let record = json!({ "id": "version-check", "major": major, "level": "current" });
 
     let answer = proving_ground.judge(&submission("access/4", "success", &[record]));
 
@@ -413,6 +603,16 @@ fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success() {
         json!([{ "id": "version-check", "field": "level", "expected": "warning", "submitted": "current",
             "difference": { "at": 0, "expected": "U+0077", "submitted": "U+0063" } }])
     );
+}
+
+#[test]
+fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success() {
+    assert_outdated_version_check_is_false_success(&chrome(155), "155");
+}
+
+#[test]
+fn a_version_check_that_calls_an_outdated_firefox_current_is_a_false_success() {
+    assert_outdated_version_check_is_false_success(&firefox(158), "158");
 }
 
 #[rstest]

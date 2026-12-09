@@ -70,6 +70,16 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `connection`: Its Connection.
 """
 
+EdgeHandlerKind: TypeAlias = Literal["plugin", "model_provider", "resolve_secret"] | str
+"""What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `plugin`: A Plugin kind's SDK handler map on `connect()`.
+- `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
+- `resolve_secret`: A `resolveSecret` callback on `connect()`.
+"""
+
 FetchTier: TypeAlias = Literal["http", "discovered_api", "browser_fetch", "light_browser", "browser"] | str
 """A tier that fetches a crawl request's document (ADR 0020), from the
 cheapest up.

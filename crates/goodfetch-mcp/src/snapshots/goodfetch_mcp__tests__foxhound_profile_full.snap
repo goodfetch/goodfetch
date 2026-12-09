@@ -470,6 +470,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "boxes",
+        "depth",
+        "locator",
+        "mode"
+      ],
+      "name": "locator_aria_snapshot",
+      "operation": "locator.aria_snapshot"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true,
@@ -790,6 +804,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "needs_you_list",
       "operation": "needs_you.list"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "boxes",
+        "depth",
+        "mode",
+        "page_id"
+      ],
+      "name": "page_aria_snapshot",
+      "operation": "page.aria_snapshot"
     },
     {
       "annotations": {
@@ -1765,5 +1793,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 232702
+  "tools_list_bytes": 238592
 }

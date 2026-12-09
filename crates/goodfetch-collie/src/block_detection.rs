@@ -14,6 +14,7 @@
 //! cause (ADR 0053). [`Detector`] gives it to the page crate, whose pages
 //! ask it for a document's Block cause.
 
+mod payment;
 mod rules;
 
 use std::borrow::Cow;
@@ -72,6 +73,7 @@ impl BlockClassifier for Detector {
             cause: classification.cause,
             rule: classification.evidence.rule,
         })
+        .or_else(|| payment::classify(response, party))
     }
 
     fn markers(&self, status: u16) -> &'static [&'static str] {

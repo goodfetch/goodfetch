@@ -1793,7 +1793,11 @@ pub(crate) async fn count(
     }
 }
 
-fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+fn render_target_matches(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+) -> (String, Vec<TargetMatch>, String) {
     let target = locator::render(form, locator, None);
     let matches: Vec<TargetMatch> = matches
         .into_iter()
@@ -1808,6 +1812,11 @@ fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<Strin
         .map(|found| format!("{} ({})", found.element, found.locator))
         .collect::<Vec<_>>()
         .join(", ");
+    (target, matches, listed)
+}
+
+fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+    let (target, matches, listed) = render_target_matches(form, locator, matches);
     CallError::new(
         &TARGET_NOT_UNIQUE,
         format!(
@@ -2162,6 +2171,34 @@ pub(super) struct Asked<'a> {
     pub(super) limit: SettingLimit,
 }
 
+/// Builds the ADR 0085 `target_not_unique` error when a locator deadline
+/// expires while multiple elements still match.
+pub(crate) fn target_not_unique_at_deadline(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+    limit: SettingLimit,
+    elapsed: u64,
+) -> CallError {
+    let (target, matches, listed) = render_target_matches(form, locator, matches);
+    CallError::new(
+        &TARGET_NOT_UNIQUE,
+        format!(
+            "{target} still matched {} elements when `{}` ({} ms, {}) passed: {listed}. Make the locator match one element, or pick one with `nth()`.",
+            matches.len(),
+            limit.key,
+            limit.value,
+            limit.layer.as_str(),
+        ),
+        &TargetNotUniqueDetails {
+            target,
+            matches,
+            limit: Some(limit),
+            elapsed,
+        },
+    )
+}
+
 /// The error of an action or a locator wait whose deadline passed with
 /// `last` its last observation.
 fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
@@ -2191,35 +2228,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         ),
     };
     if step == Step::Unique {
-        let matches: Vec<TargetMatch> = matches
-            .into_iter()
-            .enumerate()
-            .map(|(index, element)| TargetMatch {
-                element,
-                locator: locator::render(asked.form, asked.locator, Some(index)),
-            })
-            .collect();
-        let listed = matches
-            .iter()
-            .map(|found| format!("{} ({})", found.element, found.locator))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return CallError::new(
-            &TARGET_NOT_UNIQUE,
-            format!(
-                "{target} still matched {} elements when `{}` ({} ms, {}) passed: {listed}. Make the locator match one element, or pick one with `nth()`.",
-                matches.len(),
-                limit.key,
-                limit.value,
-                limit.layer.as_str(),
-            ),
-            &TargetNotUniqueDetails {
-                target,
-                matches,
-                limit: Some(limit),
-                elapsed,
-            },
-        );
+        return target_not_unique_at_deadline(asked.form, asked.locator, matches, limit, elapsed);
     }
     CallError::new(
         &DEADLINE_EXCEEDED,

@@ -229,13 +229,17 @@ pub struct RunEndCheck<'a> {
 }
 
 /// Facts passed to a [`RunEndObserver`] once a Run's end has been recorded,
-/// while its [`RunState`] writer is still open so durable per-Run tables (such
-/// as the Notification delivery ledger, ADR 0027) can commit before close.
+/// while its [`RunState`] writer and [`RunTrace`] are still open so durable
+/// per-Run tables (such as the Notification delivery ledger, ADR 0027) and
+/// trace logs (such as Notification delivery failures, issue 3892) can commit
+/// before close.
 pub struct RunEndedContext<'a> {
     /// The Run's assembled report.
     pub report: &'a RunReport,
     /// The Run's open state writer.
     pub state: &'a RunState,
+    /// The Run's open trace writer.
+    pub trace: &'a RunTrace,
     /// The engine's shared context (settings, clock, blocking pool).
     pub engine: &'a EngineContext,
     /// The Product running this engine.
@@ -8621,6 +8625,7 @@ impl Closing {
             (!rolled_back.is_empty()).then_some(rolled_back),
             &self.run_end_observers,
             RunEndNotificationInputs {
+                trace: &trace,
                 engine: &self.engine,
                 product: self.product,
                 tags: &self.tags,
@@ -8823,6 +8828,7 @@ enum WriteEnd {
 }
 
 struct RunEndNotificationInputs<'a> {
+    trace: &'a RunTrace,
     engine: &'a EngineContext,
     product: Product,
     tags: &'a Tags,
@@ -8900,6 +8906,7 @@ async fn write_end_and_notify(
         let context = RunEndedContext {
             report,
             state,
+            trace: inputs.trace,
             engine: inputs.engine,
             product: inputs.product,
             tags: inputs.tags,

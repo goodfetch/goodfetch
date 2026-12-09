@@ -11,6 +11,33 @@
       "read_only": true
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "locator_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "locator": {
+            "description": "The locator whose matched element roots the snapshot subtree."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "name": "locator_blur",
       "operation_class": "effect",
@@ -449,6 +476,34 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "page_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          },
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -1268,6 +1323,33 @@
       "read_only": true
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "locator_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "locator": {
+            "description": "The locator whose matched element roots the snapshot subtree."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "name": "locator_blur",
       "operation_class": "effect",
@@ -1706,6 +1788,34 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "page_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          },
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -2623,6 +2733,33 @@
       "read_only": true
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "locator_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "locator": {
+            "description": "The locator whose matched element roots the snapshot subtree."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "name": "locator_blur",
       "operation_class": "effect",
@@ -3061,6 +3198,34 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "page_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          },
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -5324,6 +5489,33 @@
       "read_only": false
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "locator_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "locator": {
+            "description": "The locator whose matched element roots the snapshot subtree."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "name": "locator_blur",
       "operation_class": "effect",
@@ -5794,6 +5986,34 @@
             "description": "Only the items of these kinds; every kind when absent."
           }
         },
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "name": "page_aria_snapshot",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "boxes": {
+            "default": null,
+            "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent."
+          },
+          "depth": {
+            "default": null,
+            "description": "Maximum depth of the snapshot tree; unlimited when absent."
+          },
+          "mode": {
+            "default": null,
+            "description": "The snapshot mode; `default` when absent."
+          },
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
         "type": "object"
       },
       "read_only": true

@@ -224,6 +224,54 @@ fn content_usage_lines_parse_group_and_path_rules_with_strict_rfc9651_keys() {
     );
 }
 
+/// Quoted strings, escape sequences, inner lists, and byte sequences inside
+/// RFC 9651 `Content-Usage` dictionaries never split members on embedded commas
+/// or semicolons, whether the whole dictionary is strictly valid RFC 9651 or
+/// falls back past an uppercase key.
+#[rstest]
+#[case::quoted_parameter_comma_injection(
+    r#"train-ai=n, ext=1;note="a,train-ai=y;b""#,
+    &[("train-ai", false)][..],
+)]
+#[case::quoted_value_comma_injection(
+    r#"train-ai=n, ext="a,train-ai=y;b""#,
+    &[("train-ai", false)][..],
+)]
+#[case::escaped_quote_keeps_injection_inside_string(
+    r#"train-ai=n, ext="a\",train-ai=y""#,
+    &[("train-ai", false)][..],
+)]
+#[case::escaped_backslash_closes_string_before_next_member(
+    r#"train-ai=n, ext="a\\", ai-use=n"#,
+    &[("train-ai", false), ("ai-use", false)][..],
+)]
+#[case::inner_list_and_params_do_not_inject(
+    r#"train-ai=n, ext=("a,train-ai=y" b);note="c,ai-use=n""#,
+    &[("train-ai", false)][..],
+)]
+#[case::fallback_with_uppercase_key_still_blocks_quoted_comma_injection(
+    r#"train-ai=n, Train-AI=y, ext=1;note="a,train-ai=y;b", ai-use=n"#,
+    &[("train-ai", false), ("ai-use", false)][..],
+)]
+#[case::fallback_with_uppercase_key_handles_byte_seq_and_parens(
+    "train-ai=n, Upper=1, ext=:dGVzdA==:, list=(a,train-ai=y), ai-use=n",
+    &[("train-ai", false), ("ai-use", false)][..],
+)]
+#[case::quoted_y_string_is_not_a_token(
+    r#"train-ai="y""#,
+    &[][..],
+)]
+fn content_usage_dictionary_ignores_commas_and_semicolons_inside_structured_values(
+    #[case] input: &str,
+    #[case] expected: &[(&str, bool)],
+) {
+    let expected: Vec<(String, bool)> = expected
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), *v))
+        .collect();
+    assert_eq!(parse_content_usage_dictionary(input), expected);
+}
+
 #[test]
 fn usage_ai_training_group_is_preserved_in_single_pass() {
     let file = parse(

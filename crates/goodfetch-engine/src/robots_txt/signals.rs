@@ -135,29 +135,165 @@ pub fn is_rfc9651_key(key: &str) -> bool {
 /// Parses an RFC 9651 `Content-Usage` dictionary (`key=y` / `key=n` members),
 /// strictly validating keys against [`is_rfc9651_key`] and keeping the last
 /// valid entry per repeated key.
+///
+/// Well-formed RFC 9651 dictionaries are parsed through
+/// [`sfv::visitor::DictionaryVisitor`] so quoted strings, escape sequences,
+/// inner lists, byte sequences, and parameters never split members on embedded
+/// commas or semicolons. When a line mixes non-RFC-9651 members (such as
+/// uppercase keys like `Train-AI=y`) beside valid lowercase members, a
+/// structured-value-aware fallback recovers valid lowercase entries without
+/// allowing embedded delimiters to inject preferences.
 pub fn parse_content_usage_dictionary(value: &str) -> Vec<(String, bool)> {
-    let mut preferences: Vec<(String, bool)> = Vec::new();
-    for member in value.split(',') {
-        let Some((category, preference)) = member.split_once('=') else {
-            continue;
-        };
-        let category = category.trim();
-        if !is_rfc9651_key(category) {
-            continue;
-        }
-        let raw_value = preference.split(';').next().unwrap_or_default().trim();
-        let allowed = match raw_value {
-            "y" => true,
-            "n" => false,
-            _ => continue,
-        };
-        if let Some(existing) = preferences.iter_mut().find(|(key, _)| key == category) {
-            existing.1 = allowed;
+    if let Ok(preferences) =
+        sfv::Parser::new(value).parse_dictionary_with_visitor(ContentUsageVisitor::default())
+    {
+        return preferences;
+    }
+    parse_content_usage_dictionary_lenient(value)
+}
+
+#[derive(Default)]
+struct ContentUsageVisitor {
+    preferences: Vec<(String, bool)>,
+}
+
+struct ContentUsageEntryVisitor<'a, 'de> {
+    preferences: &'a mut Vec<(String, bool)>,
+    key: &'de sfv::KeyRef,
+}
+
+impl<'de> sfv::visitor::DictionaryVisitor<'de> for ContentUsageVisitor {
+    type Out = Vec<(String, bool)>;
+    type Error = std::convert::Infallible;
+
+    fn entry(
+        &mut self,
+        key: &'de sfv::KeyRef,
+    ) -> Result<impl sfv::visitor::EntryVisitor<'de>, Self::Error> {
+        Ok(ContentUsageEntryVisitor {
+            preferences: &mut self.preferences,
+            key,
+        })
+    }
+
+    fn finish(self) -> Result<Self::Out, Self::Error> {
+        Ok(self.preferences)
+    }
+}
+
+impl<'de> sfv::visitor::EntryVisitor<'de> for ContentUsageEntryVisitor<'_, 'de> {
+    type Error = std::convert::Infallible;
+
+    fn item(self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
+        Ok(move |bare_item: sfv::BareItemFromInput<'de>| {
+            if let sfv::BareItemFromInput::Token(token) = bare_item
+                && let Some(allowed) = parse_content_usage_token(token.as_str())
+            {
+                record_content_usage_preference(self.preferences, self.key.as_str(), allowed);
+            }
+            Ok::<_, std::convert::Infallible>(sfv::visitor::Ignored)
+        })
+    }
+
+    fn inner_list(self) -> Result<impl sfv::visitor::InnerListVisitor<'de>, Self::Error> {
+        Ok(sfv::visitor::Ignored)
+    }
+}
+
+fn parse_content_usage_token(token: &str) -> Option<bool> {
+    match token {
+        "y" => Some(true),
+        "n" => Some(false),
+        _ => None,
+    }
+}
+
+fn record_content_usage_preference(
+    preferences: &mut Vec<(String, bool)>,
+    category: &str,
+    allowed: bool,
+) {
+    if let Some(existing) = preferences.iter_mut().find(|(key, _)| key == category) {
+        existing.1 = allowed;
+    } else {
+        preferences.push((category.to_owned(), allowed));
+    }
+}
+
+fn parse_content_usage_dictionary_lenient(mut rest: &str) -> Vec<(String, bool)> {
+    let mut preferences = Vec::new();
+    loop {
+        let member = if let Some(comma) = find_top_level_byte(rest, b',', false) {
+            let head = &rest[..comma];
+            rest = &rest[comma + 1..];
+            head
         } else {
-            preferences.push((category.to_owned(), allowed));
+            let tail = rest;
+            rest = "";
+            tail
+        };
+        if let Some((category, preference)) = member.split_once('=') {
+            let category = category.trim();
+            if is_rfc9651_key(category) {
+                let raw_value = match find_top_level_byte(preference, b';', true) {
+                    Some(semi) => &preference[..semi],
+                    None => preference,
+                }
+                .trim();
+                if let Some(allowed) = parse_content_usage_token(raw_value) {
+                    record_content_usage_preference(&mut preferences, category, allowed);
+                }
+            }
+        }
+        if rest.is_empty() {
+            break;
         }
     }
     preferences
+}
+
+/// Finds the first occurrence of `target` outside RFC 9651 quoted strings
+/// (honoring `\` escapes), parenthesized inner lists, and `:...:` byte
+/// sequences.
+fn find_top_level_byte(value: &str, target: u8, value_start: bool) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_byte_seq = false;
+    let mut paren_depth: usize = 0;
+
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_byte_seq {
+            if byte == b':' {
+                in_byte_seq = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b':' if ((index == 0 && value_start)
+                || (index > 0 && matches!(bytes[index - 1], b'=' | b'(' | b' ' | b'\t')))
+                && bytes[index + 1..].contains(&b':') =>
+            {
+                in_byte_seq = true;
+            }
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b if b == target && paren_depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Parses one `Content-Usage:` line's `value` (`aipref-attach-05`): either a

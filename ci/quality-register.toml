@@ -132,9 +132,9 @@ removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#32
 
 [[exception]]
 id = "X20"
-rules = ["ADR 0071's +5 % comparison and ADR 0134's ceilings"]
+rules = ["ADR 0071's +5 % comparison, ADR 0134's ceilings, and ADR 0140's `drift.reference`"]
 path = "all"
-reason = "`GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164)"
+reason = "`GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc; extended to `drift.reference` on 2026-12-09, ADR 0140, while `drift-reference-not-measured` always fails). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164)"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
 removed_by = "#1933"
@@ -2752,7 +2752,7 @@ metric = "every counted figure over the pinned reference build"
 tier = "telemetry"
 runs_at = "perf"
 scaling = "marginal_slope"
-contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13)" }
+contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13 and 2026-12-09)" }
 today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
 tolerance = 0
 benchmark = "xtask perf"

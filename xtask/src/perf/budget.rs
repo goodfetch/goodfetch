@@ -5,17 +5,22 @@
 use super::figure::Figure;
 
 /// Whether the budget's findings fail a change: a figure past its threshold
-/// that the pull request does not accept, and a figure over its ceiling.
+/// that the pull request does not accept, a figure over its ceiling, and a
+/// figure over `drift.reference`'s limit (ADR 0140, note of 2026-12-09).
 /// A broken measurement (a benchmark that fails its admission, a ceiling
-/// whose figure the head lost) fails either way.
+/// whose figure the head lost, or a pinned reference build that measured none
+/// of the head's figures) fails either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gating {
     /// Each is a note in the gate's log, and fails nothing.
     Informational,
     /// Each fails the change.
-    #[expect(
-        dead_code,
-        reason = "M1's optimization pass sets `GATING` to it (ADR 0134, as amended on 2026-10-22)"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "M1's optimization pass sets `GATING` to it (ADR 0134, as amended on 2026-10-22)"
+        )
     )]
     Enforced,
 }
@@ -217,6 +222,11 @@ pub(crate) const ADMISSION_SPREAD_BASIS_POINTS: u64 = 50;
 /// release. ADR 0140: no figure passes 1.10 times its pinned reference build.
 pub(crate) const DRIFT_PERCENT: u64 = 10;
 
+/// Whether `value` is past `INCREASE_PERCENT` (+5 %) over `earlier`.
+pub(crate) fn exceeds_increase_percent(earlier: u64, value: u64) -> bool {
+    u128::from(value) * 100 > u128::from(earlier) * u128::from(100 + INCREASE_PERCENT)
+}
+
 /// Whether `value` is past `DRIFT_PERCENT` over `earlier`.
 pub(crate) fn drifted(earlier: u64, value: u64) -> bool {
     u128::from(value) * 100 > u128::from(earlier) * u128::from(100 + DRIFT_PERCENT)
@@ -224,7 +234,7 @@ pub(crate) fn drifted(earlier: u64, value: u64) -> bool {
 
 /// `limit` with the 0.5 % a figure read under Valgrind may vary by (the
 /// Quality register's ratchet), rounded down: `xtask counts`' rows read
-/// under Valgrind and `drift.reference`'s accepted figures are held to it.
+/// under Valgrind are held to it.
 pub(crate) const fn with_valgrind_tolerance(limit: u128) -> u128 {
     limit * 1_005 / 1_000
 }

@@ -155,7 +155,7 @@ impl Authority {
         let config = |alpn: &[&[u8]],
                       clients: Option<Arc<dyn ClientCertVerifier>>|
          -> Result<Arc<ServerConfig>> {
-            let builder = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            let builder = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
                 .with_safe_default_protocol_versions()
                 .context("choosing the TLS versions")?;
             let builder = match clients {
@@ -345,12 +345,10 @@ fn client_identity(seed: u64) -> Result<ClientIdentity> {
     roots
         .add(authority.der().clone())
         .context("trusting the client authority")?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(ring::default_provider()),
-    )
-    .build()
-    .context("building the client certificate verifier")?;
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+            .build()
+            .context("building the client certificate verifier")?;
     Ok(ClientIdentity {
         verifier,
         certificate_pem: certificate.pem(),
@@ -376,6 +374,15 @@ fn name(common_name: &str) -> DistinguishedName {
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, common_name);
     name
+}
+
+/// The workspace's rustls `ring` crypto provider.
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    ring::default_provider()
 }
 
 /// A positive 16-byte serial number from the seed and what it numbers.
@@ -465,14 +472,13 @@ mod tests {
 
     use rstest::rstest;
     use rustls::client::ClientConnection;
-    use rustls::crypto::ring;
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
     use rustls::server::ServerConnection;
     use rustls::time_provider::TimeProvider;
     use rustls::{AlertDescription, CertificateError, ClientConfig, Connection, RootCertStore};
 
-    use super::Authority;
+    use super::{Authority, ring_provider};
     use crate::certificates::{CLIENT_CERTIFICATE_HOST, Defect};
 
     /// 2026-10-01T00:00:00Z, the authority's "now" and the client's clock.
@@ -534,12 +540,11 @@ mod tests {
         roots
             .add(anchor.clone())
             .expect("the certificate is a trust anchor");
-        let config =
-            ClientConfig::builder_with_details(Arc::new(ring::default_provider()), Arc::new(AtNow))
-                .with_safe_default_protocol_versions()
-                .expect("the provider offers the default versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_details(Arc::new(ring_provider()), Arc::new(AtNow))
+            .with_safe_default_protocol_versions()
+            .expect("the provider offers the default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let server_name =
             ServerName::try_from(server_name.to_owned()).expect("the server name is valid");
         let mut client = Connection::Client(
@@ -707,7 +712,7 @@ mod tests {
             )
             .expect("the authority is a trust anchor");
         let builder =
-            ClientConfig::builder_with_details(Arc::new(ring::default_provider()), Arc::new(AtNow))
+            ClientConfig::builder_with_details(Arc::new(ring_provider()), Arc::new(AtNow))
                 .with_safe_default_protocol_versions()
                 .expect("the provider offers the default versions")
                 .with_root_certificates(roots);

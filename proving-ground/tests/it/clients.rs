@@ -29,6 +29,10 @@ pub(crate) fn trusting(authority: &str, alpn: &[&str]) -> Arc<ClientConfig> {
             .add(certificate.expect("a PEM certificate"))
             .expect("a root certificate");
     }
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -52,6 +56,10 @@ pub(crate) fn presenting(authority: &str, certificate: &str, key: &str) -> Arc<C
         .collect::<Result<Vec<_>, _>>()
         .expect("a PEM client certificate");
     let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).expect("a PEM private key");
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()

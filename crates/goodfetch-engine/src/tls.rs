@@ -176,7 +176,7 @@ impl Trust {
         clock: Clock,
         client: Option<Arc<CertifiedKey>>,
     ) -> rustls::ClientConfig {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let verifier = Verifier::new(self, &provider);
         let builder = rustls::ClientConfig::builder_with_details(provider, OnClock::shared(clock))
             .with_safe_default_protocol_versions()
@@ -354,7 +354,7 @@ impl Trust {
     /// The decision of this trust for chains received outside rustls,
     /// judging a certificate's dates at `clock`'s wall time.
     pub fn examiner(&self, clock: Clock) -> Examiner {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         Examiner {
             verifier: Verifier::new(self, &provider),
             clock,
@@ -706,11 +706,20 @@ fn read_private_key(file: &[u8]) -> Result<PrivateKeyDer<'static>, KeyFileError>
     } else {
         PrivateKeyDer::try_from(file.to_vec()).map_err(|_| KeyFileError::NoKey)?
     };
-    rustls::crypto::ring::default_provider()
+    ring_provider()
         .key_provider
         .load_private_key(key.clone_key())
         .map_err(|_| KeyFileError::Malformed)?;
     Ok(key)
+}
+
+/// The workspace's rustls `ring` crypto provider.
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Whether `file` holds a PEM block.

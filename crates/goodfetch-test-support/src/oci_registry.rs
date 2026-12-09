@@ -61,6 +61,10 @@ impl OciRegistryStandIn {
         .expect("invariant: host SANs are valid")
         .signed_by(&leaf_key, &issuer)
         .expect("invariant: test leaf certificate signs");
+        #[expect(
+            deprecated,
+            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+        )]
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),

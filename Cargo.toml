@@ -56,7 +56,7 @@ publish = false
 # With its `css-validation` feature, as Brave builds it: a cosmetic rule
 # whose selector does not parse, or whose style holds `url(`, `image-set(`,
 # `\` or `/*`, is refused, so a list cannot make a page fetch a URL.
-adblock = { version = "0.13.3", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
+adblock = { version = "0.13.6", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std", "perf-literal"] }
 # The encrypted local file, `secretfile:` (spec #564): an age file encrypted
 # to an X25519 identity, read binary or armored. The 0.11 line, which age
@@ -358,7 +358,7 @@ loona-hpack = { version = "0.4.3", default-features = false }
 # rcgen also writes a Daemon group's, signed with ring (ADR 0055).
 p256 = { version = "0.14.0", default-features = false }
 rcgen = { version = "0.14.10", default-features = false }
-rustls = { version = "0.23.46", default-features = false }
+rustls = { version = "0.23.48", default-features = false }
 tokio-rustls = { version = "0.26.4", default-features = false }
 # The `email` Notification channel (ADR 0027, #1388): mail-builder writes the
 # message, a plain-text part and an HTML part; mail-send speaks SMTP over the
@@ -618,12 +618,20 @@ unused_result_ok = "deny"
 # Goodfetch's fork of `wreq` 0.16.1 (spec #565, ADR 0042), carried in
 # `vendor/wreq` as version `0.16.1+goodfetch.1`: upstream's commit
 # 63429b4229f88adf6f1a71d7c3ffa62b5947f38c (its `.cargo_vcs_info.json`) plus
-# one change, `ClientBuilder::tls_custom_verify`, a per-client certificate
-# verification run during the handshake (`SSL_CTX_set_custom_verify`), with
-# which the stealth HTTP tier checks a pin before any request is sent. The
-# change is offered upstream. Drop this patch, the folder and the `exclude`
-# above when a `wreq` release contains it, and move the `wreq` pin to that
-# release. `goodfetch-fetch-tier`'s fuzz crate carries the same patch.
+# two changes:
+# 1. `ClientBuilder::tls_custom_verify` (added 2026-10-26), a per-client
+#    certificate verification run during the handshake
+#    (`SSL_CTX_set_custom_verify`), with which the stealth HTTP tier checks a
+#    pin before any request is sent (offered upstream).
+# 2. `ClientBuilder::tcp_connector` (added 2026-11-14, issue #2326, ADR 0118),
+#    the service the client opens its TCP connections through in place of its
+#    own resolver and race (`HttpConnector::set_tcp_connector`), with which the
+#    stealth HTTP tier connects through the engine's connection race, as
+#    `vendor/reqwest` does through the same hook.
+# Drop each patch when an upstream `wreq` release provides it, and drop this
+# fork, the folder and the `exclude` above only when a `wreq` release contains
+# both `tls_custom_verify` and a TCP-connector hook (and move the `wreq` pin to
+# that release). `goodfetch-fetch-tier`'s fuzz crate carries the same patch.
 #
 # Both forks declare `rust-version = "1.97"`, the workspace's MSRV (ADR 0030),
 # where upstream declares 1.98: they compile on 1.97, as `just msrv` proves.

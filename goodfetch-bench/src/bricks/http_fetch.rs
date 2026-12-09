@@ -244,6 +244,10 @@ async fn spawn_http2_server(
 }
 
 fn build_loopback_tls_configs() -> Result<(TlsAcceptor, TlsConnector), MicroError> {
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])

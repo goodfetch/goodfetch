@@ -1052,6 +1052,8 @@ fn locator_press_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
 /// All Playwright locator action and state-query CLI commands generated from
 /// the catalog reach the CLI and fail with `closed` on an unknown page.
 #[rstest]
+/// Covers: command:locator.aria-snapshot
+#[case::aria_snapshot(&["locator", "aria-snapshot"])]
 /// Covers: command:locator.blur
 #[case::blur(&["locator", "blur"])]
 /// Covers: command:locator.check

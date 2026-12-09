@@ -44,6 +44,7 @@ use goodfetch_protocol::page::actions::{
     LOCATOR_SELECT_OPTION, LOCATOR_SELECT_TEXT, LOCATOR_SET_CHECKED, LOCATOR_SET_INPUT_FILES,
     LOCATOR_TAP, LOCATOR_UNCHECK,
 };
+use goodfetch_protocol::page::aria_snapshot::{LOCATOR_ARIA_SNAPSHOT, PAGE_ARIA_SNAPSHOT};
 use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::cdp_session::{
     CDP_SESSION_CLOSE, CDP_SESSION_ON, CDP_SESSION_SEND, PAGE_NEW_CDP_SESSION,
@@ -86,7 +87,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 94] = [
+const ROWS: [(&Operation, Row); 96] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
@@ -117,6 +118,8 @@ const ROWS: [(&Operation, Row); 94] = [
     (&LOCATOR_WAIT_FOR_FUNCTION, Row::Script),
     (&PAGE_ADD_INIT_SCRIPT, Row::Script),
     (&LOCATOR_SCROLL_COLLECT, Row::Layout),
+    (&PAGE_ARIA_SNAPSHOT, Row::Layout),
+    (&LOCATOR_ARIA_SNAPSHOT, Row::Layout),
     (&LOCATOR_CLICK, Row::Gesture),
     (&LOCATOR_FILL, Row::Gesture),
     (&LOCATOR_PRESS, Row::Gesture),

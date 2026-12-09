@@ -21,13 +21,13 @@
 //! kind: C3's units. The actions on a page come after its reads, so no
 //! gesture falls in a read's window.
 //!
-//! C2's reads are locator waits the browser answers as ready at once and
-//! isolated-world `page.evaluate` calls running in the page-functions world
-//! kept per frame and document with its walker installed once per context
-//! (C2-4), done once the Session's work after each navigation ended: the
-//! rows of [`READ_ROWS`] are what those reads counted, never the reads a
-//! navigation judges its document with, which are C4's outcome. After them the
-//! program reads each document's formats once, a serialization of the page
+//! C2's reads are locator waits the browser answers as ready at once,
+//! default-mode `page.aria_snapshot` reads (#2464), and isolated-world
+//! `page.evaluate` calls running in the page-functions world kept per frame and
+//! document with its walker installed once per context (C2-4), done once the
+//! Session's work after each navigation ended: the rows of [`READ_ROWS`] are
+//! what those reads counted, never the reads a navigation judges its document
+//! with, which are C4's outcome. After them the program reads each document's formats once, a serialization of the page
 //! (`DOM.getDocument`, `DOM.getOuterHTML`), its own outcome: the browser counts
 //! each `DOM.getOuterHTML` and the commands sent meanwhile, and
 //! [`SERIALIZATION_ROWS`] are what that read counted. Then it reads the
@@ -1759,6 +1759,26 @@ fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
     Ok(())
 }
 
+/// Answers a `READ_FIELDS` call with one placeholder element per requested field.
+fn called_read_fields(argument: &Value, document: &str) -> Value {
+    let element = json!({ "tag": "p", "text": "read", "attributes": [] });
+    let found: Vec<Value> = argument["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|field| match field["kind"].as_str() {
+            Some("list") => json!([element]),
+            Some("rows") => {
+                let row = vec![element.clone(); field["fields"].as_array().map_or(0, Vec::len)];
+                json!([row])
+            }
+            _ => element.clone(),
+        })
+        .collect();
+    json!({ "baseUrl": document, "found": found })
+}
+
 /// What a function called in an isolated world of `document` answers, and
 /// the events it sends: a locator wait finds its state at once, the
 /// Page check's read finds each match, the Consent prompt runner's bundle
@@ -1769,26 +1789,23 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == READ_FIELDS {
-        let element = json!({ "tag": "p", "text": "read", "attributes": [] });
-        let found: Vec<Value> = argument["fields"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .map(|field| match field["kind"].as_str() {
-                Some("list") => json!([element]),
-                Some("rows") => {
-                    let row = vec![element.clone(); field["fields"].as_array().map_or(0, Vec::len)];
-                    json!([row])
-                }
-                _ => element.clone(),
-            })
-            .collect();
+    if function == goodfetch_page::aria_snapshot::PAGE_SCRIPT {
         return (
-            value(json!({ "baseUrl": document, "found": found })),
+            value(json!({
+                "status": "ok",
+                "tree": {
+                    "r": "fragment",
+                    "c": [{
+                        "r": "main",
+                        "c": [{ "r": "heading", "n": document, "l": 1 }],
+                    }],
+                },
+            })),
             Vec::new(),
         );
+    }
+    if function == READ_FIELDS {
+        return (value(called_read_fields(argument, document)), Vec::new());
     }
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
@@ -3386,6 +3403,16 @@ async fn on_page(
     for _ in 0..READS {
         evaluate_isolated(client, page_id).await;
     }
+    let aria = client
+        .call("page.aria_snapshot", &json!({ "page_id": page_id }))
+        .await;
+    let aria_text = aria["snapshot"]
+        .as_str()
+        .expect("page.aria_snapshot answers with a snapshot string");
+    assert!(
+        !aria_text.is_empty() && !aria_text.contains("[ref="),
+        "default-mode page.aria_snapshot must return plain text without refs: {aria_text:?}"
+    );
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
     let read_rows = READ_ROWS.into_iter().zip(before);

@@ -11,6 +11,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under \`timeout.action\` (ADRs 0085 and 0091). With no \`mode\` or \`mode: "default"\`, returns plain text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "locator_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "hasObjectSchema": true,
       "name": "locator_blur",
@@ -156,6 +163,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_uncheck",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no \`mode\` or \`mode: "default"\`, returns plain page text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "page_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise \`call_cancelled\` naming the program, it emits \`close\`, and a later call on it raises \`closed\`, while closing it again changes nothing. Its \`beforeunload\` handlers do not run unless \`run_before_unload\` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -377,6 +391,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under \`timeout.action\` (ADRs 0085 and 0091). With no \`mode\` or \`mode: "default"\`, returns plain text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "locator_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "hasObjectSchema": true,
       "name": "locator_blur",
@@ -522,6 +543,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_uncheck",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no \`mode\` or \`mode: "default"\`, returns plain page text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "page_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise \`call_cancelled\` naming the program, it emits \`close\`, and a later call on it raises \`closed\`, while closing it again changes nothing. Its \`beforeunload\` handlers do not run unless \`run_before_unload\` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -751,6 +779,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under \`timeout.action\` (ADRs 0085 and 0091). With no \`mode\` or \`mode: "default"\`, returns plain text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "locator_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "hasObjectSchema": true,
       "name": "locator_blur",
@@ -896,6 +931,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_uncheck",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no \`mode\` or \`mode: "default"\`, returns plain page text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "page_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Closes the page, a popup as any other: its calls in flight raise \`call_cancelled\` naming the program, it emits \`close\`, and a later call on it raises \`closed\`, while closing it again changes nothing. Its \`beforeunload\` handlers do not run unless \`run_before_unload\` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
@@ -1469,6 +1511,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under \`timeout.action\` (ADRs 0085 and 0091). With no \`mode\` or \`mode: "default"\`, returns plain text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "locator_aria_snapshot",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
       "hasObjectSchema": true,
       "name": "locator_blur",
@@ -1626,6 +1675,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "description": "Lists what waits for a person across every Run in the Run index and the stores beside it, the longest waiting first, a page at a time: \`after\` takes the \`next\` of the page before. \`kinds\` keeps the items of those kinds. Each change after the answer arrives as \`needs_you.changed\` on the event stream.",
       "hasObjectSchema": true,
       "name": "needs_you_list",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no \`mode\` or \`mode: "default"\`, returns plain page text with no Element references, Secret values masked and Session cookies never present; \`depth\` limits tree depth and \`boxes\` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In \`ai\` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "hasObjectSchema": true,
+      "name": "page_aria_snapshot",
       "operationClass": "read",
       "readOnly": true,
     },

@@ -2431,6 +2431,13 @@ number = 9
 kind = "error"
 prefix = "model_unavailable"
 
+# Area 9, AI and agent (spec #601, #2464): default-mode page accessibility
+# snapshot (ADRs 0091 and 0121).
+[[area]]
+number = 9
+kind = "operation"
+prefix = "page.aria_snapshot"
+
 # Area 6, Collection, Foxhound (specs #581 and #582): what the Frontier
 # answers each seed and a handler's enqueue (#828), and the call on an
 # attempt that ended, which every member of a handler's context answers

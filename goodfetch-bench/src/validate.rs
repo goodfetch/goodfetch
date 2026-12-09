@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{ArticleAnswers, ROUTES, ReceivedRequests};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +69,9 @@ pub struct ValidateRequest {
     pub proving_ground_bin: Option<PathBuf>,
     /// Optional filter restricting validation to a single scenario name.
     pub scenario_filter: Option<String>,
+    /// Optional explicit Browser cache root forwarded to adapter subprocesses as
+    /// `GOODFETCH_BROWSERS_PATH` (overrides any ambient host cache path).
+    pub browsers_path: Option<PathBuf>,
 }
 
 impl ValidateRequest {
@@ -87,6 +91,7 @@ impl ValidateRequest {
             guarantee_axis: GuaranteeAxis::Matched,
             proving_ground_bin: None,
             scenario_filter: None,
+            browsers_path: None,
         }
     }
 }
@@ -170,7 +175,7 @@ pub fn validate_competitor_with_backend(
         Ok(c) => c,
         Err(err) => return Ok(manifest_error_report(&req.target, &err)),
     };
-    let Some(profile) = competitor
+    let Some(mut profile) = competitor
         .manifest
         .profiles
         .get(req.compile_axis, req.guarantee_axis)
@@ -187,6 +192,12 @@ pub fn validate_competitor_with_backend(
     };
     if let Err(err) = build_competitor(&competitor, &profile, req.build_timeout) {
         return Ok(failed_stage_report(&competitor, err.to_string()));
+    }
+    if let Some(browsers_path) = &req.browsers_path {
+        profile.env.insert(
+            BROWSERS_PATH_VARIABLE.to_owned(),
+            browsers_path.to_string_lossy().into_owned(),
+        );
     }
 
     let pg = ProvingGroundHandle::start(

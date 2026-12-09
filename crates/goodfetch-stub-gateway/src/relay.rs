@@ -6,15 +6,16 @@
 //! with the Product it needs and its own engine instance, `run.list` from
 //! its own index, and a start (`run.start` or a crawl's) by starting the
 //! run on a new Attached engine of the Product the routing rule picks
-//! (`product_for_run`): the Client's. A start that names a Run ID its index holds, or
+//! (`product_for_run`): Foxhound for a Recipe that names Foxhound, else the
+//! Client's. A start that names a Run ID its index holds, or
 //! one another start is starting, goes to that run's engine. Every other
 //! message goes, byte for byte, to the engine that owns the run its params
 //! name, or to an engine of the Client's Product when it names none, each
 //! over a Connection of the Client's own to that engine's private endpoint;
 //! whatever an engine sends back reaches the Client as it is, so a call the
 //! run's engine lacks is refused by that engine (ADRs 0095 and 0096). Only
-//! a gateway given no Foxhound executable refuses a Foxhound Client itself,
-//! at `hello`, with `not_in_product`.
+//! a gateway given no Foxhound executable refuses a Foxhound Client at
+//! `hello`, or a start that needs Foxhound, itself with `not_in_product`.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -48,10 +49,11 @@ use crate::index::RunIndex;
 use crate::sync::AsyncMutex as Mutex;
 
 /// The operations that start a run, each on an engine of the Product the
-/// routing rule picks, the Client's for a new run: `run.start`, and a
-/// crawl's start, which only Foxhound carries. The rule reads a start's
-/// target only for a starter the gateway never has, a Schedule or
-/// Goodfetch Cloud (ADR 0096), so the gateway names none.
+/// routing rule picks — Foxhound for a Recipe that names Foxhound, else the
+/// Client's for a new run: `run.start`, and a crawl's start, which only
+/// Foxhound carries. The rule reads a start's target only for a starter the
+/// gateway never has, a Schedule or Goodfetch Cloud (ADR 0096), so the
+/// gateway names none.
 const STARTS: [&str; 2] = [RUN_START.name, "crawl.start"];
 /// The gateway's WebSocket listener, as its log records name it: no
 /// listener of an engine's endpoint table (ADR 0067), which the Stub
@@ -311,9 +313,15 @@ impl Gateway {
             starter: Starter::Client {
                 needs: client.needs,
             },
-            recipe: None,
+            recipe: recipe_product(&params),
             target: Target::default(),
         });
+        if !self.engines.runs(product) {
+            if let (Some(run_id), Some(slot)) = (&named, &slot) {
+                self.index.lock().await.release(run_id, slot);
+            }
+            return Ok(no_foxhound_for_start(&params));
+        }
         let start = || self.engines.start(product, Some(client.relayed));
         let engine = match &slot {
             Some(slot) => slot.get_or_try_init(start).await.map(Arc::clone),
@@ -395,6 +403,52 @@ fn no_foxhound(id: &Value) -> String {
     )
 }
 
+/// The Product a start's Recipe manifest names, when `params` carries one.
+fn recipe_product(params: &Value) -> Option<Product> {
+    let product = params.get("recipe")?.get("product")?.as_str()?;
+    Product::ALL
+        .into_iter()
+        .find(|candidate| candidate.as_str() == product)
+}
+
+/// `not_in_product` to a start that routes to Foxhound on a gateway that
+/// cannot run Foxhound's engine, as its own Product, Collie, refuses it.
+fn no_foxhound_for_start(params: &Value) -> Value {
+    let requested = params
+        .get("recipe")
+        .and_then(|recipe| recipe.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let message = match &requested {
+        Some(name) => {
+            format!("This gateway runs no Foxhound engine, and the Recipe `{name}` needs Foxhound.")
+        }
+        None => "This gateway runs no Foxhound engine, and this start needs Foxhound.".to_owned(),
+    };
+    let details = NotInProductDetails {
+        product: Product::Collie,
+        product_version: version(),
+        needs: Product::Foxhound,
+        requested,
+        fix: "Connect to a gateway that runs Foxhound's engine.".to_owned(),
+        install: None,
+        handover: false,
+        recipe: None,
+    };
+    refusal_value(&Value::Null, &NOT_IN_PRODUCT, message, &details)
+}
+
+/// The gateway's own refusal of the request `id` with `code`, as JSON.
+fn refusal_value(
+    id: &Value,
+    code: &'static ErrorCodeDefinition,
+    message: String,
+    details: &impl Serialize,
+) -> Value {
+    let error = CallError::new(code, message, details).to_error_object();
+    json!({"jsonrpc": "2.0", "id": id, "error": error})
+}
+
 /// The gateway's own refusal of the request `id` with `code`.
 fn refusal(
     id: &Value,
@@ -402,8 +456,7 @@ fn refusal(
     message: String,
     details: &impl Serialize,
 ) -> String {
-    let error = CallError::new(code, message, details).to_error_object();
-    json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string()
+    refusal_value(id, code, message, details).to_string()
 }
 
 /// The Run ID a call's params name, as `run_id` or `run`.
@@ -427,4 +480,30 @@ fn replied(answer: io::Result<Value>, id: &Value) -> String {
 fn failure(id: &Value, failure: ProtocolFailure, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": failure.code(), "message": message}})
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::catalog::Product;
+    use serde_json::json;
+
+    use super::recipe_product;
+
+    #[test]
+    fn recipe_product_reads_known_manifest_products_and_ignores_others() {
+        assert_eq!(
+            recipe_product(&json!({ "recipe": { "product": "foxhound" } })),
+            Some(Product::Foxhound)
+        );
+        assert_eq!(
+            recipe_product(&json!({ "recipe": { "product": "collie" } })),
+            Some(Product::Collie)
+        );
+        assert_eq!(recipe_product(&json!({})), None);
+        assert_eq!(recipe_product(&json!({ "recipe": null })), None);
+        assert_eq!(
+            recipe_product(&json!({ "recipe": { "product": "unknown" } })),
+            None
+        );
+    }
 }

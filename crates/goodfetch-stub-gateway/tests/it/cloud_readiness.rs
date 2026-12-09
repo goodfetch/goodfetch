@@ -283,3 +283,92 @@ fn a_gateway_that_runs_no_foxhound_engine_refuses_a_foxhound_client_at_hello() {
         "{answer}"
     );
 }
+
+/// Covers: story:14-18, story:14-19
+#[test]
+fn a_gateway_that_runs_no_foxhound_engine_refuses_a_foxhound_recipe_start_with_not_in_product() {
+    let env = TestEnv::new();
+    let gateway = Gateway::start_without_foxhound(&env);
+    let mut socket = gateway.socket();
+    socket
+        .send(Message::text(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "rust",
+                "token": TOKEN,
+                "needs": "collie",
+                "product_version": VERSION,
+            }})
+            .to_string(),
+        ))
+        .unwrap();
+    let Message::Text(hello_reply) = socket.read().unwrap() else {
+        panic!("the gateway answered no text");
+    };
+    let hello_reply: Value = serde_json::from_str(&hello_reply).unwrap();
+    assert_eq!(
+        hello_reply["result"]["product"],
+        json!("collie"),
+        "{hello_reply}"
+    );
+
+    socket
+        .send(Message::text(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "run.start", "params": {
+                "run_id": "foxhound-recipe-on-collie-gateway",
+                "recipe": {
+                    "version": "0.1",
+                    "name": "catalog-crawl",
+                    "product": "foxhound",
+                    "entry": { "program": "index.js" },
+                    "runtime": { "language": "node", "version": "24" },
+                },
+            }})
+            .to_string(),
+        ))
+        .unwrap();
+    let Message::Text(refused) = socket.read().unwrap() else {
+        panic!("the gateway answered no text");
+    };
+    let refused: Value = serde_json::from_str(&refused).unwrap();
+    let data = &refused["error"]["data"];
+    assert_eq!(
+        (
+            &data["code"],
+            &data["product"],
+            &data["needs"],
+            &data["requested"],
+            data.get("install").is_none(),
+            data.get("recipe").is_none(),
+        ),
+        (
+            &json!("not_in_product"),
+            &json!("collie"),
+            &json!("foxhound"),
+            &json!("catalog-crawl"),
+            true,
+            true,
+        ),
+        "{refused}"
+    );
+
+    // The failed Foxhound Recipe start released its reserved Run ID slot,
+    // so a Collie start with the same Run ID succeeds cleanly.
+    socket
+        .send(Message::text(
+            json!({"jsonrpc": "2.0", "id": 3, "method": "run.start", "params": {
+                "run_id": "foxhound-recipe-on-collie-gateway",
+            }})
+            .to_string(),
+        ))
+        .unwrap();
+    let Message::Text(started) = socket.read().unwrap() else {
+        panic!("the gateway answered no text");
+    };
+    let started: Value = serde_json::from_str(&started).unwrap();
+    assert_eq!(
+        started["result"]["run_id"],
+        json!("foxhound-recipe-on-collie-gateway"),
+        "{started}"
+    );
+}

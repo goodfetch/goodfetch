@@ -256,6 +256,8 @@ goodfetch-simulation = { path = "crates/goodfetch-simulation" }
 goodfetch-sink = { path = "crates/foxhound/goodfetch-sink" }
 # Foxhound's SQL tab, DuckDB's read path; only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
 goodfetch-sql-tab = { path = "crates/foxhound/goodfetch-sql-tab" }
+# Foxhound's clean-room x402 v2 wire types and bounded header codecs; only crates under `crates/foxhound/` and `xtask` take it (ADRs 0045, 0087 and 0088).
+goodfetch-x402-wire = { path = "crates/foxhound/goodfetch-x402-wire" }
 # The protocol-aware test helpers; only ever a dev-dependency (ADR 0062's note
 # of 2026-11-07; `xtask dependency-direction`).
 goodfetch-test-client = { path = "crates/goodfetch-test-client" }
@@ -375,7 +377,10 @@ russh-sftp = { version = "4.0.0", default-features = false }
 suppaftp = { version = "13.0.0", default-features = false, features = ["rustls-ring"] }
 # The Proving ground's identity site verifies Web Bot Auth signatures with
 # Cloudflare's own verifier, as the lab's did with its npm package (#162).
-web-bot-auth = { version = "0.7.0", default-features = false }
+web-bot-auth = { version = "0.8.0", default-features = false }
+# RFC 9651 Structured Field Values parser for Content-Usage, Content-Digest and
+# Signature-Agent headers; the version web-bot-auth already links.
+sfv = { version = "0.16.1", default-features = false, features = ["parsed-types"] }
 # An identified Session signs each request it sends, and the identity
 # site's tests sign as an agent would: web-bot-auth's signer takes its
 # covered components as an `IndexMap` and its keys as Ed25519.

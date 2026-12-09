@@ -1098,11 +1098,17 @@ export interface FoxhoundSettings {
      */
     readonly contact?: string | null;
     /**
-     * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+     * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
      *
      * `identified.signature_agent`.
      */
     readonly signatureAgent?: string | null;
+    /**
+     * The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+     *
+     * `identified.signature_profile`.
+     */
+    readonly signatureProfile?: "cloudflare" | "ietf_01";
     /**
      * The Secret reference of the Ed25519 key an `identified` Session signs each of its requests with (Web Bot Auth), such as `env:BOT_KEY`: never a value. It resolves to the key as a private JSON Web Key (`kty` `OKP`, `crv` `Ed25519`, with `d` and `x`), resolved once when the Session opens and never written to a log, a trace, a process's arguments or a file; a rotated key is read by the next Session. None by default; an `identified` Session needs it, with `identified.signature_agent`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. Set only by the program's own code, configuration and an Operator policy: a Recipe may expose it but never sets it, and a Client acting for a model is refused with `setting_locked`. A Label refuses it with `setting_not_applicable`.
      *
@@ -3088,11 +3094,17 @@ export interface CrawlSettings {
      */
     readonly contact?: string | null;
     /**
-     * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+     * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
      *
      * `identified.signature_agent`.
      */
     readonly signatureAgent?: string | null;
+    /**
+     * The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+     *
+     * `identified.signature_profile`.
+     */
+    readonly signatureProfile?: "cloudflare" | "ietf_01";
     /**
      * The Secret reference of the Ed25519 key an `identified` Session signs each of its requests with (Web Bot Auth), such as `env:BOT_KEY`: never a value. It resolves to the key as a private JSON Web Key (`kty` `OKP`, `crv` `Ed25519`, with `d` and `x`), resolved once when the Session opens and never written to a log, a trace, a process's arguments or a file; a rotated key is read by the next Session. None by default; an `identified` Session needs it, with `identified.signature_agent`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. Set only by the program's own code, configuration and an Operator policy: a Recipe may expose it but never sets it, and a Client acting for a model is refused with `setting_locked`. A Label refuses it with `setting_not_applicable`.
      *

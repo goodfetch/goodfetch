@@ -23171,6 +23171,11 @@
           "description": "The response's body, the JSON key set, byte for byte.",
           "type": "string"
         },
+        "content_digest": {
+          "arrived_in": "0.1",
+          "description": "The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)\nover `body`.",
+          "type": "string"
+        },
         "content_type": {
           "arrived_in": "0.1",
           "description": "The response's `Content-Type`.",
@@ -23209,6 +23214,7 @@
         "path",
         "content_type",
         "body",
+        "content_digest",
         "signature_input",
         "signature",
         "key_ids",
@@ -32842,7 +32848,7 @@
       "cancellable": false,
       "class": "read",
       "deprecated": null,
-      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
+      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `(\"@authority\";req \"content-digest\")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
       "events": [],
       "kind": "round_trip",
       "name": "signing_key.directory",
@@ -36733,7 +36739,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
       "fixed_for_run": false,
       "name": "identified.signature_agent",
       "product": "collie",
@@ -36751,6 +36757,34 @@
         "maxLength": 4096,
         "pattern": "^(https?://|data:application/http-message-signatures-directory)[ !#-\\[\\]-~]+$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "cloudflare",
+      "deprecated": null,
+      "description": "The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`\"<url>\"`) and covering `(\"@authority\" \"signature-agent\")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1=\"<url>\"`) and covering `(\"@authority\" \"signature-agent\";key=\"sig1\")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "identified.signature_profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "enum": [
+          "cloudflare",
+          "ietf_01"
+        ]
       },
       "weakening": null,
       "weakens": false

@@ -696,7 +696,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SignedBundle": f(["bundle", t("SignatureBundle")], ["payload", t("PluginIndex")]),
     "SigningKeyCreateParams": f("signing_key"),
     "SigningKeyCreated": f("key_id", "public_key", "signing_key"),
-    "SigningKeyDirectory": f("content_type", ["expires", "time"], "key_ids", "signature_input"),
+    "SigningKeyDirectory": f("content_digest", "content_type", ["expires", "time"], "key_ids", "signature_input"),
     "SigningKeyDirectoryParams": f("signing_keys", "valid_for"),
     "Spend": f("max_per_call"),
     "StatedPermission": f("cannot_check"),

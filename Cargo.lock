@@ -1811,12 +1811,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "data-url"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
-
-[[package]]
 name = "defmt"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3236,15 +3230,14 @@ dependencies = [
  "cipher 0.5.2",
  "clap",
  "clap_builder",
- "const-oid 0.9.6",
  "crc32fast",
  "crypto-bigint",
  "crypto-common 0.1.7",
  "crypto-common 0.2.2",
  "ctutils",
  "curve25519-dalek 4.1.3",
+ "curve25519-dalek 5.0.0",
  "data-encoding",
- "der 0.7.10",
  "der 0.8.3",
  "derive_more",
  "digest 0.10.7",
@@ -3253,7 +3246,9 @@ dependencies = [
  "duckdb",
  "ecdsa",
  "ed25519 2.2.3",
+ "ed25519 3.0.0",
  "ed25519-dalek 2.2.0",
+ "ed25519-dalek 3.0.0",
  "either",
  "elliptic-curve",
  "encoding_rs",
@@ -3349,8 +3344,8 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "sha2 0.11.1",
  "signature 2.2.0",
+ "signature 3.0.0",
  "simdutf8",
  "slab",
  "smallvec",
@@ -3473,6 +3468,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
+ "sfv",
  "sha2 0.10.9",
  "socket2",
  "sqlite-plugin",
@@ -3650,7 +3646,9 @@ dependencies = [
  "goodfetch-test-client",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "goodfetch-x402-wire",
  "gungraun",
+ "hmac 0.12.1",
  "insta",
  "jiff 0.2.38",
  "mimalloc",
@@ -3674,6 +3672,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tower-service",
  "tracing",
+ "ureq",
  "url",
  "zip",
  "zstd",
@@ -4027,6 +4026,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "serde_json_canonicalizer",
+ "sfv",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "socket2",
@@ -4390,7 +4390,6 @@ dependencies = [
  "serde",
  "serde_core",
  "serde_json",
- "sha2 0.11.1",
  "smallvec",
  "stable_deref_trait",
  "syn 2.0.119",
@@ -4411,6 +4410,20 @@ dependencies = [
  "zerovec",
  "zstd-safe",
  "zstd-sys",
+]
+
+[[package]]
+name = "goodfetch-x402-wire"
+version = "0.0.0"
+dependencies = [
+ "data-encoding",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-test-support",
+ "goodfetch-workspace-hack",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8909,11 +8922,11 @@ dependencies = [
 
 [[package]]
 name = "sfv"
-version = "0.13.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8d9296dc30877e5ab7cdfa5e82b5cce7007fc5acb52fd645ba8850cbe95e7a8"
+checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "indexmap",
  "ref-cast",
 ]
@@ -10447,20 +10460,20 @@ dependencies = [
 
 [[package]]
 name = "web-bot-auth"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "387f4617f6219978bb93a1e26f453de27a8a3ff9d5633240f0a889056032b8b5"
+checksum = "5c263ce29b92f43df379d3ade3289b0e78f2574cb1a6d7aca24b6ba61b58a81a"
 dependencies = [
- "base64 0.22.1",
- "data-url",
- "ed25519-dalek 2.2.0",
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
  "indexmap",
  "regex",
  "serde",
  "serde_json",
  "sfv",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "time",
+ "url",
 ]
 
 [[package]]

@@ -114,6 +114,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 # RFC 8785, the canonical JSON each Audit log entry's hash covers (ADR 0016).
 serde_json_canonicalizer.workspace = true
+# RFC 9651 structured-field dictionary parsing for `Content-Usage` (`aipref-attach-05`).
+sfv.workspace = true
 sha2.workspace = true
 # The per-install layout's VFS, which keeps each Run's run file inside the
 # install database (ADR 0002), registered with the SQLite rusqlite bundles.

@@ -102,6 +102,11 @@ url.workspace = true
 # The Exports' bytes the tests decode and digest (tests/it/exports.rs).
 data-encoding.workspace = true
 sha2.workspace = true
+# End-to-end x402 v2 wire interoperability tests against Proving ground's
+# `paid.test` server and facilitator (tests/it/use_signals/x402_wire.rs, #4613).
+goodfetch-x402-wire.workspace = true
+hmac.workspace = true
+ureq.workspace = true
 # The readers the table Exports are read back with: a CSV reader, an
 # XLSX workbook's ZIP and XML, an HTML parser and a Markdown parser
 # (tests/it/exports.rs; pitfall D07). No spreadsheet library: calamine

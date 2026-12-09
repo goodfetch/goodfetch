@@ -199,6 +199,7 @@ const SPELLING: Spelling = {
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",
+    signatureProfile: "signature_profile",
     signingKey: "signing_key",
   }],
   liveView: ["live_view", {

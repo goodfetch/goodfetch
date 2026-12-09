@@ -1269,7 +1269,7 @@ class AsyncCollieOperations:
         return result_of(SigningKeyCreated, await self._caller.call("signing_key.create", params))
 
     async def signing_key_directory(self, params: SigningKeyDirectoryParams) -> SigningKeyDirectory:
-        """Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.
+        """Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `("@authority";req "content-digest")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -2561,7 +2561,7 @@ class CollieOperations:
         return result_of(SigningKeyCreated, self._caller.call("signing_key.create", params))
 
     def signing_key_directory(self, params: SigningKeyDirectoryParams) -> SigningKeyDirectory:
-        """Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.
+        """Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `("@authority";req "content-digest")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

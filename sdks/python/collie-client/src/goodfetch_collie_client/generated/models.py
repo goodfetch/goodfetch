@@ -7673,6 +7673,11 @@ class SigningKeyDirectory(BaseModel):
     )
     body: str
     """The response's body, the JSON key set, byte for byte."""
+    content_digest: str
+    """
+    The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)
+    over `body`.
+    """
     content_type: str
     """The response's `Content-Type`."""
     expires: PointInTime

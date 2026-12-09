@@ -3,24 +3,28 @@
 //! declaration to judge them against (ADR 0086).
 //!
 //! Those a crawl request's response carries ([`UseSignals`]): W3C
-//! `TDMRep`'s `tdm-reservation: 1`, as a header or as its document's
-//! `<meta name="tdm-reservation">`, which reserves the text and data mining
-//! rights of the page and so refuses every Purpose but `search`; IETF
-//! aipref's `Content-Usage` header, a dictionary of the vocabulary's
-//! categories each `y` or `n`, where a narrower category's preference wins
-//! over the broader one it falls under (`train-ai` and `ai-use` under
-//! `bulk`); and the RSL license a `Link` header or `<link>` element of type
-//! `application/rsl+xml` and relation `license` names, which
-//! [`rsl_refusing`] judges once it is fetched.
+//! `TDMRep`'s `tdm-reservation` (`0` or `1`), as a header or as its
+//! document's `<meta name="tdm-reservation">`, which reserves the text and
+//! data mining rights of the page when `1` (refusing every Purpose but
+//! `search`) and overrides lower-precedence sources when `0`
+//! (`HTTP > <meta> > /.well-known/tdmrep.json`); IETF aipref's
+//! `Content-Usage` header (`draft-ietf-aipref-vocab-08`, strict RFC 9651
+//! lowercase dictionary keys each `y` or `n`), where a narrower category's
+//! preference wins over the broader one it falls under (`train-ai` under
+//! `ai-use`) and HTTP overrides `robots.txt` `Content-Usage:`; and the RSL
+//! license a `Link` header or `<link>` element of type `application/rsl+xml`
+//! and relation `license` names, which [`ParsedRsl::refusing`] judges once it
+//! is fetched.
 //!
 //! Those a host declares before any request is sent: the `Content-Signal`
 //! lines of the robots.txt groups that apply ([`content_signals_refusing`],
 //! Cloudflare's Content Signals Policy: `ai-input` and `ai-train` each `yes`
-//! or `no`), and `TDMRep`'s [`TDMREP_FILE`], whose first rule whose
-//! location matches the request's path decides ([`tdmrep_file_refusing`]).
-//! [`SignalFiles`] keeps a Run's fetched files, one fetch per URL.
+//! or `no`, and `use=immediate|reference|full`), and `TDMRep`'s
+//! [`TDMREP_FILE`], whose first rule whose location matches the request's
+//! path decides ([`ParsedTdmRep::reservation_for`]). [`SignalFiles`] keeps a
+//! Run's parsed signal files, one fetch and one parse per URL.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 
 use aho_corasick::AhoCorasick;
@@ -31,14 +35,43 @@ use goodfetch_protocol::site_preferences::PURPOSE_VALUES;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use tokio::sync::OnceCell;
-
-use crate::sync::AsyncMutex as Mutex;
-use url::Url;
+use url::{Position, Url};
 
 use crate::headers::Headers;
+use crate::sync::Mutex;
 
 /// The path of `TDMRep`'s well-known file on an origin.
-pub(crate) const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
+const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
+
+/// The `TDMRep` well-known file of `url`'s origin (scheme, host and port),
+/// for an `http:` or `https:` URL with no userinfo, query or fragment.
+pub(crate) fn tdmrep_location(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    let mut location = url.clone();
+    location.set_path(TDMREP_FILE);
+    location.set_query(None);
+    location.set_fragment(None);
+    location.set_username("").ok()?;
+    location.set_password(None).ok()?;
+    Some(location)
+}
+
+/// The normalized HTTP(S) URL of an RSL license file: requires an `http:` or
+/// `https:` scheme and a host, preserves path and query, and strips userinfo
+/// and any `#fragment` so credentials are never forwarded and equivalent URLs
+/// share one cache entry.
+pub(crate) fn rsl_location(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    let mut location = url.clone();
+    location.set_fragment(None);
+    location.set_username("").ok()?;
+    location.set_password(None).ok()?;
+    Some(location)
+}
 
 /// The media type of an RSL license.
 const RSL_TYPE: &str = "application/rsl+xml";
@@ -71,13 +104,14 @@ impl Purpose {
         Self::ALL.get(at).copied()
     }
 
-    /// The aipref categories that govern the Purpose, the narrowest first.
+    /// The aipref categories that govern the Purpose, the narrowest first
+    /// (`draft-ietf-aipref-vocab-08`). `Purpose::Search` is never refused
+    /// (ADR 0086) and `Purpose::Collect` is governed by `TDMRep` and RSL `all`.
     fn categories(self) -> &'static [&'static str] {
         match self {
-            Self::Search => &[],
-            Self::AiInput => &["ai-use", "bulk"],
-            Self::AiTrain => &["train-ai", "bulk"],
-            Self::Collect => &["bulk"],
+            Self::AiInput => &["ai-use"],
+            Self::AiTrain => &["train-ai", "ai-use"],
+            Self::Search | Self::Collect => &[],
         }
     }
 
@@ -94,20 +128,36 @@ impl Purpose {
     fn rsl_usages(self) -> &'static [&'static str] {
         match self {
             Self::Search => &[],
-            Self::AiInput => &["ai-input", "ai-all", "all"],
+            Self::AiInput => &["ai-input", "ai-index", "ai-all", "all"],
             Self::AiTrain => &["ai-train", "ai-all", "all"],
             Self::Collect => &["all"],
         }
     }
 }
 
+/// The three-state `TDMRep` reservation value declared by an HTTP
+/// `tdm-reservation` header, an HTML `<meta name="tdm-reservation">` element,
+/// or an origin `/.well-known/tdmrep.json` rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TdmReservation {
+    /// No valid `0` or `1` reservation was stated.
+    #[default]
+    Unset,
+    /// Explicitly reserved (`1`).
+    Reserved,
+    /// Explicitly not reserved (`0`), overriding lower-precedence sources.
+    NotReserved,
+}
+
 /// The AI-use signals of one response: its headers and, read with
 /// [`UseSignals::with_markup_read`], its document's markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UseSignals {
-    /// What reserves the text and data mining rights, if anything does:
-    /// `TDMRep`'s header or `<meta>`.
-    reserved: Option<&'static str>,
+    /// What `TDMRep`'s HTTP `tdm-reservation` header says of the response.
+    header_tdm: TdmReservation,
+    /// What `TDMRep`'s HTML `<meta name="tdm-reservation">` says of the
+    /// document.
+    meta_tdm: TdmReservation,
     /// aipref's `Content-Usage` preferences, by category: `true` for `y`.
     usage: Vec<(String, bool)>,
     /// The RSL license its `Link` header names, as written.
@@ -129,19 +179,19 @@ impl UseSignals {
         let mut signals = Self::default();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("tdm-reservation") {
-                if value.trim() == "1" {
-                    signals.reserved = Some("TDMRep's `tdm-reservation: 1` header");
+                match value.trim() {
+                    "1" => signals.header_tdm = TdmReservation::Reserved,
+                    "0" => signals.header_tdm = TdmReservation::NotReserved,
+                    _ => {}
                 }
             } else if name.eq_ignore_ascii_case("content-usage") {
-                signals.usage.extend(value.split(',').filter_map(|member| {
-                    let (category, preference) = member.split_once('=')?;
-                    let allowed = match preference.trim() {
-                        "y" => true,
-                        "n" => false,
-                        _ => return None,
-                    };
-                    Some((category.trim().to_ascii_lowercase(), allowed))
-                }));
+                for (category, allowed) in robots_txt::parse_content_usage_dictionary(value) {
+                    if let Some(existing) = signals.usage.iter_mut().find(|(k, _)| *k == category) {
+                        existing.1 = allowed;
+                    } else {
+                        signals.usage.push((category, allowed));
+                    }
+                }
             } else if name.eq_ignore_ascii_case("link") && signals.license_header.is_none() {
                 signals.license_header = rsl_link(value).map(str::to_owned);
             }
@@ -164,16 +214,17 @@ impl UseSignals {
         if !names_signals(html) {
             return self.with_header_license(url);
         }
-        let reserves = document
+        let tdm_reservation = document
             .select_matcher(&readers.meta)
             .nodes()
             .iter()
-            .any(|meta| {
-                reserving(
+            .find_map(|meta| {
+                tdm_meta_reservation(
                     meta.attr("name").as_deref(),
                     meta.attr("content").as_deref(),
                 )
-            });
+            })
+            .unwrap_or(TdmReservation::Unset);
         let base_href = document
             .select_matcher(&readers.base)
             .attr("href")
@@ -187,7 +238,7 @@ impl UseSignals {
             .map(|href| href.to_string());
         self.with_markup_read(
             &MarkupRead {
-                reserves,
+                tdm_reservation,
                 base_href,
                 license_href,
             },
@@ -196,14 +247,14 @@ impl UseSignals {
     }
 
     /// These signals with those `read` of the markup of the document
-    /// fetched at `url`: its `<meta>` reserving its rights, and its RSL
+    /// fetched at `url`: its `<meta>` reservation state, and its RSL
     /// `<link>`, resolved against its base URL, unless the `Link` header
     /// named one, which is resolved against `url`.
     #[must_use]
     pub(crate) fn with_markup_read(self, read: &MarkupRead, url: &Url) -> Self {
         let mut signals = self.with_header_license(url);
-        if read.reserves && signals.reserved.is_none() {
-            signals.reserved = Some("TDMRep's `<meta name=\"tdm-reservation\">`");
+        if read.tdm_reservation != TdmReservation::Unset {
+            signals.meta_tdm = read.tdm_reservation;
         }
         if signals.license.is_some() {
             return signals;
@@ -231,22 +282,49 @@ impl UseSignals {
         self
     }
 
-    /// The signal that refuses `purpose`, named, if any.
-    pub(crate) fn refusing(&self, purpose: Purpose) -> Option<&'static str> {
+    /// The page-level `TDMRep` reservation state (`HTTP > <meta>`).
+    pub(crate) fn tdm_reservation_state(&self) -> TdmReservation {
+        match self.header_tdm {
+            TdmReservation::Unset => self.meta_tdm,
+            stated => stated,
+        }
+    }
+
+    /// The signal that refuses `purpose`, named, if any, combining the
+    /// response's headers and markup with the origin's `tdmrep.json`
+    /// reservation (`HTTP > <meta> > tdmrep.json`) and applicable
+    /// `robots.txt` `Content-Usage:` preferences (`HTTP > robots.txt`).
+    pub(crate) fn refusing_with(
+        &self,
+        purpose: Purpose,
+        origin_tdm: TdmReservation,
+        robots_usage: &[(String, bool)],
+    ) -> Option<&'static str> {
         if purpose == Purpose::Search {
             return None;
         }
-        if let Some(reserved) = self.reserved {
-            return Some(reserved);
+        match self.header_tdm {
+            TdmReservation::Reserved => return Some("TDMRep's `tdm-reservation: 1` header"),
+            TdmReservation::NotReserved => {}
+            TdmReservation::Unset => match self.meta_tdm {
+                TdmReservation::Reserved => {
+                    return Some("TDMRep's `<meta name=\"tdm-reservation\">`");
+                }
+                TdmReservation::NotReserved => {}
+                TdmReservation::Unset => {
+                    if origin_tdm == TdmReservation::Reserved {
+                        return Some("TDMRep's `/.well-known/tdmrep.json`");
+                    }
+                }
+            },
         }
-        let stated = purpose.categories().iter().find_map(|category| {
-            self.usage
-                .iter()
-                .rev()
-                .find(|(stated, _)| stated == category)
-                .map(|(_, allowed)| *allowed)
-        });
-        (stated == Some(false)).then_some("aipref's `Content-Usage` header")
+        match usage_preference(&self.usage, purpose) {
+            Some(false) => return Some("aipref's `Content-Usage` header"),
+            Some(true) => return None,
+            None => {}
+        }
+        (usage_preference(robots_usage, purpose) == Some(false))
+            .then_some("robots.txt's `Content-Usage` line")
     }
 
     /// The RSL license the response names: its `Link` header's, else its
@@ -262,24 +340,44 @@ impl UseSignals {
     }
 }
 
+/// The `Content-Usage` preference `usage` states for `purpose`, checking
+/// `purpose`'s governing categories narrowest-first.
+fn usage_preference(usage: &[(String, bool)], purpose: Purpose) -> Option<bool> {
+    purpose.categories().iter().find_map(|category| {
+        usage
+            .iter()
+            .rev()
+            .find(|(stated, _)| stated == category)
+            .map(|(_, allowed)| *allowed)
+    })
+}
+
 /// What a document's markup holds of its AI-use signals, read from its
 /// tree or by the streaming pass alike.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MarkupRead {
-    /// Whether a `<meta name="tdm-reservation" content="1">` reserves its
-    /// rights.
-    pub(crate) reserves: bool,
+    /// What `<meta name="tdm-reservation">` says of the document's rights.
+    pub(crate) tdm_reservation: TdmReservation,
     /// The `href` of its first `<base>` with one, as written.
     pub(crate) base_href: Option<String>,
     /// The `href` of its first RSL `<link>`, as written.
     pub(crate) license_href: Option<String>,
 }
 
-/// Whether a `<meta>` of the name `name` and the content `content` is
-/// `TDMRep`'s reserving the rights.
-pub(crate) fn reserving(name: Option<&str>, content: Option<&str>) -> bool {
-    name.is_some_and(|name| name.trim().eq_ignore_ascii_case("tdm-reservation"))
-        && content.is_some_and(|content| content.trim() == "1")
+/// The three-state `TDMRep` reservation declared by a `<meta>` of `name`
+/// and `content`, or `None` when it is not a valid `tdm-reservation` value.
+pub(crate) fn tdm_meta_reservation(
+    name: Option<&str>,
+    content: Option<&str>,
+) -> Option<TdmReservation> {
+    if !name.is_some_and(|name| name.trim().eq_ignore_ascii_case("tdm-reservation")) {
+        return None;
+    }
+    match content?.trim() {
+        "1" => Some(TdmReservation::Reserved),
+        "0" => Some(TdmReservation::NotReserved),
+        _ => None,
+    }
 }
 
 /// Whether a `<link>` of the relation `rel` and the type `kind` names an
@@ -323,21 +421,47 @@ fn rsl_link(value: &str) -> Option<&str> {
 
 /// The Content Signal, of `signals` (the `Content-Signal` lines of the
 /// robots.txt groups that apply, in file order), that refuses `purpose`,
-/// named, if any: the last line naming its signal decides.
+/// named, if any: a narrower explicit `ai-train`/`ai-input` signal wins over
+/// a broader `use` enum token (`immediate`, `reference`, `full`), and the
+/// last line naming a signal decides.
 pub(crate) fn content_signals_refusing(
-    signals: &[(String, bool)],
+    signals: &[(String, robots_txt::ContentSignalValue)],
     purpose: Purpose,
 ) -> Option<&'static str> {
-    let wanted = purpose.content_signal()?;
-    let allowed = signals
+    if purpose == Purpose::Search {
+        return None;
+    }
+    if let Some(wanted) = purpose.content_signal() {
+        match signals
+            .iter()
+            .rev()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value)
+        {
+            Some(robots_txt::ContentSignalValue::No) => {
+                return Some("robots.txt's `Content-Signal` line");
+            }
+            Some(robots_txt::ContentSignalValue::Yes) => return None,
+            Some(robots_txt::ContentSignalValue::Token(_)) | None => {}
+        }
+    }
+    let use_token = signals
         .iter()
         .rev()
-        .find(|(name, _)| name == wanted)
-        .map(|(_, allowed)| *allowed);
-    (allowed == Some(false)).then_some("robots.txt's `Content-Signal` line")
+        .find(|(name, _)| name == "use")
+        .and_then(|(_, value)| match value {
+            robots_txt::ContentSignalValue::Token(token) => Some(token.as_str()),
+            _ => None,
+        });
+    let refused_by_use = matches!(
+        (use_token, purpose),
+        (Some("immediate"), Purpose::AiTrain | Purpose::Collect)
+            | (Some("reference"), Purpose::AiTrain)
+    );
+    refused_by_use.then_some("robots.txt's `Content-Signal` line")
 }
 
-/// One rule of a `TDMRep` file.
+/// One raw rule of a `TDMRep` file.
 #[derive(serde::Deserialize)]
 struct TdmRepRule {
     location: String,
@@ -345,68 +469,109 @@ struct TdmRepRule {
     reservation: serde_json::Value,
 }
 
-/// Whether `TDMRep`'s well-known `file` reserves `url`'s rights against
-/// `purpose`, named: its first rule whose location matches the URL's path
-/// and query decides, a value other than `1` or `0` unset; a file that
-/// does not read reserves nothing. A location matches as a robots.txt
-/// rule's pattern does ([`robots_txt::matches`]): from the path's start,
-/// `*` any characters, a final `$` its end, case-sensitive, in one pass
-/// whatever the site wrote.
+/// One parsed rule of a `TDMRep` file: its location pattern and three-state
+/// reservation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedTdmRepRule {
+    location: String,
+    reservation: TdmReservation,
+}
+
+/// A parsed `TDMRep` rule table (`/.well-known/tdmrep.json`), kept once per
+/// origin per Run in [`SignalFiles`].
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedTdmRep {
+    rules: Arc<[ParsedTdmRepRule]>,
+}
+
+impl ParsedTdmRep {
+    /// The three-state reservation of the first rule whose location matches
+    /// `url`'s path and query.
+    pub(crate) fn reservation_for(&self, url: &Url) -> TdmReservation {
+        let target = robots_txt::target(url);
+        self.rules
+            .iter()
+            .find(|rule| robots_txt::matches(&rule.location, &target))
+            .map_or(TdmReservation::Unset, |rule| rule.reservation)
+    }
+}
+
+/// What a fetched `TDMRep` file parsed to: a rule table (or `None` when
+/// absent/malformed), or a JSON depth limit violation.
+pub(crate) type TdmRepOutcome = Result<Option<ParsedTdmRep>, LimitExceeded>;
+
+/// Parses a `TDMRep` well-known JSON `file` read from `location` under
+/// `limits`.
 ///
 /// # Errors
 ///
-/// The file, read from `location`, nests past `limits`' depth: it says
-/// nothing that can be read, and a site's reservation is not taken as unset
-/// for it.
-pub(crate) fn tdmrep_file_refusing(
-    file: &[u8],
-    (location, url): (&Url, &Url),
-    purpose: Purpose,
-    limits: &Limits,
-) -> Result<Option<&'static str>, LimitExceeded> {
-    if purpose == Purpose::Search {
-        return Ok(None);
-    }
+/// The file nests past `limits`' depth (`network.max_json_depth`).
+fn parse_tdmrep_file(file: &[u8], location: &Url, limits: &Limits) -> TdmRepOutcome {
     let json = match parse_json(location.as_str(), file, limits) {
         Ok(json) => json,
         Err(JsonFailure::Limit(limit)) => return Err(limit),
         Err(JsonFailure::Malformed(_)) => return Ok(None),
     };
-    let Ok(rules) = serde_json::from_value::<Vec<TdmRepRule>>(json) else {
+    let Ok(raw_rules) = serde_json::from_value::<Vec<TdmRepRule>>(json) else {
         return Ok(None);
     };
-    let target = robots_txt::target(url);
-    Ok(rules
-        .iter()
-        .find(|rule| robots_txt::matches(&rule.location, &target))
-        .filter(|rule| rule.reservation.as_u64() == Some(1))
-        .map(|_| "TDMRep's `/.well-known/tdmrep.json`"))
+    let rules: Arc<[ParsedTdmRepRule]> = raw_rules
+        .into_iter()
+        .map(|rule| {
+            let reservation = match rule.reservation.as_u64() {
+                Some(1) => TdmReservation::Reserved,
+                Some(0) => TdmReservation::NotReserved,
+                _ => TdmReservation::Unset,
+            };
+            ParsedTdmRepRule {
+                location: rule.location,
+                reservation,
+            }
+        })
+        .collect();
+    Ok(Some(ParsedTdmRep { rules }))
 }
 
-/// Whether the RSL `file` refuses `purpose`, named: it does when it holds
-/// a license and none permits the Purpose's usage. A license refuses a
-/// usage it prohibits, or one its `<permits type="usage">` leaves out; a
-/// prohibition wins. A file that does not read refuses nothing.
-pub(crate) fn rsl_refusing(file: &[u8], purpose: Purpose) -> Option<&'static str> {
-    if purpose == Purpose::Search {
-        return None;
+/// A parsed RSL license list, kept once per URL per Run in [`SignalFiles`].
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedRsl {
+    licenses: Arc<[RslLicense]>,
+}
+
+impl ParsedRsl {
+    /// Whether this parsed RSL file refuses `purpose`, named: it does when it
+    /// holds a license and none permits the Purpose's usage. A license refuses
+    /// a usage it prohibits, or one its `<permits type="usage">` leaves out; a
+    /// prohibition wins.
+    pub(crate) fn refusing(&self, purpose: Purpose) -> Option<&'static str> {
+        if purpose == Purpose::Search {
+            return None;
+        }
+        let usages = purpose.rsl_usages();
+        let covers =
+            |tokens: &[String]| tokens.iter().any(|token| usages.contains(&token.as_str()));
+        let refuses = |license: &RslLicense| {
+            license.prohibits.as_deref().is_some_and(covers)
+                || license
+                    .permits
+                    .as_deref()
+                    .is_some_and(|permits| !covers(permits))
+        };
+        (!self.licenses.is_empty() && self.licenses.iter().all(refuses)).then_some("an RSL license")
     }
-    let licenses = rsl_licenses(file)?;
-    let usages = purpose.rsl_usages();
-    let covers = |tokens: &[String]| tokens.iter().any(|token| usages.contains(&token.as_str()));
-    let refuses = |license: &RslLicense| {
-        license.prohibits.as_deref().is_some_and(covers)
-            || license
-                .permits
-                .as_deref()
-                .is_some_and(|permits| !covers(permits))
-    };
-    (!licenses.is_empty() && licenses.iter().all(refuses)).then_some("an RSL license")
+}
+
+/// Parses an RSL XML `file` into its license list; `None` when it is not
+/// valid XML.
+fn parse_rsl_file(file: &[u8]) -> Option<ParsedRsl> {
+    rsl_licenses(file).map(|licenses| ParsedRsl {
+        licenses: Arc::from(licenses),
+    })
 }
 
 /// What one RSL `<license>` says of usage: its permitted and prohibited
 /// tokens, when it states them.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct RslLicense {
     permits: Option<Vec<String>>,
     prohibits: Option<Vec<String>>,
@@ -462,40 +627,92 @@ fn is_usage(element: &BytesStart<'_>) -> bool {
         .is_some_and(|attribute| attribute.value.as_ref() == b"usage")
 }
 
-/// A Run's fetched signal files, `TDMRep`'s well-known file and RSL
-/// licenses, each fetched once by URL however many requests read it; a
-/// fetch that answered no `2xx` keeps no body. Cheap to clone; every clone
-/// shares the files.
+/// The most entries retained per signal-file cache (`tdmrep` and `rsl`) in
+/// [`SignalFiles`] (STYLE.md: a collection that grows with load is bounded).
+pub(crate) const MAX_SIGNAL_FILES: usize = 256;
+
+/// One cached URL and its lazy parsed cell in [`SignalFiles`].
+type SignalCellEntry<T> = (String, Arc<OnceCell<T>>);
+
+/// A bounded LRU table of parsed signal files behind a mutex.
+type SignalCellCache<T> = Mutex<VecDeque<SignalCellEntry<T>>>;
+
+/// A Run's parsed signal files, `TDMRep`'s well-known file and RSL
+/// licenses, each fetched and parsed once per cached URL however many
+/// requests read it; a fetch that answered no `2xx` keeps no file. Each
+/// cache holds at most [`MAX_SIGNAL_FILES`] entries in LRU order. Cheap to
+/// clone; every clone shares the parsed caches.
 #[derive(Clone, Default)]
 pub(crate) struct SignalFiles {
-    files: Arc<Mutex<HashMap<String, Arc<SignalFile>>>>,
+    tdmrep: Arc<SignalCellCache<TdmRepOutcome>>,
+    rsl: Arc<SignalCellCache<Option<ParsedRsl>>>,
 }
 
-/// One signal file of [`SignalFiles`]: its body once fetched.
-type SignalFile = OnceCell<Option<Arc<[u8]>>>;
+/// Looks up `key` in a bounded LRU `cache`, promoting hits to the back and
+/// evicting the oldest entry when inserting past [`MAX_SIGNAL_FILES`].
+fn lru_cell<T>(cache: &SignalCellCache<T>, key: &str) -> Arc<OnceCell<T>> {
+    let mut entries = cache.lock();
+    if let Some(position) = entries.iter().position(|(stored, _)| stored == key) {
+        let entry = entries
+            .remove(position)
+            .expect("invariant: position came from entries");
+        let cell = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        return cell;
+    }
+    if entries.len() == MAX_SIGNAL_FILES {
+        entries.pop_front();
+    }
+    let cell = Arc::new(OnceCell::new());
+    entries.push_back((key.to_owned(), Arc::clone(&cell)));
+    cell
+}
 
 impl SignalFiles {
-    /// The body at `url`: kept, or fetched with `fetch` by the first
-    /// reader, every concurrent reader waiting for that fetch.
+    /// The parsed `TDMRep` rule table at `url`: kept, or fetched with `fetch`
+    /// and parsed under `limits` by the first reader, every concurrent reader
+    /// waiting for that fetch and parse.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future of the reader whose `fetch` runs drops that
-    /// fetch and keeps nothing: a concurrent or later reader fetches the
-    /// file with its own. Dropping any other reader's future loses only
-    /// its answer.
-    pub(crate) async fn read<F>(&self, url: &Url, fetch: F) -> Option<Arc<[u8]>>
+    /// fetch and keeps nothing: a concurrent or later reader fetches and
+    /// parses the file with its own. Dropping any other reader's future loses
+    /// only its answer.
+    pub(crate) async fn tdmrep<F>(&self, url: &Url, limits: &Limits, fetch: F) -> TdmRepOutcome
     where
         F: Future<Output = Option<Vec<u8>>>,
     {
-        let cell = Arc::clone(
-            self.files
-                .lock()
-                .await
-                .entry(url.as_str().to_owned())
-                .or_default(),
-        );
-        cell.get_or_init(|| async { fetch.await.map(Arc::from) })
+        let key = &url[..Position::AfterQuery];
+        let cell = lru_cell(&self.tdmrep, key);
+        cell.get_or_init(|| async {
+            match fetch.await {
+                Some(body) => parse_tdmrep_file(&body, url, limits),
+                None => Ok(None),
+            }
+        })
+        .await
+        .clone()
+    }
+
+    /// The parsed RSL license list at `url` (normalized via [`rsl_location`]):
+    /// kept, or fetched with `fetch` and parsed by the first reader, every
+    /// concurrent reader waiting for that fetch and parse. Returns `None`
+    /// without invoking `fetch` for non-HTTP(S) URLs.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future of the reader whose `fetch` runs drops that
+    /// fetch and keeps nothing: a concurrent or later reader fetches and
+    /// parses the file with its own. Dropping any other reader's future loses
+    /// only its answer.
+    pub(crate) async fn rsl<F>(&self, url: &Url, fetch: F) -> Option<ParsedRsl>
+    where
+        F: Future<Output = Option<Vec<u8>>>,
+    {
+        let location = rsl_location(url)?;
+        let cell = lru_cell(&self.rsl, location.as_str());
+        cell.get_or_init(|| async { fetch.await.and_then(|body| parse_rsl_file(&body)) })
             .await
             .clone()
     }

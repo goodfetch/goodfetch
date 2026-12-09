@@ -1,0 +1,42 @@
+# goodfetch-x402-wire's cargo-fuzz targets (ADR 0067; TESTING.md, Fuzzing),
+# outside the workspace: each target's body is a plain function of the crate,
+# whose seeds and past crashers `fuzz_replay!` replays from `fuzz/<target>/` on
+# every OS. Build and run with the pinned nightly, the git-ignored corpus first
+# so a run never grows the committed seeds:
+# `cargo fuzz run payment_required fuzz/corpus/payment_required
+# fuzz/payment_required/seeds -- -dict=fuzz/payment_required/dictionary.dict`.
+[package]
+name = "goodfetch-x402-wire-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+workspace = "../../../../fuzz"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+goodfetch-x402-wire = { path = ".." }
+goodfetch-fuzz-union = { path = "../../../../fuzz/union" }
+libfuzzer-sys = "0.4.10"
+
+[[bin]]
+name = "payment_required"
+path = "fuzz_targets/payment_required.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payment_signature"
+path = "fuzz_targets/payment_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payment_response"
+path = "fuzz_targets/payment_response.rs"
+test = false
+doc = false
+bench = false

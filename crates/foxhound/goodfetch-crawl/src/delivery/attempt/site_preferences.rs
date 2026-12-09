@@ -146,17 +146,25 @@ impl On<'_> {
     /// read once for the Run (`HandOver::site_file`): nothing when none refuses the
     /// Run's `site_preferences.purpose`, else the attempt's answer, its
     /// handler never run.
-    pub(super) async fn document_refusal(&self, signals: &UseSignals) -> Option<Answer> {
+    pub(super) async fn document_refusal(&self, url: &str, signals: &UseSignals) -> Option<Answer> {
         let (run, leased) = (self.run, self.leased);
         self.hand_over
             .of_run
             .site_preferences
-            .document_judged(&leased.crawl_request.url, signals, |location| {
-                self.hand_over.site_file(location)
-            })
+            .document_judged(
+                url,
+                signals,
+                Some(&self.hand_over.of_run.robots_txt),
+                |location| self.hand_over.site_file(location),
+            )
             .await
             .err()
-            .map(|refusal| answer(run.identity(), leased.crawl_request.id.as_str(), refusal))
+            .map(|not_allowed| match not_allowed {
+                NotAllowed::Refused(refusal) => {
+                    answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
+                }
+                NotAllowed::PastALimit(limit) => failed(&limit.error()),
+            })
     }
 }
 

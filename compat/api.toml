@@ -719,3 +719,11 @@ reason = "`CrawlRequestEnqueueLinksParams.include` and `.exclude` widen from `st
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated SitemapRule"
 reason = "`SitemapRule.pattern` widens from `string` to `LinkPattern` (`string | UrlMatcher`) so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated SigningKeyDirectory"
+reason = "Exported Web Bot Auth key directories bind the JSON key set body via RFC 9530 `Content-Digest` (ADR 0045, issue 4609): `SigningKeyDirectory` gains required `contentDigest`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types SigningKeyDirectory"
+reason = "Exported Web Bot Auth key directories bind the JSON key set body via RFC 9530 `Content-Digest` (ADR 0045, issue 4609): `SigningKeyDirectory` gains required `contentDigest`."

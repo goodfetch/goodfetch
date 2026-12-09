@@ -22,7 +22,7 @@ use goodfetch_test_support::ROUTES;
 use hmac::{Hmac, Mac as _};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use web_bot_auth::components::{
     CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParametersSet,
 };
@@ -121,16 +121,24 @@ fn start_key_directory() -> String {
     let mut key_value = serde_json::to_value(key_jwk).expect("jwk json");
     key_value["kid"] = json!(thumbprint);
     let body = json!({ "keys": [key_value] }).to_string();
+    let digest = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(body.as_bytes()))
+    );
     let (input, signature) = sign_wba(
         &AGENT_KEY,
         "http-message-signatures-directory",
         "sig1",
         1,
-        IndexMap::from([authority_component(&host, true)]),
+        IndexMap::from([
+            authority_component(&host, true),
+            field_component("content-digest", &digest),
+        ]),
     );
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/http-message-signatures-directory+json\r\n\
-         Signature-Input: {input}\r\nSignature: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         Content-Digest: {digest}\r\nSignature-Input: {input}\r\nSignature: {signature}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     std::thread::spawn(move || {
@@ -304,6 +312,37 @@ fn assert_v2_payment_required(
     );
     assert_eq!(accept["extra"]["facilitator"], expected_facilitator);
     assert_eq!(accept["extra"]["paymentIdentifierSupported"], true);
+    assert_eq!(
+        body["extensions"]["payment-identifier"]["info"]["required"],
+        false
+    );
+}
+
+fn assert_v2_payment_response(
+    resp: &crate::proving_ground::Answer,
+    expected_network: &str,
+    expected_payer: &str,
+    expected_settled_amount: &str,
+) {
+    let header_raw = resp
+        .header("payment-response")
+        .expect("payment-response header");
+    let decoded: Value = serde_json::from_slice(
+        &BASE64
+            .decode(header_raw.as_bytes())
+            .expect("base64 payment-response"),
+    )
+    .expect("json payment-response");
+    assert_eq!(decoded["success"], true);
+    assert_eq!(decoded["network"], expected_network);
+    assert_eq!(decoded["payer"], expected_payer);
+    assert_eq!(decoded["settledAmount"], expected_settled_amount);
+    assert!(
+        decoded["transaction"]
+            .as_str()
+            .is_some_and(|tx| tx.starts_with("0x")),
+        "payment-response transaction must be a hex hash: {decoded}"
+    );
 }
 
 fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> &'a str {
@@ -625,7 +664,7 @@ fn x402_exact_and_upto_settle_on_local_chain() {
     );
     let resp = ground.get_with_headers(&url2, &[("payment-signature", &ok_exact)]);
     assert_eq!(resp.status, 200);
-    assert!(resp.header("payment-response").is_some());
+    assert_v2_payment_response(&resp, &accounts.network, &accounts.sender, "10000");
 
     let replay = ground.get_with_headers(&url2, &[("payment-signature", &ok_exact)]);
     assert_eq!(replay.status, 402);
@@ -720,6 +759,7 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
     );
     let resp3 = ground.get_with_headers(&url3, &[("payment-signature", &ok_upto)]);
     assert_eq!(resp3.status, 200);
+    assert_v2_payment_response(&resp3, &accounts.network, &accounts.sender, "10000");
 
     let replay3 = ground.get_with_headers(&url3, &[("payment-signature", &ok_upto)]);
     assert_eq!(replay3.status, 402);
@@ -770,6 +810,8 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
         .read_json()
         .expect("settle json");
     assert_eq!(settle_ok["success"], true);
+    assert_eq!(settle_ok["settledAmount"], "10000");
+    assert_eq!(settle_ok["network"], accounts.network);
 
     let settle_replay: Value = ureq::post(&format!("{}/settle", accounts.facilitator))
         .send_json(json!({
@@ -782,6 +824,8 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
         .expect("settle replay json");
     assert_eq!(settle_replay["success"], false);
     assert_eq!(settle_replay["errorReason"], "replay");
+    assert_eq!(settle_replay["network"], accounts.network);
+    assert_eq!(settle_replay["transaction"], "");
 }
 
 #[test]
@@ -864,7 +908,7 @@ fn x402_batch_settlement_requires_web_bot_auth() {
     ];
     let ok_batch = ground.get_with_headers(&url4, &ok_headers);
     assert_eq!(ok_batch.status, 200);
-    assert!(ok_batch.header("payment-response").is_some());
+    assert_v2_payment_response(&ok_batch, &accounts.network, &accounts.sender, "10000");
 
     // Replaying the same Web Bot Auth signature on paid/4 is refused as replay.
     let wba_replay = ground.get_with_headers(&url4, &ok_headers);

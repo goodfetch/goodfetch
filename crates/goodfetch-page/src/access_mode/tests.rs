@@ -6,6 +6,7 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
+use goodfetch_engine::request_signing::SignatureProfile;
 use goodfetch_engine::settings::{Layers, Resolved, Values, resolve as resolve_settings};
 use goodfetch_identity_profile::{EngineFamily, IdentitySeed};
 use goodfetch_protocol::catalog::Product;
@@ -51,8 +52,12 @@ fn standard(layer: SettingsLayer) -> SessionIdentityPlan {
 }
 
 /// An `identified` plan chosen in `layer`, signing with `env:BOT_KEY`, set
-/// in `key_layer`, for the directory at `https://bot.example`.
-fn identified(layer: SettingsLayer, key_layer: SettingsLayer) -> SessionIdentityPlan {
+/// in `key_layer`, for the directory at `https://bot.example` under `profile`.
+fn identified_with(
+    layer: SettingsLayer,
+    key_layer: SettingsLayer,
+    profile: SignatureProfile,
+) -> SessionIdentityPlan {
     SessionIdentityPlan {
         mode: AccessMode::Identified,
         layer,
@@ -61,8 +66,15 @@ fn identified(layer: SettingsLayer, key_layer: SettingsLayer) -> SessionIdentity
             key: SecretReference::parse("env:BOT_KEY").expect("a Secret reference"),
             layer: key_layer,
             agent: "https://bot.example".to_owned(),
+            profile,
         }),
     }
+}
+
+/// An `identified` plan chosen in `layer`, signing with `env:BOT_KEY`, set
+/// in `key_layer`, for the directory at `https://bot.example`.
+fn identified(layer: SettingsLayer, key_layer: SettingsLayer) -> SessionIdentityPlan {
+    identified_with(layer, key_layer, SignatureProfile::Cloudflare)
 }
 
 /// A `stealth` plan chosen in `layer`: `stealth`'s defaults, as `set`
@@ -117,7 +129,7 @@ const NOTHING: Value = Value::Null;
 /// Covers: setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.generated_identity, setting:browser.headless_shell
 /// Covers: setting:stealth.identity.os, setting:stealth.identity.device, setting:stealth.identity.brand
 /// Covers: setting:stealth.human_input, setting:stealth.chromium_build, setting:stealth.allow_runtime
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent
+/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
 #[rstest]
 // Modes, on a fresh Session of the Chromium family.
 #[case::nothing_set_is_standard(json!({}), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
@@ -164,6 +176,12 @@ const NOTHING: Value = Value::Null;
 #[case::an_inherited_masking_item_yields_to_identified(json!({ "browser": { "access_mode": "identified" } }), json!({ "stealth": { "human_input": true, "chromium_build": "clearcote" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example" } }), json!({}), NOTHING, BrowserFamily::Chromium, Ok(identified(RUN, RUN)))]
 // What an `identified` Session signs with.
 #[case::identified_signs_with_its_own_key(json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(identified(RUN, RUN)))]
+#[case::identified_with_ietf_01_profile(json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example", "signature_profile": "ietf_01" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(identified_with(RUN, RUN, SignatureProfile::Ietf01)))]
+#[case::identified_inherits_ietf_01_profile_from_run(json!({}), json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example", "signature_profile": "ietf_01" } }), json!({}), NOTHING, BrowserFamily::Chromium, Ok(identified_with(RUN, RUN, SignatureProfile::Ietf01)))]
+#[case::signature_profile_set_on_a_standard_session(json!({ "identified": { "signature_profile": "ietf_01" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::SigningNotIdentified { key: "identified.signature_profile", mode: AccessMode::Standard }))]
+#[case::signature_profile_set_on_a_stealth_session(json!({ "browser": { "access_mode": "stealth" }, "identified": { "signature_profile": "ietf_01" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::SigningNotIdentified { key: "identified.signature_profile", mode: AccessMode::Stealth }))]
+#[case::signature_profile_set_on_a_borrowed_browser(json!({ "identified": { "signature_profile": "ietf_01" } }), json!({}), json!({}), json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" }), BrowserFamily::Chromium, Err(Refusal::OnBorrowed { key: "identified.signature_profile", source: "cdp_url" }))]
+#[case::inherited_signature_profile_yields_to_standard(json!({}), json!({ "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example", "signature_profile": "ietf_01" } }), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
 #[case::identified_without_a_key(json!({ "browser": { "access_mode": "identified" }, "identified": { "signature_agent": "https://bot.example" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::UnsignedIdentified { key: "identified.signing_key", layer: RUN }))]
 #[case::identified_without_an_agent(json!({}), json!({}), json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY" } }), NOTHING, BrowserFamily::Chromium, Err(Refusal::UnsignedIdentified { key: "identified.signature_agent", layer: USER }))]
 #[case::a_masking_item_is_refused_before_a_missing_key(json!({ "browser": { "access_mode": "identified" }, "stealth": { "human_input": true } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::MaskingOnIdentified { key: "stealth.human_input" }))]

@@ -15816,6 +15816,11 @@ export interface SigningKeyDirectory {
    */
   body: string;
   /**
+   * The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)
+   * over `body`.
+   */
+  contentDigest: string;
+  /**
    * The response's `Content-Type`.
    */
   contentType: string;

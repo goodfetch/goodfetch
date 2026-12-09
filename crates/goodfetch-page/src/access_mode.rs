@@ -22,6 +22,7 @@
 #[cfg(test)]
 mod tests;
 
+use goodfetch_engine::request_signing::SignatureProfile;
 use goodfetch_engine::run::settings_error;
 use goodfetch_engine::settings::{Resolved, SettingsError, Values, catalog_value, value_as};
 use goodfetch_engine::{CallContext, CallError};
@@ -31,10 +32,11 @@ use goodfetch_identity_profile::{
 };
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::page::access_mode::{
-    BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY,
-    STEALTH_ALLOW_RUNTIME, STEALTH_CHROMIUM_BUILD, STEALTH_FINGERPRINT_METHOD,
-    STEALTH_GENERATED_IDENTITY, STEALTH_HUMAN_INPUT, STEALTH_IDENTITY_BRAND,
-    STEALTH_IDENTITY_DEVICE, STEALTH_IDENTITY_OS, STEALTH_ITEMS, masks,
+    BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, IDENTIFIED_SIGNATURE_AGENT,
+    IDENTIFIED_SIGNATURE_PROFILE, IDENTIFIED_SIGNING_KEY, STEALTH_ALLOW_RUNTIME,
+    STEALTH_CHROMIUM_BUILD, STEALTH_FINGERPRINT_METHOD, STEALTH_GENERATED_IDENTITY,
+    STEALTH_HUMAN_INPUT, STEALTH_IDENTITY_BRAND, STEALTH_IDENTITY_DEVICE, STEALTH_IDENTITY_OS,
+    STEALTH_ITEMS, masks,
 };
 use goodfetch_protocol::page::{BROWSER_HEADLESS, BROWSER_HEADLESS_SHELL};
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -297,12 +299,14 @@ impl SessionIdentityPlan {
 
 /// What an `identified` Session signs its requests with (ADR 0045): the
 /// Secret reference of its key, resolved once when the Session opens, the
-/// layer that set it, and where a site reads the key directory.
+/// layer that set it, where a site reads the key directory, and its wire
+/// profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SigningPlan {
     pub(crate) key: SecretReference,
     pub(crate) layer: SettingsLayer,
     pub(crate) agent: String,
+    pub(crate) profile: SignatureProfile,
 }
 
 /// Resolves a Run's Access mode and Web Bot Auth signing plan from its
@@ -852,10 +856,17 @@ fn signing_plan(
         .0
         .as_str()
         .ok_or_else(|| missing(IDENTIFIED_SIGNATURE_AGENT.name))?;
+    let profile = choice(
+        &IDENTIFIED_SIGNATURE_PROFILE,
+        settings.scoped(&IDENTIFIED_SIGNATURE_PROFILE).0,
+        &SignatureProfile::ALL,
+        SignatureProfile::as_str,
+    );
     Ok(SigningPlan {
         key,
         layer: key_scope.layer(),
         agent: agent.to_owned(),
+        profile,
     })
 }
 

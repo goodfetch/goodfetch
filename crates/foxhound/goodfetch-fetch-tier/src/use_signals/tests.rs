@@ -13,8 +13,8 @@ use rstest::rstest;
 use url::Url;
 
 use super::{
-    Purpose, SignalNames, UseSignals, content_signals_refusing, names_signals, rsl_refusing,
-    tdmrep_file_refusing,
+    Purpose, SignalNames, TdmReservation, UseSignals, content_signals_refusing, names_signals,
+    rsl_refusing, tdmrep_file_refusing,
 };
 use crate::headers::Headers;
 use crate::untouched::{UntouchedDemand, UntouchedReaders};
@@ -47,11 +47,14 @@ fn refused(pairs: &[(&str, &str)]) -> [bool; 3] {
 #[case::a_tdm_reservation_in_any_case(&[("TDM-Reservation", " 1 ")], [true, true, true])]
 #[case::no_tdm_reservation(&[("tdm-reservation", "0")], [false, false, false])]
 #[case::aipref_refusing_training(&[("content-usage", "train-ai=n")], [false, true, false])]
-#[case::aipref_refusing_ai_use(&[("content-usage", "ai-use=n, search=y")], [true, false, false])]
-#[case::aipref_refusing_all_processing(&[("content-usage", "bulk=n")], [true, true, true])]
-#[case::the_narrower_preference_wins(&[("content-usage", "bulk=n, train-ai=y")], [true, false, true])]
+#[case::aipref_refusing_ai_use(&[("content-usage", "ai-use=n, search=y")], [true, true, false])]
+#[case::aipref_refusing_all_processing(&[("content-usage", "bulk=n")], [false, false, false])]
+#[case::the_narrower_preference_wins(&[("content-usage", "ai-use=n, train-ai=y")], [true, false, false])]
 #[case::aipref_allowing(&[("content-usage", "train-ai=y")], [false, false, false])]
 #[case::aipref_unknown_values_say_nothing(&[("content-usage", "train-ai, ai-use=maybe")], [false, false, false])]
+#[case::aipref_uppercase_keys_are_ignored(&[("content-usage", "Train-AI=n, AI-Use=n")], [false, false, false])]
+#[case::aipref_narrower_refusal_overrides_broader_allow(&[("content-usage", "ai-use=y, train-ai=n")], [false, true, false])]
+#[case::aipref_search_refusal_does_not_affect_other_purposes(&[("content-usage", "search=n")], [false, false, false])]
 fn a_signal_refuses_the_purposes_it_names(
     #[case] pairs: &[(&str, &str)],
     #[case] expected: [bool; 3],
@@ -63,7 +66,7 @@ fn a_signal_refuses_the_purposes_it_names(
 fn no_signal_is_judged_against_search() {
     let signals = UseSignals::of(&headers(&[
         ("tdm-reservation", "1"),
-        ("content-usage", "bulk=n, search=n"),
+        ("content-usage", "ai-use=n, search=n"),
     ]));
 
     assert_eq!(signals.refusing(Purpose::Search), None);
@@ -121,6 +124,40 @@ fn a_content_signal_refuses_the_purpose_it_names(
         refusals(|purpose| content_signals_refusing(&signals, purpose)),
         expected
     );
+}
+
+#[rstest]
+#[case::use_immediate(&[("use", "immediate")], [false, true, true])]
+#[case::use_reference(&[("use", "reference")], [false, true, false])]
+#[case::use_full(&[("use", "full")], [false, false, false])]
+#[case::explicit_train_yes_beats_use_immediate(&[("use", "immediate"), ("ai-train", "yes")], [false, false, true])]
+#[case::explicit_train_yes_before_use_immediate_still_wins(&[("ai-train", "yes"), ("use", "immediate")], [false, false, true])]
+#[case::explicit_train_no_beats_use_full(&[("use", "full"), ("ai-train", "no")], [false, true, false])]
+#[case::explicit_input_no_beats_use_full(&[("use", "full"), ("ai-input", "no")], [true, false, false])]
+#[case::last_use_token_wins(&[("use", "immediate"), ("use", "full")], [false, false, false])]
+fn a_content_signal_enum_value_refuses_the_purposes_it_governs(
+    #[case] pairs: &[(&str, &str)],
+    #[case] expected: [bool; 3],
+) {
+    use goodfetch_engine::robots_txt::ContentSignalValue;
+
+    let signals: Vec<(String, ContentSignalValue)> = pairs
+        .iter()
+        .map(|(name, value)| {
+            let parsed = match *value {
+                "yes" => ContentSignalValue::Yes,
+                "no" => ContentSignalValue::No,
+                token => ContentSignalValue::Token(token.to_owned()),
+            };
+            ((*name).to_owned(), parsed)
+        })
+        .collect();
+
+    assert_eq!(
+        refusals(|purpose| content_signals_refusing(&signals, purpose)),
+        expected
+    );
+    assert_eq!(content_signals_refusing(&signals, Purpose::Search), None);
 }
 
 fn url(text: &str) -> Url {
@@ -266,6 +303,14 @@ fn license(body: &str) -> String {
 #[case::permitting_input(
     license(r#"<permits type="usage">search ai-input</permits>"#),
     [false, true, true]
+)]
+#[case::permitting_ai_index(
+    license(r#"<permits type="usage">ai-index</permits>"#),
+    [false, true, true]
+)]
+#[case::prohibiting_ai_index(
+    license(r#"<prohibits type="usage">ai-index</prohibits>"#),
+    [true, false, false]
 )]
 #[case::a_prohibition_wins(
     license(r#"<permits type="usage">ai-all</permits><prohibits type="usage">ai-train</prohibits>"#),
@@ -434,6 +479,63 @@ fn a_document_whose_tree_the_pass_cannot_vouch_for_is_parsed_once() {
 }
 
 #[rstest]
+#[case::header_zero_overrides_meta_one_and_origin_one(
+    &[("tdm-reservation", "0")],
+    r#"<meta name="tdm-reservation" content="1">"#,
+    TdmReservation::Reserved,
+    false
+)]
+#[case::header_one_overrides_meta_zero_and_origin_zero(
+    &[("tdm-reservation", "1")],
+    r#"<meta name="tdm-reservation" content="0">"#,
+    TdmReservation::NotReserved,
+    true
+)]
+#[case::meta_zero_overrides_origin_one(
+    &[],
+    r#"<meta name="tdm-reservation" content="0">"#,
+    TdmReservation::Reserved,
+    false
+)]
+#[case::meta_one_overrides_origin_zero(
+    &[],
+    r#"<meta name="tdm-reservation" content="1">"#,
+    TdmReservation::NotReserved,
+    true
+)]
+#[case::origin_one_applies_when_page_signals_are_unset(
+    &[],
+    "",
+    TdmReservation::Reserved,
+    true
+)]
+fn tdmrep_precedence_is_http_header_over_meta_over_origin_file(
+    #[case] header_pairs: &[(&str, &str)],
+    #[case] head: &str,
+    #[case] origin: TdmReservation,
+    #[case] expected_refused: bool,
+) {
+    let at = url("https://example.test/catalog/1");
+    let html = document(head);
+    let (streamed, parses) = read_markup(&headers(header_pairs), &html, &at);
+    let tree = {
+        let work = CountedWork::default();
+        let readers = UntouchedReaders::of(UntouchedDemand::default(), &work);
+        let parsed = work.parse_html(Row::PageParses, &html);
+        readers.use_signals(
+            UseSignals::of(&headers(header_pairs)),
+            (&html, &parsed),
+            &at,
+        )
+    };
+    assert_eq!((&streamed, parses), (&tree, 0));
+    assert_eq!(
+        refusals(|purpose| streamed.refusing_with(purpose, origin, &[])),
+        [expected_refused; 3]
+    );
+}
+
+#[rstest]
 #[case::none("<p>tdm reservation, application/rsl xml</p>", false)]
 #[case::a_reservation(r#"<meta name="tdm-reservation" content="1">"#, true)]
 #[case::in_any_case(r#"<meta name="TDM-Reservation" content="1">"#, true)]
@@ -453,4 +555,96 @@ fn a_signals_name_is_found_split_at_every_byte_as_whole(#[case] html: &str, #[ca
         names.read(std::slice::from_ref(byte));
     }
     assert_eq!(names.named(), named, "byte by byte");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SignalFiles cache and cancel-safety checks"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count fetch invocations"
+)]
+#[tokio::test]
+async fn signal_files_caches_parsed_tdmrep_and_rsl_once_per_url_and_stays_cancel_safe() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    let files = super::SignalFiles::default();
+    let tdm_url = url(FILE);
+    let rsl_url = url("https://example.test/license.xml");
+    let limits = Limits::default();
+
+    // Cancel safety: dropping a pending fetch keeps nothing so a later reader fetches and caches.
+    {
+        let mut pending = pin!(files.tdmrep(&tdm_url, &limits, std::future::pending()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    {
+        let mut pending = pin!(files.rsl(&rsl_url, std::future::pending()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    let tdm_fetches = Arc::new(AtomicUsize::new(0));
+    let first_tdm = files
+        .tdmrep(&tdm_url, &limits, {
+            let fetches = Arc::clone(&tdm_fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(CATALOG_RESERVED.as_bytes().to_vec())
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let second_tdm = files
+        .tdmrep(&tdm_url, &limits, {
+            let fetches = Arc::clone(&tdm_fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(CATALOG_RESERVED.as_bytes().to_vec())
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tdm_fetches.load(Ordering::SeqCst), 1);
+    assert!(first_tdm.shares_parsed_rules(&second_tdm));
+    assert_eq!(
+        second_tdm.reservation_for(&url("https://example.test/catalog/1")),
+        super::TdmReservation::Reserved
+    );
+
+    let rsl_fetches = Arc::new(AtomicUsize::new(0));
+    let rsl_body = license(r#"<prohibits type="usage">ai-index</prohibits>"#);
+    let first_rsl = files
+        .rsl(&rsl_url, {
+            let fetches = Arc::clone(&rsl_fetches);
+            let body = rsl_body.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(body.into_bytes())
+            }
+        })
+        .await
+        .unwrap();
+    let second_rsl = files
+        .rsl(&rsl_url, {
+            let fetches = Arc::clone(&rsl_fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(rsl_body.into_bytes())
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(rsl_fetches.load(Ordering::SeqCst), 1);
+    assert!(first_rsl.shares_parsed_licenses(&second_rsl));
+    assert!(second_rsl.refusing(Purpose::AiInput).is_some());
+    assert!(second_rsl.refusing(Purpose::AiTrain).is_none());
 }

@@ -418,3 +418,186 @@ async fn usage_ai_training_group_refuses_only_ai_train_when_use_signals_respecte
             .is_ok()
     );
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SitePreferences::judged and document_judged in unit tests"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count origin signal-file fetches"
+)]
+#[tokio::test]
+async fn tdmrep_page_zero_overrides_origin_file_and_header_zero_overrides_meta_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use goodfetch_counted_work::CountedWork;
+
+    use crate::headers::Headers;
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+    use crate::use_signals::UseSignals;
+
+    let prefs = preferences_of(&json!({
+        "respect_robots_txt": false,
+        "respect_use_signals": true,
+        "purpose": "collect",
+    }));
+    let tdmrep_fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_tdmrep = {
+        let fetches = Arc::clone(&tdmrep_fetches);
+        move |_url: Url| {
+            let fetches = Arc::clone(&fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Answer::Response {
+                    status: 200,
+                    body: br#"[{"location":"/catalog*","tdm-reservation":1}]"#.to_vec(),
+                }
+            }
+        }
+    };
+    let reserved_url = Url::parse("https://example.test/catalog/1").unwrap();
+
+    // Pre-fetch `judged` fetches and parses `tdmrep.json` once, deferring `1` refusal to
+    // `document_judged` so page-level `tdm-reservation: 0` can override it.
+    assert!(
+        prefs
+            .judged(
+                super::Request::CrawlRequest,
+                &reserved_url,
+                None,
+                fetch_tdmrep.clone()
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(tdmrep_fetches.load(Ordering::SeqCst), 1);
+
+    // Without a page-level override, `document_judged` refuses via the cached parsed table.
+    let err = prefs
+        .document_judged(
+            reserved_url.as_str(),
+            &UseSignals::default(),
+            fetch_tdmrep.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.by, super::RefusedBy::UseSignals);
+    assert!(err.message.contains("tdmrep.json"), "{}", err.message);
+    assert_eq!(tdmrep_fetches.load(Ordering::SeqCst), 1);
+
+    // HTTP `tdm-reservation: 0` overrides origin `tdmrep.json` `1` and `<meta>` `1`.
+    let zero_header: Headers = [("tdm-reservation", "0")].into_iter().collect();
+    let work = CountedWork::default();
+    let readers = UntouchedReaders::of(UntouchedDemand::default(), &work);
+    let header_beats_meta = readers.markup_use_signals(
+        UseSignals::of(&zero_header),
+        r#"<!doctype html><html><head><meta name="tdm-reservation" content="1"></head><body></body></html>"#,
+        &reserved_url,
+        &work,
+    );
+    assert!(
+        prefs
+            .document_judged(
+                reserved_url.as_str(),
+                &header_beats_meta,
+                fetch_tdmrep.clone()
+            )
+            .await
+            .is_ok()
+    );
+
+    // `<meta name="tdm-reservation" content="0">` overrides origin `tdmrep.json` `1`.
+    let meta_override = readers.markup_use_signals(
+        UseSignals::default(),
+        r#"<!doctype html><html><head><meta name="tdm-reservation" content="0"></head><body></body></html>"#,
+        &reserved_url,
+        &work,
+    );
+    assert!(
+        prefs
+            .document_judged(reserved_url.as_str(), &meta_override, fetch_tdmrep.clone())
+            .await
+            .is_ok()
+    );
+    assert_eq!(tdmrep_fetches.load(Ordering::SeqCst), 1);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SitePreferences::judged and document_judged in unit tests"
+)]
+#[tokio::test]
+async fn robots_txt_content_usage_combines_with_http_content_usage_header_precedence() {
+    use crate::use_signals::UseSignals;
+
+    let prefs = preferences_of(&json!({
+        "respect_robots_txt": false,
+        "respect_use_signals": true,
+        "purpose": "ai-train",
+    }));
+    let reading = reading_of(
+        b"User-agent: *\n\
+          Content-Usage: ai-use=n\n\
+          Content-Usage: /open/ train-ai=y\n",
+    );
+    let no_file = |_url: Url| async {
+        Answer::Response {
+            status: 404,
+            body: Vec::new(),
+        }
+    };
+    let open_url = Url::parse("https://example.test/open/page").unwrap();
+    let closed_url = Url::parse("https://example.test/closed").unwrap();
+
+    assert!(
+        prefs
+            .judged(
+                super::Request::CrawlRequest,
+                &open_url,
+                Some(&reading),
+                no_file
+            )
+            .await
+            .is_ok()
+    );
+
+    // Path-scoped robots.txt `Content-Usage: /open/ train-ai=y` permits `/open/page`.
+    assert!(
+        prefs
+            .document_judged(open_url.as_str(), &UseSignals::default(), no_file)
+            .await
+            .is_ok()
+    );
+    // HTTP `Content-Usage: train-ai=n` overrides robots.txt `/open/ train-ai=y`.
+    let http_refuse = UseSignals::of(&[("content-usage", "train-ai=n")].into_iter().collect());
+    assert!(
+        prefs
+            .document_judged(open_url.as_str(), &http_refuse, no_file)
+            .await
+            .is_err()
+    );
+    // Uppercase `Train-AI=n` is ignored per RFC 9651.
+    let uppercase_ignored =
+        UseSignals::of(&[("content-usage", "Train-AI=n")].into_iter().collect());
+    assert!(
+        prefs
+            .document_judged(open_url.as_str(), &uppercase_ignored, no_file)
+            .await
+            .is_ok()
+    );
+    // Group-wide `Content-Usage: ai-use=n` refuses `/closed` unless HTTP overrides with `train-ai=y`.
+    let err = prefs
+        .document_judged(closed_url.as_str(), &UseSignals::default(), no_file)
+        .await
+        .unwrap_err();
+    assert_eq!(err.by, super::RefusedBy::UseSignals);
+    assert!(err.message.contains("Content-Usage"), "{}", err.message);
+    let http_allow = UseSignals::of(&[("content-usage", "train-ai=y")].into_iter().collect());
+    assert!(
+        prefs
+            .document_judged(closed_url.as_str(), &http_allow, no_file)
+            .await
+            .is_ok()
+    );
+}

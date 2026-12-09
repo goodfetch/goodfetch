@@ -1298,11 +1298,11 @@ fn a_served_pages_goto_to_a_document_whose_use_signals_refuse_the_purpose_is_ref
     );
 }
 
-/// A handler's `goto` to a host that declared, before any request, that
-/// the Purpose is refused, its robots.txt's `Content-Signal` line or
-/// `TDMRep`'s well-known file, is refused with `use_signals` before it is
-/// sent, as a crawl request is (ADR 0093), on a served page as on a
-/// browser page.
+/// A handler's `goto` to a host that declared that the Purpose is refused —
+/// via its robots.txt's `Content-Signal` line (refused before it is sent) or
+/// `TDMRep`'s well-known file (fetched so a page-level `tdm-reservation: 0`
+/// override could opt it back in, then refused blank when none does) — ends
+/// refused with `use_signals`, on a served page as on a browser page.
 ///
 /// Covers: story:5-134, error:site_preferences_refused, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto
 #[rstest::rstest]
@@ -1340,12 +1340,16 @@ fn a_handlers_goto_to_a_host_whose_declared_signals_refuse_the_purpose_is_never_
     assert!(engine.finished());
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
 
+    let expected_requests = usize::from(host == TDMREP_FILE_HOST);
     assert_eq!(
         (
             refused_or_status(&went),
             requested(&proving_ground, host, "/catalog/1")
         ),
-        (json!(["site_preferences_refused", "use_signals"]), 0),
+        (
+            json!(["site_preferences_refused", "use_signals"]),
+            expected_requests
+        ),
         "{went}"
     );
 }

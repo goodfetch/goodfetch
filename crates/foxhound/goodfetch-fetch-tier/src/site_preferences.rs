@@ -33,7 +33,7 @@
 //! When a request may start after the robots.txt it read is its caller's
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -60,8 +60,8 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::use_signals::{
-    Purpose, SignalFiles, TDMREP_FILE, UseSignals, content_signals_refusing, rsl_refusing,
-    tdmrep_file_refusing,
+    ParsedRsl, Purpose, SignalFiles, TDMREP_FILE, TdmRepOutcome, TdmReservation, UseSignals,
+    content_signals_refusing,
 };
 
 /// What a request is, as a site's preferences judge it.
@@ -357,6 +357,11 @@ pub struct SitePreferences {
     /// Robots.txt locations whose unavailable outcome this Run has already
     /// recorded in its Provenance, bounded by [`MAX_RECORDED_UNAVAILABLE`].
     unavailable_recorded: crate::sync::Mutex<VecDeque<String>>,
+    /// Already-read robots.txt copies whose applicable groups declare
+    /// `Content-Usage:` rules, keyed by robots.txt location URL so
+    /// [`Self::document_judged`] combines them with HTTP `Content-Usage`
+    /// without re-reading the Politeness store (ADR 0140 `E6`).
+    robots_content_usage: crate::sync::Mutex<HashMap<String, Arc<Fetched>>>,
 }
 
 impl SitePreferences {
@@ -378,6 +383,7 @@ impl SitePreferences {
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
             unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
+            robots_content_usage: crate::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -559,16 +565,65 @@ impl SitePreferences {
             }
             .into());
         }
+        if let Some(reading) = reading {
+            self.remember_robots_content_usage(reading);
+        }
         let Ok(location) = url.join(TDMREP_FILE) else {
             return Ok(allowed);
         };
-        let Some(file) = self.signal_file(&location, fetch).await else {
-            return Ok(allowed);
+        // Fetch and parse `/.well-known/tdmrep.json` once per origin here so
+        // `network.max_json_depth` failures still fail closed pre-fetch while
+        // `tdm-reservation: 1` refusals wait for `document_judged` where
+        // page-level `tdm-reservation: 0` (HTTP header or `<meta>`) can
+        // override the origin file.
+        let _ = self.tdmrep_file(&location, fetch).await?;
+        Ok(allowed)
+    }
+
+    /// Remembers `reading`'s shared robots.txt copy when any applicable group
+    /// declares `Content-Usage:` rules, so [`Self::document_judged`] can combine
+    /// them with HTTP `Content-Usage` without re-reading the Politeness store.
+    fn remember_robots_content_usage(&self, reading: &Reading) {
+        let has_usage = match reading.copy() {
+            Fetched::File(file) => applying_groups(file, self.operator.as_ref())
+                .into_iter()
+                .any(|group| !group.content_usage().is_empty()),
+            _ => false,
         };
-        match tdmrep_file_refusing(&file, (&location, url), purpose, &self.limits)? {
-            Some(signal) => Err(refused(signal).into()),
-            None => Ok(allowed),
+        let mut map = self.robots_content_usage.lock();
+        if has_usage {
+            map.insert(
+                reading.location().as_str().to_owned(),
+                Arc::clone(reading.shared_copy()),
+            );
+        } else if !map.is_empty() {
+            map.remove(reading.location().as_str());
         }
+    }
+
+    /// Effective `robots.txt` `Content-Usage:` preferences for `url`, read
+    /// from the copy remembered during [`Self::judged`].
+    fn robots_content_usage_for(&self, url: &Url) -> Vec<(String, bool)> {
+        let Some(location) = robots_txt::location(url) else {
+            return Vec::new();
+        };
+        let copy = {
+            let map = self.robots_content_usage.lock();
+            if map.is_empty() {
+                return Vec::new();
+            }
+            map.get(location.as_str()).cloned()
+        };
+        let Some(copy) = copy else {
+            return Vec::new();
+        };
+        let Fetched::File(file) = copy.as_ref() else {
+            return Vec::new();
+        };
+        robots_txt::content_usage_for(
+            applying_groups(file, self.operator.as_ref()),
+            &robots_txt::target(url),
+        )
     }
 
     /// What robots.txt's rules, as `applying` holds them, say of `request`
@@ -641,10 +696,10 @@ impl SitePreferences {
         &self,
         url: &str,
         signals: &UseSignals,
-        fetch: F,
+        mut fetch: F,
     ) -> Result<(), Refusal>
     where
-        F: FnOnce(Url) -> Fut + Send,
+        F: FnMut(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
         let Some(purpose) = self.purpose else {
@@ -654,31 +709,67 @@ impl SitePreferences {
             by: RefusedBy::UseSignals,
             message: format!("{signal} refuses the run's Purpose for {url}"),
         };
-        if let Some(signal) = signals.refusing(purpose) {
+        let parsed_url = Url::parse(url).ok();
+        let origin_tdm = match (&parsed_url, signals.tdm_reservation_state()) {
+            (Some(parsed), TdmReservation::Unset) => {
+                if let Ok(location) = parsed.join(TDMREP_FILE) {
+                    match self.tdmrep_file(&location, &mut fetch).await {
+                        Ok(Some(table)) => table.reservation_for(parsed),
+                        Ok(None) | Err(_) => TdmReservation::Unset,
+                    }
+                } else {
+                    TdmReservation::Unset
+                }
+            }
+            _ => TdmReservation::Unset,
+        };
+        let robots_usage = parsed_url
+            .as_ref()
+            .map(|parsed| self.robots_content_usage_for(parsed))
+            .unwrap_or_default();
+        if let Some(signal) = signals.refusing_with(purpose, origin_tdm, &robots_usage) {
             return Err(refused(signal));
         }
         let Some(license) = signals.license() else {
             return Ok(());
         };
         match self
-            .signal_file(&license, fetch)
+            .rsl_file(&license, fetch)
             .await
-            .and_then(|file| rsl_refusing(&file, purpose))
+            .and_then(|parsed| parsed.refusing(purpose))
         {
             Some(signal) => Err(refused(signal)),
             None => Ok(()),
         }
     }
 
-    /// The body at `location`, an AI-use signal file, fetched with `fetch`
-    /// once for the Run; none for a fetch that answers no 2xx.
-    async fn signal_file<F, Fut>(&self, location: &Url, fetch: F) -> Option<Arc<[u8]>>
+    /// The parsed `TDMRep` rule table at `location`, fetched and parsed once
+    /// for the Run; `Ok(None)` for a fetch that answers no 2xx or malformed
+    /// JSON, `Err(LimitExceeded)` when nesting depth exceeds `self.limits`.
+    async fn tdmrep_file<F, Fut>(&self, location: &Url, fetch: F) -> TdmRepOutcome
     where
         F: FnOnce(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
         self.signal_files
-            .read(location, async {
+            .tdmrep(location, &self.limits, async {
+                match fetch(location.clone()).await {
+                    Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
+                    _ => None,
+                }
+            })
+            .await
+    }
+
+    /// The parsed RSL license list at `location`, fetched and parsed once for
+    /// the Run; `None` for a fetch that answers no 2xx or malformed XML.
+    async fn rsl_file<F, Fut>(&self, location: &Url, fetch: F) -> Option<ParsedRsl>
+    where
+        F: FnOnce(Url) -> Fut + Send,
+        Fut: Future<Output = Answer> + Send,
+    {
+        self.signal_files
+            .rsl(location, async {
                 match fetch(location.clone()).await {
                     Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
                     _ => None,

@@ -42,23 +42,24 @@ chrono = { version = "0.4", features = ["serde"] }
 cipher = { version = "0.5", default-features = false, features = ["block-padding", "rand_core", "stream-wrapper"] }
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "string", "usage"] }
 clap_builder = { version = "4", default-features = false, features = ["error-context", "help", "std", "string", "usage"] }
-const-oid = { version = "0.9", default-features = false, features = ["db", "std"] }
 crc32fast = { version = "1" }
 crypto-bigint = { version = "0.7", features = ["alloc", "getrandom", "hybrid-array", "subtle", "zeroize"] }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["getrandom"] }
 crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["std"] }
-curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
+curve25519-dalek-164d15cefe24d7eb = { package = "curve25519-dalek", version = "4", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
+curve25519-dalek-cdf1610d3e1514e9 = { package = "curve25519-dalek", version = "5", features = ["rand_core"] }
 data-encoding = { version = "2" }
-der-c38e5c1d305a1b54 = { package = "der", version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
-der-ca01ad9e24f5d932 = { package = "der", version = "0.7", default-features = false, features = ["derive", "flagset", "oid", "std", "zeroize"] }
+der = { version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
 derive_more = { version = "2", features = ["add", "add_assign", "as_ref"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core"] }
 dom_query = { version = "0.28", features = ["atomic", "mini_selector"] }
 duckdb = { version = "1", default-features = false, features = ["json", "vtab"] }
 ecdsa = { version = "0.17", features = ["algorithm", "getrandom", "pem", "std"] }
-ed25519 = { version = "2", default-features = false, features = ["alloc", "pkcs8", "std"] }
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
+ed25519-7b89eefb6aaa9bf3 = { package = "ed25519", version = "3", default-features = false, features = ["alloc", "pkcs8"] }
+ed25519-dalek-7b89eefb6aaa9bf3 = { package = "ed25519-dalek", version = "3", features = ["alloc", "pkcs8", "rand_core"] }
+ed25519-dalek-f595c2ba2a3f28df = { package = "ed25519-dalek", version = "2", default-features = false, features = ["std"] }
+ed25519-f595c2ba2a3f28df = { package = "ed25519", version = "2", default-features = false, features = ["alloc", "std"] }
 either = { version = "1", features = ["use_std"] }
 elliptic-curve = { version = "0.14", features = ["ecdh", "getrandom", "pem", "std"] }
 encoding_rs = { version = "0.8" }
@@ -133,9 +134,9 @@ serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 sha1 = { version = "0.10" }
-sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
-sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
-signature = { version = "2", default-features = false, features = ["std"] }
+sha2 = { version = "0.10" }
+signature-7b89eefb6aaa9bf3 = { package = "signature", version = "3", default-features = false, features = ["alloc", "digest", "rand_core"] }
+signature-f595c2ba2a3f28df = { package = "signature", version = "2", default-features = false, features = ["std"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }

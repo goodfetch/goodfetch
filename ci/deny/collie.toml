@@ -221,4 +221,8 @@ reason = "one of Foxhound's crates, under crates/foxhound/ (ADR 0087)"
 crate = "goodfetch-sql-tab"
 reason = "one of Foxhound's crates, under crates/foxhound/ (ADR 0087)"
 
+[[bans.deny]]
+crate = "goodfetch-x402-wire"
+reason = "one of Foxhound's crates, under crates/foxhound/ (ADR 0087)"
+
 # xtask codegen: end

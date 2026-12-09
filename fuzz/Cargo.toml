@@ -16,6 +16,7 @@ members = [
   "../crates/foxhound/goodfetch-fetch-tier/fuzz",
   "../crates/foxhound/goodfetch-frontier/fuzz",
   "../crates/foxhound/goodfetch-sink/fuzz",
+  "../crates/foxhound/goodfetch-x402-wire/fuzz",
   "../crates/goodfetch-cdp/fuzz",
   "../crates/goodfetch-engine/fuzz",
   "../crates/goodfetch-extractor/fuzz",

@@ -252,6 +252,8 @@ goodfetch-simulation = { path = "crates/goodfetch-simulation" }
 goodfetch-sink = { path = "crates/foxhound/goodfetch-sink" }
 # Foxhound's SQL tab, DuckDB's read path; only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
 goodfetch-sql-tab = { path = "crates/foxhound/goodfetch-sql-tab" }
+# Foxhound's clean-room x402 v2 wire types and bounded header codecs; only crates under `crates/foxhound/` and `xtask` take it (ADRs 0045, 0087 and 0088).
+goodfetch-x402-wire = { path = "crates/foxhound/goodfetch-x402-wire" }
 # The protocol-aware test helpers; only ever a dev-dependency (ADR 0062's note
 # of 2026-11-07; `xtask dependency-direction`).
 goodfetch-test-client = { path = "crates/goodfetch-test-client" }

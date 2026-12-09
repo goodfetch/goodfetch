@@ -1,0 +1,4 @@
+# Which of goodfetch-x402-wire's top-level modules may import which (ADR 0126).
+[modules]
+codec = ["types"]
+types = []

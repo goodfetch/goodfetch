@@ -65,15 +65,45 @@ enum HandoffSource {
     },
     Ended {
         run_file: PathBuf,
+        per_major: Option<PathBuf>,
         run_epoch: u64,
         snapshots: Vec<DomainHandoffSnapshot>,
     },
 }
 
+impl HandoffSource {
+    fn into_parts(self) -> (SourceCleanup, u64, Vec<DomainHandoffSnapshot>) {
+        match self {
+            Self::Live {
+                run_epoch,
+                snapshots,
+            } => (SourceCleanup::Live, run_epoch, snapshots),
+            Self::Ended {
+                run_file,
+                per_major,
+                run_epoch,
+                snapshots,
+            } => (
+                SourceCleanup::Ended {
+                    run_file,
+                    per_major,
+                    run_epoch,
+                },
+                run_epoch,
+                snapshots,
+            ),
+        }
+    }
+}
+
 /// Source-side post-ack cleanup metadata for a single handoff batch.
 enum SourceCleanup {
     Live,
-    Ended { run_file: PathBuf, run_epoch: u64 },
+    Ended {
+        run_file: PathBuf,
+        per_major: Option<PathBuf>,
+        run_epoch: u64,
+    },
 }
 
 pub(super) struct PublishMapHandler(pub(super) Arc<State>);
@@ -170,16 +200,20 @@ async fn install_offline_adopted_domain(
     target_run_id: &RunId,
     snapshot: DomainHandoffSnapshot,
 ) -> Result<bool, CallError> {
-    let Some(folder) = state.resolve_run_folder(target_run_id) else {
+    let Some(folder) = state.resolve_run_folder(target_run_id).await else {
         return Ok(false);
     };
     let run_file = folder.join(RUN_FILE);
+    let per_major = state.per_major();
     let clock = state.clock();
     for attempt in 0..50_u32 {
         let target_path = run_file.clone();
+        let target_per_major = per_major.clone();
         let snap = snapshot.clone();
         match state
-            .run_blocking(move || install_ended_domain_snapshot(&target_path, &snap))
+            .run_blocking(move || {
+                install_ended_domain_snapshot(&target_path, target_per_major.as_deref(), &snap)
+            })
             .await
         {
             Ok(()) => return Ok(true),
@@ -736,23 +770,35 @@ async fn export_handoff_source(
             snapshots,
         });
     }
-    let folder = state.resolve_run_folder(source_run_id).ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("cannot resolve run folder for ended Partition `{source_run_id}`"),
-        )
-    })?;
+    let folder = state
+        .resolve_run_folder(source_run_id)
+        .await
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("cannot resolve run folder for ended Partition `{source_run_id}`"),
+            )
+        })?;
     let run_file = folder.join(RUN_FILE);
+    let per_major = state.per_major();
     for attempt in 0..100_u32 {
         let export_path = run_file.clone();
+        let export_per_major = per_major.clone();
         let domains_for_read = domains.clone();
         match state
-            .run_blocking(move || read_ended_domain_snapshots(&export_path, &domains_for_read))
+            .run_blocking(move || {
+                read_ended_domain_snapshots(
+                    &export_path,
+                    export_per_major.as_deref(),
+                    &domains_for_read,
+                )
+            })
             .await
         {
             Ok(export) => {
                 return Ok(HandoffSource::Ended {
                     run_file,
+                    per_major,
                     run_epoch: export.run_epoch,
                     snapshots: export.snapshots,
                 });
@@ -846,15 +892,18 @@ async fn cleanup_acked_source_domain(
         }
         SourceCleanup::Ended {
             run_file,
+            per_major,
             run_epoch,
         } if !transferred_areas.is_empty() => {
             let cleanup_path = run_file.clone();
+            let cleanup_per_major = per_major.clone();
             let expected_run_epoch = *run_epoch;
             let domain = domain_key.to_owned();
             if let Err(error) = state
                 .run_blocking(move || {
                     remove_ended_domain_state(
                         &cleanup_path,
+                        cleanup_per_major.as_deref(),
                         expected_run_epoch,
                         &domain,
                         &transferred_areas,
@@ -948,24 +997,9 @@ async fn execute_domain_handoffs(
         trace_fence_domain(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
     }
     let (cleanup, run_epoch, snapshots) =
-        match export_handoff_source(state, source_run_id, domains, clock).await? {
-            HandoffSource::Live {
-                run_epoch,
-                snapshots,
-            } => (SourceCleanup::Live, run_epoch, snapshots),
-            HandoffSource::Ended {
-                run_file,
-                run_epoch,
-                snapshots,
-            } => (
-                SourceCleanup::Ended {
-                    run_file,
-                    run_epoch,
-                },
-                run_epoch,
-                snapshots,
-            ),
-        };
+        export_handoff_source(state, source_run_id, domains, clock)
+            .await?
+            .into_parts();
     let mut by_domain: BTreeMap<String, _> = snapshots
         .into_iter()
         .map(|s| (s.domain_key.clone(), s))
@@ -1371,14 +1405,10 @@ impl GroupMembershipHook for PartitionMembershipHook {
         Box::pin(async move {
             state.remember_membership_context(&ctx);
             let local_member = ctx.peer.member_name();
-            let runs_root = ctx.home.runs(&ctx.product_version);
             for record in state.all_known_crawls() {
                 for slot in &record.map.slots {
                     if slot.member == local_member {
-                        state.ensure_run_folder(
-                            slot.run_id.clone(),
-                            runs_root.join(slot.run_id.as_str()),
-                        );
+                        let _ = state.resolve_run_folder(&slot.run_id).await;
                     }
                 }
                 rebalance_crawl_for_added_member(&state, record, &member, &peer_address, &ctx)
@@ -1427,12 +1457,11 @@ impl GroupMembershipHook for PartitionMembershipHook {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             state.remember_membership_context(&ctx);
-            let runs_root = ctx.home.runs(&ctx.product_version);
             let local_partitions = state.local_partitions_for_member(&member);
 
             let mut handled_runs = Vec::with_capacity(local_partitions.len());
             for (crawl_id, part_run_id, part_idx) in local_partitions {
-                state.ensure_run_folder(part_run_id.clone(), runs_root.join(part_run_id.as_str()));
+                let _ = state.resolve_run_folder(&part_run_id).await;
                 handled_runs.push(part_run_id.clone());
                 drain_local_partition_for_removal(
                     &state,
@@ -1737,11 +1766,14 @@ async fn archive_departing_partition(
         }
     }
     let mut records: BTreeMap<String, Vec<DatasetRecord>> = BTreeMap::new();
-    if let Some(folder) = state.run_folder(run_id) {
+    if let Some(folder) = state.resolve_run_folder(run_id).await {
         let db_path = folder.join(RUN_FILE);
+        let per_major = state.per_major();
         let dataset_names: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         records = state
-            .run_blocking(move || read_partition_records_offline(&db_path, &dataset_names))
+            .run_blocking(move || {
+                read_partition_records_offline(&db_path, per_major.as_deref(), &dataset_names)
+            })
             .await;
     }
     let archived = ArchivedPartition {

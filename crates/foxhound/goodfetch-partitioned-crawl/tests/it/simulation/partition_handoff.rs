@@ -77,7 +77,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::harness::{
     HandlePlan, PEER_PORT, SimCluster, per_major_run_index, per_major_runs,
-    resume_and_serve_member_crawl_rpc, start_member_host, unary_member_rpc,
+    resume_and_serve_member_crawl_rpc, start_member_host, start_member_host_with_storage,
+    unary_member_rpc,
 };
 
 const SCENARIO: &str = "partition_handoff";
@@ -4261,5 +4262,571 @@ fn adopt_with_pending_fails_closed_when_all_surviving_owners_are_finished() {
     assert!(
         read_lead_departed_runs(&root, crawl_id).is_empty(),
         "failed-closed adopt must not archive departed Partition"
+    );
+}
+
+/// Regression for #4504: custom `run_state.location` + `per_install` layout
+/// (`goodfetch-install` VFS) support `dataset.page` (`ReadRecordsHandler`),
+/// ended-source `on_removal_drain` handoff + archival + post-ack cleanup, and
+/// offline `runs adopt` from a custom `run_state.location` folder.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "2-host simulation exercising custom run_state.location + per_install VFS across dataset.page and ended-source removal drain"
+)]
+fn custom_run_state_location_and_per_install_support_ended_handoff_and_records() {
+    use goodfetch_engine::home::RunStateLocation;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
+
+    let env = TestEnv::new();
+    let root = env.folder().to_path_buf();
+    let crawl_id = "sim-custom-loc-install";
+    let fixture = pick_two_member_domains(crawl_id);
+    let lead_custom_runs = root.join("custom-storage").join("lead-runs");
+    let worker_a_custom_runs = root.join("custom-storage").join("worker-a-runs");
+    let worker_a_per_major = root.join(WORKER_A).join("0.1");
+    let lead_per_major = root.join(LEAD).join("0.1");
+
+    let cluster = SimCluster::new(
+        LEAD,
+        &[LEAD, WORKER_A],
+        Arc::new(|member, req_params| {
+            let url = req_params["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            HandlePlan {
+                delay: Duration::from_millis(10),
+                enqueue: Vec::new(),
+                record: json!({ "url": url, "member": member }),
+            }
+        }),
+    );
+
+    let trigger_drain = Arc::new(Notify::new());
+    let done_drain = Arc::new(Notify::new());
+    let trigger_shutdown = Arc::new(Notify::new());
+    let pre_drain_records = Arc::new(Mutex::new(0usize));
+    let post_drain_records = Arc::new(Mutex::new(0usize));
+
+    let mut sim = Simulation::new(env.seed(), env.start_time());
+
+    // Lead host: custom `run_state.location` + `per_install` layout.
+    {
+        let dir = root.join(LEAD);
+        let custom_runs = lead_custom_runs.clone();
+        let peer_cluster = cluster.clone();
+        let trigger_shutdown = Arc::clone(&trigger_shutdown);
+        let seed = env.seed().wrapping_add(131);
+        sim.host(LEAD, move |host: Host| {
+            let dir = dir.clone();
+            let custom_runs = custom_runs.clone();
+            let peer_cluster = peer_cluster.clone();
+            let trigger_shutdown = Arc::clone(&trigger_shutdown);
+            async move {
+                let running = start_member_host_with_storage(
+                    LEAD,
+                    seed,
+                    dir,
+                    &host,
+                    peer_cluster,
+                    RunStateLocation::Folder(custom_runs),
+                    true,
+                )
+                .await
+                .map_err(|e| format!("{e}"))?;
+                trigger_shutdown.notified().await;
+                running.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+
+    // Worker A host: custom `run_state.location` + `per_install` layout.
+    {
+        let dir = root.join(WORKER_A);
+        let custom_runs = worker_a_custom_runs.clone();
+        let peer_cluster = cluster.clone();
+        let trigger_drain = Arc::clone(&trigger_drain);
+        let done_drain = Arc::clone(&done_drain);
+        let trigger_shutdown = Arc::clone(&trigger_shutdown);
+        let seed = env.seed().wrapping_add(132);
+        sim.host(WORKER_A, move |host: Host| {
+            let dir = dir.clone();
+            let custom_runs = custom_runs.clone();
+            let peer_cluster = peer_cluster.clone();
+            let trigger_drain = Arc::clone(&trigger_drain);
+            let done_drain = Arc::clone(&done_drain);
+            let trigger_shutdown = Arc::clone(&trigger_shutdown);
+            async move {
+                let running = start_member_host_with_storage(
+                    WORKER_A,
+                    seed,
+                    dir,
+                    &host,
+                    peer_cluster.clone(),
+                    RunStateLocation::Folder(custom_runs),
+                    true,
+                )
+                .await
+                .map_err(|e| format!("{e}"))?;
+                trigger_drain.notified().await;
+                let ctx = running.membership_context(&host);
+                let deadline = host.clock().now() + Duration::from_secs(3);
+                for hook in running.hooks.iter() {
+                    let _ = hook
+                        .on_removal_drain(WORKER_A.to_owned(), deadline, ctx.clone())
+                        .await;
+                }
+                peer_cluster.remove_member(WORKER_A);
+                done_drain.notify_one();
+                trigger_shutdown.notified().await;
+                running.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+
+    // Driver: start crawl, wait for worker-a to finish while lead stays live,
+    // verify `dataset.page` over `per_install` + custom location, plant domain
+    // state & refetch stop on worker-a's ended Partition, drain worker-a, then
+    // finish and verify report & transferred state.
+    {
+        let driver_root = root.clone();
+        let lead_domain = fixture.lead_domain.clone();
+        let peer_domain = fixture.peer_domain.clone();
+        let peer_run = fixture.peer_run.clone();
+        let worker_a_runs = worker_a_custom_runs.clone();
+        let trigger_drain = Arc::clone(&trigger_drain);
+        let done_drain = Arc::clone(&done_drain);
+        let trigger_shutdown = Arc::clone(&trigger_shutdown);
+        let pre_drain_records = Arc::clone(&pre_drain_records);
+        let post_drain_records = Arc::clone(&post_drain_records);
+        sim.client("driver", move |host: Host| {
+            let driver_root = driver_root.clone();
+            let lead_domain = lead_domain.clone();
+            let peer_domain = peer_domain.clone();
+            let peer_run = peer_run.clone();
+            let worker_a_runs = worker_a_runs.clone();
+            let trigger_drain = Arc::clone(&trigger_drain);
+            let done_drain = Arc::clone(&done_drain);
+            let trigger_shutdown = Arc::clone(&trigger_shutdown);
+            let pre_drain_records = Arc::clone(&pre_drain_records);
+            let post_drain_records = Arc::clone(&post_drain_records);
+            async move {
+                host.clock().sleep(Duration::from_millis(25)).await;
+                let params = json!({
+                    "run_id": crawl_id,
+                    "partitions": 2,
+                    "seeds": [
+                        { "url": format!("https://{lead_domain}/1"), "label": "page" },
+                        { "url": format!("https://{lead_domain}/2"), "label": "page" },
+                        { "url": format!("https://{peer_domain}/1"), "label": "page" },
+                    ],
+                    "labels": { "page": {} },
+                    "datasets": [{ "name": "pages" }],
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                        "frontier": { "learning": false },
+                        "run_state": { "durability": "full" },
+                        "crawl": {
+                            "keep_alive": false,
+                            "scope": { "strategy": "all" },
+                            "handler": { "concurrency": 1 }
+                        },
+                        "network": { "resolve": memory_resolve([lead_domain.as_str(), peer_domain.as_str()]) },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 1, "delay": 500 }
+                        }
+                    }
+                });
+                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+                    .await
+                    .map_err(|e| format!("crawl.start failed: {e}"))?;
+
+                // Worker A has 1 seed -> finishes quickly while Lead stays live
+                // waiting 500ms before fetching its second seed.
+                wait_for_run_lifecycle(
+                    &host,
+                    WORKER_A,
+                    peer_run.as_str(),
+                    "finished",
+                    Duration::from_secs(2),
+                )
+                .await?;
+
+                // Read union records via `dataset.page` (`ReadRecordsHandler`)
+                // while both Partitions use custom `run_state.location` + `per_install`.
+                let page_before = unary_member_rpc(
+                    host.owner(),
+                    LEAD,
+                    "dataset.page",
+                    json!({ "run_id": crawl_id, "dataset": "pages" }),
+                )
+                .await
+                .map_err(|e| format!("dataset.page before drain failed: {e}"))?;
+                let before_count = page_before["records"].as_array().map_or(0, Vec::len);
+                *pre_drain_records
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = before_count;
+
+                // Plant `partition_domain_state` directly inside Worker A's live
+                // `per_install` VFS and `refetch_stops` in Worker A's `run-index.sqlite`.
+                {
+                    let worker_a_run_file = worker_a_runs.join(peer_run.as_str()).join("run.sqlite");
+                    let conn = Connection::open_with_flags_and_vfs(
+                        &worker_a_run_file,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        "goodfetch-install",
+                    )
+                    .map_err(|e| format!("open worker-a per_install run.sqlite: {e}"))?;
+                    attach_domain_state(
+                        &conn,
+                        &peer_domain,
+                        "wall_allowance",
+                        &json!({ "refetch_stopped": true, "source": "per_install_custom" }),
+                    )
+                    .map_err(|e| format!("attach_domain_state failed: {e}"))?;
+                }
+                {
+                    let idx = Connection::open(per_major_run_index(&driver_root, WORKER_A))
+                        .map_err(|e| format!("open worker-a run-index: {e}"))?;
+                    idx.execute(
+                        "INSERT OR REPLACE INTO refetch_stops (domain, run_id, cause, project_file, stopped_at)
+                         VALUES (?1, ?2, 'challenge', NULL, '2026-12-09T00:00:00Z')",
+                        (peer_domain.as_str(), peer_run.as_str()),
+                    )
+                    .map_err(|e| format!("plant refetch stop: {e}"))?;
+                }
+
+                // Trigger ended-source `on_removal_drain` on Worker A.
+                trigger_drain.notify_one();
+                done_drain.notified().await;
+
+                // Wait for the Partitioned crawl to finish on Lead.
+                let report = unary_member_rpc(
+                    host.owner(),
+                    LEAD,
+                    "run.report",
+                    json!({ "run_id": crawl_id }),
+                )
+                .await
+                .map_err(|e| format!("run.report failed: {e}"))?;
+                if report["lifecycle"] != "finished" {
+                    return Err(format!("expected finished report, got {report}").into());
+                }
+                let page_after = unary_member_rpc(
+                    host.owner(),
+                    LEAD,
+                    "dataset.page",
+                    json!({ "run_id": crawl_id, "dataset": "pages" }),
+                )
+                .await
+                .map_err(|e| format!("dataset.page after drain failed: {e}"))?;
+                let after_count = page_after["records"].as_array().map_or(0, Vec::len);
+                *post_drain_records
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = after_count;
+
+                trigger_shutdown.notify_waiters();
+                host.clock().sleep(Duration::from_millis(100)).await;
+                Ok(())
+            }
+        });
+    }
+
+    sim.run()
+        .expect("#4504 custom run_state.location + per_install simulation completes");
+
+    // Verify neither default nor custom paths hold on-disk `run.sqlite` files;
+    // both live in `<per_major>/run-state.sqlite`.
+    assert!(
+        !per_major_runs(&root, WORKER_A)
+            .join(fixture.peer_run.as_str())
+            .join("run.sqlite")
+            .exists(),
+        "default runs dir must not hold worker-a run.sqlite"
+    );
+    assert!(
+        !worker_a_custom_runs
+            .join(fixture.peer_run.as_str())
+            .join("run.sqlite")
+            .exists(),
+        "per_install custom runs dir must not hold on-disk run.sqlite"
+    );
+    assert!(worker_a_per_major.join(INSTALL_FILE).is_file());
+    assert!(lead_per_major.join(INSTALL_FILE).is_file());
+
+    let pre = *pre_drain_records
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let post = *post_drain_records
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        pre >= 2,
+        "dataset.page before drain must read records from both custom-location per_install Partitions (got {pre})"
+    );
+    assert_eq!(
+        post, 3,
+        "dataset.page after drain must preserve worker-a archived records plus lead records"
+    );
+
+    // Verify Lead's `per_install` database holds transferred `partition_domain_state`
+    // and Lead's `run-index.sqlite` holds transferred `refetch_stops`.
+    let lead_stops =
+        RunIndex::read_refetch_stops_file(&per_major_run_index(&root, LEAD), &fixture.lead_run);
+    assert!(
+        lead_stops
+            .iter()
+            .any(|s| s.domain == fixture.peer_domain && s.cause == "challenge"),
+        "transferred refetch stop must land on Lead: {lead_stops:?}"
+    );
+    {
+        let lead_install = InstallDatabase::open(
+            &lead_per_major.join(INSTALL_FILE),
+            &lead_custom_runs,
+            &RunStateOptions::default(),
+        )
+        .expect("reopen lead InstallDatabase");
+        let conn = Connection::open_with_flags_and_vfs(
+            lead_custom_runs
+                .join(fixture.lead_run.as_str())
+                .join("run.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            lead_install.vfs(),
+        )
+        .expect("open lead run.sqlite in per_install");
+        let state = read_domain_state(&conn, &fixture.peer_domain, "wall_allowance")
+            .expect("read transferred state");
+        assert_eq!(
+            state,
+            Some(json!({ "refetch_stopped": true, "source": "per_install_custom" })),
+            "ended-source per_install handoff must transfer partition_domain_state to Lead"
+        );
+    }
+
+    // Verify Worker A's `per_install` database cleaned up transferred `partition_domain_state`
+    // after Lead acked.
+    {
+        let worker_install = InstallDatabase::open(
+            &worker_a_per_major.join(INSTALL_FILE),
+            &worker_a_custom_runs,
+            &RunStateOptions::default(),
+        )
+        .expect("reopen worker-a InstallDatabase");
+        let conn = Connection::open_with_flags_and_vfs(
+            worker_a_custom_runs
+                .join(fixture.peer_run.as_str())
+                .join("run.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            worker_install.vfs(),
+        )
+        .expect("open worker-a run.sqlite in per_install");
+        let remaining = read_domain_state(&conn, &fixture.peer_domain, "wall_allowance")
+            .expect("read cleaned state");
+        assert_eq!(
+            remaining, None,
+            "transferred partition_domain_state must be deleted from worker-a per_install DB after ack"
+        );
+    }
+}
+
+/// Regression for #4504: offline `runs adopt` succeeds when a removed member's
+/// kept Partition folder lives under a custom `run_state.location` outside
+/// `<per_major>/runs`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "2-host simulation exercising offline runs adopt on a custom run_state.location folder"
+)]
+fn custom_run_state_location_supports_offline_runs_adopt() {
+    use goodfetch_engine::home::RunStateLocation;
+
+    let env = TestEnv::new();
+    let root = env.folder().to_path_buf();
+    let custom_adopt_crawl = "sim-custom-loc-adopt";
+    let adopt_fixture = pick_two_member_domains(custom_adopt_crawl);
+    let custom_adopt_runs = root.join("custom-storage").join("adopt-worker-a");
+    let adopt_cluster = SimCluster::new(
+        LEAD,
+        &[LEAD, WORKER_A],
+        Arc::new(|member, req_params| HandlePlan {
+            delay: Duration::from_millis(5),
+            enqueue: Vec::new(),
+            record: json!({
+                "url": req_params["crawl_request"]["url"],
+                "member": member
+            }),
+        }),
+    );
+    let ready_adopt = Arc::new(Notify::new());
+    let done_adopt = Arc::new(Notify::new());
+    let stop_adopt = Arc::new(Notify::new());
+    let adopt_result: Arc<Mutex<Option<AdoptHookOutcome>>> = Arc::new(Mutex::new(None));
+
+    let mut adopt_sim = Simulation::new(env.seed().wrapping_add(140), env.start_time());
+    {
+        let dir = root.join("adopt-lead");
+        let adopt_folder = custom_adopt_runs.join(adopt_fixture.peer_run.as_str());
+        let peer_cluster = adopt_cluster.clone();
+        let ready = Arc::clone(&ready_adopt);
+        let done = Arc::clone(&done_adopt);
+        let stop = Arc::clone(&stop_adopt);
+        let result_slot = Arc::clone(&adopt_result);
+        let seed = env.seed().wrapping_add(141);
+        adopt_sim.host(LEAD, move |host: Host| {
+            let dir = dir.clone();
+            let adopt_folder = adopt_folder.clone();
+            let peer_cluster = peer_cluster.clone();
+            let ready = Arc::clone(&ready);
+            let done = Arc::clone(&done);
+            let stop = Arc::clone(&stop);
+            let result_slot = Arc::clone(&result_slot);
+            async move {
+                let running = start_member_host(LEAD, seed, dir, &host, peer_cluster)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                ready.notified().await;
+                let hook = running
+                    .adopt_hooks
+                    .first()
+                    .expect("PartitionAdoptHook registered");
+                let outcome = hook
+                    .try_adopt_folder(
+                        adopt_folder,
+                        Some(WORKER_A.to_owned()),
+                        Arc::clone(&running.peer) as Arc<dyn AdoptPeerClient>,
+                    )
+                    .await
+                    .map_err(|e| format!("custom-location try_adopt_folder failed: {e}"))?;
+                *result_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+                done.notify_one();
+                stop.notified().await;
+                running.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+    {
+        let dir = root.join("adopt-worker-a");
+        let custom_runs = custom_adopt_runs.clone();
+        let peer_cluster = adopt_cluster.clone();
+        let stop = Arc::clone(&stop_adopt);
+        let seed = env.seed().wrapping_add(142);
+        adopt_sim.host(WORKER_A, move |host: Host| {
+            let dir = dir.clone();
+            let custom_runs = custom_runs.clone();
+            let peer_cluster = peer_cluster.clone();
+            let stop = Arc::clone(&stop);
+            async move {
+                let running = start_member_host_with_storage(
+                    WORKER_A,
+                    seed,
+                    dir,
+                    &host,
+                    peer_cluster,
+                    RunStateLocation::Folder(custom_runs),
+                    false,
+                )
+                .await
+                .map_err(|e| format!("{e}"))?;
+                stop.notified().await;
+                running.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+    {
+        let lead_domain = adopt_fixture.lead_domain.clone();
+        let peer_domain = adopt_fixture.peer_domain.clone();
+        let peer_run = adopt_fixture.peer_run.clone();
+        let ready = Arc::clone(&ready_adopt);
+        let done = Arc::clone(&done_adopt);
+        let stop = Arc::clone(&stop_adopt);
+        adopt_sim.client("driver", move |host: Host| {
+            let lead_domain = lead_domain.clone();
+            let peer_domain = peer_domain.clone();
+            let peer_run = peer_run.clone();
+            let ready = Arc::clone(&ready);
+            let done = Arc::clone(&done);
+            let stop = Arc::clone(&stop);
+            async move {
+                host.clock().sleep(Duration::from_millis(25)).await;
+                let params = json!({
+                    "run_id": custom_adopt_crawl,
+                    "partitions": 2,
+                    "seeds": [
+                        { "url": format!("https://{lead_domain}/1"), "label": "page" },
+                        { "url": format!("https://{peer_domain}/1"), "label": "page" },
+                        { "url": format!("https://{peer_domain}/2"), "label": "page" },
+                    ],
+                    "labels": { "page": {} },
+                    "datasets": [{ "name": "pages" }],
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                        "frontier": { "learning": false },
+                        "run_state": { "durability": "full" },
+                        "crawl": {
+                            "keep_alive": true,
+                            "scope": { "strategy": "all" },
+                            "handler": { "concurrency": 1 }
+                        },
+                        "network": { "resolve": memory_resolve([lead_domain.as_str(), peer_domain.as_str()]) },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 1, "delay": 500 }
+                        }
+                    }
+                });
+                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+                    .await
+                    .map_err(|e| format!("crawl.start failed: {e}"))?;
+                host.clock().sleep(Duration::from_millis(50)).await;
+                let _ = unary_member_rpc(
+                    host.owner(),
+                    WORKER_A,
+                    "run.pause",
+                    json!({ "run_id": peer_run }),
+                )
+                .await
+                .map_err(|e| format!("run.pause failed: {e}"))?;
+                wait_for_run_lifecycle(
+                    &host,
+                    WORKER_A,
+                    peer_run.as_str(),
+                    "stopped",
+                    Duration::from_secs(2),
+                )
+                .await?;
+                ready.notify_one();
+                done.notified().await;
+                stop.notify_waiters();
+                host.clock().sleep(Duration::from_millis(50)).await;
+                Ok(())
+            }
+        });
+    }
+
+    adopt_sim
+        .run()
+        .expect("#4504 custom run_state.location offline runs adopt simulation completes");
+    assert!(
+        custom_adopt_runs
+            .join(adopt_fixture.peer_run.as_str())
+            .join("run.sqlite")
+            .is_file(),
+        "custom run_state.location folder must hold worker-a run.sqlite"
+    );
+    let outcome = adopt_result
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("custom-location adopt outcome");
+    assert!(
+        matches!(outcome, AdoptHookOutcome::Handled { ref adopted, ref skipped } if !adopted.is_empty() && skipped.is_empty()),
+        "custom run_state.location offline runs adopt must succeed cleanly: {outcome:?}"
     );
 }

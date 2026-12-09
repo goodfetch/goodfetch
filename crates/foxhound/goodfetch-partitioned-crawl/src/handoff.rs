@@ -37,7 +37,8 @@ use crate::store::read_partition_membership;
 mod ended_source;
 
 pub(crate) use ended_source::{
-    EndedSourceError, install_ended_domain_snapshot, read_ended_domain_snapshots,
+    EndedSourceError, install_ended_domain_snapshot, lookup_run_folder_in_index,
+    read_ended_domain_snapshots, read_partition_dataset_records_offline,
     read_partition_records_offline, remove_ended_domain_state,
 };
 
@@ -607,9 +608,13 @@ fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
 ///
 /// Returns any [`rusqlite::Error`] encountered while opening or querying
 /// `run_file`.
-pub(crate) fn try_distinct_domains_in_run_file(run_file: &Path) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn try_distinct_domains_in_run_file(
+    run_file: &Path,
+    per_major: Option<&Path>,
+) -> rusqlite::Result<Vec<String>> {
     ended_source::with_offline_read(
         run_file,
+        per_major,
         |conn| {
             ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
                 let mut domains = BTreeSet::new();
@@ -639,7 +644,7 @@ pub(crate) fn try_distinct_domains_in_run_file(run_file: &Path) -> rusqlite::Res
 /// (`work_items`, `partition_domain_state`, transferred `visited`), returning
 /// an empty list if the file cannot be opened or queried.
 pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
-    try_distinct_domains_in_run_file(run_file).unwrap_or_default()
+    try_distinct_domains_in_run_file(run_file, None).unwrap_or_default()
 }
 
 /// Exported offline Partition state read from a kept volume for `runs adopt`.
@@ -684,28 +689,32 @@ pub fn read_kept_partition_for_adopt(
     folder: &Path,
 ) -> Result<Option<KeptPartitionExport>, CallError> {
     let run_file = folder.join(RUN_FILE);
-    if !run_file.is_file() {
-        return Ok(None);
-    }
-    ended_source::with_offline_read(
+    let on_disk = run_file.is_file();
+    match ended_source::with_offline_read(
         &run_file,
+        None,
         |conn| {
             ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
                 read_kept_partition_in_txn(conn, folder)
             })
         },
         |err| matches!(err, AdoptReadError::Sqlite(sql_err) if ended_source::is_readonly_recovery(sql_err)),
-    )
-    .map_err(|error| match error {
-        AdoptReadError::Call(call) => call,
-        AdoptReadError::Sqlite(sql_err) => CallError::protocol(
+    ) {
+        Ok(export) => Ok(export),
+        Err(AdoptReadError::Sqlite(ref sql_err))
+            if !on_disk && sql_err.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+        {
+            Ok(None)
+        }
+        Err(AdoptReadError::Call(call)) => Err(call),
+        Err(AdoptReadError::Sqlite(sql_err)) => Err(CallError::protocol(
             ProtocolFailure::InternalError,
             format!(
                 "reading kept Partition run file `{}` failed: {sql_err}",
                 run_file.display()
             ),
-        ),
-    })
+        )),
+    }
 }
 
 fn read_kept_partition_in_txn(

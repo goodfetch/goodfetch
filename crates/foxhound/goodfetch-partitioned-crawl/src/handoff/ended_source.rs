@@ -1,6 +1,12 @@
 //! Fallible offline snapshot export and post-ack cleanup for a Partition whose
 //! live Run ended before `partition.drain_domains` or `on_removal_drain`
 //! executed (ADRs 0002, 0003, 0052, 0054 and 0140).
+//!
+//! Size: one concern, all offline Partition SQLite read/write helpers
+//! (`with_offline_read`/`with_offline_write` with `per_install` VFS support,
+//! Run-index folder lookup, ended-source snapshot export/cleanup, offline
+//! Dataset/report archival, and kept-Partition adoption markers) kept together
+//! so every offline open shares the same WAL recovery and VFS boundary.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +18,9 @@ use goodfetch_crawl::partition::{
     handoff_visit_tag,
 };
 use goodfetch_dataset::Query;
-use goodfetch_engine::run_state::run_row;
+use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
+use goodfetch_engine::run_state::{RunStateOptions, run_row};
+use goodfetch_engine::sync::StaticMutex;
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
 use goodfetch_protocol::foxhound::usage::PAID_FETCH;
 use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
@@ -32,6 +40,7 @@ use serde_json::Value;
 use crate::store::ArchivedPartition;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALL_VFS_NAME: &str = "goodfetch-install";
 
 /// Per-domain snapshots and run epoch exported from an ended Partition's
 /// `run.sqlite` file.
@@ -97,51 +106,233 @@ pub(super) fn is_readonly_recovery(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// Opens `run_file` read-only and executes `work`, falling back to a read-write
-/// handle without `CREATE` and with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` when
-/// SQLite reports `SQLITE_READONLY_RECOVERY` (uncheckpointed WAL without `-shm`).
-pub(super) fn with_offline_read<T, E>(
+fn scoped_install_lock() -> &'static StaticMutex<()> {
+    static SCOPED_INSTALL: StaticMutex<()> = StaticMutex::new(());
+    &SCOPED_INSTALL
+}
+
+/// Locates `<per_major>/run-state.sqlite` and its served `runs` directory for
+/// an offline `per_install` run file (`<runs_dir>/<run_id>/run.sqlite`).
+fn resolve_install_target(run_file: &Path, per_major: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let runs_dir = run_file.parent()?.parent()?;
+    if let Some(pm) = per_major {
+        let candidate = pm.join(INSTALL_FILE);
+        if candidate.is_file() {
+            return Some((candidate, runs_dir.to_path_buf()));
+        }
+    }
+    if let Some(parent_pm) = runs_dir.parent() {
+        let candidate = parent_pm.join(INSTALL_FILE);
+        if candidate.is_file() {
+            return Some((candidate, runs_dir.to_path_buf()));
+        }
+    }
+    let in_runs = runs_dir.join(INSTALL_FILE);
+    if in_runs.is_file() {
+        return Some((in_runs, runs_dir.to_path_buf()));
+    }
+    None
+}
+
+enum ScopedInstall {
+    Opened(InstallDatabase),
+    AlreadyRegistered,
+    Failed(rusqlite::Error),
+}
+
+fn open_install_scoped(install_path: &Path, runs_dir: &Path) -> ScopedInstall {
+    match InstallDatabase::open(install_path, runs_dir, &RunStateOptions::default()) {
+        Ok(install) => ScopedInstall::Opened(install),
+        Err(error) => {
+            let msg = error.to_string();
+            if msg.contains("another install database of this process serves") {
+                ScopedInstall::AlreadyRegistered
+            } else {
+                ScopedInstall::Failed(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(msg),
+                ))
+            }
+        }
+    }
+}
+
+fn run_read_with_vfs<T, E>(
     run_file: &Path,
-    work: impl Fn(&Connection) -> Result<T, E>,
-    is_recovery: impl Fn(&E) -> bool,
+    vfs: Option<&str>,
+    work: &impl Fn(&Connection) -> Result<T, E>,
+    is_recovery: &impl Fn(&E) -> bool,
 ) -> Result<T, E>
 where
     E: From<rusqlite::Error>,
 {
-    match open_read_only(run_file) {
+    match open_read_only(run_file, vfs) {
         Ok(conn) => match work(&conn) {
             Err(ref error) if is_recovery(error) => {
                 drop(conn);
-                let rw_conn = open_read_write_no_create(run_file)?;
+                let rw_conn = open_read_write_no_create(run_file, vfs)?;
                 work(&rw_conn)
             }
             outcome => outcome,
         },
         Err(ref error) if is_readonly_recovery(error) => {
-            let rw_conn = open_read_write_no_create(run_file)?;
+            let rw_conn = open_read_write_no_create(run_file, vfs)?;
             work(&rw_conn)
         }
         Err(error) => Err(error.into()),
     }
 }
 
-fn open_read_only(run_file: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        run_file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+fn try_live_vfs_read<T, E>(
+    run_file: &Path,
+    work: &impl Fn(&Connection) -> Result<T, E>,
+    is_recovery: &impl Fn(&E) -> bool,
+) -> Option<Result<T, E>>
+where
+    E: From<rusqlite::Error>,
+{
+    match open_read_only(run_file, Some(INSTALL_VFS_NAME)) {
+        Ok(conn) => Some(match work(&conn) {
+            Err(ref error) if is_recovery(error) => {
+                drop(conn);
+                match open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
+                    Ok(rw_conn) => work(&rw_conn),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            outcome => outcome,
+        }),
+        Err(ref error) if is_readonly_recovery(error) => Some(
+            match open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
+                Ok(rw_conn) => work(&rw_conn),
+                Err(error) => Err(error.into()),
+            },
+        ),
+        Err(_) => None,
+    }
+}
+
+/// Opens `run_file` read-only and executes `work`, falling back to a read-write
+/// handle without `CREATE` and with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` when
+/// SQLite reports `SQLITE_READONLY_RECOVERY` (uncheckpointed WAL without `-shm`).
+///
+/// When `run_file` is absent on disk (`per_install` layout, ADR 0002 / #4504),
+/// tries VFS `"goodfetch-install"` first (in case the live Daemon already
+/// registered `runs_dir`), then opens a scoped [`InstallDatabase`] backed by
+/// `<per_major>/run-state.sqlite`.
+pub(super) fn with_offline_read<T, E>(
+    run_file: &Path,
+    per_major: Option<&Path>,
+    work: impl Fn(&Connection) -> Result<T, E>,
+    is_recovery: impl Fn(&E) -> bool,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    if run_file.is_file() {
+        return run_read_with_vfs(run_file, None, &work, &is_recovery);
+    }
+    if let Some(outcome) = try_live_vfs_read(run_file, &work, &is_recovery) {
+        return outcome;
+    }
+    if let Some((install_path, runs_dir)) = resolve_install_target(run_file, per_major) {
+        let _guard = scoped_install_lock().lock();
+        let _install = match open_install_scoped(&install_path, &runs_dir) {
+            ScopedInstall::Opened(install) => Some(install),
+            ScopedInstall::AlreadyRegistered => None,
+            ScopedInstall::Failed(error) => return Err(error.into()),
+        };
+        return run_read_with_vfs(run_file, Some(INSTALL_VFS_NAME), &work, &is_recovery);
+    }
+    run_read_with_vfs(run_file, None, &work, &is_recovery)
+}
+
+/// Opens `run_file` read-write without `CREATE` and with
+/// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, supporting both per-run files and
+/// `per_install` VFS `"goodfetch-install"` (live or scoped [`InstallDatabase`]).
+pub(super) fn with_offline_write<T, E>(
+    run_file: &Path,
+    per_major: Option<&Path>,
+    work: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    if run_file.is_file() {
+        let conn = open_read_write_no_create(run_file, None)?;
+        return work(&conn);
+    }
+    if let Ok(conn) = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
+        return work(&conn);
+    }
+    if let Some((install_path, runs_dir)) = resolve_install_target(run_file, per_major) {
+        let _guard = scoped_install_lock().lock();
+        let _install = match open_install_scoped(&install_path, &runs_dir) {
+            ScopedInstall::Opened(install) => Some(install),
+            ScopedInstall::AlreadyRegistered => None,
+            ScopedInstall::Failed(error) => return Err(error.into()),
+        };
+        let conn = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME))?;
+        let outcome = work(&conn);
+        drop(conn);
+        return outcome;
+    }
+    let conn = open_read_write_no_create(run_file, None)?;
+    work(&conn)
+}
+
+fn open_read_only(run_file: &Path, vfs: Option<&str>) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match vfs {
+        Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
+        None => Connection::open_with_flags(run_file, flags)?,
+    };
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 
-pub(super) fn open_read_write_no_create(run_file: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        run_file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+pub(super) fn open_read_write_no_create(
+    run_file: &Path,
+    vfs: Option<&str>,
+) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match vfs {
+        Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
+        None => Connection::open_with_flags(run_file, flags)?,
+    };
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
+}
+
+/// Resolves a Run's recorded folder from `<per_major>/run-index.sqlite`
+/// (`SELECT location FROM runs WHERE run_id = ?1`), joining relative paths
+/// against `per_major` and keeping absolute paths intact (ADR 0031, #4504).
+pub(crate) fn lookup_run_folder_in_index(per_major: &Path, run_id: &RunId) -> Option<PathBuf> {
+    let index_path = per_major.join(RUN_INDEX);
+    if !index_path.is_file() {
+        return None;
+    }
+    let location: Option<String> = with_offline_read(
+        &index_path,
+        None,
+        |conn| {
+            in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                if !has_sqlite_table(conn, "runs")? {
+                    return Ok(None);
+                }
+                conn.prepare_cached("SELECT location FROM runs WHERE run_id = ?1")?
+                    .query_row([run_id.as_str()], |row| row.get::<_, String>(0))
+                    .optional()
+            })
+        },
+        is_readonly_recovery,
+    )
+    .ok()
+    .flatten();
+    location
+        .filter(|loc| !loc.is_empty())
+        .map(|loc| per_major.join(loc))
 }
 
 fn run_cached_sql(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
@@ -255,10 +446,12 @@ fn export_domains_in_txn(
 /// SQLite open/query error.
 pub(crate) fn read_ended_domain_snapshots(
     run_file: &Path,
+    per_major: Option<&Path>,
     domains: &[String],
 ) -> Result<EndedSourceExport, EndedSourceError> {
     with_offline_read(
         run_file,
+        per_major,
         |conn| export_domains_in_txn(conn, domains),
         |err| matches!(err, EndedSourceError::Sqlite(sql_err) if is_readonly_recovery(sql_err)),
     )
@@ -279,6 +472,7 @@ pub(crate) fn read_ended_domain_snapshots(
 /// [`EndedSourceError::Sqlite`] if `run_file` cannot be opened or updated.
 pub(crate) fn remove_ended_domain_state(
     run_file: &Path,
+    per_major: Option<&Path>,
     expected_run_epoch: u64,
     domain_key: &str,
     areas: &[String],
@@ -286,27 +480,28 @@ pub(crate) fn remove_ended_domain_state(
     if areas.is_empty() {
         return Ok(0);
     }
-    let conn = open_read_write_no_create(run_file)?;
-    in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
-        let lifecycle = run_row::lifecycle(conn)?;
-        if lifecycle == Lifecycle::Running {
-            return Err(EndedSourceError::NotEnded { lifecycle });
-        }
-        let found = run_row::epoch(conn)?;
-        if found != expected_run_epoch {
-            return Err(EndedSourceError::EpochMismatch {
-                expected: expected_run_epoch,
-                found,
-            });
-        }
-        let mut stmt = conn.prepare_cached(
-            "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
-        )?;
-        let mut removed = 0usize;
-        for area in areas {
-            removed += stmt.execute((domain_key, area.as_str()))?;
-        }
-        Ok(removed)
+    with_offline_write(run_file, per_major, |conn| {
+        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| {
+            let lifecycle = run_row::lifecycle(conn)?;
+            if lifecycle == Lifecycle::Running {
+                return Err(EndedSourceError::NotEnded { lifecycle });
+            }
+            let found = run_row::epoch(conn)?;
+            if found != expected_run_epoch {
+                return Err(EndedSourceError::EpochMismatch {
+                    expected: expected_run_epoch,
+                    found,
+                });
+            }
+            let mut stmt = conn.prepare_cached(
+                "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
+            )?;
+            let mut removed = 0usize;
+            for area in areas {
+                removed += stmt.execute((domain_key, area.as_str()))?;
+            }
+            Ok(removed)
+        })
     })
 }
 
@@ -553,13 +748,15 @@ fn read_committed_records_on_conn(
 }
 
 /// Reads committed Dataset records offline from `run_file`, recovering
-/// WAL-without-`-shm` via [`with_offline_read`].
+/// WAL-without-`-shm` and supporting `per_install` VFS via [`with_offline_read`].
 pub(crate) fn read_partition_records_offline(
     run_file: &Path,
+    per_major: Option<&Path>,
     dataset_names: &[String],
 ) -> BTreeMap<String, Vec<DatasetRecord>> {
     with_offline_read(
         run_file,
+        per_major,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
                 read_committed_records_on_conn(conn, dataset_names)
@@ -568,6 +765,54 @@ pub(crate) fn read_partition_records_offline(
         is_readonly_recovery,
     )
     .unwrap_or_default()
+}
+
+/// Reads committed Dataset records for a single `dataset` query offline from
+/// `run_file`, supporting WAL-without-`-shm` recovery and `per_install` VFS
+/// via [`with_offline_read`] (#4504).
+pub(crate) fn read_partition_dataset_records_offline(
+    run_file: &Path,
+    per_major: Option<&Path>,
+    dataset: &str,
+    after: u64,
+    through: Option<u64>,
+    wall: Option<bool>,
+) -> rusqlite::Result<Vec<DatasetRecord>> {
+    with_offline_read(
+        run_file,
+        per_major,
+        |conn| {
+            in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                if !has_sqlite_table(conn, "records")? {
+                    return Ok(Vec::new());
+                }
+                let mut all = Vec::new();
+                let mut cursor = after;
+                loop {
+                    let page = goodfetch_dataset::read(
+                        conn,
+                        Query {
+                            dataset,
+                            after: cursor,
+                            through,
+                            wall,
+                        },
+                        512,
+                    )?;
+                    let page_len = page.len();
+                    if let Some(last) = page.last() {
+                        cursor = last.number;
+                    }
+                    all.extend(page);
+                    if page_len < 512 {
+                        break;
+                    }
+                }
+                Ok(all)
+            })
+        },
+        is_readonly_recovery,
+    )
 }
 
 fn normalize_adopted_report(mut report: RunReport) -> RunReport {
@@ -610,6 +855,7 @@ pub(super) fn read_kept_partition_archive(
     let run_file = folder.join(RUN_FILE);
     with_offline_read(
         &run_file,
+        None,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
                 let report = read_offline_report(conn)?.map(normalize_adopted_report);
@@ -659,6 +905,7 @@ pub(super) fn read_kept_partition_archive(
 /// SQLite open or write error.
 pub(crate) fn install_ended_domain_snapshot(
     run_file: &Path,
+    per_major: Option<&Path>,
     snapshot: &DomainHandoffSnapshot,
 ) -> Result<(), EndedSourceError> {
     if !snapshot.pending.is_empty() {
@@ -667,35 +914,38 @@ pub(crate) fn install_ended_domain_snapshot(
             count: u64::try_from(snapshot.pending.len()).unwrap_or(u64::MAX),
         });
     }
-    let conn = open_read_write_no_create(run_file)?;
-    in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
-        let lifecycle = run_row::lifecycle(conn)?;
-        if lifecycle == Lifecycle::Running {
-            return Err(EndedSourceError::NotEnded { lifecycle });
-        }
-        if !snapshot.seen_fingerprints.is_empty() {
-            ensure_handoff_visit_index(conn)?;
-            let tag = handoff_visit_tag(&snapshot.domain_key);
-            let mut stmt = conn.prepare_cached(
-                "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
-            )?;
-            for identity in &snapshot.seen_fingerprints {
-                stmt.execute((identity.as_str(), tag.as_str()))?;
+    with_offline_write(run_file, per_major, |conn| {
+        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| {
+            let lifecycle = run_row::lifecycle(conn)?;
+            if lifecycle == Lifecycle::Running {
+                return Err(EndedSourceError::NotEnded { lifecycle });
             }
-        }
-        if !snapshot.domain_state.is_empty() && has_sqlite_table(conn, "partition_domain_state")? {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO partition_domain_state (domain_key, area, state_json)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-            )?;
-            for (area, val) in &snapshot.domain_state {
-                let encoded = serde_json::to_string(val)
-                    .expect("invariant: domain state value encodes as JSON");
-                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            if !snapshot.seen_fingerprints.is_empty() {
+                ensure_handoff_visit_index(conn)?;
+                let tag = handoff_visit_tag(&snapshot.domain_key);
+                let mut stmt = conn.prepare_cached(
+                    "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+                )?;
+                for identity in &snapshot.seen_fingerprints {
+                    stmt.execute((identity.as_str(), tag.as_str()))?;
+                }
             }
-        }
-        Ok(())
+            if !snapshot.domain_state.is_empty()
+                && has_sqlite_table(conn, "partition_domain_state")?
+            {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+                )?;
+                for (area, val) in &snapshot.domain_state {
+                    let encoded = serde_json::to_string(val)
+                        .expect("invariant: domain state value encodes as JSON");
+                    stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -709,8 +959,8 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, run_id: &RunId, acked_d
         return;
     }
     let run_file = folder.join(RUN_FILE);
-    let outcome = open_read_write_no_create(&run_file).and_then(|conn| {
-        in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
+    let outcome = with_offline_write(&run_file, None, |conn| {
+        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
             let mut work_stmt = conn.prepare_cached(
                 "DELETE FROM work_items WHERE domain_key = ?1 AND status IN ('pending', 'leased')",
             )?;
@@ -744,7 +994,7 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, run_id: &RunId, acked_d
     if let Some(index_path) = sibling_run_index_path(folder)
         && index_path.is_file()
     {
-        let idx_outcome = open_read_write_no_create(&index_path).and_then(|conn| {
+        let idx_outcome = open_read_write_no_create(&index_path, None).and_then(|conn| {
             in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
                 if !has_sqlite_table(conn, "refetch_stops")? {
                     return Ok(());
@@ -775,8 +1025,8 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, run_id: &RunId, acked_d
 /// on Lead so repeat `runs adopt` does not re-archive (#4501).
 pub(super) fn mark_kept_partition_archived(folder: &Path) {
     let run_file = folder.join(RUN_FILE);
-    let outcome = open_read_write_no_create(&run_file).and_then(|conn| {
-        in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
+    let outcome = with_offline_write(&run_file, None, |conn| {
+        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
             if !has_sqlite_table(conn, "partition_domain_state")? {
                 return Ok(());
             }

@@ -12,7 +12,7 @@ mod handoff;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -21,7 +21,6 @@ use goodfetch_crawl::CrawlRuntime;
 use goodfetch_crawl::partition::{
     DomainHandoffSnapshot, ForwardedItem, PartitionRouter, PartitionStartOptions,
 };
-use goodfetch_dataset::Query;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
@@ -76,8 +75,9 @@ use crate::forwarding::{
 use crate::handoff::{
     PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
     PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PEER_REROUTE_ADOPTED_DOMAIN,
-    PartitionAdoptHook, distinct_domains_in_run_file, trace_assign_initial, trace_finish_fetch,
-    trace_reroute_forward, trace_start_fetch, try_distinct_domains_in_run_file,
+    PartitionAdoptHook, lookup_run_folder_in_index, read_partition_dataset_records_offline,
+    trace_assign_initial, trace_finish_fetch, trace_reroute_forward, trace_start_fetch,
+    try_distinct_domains_in_run_file,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
@@ -271,29 +271,44 @@ impl State {
     }
 
     fn known_domains_of(&self, crawl_id: &RunId) -> Vec<String> {
-        let (mut set, folders) = {
+        let per_major = self.per_major();
+        let local_member = self.peer().map(|peer| peer.member_name().to_owned());
+        let (mut set, mut folders, uncached_local_runs) = {
             let registry = self.registry.read();
             let set: BTreeSet<String> = registry
                 .known_domains
                 .get(crawl_id)
                 .cloned()
                 .unwrap_or_default();
-            let folders: Vec<PathBuf> = registry
-                .known
-                .get(crawl_id)
-                .map(|record| {
-                    record
-                        .map
-                        .slots
-                        .iter()
-                        .filter_map(|slot| registry.run_folders.get(&slot.run_id).cloned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            (set, folders)
+            let mut folders = Vec::new();
+            let mut uncached_local_runs = Vec::new();
+            if let Some(record) = registry.known.get(crawl_id) {
+                for slot in &record.map.slots {
+                    if let Some(folder) = registry.run_folders.get(&slot.run_id) {
+                        folders.push(folder.clone());
+                    } else if local_member.as_deref() == Some(slot.member.as_str()) {
+                        uncached_local_runs.push(slot.run_id.clone());
+                    }
+                }
+            }
+            (set, folders, uncached_local_runs)
         };
+        if let Some(ref pm) = per_major {
+            for run_id in uncached_local_runs {
+                if let Some(indexed) = lookup_run_folder_in_index(pm, &run_id) {
+                    self.set_run_folder(run_id, indexed.clone());
+                    folders.push(indexed);
+                } else {
+                    folders.push(pm.join(RUNS).join(run_id.as_str()));
+                }
+            }
+        }
         for folder in folders {
-            set.extend(distinct_domains_in_run_file(&folder.join("run.sqlite")));
+            if let Ok(domains) =
+                try_distinct_domains_in_run_file(&folder.join(RUN_FILE), per_major.as_deref())
+            {
+                set.extend(domains);
+            }
         }
         set.into_iter().collect()
     }
@@ -607,19 +622,16 @@ impl State {
                 Err(error) => return Err(error),
             }
         }
-        let folder = match self.live_folder(run_id).await {
-            Some(folder) => Some(folder),
-            None => self.resolve_run_folder(run_id),
-        };
-        let Some(folder) = folder else {
+        let Some(folder) = self.resolve_run_folder(run_id).await else {
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("cannot resolve run folder for `{run_id}`"),
             ));
         };
         let run_file = folder.join(RUN_FILE);
+        let per_major = self.per_major();
         let path_for_error = run_file.clone();
-        self.run_blocking(move || try_distinct_domains_in_run_file(&run_file))
+        self.run_blocking(move || try_distinct_domains_in_run_file(&run_file, per_major.as_deref()))
             .await
             .map_err(|error| {
                 CallError::protocol(
@@ -703,14 +715,6 @@ impl State {
             .insert(run_id, domain_keys);
     }
 
-    fn ensure_run_folder(&self, run_id: RunId, fallback_folder: PathBuf) {
-        self.registry
-            .write()
-            .run_folders
-            .entry(run_id)
-            .or_insert(fallback_folder);
-    }
-
     fn set_run_folder(&self, run_id: RunId, folder: PathBuf) {
         self.registry.write().run_folders.insert(run_id, folder);
     }
@@ -719,16 +723,38 @@ impl State {
         self.registry.read().run_folders.get(run_id).cloned()
     }
 
-    fn resolve_run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
-        if let Some(folder) = self.run_folder(run_id) {
-            return Some(folder);
-        }
+    fn per_major(&self) -> Option<PathBuf> {
         self.host
             .lock()
             .store_path
             .as_ref()
             .and_then(|path| path.parent())
-            .map(|per_major| per_major.join(RUNS).join(run_id.as_str()))
+            .map(Path::to_path_buf)
+    }
+
+    /// Resolves a Partition Run's folder authoritatively: live runtime folder,
+    /// then cached authoritative folder, then `<per_major>/run-index.sqlite`
+    /// (`SELECT location FROM runs WHERE run_id = ?1`), falling back (uncached)
+    /// to `<per_major>/runs/<run_id>` (#4504).
+    async fn resolve_run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
+        if let Some(folder) = self.live_folder(run_id).await {
+            self.set_run_folder(run_id.clone(), folder.clone());
+            return Some(folder);
+        }
+        if let Some(folder) = self.run_folder(run_id) {
+            return Some(folder);
+        }
+        let per_major = self.per_major()?;
+        let lookup_pm = per_major.clone();
+        let lookup_id = run_id.clone();
+        if let Some(indexed) = self
+            .run_blocking(move || lookup_run_folder_in_index(&lookup_pm, &lookup_id))
+            .await
+        {
+            self.set_run_folder(run_id.clone(), indexed.clone());
+            return Some(indexed);
+        }
+        Some(per_major.join(RUNS).join(run_id.as_str()))
     }
 
     async fn run_blocking<T: Send + 'static>(
@@ -1250,13 +1276,13 @@ fn reattach_partition_router(
         context,
         true,
     );
-    let fallback_folder = context
+    let per_major = context
         .engine()
         .home()
-        .per_major(&context.identity().product_version)
-        .join("runs")
-        .join(run_id.as_str());
-    state.ensure_run_folder(run_id, fallback_folder);
+        .per_major(&context.identity().product_version);
+    if let Some(indexed) = lookup_run_folder_in_index(&per_major, &run_id) {
+        state.set_run_folder(run_id, indexed);
+    }
 }
 
 fn dispatch_partitioned_run_op(
@@ -1527,40 +1553,23 @@ impl PeerExtensionHandler for ReadRecordsHandler {
                     format!("invalid `partition.read_records` payload: {error}"),
                 )
             })?;
-            let Some(folder) = state.run_folder(&req.run_id) else {
+            let Some(folder) = state.resolve_run_folder(&req.run_id).await else {
                 return Ok(serde_json::to_value(ReadRecordsResponse {
                     records: Vec::new(),
                 })
                 .expect("invariant: ReadRecordsResponse encodes"));
             };
-            let db_path = folder.join("run.sqlite");
-            let read_work = move || -> Result<Vec<DatasetRecord>, String> {
-                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(|e| e.to_string())?;
-                let mut all = Vec::new();
-                let mut cursor = req.after;
-                loop {
-                    let page = goodfetch_dataset::read(
-                        &conn,
-                        Query {
-                            dataset: &req.dataset,
-                            after: cursor,
-                            through: req.through,
-                            wall: req.wall,
-                        },
-                        512,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let page_len = page.len();
-                    if let Some(last) = page.last() {
-                        cursor = last.number;
-                    }
-                    all.extend(page);
-                    if page_len < 512 {
-                        break;
-                    }
-                }
-                Ok(all)
+            let db_path = folder.join(RUN_FILE);
+            let per_major = state.per_major();
+            let read_work = move || {
+                read_partition_dataset_records_offline(
+                    &db_path,
+                    per_major.as_deref(),
+                    &req.dataset,
+                    req.after,
+                    req.through,
+                    req.wall,
+                )
             };
             let result = state.run_blocking(read_work).await;
             let records = result.map_err(|error| {
@@ -1587,15 +1596,11 @@ async fn start_prepared_partition(
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
     state.set_domain_keys(prepared.run_id.clone(), Arc::clone(&domain_keys));
 
-    // Remember a fallback folder immediately, then overwrite with the exact
-    // run folder from `RunIdentity::folder()` once started.
-    let fallback_folder = context
-        .engine()
-        .home()
-        .per_major(&context.identity().product_version)
-        .join("runs")
-        .join(prepared.run_id.as_str());
-    state.set_run_folder(prepared.run_id.clone(), fallback_folder);
+    // Record the authoritative run folder from the Runs registry (`RunStateLocation`)
+    // immediately, then refresh from `RunIdentity::folder()` once started (#4504).
+    if let Ok(folder) = context.runs().folder(prepared.run_id.clone()).await {
+        state.set_run_folder(prepared.run_id.clone(), folder);
+    }
 
     let peer = context.engine().group_peer().ok_or_else(|| {
         CallError::protocol(

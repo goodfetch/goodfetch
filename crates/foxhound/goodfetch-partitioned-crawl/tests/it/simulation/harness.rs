@@ -27,6 +27,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_state::install::InstallDatabase;
 use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::{
@@ -916,7 +917,7 @@ impl RunningMember {
 
 /// Boots a real Foxhound `Engine::run_daemon` + `goodfetch-crawl` +
 /// `goodfetch-partitioned-crawl` + `transport` peer-extension listener on a
-/// `turmoil` host.
+/// `turmoil` host with the default per-major per-run storage layout.
 pub(super) async fn start_member_host(
     member: &str,
     seed: u64,
@@ -924,10 +925,46 @@ pub(super) async fn start_member_host(
     host: &Host,
     cluster: SimCluster,
 ) -> Result<RunningMember, Box<dyn std::error::Error>> {
+    start_member_host_with_storage(
+        member,
+        seed,
+        home_dir,
+        host,
+        cluster,
+        RunStateLocation::PerMajor,
+        false,
+    )
+    .await
+}
+
+/// Boots a real Foxhound `Engine::run_daemon` on a `turmoil` host with an
+/// explicit [`RunStateLocation`] and optional `per_install` [`InstallDatabase`]
+/// (`#4504`).
+pub(super) async fn start_member_host_with_storage(
+    member: &str,
+    seed: u64,
+    home_dir: PathBuf,
+    host: &Host,
+    cluster: SimCluster,
+    run_state_location: RunStateLocation,
+    per_install: bool,
+) -> Result<RunningMember, Box<dyn std::error::Error>> {
     let product_version = ProductVersion::parse("0.1.0")?;
     let home = Home::new(home_dir);
     let per_major = home.per_major(&product_version);
     std::fs::create_dir_all(&per_major)?;
+    let runs_dir = run_state_location.folder(&home, &product_version);
+    std::fs::create_dir_all(&runs_dir)?;
+    let install = if per_install {
+        Some(InstallDatabase::of(
+            &home,
+            &product_version,
+            &run_state_location,
+            &RunStateOptions::default(),
+        )?)
+    } else {
+        None
+    };
 
     let peer = Arc::new(SimGroupPeer::new(
         member,
@@ -1020,7 +1057,7 @@ pub(super) async fn start_member_host(
         clock: *host.clock(),
         entropy: Entropy::seeded(seed),
         blocking: BlockingPolicy::Inline,
-        run_state_location: RunStateLocation::PerMajor,
+        run_state_location,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
         environment: BTreeMap::new(),
@@ -1039,7 +1076,7 @@ pub(super) async fn start_member_host(
             asked: Some(daemon_drain.child_token()),
             grace: Duration::from_secs(5),
         },
-        install: None,
+        install,
         ops: Ops::default(),
         websocket: None,
         accounts: None,

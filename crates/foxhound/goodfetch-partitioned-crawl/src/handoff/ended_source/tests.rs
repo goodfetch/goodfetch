@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
 use goodfetch_engine::{AdoptHookOutcome, AdoptPeerClient, CallError, RunAdoptHook};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{Lifecycle, RunId};
@@ -21,8 +23,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use super::{
-    EndedSourceError, install_ended_domain_snapshot, read_ended_domain_snapshots,
-    remove_ended_domain_state,
+    EndedSourceError, install_ended_domain_snapshot, lookup_run_folder_in_index,
+    read_ended_domain_snapshots, read_partition_dataset_records_offline,
+    read_partition_records_offline, remove_ended_domain_state,
 };
 use crate::handoff::{
     ArchivePartitionRequest, HandoffDomainRequest, HandoffDomainResponse, PEER_ACTIVATE_DOMAIN,
@@ -88,7 +91,7 @@ fn assert_rejects_unfinished_work_item(status: &str) {
     .unwrap();
     drop(conn);
 
-    let err = read_ended_domain_snapshots(&run_file, &["alpha.test".to_owned()]).unwrap_err();
+    let err = read_ended_domain_snapshots(&run_file, None, &["alpha.test".to_owned()]).unwrap_err();
     assert!(
         matches!(
             err,
@@ -148,6 +151,7 @@ fn reads_wal_without_shm_with_visited_handoff_visits_domain_state_and_epoch() {
 
     let export = read_ended_domain_snapshots(
         &run_file,
+        None,
         &["alpha.test".to_owned(), "empty.test".to_owned()],
     )
     .expect("must recover WAL without -shm and export snapshots");
@@ -186,7 +190,7 @@ fn reads_wal_without_shm_with_visited_handoff_visits_domain_state_and_epoch() {
 fn rejects_running_lifecycle() {
     let (_dir, run_file) = temp_run_file("ended-running");
     let _conn = create_fixture_db(&run_file, "running", 2, false);
-    let err = read_ended_domain_snapshots(&run_file, &["alpha.test".to_owned()]).unwrap_err();
+    let err = read_ended_domain_snapshots(&run_file, None, &["alpha.test".to_owned()]).unwrap_err();
     assert!(
         matches!(
             err,
@@ -212,7 +216,7 @@ fn rejects_leased_work_items() {
 fn rejects_missing_run_file() {
     let (_env, missing) = temp_run_file("ended-missing");
     assert!(matches!(
-        read_ended_domain_snapshots(&missing, &["alpha.test".to_owned()]),
+        read_ended_domain_snapshots(&missing, None, &["alpha.test".to_owned()]),
         Err(EndedSourceError::Sqlite(_))
     ));
 }
@@ -222,7 +226,7 @@ fn rejects_corrupt_run_file() {
     let (_env, corrupt) = temp_run_file("ended-corrupt");
     std::fs::write(&corrupt, b"not a sqlite database").unwrap();
     assert!(matches!(
-        read_ended_domain_snapshots(&corrupt, &["alpha.test".to_owned()]),
+        read_ended_domain_snapshots(&corrupt, None, &["alpha.test".to_owned()]),
         Err(EndedSourceError::Sqlite(_))
     ));
 }
@@ -236,7 +240,7 @@ fn rejects_missing_domain_state_table() {
             .unwrap();
     }
     assert!(matches!(
-        read_ended_domain_snapshots(&no_table, &["alpha.test".to_owned()]),
+        read_ended_domain_snapshots(&no_table, None, &["alpha.test".to_owned()]),
         Err(EndedSourceError::Sqlite(_))
     ));
 }
@@ -253,7 +257,7 @@ fn rejects_malformed_domain_state_json() {
         )
         .unwrap();
     }
-    let err = read_ended_domain_snapshots(&bad_json, &["alpha.test".to_owned()]).unwrap_err();
+    let err = read_ended_domain_snapshots(&bad_json, None, &["alpha.test".to_owned()]).unwrap_err();
     assert!(
         matches!(
             err,
@@ -290,11 +294,11 @@ fn remove_ended_domain_state_deletes_only_transferred_areas_and_keeps_visited() 
     }
 
     assert_eq!(
-        remove_ended_domain_state(&run_file, 4, "alpha.test", &[]).unwrap(),
+        remove_ended_domain_state(&run_file, None, 4, "alpha.test", &[]).unwrap(),
         0
     );
     let removed =
-        remove_ended_domain_state(&run_file, 4, "alpha.test", &["wall".to_owned()]).unwrap();
+        remove_ended_domain_state(&run_file, None, 4, "alpha.test", &["wall".to_owned()]).unwrap();
     assert_eq!(removed, 1);
 
     let conn = Connection::open_with_flags(
@@ -323,7 +327,7 @@ fn remove_ended_domain_state_deletes_only_transferred_areas_and_keeps_visited() 
 
     let absent = run_file.with_file_name("missing.sqlite");
     assert!(matches!(
-        remove_ended_domain_state(&absent, 4, "alpha.test", &["wall".to_owned()]),
+        remove_ended_domain_state(&absent, None, 4, "alpha.test", &["wall".to_owned()]),
         Err(EndedSourceError::Sqlite(_))
     ));
     assert!(
@@ -339,8 +343,8 @@ fn remove_ended_domain_state_rejects_running_lifecycle() {
         let conn = create_fixture_db(&run_file, "running", 4, false);
         attach_domain_state(&conn, "alpha.test", "wall", &json!({ "ok": true })).unwrap();
     }
-    let err =
-        remove_ended_domain_state(&run_file, 4, "alpha.test", &["wall".to_owned()]).unwrap_err();
+    let err = remove_ended_domain_state(&run_file, None, 4, "alpha.test", &["wall".to_owned()])
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -369,8 +373,8 @@ fn remove_ended_domain_state_rejects_epoch_mismatch() {
         let conn = create_fixture_db(&run_file, "finished", 5, false);
         attach_domain_state(&conn, "alpha.test", "wall", &json!({ "ok": true })).unwrap();
     }
-    let err =
-        remove_ended_domain_state(&run_file, 4, "alpha.test", &["wall".to_owned()]).unwrap_err();
+    let err = remove_ended_domain_state(&run_file, None, 4, "alpha.test", &["wall".to_owned()])
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -783,7 +787,7 @@ async fn adopt_recovers_wal_includes_visited_only_and_is_idempotent() {
     let (_env, folder, new_map) = create_wal_visited_only_kept_partition("kept-visited-only-wal");
     let run_file = folder.join(RUN_FILE);
 
-    let listed = crate::handoff::try_distinct_domains_in_run_file(&run_file)
+    let listed = crate::handoff::try_distinct_domains_in_run_file(&run_file, None)
         .expect("try_distinct_domains_in_run_file must recover WAL without -shm");
     assert_eq!(
         listed,
@@ -1103,7 +1107,7 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
         seen_fingerprints: vec!["https://alpha.test/1".to_owned(), "key:opaque-1".to_owned()],
         domain_state: BTreeMap::from([("wall".to_owned(), json!({ "stopped": true }))]),
     };
-    install_ended_domain_snapshot(&run_file, &snapshot)
+    install_ended_domain_snapshot(&run_file, None, &snapshot)
         .expect("offline install into finished Partition succeeds");
 
     let conn = Connection::open_with_flags(&run_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -1135,7 +1139,7 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
         let _conn = create_fixture_db(&running_file, "running", 1, false);
     }
     assert!(matches!(
-        install_ended_domain_snapshot(&running_file, &snapshot),
+        install_ended_domain_snapshot(&running_file, None, &snapshot),
         Err(EndedSourceError::NotEnded {
             lifecycle: Lifecycle::Running
         })
@@ -1158,7 +1162,7 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
             domain_key: "alpha.test".to_owned(),
         });
     assert!(matches!(
-        install_ended_domain_snapshot(&run_file, &with_pending),
+        install_ended_domain_snapshot(&run_file, None, &with_pending),
         Err(EndedSourceError::UnfinishedWorkItems { count: 1, .. })
     ));
 }
@@ -1348,4 +1352,389 @@ async fn adopt_archives_empty_kept_partition_once_when_not_yet_archived() {
         "repeat adopt must skip already-archived empty partition: {second:?}"
     );
     assert_eq!(peer.archived_partitions().len(), 1);
+}
+
+fn populate_partition_tables_on_conn(
+    conn: &Connection,
+    run_id: &str,
+    crawl_id: &RunId,
+    saved_map: &PartitionMap,
+) {
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TABLE run (
+            run_id TEXT NOT NULL PRIMARY KEY,
+            lifecycle TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            ended_at TEXT,
+            uncapped INTEGER NOT NULL DEFAULT 0,
+            report TEXT
+        ) STRICT;
+        CREATE TABLE usage_totals (
+            usage_kind TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (usage_kind, currency)
+        ) STRICT;
+        CREATE TABLE usage_parts (
+            usage_kind TEXT NOT NULL,
+            part TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (usage_kind, part)
+        ) STRICT;
+        CREATE TABLE work_items (
+            id TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL,
+            method TEXT NOT NULL,
+            body BLOB,
+            label TEXT NOT NULL,
+            depth INTEGER NOT NULL,
+            priority INTEGER NOT NULL,
+            forefront INTEGER,
+            position INTEGER NOT NULL,
+            domain_key TEXT,
+            status TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE visited (
+            identity TEXT NOT NULL PRIMARY KEY,
+            crawl_request TEXT NOT NULL,
+            last_seen_at INTEGER
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE request_counts (
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (kind, name)
+        ) STRICT;
+        CREATE TABLE record_counts (
+            dataset TEXT NOT NULL PRIMARY KEY,
+            committed INTEGER NOT NULL,
+            dropped INTEGER NOT NULL,
+            rejected INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT;",
+    )
+    .unwrap();
+    for stmt in goodfetch_dataset::TABLES.statements {
+        conn.execute_batch(stmt).unwrap();
+    }
+    for stmt in RUN_STATE_TABLES.statements {
+        conn.execute_batch(stmt).unwrap();
+    }
+    write_partition_membership(conn, crawl_id, 1, saved_map).unwrap();
+    conn.execute(
+        "INSERT INTO run (run_id, lifecycle, epoch, ended_at, uncapped, report)
+         VALUES (?1, 'finished', 4, NULL, 0, NULL)",
+        [run_id],
+    )
+    .unwrap();
+}
+
+fn open_per_install_fixture(
+    env: &goodfetch_test_support::TestEnv,
+) -> (PathBuf, PathBuf, InstallDatabase) {
+    let per_major = env.home().join("0.1");
+    let custom_runs = env.folder().join("custom-install-runs");
+    std::fs::create_dir_all(&per_major).unwrap();
+    std::fs::create_dir_all(&custom_runs).unwrap();
+
+    let install_path = per_major.join(INSTALL_FILE);
+    let install =
+        InstallDatabase::open(&install_path, &custom_runs, &RunStateOptions::default()).unwrap();
+    let run_file = custom_runs.join("per-install-p1").join(RUN_FILE);
+    let crawl_id = RunId::parse("per-install").unwrap();
+    let saved_map = PartitionMap::new(
+        1,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: RunId::parse("per-install-p0").unwrap(),
+                peer_address: "lead:9671".to_owned(),
+            },
+            PartitionSlot {
+                partition: 1,
+                member: "member-a".to_owned(),
+                run_id: RunId::parse("per-install-p1").unwrap(),
+                peer_address: "member-a:9671".to_owned(),
+            },
+        ],
+    );
+    let conn = Connection::open_with_flags_and_vfs(
+        &run_file,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        install.vfs(),
+    )
+    .unwrap();
+    populate_partition_tables_on_conn(&conn, "per-install-p1", &crawl_id, &saved_map);
+    conn.execute_batch(
+        "INSERT INTO work_items
+         (id, url, method, body, label, depth, priority, forefront, position, domain_key, status)
+         VALUES ('w1', 'https://alpha.test/1', 'GET', NULL, 'page', 0, 0, NULL, 1, 'alpha.test', 'succeeded');
+         INSERT INTO visited (identity, crawl_request)
+         VALUES ('https://alpha.test/1', 'w1');
+         INSERT INTO partition_domain_state (domain_key, area, state_json)
+         VALUES ('alpha.test', 'wall', '{\"stopped\":true}');
+         INSERT INTO datasets (name, position, schema, schema_hash, key)
+         VALUES ('pages', 0, NULL, NULL, '[]');
+         INSERT INTO record_counts (dataset, committed, dropped, rejected)
+         VALUES ('pages', 1, 0, 0);
+         INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+         VALUES ('pages', 1, 'w1', 'https://alpha.test/1', '2026-12-09T00:00:00Z', '{\"ok\":true}', NULL, '{\"request_id\":\"w1\"}');",
+    )
+    .unwrap();
+    drop(conn);
+    (per_major, run_file, install)
+}
+
+#[test]
+fn per_install_live_vfs_supports_offline_reads_writes_and_dataset_records() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let (per_major, run_file, install) = open_per_install_fixture(&env);
+    assert!(
+        !run_file.exists(),
+        "per_install layout must not write a per-run run.sqlite file on disk"
+    );
+
+    let domains = crate::handoff::try_distinct_domains_in_run_file(&run_file, Some(&per_major))
+        .expect("live per_install VFS must list domains");
+    assert_eq!(domains, vec!["alpha.test".to_owned()]);
+
+    let export =
+        read_ended_domain_snapshots(&run_file, Some(&per_major), &["alpha.test".to_owned()])
+            .expect("live per_install VFS must export ended snapshots");
+    assert_eq!(export.run_epoch, 4);
+    assert_eq!(export.snapshots.len(), 1);
+    assert_eq!(
+        export.snapshots[0].seen_fingerprints,
+        vec!["https://alpha.test/1".to_owned()]
+    );
+    assert_eq!(
+        export.snapshots[0].domain_state.get("wall"),
+        Some(&json!({ "stopped": true }))
+    );
+
+    let by_name =
+        read_partition_records_offline(&run_file, Some(&per_major), &["pages".to_owned()]);
+    assert_eq!(by_name.get("pages").map(Vec::len), Some(1));
+
+    let recs =
+        read_partition_dataset_records_offline(&run_file, Some(&per_major), "pages", 0, None, None)
+            .expect("live per_install VFS must read dataset records");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].url, "https://alpha.test/1");
+
+    let removed = remove_ended_domain_state(
+        &run_file,
+        Some(&per_major),
+        4,
+        "alpha.test",
+        &["wall".to_owned()],
+    )
+    .expect("live per_install VFS must remove transferred domain state");
+    assert_eq!(removed, 1);
+
+    let incoming = goodfetch_crawl::partition::DomainHandoffSnapshot {
+        domain_key: "beta.test".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["https://beta.test/9".to_owned()],
+        domain_state: BTreeMap::from([("politeness".to_owned(), json!({ "delay_ms": 100 }))]),
+    };
+    install_ended_domain_snapshot(&run_file, Some(&per_major), &incoming)
+        .expect("live per_install VFS must install adopted snapshot");
+
+    let after = read_ended_domain_snapshots(
+        &run_file,
+        Some(&per_major),
+        &["alpha.test".to_owned(), "beta.test".to_owned()],
+    )
+    .unwrap();
+    assert!(after.snapshots[0].domain_state.is_empty());
+    assert_eq!(
+        after.snapshots[1].seen_fingerprints,
+        vec!["https://beta.test/9".to_owned()]
+    );
+    assert_eq!(
+        after.snapshots[1].domain_state.get("politeness"),
+        Some(&json!({ "delay_ms": 100 }))
+    );
+
+    drop(install);
+
+    // After the live Daemon drops `InstallDatabase`, scoped `InstallDatabase::open`
+    // must still serve reads and writes using `per_major` even for a custom `runs_dir`.
+    let cold_export =
+        read_ended_domain_snapshots(&run_file, Some(&per_major), &["beta.test".to_owned()])
+            .expect("scoped InstallDatabase::open must read custom-location per_install run");
+    assert_eq!(
+        cold_export.snapshots[0].seen_fingerprints,
+        vec!["https://beta.test/9".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn per_install_scoped_vfs_supports_offline_runs_adopt_and_idempotency() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let per_major = env.home().join("0.1");
+    let runs_dir = per_major.join("runs");
+    let folder = runs_dir.join("adopt-install-p1");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let crawl_id = RunId::parse("adopt-install").unwrap();
+    let lead_slot = PartitionSlot {
+        partition: 0,
+        member: "lead".to_owned(),
+        run_id: RunId::parse("adopt-install-p0").unwrap(),
+        peer_address: "lead:9671".to_owned(),
+    };
+    let departing_slot = PartitionSlot {
+        partition: 1,
+        member: "member-a".to_owned(),
+        run_id: RunId::parse("adopt-install-p1").unwrap(),
+        peer_address: "member-a:9671".to_owned(),
+    };
+    let saved_map = PartitionMap::new(1, vec![lead_slot.clone(), departing_slot]);
+    let new_map = PartitionMap::new(2, vec![lead_slot]);
+
+    {
+        let install = InstallDatabase::open(
+            &per_major.join(INSTALL_FILE),
+            &runs_dir,
+            &RunStateOptions::default(),
+        )
+        .unwrap();
+        let conn = Connection::open_with_flags_and_vfs(
+            folder.join(RUN_FILE),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            install.vfs(),
+        )
+        .unwrap();
+        populate_partition_tables_on_conn(&conn, "adopt-install-p1", &crawl_id, &saved_map);
+        conn.execute_batch(
+            "INSERT INTO usage_totals (usage_kind, currency, amount) VALUES ('requests', '', 5);
+             INSERT INTO datasets (name, position, schema, schema_hash, key)
+             VALUES ('pages', 0, NULL, NULL, '[]');
+             INSERT INTO record_counts (dataset, committed, dropped, rejected)
+             VALUES ('pages', 1, 0, 0);
+             INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+             VALUES ('pages', 1, 'w0', 'https://alpha.test/done', '2026-12-09T00:00:00Z', '{\"from\":\"per_install\"}', NULL, '{\"request_id\":\"w0\"}');
+             INSERT INTO work_items
+             (id, url, method, body, label, depth, priority, forefront, position, domain_key, status)
+             VALUES
+             ('w1', 'https://alpha.test/pending', 'GET', NULL, 'page', 0, 0, NULL, 1, 'alpha.test', 'pending');",
+        )
+        .unwrap();
+    }
+    assert!(
+        !folder.join(RUN_FILE).exists(),
+        "kept per_install Partition has no on-disk run.sqlite"
+    );
+
+    let peer = Arc::new(FakeAdoptPeer::new(
+        new_map,
+        BTreeMap::from([("alpha.test".to_owned(), FakeHandoffOutcome::Acked)]),
+    ));
+    let first = PartitionAdoptHook
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("per_install runs adopt succeeds via scoped InstallDatabase");
+    assert!(matches!(
+        first,
+        AdoptHookOutcome::Handled { ref adopted, ref skipped }
+            if adopted.len() == 1 && skipped.is_empty()
+    ));
+    let archived = peer.archived_partitions();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].usage.requests, 5);
+    assert_eq!(archived[0].records.get("pages").map(Vec::len), Some(1));
+
+    let second = PartitionAdoptHook
+        .try_adopt_folder(
+            folder,
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("repeat per_install runs adopt stays idempotent");
+    assert!(matches!(
+        second,
+        AdoptHookOutcome::Handled { ref adopted, ref skipped }
+            if adopted.is_empty() && skipped == &vec!["adopt-install-p1".to_owned()]
+    ));
+    assert_eq!(peer.archived_partitions().len(), 1);
+
+    let missing_folder = runs_dir.join("absent-run-p9");
+    let not_mine = PartitionAdoptHook
+        .try_adopt_folder(
+            missing_folder,
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
+        .await
+        .expect("missing per_install folder returns NotMine");
+    assert_eq!(not_mine, AdoptHookOutcome::NotMine);
+}
+
+#[test]
+fn lookup_run_folder_in_index_resolves_relative_and_absolute_custom_locations() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let per_major = env.home().join("0.1");
+    let custom_dir = env.folder().join("elsewhere-runs");
+    std::fs::create_dir_all(&per_major).unwrap();
+    let index_path = per_major.join("run-index.sqlite");
+    {
+        let conn = Connection::open(&index_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (
+                run_id TEXT NOT NULL PRIMARY KEY,
+                location TEXT NOT NULL
+            ) STRICT;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, location) VALUES (?1, ?2), (?3, ?4)",
+            (
+                "rel-p0",
+                "runs/rel-p0",
+                "abs-p1",
+                custom_dir.join("abs-p1").to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+    }
+    let shm_file = PathBuf::from(format!("{}-shm", index_path.display()));
+    if shm_file.exists() {
+        std::fs::remove_file(&shm_file).unwrap();
+    }
+
+    assert_eq!(
+        lookup_run_folder_in_index(&per_major, &RunId::parse("rel-p0").unwrap()),
+        Some(per_major.join("runs/rel-p0"))
+    );
+    assert_eq!(
+        lookup_run_folder_in_index(&per_major, &RunId::parse("abs-p1").unwrap()),
+        Some(custom_dir.join("abs-p1"))
+    );
+    assert_eq!(
+        lookup_run_folder_in_index(&per_major, &RunId::parse("missing-p2").unwrap()),
+        None
+    );
 }

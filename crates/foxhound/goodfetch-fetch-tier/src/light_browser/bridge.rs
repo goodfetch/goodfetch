@@ -123,6 +123,10 @@ pub(crate) fn loopback_acceptor() -> io::Result<Arc<ServerConfig>> {
         .map_err(io::Error::other)?
         .self_signed(&key)
         .map_err(io::Error::other)?;
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let mut config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()

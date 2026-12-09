@@ -1,26 +1,26 @@
 {
   "lightpanda": {
-    "build": "1.0.2",
+    "build": "1.0.7",
     "platforms": {
       "linux-arm64": {
         "asset": "lightpanda-aarch64-linux",
-        "archive_digest": "sha256:ac546dfc43c533430da92b75ab36f2a29da7d6324d5d38baf606ef2e0d849345",
-        "digest": "sha256:d3b25795876d27a1db5894e4d15f16d0d950bffab863d8b2dd7964be4250a6ab"
+        "archive_digest": "sha256:ab128c4ee3e4892781be117f0c1efe7ba00b71922fd12e507568ab4f48610511",
+        "digest": "sha256:be588cf46e9aa5a266bd51c78ec83cf09028b64a8419cfb88591054843f11411"
       },
       "mac-arm64": {
         "asset": "lightpanda-aarch64-macos",
-        "archive_digest": "sha256:9f3ee749a55d1abc5f8fdda0d9559c3b2abcec5bff5bfe902bc06c0a89538ec4",
-        "digest": "sha256:8ae8fd42246536031be1ea7525dbfd241eee5a23e732b85f6aeaded6d595945d"
+        "archive_digest": "sha256:5dd68481f143d373bde21e1d7c567b39e36d962ed8acddf95f6992cfceafbbbc",
+        "digest": "sha256:965f6251e8105a919d8b1dec1abc05f36c7e04f3cf34477f6cbd571b40956fed"
       },
       "linux-x64": {
         "asset": "lightpanda-x86_64-linux",
-        "archive_digest": "sha256:ae7d01d261efb9e480e18ce3424533332883863bcf70b12a4321b5733f37e19e",
-        "digest": "sha256:5aed29fca09ac92f2552587cdf7292e0d692348c0a6bc5110b112af4df99a6f5"
+        "archive_digest": "sha256:955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16",
+        "digest": "sha256:5f3bf6c5ee8ffc382dbcb1aa7776c346b378334a4e83e3e8a8d0cabd9799c1aa"
       },
       "mac-x64": {
         "asset": "lightpanda-x86_64-macos",
-        "archive_digest": "sha256:91a775ecc67937d8d79c1b1a315748e52157804f18f629c6e1c6332a46255fc6",
-        "digest": "sha256:52180972bb4bccefb1fb879db969a8d1a064243f6438aaac743f6ad93e62a356"
+        "archive_digest": "sha256:05ba7d318741790d641da23f942c8e1ed8ddf5e4e4c29888584d39d6c2e4877c",
+        "digest": "sha256:d3768f692ebff7d9637156bcdd4e8a0c15a68baac936afb40e05d40b2923b030"
       }
     }
   }

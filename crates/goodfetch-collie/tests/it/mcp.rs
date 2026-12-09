@@ -659,6 +659,10 @@ fn reqwest_client(extra_roots: &[rustls::pki_types::CertificateDer<'static>]) ->
     for cert in extra_roots {
         roots.add(cert.clone()).unwrap();
     }
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

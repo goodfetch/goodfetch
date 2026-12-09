@@ -16,7 +16,8 @@ use rstest::rstest;
 use serde_json::json;
 
 use super::{
-    Limits, Opens, Placement, Recycle, Seats, Stage, Use, leaves, place, recycle, recycle_pages,
+    Limits, Opens, Placement, Recycle, Seats, Stage, Use, WarmUp, leaves, place, recycle,
+    recycle_pages,
 };
 use crate::cdp::launch::Window;
 
@@ -75,7 +76,7 @@ fn default_settings_give_no_pages_limit_and_match_adr_0143() {
 
     let mut browser = Use::default();
     for _ in 0..500 {
-        browser.record_request(1);
+        browser.record_request(1, 0, &limits);
     }
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 }
@@ -109,21 +110,25 @@ fn zero_is_refused_for_count_from_one_recycle_settings() {
 fn a_browser_filling_to_its_share_is_not_recycled() {
     let limits = defaults();
     let mut browser = Use::default();
+    let mut sample = 0_u64;
 
     // Eight concurrent contexts open one by one while memory climbs 5x.
     for open in 1..=8 {
-        browser.record_request(open);
-        browser.record_footprint(u64::try_from(open).unwrap() * 100 * MIB, &limits);
+        browser.record_request(open, sample, &limits);
+        sample += 1;
+        browser.record_footprint(sample, u64::try_from(open).unwrap() * 100 * MIB);
         assert_eq!(recycle(&browser, false, 0, &limits), None);
     }
     assert_eq!(browser.warm_up(), Some(800 * MIB));
 
     // Warm-up finishes after 32 more requests at the same share without recycling.
     for _ in 0..32 {
-        browser.record_request(8);
-        browser.record_footprint(800 * MIB, &limits);
+        browser.record_request(8, sample, &limits);
+        sample += 1;
+        browser.record_footprint(sample, 800 * MIB);
         assert_eq!(recycle(&browser, false, 0, &limits), None);
     }
+    assert_eq!(browser.warm_up_state, WarmUp::Settled);
 }
 
 /// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
@@ -132,38 +137,41 @@ fn a_new_high_of_open_pages_extends_the_warm_up() {
     let limits = defaults();
     let mut browser = Use::default();
 
-    browser.record_request(2);
-    browser.record_footprint(200 * MIB, &limits);
+    browser.record_request(2, 0, &limits);
+    browser.record_footprint(1, 200 * MIB);
     for _ in 0..20 {
-        browser.record_request(2);
+        browser.record_request(2, 1, &limits);
     }
     assert_eq!(browser.since_high_water, 20);
 
     // Reaching a new high of open pages resets the warm-up window.
-    browser.record_request(3);
+    browser.record_request(3, 1, &limits);
     assert_eq!(browser.high_water, 3);
     assert_eq!(browser.since_high_water, 0);
 
     // 31 requests later it is still warming up, so > 200 % of the old 200 MiB
     // raises the warm-up size instead of recycling.
     for _ in 0..31 {
-        browser.record_request(3);
+        browser.record_request(3, 1, &limits);
     }
-    browser.record_footprint(500 * MIB, &limits);
+    browser.record_footprint(2, 500 * MIB);
     assert_eq!(browser.warm_up(), Some(500 * MIB));
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 
-    // One more request ends warm-up; growth past 200 % of 500 MiB recycles.
-    browser.record_request(3);
-    browser.record_footprint(1000 * MIB + 1, &limits);
+    // One more request ends warm-up counting; the closing post-warm-up sample
+    // settles the baseline, and growth past 200 % of 500 MiB then recycles.
+    browser.record_request(3, 2, &limits);
+    browser.record_footprint(3, 500 * MIB);
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+    browser.record_footprint(4, 1000 * MIB + 1);
     assert_eq!(
         recycle(&browser, false, 0, &limits),
         Some(Recycle::MemoryGrowth)
     );
 
     // A later new high re-opens the warm-up window.
-    browser.record_request(4);
-    browser.record_footprint(1200 * MIB, &limits);
+    browser.record_request(4, 4, &limits);
+    browser.record_footprint(5, 1200 * MIB);
     assert_eq!(browser.warm_up(), Some(1200 * MIB));
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 }
@@ -174,18 +182,21 @@ fn growth_past_memory_growth_recycles_with_memory_growth() {
     let limits = defaults();
     let mut browser = Use::default();
 
-    browser.record_request(1);
-    browser.record_footprint(200 * MIB, &limits);
+    browser.record_request(1, 0, &limits);
+    browser.record_footprint(1, 200 * MIB);
     for _ in 0..32 {
-        browser.record_request(1);
+        browser.record_request(1, 1, &limits);
     }
+    // Closing post-warm-up sample settles the warm-up baseline at 200 MiB.
+    browser.record_footprint(2, 200 * MIB);
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
 
     // At exactly 200 % of warm-up: not recycled.
-    browser.record_footprint(400 * MIB, &limits);
+    browser.record_footprint(3, 400 * MIB);
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 
     // One byte past 200 %: recycled for MemoryGrowth.
-    browser.record_footprint(400 * MIB + 1, &limits);
+    browser.record_footprint(4, 400 * MIB + 1);
     assert_eq!(
         recycle(&browser, false, 0, &limits),
         Some(Recycle::MemoryGrowth)
@@ -200,13 +211,13 @@ fn memory_cap_recycles_during_the_warm_up() {
     };
     let mut browser = Use::default();
 
-    browser.record_request(1);
+    browser.record_request(1, 0, &limits);
     assert!(browser.since_high_water < limits.warm_up_pages.get());
 
-    browser.record_footprint(500 * MIB, &limits);
+    browser.record_footprint(1, 500 * MIB);
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 
-    browser.record_footprint(500 * MIB + 1, &limits);
+    browser.record_footprint(2, 500 * MIB + 1);
     assert_eq!(
         recycle(&browser, false, 0, &limits),
         Some(Recycle::MemoryCap)
@@ -222,12 +233,13 @@ fn unset_memory_growth_never_recycles_for_growth() {
     };
     let mut browser = Use::default();
 
-    browser.record_request(1);
-    browser.record_footprint(100 * MIB, &limits);
+    browser.record_request(1, 0, &limits);
+    browser.record_footprint(1, 100 * MIB);
     for _ in 0..64 {
-        browser.record_request(1);
+        browser.record_request(1, 1, &limits);
     }
-    browser.record_footprint(10_000 * MIB, &limits);
+    browser.record_footprint(2, 100 * MIB);
+    browser.record_footprint(3, 10_000 * MIB);
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 }
 
@@ -241,11 +253,11 @@ fn recycle_pages_recycles_at_exactly_its_count_with_no_read() {
     let mut browser = Use::default();
 
     for _ in 0..4 {
-        browser.record_request(1);
+        browser.record_request(1, 0, &limits);
         assert_eq!(recycle_pages(&browser, false, 0, &limits), None);
         assert_eq!(recycle(&browser, false, 0, &limits), None);
     }
-    browser.record_request(1);
+    browser.record_request(1, 0, &limits);
     assert_eq!(browser.footprint(), None);
     assert_eq!(
         recycle_pages(&browser, false, 0, &limits),
@@ -272,25 +284,171 @@ fn recycle_pages_recycles_at_exactly_its_count_with_no_read() {
 fn with_page_reuse_the_warm_up_ends_after_warm_up_pages_requests() {
     let limits = defaults();
     let mut browser = Use::default();
+    let mut sample = 0_u64;
 
     // One page target opens and serves 31 more reused requests.
-    browser.record_request(1);
-    browser.record_footprint(200 * MIB, &limits);
+    browser.record_request(1, sample, &limits);
+    sample += 1;
+    browser.record_footprint(sample, 200 * MIB);
     for _ in 0..31 {
-        browser.record_request(1);
-        browser.record_footprint(200 * MIB, &limits);
+        browser.record_request(1, sample, &limits);
+        sample += 1;
+        browser.record_footprint(sample, 200 * MIB);
     }
     assert_eq!(browser.high_water, 1);
     assert_eq!(browser.since_high_water, 31);
     // Still in warm-up on the 31st request after the high.
-    browser.record_footprint(450 * MIB, &limits);
+    sample += 1;
+    browser.record_footprint(sample, 450 * MIB);
     assert_eq!(recycle(&browser, false, 0, &limits), None);
     assert_eq!(browser.warm_up(), Some(450 * MIB));
 
-    // The 32nd request after the high ends warm-up.
-    browser.record_request(1);
+    // The 32nd request after the high finishes warm-up counting; the closing
+    // post-warm-up sample settles the baseline, and growth past 200 % recycles.
+    browser.record_request(1, sample, &limits);
     assert_eq!(browser.since_high_water, 32);
-    browser.record_footprint(900 * MIB + 1, &limits);
+    sample += 1;
+    browser.record_footprint(sample, 450 * MIB);
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+    sample += 1;
+    browser.record_footprint(sample, 900 * MIB + 1);
+    assert_eq!(
+        recycle(&browser, false, 0, &limits),
+        Some(Recycle::MemoryGrowth)
+    );
+}
+
+/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+#[test]
+fn a_browser_finishing_warm_up_between_governor_samples_is_not_recycled_against_pre_load_memory() {
+    let limits = defaults();
+    let mut browser = Use::default();
+
+    // Sample 1 arrives while the browser is still filling up (4 open pages, 600 MiB).
+    for open in 1..=4 {
+        browser.record_request(open, 0, &limits);
+    }
+    browser.record_footprint(1, 600 * MIB);
+    assert_eq!(browser.warm_up(), Some(600 * MIB));
+
+    // Remaining contexts open to full share (8 pages) and serve all 32 warm-up
+    // requests before the next 1 s governor sample lands.
+    for open in 5..=8 {
+        browser.record_request(open, 1, &limits);
+    }
+    for _ in 0..32 {
+        browser.record_request(8, 1, &limits);
+    }
+
+    // The first sample after warm-up (sample 2 > 1) measures the true full-load
+    // footprint (1600 MiB, > 200 % of the stale 600 MiB pre-load sample). It
+    // must settle the warm-up baseline instead of falsely recycling the browser.
+    browser.record_footprint(2, 1600 * MIB);
+    assert_eq!(browser.warm_up(), Some(1600 * MIB));
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+
+    // Steady-state growth below 200 % of the settled 1600 MiB baseline does not
+    // recycle; genuine growth past 200 % of 1600 MiB still recycles.
+    browser.record_footprint(3, 2400 * MIB);
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+    browser.record_footprint(4, 3200 * MIB + 1);
+    assert_eq!(
+        recycle(&browser, false, 0, &limits),
+        Some(Recycle::MemoryGrowth)
+    );
+}
+
+/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+#[test]
+fn an_early_sample_at_high_water_does_not_freeze_warm_up_before_post_warm_up_sample() {
+    let limits = defaults();
+    let mut browser = Use::default();
+
+    // Browser reaches high_water = 8 and gets an early sample while renderers
+    // are still initializing (800 MiB after only 4 requests at full concurrency).
+    for open in 1..=8 {
+        browser.record_request(open, 0, &limits);
+    }
+    for _ in 0..4 {
+        browser.record_request(8, 0, &limits);
+    }
+    browser.record_footprint(1, 800 * MIB);
+
+    // Remaining 28 warm-up requests complete before the next governor sample.
+    for _ in 0..28 {
+        browser.record_request(8, 1, &limits);
+    }
+
+    // First post-warm-up sample (sample 2 > 1) reads 1700 MiB (> 200 % of
+    // 800 MiB): settles the warm-up baseline rather than recycling.
+    browser.record_footprint(2, 1700 * MIB);
+    assert_eq!(browser.warm_up(), Some(1700 * MIB));
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+
+    // Subsequent growth past 200 % of 1700 MiB recycles.
+    browser.record_footprint(3, 3400 * MIB + 1);
+    assert_eq!(
+        recycle(&browser, false, 0, &limits),
+        Some(Recycle::MemoryGrowth)
+    );
+}
+
+/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+#[test]
+fn stale_and_in_flight_samples_do_not_seal_warm_up_early() {
+    let limits = defaults();
+    let mut browser = Use::default();
+
+    for open in 1..=8 {
+        browser.record_request(open, 0, &limits);
+    }
+    browser.record_footprint(1, 700 * MIB);
+
+    // Sample 2 is already in flight (`samples_begun = 2`) when the 32nd
+    // warm-up request completes, so warm-up must wait for a sample > 2.
+    for _ in 0..31 {
+        browser.record_request(8, 1, &limits);
+    }
+    browser.record_request(8, 2, &limits);
+    assert_eq!(
+        browser.warm_up_state,
+        WarmUp::AwaitingSample { after_sample: 2 }
+    );
+
+    // Re-feeding stale sample 1 (e.g. from `judged()` between ticks) does not
+    // seal warm-up.
+    browser.record_footprint(1, 700 * MIB);
+    assert_eq!(
+        browser.warm_up_state,
+        WarmUp::AwaitingSample { after_sample: 2 }
+    );
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+
+    // In-flight sample 2 landing folds into warm-up without sealing it.
+    browser.record_footprint(2, 950 * MIB);
+    assert_eq!(browser.warm_up(), Some(950 * MIB));
+    assert_eq!(
+        browser.warm_up_state,
+        WarmUp::AwaitingSample { after_sample: 2 }
+    );
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+
+    // Later requests while sample 3 is in flight must not overwrite `after_sample`.
+    browser.record_request(8, 3, &limits);
+    assert_eq!(
+        browser.warm_up_state,
+        WarmUp::AwaitingSample { after_sample: 2 }
+    );
+
+    // Post-warm-up sample 3 (> 2) reads 2100 MiB (> 200 % of 950 MiB): folds
+    // into warm-up, settles the baseline, and does not recycle.
+    browser.record_footprint(3, 2100 * MIB);
+    assert_eq!(browser.warm_up(), Some(2100 * MIB));
+    assert_eq!(browser.warm_up_state, WarmUp::Settled);
+    assert_eq!(recycle(&browser, false, 0, &limits), None);
+
+    // Genuine growth past 200 % of the settled 2100 MiB baseline recycles.
+    browser.record_footprint(4, 4200 * MIB + 1);
     assert_eq!(
         recycle(&browser, false, 0, &limits),
         Some(Recycle::MemoryGrowth)
@@ -307,12 +465,13 @@ fn a_second_browser_past_growth_waits_while_one_drains_but_not_for_memory_cap() 
     };
     let mut browser = Use::default();
 
-    browser.record_request(1);
-    browser.record_footprint(200 * MIB, &limits);
+    browser.record_request(1, 0, &limits);
+    browser.record_footprint(1, 200 * MIB);
     for _ in 0..32 {
-        browser.record_request(1);
+        browser.record_request(1, 1, &limits);
     }
-    browser.record_footprint(500 * MIB, &limits);
+    browser.record_footprint(2, 200 * MIB);
+    browser.record_footprint(3, 500 * MIB);
 
     // With one browser already draining (recycle_at_once = 1), growth and
     // pages both wait.
@@ -320,7 +479,7 @@ fn a_second_browser_past_growth_waits_while_one_drains_but_not_for_memory_cap() 
     assert_eq!(recycle_pages(&browser, false, 1, &limits), None);
 
     // MemoryCap never waits for draining browsers.
-    browser.record_footprint(800 * MIB + 1, &limits);
+    browser.record_footprint(4, 800 * MIB + 1);
     assert_eq!(
         recycle(&browser, false, 1, &limits),
         Some(Recycle::MemoryCap)
@@ -333,7 +492,7 @@ fn a_second_browser_past_growth_waits_while_one_drains_but_not_for_memory_cap() 
         recycle_at_once: None,
         ..defaults()
     };
-    browser.record_footprint(500 * MIB, &unlimited);
+    browser.record_footprint(5, 500 * MIB);
     assert_eq!(
         recycle(&browser, false, 3, &unlimited),
         Some(Recycle::MemoryGrowth)
@@ -348,12 +507,13 @@ fn held_browsers_are_never_recycled() {
         ..defaults()
     };
     let mut browser = Use::default();
-    browser.record_request(1);
-    browser.record_footprint(100 * MIB, &limits);
+    browser.record_request(1, 0, &limits);
+    browser.record_footprint(1, 100 * MIB);
     for _ in 0..32 {
-        browser.record_request(1);
+        browser.record_request(1, 1, &limits);
     }
-    browser.record_footprint(900 * MIB, &limits);
+    browser.record_footprint(2, 100 * MIB);
+    browser.record_footprint(3, 900 * MIB);
 
     assert_eq!(recycle_pages(&browser, true, 0, &limits), None);
     assert_eq!(recycle(&browser, true, 0, &limits), None);
@@ -392,7 +552,7 @@ proptest! {
     fn a_footprint_that_never_exceeds_its_warm_up_size_never_recycles(
         warm_up_pages in 1_u64..=64,
         memory_growth in prop::option::of(100_u64..=1000),
-        events in prop::collection::vec((1_usize..=16, 0_u64..=10_000), 1..=128),
+        events in prop::collection::vec((1_usize..=16, any::<bool>(), 0_u64..=10_000), 1..=128),
     ) {
         let limits = Limits {
             pages: None,
@@ -403,15 +563,19 @@ proptest! {
             ..defaults()
         };
         let mut browser = Use::default();
-        for (open_pages, raw_footprint) in events {
-            browser.record_request(open_pages);
-            let footprint = match browser.warm_up() {
-                Some(warm_up) if browser.since_high_water >= limits.warm_up_pages.get() => {
-                    raw_footprint.min(warm_up)
-                }
-                _ => raw_footprint,
-            };
-            browser.record_footprint(footprint, &limits);
+        let mut sample = 0_u64;
+        for (open_pages, has_sample, raw_footprint) in events {
+            browser.record_request(open_pages, sample, &limits);
+            if has_sample {
+                sample += 1;
+                let footprint = match browser.warm_up() {
+                    Some(warm_up) if browser.warm_up_state == WarmUp::Settled => {
+                        raw_footprint.min(warm_up)
+                    }
+                    _ => raw_footprint,
+                };
+                browser.record_footprint(sample, footprint);
+            }
             prop_assert_eq!(recycle(&browser, false, 0, &limits), None);
         }
     }

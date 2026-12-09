@@ -197,7 +197,7 @@ fn paid_test_exact_and_upto_round_trip_with_wire_codecs() {
         settled_exact.payer.as_deref(),
         Some(accounts.payer_address.as_str())
     );
-    assert!(!settled_exact.transaction.is_empty());
+    assert_ne!(settled_exact.transaction, "");
 
     let replay_exact = pg.get(
         "2.paid.test",

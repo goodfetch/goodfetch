@@ -41,12 +41,13 @@ impl Default for DecodeLimits {
 }
 
 /// Why an x402 v2 header or JSON payload failed to encode or decode.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
     /// The raw Base64 header exceeded [`DecodeLimits::max_encoded_bytes`].
     #[error("x402 header length {actual} exceeds limit of {limit} bytes")]
     EncodedTooLarge {
-        /// Actual byte length of the trimmed header value.
+        /// Actual byte length of the raw header value.
         actual: usize,
         /// Configured byte limit.
         limit: usize,
@@ -234,19 +235,58 @@ pub fn decode_payment_response_json(
     Ok(value)
 }
 
+/// Fuzz entrypoint for `PAYMENT-REQUIRED` header and JSON decoding (ADR 0067).
+pub fn fuzz_payment_required(data: &[u8]) {
+    let limits = DecodeLimits::default();
+    if let Ok(decoded) = decode_payment_required_json(data, limits) {
+        let _ = encode_payment_required(&decoded);
+    }
+    if let Ok(header) = std::str::from_utf8(data)
+        && let Ok(decoded) = decode_payment_required_with(header, limits)
+    {
+        let _ = encode_payment_required(&decoded);
+    }
+}
+
+/// Fuzz entrypoint for `PAYMENT-SIGNATURE` header and JSON decoding (ADR 0067).
+pub fn fuzz_payment_signature(data: &[u8]) {
+    let limits = DecodeLimits::default();
+    if let Ok(decoded) = decode_payment_signature_json(data, limits) {
+        let _ = encode_payment_signature(&decoded);
+    }
+    if let Ok(header) = std::str::from_utf8(data)
+        && let Ok(decoded) = decode_payment_signature_with(header, limits)
+    {
+        let _ = encode_payment_signature(&decoded);
+    }
+}
+
+/// Fuzz entrypoint for `PAYMENT-RESPONSE` header and JSON decoding (ADR 0067).
+pub fn fuzz_payment_response(data: &[u8]) {
+    let limits = DecodeLimits::default();
+    if let Ok(decoded) = decode_payment_response_json(data, limits) {
+        let _ = encode_payment_response(&decoded);
+    }
+    if let Ok(header) = std::str::from_utf8(data)
+        && let Ok(decoded) = decode_payment_response_with(header, limits)
+    {
+        let _ = encode_payment_response(&decoded);
+    }
+}
+
 fn encode_base64_json<T: Serialize>(value: &T) -> Result<String, WireError> {
     let json = serde_json::to_vec(value)?;
     Ok(BASE64.encode(&json))
 }
 
 fn decode_base64_bounded(header: &str, limits: DecodeLimits) -> Result<Vec<u8>, WireError> {
-    let trimmed = header.trim();
-    if trimmed.len() > limits.max_encoded_bytes {
+    if header.len() > limits.max_encoded_bytes {
         return Err(WireError::EncodedTooLarge {
-            actual: trimmed.len(),
+            actual: header.len(),
             limit: limits.max_encoded_bytes,
         });
     }
+    let trimmed = header.trim();
     let encoding = if trimmed.contains('=') || trimmed.len().is_multiple_of(4) {
         BASE64
     } else {

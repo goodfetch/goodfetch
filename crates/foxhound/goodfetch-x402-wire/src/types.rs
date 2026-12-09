@@ -76,7 +76,11 @@ pub struct PaymentRequired {
     /// Accepted payment requirement options.
     pub accepts: Vec<PaymentRequirements>,
     /// Optional x402 v2 extensions keyed by extension name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_extensions_or_null",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub extensions: BTreeMap<String, Value>,
 }
 
@@ -102,7 +106,11 @@ pub struct PaymentPayload {
     /// Scheme- and network-specific authorization payload.
     pub payload: Value,
     /// Optional x402 v2 extensions (such as `extensions["payment-identifier"]`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_extensions_or_null",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub extensions: BTreeMap<String, Value>,
 }
 
@@ -158,6 +166,21 @@ pub struct SettleResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_amount: Option<String>,
     /// Optional x402 v2 extensions.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_extensions_or_null",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// Deserializes `extensions` treating explicit JSON `null` as an empty map so
+/// live gateways sending `"extensions": null` decode cleanly.
+fn deserialize_extensions_or_null<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<BTreeMap<String, Value>>::deserialize(deserializer)?.unwrap_or_default())
 }

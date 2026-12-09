@@ -947,13 +947,13 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
         "{ok_stdout}"
     );
     assert!(ok_stdout.contains("priority=normal\n"), "{ok_stdout}");
-    assert!(ok_stdout.contains("crates=10\n"), "{ok_stdout}");
-    assert!(ok_stdout.contains("targets=33\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("crates=11\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("targets=36\n"), "{ok_stdout}");
     let target_lines = ok_stdout
         .lines()
         .filter(|line| line.starts_with("target="))
         .count();
-    assert_eq!(target_lines, 33, "{ok_stdout}");
+    assert_eq!(target_lines, 36, "{ok_stdout}");
 
     // Stand-in `sudo` where `goodfetch-fuzz` CAN read `hosts.yml` -> must fail closed.
     let leaky_bin = dir.path().join("leaky-bin");
@@ -1260,9 +1260,9 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         ("GOODFETCH_FUZZ_CORES", "32"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
     ]);
-    assert!(oversub.contains("targets=33\n"), "{oversub}");
+    assert!(oversub.contains("targets=36\n"), "{oversub}");
     assert!(oversub.contains("cores=32\n"), "{oversub}");
-    assert!(oversub.contains("lanes=33\n"), "{oversub}");
+    assert!(oversub.contains("lanes=36\n"), "{oversub}");
     assert!(oversub.contains("rounds=1\n"), "{oversub}");
     assert!(oversub.contains("share=1800\n"), "{oversub}");
 
@@ -1271,7 +1271,7 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
         ("GOODFETCH_FUZZ_TARGET_SECONDS", "3600"),
     ]);
-    assert!(override_out.contains("lanes=33\n"), "{override_out}");
+    assert!(override_out.contains("lanes=36\n"), "{override_out}");
     assert!(override_out.contains("rounds=1\n"), "{override_out}");
     assert!(override_out.contains("share=3600\n"), "{override_out}");
 
@@ -1284,9 +1284,9 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
     assert!(four_cores.contains("share=400\n"), "{four_cores}");
 
     // 24 cores without `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` stays conservative
-    // at 2 rounds (`oversub_slack = 3`, `33 > 27`), while opting into
-    // single-round oversubscription (`<= 1.5x`, `33 * 2 <= 24 * 3`) runs all
-    // 33 targets in 1 round with the caller's scaled `2400s` share.
+    // at 2 rounds (`oversub_slack = 3`, `36 > 27`), while opting into
+    // single-round oversubscription (`<= 1.5x`, `36 * 2 <= 24 * 3`) runs all
+    // 36 targets in 1 round with the caller's scaled `2400s` share.
     let twenty_four_default = run_dry(&[
         ("GOODFETCH_FUZZ_CORES", "24"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
@@ -1311,7 +1311,7 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         ("GOODFETCH_FUZZ_TARGET_SECONDS", "2400"),
     ]);
     assert!(
-        twenty_four_single.contains("lanes=33\n"),
+        twenty_four_single.contains("lanes=36\n"),
         "{twenty_four_single}"
     );
     assert!(
@@ -1324,7 +1324,7 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
     );
 
     // Even with `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1`, never exceed 1.5x
-    // oversubscription (`16 * 3 = 48 < 66 = 33 * 2` -> stays multi-round).
+    // oversubscription (`16 * 3 = 48 < 72 = 36 * 2` -> stays multi-round).
     let sixteen_capped = run_dry(&[
         ("GOODFETCH_FUZZ_CORES", "16"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
@@ -1591,8 +1591,8 @@ fn all_tracked_fuzz_manifest_bin_names_are_globally_unique() {
         duplicates.join("\n")
     );
     assert!(
-        seen.len() >= 33,
-        "expected at least 33 tracked fuzz targets, found {}",
+        seen.len() >= 36,
+        "expected at least 36 tracked fuzz targets, found {}",
         seen.len()
     );
 }

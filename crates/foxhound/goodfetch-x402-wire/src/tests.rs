@@ -260,6 +260,16 @@ fn decoders_enforce_raw_size_decoded_size_and_json_nesting_bounds() {
         })
     ));
 
+    // Whitespace-padded raw header exceeding max_encoded_bytes is rejected BEFORE trimming.
+    let padded_small = format!("{}e30={}", " ".repeat(20), " ".repeat(20));
+    assert!(matches!(
+        decode_payment_required_with(&padded_small, limits),
+        Err(WireError::EncodedTooLarge {
+            actual: 44,
+            limit: 32
+        })
+    ));
+
     // Decoded JSON too large (21 bytes raw JSON -> 28 bytes base64 <= 32, decoded 21 > 20).
     let over_decoded_b64 = BASE64.encode(&[b' '; 21]);
     assert!(matches!(
@@ -290,6 +300,59 @@ fn decoders_enforce_raw_size_decoded_size_and_json_nesting_bounds() {
         max_json_depth: 2,
     };
     assert!(decode_payment_response_json(&bytes, shallow_limits).is_ok());
+}
+
+#[test]
+fn wire_structs_tolerate_explicit_null_extensions() {
+    let required_json = json!({
+        "x402Version": 2,
+        "accepts": [{
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "100",
+            "asset": "0xusdc",
+            "payTo": "0xpayee"
+        }],
+        "extensions": null
+    });
+    let required = decode_payment_required_json(
+        &serde_json::to_vec(&required_json).unwrap(),
+        DecodeLimits::default(),
+    )
+    .unwrap();
+    assert!(required.extensions.is_empty());
+
+    let signature_json = json!({
+        "x402Version": 2,
+        "accepted": {
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "100",
+            "asset": "0xusdc",
+            "payTo": "0xpayee"
+        },
+        "payload": { "sig": "0x1" },
+        "extensions": null
+    });
+    let signature = decode_payment_signature_json(
+        &serde_json::to_vec(&signature_json).unwrap(),
+        DecodeLimits::default(),
+    )
+    .unwrap();
+    assert!(signature.extensions.is_empty());
+
+    let response_json = json!({
+        "success": true,
+        "transaction": "0xtx",
+        "network": "eip155:8453",
+        "extensions": null
+    });
+    let response = decode_payment_response_json(
+        &serde_json::to_vec(&response_json).unwrap(),
+        DecodeLimits::default(),
+    )
+    .unwrap();
+    assert!(response.extensions.is_empty());
 }
 
 mod payment_required_replay {

@@ -2557,6 +2557,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
+ "sfv",
  "sha2 0.10.9",
  "socket2",
  "sqlite-plugin",
@@ -2739,6 +2740,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-schedule",
  "goodfetch-sink",
+ "goodfetch-x402-wire",
 ]
 
 [[package]]

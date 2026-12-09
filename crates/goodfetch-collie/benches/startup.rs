@@ -30,11 +30,19 @@
 //! `--toggle-collect`, which also starts every thread with counting off, and
 //! gungraun passes its toggles after every other option, so
 //! `--collect-atstart=yes` cannot turn it back on. Counting is turned on in
-//! the functions that hold all of a thread's work instead: the loader's
-//! `_dl_start` and `_dl_init`, then `__libc_start_main` on the main thread,
-//! and `start_thread` on each other thread, where `__nptl_deallocate_tsd`
-//! turns it off again. Only the loader's entry, about 40 instructions, goes
-//! uncounted. The spread fell to 0.02% across 20 runs of one build.
+//! `__libc_start_main*` on the main thread and `start_thread` on each other
+//! thread, where `__nptl_deallocate_tsd` turns it off again. The spread fell
+//! to 0.02% across 20 runs of one build.
+//!
+//! Per ADR 0140's note of 2026-12-09, all startup Callgrind benchmarks omit
+//! glibc ELF PIE dynamic-loader relocation (`_dl_start` / `_dl_init` /
+//! `_dl_relocate_object`): `attached_engine_answers_hello` and
+//! `engine_info_on_auto` start collecting at `__libc_start_main*`, and
+//! `version` collects inside `main` (`--toggle-collect=main`). Dynamic-loader
+//! PIE relocation cost on glibc bench binaries is covered instead by the
+//! shipped musl `DT_RELR` 10 ms hyperfine startup SLO (`just targets`) and
+//! ADR 0057 binary size budgets, keeping Callgrind `Ir` focused on Collie's
+//! own startup code path.
 //! In the other, the probe forked early: the forked child's count starts
 //! from Callgrind's counts of every thread at the fork, so an early fork
 //! counts fewer instructions. No Callgrind option leaves those inherited
@@ -100,13 +108,16 @@ fn pinned_home() {
 }
 
 /// Shared Callgrind options for engine-starting startup benchmarks.
+///
+/// Omits `_dl_start` and `_dl_init` so glibc ELF PIE relocation
+/// (`_dl_relocate_object`) is excluded from `Ir` (ADR 0140, note of
+/// 2026-12-09), while measuring C runtime startup, `main()`, and worker
+/// threads without racy `__nptl_deallocate_tsd` teardown.
 fn engine_bench_config() -> BinaryBenchmarkConfig {
     let mut config = BinaryBenchmarkConfig::default();
     config
         .sandbox(Sandbox::new(true))
         .tool(Callgrind::with_args([
-            "--toggle-collect=_dl_start",
-            "--toggle-collect=_dl_init",
             "--toggle-collect=__libc_start_main*",
             "--toggle-collect=start_thread",
             "--toggle-collect=__nptl_deallocate_tsd",
@@ -142,7 +153,9 @@ fn engine_info_on_auto() -> gungraun::Command {
 
 #[binary_benchmark(
     setup = pinned_home(),
-    config = BinaryBenchmarkConfig::default().sandbox(Sandbox::new(true))
+    config = BinaryBenchmarkConfig::default()
+        .sandbox(Sandbox::new(true))
+        .tool(Callgrind::with_args(["--toggle-collect=main"]))
 )]
 fn version() -> gungraun::Command {
     gungraun::Command::new(startup_executable())

@@ -8,7 +8,9 @@
 //! optimization pass a figure past either is a note that fails nothing
 //! (`budget::GATING`, ADR 0134 as amended on 2026-10-22); a broken
 //! measurement still fails. Each figure is also held to a pinned reference
-//! build, which fails whatever `GATING` says (`reference`, ADR 0140).
+//! build (`reference`, ADR 0140), which follows `GATING` per ADR 0140's note
+//! of 2026-12-09 while broken reference measurements still fail and unneeded
+//! acceptances are informational notes.
 
 mod admission;
 mod budget;
@@ -535,11 +537,14 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let mut budget_findings: Vec<Finding> =
         rows.iter().filter_map(|row| finding(row, gating)).collect();
     budget_findings.extend(ceilings::over(&ceilings, gating));
+    budget_findings.extend(reference::drift(&reference, gating));
     // A broken measurement fails whatever the gating.
     let mut findings = ceilings::not_measured(&ceilings);
     findings.extend(admission::findings(&admissions));
-    // ADR 0140: this row gates from its own pull request, whatever `GATING`.
-    findings.extend(reference::findings(&reference));
+    findings.extend(reference::not_measured(&reference));
+    // ADR 0140 (note of 2026-12-09): returning within 1.10× is always advisory
+    // so a benchmark getting faster never fails a gate.
+    check::note(&reference::acceptance_unneeded(&reference));
     match gating {
         Gating::Informational => check::note(&budget_findings),
         Gating::Enforced => findings.extend(budget_findings),

@@ -343,10 +343,6 @@ fn merge_command(workspace: &Workspace, stand_in: &Path, variables: &[(&str, &st
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        // Default the disk-space floor off so ambient host disk dips never
-        // abort unrelated fixture runs; explicit low-disk tests override this
-        // through `variables`.
-        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .envs(variables.iter().copied());
     command
 }

@@ -49,7 +49,7 @@ function findChromiumExecutable() {
 const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
 
 function installEffectsTracker() {
-  if (window.__gfEffects) return;
+  if (window.gfEffectsTracker) return;
   const state = { started: 0, pending: 0, waiters: [] };
   const orig = window.fetch.bind(window);
   window.fetch = (...args) => {
@@ -70,14 +70,16 @@ function installEffectsTracker() {
     p.then(settle, settle);
     return p;
   };
-  window.__gfEffects = state;
+  window.gfEffectsTracker = state;
 }
 
 function waitForEffectsAndDone(timeoutMs) {
   return new Promise((resolve) => {
-    const isDone = () => document.querySelector("#done")?.textContent === "done";
-    const state = window.__gfEffects;
-    if (isDone() && (!state || state.pending === 0)) {
+    const state = window.gfEffectsTracker;
+    if (
+      document.querySelector("#done")?.textContent === "done" &&
+      (!state || state.pending === 0)
+    ) {
       resolve(true);
       return;
     }
@@ -94,11 +96,14 @@ function waitForEffectsAndDone(timeoutMs) {
       resolve(ok);
     };
     const check = () => {
-      if (isDone() && (!state || state.pending === 0)) {
+      const done = document.querySelector("#done")?.textContent === "done";
+      if (done && (!state || state.pending === 0)) {
         finish(true);
       } else if (state && state.pending === 0) {
         queueMicrotask(() => {
-          if (!state || state.pending === 0) finish(isDone());
+          if (!state || state.pending === 0) {
+            finish(document.querySelector("#done")?.textContent === "done");
+          }
         });
       }
     };
@@ -108,7 +113,10 @@ function waitForEffectsAndDone(timeoutMs) {
       observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
     }
     if (state) state.waiters.push(check);
-    const timer = setTimeout(() => finish(isDone()), timeoutMs);
+    const timer = setTimeout(
+      () => finish(document.querySelector("#done")?.textContent === "done"),
+      timeoutMs,
+    );
     check();
   });
 }

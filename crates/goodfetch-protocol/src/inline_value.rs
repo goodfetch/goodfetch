@@ -13,9 +13,15 @@ use serde_json::{Value, json};
 /// checks on every value of the catalog (ADR 0099).
 pub(crate) const MAX_LEN: usize = 63;
 
-/// An open enumeration's schema (ADR 0079): a `oneOf` of its known values,
-/// each a string constant with its description, marked `"open": true`, so
-/// each SDK keeps a value it does not know.
+/// The JSON Schema pattern of an [`Inline`] open value: a `snake_case` name
+/// of 1 to [`MAX_LEN`] bytes (ADR 0099).
+pub(crate) const PATTERN: &str = "^[a-z][a-z0-9_]{0,62}$";
+
+/// An open enumeration's schema (ADRs 0079 and 0099): a `oneOf` of its known
+/// values, each a string constant with its description, marked `"open": true`
+/// with its inline [`PATTERN`], so each SDK keeps a value it does not know and
+/// schema consumers distinguish inline open values (which accept any matching
+/// `snake_case` string on input and output) from output-only open enums.
 pub(crate) fn open_schema(description: &str, values: &[(String, &str)]) -> Schema {
     let values: Vec<Value> = values
         .iter()
@@ -26,6 +32,7 @@ pub(crate) fn open_schema(description: &str, values: &[(String, &str)]) -> Schem
     json_schema!({
         "description": description,
         "open": true,
+        "pattern": PATTERN,
         "oneOf": values,
     })
 }

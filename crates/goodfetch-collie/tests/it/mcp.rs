@@ -1310,6 +1310,81 @@ fn mcp_http_bind_error_exits_promptly_without_hanging() {
     drop(occupied);
 }
 
+/// `mcp --http` running an in-process engine must finish `group::resume()`
+/// (renewing its *group redirect* row in `usage-ledger.sqlite`) before emitting
+/// its `{ address, token }` startup record on stdout.
+///
+/// Covers: story:11-220, command:mcp
+#[test]
+fn mcp_http_in_process_announces_readiness_only_after_group_resume_completes() {
+    use std::io::Read as _;
+    use std::sync::mpsc;
+
+    let env = TestEnv::new();
+    let (ledger, blocker) = crate::daemon_run::form_group_and_lock_redirect_ledger(&env);
+
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .args(["mcp", "--http", "127.0.0.1:0", "--attached"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let process = env.spawn(&mut command).unwrap();
+    let stdout = process.child().stdout.take().unwrap();
+    let stderr = process.child().stderr.take().unwrap();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut buf);
+        buf
+    });
+    let (tx, rx) = mpsc::channel();
+    let stdout_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+
+    // While `group::resume()` is blocked on the ledger lock, `mcp --http` must
+    // not emit its startup record on stdout.
+    let premature = rx.recv_timeout(Duration::from_millis(500));
+    let _ = blocker.execute_batch("ROLLBACK;");
+    drop(blocker);
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "mcp --http announced readiness before group::resume() completed: {premature:?}"
+    );
+
+    // Once unblocked, `mcp --http` emits `{ address, token }`, and by that
+    // moment the renewed group redirect row must already be in the ledger.
+    let record_line = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("mcp --http must emit startup record after group::resume() unblocks");
+    let record: Value = serde_json::from_str(record_line.trim()).expect("valid startup JSON");
+    let address = record["address"].as_str().expect("address field");
+    assert!(
+        address.starts_with("http://127.0.0.1:") && address.ends_with("/mcp"),
+        "unexpected startup address: {address}"
+    );
+    assert!(record["token"].is_string(), "{record}");
+
+    let observed = ledger.external_group_redirect().unwrap();
+    assert_eq!(
+        observed.as_ref().map(|row| row.member_name.as_str()),
+        Some("lead"),
+        "group::resume() must write the renewed group redirect row before mcp --http announces readiness"
+    );
+
+    let _ = process.child().kill();
+    let _ = process.child().wait();
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+}
+
 /// Real `goodfetch-scripted-engine` binary cancel & progress test (#1359, P14):
 /// proves `notifications/cancelled` sends `$/cancel` to the Scripted engine and
 /// a `progressToken` receives `run.progress` and `warning` notifications.

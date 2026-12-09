@@ -298,7 +298,11 @@ fn cli() {
             let more = json!({
                 "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } },
                 "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
-                "session": { "pool": { "max_size": 1 } },
+                "session": {
+                    "pool": { "max_size": 1 },
+                    "recovery": { "human_pause": false },
+                },
+                "timeout": { "challenge_wait": 100 },
             });
             std::fs::write(
                 &escalation_settings,

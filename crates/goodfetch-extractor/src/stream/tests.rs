@@ -102,10 +102,14 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<table><tr><td><a href=/x>x</a></td></tr></table>")),
         refused(page("", "<table><a href=/x>x</a><tbody></tbody></table>")),
         refused(page("", "<table><tbody>text<tr></tr></tbody></table>")),
-        // End tags the tree reads as elements, or ignores.
+        // End tags the tree reads as elements, or ignores, including when
+        // surrounding text would stitch into `</x` if not flushed at the tag
+        // boundary (RC-14).
         refused(page("", "<a href=/x>x</a></p>")),
         refused(page("", "<br></br><a href=/x>x</a>")),
         refused(page("", "<div><a href=/x>x</a></span></div>")),
+        refused(page("", "<</p>/p")),
+        refused(page("", "<</br>/x")),
         // What lol-html parses otherwise than the tree.
         refused(page("", "<noscript><a href=/x>x</a></noscript>")),
         refused(page("", "<template><a href=/x>x</a></template>")),
@@ -566,6 +570,30 @@ fn a_pass_streams_non_data_text_elements_with_boolean_or_quoted_empty_attrs(#[ca
                 "selector `{selector}` diverged on {html:?}"
             );
         }
+    }
+}
+
+/// A stray end tag between `<` and `/<letter>` (such as `<</p>/p` or
+/// `<</br>/x`) must not be stitched into one text node whose fake `</<letter>`
+/// cancels out the stray end tag in `EndTags` accounting (RC-14).
+#[rstest]
+#[case::stray_p("<</p>/p")]
+#[case::stray_br("<</br>/x")]
+#[case::stray_span("<</span>/a")]
+#[case::nested_stray_p("<div><</p>/a</div>")]
+fn a_pass_refuses_stray_end_tags_between_text_fragments_across_chunk_splits(#[case] body: &str) {
+    let html = page("", body);
+    assert!(CHUNKS.read(&html, &[]).is_none(), "whole: {html:?}");
+    let every: Vec<usize> = (1..html.len()).collect();
+    assert!(
+        CHUNKS.read(&html, &every).is_none(),
+        "byte-by-byte: {html:?}"
+    );
+    for cut in 1..html.len() {
+        assert!(
+            CHUNKS.read(&html, &[cut]).is_none(),
+            "cut at {cut} on {html:?}"
+        );
     }
 }
 

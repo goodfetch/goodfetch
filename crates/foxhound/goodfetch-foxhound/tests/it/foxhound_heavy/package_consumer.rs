@@ -65,11 +65,30 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     // `goodfetch-collie`'s `init::projects` Rust starter test) so the ~590
     // dependencies stay warm across runs and match the workspace's `sccache`
     // profile flags instead of rebuilding DuckDB and BoringSSL from scratch.
+    // `goodfetch-collie` and `goodfetch-foxhound` resolve distinct `libc`
+    // feature sets (`nix` enables `libc/extra_traits` for Foxhound only), so
+    // give each its own target subdir and run the independent `collie` install
+    // concurrently with the consumer build instead of paying both serial chains
+    // back to back.
     let shared_target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("foxhound-package-consumer");
+    let foxhound_target = shared_target.join("foxhound");
+    let collie_target = shared_target.join("collie");
+    let cargo_root = work.join("cargo root");
+
+    let collie_stdout_path = work.join("collie-install.stdout");
+    let collie_stderr_path = work.join("collie-install.stderr");
+    let collie_child = spawn_collie_install(
+        &env,
+        &workspace_root,
+        &cargo_root,
+        &collie_target,
+        &collie_stdout_path,
+        &collie_stderr_path,
+    );
 
     // 1. Build and run a temporary consumer project against the unpacked `.crate`.
     // Enabling `executable` matches step 2's `cargo install --features executable`
-    // feature graph so the ~590 dependencies compile once into `shared_target`
+    // feature graph so the ~590 dependencies compile once into `foxhound_target`
     // instead of twice with incompatible `tokio`/`reqwest` feature sets.
     let consumer = work.join("consumer");
     write_consumer_project(
@@ -84,7 +103,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .arg("--manifest-path")
         .arg(consumer.join("Cargo.toml"))
         .args(["--offline", "--target-dir"])
-        .arg(&shared_target)
+        .arg(&foxhound_target)
         .output()
         .expect("cargo build consumer runs");
     assert!(
@@ -94,7 +113,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         String::from_utf8_lossy(&build.stderr),
     );
 
-    let consumer_bin = shared_target.join("debug").join(format!(
+    let consumer_bin = foxhound_target.join("debug").join(format!(
         "goodfetch-foxhound-consumer{}",
         std::env::consts::EXE_SUFFIX
     ));
@@ -103,36 +122,31 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .success()
         .stdout("goodfetch-foxhound-consumer ok\n");
 
-    // 2. Install both Products into one Cargo root and run both executables.
-    let cargo_root = work.join("cargo root");
-    let collie_install = build_cargo(&env, &workspace_root)
-        .args(["install", "--path"])
-        .arg(workspace_root.join("crates/goodfetch-collie"))
-        .args(["--features", "executable", "--root"])
-        .arg(&cargo_root)
-        .args(["--offline", "--locked", "--debug", "--target-dir"])
-        .arg(&shared_target)
-        .output()
-        .expect("cargo install goodfetch-collie runs");
+    // 2. Finish installing `goodfetch-collie` and then install unpacked
+    // `goodfetch-foxhound` into the same Cargo root, reusing `foxhound_target`.
+    let collie_status = collie_child
+        .wait()
+        .expect("cargo install goodfetch-collie completes");
     assert!(
-        collie_install.status.success(),
+        collie_status.success(),
         "cargo install goodfetch-collie failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&collie_install.stdout),
-        String::from_utf8_lossy(&collie_install.stderr),
+        std::fs::read_to_string(&collie_stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&collie_stderr_path).unwrap_or_default(),
     );
 
     // Enclose the unmodified unpacked `.crate` in a temporary workspace carrying
-    // `[patch.crates-io]`, `[profile.dev]`, and `Cargo.lock` so offline
-    // `cargo install` resolves unpublished workspace sibling crates from this
-    // checkout and locked crates.io versions from cache.
-    write_unpacked_install_workspace(&unpacked, &workspace_root, &patches, &dev_profile);
+    // `[patch.crates-io]`, `[profile.dev]`, and a `Cargo.lock` synced from the
+    // workspace lockfile (keeping every crates.io version pinned to Step 1 so
+    // `cargo install --locked` reuses `foxhound_target` instead of re-resolving
+    // and recompiling ~590 crates a third time).
+    write_unpacked_install_workspace(&env, &unpacked, &workspace_root, &patches, &dev_profile);
     let foxhound_install = build_cargo(&env, &workspace_root)
         .args(["install", "--path"])
         .arg(&unpacked)
         .args(["--features", "executable", "--root"])
         .arg(&cargo_root)
-        .args(["--offline", "--debug", "--target-dir"])
-        .arg(&shared_target)
+        .args(["--offline", "--locked", "--debug", "--target-dir"])
+        .arg(&foxhound_target)
         .output()
         .expect("cargo install goodfetch-foxhound runs");
     assert!(
@@ -399,6 +413,7 @@ fn write_consumer_project(
 }
 
 fn write_unpacked_install_workspace(
+    env: &TestEnv,
     unpacked: &Path,
     workspace_root: &Path,
     patches: &BTreeMap<String, PathBuf>,
@@ -414,8 +429,30 @@ fn write_unpacked_install_workspace(
         "[workspace]\nresolver = \"3\"\nmembers = [{member_escaped}]\n\n{dev_profile}\n[patch.crates-io]\n"
     );
     append_patch_entries(&mut text, patches);
-    std::fs::write(parent.join("Cargo.toml"), text).unwrap();
+    let manifest_path = parent.join("Cargo.toml");
+    std::fs::write(&manifest_path, text).unwrap();
     std::fs::copy(workspace_root.join("Cargo.lock"), parent.join("Cargo.lock")).unwrap();
+    // Reconcile the copied workspace `Cargo.lock` for the stripped
+    // `goodfetch-foxhound` manifest (no `goodfetch-workspace-hack` or
+    // `dev-dependencies`) while preserving every locked crates.io version so
+    // `cargo install --locked` succeeds and shares `foxhound_target` with step 1.
+    let metadata = cargo_command(env)
+        .args([
+            "metadata",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .output()
+        .expect("cargo metadata reconciles unpacked Cargo.lock");
+    assert!(
+        metadata.status.success(),
+        "cargo metadata failed for unpacked workspace:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&metadata.stdout),
+        String::from_utf8_lossy(&metadata.stderr),
+    );
 }
 
 fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, PathBuf>) {
@@ -435,20 +472,33 @@ fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
         let forward = matches!(
             key.as_str(),
             "RUSTC_WRAPPER"
-                | "CARGO_INCREMENTAL"
+                | "GOODFETCH_SCCACHE"
                 | "CARGO_BUILD_JOBS"
+                | "CARGO_PROFILE_DEV_DEBUG"
                 | "CMAKE_C_COMPILER_LAUNCHER"
                 | "CMAKE_CXX_COMPILER_LAUNCHER"
+                | "XDG_RUNTIME_DIR"
         ) || key.starts_with("SCCACHE_")
             || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
         if forward {
             cmd.env(key, value);
         }
     }
-    // Match `goodfetch-collie`'s `init::projects` Rust starter test: omit
-    // workspace debuginfo so the installed debug executables stay small and
-    // link quickly within nextest's heavy timeout.
-    cmd.env("CARGO_PROFILE_DEV_DEBUG", "false");
+    // Keep incremental compilation off even on volume-backed slots:
+    // `shared_target` starts cold on a fresh worktree, and `-C incremental`
+    // bypasses `sccache` for path/workspace crates even under
+    // `SCCACHE_ALLOW_INCREMENTAL=1`.
+    cmd.env("CARGO_INCREMENTAL", "0");
+    // Preserve host `CARGO_PROFILE_DEV_DEBUG` (e.g. `line-tables-only` on the
+    // gate and slot hosts) so workspace crates hit `sccache`; fall back to
+    // `false` when unset so debug binaries stay small and link quickly.
+    if std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
+        cmd.env("CARGO_PROFILE_DEV_DEBUG", "false");
+    }
+    // `cargo_command` rewrites `HOME` into the test's temp folder and strips
+    // XDG directories, hiding the host's `sccache` config (`basedirs`) and
+    // disk cache unless we pass `SCCACHE_CONF` and `SCCACHE_DIR` explicitly.
+    forward_sccache_host_paths(&mut cmd);
     let launcher = workspace_root.join("ci/compiler-launcher.sh");
     if launcher.is_file() {
         if std::env::var_os("CMAKE_C_COMPILER_LAUNCHER").is_none() {
@@ -459,6 +509,99 @@ fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
         }
     }
     cmd
+}
+
+fn forward_sccache_host_paths(cmd: &mut std::process::Command) {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    if std::env::var_os("SCCACHE_CONF").is_none() {
+        let config_candidates = sccache_config_candidates(home.as_deref());
+        if let Some(config) = config_candidates.into_iter().find(|path| path.is_file()) {
+            cmd.env("SCCACHE_CONF", config);
+        }
+    }
+    if std::env::var_os("SCCACHE_DIR").is_none()
+        && let Some(cache_dir) = default_sccache_dir(home.as_deref())
+        && cache_dir.is_dir()
+    {
+        cmd.env("SCCACHE_DIR", cache_dir);
+    }
+}
+
+fn spawn_collie_install(
+    env: &TestEnv,
+    workspace_root: &Path,
+    cargo_root: &Path,
+    collie_target: &Path,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> ChildGuard {
+    ChildGuard::new(
+        build_cargo(env, workspace_root)
+            .args(["install", "--path"])
+            .arg(workspace_root.join("crates/goodfetch-collie"))
+            .args(["--features", "executable", "--root"])
+            .arg(cargo_root)
+            .args(["--offline", "--locked", "--debug", "--target-dir"])
+            .arg(collie_target)
+            .stdout(std::process::Stdio::from(
+                File::create(stdout_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                File::create(stderr_path).unwrap(),
+            ))
+            .spawn()
+            .expect("cargo install goodfetch-collie spawns"),
+    )
+}
+
+/// Kills and reaps a background child process if the test unwinds early.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().expect("child guard holds child until wait");
+        child.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn sccache_config_candidates(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("sccache/config"));
+    }
+    if let Some(home) = home {
+        let home = Path::new(home);
+        if cfg!(target_os = "macos") {
+            candidates.push(home.join("Library/Application Support/Mozilla.sccache/config"));
+        }
+        candidates.push(home.join(".config/sccache/config"));
+    }
+    candidates
+}
+
+fn default_sccache_dir(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("sccache"));
+    }
+    let home = Path::new(home?);
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Caches/Mozilla.sccache"))
+    } else {
+        Some(home.join(".cache/sccache"))
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) {

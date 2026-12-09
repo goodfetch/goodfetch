@@ -65,21 +65,28 @@ impl ProtocolSchema {
         let bundle_file: BundleFile = read_json(bundle)?;
         let catalog_file: CatalogFile = read_json(catalog)?;
         let defs = bundle_file.defs;
+        let params_defs = relax_defs(&defs, OpenRelaxation::InlineOnly);
+        let output_defs = relax_defs(&defs, OpenRelaxation::AllOpenStringEnums);
         let unexpected = |path: &Path, message: String| SchemaUnreadable::Unexpected {
             path: path.to_owned(),
             message,
         };
-        let validator = |path: &Path, schema: &Value| {
-            validator(&defs, schema).map_err(|message| unexpected(path, message))
+        let params_validator = |path: &Path, schema: &Value| {
+            let relaxed = relax_open_string_enums(schema, OpenRelaxation::InlineOnly);
+            validator(&params_defs, &relaxed).map_err(|message| unexpected(path, message))
         };
-        let error_response = validator(bundle, &json!({ "$ref": "#/$defs/ErrorResponse" }))?;
+        let output_validator = |path: &Path, schema: &Value| {
+            let relaxed = relax_open_string_enums(schema, OpenRelaxation::AllOpenStringEnums);
+            validator(&output_defs, &relaxed).map_err(|message| unexpected(path, message))
+        };
+        let error_response = output_validator(bundle, &json!({ "$ref": "#/$defs/ErrorResponse" }))?;
         let operations = catalog_file
             .operations
             .into_iter()
             .map(|entry| {
                 Ok(Operation {
-                    params_validator: validator(catalog, &entry.params)?,
-                    result_validator: validator(catalog, &entry.result)?,
+                    params_validator: params_validator(catalog, &entry.params)?,
+                    result_validator: output_validator(catalog, &entry.result)?,
                     name: entry.name,
                     params: entry.params,
                 })
@@ -178,6 +185,111 @@ fn validator(defs: &Map<String, Value>, schema: &Value) -> Result<Validator, Str
         "allOf": [schema],
     });
     jsonschema::validator_for(&schema).map_err(|error| error.to_string())
+}
+
+/// Which open string enumerations to relax when compiling a JSON Schema
+/// validator (ADRs 0079 and 0099).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenRelaxation {
+    /// Input parameters: relax only inline open values (`"open": true` with a
+    /// string-constant `oneOf` and a `"pattern"` constraining their wire
+    /// syntax, such as `PluginKindName` and `NotificationEvent`). Output-only
+    /// `UnknownValue` enums (such as `Verdict` on `run.list`) stay closed on
+    /// input so unknown filter values remain invalid calls.
+    InlineOnly,
+    /// Outputs (`result` and `error` responses): relax every open string
+    /// enumeration (`"open": true` with a string-constant `oneOf`). Inline
+    /// open values keep their sibling `"pattern"`, while `UnknownValue` enums
+    /// accept arbitrary strings.
+    AllOpenStringEnums,
+}
+
+/// Applies [`relax_open_string_enums`] to every definition in `defs`.
+fn relax_defs(defs: &Map<String, Value>, mode: OpenRelaxation) -> Map<String, Value> {
+    defs.iter()
+        .map(|(name, definition)| (name.clone(), relax_open_string_enums(definition, mode)))
+        .collect()
+}
+
+/// Rewrites matching open string enumerations (`"open": true` with a `oneOf`
+/// of string constants, ADRs 0079 and 0099) so JSON Schema validation accepts
+/// unknown string values alongside the declared constants, while preserving
+/// every sibling JSON Schema keyword (`description`, `default`, `pattern`,
+/// `minLength`, etc.).
+fn relax_open_string_enums(schema: &Value, mode: OpenRelaxation) -> Value {
+    match schema {
+        Value::Object(keywords) => {
+            if should_relax(keywords, mode) {
+                let mut rewritten = Map::with_capacity(keywords.len());
+                let mut one_of = Value::Null;
+                for (key, value) in keywords {
+                    if key == "oneOf" {
+                        one_of = value.clone();
+                    } else {
+                        rewritten.insert(key.clone(), relax_open_string_enums(value, mode));
+                    }
+                }
+                let branches = json!([{ "oneOf": one_of }, { "type": "string" }]);
+                if rewritten.contains_key("anyOf") {
+                    let constraint = json!({ "anyOf": branches });
+                    if let Some(Value::Array(all_of)) = rewritten.get_mut("allOf") {
+                        all_of.push(constraint);
+                    } else {
+                        rewritten.insert("allOf".to_owned(), Value::Array(vec![constraint]));
+                    }
+                } else {
+                    rewritten.insert("anyOf".to_owned(), branches);
+                }
+                return Value::Object(rewritten);
+            }
+            Value::Object(
+                keywords
+                    .iter()
+                    .map(|(key, value)| (key.clone(), relax_open_string_enums(value, mode)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| relax_open_string_enums(item, mode))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Whether `keywords` should be relaxed under `mode`.
+fn should_relax(keywords: &Map<String, Value>, mode: OpenRelaxation) -> bool {
+    if !is_open_string_enum(keywords) {
+        return false;
+    }
+    match mode {
+        OpenRelaxation::InlineOnly => keywords
+            .get("pattern")
+            .and_then(Value::as_str)
+            .is_some_and(|pattern| !pattern.is_empty()),
+        OpenRelaxation::AllOpenStringEnums => true,
+    }
+}
+
+/// Whether `keywords` describes an open string enumeration: `"open": true`
+/// with a non-empty `oneOf` whose branches are string `const` schemas.
+fn is_open_string_enum(keywords: &Map<String, Value>) -> bool {
+    if keywords.get("open").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    keywords
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .is_some_and(|branches| {
+            !branches.is_empty()
+                && branches.iter().all(|branch| {
+                    branch
+                        .as_object()
+                        .is_some_and(|object| object.get("const").and_then(Value::as_str).is_some())
+                })
+        })
 }
 
 /// What the generated calls and the checks of their answers are made from.

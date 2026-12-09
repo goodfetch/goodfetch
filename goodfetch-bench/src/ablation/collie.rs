@@ -1,7 +1,7 @@
 //! Collie Layer 2 all-controls-off Row 0 baseline (resolving `A6`), 6
 //! single-control ablation toggles (`+filter_lists`, `+consent`,
-//! `+live_hiding`, `+page_check`, `+egress_proxy`, `+guard` as `Pending(#2440)`),
-//! and full `Default` measured on both `/plain` and `/ads` (spec #4143, #4171).
+//! `+live_hiding`, `+page_check`, `+egress_proxy`, `+guard` via `action.force`),
+//! and full `Default` measured on both `/plain` and `/ads` (spec #4143, #4171, #2440).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -53,9 +53,6 @@ pub const AD_HOSTS: [&str; 6] = [
     "z.moatads.com",
 ];
 
-/// Upstream ticket tracking Collie's `Guard: off` setting.
-pub const GUARD_PENDING_TICKET: &str = "#2440";
-
 /// Page variant measured in Collie Layer 2 ablation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -103,7 +100,7 @@ impl ColliePage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CollieRow {
-    /// Row 0 baseline: all 5 active controls off + `Guard: off` (`Pending(#2440)`).
+    /// Row 0 baseline: all 6 controls off including `action.force = true` (Guard off, `#2440`).
     Row0,
     /// Single-control toggle: enable embedded Filter lists (`ads`, `trackers`, `annoyances`).
     FilterLists,
@@ -115,7 +112,7 @@ pub enum CollieRow {
     PageCheck,
     /// Single-control toggle: enable raw CDP egress proxy (`security.raw_cdp_egress_proxy = true`).
     EgressProxy,
-    /// Single-control toggle: enable Guard (`Pending(#2440)` until `Guard: off` lands).
+    /// Single-control toggle: enable Guard (`action.force = false`, `#2440`).
     Guard,
     /// Full Collie default configuration.
     Default,
@@ -197,18 +194,11 @@ impl CollieRow {
         }
     }
 
-    /// Static readiness status (`Pending(#2440)` for `+guard`; `Active` for all others).
+    /// Static readiness status (`Active` for every row now that `action.force` has landed).
     #[must_use]
-    pub fn status(self) -> AblationRowStatus {
-        match self {
-            Self::Guard => AblationRowStatus::Pending {
-                ticket: GUARD_PENDING_TICKET.to_owned(),
-                reason: format!(
-                    "Collie Guard: off product setting ({GUARD_PENDING_TICKET}) is pending; marginal Guard cost awaits {GUARD_PENDING_TICKET}"
-                ),
-            },
-            _ => AblationRowStatus::Active,
-        }
+    pub const fn status(self) -> AblationRowStatus {
+        let _ = self;
+        AblationRowStatus::Active
     }
 
     /// Human-readable description of this Collie ablation row.
@@ -216,7 +206,7 @@ impl CollieRow {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Row0 => {
-                "All-controls-off Row 0 baseline (filter_lists, consent, live_view.hiding, page_check, egress_proxy off; Guard: off Pending(#2440))"
+                "All-controls-off Row 0 baseline (filter_lists, consent, live_view.hiding, page_check, egress_proxy off; action.force = true)"
             }
             Self::FilterLists => "Enable embedded Filter lists (ads, trackers, annoyances)",
             Self::Consent => "Enable Consent prompt handling (consent.handling = answer)",
@@ -225,14 +215,14 @@ impl CollieRow {
             Self::EgressProxy => {
                 "Enable raw CDP egress proxy (security.raw_cdp_egress_proxy = true)"
             }
-            Self::Guard => "Enable Collie Guard (Pending(#2440) until Guard: off baseline lands)",
+            Self::Guard => "Enable Collie Guard (action.force = false)",
             Self::Default => "Full Collie default configuration across all active controls",
         }
     }
 
     /// Canonical resolved settings map verified by `--dry-run`.
     ///
-    /// Row 0 disables all 5 active controls and marks `guard` as `Pending(#2440)`.
+    /// Row 0 disables all 6 controls (including `action.force = true` for Guard off).
     /// Every single-control toggle differs from Row 0 in **strictly one** key.
     #[must_use]
     pub fn resolved_settings(self) -> BTreeMap<String, Value> {
@@ -258,10 +248,7 @@ impl CollieRow {
                 map.insert("security.raw_cdp_egress_proxy".to_owned(), json!(true));
             }
             Self::Guard => {
-                map.insert(
-                    "guard".to_owned(),
-                    json!({ "state": "on", "pending_baseline_ticket": GUARD_PENDING_TICKET }),
-                );
+                map.insert("action.force".to_owned(), json!(false));
             }
             Self::Default => {
                 map.insert(
@@ -272,10 +259,7 @@ impl CollieRow {
                 map.insert("live_view.hiding".to_owned(), json!("auto"));
                 map.insert("session.page_check".to_owned(), Value::Null);
                 map.insert("security.raw_cdp_egress_proxy".to_owned(), json!(true));
-                map.insert(
-                    "guard".to_owned(),
-                    json!({ "state": "on", "pending_baseline_ticket": GUARD_PENDING_TICKET }),
-                );
+                map.insert("action.force".to_owned(), json!(false));
             }
         }
         map
@@ -310,6 +294,9 @@ impl CollieRow {
             "security": {
                 "raw_cdp_egress_proxy": resolved["security.raw_cdp_egress_proxy"],
             },
+            "action": {
+                "force": resolved["action.force"],
+            },
         });
         if !resolved["session.page_check"].is_null() {
             settings["session"] = json!({ "page_check": resolved["session.page_check"] });
@@ -328,10 +315,7 @@ fn row0_settings_map() -> BTreeMap<String, Value> {
     map.insert("live_view.hiding".to_owned(), json!("off"));
     map.insert("session.page_check".to_owned(), json!({ "off": true }));
     map.insert("security.raw_cdp_egress_proxy".to_owned(), json!(false));
-    map.insert(
-        "guard".to_owned(),
-        json!({ "state": "pending_off", "ticket": GUARD_PENDING_TICKET }),
-    );
+    map.insert("action.force".to_owned(), json!(true));
     map
 }
 

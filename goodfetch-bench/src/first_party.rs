@@ -13,6 +13,8 @@
     reason = "first-party adapter entry points manage temp homes, stdin/stdout NDJSON, and wall clocks synchronously (STYLE.md)"
 )]
 
+mod collie_actions;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
@@ -48,8 +50,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::ablation::collie::{
-    AD_HOSTS, ColliePage, CollieRow, GUARD_PENDING_TICKET, PAGE_LOAD_HOST,
-    locate_pinned_chrome_cache, run_collie_worker, run_in_memory_engine,
+    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, locate_pinned_chrome_cache, run_collie_worker,
+    run_in_memory_engine,
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
@@ -213,31 +215,34 @@ pub fn foxhound_settings_for_scenario(
     }
 }
 
-/// Resolved Collie scenario settings proving fixes `A6`-`A7`.
+/// Resolved Collie scenario settings proving fixes `A6`-`A7` and `#2440`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollieScenarioSettings {
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
     /// Ablation row backing this configuration (`Row0` for `Matched`, `Default` for `Default`).
     pub ablation_row: CollieRow,
-    /// Guard off tracking status (`Pending(#2440)` until `#2440` lands).
+    /// Whether `action.force` disables the Guard (`true` for `Matched`, `false` for `Default`).
+    pub action_force: bool,
+    /// Human-readable Guard state (`"off (action.force=true)"` or `"on (action.force=false)"`).
     pub guard_status: &'static str,
-    /// Resolved settings map verifying all 4 active controls are off in `Matched`.
+    /// Resolved settings map verifying all 6 controls are off in `Matched`.
     pub resolved_settings: BTreeMap<String, Value>,
 }
 
-/// Builds canonical Collie settings fixing `A6` and `A7` (all 4 controls off in `Matched`,
-/// `Guard: off` tracked via `#2440`).
+/// Builds canonical Collie settings fixing `A6`, `A7`, and `#2440` (all controls
+/// off in `Matched` including Guard off via `action.force = true`).
 #[must_use]
 pub fn collie_settings_for_axis(guarantee_axis: GuaranteeAxis) -> CollieScenarioSettings {
-    let ablation_row = match guarantee_axis {
-        GuaranteeAxis::Matched => CollieRow::Row0,
-        GuaranteeAxis::Default => CollieRow::Default,
+    let (ablation_row, action_force, guard_status) = match guarantee_axis {
+        GuaranteeAxis::Matched => (CollieRow::Row0, true, "off (action.force=true)"),
+        GuaranteeAxis::Default => (CollieRow::Default, false, "on (action.force=false)"),
     };
     CollieScenarioSettings {
         guarantee_axis,
         ablation_row,
-        guard_status: GUARD_PENDING_TICKET,
+        action_force,
+        guard_status,
         resolved_settings: ablation_row.resolved_settings(),
     }
 }
@@ -380,6 +385,7 @@ fn trial_output_from_result(
             items: Vec::new(),
             browser_launched: err.browser_launched,
             elapsed_ms,
+            collie_actions: None,
         },
     }
 }
@@ -475,6 +481,7 @@ fn execute_foxhound_inner(
         items: crawl_result.items,
         browser_launched: crawl_result.browser_launched,
         elapsed_ms: 0.0,
+        collie_actions: None,
     })
 }
 
@@ -974,6 +981,7 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             items: Vec::new(),
             browser_launched: spec.render_js,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            collie_actions: None,
         },
     }
 }
@@ -983,6 +991,10 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
     })?;
     let cfg = collie_settings_for_axis(spec.guarantee_axis);
+
+    if spec.scenario == "collie" {
+        return collie_actions::execute_collie_actions_trial(spec, pg_addr, cfg.ablation_row);
+    }
 
     if spec.scenario == "browser" {
         let browsers_env = std::env::var_os("GOODFETCH_BROWSERS_PATH")
@@ -1032,6 +1044,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
             }],
             browser_launched: true,
             elapsed_ms: worker.wall_ms,
+            collie_actions: None,
         });
     }
 
@@ -1069,6 +1082,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
         items,
         browser_launched: false,
         elapsed_ms: 0.0,
+        collie_actions: None,
     })
 }
 

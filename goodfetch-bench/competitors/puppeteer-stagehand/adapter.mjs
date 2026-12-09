@@ -61,8 +61,153 @@ function resolverArgsForSpec(spec) {
   return args;
 }
 
+async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
+  const pgAddr = spec.proving_ground_addr;
+  const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
+
+  const tasksRes = await fetch(`http://${pgAddr}/tasks`);
+  if (!tasksRes.ok) {
+    throw new Error(`GET /tasks returned HTTP ${tasksRes.status}`);
+  }
+  const tasksPayload = await tasksRes.json();
+  const taskUrls = new Map();
+  for (const t of tasksPayload.tasks || []) {
+    if (t.id && t.start_url) {
+      taskUrls.set(t.id, t.start_url);
+    }
+  }
+
+  let browser = sharedBrowserState?.browser ?? null;
+  let ownsBrowser = false;
+  if (!browser) {
+    const executablePath = discoverChromeBinary();
+    if (!executablePath) {
+      return {
+        ok: false,
+        error: "no Chromium binary found (set CHROME_BIN or install chrome-for-testing)",
+        pages_fetched: 0,
+        items: [],
+        browser_launched: false,
+        elapsed_ms: performance.now() - started,
+      };
+    }
+    browser = await launch({
+      executablePath,
+      headless: true,
+      args: resolverArgsForSpec(spec),
+    });
+    if (sharedBrowserState) {
+      sharedBrowserState.browser = browser;
+    } else {
+      ownsBrowser = true;
+    }
+  }
+
+  const items = [];
+  const results = [];
+  let totalAttempted = 0;
+  let totalSucceeded = 0;
+
+  try {
+    const context = await browser.createBrowserContext();
+    try {
+      const page = await context.newPage();
+      for (const entry of plan) {
+        const url = taskUrls.get(entry.task);
+        if (!url) {
+          throw new Error(`Proving ground /tasks missing ${entry.task}`);
+        }
+        await page.goto(url, {
+          waitUntil: "load",
+          timeout: Math.max(5000, Number(spec.timeout_ms || 30000)),
+        });
+        items.push({ url, status: 200, bytes: 0 });
+
+        let attempted = 0;
+        let succeeded = 0;
+        let toolSucceeded = true;
+        for (const step of entry.steps || []) {
+          attempted += 1;
+          totalAttempted += 1;
+          try {
+            if (step.action === "click") {
+              await page.click(step.selector);
+            } else if (step.action === "fill") {
+              await page.focus(step.selector);
+              await page.type(step.selector, step.value);
+            } else if (step.action === "press") {
+              await page.focus(step.selector);
+              await page.keyboard.press(step.key);
+            }
+            succeeded += 1;
+            totalSucceeded += 1;
+          } catch {
+            toolSucceeded = false;
+            break;
+          }
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        const oracleRes = await fetch(`http://${pgAddr}/oracle`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            task: entry.task,
+            status: toolSucceeded ? "success" : "failure",
+            records: [],
+            files: [],
+          }),
+        });
+        const oracleJson = await oracleRes.json();
+        const outcome = String(oracleJson.outcome || "unknown");
+        results.push({
+          task: entry.task,
+          tool_succeeded: toolSucceeded,
+          oracle_outcome: outcome,
+          verified: outcome === "verified",
+          actions_attempted: attempted,
+          actions_succeeded: succeeded,
+        });
+      }
+      await page.close();
+    } finally {
+      await context.close();
+    }
+  } finally {
+    if (ownsBrowser && browser) {
+      await browser.close();
+    }
+  }
+
+  const pagesRight = results.filter((r) => r.verified).length;
+  return {
+    ok: true,
+    error: null,
+    pages_fetched: results.length,
+    items,
+    browser_launched: true,
+    elapsed_ms: performance.now() - started,
+    collie_actions: {
+      guard_mode: "guard-off",
+      force: true,
+      actions_attempted: totalAttempted,
+      actions_succeeded: totalSucceeded,
+      actionability_pages_ran: results.length,
+      actionability_pages_right: pagesRight,
+      actionability_results: results,
+      provenance_unguarded_actions: null,
+      provenance_forced_missing_unguarded: 0,
+      cdp_commands: null,
+    },
+  };
+}
+
 async function runTrial(spec, sharedBrowserState) {
   const started = performance.now();
+  if (spec.scenario === "collie") {
+    return runCollieActionabilityTrial(spec, sharedBrowserState, started);
+  }
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;

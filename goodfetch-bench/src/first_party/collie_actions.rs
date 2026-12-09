@@ -1,0 +1,517 @@
+//! First-party Collie raw JSON-RPC actionability driver (`#2440`): runs
+//! Proving ground `actionability/*` tasks with the Guard on (`force: false`) or
+//! Guard off (`force: true` on every action), submits each page to the Proving
+//! ground oracle, and audits the Run's `trace/provenance.jsonl` for
+//! `"action": "forced_action"` + `"unguarded": true` marks.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "benchmark adapter manages isolated temp homes, reads Run trace provenance.jsonl, and checks Chrome cache synchronously (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::Path;
+
+use goodfetch_counted_work::Row;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
+use goodfetch_test_support::{CountingVfs, OracleSubmission, ROUTES, ToolStatus};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use url::Url;
+
+use crate::ablation::collie::{CollieRow, run_in_memory_engine};
+use crate::ablation::{check_rpc_ok, rpc_call};
+use crate::adapter::{AdapterItem, AdapterTrialOutput, AdapterTrialSpec};
+use crate::collie_actions::{
+    ActionabilityPageResult, ActionabilityTaskPlan, COLLIE_ACTION_TIMEOUT_MS, CollieActionSummary,
+    CollieGuardMode, CollieStep, audit_provenance_unguarded, collie_actionability_tasks,
+};
+use crate::proving_ground::ProvingGroundHandle;
+use crate::schema::MicroError;
+
+const COLLIE_ACTIONS_RUN_ID: &str = "collie-actions";
+
+/// Executes a `"collie"` scenario trial over raw JSON-RPC against the local
+/// Proving ground and pinned Chrome for Testing, auditing Provenance for
+/// `unguarded: true` marks on every Guard-off action.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Collie actionability trial keeps task discovery, engine launch, JSON-RPC loop, oracle check, and Provenance audit cohesive"
+)]
+pub(super) fn execute_collie_actions_trial(
+    spec: &AdapterTrialSpec,
+    pg_addr: SocketAddr,
+    ablation_row: CollieRow,
+) -> Result<AdapterTrialOutput, MicroError> {
+    let label = "compare/collie/actions";
+    let browsers_root = super::resolve_host_foxhound_browsers_path().map_err(|detail| {
+        MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail,
+        }
+    })?;
+
+    let guard_mode = parse_guard_mode(spec);
+    let action_timeout_ms = spec
+        .extra
+        .get("action_timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(COLLIE_ACTION_TIMEOUT_MS);
+    let tasks = parse_task_plan(spec);
+
+    let pg = ProvingGroundHandle::connect(pg_addr);
+    let task_urls = fetch_proving_ground_task_urls(&pg)?;
+    let mut resolved_plan: Vec<(ActionabilityTaskPlan, String)> = Vec::with_capacity(tasks.len());
+    let mut hosts = BTreeSet::new();
+    for task in tasks {
+        let url = task_urls
+            .get(&task.task)
+            .cloned()
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Proving ground /tasks did not list `{}`", task.task),
+            })?;
+        if let Ok(parsed) = Url::parse(&url)
+            && let Some(host) = parsed.host_str()
+        {
+            hosts.insert(host.to_owned());
+        }
+        resolved_plan.push((task, url));
+    }
+
+    let site_ip = pg_addr.ip().to_string();
+    let settings = build_collie_actions_settings(ablation_row, &site_ip, &hosts, action_timeout_ms);
+
+    let home_dir = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating temp home for Collie actions trial".to_owned(),
+        source,
+    })?;
+    let product_version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
+    let identity = goodfetch_engine::Identity {
+        product: Product::Collie,
+        product_version: product_version.clone(),
+        channel: goodfetch_engine::Channel::CratesIo,
+    };
+    let composition = goodfetch_collie::composition();
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
+    let vfs = CountingVfs::register();
+    let engine = goodfetch_engine::Engine::new(identity, &composition)
+        .map(|e| e.with_metrics(metrics))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Collie Engine::new failed: {err}"),
+        })?;
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        browsers_root.as_os_str().to_os_string(),
+    );
+    let home = Home::new(home_dir.path().to_owned()).with_browsers_path(Some(browsers_root));
+    let provenance_path = home
+        .runs(&product_version)
+        .join(COLLIE_ACTIONS_RUN_ID)
+        .join(RUN_TRACE_PROVENANCE);
+
+    let deps = goodfetch_engine::Dependencies {
+        environment: env,
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        home,
+        clock: Clock::system(),
+        entropy: Entropy::seeded(2440),
+        blocking: BlockingPolicy::Threads,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions {
+            vfs: Some(vfs.name().to_owned()),
+            work: work.clone(),
+            ..RunStateOptions::default()
+        },
+        politeness: PolitenessOptions {
+            vfs: Some(vfs.name().to_owned()),
+            work: work.clone(),
+            ..PolitenessOptions::default()
+        },
+    };
+
+    let page_outcomes = run_in_memory_engine(
+        engine,
+        deps,
+        label,
+        "dialing linked Collie engine failed",
+        |reader, writer| {
+            drive_collie_actions_jsonrpc(
+                reader,
+                writer,
+                &resolved_plan,
+                guard_mode,
+                &settings,
+                &pg,
+                label,
+            )
+        },
+    )?;
+
+    let provenance_entries = read_provenance_jsonl(&provenance_path);
+    let prov_audit = audit_provenance_unguarded(&provenance_entries);
+
+    let actions_attempted: u64 = page_outcomes.iter().map(|p| p.actions_attempted).sum();
+    let actions_succeeded: u64 = page_outcomes.iter().map(|p| p.actions_succeeded).sum();
+    let pages_ran = page_outcomes.len() as u64;
+    let pages_right = page_outcomes.iter().filter(|p| p.verified).count() as u64;
+
+    let cdp_count = work.read(Row::CdpEncodes);
+    let cdp_commands = (cdp_count > 0).then_some(cdp_count);
+
+    let items: Vec<AdapterItem> = resolved_plan
+        .iter()
+        .map(|(_, url)| AdapterItem {
+            url: url.clone(),
+            status: 200,
+            title: None,
+            main_text: None,
+            bytes: 0,
+        })
+        .collect();
+
+    Ok(AdapterTrialOutput {
+        ok: true,
+        error: None,
+        pages_fetched: pages_ran,
+        items,
+        browser_launched: true,
+        elapsed_ms: 0.0,
+        collie_actions: Some(CollieActionSummary {
+            guard_mode,
+            force: guard_mode.force(),
+            actions_attempted,
+            actions_succeeded,
+            actionability_pages_ran: pages_ran,
+            actionability_pages_right: pages_right,
+            actionability_results: page_outcomes,
+            provenance_unguarded_actions: Some(prov_audit.forced_unguarded_actions),
+            provenance_forced_missing_unguarded: prov_audit.forced_missing_unguarded_mark,
+            cdp_commands,
+        }),
+    })
+}
+
+fn parse_guard_mode(spec: &AdapterTrialSpec) -> CollieGuardMode {
+    if let Some(raw) = spec.extra.get("guard_mode").and_then(Value::as_str) {
+        match raw {
+            "guard-off" => return CollieGuardMode::GuardOff,
+            "guard-on" => return CollieGuardMode::GuardOn,
+            _ => {}
+        }
+    }
+    if spec.extra.get("force").and_then(Value::as_bool) == Some(true) {
+        CollieGuardMode::GuardOff
+    } else {
+        CollieGuardMode::GuardOn
+    }
+}
+
+fn parse_task_plan(spec: &AdapterTrialSpec) -> Vec<ActionabilityTaskPlan> {
+    spec.extra
+        .get("plan")
+        .and_then(|v| serde_json::from_value::<Vec<ActionabilityTaskPlan>>(v.clone()).ok())
+        .filter(|tasks| !tasks.is_empty())
+        .unwrap_or_else(collie_actionability_tasks)
+}
+
+fn fetch_proving_ground_task_urls(
+    pg: &ProvingGroundHandle,
+) -> Result<BTreeMap<String, String>, MicroError> {
+    let payload: Value = pg.get_json(ROUTES.tasks)?;
+    let mut urls = BTreeMap::new();
+    if let Some(tasks) = payload.get("tasks").and_then(Value::as_array) {
+        for task in tasks {
+            if let (Some(id), Some(start_url)) = (
+                task.get("id").and_then(Value::as_str),
+                task.get("start_url").and_then(Value::as_str),
+            ) {
+                urls.insert(id.to_owned(), start_url.to_owned());
+            }
+        }
+    }
+    Ok(urls)
+}
+
+fn build_collie_actions_settings(
+    ablation_row: CollieRow,
+    site_ip: &str,
+    hosts: &BTreeSet<String>,
+    action_timeout_ms: u64,
+) -> Value {
+    let resolved = ablation_row.resolved_settings();
+    let mut resolve = serde_json::Map::new();
+    let mut private_ranges = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        resolve.insert(host.clone(), json!([site_ip]));
+        private_ranges.push(host.clone());
+    }
+
+    // Per-call `force: true` explicitly controls Guard-off on every action (#2440);
+    // Collie's RunTrace always writes `trace/provenance.jsonl` for forced actions
+    // without requiring Foxhound's `provenance.log` setting.
+    let mut settings = json!({
+        "network": { "resolve": resolve },
+        "egress": { "private_ranges": private_ranges },
+        "filter_lists": resolved["filter_lists"],
+        "consent": { "handling": resolved["consent.handling"] },
+        "live_view": { "hiding": resolved["live_view.hiding"] },
+        "security": {
+            "raw_cdp_egress_proxy": resolved["security.raw_cdp_egress_proxy"],
+        },
+        "timeout": { "action": action_timeout_ms },
+        "action": { "force": false },
+    });
+    if !resolved["session.page_check"].is_null() {
+        settings["session"] = json!({ "page_check": resolved["session.page_check"] });
+    }
+    settings
+}
+
+async fn drive_collie_actions_jsonrpc<R, W>(
+    reader: R,
+    mut writer: W,
+    plan: &[(ActionabilityTaskPlan, String)],
+    guard_mode: CollieGuardMode,
+    settings: &Value,
+    pg: &ProvingGroundHandle,
+    label: &str,
+) -> Result<Vec<ActionabilityPageResult>, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
+    let mut next_id = 1_u64;
+
+    let hello = rpc_call(
+        &mut lines,
+        &mut writer,
+        next_id,
+        "hello",
+        &json!({
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "surface": "rust",
+            "needs": "collie",
+            "product_version": "0.0.0",
+        }),
+        label,
+    )
+    .await?;
+    next_id += 1;
+    check_rpc_ok(&hello, "hello", label)?;
+
+    let started = rpc_call(
+        &mut lines,
+        &mut writer,
+        next_id,
+        "run.start",
+        &json!({
+            "run_id": COLLIE_ACTIONS_RUN_ID,
+            "settings": settings,
+        }),
+        label,
+    )
+    .await?;
+    next_id += 1;
+    check_rpc_ok(&started, "run.start", label)?;
+
+    let opened = rpc_call(
+        &mut lines,
+        &mut writer,
+        next_id,
+        "run.new_page",
+        &json!({
+            "run_id": COLLIE_ACTIONS_RUN_ID,
+            "settings": {},
+        }),
+        label,
+    )
+    .await?;
+    next_id += 1;
+    check_rpc_ok(&opened, "run.new_page", label)?;
+    let page_id = opened["result"]["page_id"]
+        .as_str()
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("run.new_page returned no page_id: {opened}"),
+        })?
+        .to_owned();
+
+    let force = guard_mode.force();
+    let mut results = Vec::with_capacity(plan.len());
+
+    for (task_plan, url) in plan {
+        results.push(
+            run_actionability_page(
+                &mut lines,
+                &mut writer,
+                &mut next_id,
+                &page_id,
+                task_plan,
+                url,
+                force,
+                pg,
+                label,
+            )
+            .await?,
+        );
+    }
+
+    let finished = rpc_call(
+        &mut lines,
+        &mut writer,
+        next_id,
+        "run.finish",
+        &json!({ "run_id": COLLIE_ACTIONS_RUN_ID }),
+        label,
+    )
+    .await?;
+    check_rpc_ok(&finished, "run.finish", label)?;
+
+    let _ = writer.shutdown().await;
+    Ok(results)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-page JSON-RPC driver threads stream handles, page id, task plan, force flag, and proving ground oracle"
+)]
+async fn run_actionability_page<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    next_id: &mut u64,
+    page_id: &str,
+    task_plan: &ActionabilityTaskPlan,
+    url: &str,
+    force: bool,
+    pg: &ProvingGroundHandle,
+    label: &str,
+) -> Result<ActionabilityPageResult, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let navigated = rpc_call(
+        lines,
+        writer,
+        *next_id,
+        "page.goto",
+        &json!({
+            "page_id": page_id,
+            "url": url,
+            "wait_until": "load",
+        }),
+        label,
+    )
+    .await?;
+    *next_id += 1;
+    check_rpc_ok(&navigated, "page.goto", label)?;
+
+    let mut actions_attempted = 0_u64;
+    let mut actions_succeeded = 0_u64;
+    let mut tool_succeeded = true;
+
+    for step in &task_plan.steps {
+        actions_attempted = actions_attempted.saturating_add(1);
+        let (method, params) = step_to_jsonrpc(page_id, step, force);
+        let reply = rpc_call(lines, writer, *next_id, method, &params, label).await?;
+        *next_id += 1;
+        if reply.get("error").is_some() {
+            tool_succeeded = false;
+            break;
+        }
+        actions_succeeded = actions_succeeded.saturating_add(1);
+    }
+
+    // Allow any in-flight browser `fetch('/effects')` POST triggered by the
+    // last click/submit handler to reach the Proving ground before judging.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let submission = OracleSubmission {
+        task: task_plan.task.clone(),
+        status: if tool_succeeded {
+            ToolStatus::Success
+        } else {
+            ToolStatus::Failure
+        },
+        records: Vec::new(),
+        files: Vec::new(),
+    };
+    let (_, oracle_reply) = pg
+        .post_json_async::<OracleSubmission, Value>(ROUTES.oracle, &submission)
+        .await?;
+    let oracle_outcome = oracle_reply
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let verified = oracle_outcome == "verified";
+
+    Ok(ActionabilityPageResult {
+        task: task_plan.task.clone(),
+        tool_succeeded,
+        oracle_outcome,
+        verified,
+        actions_attempted,
+        actions_succeeded,
+    })
+}
+
+fn step_to_jsonrpc(page_id: &str, step: &CollieStep, force: bool) -> (&'static str, Value) {
+    match step {
+        CollieStep::Click { selector } => {
+            let mut params = json!({
+                "locator": { "page_id": page_id, "selector": selector },
+            });
+            if force {
+                params["force"] = Value::Bool(true);
+            }
+            ("locator.click", params)
+        }
+        CollieStep::Fill { selector, value } => {
+            let mut params = json!({
+                "locator": { "page_id": page_id, "selector": selector },
+                "value": value,
+            });
+            if force {
+                params["force"] = Value::Bool(true);
+            }
+            ("locator.fill", params)
+        }
+        CollieStep::Press { selector, key } => {
+            let mut params = json!({
+                "locator": { "page_id": page_id, "selector": selector },
+                "key": key,
+            });
+            if force {
+                params["force"] = Value::Bool(true);
+            }
+            ("locator.press", params)
+        }
+    }
+}
+
+fn read_provenance_jsonl(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}

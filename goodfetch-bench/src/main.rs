@@ -794,10 +794,12 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
     };
     match run_competitive_campaign(&req) {
         Ok(report) => {
-            if req.json_out.is_none()
-                && let Ok(json) = serde_json::to_string_pretty(&report)
-            {
-                println!("{json}");
+            if req.json_out.is_none() {
+                if let Ok(json) = serde_json::to_string_pretty(&report) {
+                    println!("{json}");
+                }
+            } else if let Some(md) = report.format_collie_markdown() {
+                print!("{md}");
             }
             ExitCode::SUCCESS
         }

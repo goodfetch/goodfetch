@@ -46,8 +46,127 @@ function findChromiumExecutable() {
   return undefined;
 }
 
+async function runCollieActionabilityTrial(spec, started) {
+  const executablePath = findChromiumExecutable();
+  const pgAddr = spec.proving_ground_addr;
+  const hostIp = pgAddr.slice(0, pgAddr.lastIndexOf(":"));
+  const force = Boolean(spec.extra?.force);
+  const guardMode = force ? "guard-off" : "guard-on";
+  const actionTimeout = Math.max(100, Number(spec.extra?.action_timeout_ms || 1000));
+  const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
+
+  const tasksRes = await fetch(`http://${pgAddr}/tasks`);
+  if (!tasksRes.ok) {
+    throw new Error(`GET /tasks returned HTTP ${tasksRes.status}`);
+  }
+  const tasksPayload = await tasksRes.json();
+  const taskUrls = new Map();
+  for (const t of tasksPayload.tasks || []) {
+    if (t.id && t.start_url) {
+      taskUrls.set(t.id, t.start_url);
+    }
+  }
+
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath,
+    args: [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`],
+  });
+
+  const items = [];
+  const results = [];
+  let totalAttempted = 0;
+  let totalSucceeded = 0;
+
+  try {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    for (const entry of plan) {
+      const url = taskUrls.get(entry.task);
+      if (!url) {
+        throw new Error(`Proving ground /tasks missing ${entry.task}`);
+      }
+      await page.goto(url, { waitUntil: "load", timeout: spec.timeout_ms || 30000 });
+      items.push({ url, status: 200, bytes: 0 });
+
+      let attempted = 0;
+      let succeeded = 0;
+      let toolSucceeded = true;
+      for (const step of entry.steps || []) {
+        attempted += 1;
+        totalAttempted += 1;
+        try {
+          if (step.action === "click") {
+            await page.locator(step.selector).click({ force, timeout: actionTimeout });
+          } else if (step.action === "fill") {
+            await page.locator(step.selector).fill(step.value, { force, timeout: actionTimeout });
+          } else if (step.action === "press") {
+            await page.locator(step.selector).press(step.key, { timeout: actionTimeout });
+          }
+          succeeded += 1;
+          totalSucceeded += 1;
+        } catch {
+          toolSucceeded = false;
+          break;
+        }
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      const oracleRes = await fetch(`http://${pgAddr}/oracle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: entry.task,
+          status: toolSucceeded ? "success" : "failure",
+          records: [],
+          files: [],
+        }),
+      });
+      const oracleJson = await oracleRes.json();
+      const outcome = String(oracleJson.outcome || "unknown");
+      results.push({
+        task: entry.task,
+        tool_succeeded: toolSucceeded,
+        oracle_outcome: outcome,
+        verified: outcome === "verified",
+        actions_attempted: attempted,
+        actions_succeeded: succeeded,
+      });
+    }
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+
+  const pagesRight = results.filter((r) => r.verified).length;
+  return {
+    ok: true,
+    error: null,
+    pages_fetched: results.length,
+    items,
+    browser_launched: true,
+    elapsed_ms: performance.now() - started,
+    collie_actions: {
+      guard_mode: guardMode,
+      force,
+      actions_attempted: totalAttempted,
+      actions_succeeded: totalSucceeded,
+      actionability_pages_ran: results.length,
+      actionability_pages_right: pagesRight,
+      actionability_results: results,
+      provenance_unguarded_actions: null,
+      provenance_forced_missing_unguarded: 0,
+      cdp_commands: null,
+    },
+  };
+}
+
 async function runTrial(spec) {
   const started = performance.now();
+  if (spec.scenario === "collie") {
+    return runCollieActionabilityTrial(spec, started);
+  }
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const executablePath = findChromiumExecutable();
   const pgAddr = spec.proving_ground_addr;

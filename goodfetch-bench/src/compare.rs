@@ -11,6 +11,8 @@
     reason = "competitive campaign runner manages output files and seeds synchronously (STYLE.md)"
 )]
 
+pub mod collie;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -232,8 +234,23 @@ pub struct CompetitiveReport {
     pub marginal_callgrind: Vec<MarginalCallgrindSlope>,
     /// Summary bars consumed by `xtask::targets`.
     pub targets_summary: TargetsSummary,
+    /// Collie Guard-on vs Guard-off scenario report, Guard gap, actionability
+    /// probe counts, Collie price table, and non-blocking targets (`#2440`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collie_scenario: Option<collie::CollieScenarioReport>,
     /// Count of raw trial records (including archived `--redo` history).
     pub total_trial_records: usize,
+}
+
+impl CompetitiveReport {
+    /// Renders the Collie Guard-on vs Guard-off scenario Markdown report when
+    /// this campaign included active `"collie"` scenario trials (`#2440`).
+    #[must_use]
+    pub fn format_collie_markdown(&self) -> Option<String> {
+        self.collie_scenario
+            .as_ref()
+            .map(collie::CollieScenarioReport::format_markdown)
+    }
 }
 
 /// Runs a Layer 3 orthogonal 2-axis competitive campaign on the native [`HostBackend`].
@@ -418,11 +435,26 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 None
             };
 
+            let mut scheduled_rows: Vec<(
+                &LoadedCompetitor,
+                String,
+                Option<collie::CollieGuardMode>,
+            )> = Vec::new();
+            for comp in &eligible {
+                if scenario == collie::COLLIE_SCENARIO_NAME {
+                    for (arm, mode) in collie::expand_collie_competitor_rows(&comp.manifest.name) {
+                        scheduled_rows.push((comp, arm, Some(mode)));
+                    }
+                } else {
+                    scheduled_rows.push((comp, comp.manifest.name.clone(), None));
+                }
+            }
+
             for block in 0..req.blocks.max(1) {
-                let mut order: Vec<usize> = (0..eligible.len()).collect();
+                let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
                 shuffle_indices(&mut order, &mut rng);
                 for idx in order {
-                    let comp = eligible[idx];
+                    let (comp, ref arm_name, guard_mode) = scheduled_rows[idx];
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
@@ -436,10 +468,11 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         req.trial_timeout,
                     );
                     spec.concurrency = req.concurrency.max(1);
+                    if let Some(mode) = guard_mode {
+                        apply_collie_scenario_spec(&mut spec, mode);
+                    }
                     let attempt_id = format!(
-                        "{}-{}-{}-{}-b{block}",
-                        comp.manifest.name,
-                        scenario,
+                        "{arm_name}-{scenario}-{}-{}-b{block}",
                         compile.label(),
                         guarantee.label()
                     );
@@ -459,6 +492,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &commit_sha,
                         &session.host_identity,
                         comp,
+                        arm_name,
                         scenario,
                         compile,
                         guarantee,
@@ -513,7 +547,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         &final_records,
         &PairedStatsConfig::confirmatory("collie"),
     ));
+    standings.extend(compare_paired_blocks(
+        &final_records,
+        &PairedStatsConfig::confirmatory(collie::COLLIE_GUARD_OFF_ARM),
+    ));
     let targets_summary = compute_targets_summary(&views, req.pages.max(1));
+    let collie_scenario = collie::build_collie_scenario_report(&final_records, None);
 
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
@@ -528,6 +567,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         standings,
         marginal_callgrind: Vec::new(),
         targets_summary,
+        collie_scenario,
         total_trial_records: final_records.len(),
     };
 
@@ -619,6 +659,7 @@ pub(crate) fn build_trial_record(
     commit: &str,
     host: &HostIdentity,
     comp: &LoadedCompetitor,
+    arm_name: &str,
     scenario: &str,
     compile: CompileAxis,
     guarantee: GuaranteeAxis,
@@ -645,32 +686,35 @@ pub(crate) fn build_trial_record(
         });
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
-    let verified = if adapter_ok {
-        observed_200.min(adapter_reported)
-    } else {
-        0
-    };
-    let false_success = if adapter_ok {
-        adapter_reported.saturating_sub(observed_200)
-    } else {
-        0
-    };
-    let same_work_ok = adapter_ok && verified >= spec.expected_pages;
-    let oracle_ok = adapter_ok && observed_200 >= spec.expected_pages && false_success == 0;
+    let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
+    let (verified, false_success, same_work_ok, oracle_ok, collie_same_work_err) =
+        evaluate_trial_verification(
+            arm_name,
+            scenario,
+            spec,
+            adapter_ok,
+            adapter_reported,
+            observed_200,
+            collie_actions.as_ref(),
+        );
     let timed_out = matches!(exec.termination, RunTermination::TimedOut);
-    let failed_reason = exec.diagnostic.clone().or_else(|| {
-        exec.output.as_ref().and_then(|o| {
-            if o.ok {
-                None
-            } else {
-                Some(
-                    o.error
-                        .clone()
-                        .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
-                )
-            }
-        })
-    });
+    let failed_reason = exec
+        .diagnostic
+        .clone()
+        .or(collie_same_work_err)
+        .or_else(|| {
+            exec.output.as_ref().and_then(|o| {
+                if o.ok {
+                    None
+                } else {
+                    Some(
+                        o.error
+                            .clone()
+                            .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
+                    )
+                }
+            })
+        });
     let (extraction_f1, extraction_rouge_lsum) =
         compute_extraction_scores(scenario, exec, extraction_answers);
     let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
@@ -694,7 +738,7 @@ pub(crate) fn build_trial_record(
             concurrency: spec.concurrency,
             block,
             task: "primary".to_owned(),
-            arm: comp.manifest.name.clone(),
+            arm: arm_name.to_owned(),
             attempt_id: attempt_id.to_owned(),
         },
         family: scenario.to_owned(),
@@ -719,6 +763,100 @@ pub(crate) fn build_trial_record(
         redo_seed: None,
         extraction_f1,
         extraction_rouge_lsum,
+        collie_actions,
+    }
+}
+
+fn evaluate_trial_verification(
+    arm_name: &str,
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    adapter_ok: bool,
+    adapter_reported: u64,
+    observed_200: u64,
+    collie_actions: Option<&collie::CollieActionSummary>,
+) -> (u64, u64, bool, bool, Option<String>) {
+    if scenario != collie::COLLIE_SCENARIO_NAME {
+        let verified = if adapter_ok {
+            observed_200.min(adapter_reported)
+        } else {
+            0
+        };
+        let false_success = if adapter_ok {
+            adapter_reported.saturating_sub(observed_200)
+        } else {
+            0
+        };
+        let same_work_ok = adapter_ok && verified >= spec.expected_pages;
+        let oracle_ok = adapter_ok && observed_200 >= spec.expected_pages && false_success == 0;
+        return (verified, false_success, same_work_ok, oracle_ok, None);
+    }
+    let expected_mode = expected_guard_mode_for_spec(arm_name, spec);
+    let Some(summary) = collie_actions else {
+        return (
+            0,
+            0,
+            false,
+            false,
+            Some(format!(
+                "collie scenario trial for `{arm_name}` omitted `collie_actions` summary"
+            )),
+        );
+    };
+    let verdict =
+        collie::verify_collie_same_work(arm_name, expected_mode, spec.expected_pages, summary);
+    let ok = adapter_ok && verdict.ok;
+    let verified_pages = if ok {
+        summary.actionability_pages_right
+    } else {
+        0
+    };
+    let wrong_pages = summary
+        .actionability_pages_ran
+        .saturating_sub(summary.actionability_pages_right);
+    (verified_pages, wrong_pages, ok, ok, verdict.reason)
+}
+
+fn apply_collie_scenario_spec(spec: &mut AdapterTrialSpec, mode: collie::CollieGuardMode) {
+    let tasks = collie::collie_actionability_tasks();
+    spec.expected_pages = tasks.len() as u64;
+    spec.render_js = true;
+    spec.extra.insert(
+        "guard_mode".to_owned(),
+        serde_json::Value::String(mode.label().to_owned()),
+    );
+    spec.extra
+        .insert("force".to_owned(), serde_json::Value::Bool(mode.force()));
+    spec.extra.insert(
+        "action_timeout_ms".to_owned(),
+        serde_json::json!(collie::COLLIE_ACTION_TIMEOUT_MS),
+    );
+    if let Ok(plan_json) = serde_json::to_value(&tasks) {
+        spec.extra.insert("plan".to_owned(), plan_json);
+    }
+}
+
+fn expected_guard_mode_for_spec(
+    arm_name: &str,
+    spec: &AdapterTrialSpec,
+) -> collie::CollieGuardMode {
+    if let Some(raw) = spec
+        .extra
+        .get("guard_mode")
+        .and_then(serde_json::Value::as_str)
+    {
+        match raw {
+            "guard-off" => return collie::CollieGuardMode::GuardOff,
+            "guard-on" => return collie::CollieGuardMode::GuardOn,
+            _ => {}
+        }
+    }
+    if arm_name.ends_with("-guard-off")
+        || spec.extra.get("force").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        collie::CollieGuardMode::GuardOff
+    } else {
+        collie::CollieGuardMode::GuardOn
     }
 }
 
@@ -810,26 +948,28 @@ mod tests {
     use crate::competitor::{default_registry_dir, default_workspace_root, load_competitor_dir};
     use crate::types::{NetworkShaperMode, OptimizationFlag, PgoDisclosure};
 
-    #[test]
-    fn build_trial_record_refuses_ok_false_adapter_after_http_200() {
-        let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
-            .expect("load foxhound");
-        let req = CompareRequest {
+    fn test_compare_request(
+        ws: PathBuf,
+        competitor: &str,
+        scenario: &str,
+        pages: u64,
+        seed: u64,
+    ) -> CompareRequest {
+        CompareRequest {
             campaign: "test".to_owned(),
             tier: CampaignTier::Core,
-            competitors: vec!["foxhound".to_owned()],
-            scenarios: vec!["raw".to_owned()],
+            competitors: vec![competitor.to_owned()],
+            scenarios: vec![scenario.to_owned()],
             blocks: 1,
-            pages: 5,
-            concurrency: 4,
+            pages,
+            concurrency: 1,
             lifecycle: LifecycleKind::Cold,
             include_base_default: false,
             allow_dev_slot: true,
             allow_invalidated_artifact: true,
             network_profile: NetworkLatencyProfile::None,
             netem: false,
-            seed: 42,
+            seed,
             trial_timeout: Duration::from_secs(10),
             workspace_root: Some(ws),
             registry_dir: None,
@@ -839,8 +979,11 @@ mod tests {
             ndjson_out: None,
             redo_ledger: None,
             json_out: None,
-        };
-        let host = native_backend()
+        }
+    }
+
+    fn test_host_identity() -> HostIdentity {
+        native_backend()
             .build_identity(&IdentityContext {
                 allocator: "system".to_owned(),
                 build_profile: "release".to_owned(),
@@ -853,7 +996,16 @@ mod tests {
                 network_shaper_mode: NetworkShaperMode::None,
                 reproduction_command: "goodfetch-bench compare".to_owned(),
             })
-            .expect("build identity");
+            .expect("build identity")
+    }
+
+    #[test]
+    fn build_trial_record_refuses_ok_false_adapter_after_http_200() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let req = test_compare_request(ws, "foxhound", "raw", 5, 42);
+        let host = test_host_identity();
         let spec = AdapterTrialSpec {
             scenario: "raw".to_owned(),
             seed_url: "http://realistic.localhost:8080/sites/5/1".to_owned(),
@@ -884,6 +1036,7 @@ mod tests {
                 items: Vec::new(),
                 browser_launched: false,
                 elapsed_ms: 500.0,
+                collie_actions: None,
             }),
             diagnostic: None,
         };
@@ -898,6 +1051,7 @@ mod tests {
             "abc123",
             &host,
             &comp,
+            "foxhound",
             "raw",
             CompileAxis::Base,
             GuaranteeAxis::Matched,
@@ -913,5 +1067,113 @@ mod tests {
         assert!(!rec.same_work_ok);
         assert!(!rec.oracle_ok);
         assert_eq!(rec.failed_reason.as_deref(), Some("partial crawl failure"));
+    }
+
+    #[test]
+    fn build_trial_record_enforces_provenance_unguarded_mark_on_collie_guard_off() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("collie"), &ws)
+            .expect("load collie");
+        let req = test_compare_request(ws, "collie", "collie", 1, 2440);
+        let host = test_host_identity();
+        let mut extra = BTreeMap::new();
+        extra.insert("guard_mode".to_owned(), serde_json::json!("guard-off"));
+        extra.insert("force".to_owned(), serde_json::json!(true));
+        let spec = AdapterTrialSpec {
+            scenario: collie::COLLIE_SCENARIO_NAME.to_owned(),
+            seed_url: "http://1.actionability.test:8080/".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 2,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra,
+        };
+
+        let make_exec = |provenance_unguarded_actions: Option<u64>| AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.2,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 2,
+                items: Vec::new(),
+                browser_launched: true,
+                elapsed_ms: 200.0,
+                collie_actions: Some(collie::CollieActionSummary {
+                    guard_mode: collie::CollieGuardMode::GuardOff,
+                    force: true,
+                    actions_attempted: 2,
+                    actions_succeeded: 2,
+                    actionability_pages_ran: 2,
+                    actionability_pages_right: 1,
+                    actionability_results: Vec::new(),
+                    provenance_unguarded_actions,
+                    provenance_forced_missing_unguarded: 0,
+                    cdp_commands: Some(10),
+                }),
+            }),
+            diagnostic: None,
+        };
+
+        // Missing Provenance unguarded marks -> same_work_ok MUST be false!
+        let missing = build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            collie::COLLIE_GUARD_OFF_ARM,
+            collie::COLLIE_SCENARIO_NAME,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-missing",
+            &spec,
+            &make_exec(Some(1)),
+            None,
+            None,
+            None,
+        );
+        assert!(!missing.same_work_ok);
+        assert!(
+            missing
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("unguarded")),
+            "expected Provenance unguarded reason, got {:?}",
+            missing.failed_reason
+        );
+
+        // All completed Guard-off actions marked unguarded in Provenance -> same_work_ok true!
+        let valid = build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            collie::COLLIE_GUARD_OFF_ARM,
+            collie::COLLIE_SCENARIO_NAME,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-valid",
+            &spec,
+            &make_exec(Some(2)),
+            None,
+            None,
+            None,
+        );
+        assert!(valid.same_work_ok);
+        assert!(valid.oracle_ok);
+        assert_eq!(valid.verified_results, 1);
     }
 }

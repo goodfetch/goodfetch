@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::collie_actions::CollieActionSummary;
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::ProcessTreeUsage;
@@ -195,6 +196,9 @@ pub struct Layer3TrialRecord {
     /// Optional extraction ROUGE-LSum score joined from Spec 4's corpus scorer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_rouge_lsum: Option<f64>,
+    /// Optional Collie actionability & Guard-off Provenance telemetry (`#2440`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collie_actions: Option<CollieActionSummary>,
 }
 
 impl Layer3TrialRecord {

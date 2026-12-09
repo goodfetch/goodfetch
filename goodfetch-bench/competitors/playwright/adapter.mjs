@@ -46,6 +46,76 @@ function findChromiumExecutable() {
   return undefined;
 }
 
+const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
+
+function installEffectsTracker() {
+  if (window.__gfEffects) return;
+  const state = { started: 0, pending: 0, waiters: [] };
+  const orig = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    state.started += 1;
+    state.pending += 1;
+    const p = orig(...args);
+    const settle = () => {
+      state.pending -= 1;
+      if (state.pending === 0) {
+        queueMicrotask(() => {
+          if (state.pending === 0) {
+            const ws = state.waiters.splice(0);
+            for (const w of ws) w();
+          }
+        });
+      }
+    };
+    p.then(settle, settle);
+    return p;
+  };
+  window.__gfEffects = state;
+}
+
+function waitForEffectsAndDone(timeoutMs) {
+  return new Promise((resolve) => {
+    const isDone = () => document.querySelector("#done")?.textContent === "done";
+    const state = window.__gfEffects;
+    if (isDone() && (!state || state.pending === 0)) {
+      resolve(true);
+      return;
+    }
+    if (state && state.started === 0) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (observer) observer.disconnect();
+      resolve(ok);
+    };
+    const check = () => {
+      if (isDone() && (!state || state.pending === 0)) {
+        finish(true);
+      } else if (state && state.pending === 0) {
+        queueMicrotask(() => {
+          if (!state || state.pending === 0) finish(isDone());
+        });
+      }
+    };
+    const doneEl = document.querySelector("#done");
+    const observer = doneEl ? new MutationObserver(check) : null;
+    if (observer && doneEl) {
+      observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
+    }
+    if (state) state.waiters.push(check);
+    const timer = setTimeout(() => finish(isDone()), timeoutMs);
+    check();
+  });
+}
+
+// Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
+// keep the adapter process warm across `--warm` trials, but launch and close a
+// fresh Chromium instance per trial so no adapter skips browser launch cost.
 async function runCollieActionabilityTrial(spec, started) {
   const executablePath = findChromiumExecutable();
   const pgAddr = spec.proving_ground_addr;
@@ -87,6 +157,7 @@ async function runCollieActionabilityTrial(spec, started) {
         throw new Error(`Proving ground /tasks missing ${entry.task}`);
       }
       await page.goto(url, { waitUntil: "load", timeout: spec.timeout_ms || 30000 });
+      await page.evaluate(installEffectsTracker);
       items.push({ url, status: 200, bytes: 0 });
 
       let attempted = 0;
@@ -111,7 +182,9 @@ async function runCollieActionabilityTrial(spec, started) {
         }
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      if (toolSucceeded) {
+        await page.evaluate(waitForEffectsAndDone, COLLIE_DONE_WAIT_TIMEOUT_MS);
+      }
 
       const oracleRes = await fetch(`http://${pgAddr}/oracle`, {
         method: "POST",

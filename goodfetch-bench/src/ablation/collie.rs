@@ -194,11 +194,21 @@ impl CollieRow {
         }
     }
 
-    /// Static readiness status (`Active` for every row now that `action.force` has landed).
+    /// Static readiness status on the `/plain` & `/ads` page-load workload.
+    ///
+    /// `CollieRow::Guard` flips `action.force` (`true -> false`), which is only
+    /// read by locator actions (`goodfetch-page`), not `page.goto` / `page.formats`.
+    /// Rather than timing a no-op toggle on `/plain` and `/ads`, `+guard` is
+    /// explicitly marked `MeasuredSeparately` via `#2440`'s `collie` scenario.
     #[must_use]
-    pub const fn status(self) -> AblationRowStatus {
-        let _ = self;
-        AblationRowStatus::Active
+    pub fn status(self) -> AblationRowStatus {
+        match self {
+            Self::Guard => AblationRowStatus::MeasuredSeparately {
+                scenario: "compare --scenario collie".to_owned(),
+                reason: "action.force is exercised on locator actions, not /plain or /ads page loads; Guard price is measured per action in #2440's `collie` scenario".to_owned(),
+            },
+            _ => AblationRowStatus::Active,
+        }
     }
 
     /// Human-readable description of this Collie ablation row.
@@ -215,7 +225,9 @@ impl CollieRow {
             Self::EgressProxy => {
                 "Enable raw CDP egress proxy (security.raw_cdp_egress_proxy = true)"
             }
-            Self::Guard => "Enable Collie Guard (action.force = false)",
+            Self::Guard => {
+                "Enable Collie Guard (action.force = false; measured per action via #2440 `compare --scenario collie`)"
+            }
             Self::Default => "Full Collie default configuration across all active controls",
         }
     }
@@ -364,12 +376,16 @@ pub fn locate_pinned_chrome_cache(
     }
 
     for root in &candidates {
-        let cft_dir = root.join("chrome-for-testing");
-        if let Ok(entries) = std::fs::read_dir(&cft_dir) {
-            for entry in entries.flatten() {
-                let exe = entry.path().join("files").join(rel_exe);
-                if exe.is_file() {
-                    return Ok(root.clone());
+        for cft_dir in [
+            root.join("browser").join("chrome-for-testing"),
+            root.join("chrome-for-testing"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(&cft_dir) {
+                for entry in entries.flatten() {
+                    let exe = entry.path().join("files").join(rel_exe);
+                    if exe.is_file() {
+                        return Ok(root.clone());
+                    }
                 }
             }
         }
@@ -717,6 +733,34 @@ mod tests {
         let found = locate_pinned_chrome_cache(None, None, Some(&default_home))
             .expect("must locate Chrome inside <default_home>/browsers");
         assert_eq!(found, expected_root);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test creates a temporary directory layout for ADR 0098 pinned Chrome cache discovery"
+    )]
+    fn locate_pinned_chrome_cache_resolves_adr_0098_browser_subdir() {
+        let Some(build_platform) = Platform::current().build_platform() else {
+            return;
+        };
+        let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+            return;
+        };
+        let tmp = TempDir::new().expect("tempdir");
+        let cache_root = tmp.path().join("browsers");
+        let exe_path = cache_root
+            .join("browser")
+            .join("chrome-for-testing")
+            .join("156.0.8078.4")
+            .join("files")
+            .join(rel_exe);
+        std::fs::create_dir_all(exe_path.parent().expect("exe parent")).expect("mkdirs");
+        std::fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let found = locate_pinned_chrome_cache(Some(&cache_root), None, None)
+            .expect("must locate Chrome inside <root>/browser/chrome-for-testing");
+        assert_eq!(found, cache_root);
     }
 
     #[test]

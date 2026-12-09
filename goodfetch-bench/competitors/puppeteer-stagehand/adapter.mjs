@@ -61,7 +61,77 @@ function resolverArgsForSpec(spec) {
   return args;
 }
 
-async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
+const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
+
+function installEffectsTracker() {
+  if (window.__gfEffects) return;
+  const state = { started: 0, pending: 0, waiters: [] };
+  const orig = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    state.started += 1;
+    state.pending += 1;
+    const p = orig(...args);
+    const settle = () => {
+      state.pending -= 1;
+      if (state.pending === 0) {
+        queueMicrotask(() => {
+          if (state.pending === 0) {
+            const ws = state.waiters.splice(0);
+            for (const w of ws) w();
+          }
+        });
+      }
+    };
+    p.then(settle, settle);
+    return p;
+  };
+  window.__gfEffects = state;
+}
+
+function waitForEffectsAndDone(timeoutMs) {
+  return new Promise((resolve) => {
+    const isDone = () => document.querySelector("#done")?.textContent === "done";
+    const state = window.__gfEffects;
+    if (isDone() && (!state || state.pending === 0)) {
+      resolve(true);
+      return;
+    }
+    if (state && state.started === 0) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (observer) observer.disconnect();
+      resolve(ok);
+    };
+    const check = () => {
+      if (isDone() && (!state || state.pending === 0)) {
+        finish(true);
+      } else if (state && state.pending === 0) {
+        queueMicrotask(() => {
+          if (!state || state.pending === 0) finish(isDone());
+        });
+      }
+    };
+    const doneEl = document.querySelector("#done");
+    const observer = doneEl ? new MutationObserver(check) : null;
+    if (observer && doneEl) {
+      observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
+    }
+    if (state) state.waiters.push(check);
+    const timer = setTimeout(() => finish(isDone()), timeoutMs);
+    check();
+  });
+}
+
+// Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
+// keep the adapter process warm across `--warm` trials, but always launch and
+// close a fresh Chromium instance per trial (never reusing `sharedBrowserState`).
+async function runCollieActionabilityTrial(spec, started) {
   const pgAddr = spec.proving_ground_addr;
   const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
 
@@ -77,31 +147,22 @@ async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
     }
   }
 
-  let browser = sharedBrowserState?.browser ?? null;
-  let ownsBrowser = false;
-  if (!browser) {
-    const executablePath = discoverChromeBinary();
-    if (!executablePath) {
-      return {
-        ok: false,
-        error: "no Chromium binary found (set CHROME_BIN or install chrome-for-testing)",
-        pages_fetched: 0,
-        items: [],
-        browser_launched: false,
-        elapsed_ms: performance.now() - started,
-      };
-    }
-    browser = await launch({
-      executablePath,
-      headless: true,
-      args: resolverArgsForSpec(spec),
-    });
-    if (sharedBrowserState) {
-      sharedBrowserState.browser = browser;
-    } else {
-      ownsBrowser = true;
-    }
+  const executablePath = discoverChromeBinary();
+  if (!executablePath) {
+    return {
+      ok: false,
+      error: "no Chromium binary found (set CHROME_BIN or install chrome-for-testing)",
+      pages_fetched: 0,
+      items: [],
+      browser_launched: false,
+      elapsed_ms: performance.now() - started,
+    };
   }
+  const browser = await launch({
+    executablePath,
+    headless: true,
+    args: resolverArgsForSpec(spec),
+  });
 
   const items = [];
   const results = [];
@@ -121,6 +182,7 @@ async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
           waitUntil: "load",
           timeout: Math.max(5000, Number(spec.timeout_ms || 30000)),
         });
+        await page.evaluate(installEffectsTracker);
         items.push({ url, status: 200, bytes: 0 });
 
         let attempted = 0;
@@ -147,7 +209,9 @@ async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
           }
         }
 
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        if (toolSucceeded) {
+          await page.evaluate(waitForEffectsAndDone, COLLIE_DONE_WAIT_TIMEOUT_MS);
+        }
 
         const oracleRes = await fetch(`http://${pgAddr}/oracle`, {
           method: "POST",
@@ -175,9 +239,7 @@ async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
       await context.close();
     }
   } finally {
-    if (ownsBrowser && browser) {
-      await browser.close();
-    }
+    await browser.close();
   }
 
   const pagesRight = results.filter((r) => r.verified).length;
@@ -206,7 +268,7 @@ async function runCollieActionabilityTrial(spec, sharedBrowserState, started) {
 async function runTrial(spec, sharedBrowserState) {
   const started = performance.now();
   if (spec.scenario === "collie") {
-    return runCollieActionabilityTrial(spec, sharedBrowserState, started);
+    return runCollieActionabilityTrial(spec, started);
   }
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const seedUrl = String(spec.seed_url);

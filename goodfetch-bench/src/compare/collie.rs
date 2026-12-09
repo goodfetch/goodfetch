@@ -1,9 +1,14 @@
 //! Collie Guard-on vs Guard-off scenario row catalog, target placement, Guard
 //! per-action gap, Collie price table (Guard + Interception + egress relay from
 //! `#2319`), and Markdown report rendering (`#2440`, `#2282`).
+//!
+//! Size: one concern — the Collie Guard-on vs Guard-off scenario report
+//! builder, stratified per-axis aggregation, price table loader, and Markdown
+//! renderer kept together alongside their schema types.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +19,8 @@ pub use crate::collie_actions::{
     audit_provenance_unguarded, collie_actionability_tasks, collie_smoke_actionability_tasks,
     total_planned_actions, verify_collie_same_work,
 };
+use crate::competitor::{CompileAxis, GuaranteeAxis};
+use crate::schema::MicroError;
 use crate::trial_schema::Layer3TrialRecord;
 
 /// Canonical scenario identifier for the Collie Guard-on / Guard-off comparison.
@@ -280,6 +287,41 @@ impl PageLoadControlReadings {
     }
 }
 
+/// Loads `#2319` `/plain` Interception (`+filter_lists`) and Egress relay
+/// (`+egress_proxy`) readings from a Layer 2 Collie [`AblationReport`] JSON
+/// file supplied via `--collie-ablation <PATH>` (`#2440`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::Io`] if the file cannot be read, [`MicroError::Json`]
+/// if it is not a valid [`AblationReport`], or [`MicroError::InvalidArgument`]
+/// if the report is not a measured Collie ablation containing `/plain`
+/// `+filter_lists` or `+egress_proxy` marginal deltas.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads a user-specified Layer 2 Collie ablation JSON report synchronously at CLI/campaign startup (STYLE.md)"
+)]
+pub fn load_collie_ablation_readings(path: &Path) -> Result<PageLoadControlReadings, MicroError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| MicroError::Io {
+        context: format!("reading `--collie-ablation` report `{}`", path.display()),
+        source,
+    })?;
+    let report: AblationReport = serde_json::from_str(&raw).map_err(|source| MicroError::Json {
+        context: format!(
+            "parsing `--collie-ablation` AblationReport `{}`",
+            path.display()
+        ),
+        source,
+    })?;
+    PageLoadControlReadings::from_ablation_report(&report).ok_or_else(|| {
+        MicroError::InvalidArgument(format!(
+            "`--collie-ablation` `{}` did not contain measured Collie ablation `/plain` `+filter_lists` or `+egress_proxy` readings (product={})",
+            path.display(),
+            report.product.label()
+        ))
+    })
+}
+
 /// One row of Collie's price table (Guard, Interception, Egress relay; `#2440`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColliePriceRow {
@@ -301,29 +343,73 @@ pub struct ColliePriceRow {
     pub note: String,
 }
 
+/// Stratified per-`(compile_axis, guarantee_axis)` summary inside a
+/// [`CollieScenarioReport`] (`#2440`).
+///
+/// Pairing strictly within each `(compile_axis, guarantee_axis)` cell ensures
+/// `Peak x Default` (5 extra Collie controls active) is never pooled with
+/// `Matched` cells (`Base x Matched`, `Peak x Matched`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CollieCellReport {
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Summary for every row executed in this `(compile_axis, guarantee_axis)` cell.
+    pub rows: Vec<CollieRowSummary>,
+    /// Gap between Collie's Guard-on and Guard-off rows per action in this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_gap: Option<CollieGuardGap>,
+    /// Target reading for Collie Guard-on in this cell (against Playwright default; non-blocking).
+    pub guard_on_target: CollieTargetReading,
+    /// Target reading for Collie Guard-off in this cell (against the fastest
+    /// Guard-off contender in this cell; non-blocking).
+    pub guard_off_target: CollieTargetReading,
+}
+
 /// Complete Collie scenario section attached to [`super::CompetitiveReport`]
 /// whenever active `"collie"` trials are present (`#2440`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CollieScenarioReport {
-    /// Summary for every row in the Collie scenario (`collie`, `collie-guard-off`,
-    /// `playwright`, `playwright-guard-off`, and any additional arms).
-    pub rows: Vec<CollieRowSummary>,
-    /// Gap between Collie's Guard-on and Guard-off rows per action (the Guard's price).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard_gap: Option<CollieGuardGap>,
-    /// Collie's price table: Guard (`#2440`), Interception (`#2319`), Egress relay (`#2319`).
+    /// Compile axis of the primary cell supplying the headline price table.
+    pub primary_compile_axis: CompileAxis,
+    /// Guarantee axis of the primary cell supplying the headline price table.
+    pub primary_guarantee_axis: GuaranteeAxis,
+    /// Stratified per-`(compile_axis, guarantee_axis)` cell reports, ordered
+    /// deterministically by `(compile_axis, guarantee_axis)`.
+    pub cells: Vec<CollieCellReport>,
+    /// Collie's price table: Guard (`#2440`, from the primary cell),
+    /// Interception (`#2319`), and Egress relay (`#2319`).
     pub price_table: Vec<ColliePriceRow>,
-    /// Target reading for Collie Guard-on (against Playwright default; non-blocking).
-    pub guard_on_target: CollieTargetReading,
-    /// Target reading for Collie Guard-off (against the fastest tool whose click
-    /// does not check; non-blocking).
-    pub guard_off_target: CollieTargetReading,
     /// Explicit invariant: neither Collie target blocks (`#2440` AC 4).
     pub neither_target_blocks: bool,
 }
 
-/// Builds a [`CollieScenarioReport`] from active Layer 3 trials whose `family`
-/// is `"collie"` (and optional `#2319` page-load control readings).
+impl CollieScenarioReport {
+    /// Looks up the stratified cell report for `(compile_axis, guarantee_axis)`.
+    #[must_use]
+    pub fn cell(
+        &self,
+        compile_axis: CompileAxis,
+        guarantee_axis: GuaranteeAxis,
+    ) -> Option<&CollieCellReport> {
+        self.cells
+            .iter()
+            .find(|c| c.compile_axis == compile_axis && c.guarantee_axis == guarantee_axis)
+    }
+
+    /// Returns the primary cell used for the headline Collie price table
+    /// (preferring `Peak x Matched`, then `Base x Matched`, then any `Matched`
+    /// cell, then `Peak x Default`).
+    #[must_use]
+    pub fn primary_cell(&self) -> Option<&CollieCellReport> {
+        self.cell(self.primary_compile_axis, self.primary_guarantee_axis)
+    }
+}
+
+/// Builds a stratified [`CollieScenarioReport`] from active Layer 3 trials
+/// whose `family` is `"collie"` (and optional `#2319` page-load control
+/// readings), grouping strictly by `(compile_axis, guarantee_axis)`.
 ///
 /// Returns `None` if no active `"collie"` trials exist in `records`.
 #[must_use]
@@ -331,16 +417,56 @@ pub fn build_collie_scenario_report(
     records: &[Layer3TrialRecord],
     page_load_readings: Option<&PageLoadControlReadings>,
 ) -> Option<CollieScenarioReport> {
-    let collie_records: Vec<&Layer3TrialRecord> = records
+    let mut by_cell: BTreeMap<(CompileAxis, GuaranteeAxis), Vec<&Layer3TrialRecord>> =
+        BTreeMap::new();
+    for rec in records
         .iter()
         .filter(|r| r.is_active() && r.family == COLLIE_SCENARIO_NAME)
-        .collect();
-    if collie_records.is_empty() {
+    {
+        by_cell
+            .entry((rec.key.compile_axis, rec.key.guarantee_axis))
+            .or_default()
+            .push(rec);
+    }
+    if by_cell.is_empty() {
         return None;
     }
 
+    let cells: Vec<CollieCellReport> = by_cell
+        .into_iter()
+        .map(|((compile_axis, guarantee_axis), cell_records)| {
+            build_collie_cell_report(compile_axis, guarantee_axis, &cell_records)
+        })
+        .collect();
+
+    let primary = select_primary_cell(&cells)?;
+    let primary_label = format!(
+        "{} x {}",
+        primary.compile_axis.label(),
+        primary.guarantee_axis.label()
+    );
+    let price_table = build_price_table(
+        primary.guard_gap.as_ref(),
+        &primary_label,
+        page_load_readings,
+    );
+
+    Some(CollieScenarioReport {
+        primary_compile_axis: primary.compile_axis,
+        primary_guarantee_axis: primary.guarantee_axis,
+        cells,
+        price_table,
+        neither_target_blocks: true,
+    })
+}
+
+fn build_collie_cell_report(
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    cell_records: &[&Layer3TrialRecord],
+) -> CollieCellReport {
     let mut by_arm: BTreeMap<String, Vec<&Layer3TrialRecord>> = BTreeMap::new();
-    for rec in collie_records {
+    for &rec in cell_records {
         by_arm.entry(rec.key.arm.clone()).or_default().push(rec);
     }
 
@@ -355,18 +481,35 @@ pub fn build_collie_scenario_report(
     rows.sort_by_key(|r| arm_display_rank(&r.arm));
 
     let guard_gap = compute_guard_gap(&rows);
-    let price_table = build_price_table(guard_gap.as_ref(), page_load_readings);
     let guard_on_target = build_guard_on_target(&rows);
     let guard_off_target = build_guard_off_target(&rows);
 
-    Some(CollieScenarioReport {
+    CollieCellReport {
+        compile_axis,
+        guarantee_axis,
         rows,
         guard_gap,
-        price_table,
         guard_on_target,
         guard_off_target,
-        neither_target_blocks: true,
-    })
+    }
+}
+
+fn select_primary_cell(cells: &[CollieCellReport]) -> Option<&CollieCellReport> {
+    let preferred = [
+        (CompileAxis::Peak, GuaranteeAxis::Matched),
+        (CompileAxis::Base, GuaranteeAxis::Matched),
+        (CompileAxis::Peak, GuaranteeAxis::Default),
+        (CompileAxis::Base, GuaranteeAxis::Default),
+    ];
+    for (compile, guarantee) in preferred {
+        if let Some(cell) = cells
+            .iter()
+            .find(|c| c.compile_axis == compile && c.guarantee_axis == guarantee)
+        {
+            return Some(cell);
+        }
+    }
+    cells.first()
 }
 
 fn arm_display_rank(arm: &str) -> (u8, String) {
@@ -515,7 +658,7 @@ fn classify_placement(
     }
     let Some(pw) = playwright_verified else {
         return CollieRowPlacement::NotPlaced {
-            reason: "Playwright default row did not run in this campaign".to_owned(),
+            reason: "Playwright default row did not run in this axis cell".to_owned(),
         };
     };
     if pw.is_empty() {
@@ -586,12 +729,15 @@ fn compute_guard_gap(rows: &[CollieRowSummary]) -> Option<CollieGuardGap> {
 
 fn build_price_table(
     guard_gap: Option<&CollieGuardGap>,
+    primary_cell_label: &str,
     page_load: Option<&PageLoadControlReadings>,
 ) -> Vec<ColliePriceRow> {
+    let guard_source =
+        format!("#2440 Collie scenario ({primary_cell_label}, Guard-on minus Guard-off)");
     let guard_row = match guard_gap {
         Some(gap) => ColliePriceRow {
             control: "Guard".to_owned(),
-            source: "#2440 Collie scenario (Guard-on minus Guard-off)".to_owned(),
+            source: guard_source,
             unit: "ms/action".to_owned(),
             delta_wall_ms: Some(gap.delta_wall_ms_per_action),
             delta_cpu_ms: Some(gap.delta_cpu_ms_per_action),
@@ -601,7 +747,7 @@ fn build_price_table(
         },
         None => ColliePriceRow {
             control: "Guard".to_owned(),
-            source: "#2440 Collie scenario (Guard-on minus Guard-off)".to_owned(),
+            source: guard_source,
             unit: "ms/action".to_owned(),
             delta_wall_ms: None,
             delta_cpu_ms: None,
@@ -727,86 +873,19 @@ fn build_guard_off_target(rows: &[CollieRowSummary]) -> CollieTargetReading {
 }
 
 impl CollieScenarioReport {
-    /// Renders the Collie scenario section in Markdown: both Collie rows,
-    /// Playwright Guard-on/Guard-off rows, per-action Guard gap, actionability
-    /// probe counts, Collie's price table (Guard + Interception + Egress relay),
-    /// and explicit non-blocking target attribution (`#2440`).
+    /// Renders the Collie scenario section in Markdown stratified by
+    /// `(compile_axis, guarantee_axis)`: per-cell rows, Guard gap, and
+    /// non-blocking targets, plus Collie's headline price table (`#2440`).
     #[must_use]
     pub fn format_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("## Collie Scenario (Guard on vs Guard off)\n\n");
-        out.push_str("| Row | Guard | Force | Wall ms/action | CPU ms/action | Actionability right | Provenance unguarded | Same-work | Placed against |\n");
-        out.push_str("|---|---|---|---:|---:|---:|---:|---|---|\n");
-        for row in &self.rows {
-            let wall = row
-                .wall_ms_per_action
-                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"));
-            let cpu = row
-                .cpu_ms_per_action
-                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"));
-            let prov = row
-                .provenance_unguarded_actions
-                .map_or_else(|| "-".to_owned(), |v| v.to_string());
-            let placed = match &row.placement {
-                CollieRowPlacement::GuardOn => "collie (Guard on)".to_owned(),
-                CollieRowPlacement::GuardOff { missed_pages } => {
-                    if missed_pages.is_empty() {
-                        "collie-guard-off (Guard off)".to_owned()
-                    } else {
-                        format!("collie-guard-off (missed {})", missed_pages.join(", "))
-                    }
-                }
-                CollieRowPlacement::NotPlaced { reason } => format!("unplaced ({reason})"),
-            };
-            let _ = writeln!(
-                out,
-                "| `{}` | {} | {} | {} | {} | {}/{} | {} | {} | {} |",
-                row.arm,
-                row.guard_mode.label(),
-                row.force_every_action,
-                wall,
-                cpu,
-                row.actionability_pages_right,
-                row.actionability_pages_ran,
-                prov,
-                if row.same_work_ok { "pass" } else { "fail" },
-                placed,
-            );
+
+        for cell in &self.cells {
+            write_cell_markdown(&mut out, cell);
         }
 
-        out.push_str("\n### Guard Price (Collie Guard-on minus Guard-off per action)\n\n");
-        if let Some(gap) = &self.guard_gap {
-            let pct = gap
-                .overhead_percent
-                .map_or_else(|| "n/a".to_owned(), |p| format!("{p:+.1}%"));
-            let _ = writeln!(
-                out,
-                "- Wall gap per action: `{:+.3} ms/action` (`{:.3} ms` Guard on vs `{:.3} ms` Guard off, `{}`)",
-                gap.delta_wall_ms_per_action,
-                gap.guard_on_wall_ms_per_action,
-                gap.guard_off_wall_ms_per_action,
-                pct,
-            );
-            let _ = writeln!(
-                out,
-                "- CPU gap per action: `{:+.3} ms/action` (`{:.3} ms` Guard on vs `{:.3} ms` Guard off)",
-                gap.delta_cpu_ms_per_action,
-                gap.guard_on_cpu_ms_per_action,
-                gap.guard_off_cpu_ms_per_action,
-            );
-            if let Some(cdp_delta) = gap.delta_cdp_commands_per_action {
-                let _ = writeln!(
-                    out,
-                    "- CDP command gap per action: `{cdp_delta:+.2} cmds/action`"
-                );
-            }
-        } else {
-            out.push_str(
-                "- Guard gap not computed (requires both `collie` and `collie-guard-off` rows).\n",
-            );
-        }
-
-        out.push_str("\n### Collie Price Table\n\n");
+        out.push_str("### Collie Price Table\n\n");
         out.push_str("| Control | Source | Unit | Δwall | ΔCPU | Status | Notes |\n");
         out.push_str("|---|---|---|---:|---:|---|---|\n");
         for price in &self.price_table {
@@ -823,15 +902,100 @@ impl CollieScenarioReport {
             );
         }
 
-        out.push_str("\n### Targets (Neither Blocks)\n\n");
-        write_target_line(&mut out, &self.guard_on_target);
-        write_target_line(&mut out, &self.guard_off_target);
         out.push_str(
-            "- Policy: **neither target blocks** (`blocks = false` for both rows); the owner closes both on reading the write-up, and a miss does not by itself reopen ADR 0019.\n",
+            "\n- Policy: **neither target blocks** (`blocks = false` for both rows); the owner closes both on reading the write-up, and a miss does not by itself reopen ADR 0019.\n",
         );
 
         out
     }
+}
+
+fn write_cell_markdown(out: &mut String, cell: &CollieCellReport) {
+    let _ = writeln!(
+        out,
+        "### Cell: {} x {}\n",
+        cell.compile_axis.label(),
+        cell.guarantee_axis.label(),
+    );
+    out.push_str("| Row | Guard | Force | Wall ms/action | CPU ms/action | CDP cmds/action | Actionability right | Provenance unguarded | Same-work | Placed against |\n");
+    out.push_str("|---|---|---|---:|---:|---:|---:|---:|---|---|\n");
+    for row in &cell.rows {
+        let wall = row
+            .wall_ms_per_action
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"));
+        let cpu = row
+            .cpu_ms_per_action
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"));
+        let cdp = row
+            .cdp_commands_per_action
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"));
+        let prov = row
+            .provenance_unguarded_actions
+            .map_or_else(|| "-".to_owned(), |v| v.to_string());
+        let placed = match &row.placement {
+            CollieRowPlacement::GuardOn => "collie (Guard on)".to_owned(),
+            CollieRowPlacement::GuardOff { missed_pages } => {
+                if missed_pages.is_empty() {
+                    "collie-guard-off (Guard off)".to_owned()
+                } else {
+                    format!("collie-guard-off (missed {})", missed_pages.join(", "))
+                }
+            }
+            CollieRowPlacement::NotPlaced { reason } => format!("unplaced ({reason})"),
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} | {} | {}/{} | {} | {} | {} |",
+            row.arm,
+            row.guard_mode.label(),
+            row.force_every_action,
+            wall,
+            cpu,
+            cdp,
+            row.actionability_pages_right,
+            row.actionability_pages_ran,
+            prov,
+            if row.same_work_ok { "pass" } else { "fail" },
+            placed,
+        );
+    }
+
+    out.push_str("\n#### Guard Price (Collie Guard-on minus Guard-off per action)\n\n");
+    if let Some(gap) = &cell.guard_gap {
+        let pct = gap
+            .overhead_percent
+            .map_or_else(|| "n/a".to_owned(), |p| format!("{p:+.1}%"));
+        let _ = writeln!(
+            out,
+            "- Wall gap per action: `{:+.3} ms/action` (`{:.3} ms` Guard on vs `{:.3} ms` Guard off, `{}`)",
+            gap.delta_wall_ms_per_action,
+            gap.guard_on_wall_ms_per_action,
+            gap.guard_off_wall_ms_per_action,
+            pct,
+        );
+        let _ = writeln!(
+            out,
+            "- CPU gap per action: `{:+.3} ms/action` (`{:.3} ms` Guard on vs `{:.3} ms` Guard off)",
+            gap.delta_cpu_ms_per_action,
+            gap.guard_on_cpu_ms_per_action,
+            gap.guard_off_cpu_ms_per_action,
+        );
+        if let Some(cdp_delta) = gap.delta_cdp_commands_per_action {
+            let _ = writeln!(
+                out,
+                "- CDP command gap per action: `{cdp_delta:+.2} cmds/action`"
+            );
+        }
+    } else {
+        out.push_str(
+            "- Guard gap not computed (requires both `collie` and `collie-guard-off` rows).\n",
+        );
+    }
+
+    out.push_str("\n#### Targets (Neither Blocks)\n\n");
+    write_target_line(out, &cell.guard_on_target);
+    write_target_line(out, &cell.guard_off_target);
+    out.push('\n');
 }
 
 fn write_target_line(out: &mut String, target: &CollieTargetReading) {

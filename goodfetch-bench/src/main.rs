@@ -36,7 +36,9 @@ use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
-use goodfetch_bench::first_party::{run_collie_competitor_cli, run_foxhound_competitor_cli};
+use goodfetch_bench::first_party::{
+    resolve_foxhound_browsers_path, run_collie_competitor_cli, run_foxhound_competitor_cli,
+};
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
@@ -502,6 +504,10 @@ struct CompareArgs {
     /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
     #[arg(long)]
     redo: Option<PathBuf>,
+    /// Optional Layer 2 Collie ablation JSON report (`#2319`) populating
+    /// Interception and Egress relay rows in the Collie price table (`#2440`).
+    #[arg(long)]
+    collie_ablation: Option<PathBuf>,
     /// Optional competitor registry directory override.
     #[arg(long)]
     registry: Option<PathBuf>,
@@ -784,6 +790,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         seed: args.seed,
         trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
         redo_ledger: args.redo,
+        collie_ablation: args.collie_ablation,
         registry_dir: args.registry,
         workspace_root: None,
         proving_ground_bin: args.proving_ground_bin,
@@ -891,13 +898,27 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         (false, true) => ValgrindPolicy::Skip,
         (false, false) => ValgrindPolicy::Auto,
     };
-    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
     let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let default_goodfetch_home = resolve_default_goodfetch_home();
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let mut fallbacks = Vec::new();
+            for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
+                if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                    fallbacks.push(PathBuf::from(dir).join("goodfetch"));
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                let home = PathBuf::from(home);
+                fallbacks.push(home.join(".cache").join("goodfetch"));
+                fallbacks.push(home.join(".local").join("share").join("goodfetch"));
+            }
+            resolve_foxhound_browsers_path(None, goodfetch_home.as_deref(), &fallbacks).ok()
+        });
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = AblationRequest {
         product: args.product,

@@ -42,10 +42,85 @@ use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
 
 const COLLIE_ACTIONS_RUN_ID: &str = "collie-actions";
+const COLLIE_DONE_WAIT_TIMEOUT_MS: u64 = 2_000;
+
+/// Installs a passive in-page `window.fetch` counter so after locator actions
+/// complete, [`WAIT_FOR_EFFECTS_DONE_JS`] waits until every triggered `/effects`
+/// POST has settled and `#done` reports `'done'` (or returns immediately in 0ms
+/// when a Guard-off action triggered zero `/effects` fetches, avoiding fixed
+/// sleep overhead and Guard-off timeout inflation).
+const INSTALL_EFFECTS_TRACKER_JS: &str = r"() => {
+  if (window.__gfEffects) return;
+  const state = { started: 0, pending: 0, waiters: [] };
+  const orig = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    state.started += 1;
+    state.pending += 1;
+    const p = orig(...args);
+    const settle = () => {
+      state.pending -= 1;
+      if (state.pending === 0) {
+        queueMicrotask(() => {
+          if (state.pending === 0) {
+            const ws = state.waiters.splice(0);
+            for (const w of ws) w();
+          }
+        });
+      }
+    };
+    p.then(settle, settle);
+    return p;
+  };
+  window.__gfEffects = state;
+}";
+
+/// Bounded readiness wait for `#done` (`document.querySelector('#done')?.textContent === 'done'`)
+/// and any in-flight `/effects` POSTs triggered by the page's handlers.
+const WAIT_FOR_EFFECTS_DONE_JS: &str = r"(timeoutMs) => new Promise((resolve) => {
+  const isDone = () => document.querySelector('#done')?.textContent === 'done';
+  const state = window.__gfEffects;
+  if (isDone() && (!state || state.pending === 0)) {
+    resolve(true);
+    return;
+  }
+  if (state && state.started === 0) {
+    resolve(false);
+    return;
+  }
+  let settled = false;
+  const finish = (ok) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (observer) observer.disconnect();
+    resolve(ok);
+  };
+  const check = () => {
+    if (isDone() && (!state || state.pending === 0)) {
+      finish(true);
+    } else if (state && state.pending === 0) {
+      queueMicrotask(() => {
+        if (!state || state.pending === 0) finish(isDone());
+      });
+    }
+  };
+  const doneEl = document.querySelector('#done');
+  const observer = doneEl ? new MutationObserver(check) : null;
+  if (observer && doneEl) {
+    observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
+  }
+  if (state) state.waiters.push(check);
+  const timer = setTimeout(() => finish(isDone()), timeoutMs);
+  check();
+})";
 
 /// Executes a `"collie"` scenario trial over raw JSON-RPC against the local
 /// Proving ground and pinned Chrome for Testing, auditing Provenance for
 /// `unguarded: true` marks on every Guard-off action.
+///
+/// Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
+/// keep the adapter process warm across `--warm` trials, but launch and close a
+/// fresh browser instance per trial.
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Collie actionability trial keeps task discovery, engine launch, JSON-RPC loop, oracle check, and Provenance audit cohesive"
@@ -424,6 +499,21 @@ where
     *next_id += 1;
     check_rpc_ok(&navigated, "page.goto", label)?;
 
+    let installed = rpc_call(
+        lines,
+        writer,
+        *next_id,
+        "page.evaluate",
+        &json!({
+            "page_id": page_id,
+            "function": INSTALL_EFFECTS_TRACKER_JS,
+        }),
+        label,
+    )
+    .await?;
+    *next_id += 1;
+    check_rpc_ok(&installed, "page.evaluate", label)?;
+
     let mut actions_attempted = 0_u64;
     let mut actions_succeeded = 0_u64;
     let mut tool_succeeded = true;
@@ -440,9 +530,26 @@ where
         actions_succeeded = actions_succeeded.saturating_add(1);
     }
 
-    // Allow any in-flight browser `fetch('/effects')` POST triggered by the
-    // last click/submit handler to reach the Proving ground before judging.
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Wait for `#done` and any in-flight `/effects` POSTs with a bounded timeout
+    // when all actions succeeded, avoiding both fixed 40ms sleep overhead and
+    // `actionability/26` `false_success` under the egress proxy.
+    if tool_succeeded {
+        let waited = rpc_call(
+            lines,
+            writer,
+            *next_id,
+            "page.evaluate",
+            &json!({
+                "page_id": page_id,
+                "function": WAIT_FOR_EFFECTS_DONE_JS,
+                "arg": COLLIE_DONE_WAIT_TIMEOUT_MS,
+            }),
+            label,
+        )
+        .await?;
+        *next_id += 1;
+        check_rpc_ok(&waited, "page.evaluate", label)?;
+    }
 
     let submission = OracleSubmission {
         task: task_plan.task.clone(),

@@ -190,6 +190,9 @@ pub struct CompareRequest {
     pub trial_timeout: Duration,
     /// Optional existing NDJSON ledger for non-destructive interleaved `--redo`.
     pub redo_ledger: Option<PathBuf>,
+    /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
+    /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
+    pub collie_ablation: Option<PathBuf>,
     /// Optional registry directory override.
     pub registry_dir: Option<PathBuf>,
     /// Optional workspace root override.
@@ -285,6 +288,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     backend: &dyn HostBackend,
     lock_already_held: bool,
 ) -> Result<CompetitiveReport, MicroError> {
+    let collie_page_load_readings = req
+        .collie_ablation
+        .as_deref()
+        .map(collie::load_collie_ablation_readings)
+        .transpose()?;
+
     let workspace_root = req
         .workspace_root
         .clone()
@@ -552,7 +561,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         &PairedStatsConfig::confirmatory(collie::COLLIE_GUARD_OFF_ARM),
     ));
     let targets_summary = compute_targets_summary(&views, req.pages.max(1));
-    let collie_scenario = collie::build_collie_scenario_report(&final_records, None);
+    let collie_scenario =
+        collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
@@ -978,6 +988,7 @@ mod tests {
             reproduction_command: "goodfetch-bench compare".to_owned(),
             ndjson_out: None,
             redo_ledger: None,
+            collie_ablation: None,
             json_out: None,
         }
     }

@@ -102,6 +102,15 @@ pub enum AblationRowStatus {
         /// Actionable explanation of the missing prerequisite.
         reason: String,
     },
+    /// Control is implemented and disabled in `Row0`, but is not exercised by
+    /// this page-load workload and is measured in a dedicated scenario (for
+    /// example Collie `+guard` via `#2440`'s `collie` actionability scenario).
+    MeasuredSeparately {
+        /// Scenario/command that measures this control (e.g. `compare --scenario collie`).
+        scenario: String,
+        /// Explanation of why page-load ablation does not time this row.
+        reason: String,
+    },
 }
 
 /// One setting key difference between an ablation row and the minimal core.
@@ -375,6 +384,9 @@ impl AblationReport {
                 AblationRowStatus::Active => "active".to_owned(),
                 AblationRowStatus::Pending { ticket, .. } => format!("Pending({ticket})"),
                 AblationRowStatus::Unavailable { .. } => "unavailable".to_owned(),
+                AblationRowStatus::MeasuredSeparately { scenario, .. } => {
+                    format!("measured via `{scenario}`")
+                }
             };
             if let Some(d) = &row.marginal {
                 let ir = d
@@ -1654,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn collie_ablation_row0_disables_all_five_active_controls_and_marks_guard_pending() {
+    fn collie_ablation_row0_disables_all_six_controls_and_delegates_guard_to_collie_scenario() {
         assert_eq!(CollieRow::single_toggles().len(), 6);
         assert_eq!(CollieRow::all().len(), 8);
 
@@ -1695,6 +1707,11 @@ mod tests {
 
         assert!(matches!(
             CollieRow::Guard.status(),
+            AblationRowStatus::MeasuredSeparately { ref scenario, .. }
+                if scenario == "compare --scenario collie"
+        ));
+        assert!(matches!(
+            CollieRow::FilterLists.status(),
             AblationRowStatus::Active
         ));
 

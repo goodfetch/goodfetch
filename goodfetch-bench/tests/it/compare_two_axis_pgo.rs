@@ -13,7 +13,7 @@ use goodfetch_bench::compare::collie::{
     CollieActionSummary, CollieGuardMode, CollieRowPlacement, PLAYWRIGHT_GUARD_OFF_ARM,
     PLAYWRIGHT_GUARD_ON_ARM, PageLoadControlReadings, audit_provenance_unguarded,
     build_collie_scenario_report, collie_actionability_tasks, collie_scenario_rows,
-    verify_collie_same_work,
+    load_collie_ablation_readings, verify_collie_same_work,
 };
 use goodfetch_bench::compare::{compute_marginal_callgrind, selected_axis_pairs};
 use goodfetch_bench::competitor::{
@@ -505,7 +505,9 @@ fn provenance_unguarded_audit_and_same_work_check_enforce_guard_off_marks() {
     clippy::too_many_arguments,
     reason = "synthetic trial helper constructs explicit per-arm measurements for report assertions"
 )]
-fn synthetic_collie_trial(
+fn synthetic_collie_trial_with_axes(
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
     arm: &str,
     product: &str,
     guard_mode: CollieGuardMode,
@@ -550,13 +552,17 @@ fn synthetic_collie_trial(
             commit: "deadbeef".to_owned(),
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
-            compile_axis: CompileAxis::Base,
-            guarantee_axis: GuaranteeAxis::Matched,
+            compile_axis,
+            guarantee_axis,
             concurrency: 1,
             block,
             task: "primary".to_owned(),
             arm: arm.to_owned(),
-            attempt_id: format!("{arm}-b{block}"),
+            attempt_id: format!(
+                "{arm}-{}-{}-b{block}",
+                compile_axis.label(),
+                guarantee_axis.label()
+            ),
         },
         family: COLLIE_SCENARIO_NAME.to_owned(),
         product: product.to_owned(),
@@ -604,6 +610,38 @@ fn synthetic_collie_trial(
             cdp_commands,
         }),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthetic trial helper constructs explicit per-arm measurements for report assertions"
+)]
+fn synthetic_collie_trial(
+    arm: &str,
+    product: &str,
+    guard_mode: CollieGuardMode,
+    block: u32,
+    wall_ms: f64,
+    cpu_seconds: f64,
+    verified_tasks: &[&str],
+    missed_tasks: &[&str],
+    provenance_unguarded: Option<u64>,
+    cdp_commands: Option<u64>,
+) -> Layer3TrialRecord {
+    synthetic_collie_trial_with_axes(
+        CompileAxis::Base,
+        GuaranteeAxis::Matched,
+        arm,
+        product,
+        guard_mode,
+        block,
+        wall_ms,
+        cpu_seconds,
+        verified_tasks,
+        missed_tasks,
+        provenance_unguarded,
+        cdp_commands,
+    )
 }
 
 fn synthetic_five_arm_records() -> Vec<Layer3TrialRecord> {
@@ -695,15 +733,19 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
 
     let report = build_collie_scenario_report(&records, Some(&page_load))
         .expect("collie scenario report must be built");
-    assert_eq!(report.rows.len(), 5);
+    assert_eq!(report.cells.len(), 1);
+    assert_eq!(report.primary_compile_axis, CompileAxis::Base);
+    assert_eq!(report.primary_guarantee_axis, GuaranteeAxis::Matched);
+    let cell = report.primary_cell().expect("primary cell present");
+    assert_eq!(cell.rows.len(), 5);
     assert!(report.neither_target_blocks);
 
-    let gap = report.guard_gap.as_ref().expect("guard gap computed");
+    let gap = cell.guard_gap.as_ref().expect("guard gap computed");
     assert!((gap.delta_wall_ms_per_action - 6.0).abs() < 1e-6);
     assert!((gap.delta_cpu_ms_per_action - 2.0).abs() < 1e-6);
     assert!((gap.delta_cdp_commands_per_action.expect("cdp") - 3.0).abs() < 1e-6);
 
-    let pw_off = report
+    let pw_off = cell
         .rows
         .iter()
         .find(|r| r.arm == PLAYWRIGHT_GUARD_OFF_ARM)
@@ -716,21 +758,21 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
             if missed_pages == &vec!["actionability/2".to_owned(), "actionability/8".to_owned()]
     ));
 
-    assert_eq!(report.guard_on_target.collie_row, COLLIE_GUARD_ON_ARM);
+    assert_eq!(cell.guard_on_target.collie_row, COLLIE_GUARD_ON_ARM);
     assert_eq!(
-        report.guard_on_target.target_tool.as_deref(),
+        cell.guard_on_target.target_tool.as_deref(),
         Some(PLAYWRIGHT_GUARD_ON_ARM)
     );
-    assert!(!report.guard_on_target.blocks);
-    assert!((report.guard_on_target.gap_ms_per_action.expect("gap") - (-2.0)).abs() < 1e-6);
+    assert!(!cell.guard_on_target.blocks);
+    assert!((cell.guard_on_target.gap_ms_per_action.expect("gap") - (-2.0)).abs() < 1e-6);
 
-    assert_eq!(report.guard_off_target.collie_row, COLLIE_GUARD_OFF_ARM);
+    assert_eq!(cell.guard_off_target.collie_row, COLLIE_GUARD_OFF_ARM);
     assert_eq!(
-        report.guard_off_target.target_tool.as_deref(),
+        cell.guard_off_target.target_tool.as_deref(),
         Some("puppeteer-stagehand")
     );
-    assert!(!report.guard_off_target.blocks);
-    assert!((report.guard_off_target.gap_ms_per_action.expect("gap") - 0.5).abs() < 1e-6);
+    assert!(!cell.guard_off_target.blocks);
+    assert!((cell.guard_off_target.gap_ms_per_action.expect("gap") - 0.5).abs() < 1e-6);
 
     let controls: Vec<&str> = report
         .price_table
@@ -744,6 +786,7 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
 
     let md = report.format_markdown();
     for needle in [
+        "### Cell: base x matched",
         "`collie`",
         "`collie-guard-off`",
         "`playwright`",
@@ -761,6 +804,188 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
     ] {
         assert!(md.contains(needle), "Markdown missing `{needle}`:\n{md}");
     }
+}
+
+fn synthetic_cell_trial(
+    axes: (CompileAxis, GuaranteeAxis),
+    arm: &str,
+    product: &str,
+    mode: CollieGuardMode,
+    wall_cpu: (f64, f64),
+    prov_cdp: (Option<u64>, Option<u64>),
+) -> Layer3TrialRecord {
+    let all_five = [
+        "actionability/1",
+        "actionability/2",
+        "actionability/8",
+        "actionability/9",
+        "actionability/20",
+    ];
+    let off_ok = ["actionability/1", "actionability/9", "actionability/20"];
+    let off_miss = ["actionability/2", "actionability/8"];
+    let (verified, missed): (&[&str], &[&str]) = if mode == CollieGuardMode::GuardOn {
+        (&all_five, &[])
+    } else {
+        (&off_ok, &off_miss)
+    };
+    synthetic_collie_trial_with_axes(
+        axes.0, axes.1, arm, product, mode, 0, wall_cpu.0, wall_cpu.1, verified, missed,
+        prov_cdp.0, prov_cdp.1,
+    )
+}
+
+fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
+    let bm = (CompileAxis::Base, GuaranteeAxis::Matched);
+    let pd = (CompileAxis::Peak, GuaranteeAxis::Default);
+    let pm = (CompileAxis::Peak, GuaranteeAxis::Matched);
+    let on = CollieGuardMode::GuardOn;
+    let off = CollieGuardMode::GuardOff;
+    vec![
+        synthetic_cell_trial(
+            bm,
+            COLLIE_GUARD_ON_ARM,
+            "collie",
+            on,
+            (500.0, 0.20),
+            (Some(0), Some(300)),
+        ),
+        synthetic_cell_trial(
+            bm,
+            COLLIE_GUARD_OFF_ARM,
+            "collie",
+            off,
+            (250.0, 0.10),
+            (Some(50), Some(150)),
+        ),
+        synthetic_cell_trial(
+            bm,
+            PLAYWRIGHT_GUARD_ON_ARM,
+            "playwright",
+            on,
+            (600.0, 0.25),
+            (None, None),
+        ),
+        synthetic_cell_trial(
+            pd,
+            COLLIE_GUARD_ON_ARM,
+            "collie",
+            on,
+            (1500.0, 0.70),
+            (Some(0), Some(1000)),
+        ),
+        synthetic_cell_trial(
+            pd,
+            COLLIE_GUARD_OFF_ARM,
+            "collie",
+            off,
+            (1200.0, 0.55),
+            (Some(50), Some(850)),
+        ),
+        synthetic_cell_trial(
+            pd,
+            "puppeteer-stagehand",
+            "puppeteer-stagehand",
+            off,
+            (200.0, 0.08),
+            (None, None),
+        ),
+        synthetic_cell_trial(
+            pm,
+            COLLIE_GUARD_ON_ARM,
+            "collie",
+            on,
+            (400.0, 0.15),
+            (Some(0), Some(250)),
+        ),
+        synthetic_cell_trial(
+            pm,
+            COLLIE_GUARD_OFF_ARM,
+            "collie",
+            off,
+            (150.0, 0.05),
+            (Some(50), Some(100)),
+        ),
+        synthetic_cell_trial(
+            pm,
+            PLAYWRIGHT_GUARD_ON_ARM,
+            "playwright",
+            on,
+            (550.0, 0.22),
+            (None, None),
+        ),
+        synthetic_cell_trial(
+            pm,
+            "puppeteer-stagehand",
+            "puppeteer-stagehand",
+            off,
+            (175.0, 0.07),
+            (None, None),
+        ),
+    ]
+}
+
+#[test]
+fn collie_report_stratifies_by_axis_cell_without_pooling_default_and_matched() {
+    let records = synthetic_multi_axis_collie_records();
+    let report = build_collie_scenario_report(&records, None).expect("stratified report");
+    assert_eq!(report.cells.len(), 3);
+    // Primary cell prefers Peak x Matched over Peak x Default and Base x Matched.
+    assert_eq!(report.primary_compile_axis, CompileAxis::Peak);
+    assert_eq!(report.primary_guarantee_axis, GuaranteeAxis::Matched);
+
+    let peak_matched = report
+        .cell(CompileAxis::Peak, GuaranteeAxis::Matched)
+        .expect("Peak x Matched cell");
+    let peak_default = report
+        .cell(CompileAxis::Peak, GuaranteeAxis::Default)
+        .expect("Peak x Default cell");
+    let base_matched = report
+        .cell(CompileAxis::Base, GuaranteeAxis::Matched)
+        .expect("Base x Matched cell");
+
+    // Provenance unguarded actions MUST be per-cell (50 each), never 3x-summed to 150!
+    for cell in [base_matched, peak_default, peak_matched] {
+        let off = cell
+            .rows
+            .iter()
+            .find(|r| r.arm == COLLIE_GUARD_OFF_ARM)
+            .expect("collie-guard-off row");
+        assert_eq!(
+            off.provenance_unguarded_actions,
+            Some(50),
+            "cell {:?}x{:?} must not pool provenance counts across axes",
+            cell.compile_axis,
+            cell.guarantee_axis
+        );
+        // Every cell's Guard gap must be strictly positive (unconfounded).
+        let gap = cell.guard_gap.as_ref().expect("cell guard gap");
+        assert!(gap.delta_wall_ms_per_action > 0.0);
+        assert!(gap.delta_cpu_ms_per_action > 0.0);
+        assert!(gap.delta_cdp_commands_per_action.expect("cdp") > 0.0);
+    }
+
+    // Peak x Matched gap: (400 - 150) / 50 = +5.0 ms/action wall, (150 - 50) / 50 = +2.0 ms/action CPU,
+    // (250 - 100) / 50 = +3.0 cmds/action CDP.
+    let matched_gap = peak_matched.guard_gap.as_ref().expect("matched gap");
+    assert!((matched_gap.delta_wall_ms_per_action - 5.0).abs() < 1e-6);
+    assert!((matched_gap.delta_cpu_ms_per_action - 2.0).abs() < 1e-6);
+    assert!((matched_gap.delta_cdp_commands_per_action.expect("cdp") - 3.0).abs() < 1e-6);
+
+    // Peak x Default gap: (1500 - 1200) / 50 = +6.0 ms/action wall, (700 - 550) / 50 = +3.0 ms/action CPU.
+    let default_gap = peak_default.guard_gap.as_ref().expect("default gap");
+    assert!((default_gap.delta_wall_ms_per_action - 6.0).abs() < 1e-6);
+    assert!((default_gap.delta_cpu_ms_per_action - 3.0).abs() < 1e-6);
+    assert_eq!(peak_default.guard_on_target.target_tool, None);
+
+    // Price table Guard row draws strictly from Peak x Matched (+5.0 ms/action), never Peak x Default!
+    assert_eq!(report.price_table[0].control, "Guard");
+    assert_eq!(report.price_table[0].delta_wall_ms, Some(5.0));
+    assert!(report.price_table[0].source.contains("peak x matched"));
+
+    let md = report.format_markdown();
+    assert!(md.contains("### Cell: base x matched"));
+    assert!(md.contains("### Cell: peak x default"));
+    assert!(md.contains("### Cell: peak x matched"));
 }
 
 #[test]
@@ -812,4 +1037,47 @@ fn page_load_control_readings_extract_interception_and_egress_relay_from_collie_
     assert!((readings.interception_delta_cpu_ms.expect("cpu") - 3.0).abs() < 1e-6);
     assert_eq!(readings.egress_relay_delta_wall_ms, Some(19.8));
     assert!((readings.egress_relay_delta_cpu_ms.expect("cpu") - 5.0).abs() < 1e-6);
+
+    // Round-trip via file loader (`--collie-ablation <PATH>`).
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let valid_path = tmp.path().join("collie-ablation-wall.json");
+    std::fs::write(
+        &valid_path,
+        serde_json::to_vec_pretty(&report).expect("serialize report"),
+    )
+    .expect("write ablation json");
+    let loaded = load_collie_ablation_readings(&valid_path).expect("load valid ablation file");
+    assert_eq!(loaded, readings);
+
+    // Non-Collie ablation report fails closed with InvalidArgument.
+    let mut wrong_product = report.clone();
+    wrong_product.product = AblationProduct::Foxhound;
+    let wrong_path = tmp.path().join("foxhound-ablation.json");
+    std::fs::write(
+        &wrong_path,
+        serde_json::to_vec_pretty(&wrong_product).expect("serialize wrong product"),
+    )
+    .expect("write wrong product json");
+    assert!(load_collie_ablation_readings(&wrong_path).is_err());
+
+    // CLI `--collie-ablation` flag is accepted by `compare` and fails closed on invalid input.
+    let cli_out = crate::run_cli(&[
+        "compare",
+        "--competitor",
+        "collie",
+        "--scenario",
+        "collie",
+        "--allow-dev-slot",
+        "--collie-ablation",
+        wrong_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        !cli_out.status.success(),
+        "compare --collie-ablation must fail closed on non-Collie ablation JSON"
+    );
+    let stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        stderr.contains("collie-ablation") || stderr.contains("Collie ablation"),
+        "expected clear diagnostic on stderr, got: {stderr}"
+    );
 }

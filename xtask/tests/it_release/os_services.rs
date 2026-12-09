@@ -277,3 +277,87 @@ esac
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
 }
+
+/// `ci/os-services.sh check-units` fails when any `goodfetch-daemon-*` unit
+/// file or loaded unit remains registered with systemd's user manager, or when
+/// `systemctl --user` cannot reach the user manager.
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::clean(
+    "dbus.socket enabled\n",
+    "dbus.socket loaded active listening\n",
+    0,
+    Some(0),
+    ""
+)]
+#[case::leftover_unit_file(
+    "dbus.socket enabled\ngoodfetch-daemon-0.0-deadbeef.socket enabled\n",
+    "dbus.socket loaded active listening\n",
+    0,
+    Some(1),
+    "goodfetch-daemon-0.0-deadbeef.socket"
+)]
+#[case::leftover_loaded_unit(
+    "dbus.socket enabled\n",
+    "goodfetch-daemon-0.0-deadbeef.service loaded failed failed\n",
+    0,
+    Some(1),
+    "goodfetch-daemon-0.0-deadbeef.service"
+)]
+#[case::manager_unreachable("", "", 1, Some(1), "Failed to connect to bus")]
+fn check_units_rejects_leftover_units_and_unreachable_manager(
+    #[case] unit_files: &str,
+    #[case] units: &str,
+    #[case] systemctl_exit: i32,
+    #[case] expected_code: Option<i32>,
+    #[case] expected_stderr: &str,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = workspace.path().join("stand-in");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let unit_files_path = stand_in.join("unit-files.txt");
+    let units_path = stand_in.join("units.txt");
+    std::fs::write(&unit_files_path, unit_files).unwrap();
+    std::fs::write(&units_path, units).unwrap();
+    let systemctl = stand_in.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+if [ {systemctl_exit} -ne 0 ]; then
+  echo "Failed to connect to bus: No medium found" >&2
+  exit {systemctl_exit}
+fi
+case " $* " in
+  *" list-unit-files "*) cat "{}" ;;
+  *" list-units "*) cat "{}" ;;
+  *) echo "unexpected systemctl args: $*" >&2; exit 2 ;;
+esac
+"#,
+            unit_files_path.display(),
+            units_path.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/os-services.sh");
+
+    let output = workspace
+        .command(script)
+        .arg("check-units")
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), expected_code, "{stderr}");
+    if !expected_stderr.is_empty() {
+        assert!(
+            stderr.contains(expected_stderr),
+            "expected stderr to contain {expected_stderr:?}, got:\n{stderr}"
+        );
+    }
+}

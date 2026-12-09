@@ -12,7 +12,7 @@
 //!   zero extra detection reads across its Challenge ladder timed wait;
 //! - with `consent.handling: "off"`, HTTP `402` and a status-only paywall
 //!   redirect perform `0` `C4.detection_reads` and `0` `C4.compilations`;
-//! - with default `consent.handling: "reject"`, every navigation holds
+//! - with default `consent.handling: "answer"`, every navigation holds
 //!   `C4.detection_reads <= 2` and `C4.compilations == 0` /
 //!   `C4.script_compilations == 0`.
 #![expect(
@@ -660,15 +660,15 @@ fn run_c4_scenario(consent_handling: &str, markers_on_200: bool) -> ScenarioDelt
 /// Covers: story:5-92, story:5-93
 #[test]
 fn payment_402_paywall_redirect_and_challenge_hold_c4_counted_work_limits() {
-    // 1. Default consent handling (`reject`) with Collie-equivalent marker sets
+    // 1. Default consent handling (`answer`) with Collie-equivalent marker sets
     // (markers on 200 and 403, none on 402): every navigation holds
     // C4.detection_reads <= 2 and C4.compilations == 0.
-    let reject = run_c4_scenario("reject", true);
+    let answer = run_c4_scenario("answer", true);
     for (label, (reads, compilations, script_compilations)) in [
-        ("200 ok", reject.ok),
-        ("402 payment_required", reject.paid_402),
-        ("302->tollbit paywall_redirect", reject.paywall_redirect),
-        ("403 challenge_unsolved", reject.challenge),
+        ("200 ok", answer.ok),
+        ("402 payment_required", answer.paid_402),
+        ("302->tollbit paywall_redirect", answer.paywall_redirect),
+        ("403 challenge_unsolved", answer.challenge),
     ] {
         assert!(
             reads <= 2,

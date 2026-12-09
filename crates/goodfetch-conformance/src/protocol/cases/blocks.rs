@@ -9,6 +9,10 @@
 //! block-detection corpus is met by a Session in the engine, as the
 //! in-process corpus cases classify it, and the access-policy pages open no
 //! second Session. `page.request` judges no Block cause.
+//!
+//! Size: one concern — the page suite's Block cause, Challenge ladder, and
+//! payment-required conformance cases and their shared assertion helpers
+//! (ADRs 0045, 0088, 0092, 0098 and 0118; tickets #711 and #712).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -897,7 +901,7 @@ fn check_paywall_redirect(
         PAGE_ROUTE.name,
         &json!({
             "page_id": page.page_id,
-            "url": routes::glob(&format!("http://{PAYWALL_REDIRECT_HOST}:*/*")),
+            "url": routes::glob(&format!("http://{PAYWALL_REDIRECT_HOST}:*/**")),
         }),
     )?;
     let redirected = routes::goto(&mut routes, connection, page, redirect_start)?;

@@ -827,6 +827,10 @@ fn the_authoritys_leaf_for_a_host_outside_its_domains_is_rejected_by_a_verifier(
     roots
         .add(CertificateDer::from(authority_certificate(&authority)))
         .unwrap();
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let verifier = WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         Arc::new(rustls::crypto::ring::default_provider()),

@@ -228,6 +228,10 @@ fn assert_program_token_listener_and_query_boundaries(
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der.clone()).unwrap();
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let tls_config = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

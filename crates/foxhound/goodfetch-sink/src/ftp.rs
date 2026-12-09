@@ -185,6 +185,10 @@ impl FtpDestination {
 
     fn connect(&self) -> Result<FtpConn, FtpSinkError> {
         if self.secure {
+            #[expect(
+                deprecated,
+                reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+            )]
             let tls_config = suppaftp::rustls::ClientConfig::builder_with_provider(Arc::new(
                 suppaftp::rustls::crypto::ring::default_provider(),
             ))

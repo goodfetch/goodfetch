@@ -9,7 +9,8 @@
 //! after `governor.browser.recycle_pages` requests when set, past
 //! `governor.browser.memory_growth` percent of its warm-up size once it has
 //! served `governor.browser.warm_up_pages` requests since its open pages last
-//! reached a new high-water mark, or once it held no open page for
+//! reached a new high-water mark and a governor sample begun afterward has
+//! settled its warm-up baseline, or once it held no open page for
 //! `governor.browser.recycle_idle`, the time a Session spends seated in it
 //! or opening a page there not counted (ADRs 0040, 0143). Recycled, it opens no new program
 //! page: each of its Sessions takes its next page in another browser, launched for it
@@ -795,7 +796,10 @@ impl Pool {
         let mut browsers = lock(&self.shared.browsers);
         if let Some(pooled) = browsers.list.get_mut(&number) {
             let open_pages = pooled.open_pages();
-            pooled.usage.record_request(open_pages);
+            let samples_begun = self.shared.run.governor.share().browser_samples_begun();
+            pooled
+                .usage
+                .record_request(open_pages, samples_begun, &self.shared.limits);
             pooled.report();
         }
         self.judge_pages(&mut browsers, number);
@@ -943,11 +947,11 @@ impl Pool {
             && let Some(footprint) = pooled
                 .governed
                 .as_ref()
-                .and_then(GovernedBrowser::footprint)
+                .and_then(GovernedBrowser::measured_footprint)
         {
             pooled
                 .usage
-                .record_footprint(footprint, &self.shared.limits);
+                .record_footprint(footprint.sample, footprint.bytes);
         }
         let Some(why) = rules::recycle(
             &pooled.usage,
@@ -970,7 +974,10 @@ impl Pool {
             }
             *pooled.open.entry(seat).or_default() += 1;
             let open_pages = pooled.open_pages();
-            pooled.usage.record_request(open_pages);
+            let samples_begun = self.shared.run.governor.share().browser_samples_begun();
+            pooled
+                .usage
+                .record_request(open_pages, samples_begun, &self.shared.limits);
             pooled.report();
         }
         self.judge_pages(&mut browsers, number);

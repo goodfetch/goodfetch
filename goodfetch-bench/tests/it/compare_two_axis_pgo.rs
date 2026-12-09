@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use goodfetch_bench::compare::{compute_marginal_callgrind, selected_axis_pairs};
 use goodfetch_bench::competitor::{
-    CompileAxis, GuaranteeAxis, PgoPolicy, ProfileMapping, RowClass, default_registry_dir,
-    default_workspace_root, load_competitor_dir,
+    CompileAxis, DeclaredGuarantee, GuaranteeAxis, PgoPolicy, ProfileMapping, RowClass,
+    default_registry_dir, default_workspace_root, load_competitor_dir,
 };
 use goodfetch_bench::first_party::{
     EngineTransportMode, collie_settings_for_axis, foxhound_settings_for_scenario,
@@ -179,6 +179,102 @@ fn fixes_a1_through_a8_are_mechanically_enforced() {
 }
 
 #[test]
+fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
+    let hosts = vec!["rendered.localhost".to_owned()];
+
+    let matched = foxhound_settings_for_scenario(
+        "rendered",
+        GuaranteeAxis::Matched,
+        "127.0.0.1",
+        &hosts,
+        6,
+        EngineTransportMode::Linked,
+    );
+    assert_eq!(matched.fetch_tier, "browser");
+    assert_eq!(matched.durability, "off");
+    assert!(!matched.respect_robots_txt);
+    assert_eq!(matched.politeness_sharing, "run");
+    assert!(!matched.tls_aligned);
+    assert!(!matched.extraction_enabled);
+    assert_eq!(matched.settings_json["fetch"]["tier"], "browser");
+    assert_eq!(
+        matched.settings_json["fetch"]["block_classification"],
+        false
+    );
+    assert_eq!(
+        matched.settings_json["browser"]["block_classification"],
+        false
+    );
+    assert_eq!(matched.settings_json["run_state"]["durability"], "off");
+    assert_eq!(matched.settings_json["politeness"]["sharing"], "run");
+    assert_eq!(matched.settings_json["politeness"]["domain"]["delay"], 0);
+    assert_eq!(
+        matched.settings_json["politeness"]["domain"]["concurrency"],
+        6
+    );
+    assert_eq!(matched.settings_json["dataset"]["records"], false);
+    assert_eq!(
+        matched.settings_json["filter_lists"],
+        serde_json::json!({ "ads": true, "trackers": true, "annoyances": true })
+    );
+    assert!(
+        matched.settings_json.get("consent").is_none(),
+        "consent.handling stays omitted so catalog default stays ON"
+    );
+    assert!(
+        matched.settings_json.get("session").is_none(),
+        "session.page_check stays omitted so catalog default stays ON"
+    );
+
+    let default_axis = foxhound_settings_for_scenario(
+        "rendered",
+        GuaranteeAxis::Default,
+        "127.0.0.1",
+        &hosts,
+        0,
+        EngineTransportMode::Attached,
+    );
+    assert_eq!(default_axis.fetch_tier, "browser");
+    assert_eq!(default_axis.durability, "batch");
+    assert!(default_axis.respect_robots_txt);
+    assert_eq!(default_axis.politeness_sharing, "shared");
+    assert!(!default_axis.tls_aligned);
+    assert!(!default_axis.extraction_enabled);
+    assert_eq!(default_axis.settings_json["fetch"]["tier"], "browser");
+    assert_eq!(
+        default_axis.settings_json["fetch"]["block_classification"],
+        true
+    );
+    assert!(
+        default_axis.settings_json.get("browser").is_none(),
+        "browser.block_classification stays omitted on Default so catalog default stays ON"
+    );
+    assert_eq!(
+        default_axis.settings_json["run_state"]["durability"],
+        "batch"
+    );
+    assert_eq!(
+        default_axis.settings_json["politeness"]["sharing"],
+        "shared"
+    );
+    assert_eq!(
+        default_axis.settings_json["politeness"]["domain"]["delay"],
+        0
+    );
+    assert_eq!(
+        default_axis.settings_json["politeness"]["domain"]["concurrency"], 1,
+        "concurrency=0 must clamp to 1"
+    );
+    assert_eq!(default_axis.settings_json["dataset"]["records"], true);
+    assert_eq!(
+        default_axis.settings_json["filter_lists"],
+        serde_json::json!({ "ads": true, "trackers": true, "annoyances": true })
+    );
+    assert!(default_axis.settings_json.get("consent").is_none());
+    assert!(default_axis.settings_json.get("session").is_none());
+}
+
+#[test]
 fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground() {
     let ws = default_workspace_root();
     let registry = default_registry_dir(&ws);
@@ -189,17 +285,43 @@ fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground
     assert_eq!(foxhound.manifest.name, "foxhound");
     assert_eq!(collie.manifest.name, "collie");
 
-    // Validate Foxhound live across `raw`, `polite`, `handled`, `auto`, `extraction` (cold + warm).
-    let mut fx_req = ValidateRequest::for_target("foxhound");
-    fx_req.workspace_root = Some(ws.clone());
-    fx_req.registry_dir = Some(registry.clone());
-    fx_req.smoke_pages = 5;
-    let fx_report = validate_competitor(&fx_req).expect("foxhound validate run");
-    assert!(
-        fx_report.passed,
-        "foxhound validate failed:\nviolations={:?}\nscenarios={:#?}",
-        fx_report.violations, fx_report.scenarios
+    let rendered = foxhound
+        .manifest
+        .scenarios
+        .get("rendered")
+        .expect("foxhound rendered scenario");
+    assert!(rendered.supported, "foxhound must support rendered");
+    assert_eq!(
+        rendered.guarantees,
+        vec![DeclaredGuarantee::ExecutesJavaScript]
     );
+    assert!(
+        rendered.not_supported_reason.is_none(),
+        "supported rendered scenario must omit not_supported_reason"
+    );
+
+    // Keep this hermetic test strictly on Foxhound's static HTTP scenarios;
+    // live Chromium `rendered` validation runs in `browser_cdp.rs` (`[profile.browser]`).
+    for scenario in [
+        "raw",
+        "polite",
+        "realistic",
+        "handled",
+        "auto",
+        "extraction",
+    ] {
+        let mut fx_req = ValidateRequest::for_target("foxhound");
+        fx_req.workspace_root = Some(ws.clone());
+        fx_req.registry_dir = Some(registry.clone());
+        fx_req.smoke_pages = 5;
+        fx_req.scenario_filter = Some(scenario.to_owned());
+        let fx_report = validate_competitor(&fx_req).expect("foxhound validate run");
+        assert!(
+            fx_report.passed,
+            "foxhound validate ({scenario}) failed:\nviolations={:?}\nscenarios={:#?}",
+            fx_report.violations, fx_report.scenarios
+        );
+    }
 
     // Validate Collie live across `extraction` (and `browser` when pinned Chrome is present).
     let mut co_req = ValidateRequest::for_target("collie");

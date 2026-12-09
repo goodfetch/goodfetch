@@ -507,7 +507,12 @@ fn tls_client_config(ca_file: Option<&Path>) -> io::Result<ClientConfig> {
             roots.add(cert).map_err(io::Error::other)?;
         }
     }
-    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)
         .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())

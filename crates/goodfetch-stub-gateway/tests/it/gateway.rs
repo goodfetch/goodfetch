@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
-use goodfetch_test_support::{Process, TestEnv, tools};
+use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, Process, TestEnv, browser_cache, tools};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::{Message, WebSocket};
@@ -48,7 +48,7 @@ impl Gateway {
     /// Starts the gateway on port 0 with this commit's executables, once
     /// it reports its address.
     pub(crate) fn start(env: &TestEnv) -> Self {
-        Self::launch(env, true, None, None)
+        Self::launch(env, true, None, None, None)
     }
 
     /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
@@ -63,13 +63,36 @@ impl Gateway {
             std::fs::write(&path, document.to_string()).unwrap();
             path
         });
-        Self::launch(env, true, policy_path.as_deref(), Some(audit_log))
+        Self::launch(env, true, policy_path.as_deref(), Some(audit_log), None)
+    }
+
+    /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
+    /// document, Cloud Audit log path, and the pinned Chrome for Testing
+    /// browser cache so tests can open real headless Sessions.
+    pub(crate) fn start_with_policy_and_browsers(
+        env: &TestEnv,
+        policy: Option<&Value>,
+        audit_log: &Path,
+    ) -> Self {
+        let policy_path = policy.map(|document| {
+            let path = env.folder().join("cookie-replay-policy.json");
+            std::fs::write(&path, document.to_string()).unwrap();
+            path
+        });
+        let browsers = browser_cache(env).unwrap();
+        Self::launch(
+            env,
+            true,
+            policy_path.as_deref(),
+            Some(audit_log),
+            Some(&browsers),
+        )
     }
 
     /// The same, given no Foxhound executable, so it runs Collie's engine
     /// alone.
     pub(crate) fn start_without_foxhound(env: &TestEnv) -> Self {
-        Self::launch(env, false, None, None)
+        Self::launch(env, false, None, None, None)
     }
 
     fn launch(
@@ -77,12 +100,16 @@ impl Gateway {
         foxhound: bool,
         cookie_replay_policy: Option<&Path>,
         audit_log: Option<&Path>,
+        browsers_path: Option<&Path>,
     ) -> Self {
         let tools = tools().unwrap();
         let token_file = env.folder().join("token");
         std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
         let ready = env.folder().join("ready.json");
         let mut command = env.process_command(GATEWAY);
+        if let Some(browsers) = browsers_path {
+            command.env(BROWSERS_PATH_VARIABLE, browsers);
+        }
         command
             .arg("--collie")
             .arg(tools.collie.unwrap())

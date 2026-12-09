@@ -20,7 +20,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use crate::relay::Gateway;
+use crate::relay::{Gateway, RevokeDomainOutcome};
 
 /// Where a Client's WebSocket opens.
 const PROTOCOL: &str = "/protocol";
@@ -125,7 +125,10 @@ impl Site {
         };
         let reason = payload.reason.as_deref().unwrap_or("target revocation");
         match self.gateway.revoke_domain(&payload.domain, reason).await {
-            Ok(body) => json_response(StatusCode::OK, &body),
+            Ok(RevokeDomainOutcome::Complete(body)) => json_response(StatusCode::OK, &body),
+            Ok(RevokeDomainOutcome::PartialTeardown(body)) => {
+                json_response(StatusCode::BAD_GATEWAY, &body)
+            }
             Err(_) => plain(StatusCode::BAD_REQUEST),
         }
     }

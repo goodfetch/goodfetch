@@ -4188,6 +4188,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "ureq",
+ "url",
 ]
 
 [[package]]

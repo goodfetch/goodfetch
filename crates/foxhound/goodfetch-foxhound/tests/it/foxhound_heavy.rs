@@ -778,13 +778,13 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
         .unwrap()
         .to_owned();
 
-    // Wait until initial Partitions are actively fetching, plant live
+    // Wait until initial Partitions are actively fetching, plant
     // `refetch_stops` and `partition_domain_state` on a domain owned by
     // Worker A (while Worker A still owns it before any membership change),
     // then add Worker B mid-crawl (triggers map_epoch 2 + fenced handoff).
     wait_for_observations(&proving_ground, 1);
     let worker_a_run_file = HomeLayout::of(worker_a.home()).run_file(&worker_a_part_id);
-    let planted_domain = plant_live_handoff_state(&worker_a, &worker_a_run_file, &worker_a_part_id);
+    let planted_domain = plant_handoff_state(&worker_a, &worker_a_run_file, &worker_a_part_id);
 
     join_member(
         &lead,
@@ -796,9 +796,11 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
     wait_for_replicated_user_setting(&worker_b, "network.resolve");
     wait_for_group_members(&lead, 3);
 
-    // Wait briefly after join, then have Worker A leave while `extraction.test`
-    // is still live on Worker A so live handoff transfers pending items,
-    // `seen_fingerprints`, `refetch_stops`, and `partition_domain_state`.
+    // Have Worker A leave after Worker B joins. Whether Worker A's Partition is
+    // still live (live-source handoff) or already finished while surviving
+    // Partitions continue crawling (ended-source handoff, #4473), fenced
+    // handoff transfers remaining pending items, `seen_fingerprints`,
+    // `refetch_stops`, and `partition_domain_state` to the surviving owners.
     let left = cli_json(&worker_a, &["group", "leave"], "GroupLeft");
     assert_eq!(left["name"], WORKER_A_NAME, "{left}");
 
@@ -840,12 +842,13 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
         &proving_ground,
         &["1.catalog.test", "1.extraction.test", "1.parameters.test"],
     );
-    assert_no_duplicate_fetches_after_live_handoff(&proving_ground);
+    assert_no_duplicate_fetches_after_handoff(&proving_ground);
 
     if let Some(domain) = planted_domain {
         let joined_worker_part_id = format!("{crawl_id}-p2");
-        assert_live_handoff_state_transferred(
+        assert_handoff_state_transferred(
             &domain,
+            (&worker_a, &worker_a_part_id),
             &[(&lead, &lead_part_id), (&worker_b, &joined_worker_part_id)],
         );
     }
@@ -861,12 +864,12 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
             .unwrap_or(0);
         assert_eq!(
             pending_left, 0,
-            "removed member's Partition must have handed off all pending work items"
+            "removed member's Partition must leave zero pending work items after live or ended-source handoff"
         );
     }
 }
 
-fn plant_live_handoff_state(
+fn plant_handoff_state(
     worker_a: &TestEnv,
     worker_a_run_file: &Path,
     worker_a_part_id: &str,
@@ -895,7 +898,7 @@ fn plant_live_handoff_state(
          VALUES (?1, 'wall_allowance', ?2)",
         (
             domain.as_str(),
-            r#"{"refetch_stopped":true,"note":"carried_live"}"#,
+            r#"{"refetch_stopped":true,"note":"carried_handoff"}"#,
         ),
     )
     .expect("plant partition_domain_state on worker A");
@@ -914,7 +917,11 @@ fn plant_live_handoff_state(
     Some(domain)
 }
 
-fn assert_live_handoff_state_transferred(domain: &str, survivors: &[(&TestEnv, &str)]) {
+fn assert_handoff_state_transferred(
+    domain: &str,
+    source: (&TestEnv, &str),
+    survivors: &[(&TestEnv, &str)],
+) {
     let mut found_stop = false;
     let mut found_state = false;
     for (env, part_run_id) in survivors {
@@ -939,22 +946,55 @@ fn assert_live_handoff_state_transferred(domain: &str, survivors: &[(&TestEnv, &
                 [domain],
                 |row| row.get::<_, String>(0),
             )
-            && state_json.contains("carried_live")
+            && state_json.contains("carried_handoff")
         {
             found_state = true;
         }
     }
     assert!(
         found_stop,
-        "live handoff must carry Wall allowance refetch stop for `{domain}` to a surviving Partition"
+        "partition handoff (live or ended source) must carry Wall allowance refetch stop for `{domain}` to a surviving Partition"
     );
     assert!(
         found_state,
-        "live handoff must carry `partition_domain_state` for `{domain}` to a surviving Partition"
+        "partition handoff (live or ended source) must carry `partition_domain_state` for `{domain}` to a surviving Partition"
     );
+    let (source_env, source_part_id) = source;
+    let source_idx = HomeLayout::of(source_env.home())
+        .per_major()
+        .join("run-index.sqlite");
+    if let Ok(conn) = Connection::open(&source_idx) {
+        let remaining_stops: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM refetch_stops WHERE run_id = ?1 AND domain = ?2",
+                (source_part_id, domain),
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_stops, 0,
+            "departing Partition must remove transferred Wall allowance refetch stop for `{domain}` after ack"
+        );
+    }
+    let source_run_file = HomeLayout::of(source_env.home()).run_file(source_part_id);
+    if source_run_file.is_file()
+        && let Ok(conn) = Connection::open(&source_run_file)
+    {
+        let remaining_state: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM partition_domain_state WHERE domain_key = ?1 AND area = 'wall_allowance'",
+                [domain],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_state, 0,
+            "departing Partition must remove transferred `partition_domain_state` for `{domain}` after ack"
+        );
+    }
 }
 
-fn assert_no_duplicate_fetches_after_live_handoff(proving_ground: &ProvingGround) {
+fn assert_no_duplicate_fetches_after_handoff(proving_ground: &ProvingGround) {
     let observations = proving_ground.observations().unwrap();
     let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
     for req in ReceivedRequests::of(&observations).of_the_case() {
@@ -968,7 +1008,7 @@ fn assert_no_duplicate_fetches_after_live_handoff(proving_ground: &ProvingGround
     let duplicates: Vec<_> = seen.into_iter().filter(|&(_, count)| count > 1).collect();
     assert!(
         duplicates.is_empty(),
-        "live handoff must carry `seen_fingerprints` so no page is fetched twice: {duplicates:?}"
+        "partition handoff (live or ended source) must carry `seen_fingerprints` so no page is fetched twice: {duplicates:?}"
     );
 }
 

@@ -23898,6 +23898,17 @@
       ]
     },
     {
+      "id": "story:13-43",
+      "kind": "story",
+      "area": 13,
+      "milestone": "M4 Everything else",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:13-44",
       "kind": "story",
       "area": 13,

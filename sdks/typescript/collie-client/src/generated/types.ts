@@ -1051,12 +1051,25 @@ export type DialogId = string;
  */
 export type DownloadId = string;
 /**
- * The edge runtime a program runs on (ADR 0049), told by its marker.
+ * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `plugin`: A Plugin kind's SDK handler map on `connect()`.
+ * - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
+ * - `resolve_secret`: A `resolveSecret` callback on `connect()`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "EdgeHandlerKind".
+ */
+export type EdgeHandlerKind = "plugin" | "model_provider" | "resolve_secret" | (string & {});
+/**
+ * The edge or serverless runtime a program runs on (ADR 0049), told by its marker.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EdgeRuntime".
  */
-export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "deno_deploy";
+export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "vercel_functions" | "deno_deploy";
 /**
  * How an Effect's body ended.
  *
@@ -6018,6 +6031,11 @@ export interface DragToParams {
  * via the `definition` "EdgeHandlersUnsupportedDetails".
  */
 export interface EdgeHandlersUnsupportedDetails {
+  /**
+   * What kind of handler was refused (an open value type; Collie's values
+   * are `plugin`, `model_provider` and `resolve_secret`).
+   */
+  handlerKind: EdgeHandlerKind;
   /**
    * The edge runtime the program runs on.
    */

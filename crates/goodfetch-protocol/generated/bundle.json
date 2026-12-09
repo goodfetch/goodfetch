@@ -9866,12 +9866,38 @@
       ],
       "type": "object"
     },
+    "EdgeHandlerKind": {
+      "description": "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+      "oneOf": [
+        {
+          "const": "plugin",
+          "description": "A Plugin kind's SDK handler map on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "model_provider",
+          "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "resolve_secret",
+          "description": "A `resolveSecret` callback on `connect()`.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
     "EdgeHandlersUnsupportedDetails": {
       "description": "What `edge_handlers_unsupported` details.",
       "properties": {
+        "handler_kind": {
+          "$ref": "#/$defs/EdgeHandlerKind",
+          "arrived_in": "0.1",
+          "description": "What kind of handler was refused (an open value type; Collie's values\nare `plugin`, `model_provider` and `resolve_secret`)."
+        },
         "operation": {
           "arrived_in": "0.1",
-          "description": "The call that asked for the handlers, by its catalog name, such as\n`crawl.start`.",
+          "description": "The registering call that asked for the handlers, by its catalog name,\nsuch as `connect` or `crawl.start`.",
           "type": "string"
         },
         "runtime": {
@@ -9881,13 +9907,14 @@
         }
       },
       "required": [
+        "handler_kind",
         "runtime",
         "operation"
       ],
       "type": "object"
     },
     "EdgeRuntime": {
-      "description": "The edge runtime a program runs on (ADR 0049), told by its marker.",
+      "description": "The edge or serverless runtime a program runs on (ADR 0049), told by its marker.",
       "oneOf": [
         {
           "const": "cloudflare_workers",
@@ -9897,6 +9924,11 @@
         {
           "const": "vercel_edge",
           "description": "Vercel's edge runtime, which sets the `EdgeRuntime` global.",
+          "type": "string"
+        },
+        {
+          "const": "vercel_functions",
+          "description": "Vercel Functions on the Node.js runtime, whose environment holds\n`VERCEL`.",
           "type": "string"
         },
         {

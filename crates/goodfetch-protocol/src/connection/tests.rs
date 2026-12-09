@@ -2,10 +2,11 @@ use rstest::rstest;
 use serde_json::json;
 
 use super::{
-    CallCancelledDetails, CancelledBy, ClosedValue, HelloParams, ProductVersion, StoppedBy,
-    Surface, VersionLine,
+    CallCancelledDetails, CancelledBy, ClosedValue, EDGE_HANDLERS_UNSUPPORTED, EdgeHandlerKind,
+    EdgeHandlersUnsupportedDetails, EdgeRuntime, HelloParams, ProductVersion, StoppedBy, Surface,
+    VersionLine,
 };
-use crate::catalog::{Product, ProtocolVersion};
+use crate::catalog::{ErrorGroup, Product, ProtocolVersion};
 use crate::log::LogLevel;
 
 #[rstest]
@@ -257,4 +258,88 @@ fn every_field_records_the_minor_that_added_it() {
         .map(|field| &field["arrived_in"])
         .collect();
     assert_eq!(minors, vec![&json!("0.1"); 11]);
+}
+
+#[rstest]
+#[case::plugin(EdgeHandlerKind::PLUGIN, "plugin")]
+#[case::model_provider(EdgeHandlerKind::MODEL_PROVIDER, "model_provider")]
+#[case::resolve_secret(EdgeHandlerKind::RESOLVE_SECRET, "resolve_secret")]
+fn edge_handler_kind_carries_collies_values(#[case] kind: EdgeHandlerKind, #[case] wire: &str) {
+    assert_eq!(kind.as_str(), wire);
+    assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
+    assert_eq!(
+        serde_json::from_value::<EdgeHandlerKind>(json!(wire)).unwrap(),
+        kind
+    );
+}
+
+#[test]
+fn edge_handler_kind_is_an_open_value_type_that_keeps_other_products_values() {
+    let other: EdgeHandlerKind = serde_json::from_value(json!("crawl_handler")).unwrap();
+
+    assert_eq!(other.as_str(), "crawl_handler");
+    assert_eq!(serde_json::to_value(other).unwrap(), json!("crawl_handler"));
+
+    let schema = schemars::schema_for!(EdgeHandlerKind);
+    assert_eq!(schema.get("open"), Some(&json!(true)));
+    let values: Vec<&str> = schema
+        .get("oneOf")
+        .and_then(serde_json::Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|member| member.get("const").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(values, vec!["plugin", "model_provider", "resolve_secret"]);
+}
+
+#[rstest]
+#[case::cloudflare_workers(EdgeRuntime::CloudflareWorkers, "cloudflare_workers")]
+#[case::vercel_edge(EdgeRuntime::VercelEdge, "vercel_edge")]
+#[case::vercel_functions(EdgeRuntime::VercelFunctions, "vercel_functions")]
+#[case::deno_deploy(EdgeRuntime::DenoDeploy, "deno_deploy")]
+fn edge_runtime_round_trips_every_supported_runtime(
+    #[case] runtime: EdgeRuntime,
+    #[case] wire: &str,
+) {
+    assert_eq!(serde_json::to_value(runtime).unwrap(), json!(wire));
+    assert_eq!(
+        serde_json::from_value::<EdgeRuntime>(json!(wire)).unwrap(),
+        runtime
+    );
+}
+
+#[test]
+fn edge_handlers_unsupported_details_carry_handler_kind_runtime_and_operation() {
+    let sent = json!({
+        "handler_kind": "model_provider",
+        "runtime": "vercel_functions",
+        "operation": "connect",
+    });
+
+    let details: EdgeHandlersUnsupportedDetails = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(
+        details,
+        EdgeHandlersUnsupportedDetails {
+            handler_kind: EdgeHandlerKind::MODEL_PROVIDER,
+            runtime: EdgeRuntime::VercelFunctions,
+            operation: "connect".to_owned(),
+        }
+    );
+    assert_eq!(serde_json::to_value(&details).unwrap(), sent);
+
+    let schema = schemars::schema_for!(EdgeHandlersUnsupportedDetails);
+    let properties = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .unwrap();
+    for field in ["handler_kind", "runtime", "operation"] {
+        assert_eq!(properties[field]["arrived_in"], json!("0.1"));
+    }
+
+    assert_eq!(EDGE_HANDLERS_UNSUPPORTED.group, ErrorGroup::Program);
+    const {
+        assert!(!EDGE_HANDLERS_UNSUPPORTED.retryable);
+    }
+    assert_eq!(EDGE_HANDLERS_UNSUPPORTED.group.json_rpc_class(), -32001);
+    assert_eq!(EDGE_HANDLERS_UNSUPPORTED.group.exit_code(), 3);
 }

@@ -33,7 +33,7 @@
 //! When a request may start after the robots.txt it read is its caller's
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -60,8 +60,8 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::use_signals::{
-    ParsedRsl, Purpose, SignalFiles, TDMREP_FILE, TdmRepOutcome, TdmReservation, UseSignals,
-    content_signals_refusing,
+    ParsedRsl, Purpose, SignalFiles, TdmRepOutcome, TdmReservation, UseSignals,
+    content_signals_refusing, tdmrep_location,
 };
 
 /// What a request is, as a site's preferences judge it.
@@ -306,6 +306,11 @@ pub enum AfterRobotsTxt {
 /// that grows with load is bounded).
 const MAX_RECORDED_UNAVAILABLE: usize = 256;
 
+/// The most origins whose robots.txt `Content-Usage:` copy is kept in memory
+/// per Run in LRU order (STYLE.md: a collection that grows with load is
+/// bounded).
+const MAX_ROBOTS_CONTENT_USAGE: usize = 64;
+
 /// Unmarks an origin's in-progress `unavailable` Provenance record if the
 /// [`SitePreferences::read_robots_txt`] future is dropped before
 /// `trace.provenance` finishes (STYLE.md / ADR 0148: uses `lock_on_drop` so
@@ -358,10 +363,11 @@ pub struct SitePreferences {
     /// recorded in its Provenance, bounded by [`MAX_RECORDED_UNAVAILABLE`].
     unavailable_recorded: crate::sync::Mutex<VecDeque<String>>,
     /// Already-read robots.txt copies whose applicable groups declare
-    /// `Content-Usage:` rules, keyed by robots.txt location URL so
-    /// [`Self::document_judged`] combines them with HTTP `Content-Usage`
-    /// without re-reading the Politeness store (ADR 0140 `E6`).
-    robots_content_usage: crate::sync::Mutex<HashMap<String, Arc<Fetched>>>,
+    /// `Content-Usage:` rules, keyed by robots.txt location URL in LRU order
+    /// (bounded by [`MAX_ROBOTS_CONTENT_USAGE`]) so [`Self::document_judged`]
+    /// combines them with HTTP `Content-Usage` without re-reading the
+    /// Politeness store (ADR 0140 `E6`).
+    robots_content_usage: crate::sync::Mutex<VecDeque<(String, Arc<Fetched>)>>,
 }
 
 impl SitePreferences {
@@ -383,7 +389,7 @@ impl SitePreferences {
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
             unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
-            robots_content_usage: crate::sync::Mutex::new(HashMap::new()),
+            robots_content_usage: crate::sync::Mutex::new(VecDeque::new()),
         }
     }
 
@@ -568,7 +574,7 @@ impl SitePreferences {
         if let Some(reading) = reading {
             self.remember_robots_content_usage(reading);
         }
-        let Ok(location) = url.join(TDMREP_FILE) else {
+        let Some(location) = tdmrep_location(url) else {
             return Ok(allowed);
         };
         // Fetch and parse `/.well-known/tdmrep.json` once per origin here so
@@ -590,14 +596,17 @@ impl SitePreferences {
                 .any(|group| !group.content_usage().is_empty()),
             _ => false,
         };
-        let mut map = self.robots_content_usage.lock();
+        let location = reading.location().as_str();
+        let mut entries = self.robots_content_usage.lock();
         if has_usage {
-            map.insert(
-                reading.location().as_str().to_owned(),
-                Arc::clone(reading.shared_copy()),
-            );
-        } else if !map.is_empty() {
-            map.remove(reading.location().as_str());
+            if let Some(position) = entries.iter().position(|(stored, _)| stored == location) {
+                entries.remove(position);
+            } else if entries.len() == MAX_ROBOTS_CONTENT_USAGE {
+                entries.pop_front();
+            }
+            entries.push_back((location.to_owned(), Arc::clone(reading.shared_copy())));
+        } else if !entries.is_empty() {
+            entries.retain(|(stored, _)| stored != location);
         }
     }
 
@@ -608,14 +617,22 @@ impl SitePreferences {
             return Vec::new();
         };
         let copy = {
-            let map = self.robots_content_usage.lock();
-            if map.is_empty() {
+            let mut entries = self.robots_content_usage.lock();
+            if entries.is_empty() {
                 return Vec::new();
             }
-            map.get(location.as_str()).cloned()
-        };
-        let Some(copy) = copy else {
-            return Vec::new();
+            let Some(position) = entries
+                .iter()
+                .position(|(stored, _)| stored == location.as_str())
+            else {
+                return Vec::new();
+            };
+            let entry = entries
+                .remove(position)
+                .expect("invariant: position came from entries");
+            let copy = Arc::clone(&entry.1);
+            entries.push_back(entry);
+            copy
         };
         let Fetched::File(file) = copy.as_ref() else {
             return Vec::new();
@@ -687,7 +704,9 @@ impl SitePreferences {
     ///
     /// # Errors
     ///
-    /// The [`Refusal`] of a document whose handler must not read it.
+    /// [`NotAllowed`] of a document whose handler must not read it: either a
+    /// [`Refusal`] or a `network.max_json_depth` limit violation when reading
+    /// `/.well-known/tdmrep.json`.
     ///
     /// # Cancel safety
     ///
@@ -697,7 +716,7 @@ impl SitePreferences {
         url: &str,
         signals: &UseSignals,
         mut fetch: F,
-    ) -> Result<(), Refusal>
+    ) -> Result<(), NotAllowed>
     where
         F: FnMut(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
@@ -712,10 +731,10 @@ impl SitePreferences {
         let parsed_url = Url::parse(url).ok();
         let origin_tdm = match (&parsed_url, signals.tdm_reservation_state()) {
             (Some(parsed), TdmReservation::Unset) => {
-                if let Ok(location) = parsed.join(TDMREP_FILE) {
-                    match self.tdmrep_file(&location, &mut fetch).await {
-                        Ok(Some(table)) => table.reservation_for(parsed),
-                        Ok(None) | Err(_) => TdmReservation::Unset,
+                if let Some(location) = tdmrep_location(parsed) {
+                    match self.tdmrep_file(&location, &mut fetch).await? {
+                        Some(table) => table.reservation_for(parsed),
+                        None => TdmReservation::Unset,
                     }
                 } else {
                     TdmReservation::Unset
@@ -728,7 +747,7 @@ impl SitePreferences {
             .map(|parsed| self.robots_content_usage_for(parsed))
             .unwrap_or_default();
         if let Some(signal) = signals.refusing_with(purpose, origin_tdm, &robots_usage) {
-            return Err(refused(signal));
+            return Err(refused(signal).into());
         }
         let Some(license) = signals.license() else {
             return Ok(());
@@ -738,7 +757,7 @@ impl SitePreferences {
             .await
             .and_then(|parsed| parsed.refusing(purpose))
         {
-            Some(signal) => Err(refused(signal)),
+            Some(signal) => Err(refused(signal).into()),
             None => Ok(()),
         }
     }

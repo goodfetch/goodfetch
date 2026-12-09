@@ -24,7 +24,7 @@
 //! path decides ([`ParsedTdmRep::reservation_for`]). [`SignalFiles`] keeps a
 //! Run's parsed signal files, one fetch and one parse per URL.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 
 use aho_corasick::AhoCorasick;
@@ -35,14 +35,28 @@ use goodfetch_protocol::site_preferences::PURPOSE_VALUES;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use tokio::sync::OnceCell;
-
-use crate::sync::AsyncMutex as Mutex;
-use url::Url;
+use url::{Position, Url};
 
 use crate::headers::Headers;
+use crate::sync::Mutex;
 
 /// The path of `TDMRep`'s well-known file on an origin.
-pub(crate) const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
+const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
+
+/// The `TDMRep` well-known file of `url`'s origin (scheme, host and port),
+/// for an `http:` or `https:` URL with no userinfo, query or fragment.
+pub(crate) fn tdmrep_location(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    let mut location = url.clone();
+    location.set_path(TDMREP_FILE);
+    location.set_query(None);
+    location.set_fragment(None);
+    location.set_username("").ok()?;
+    location.set_password(None).ok()?;
+    Some(location)
+}
 
 /// The media type of an RSL license.
 const RSL_TYPE: &str = "application/rsl+xml";
@@ -261,13 +275,6 @@ impl UseSignals {
         }
     }
 
-    /// The signal that refuses `purpose`, named, if any, judging only the
-    /// response's own headers and markup.
-    #[cfg(test)]
-    pub(crate) fn refusing(&self, purpose: Purpose) -> Option<&'static str> {
-        self.refusing_with(purpose, TdmReservation::Unset, &[])
-    }
-
     /// The signal that refuses `purpose`, named, if any, combining the
     /// response's headers and markup with the origin's `tdmrep.json`
     /// reservation (`HTTP > <meta> > tdmrep.json`) and applicable
@@ -472,22 +479,6 @@ impl ParsedTdmRep {
             .find(|rule| robots_txt::matches(&rule.location, &target))
             .map_or(TdmReservation::Unset, |rule| rule.reservation)
     }
-
-    /// Whether this parsed file reserves `url` against `purpose`, named.
-    #[cfg(test)]
-    pub(crate) fn refusing(&self, url: &Url, purpose: Purpose) -> Option<&'static str> {
-        if purpose == Purpose::Search {
-            return None;
-        }
-        (self.reservation_for(url) == TdmReservation::Reserved)
-            .then_some("TDMRep's `/.well-known/tdmrep.json`")
-    }
-
-    /// Whether `self` and `other` share the same parsed rule table allocation.
-    #[cfg(test)]
-    pub(crate) fn shares_parsed_rules(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.rules, &other.rules)
-    }
 }
 
 /// What a fetched `TDMRep` file parsed to: a rule table (or `None` when
@@ -526,32 +517,6 @@ fn parse_tdmrep_file(file: &[u8], location: &Url, limits: &Limits) -> TdmRepOutc
     Ok(Some(ParsedTdmRep { rules }))
 }
 
-/// Whether `TDMRep`'s well-known `file` reserves `url`'s rights against
-/// `purpose`, named: its first rule whose location matches the URL's path
-/// and query decides, a value other than `1` or `0` unset; a file that
-/// does not read reserves nothing. A location matches as a robots.txt
-/// rule's pattern does ([`robots_txt::matches`]): from the path's start,
-/// `*` any characters, a final `$` its end, case-sensitive, in one pass
-/// whatever the site wrote.
-///
-/// # Errors
-///
-/// The file, read from `location`, nests past `limits`' depth: it says
-/// nothing that can be read, and a site's reservation is not taken as unset
-/// for it.
-#[cfg(test)]
-pub(crate) fn tdmrep_file_refusing(
-    file: &[u8],
-    (location, url): (&Url, &Url),
-    purpose: Purpose,
-    limits: &Limits,
-) -> Result<Option<&'static str>, LimitExceeded> {
-    if purpose == Purpose::Search {
-        return Ok(None);
-    }
-    Ok(parse_tdmrep_file(file, location, limits)?.and_then(|parsed| parsed.refusing(url, purpose)))
-}
-
 /// A parsed RSL license list, kept once per URL per Run in [`SignalFiles`].
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedRsl {
@@ -579,12 +544,6 @@ impl ParsedRsl {
         };
         (!self.licenses.is_empty() && self.licenses.iter().all(refuses)).then_some("an RSL license")
     }
-
-    /// Whether `self` and `other` share the same parsed license allocation.
-    #[cfg(test)]
-    pub(crate) fn shares_parsed_licenses(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.licenses, &other.licenses)
-    }
 }
 
 /// Parses an RSL XML `file` into its license list; `None` when it is not
@@ -593,18 +552,6 @@ fn parse_rsl_file(file: &[u8]) -> Option<ParsedRsl> {
     rsl_licenses(file).map(|licenses| ParsedRsl {
         licenses: Arc::from(licenses),
     })
-}
-
-/// Whether the RSL `file` refuses `purpose`, named: it does when it holds
-/// a license and none permits the Purpose's usage. A license refuses a
-/// usage it prohibits, or one its `<permits type="usage">` leaves out; a
-/// prohibition wins. A file that does not read refuses nothing.
-#[cfg(test)]
-pub(crate) fn rsl_refusing(file: &[u8], purpose: Purpose) -> Option<&'static str> {
-    if purpose == Purpose::Search {
-        return None;
-    }
-    parse_rsl_file(file).and_then(|parsed| parsed.refusing(purpose))
 }
 
 /// What one RSL `<license>` says of usage: its permitted and prohibited
@@ -665,21 +612,46 @@ fn is_usage(element: &BytesStart<'_>) -> bool {
         .is_some_and(|attribute| attribute.value.as_ref() == b"usage")
 }
 
+/// The most entries retained per signal-file cache (`tdmrep` and `rsl`) in
+/// [`SignalFiles`] (STYLE.md: a collection that grows with load is bounded).
+pub(crate) const MAX_SIGNAL_FILES: usize = 256;
+
+/// One cached URL and its lazy parsed cell in [`SignalFiles`].
+type SignalCellEntry<T> = (String, Arc<OnceCell<T>>);
+
+/// A bounded LRU table of parsed signal files behind a mutex.
+type SignalCellCache<T> = Mutex<VecDeque<SignalCellEntry<T>>>;
+
 /// A Run's parsed signal files, `TDMRep`'s well-known file and RSL
-/// licenses, each fetched and parsed once by URL however many requests read
-/// it; a fetch that answered no `2xx` keeps no file. Cheap to clone; every
-/// clone shares the parsed caches.
+/// licenses, each fetched and parsed once per cached URL however many
+/// requests read it; a fetch that answered no `2xx` keeps no file. Each
+/// cache holds at most [`MAX_SIGNAL_FILES`] entries in LRU order. Cheap to
+/// clone; every clone shares the parsed caches.
 #[derive(Clone, Default)]
 pub(crate) struct SignalFiles {
-    tdmrep: Arc<Mutex<HashMap<String, Arc<TdmRepCell>>>>,
-    rsl: Arc<Mutex<HashMap<String, Arc<RslCell>>>>,
+    tdmrep: Arc<SignalCellCache<TdmRepOutcome>>,
+    rsl: Arc<SignalCellCache<Option<ParsedRsl>>>,
 }
 
-/// One parsed `TDMRep` file in [`SignalFiles`].
-type TdmRepCell = OnceCell<TdmRepOutcome>;
-
-/// One parsed RSL file in [`SignalFiles`].
-type RslCell = OnceCell<Option<ParsedRsl>>;
+/// Looks up `key` in a bounded LRU `cache`, promoting hits to the back and
+/// evicting the oldest entry when inserting past [`MAX_SIGNAL_FILES`].
+fn lru_cell<T>(cache: &SignalCellCache<T>, key: &str) -> Arc<OnceCell<T>> {
+    let mut entries = cache.lock();
+    if let Some(position) = entries.iter().position(|(stored, _)| stored == key) {
+        let entry = entries
+            .remove(position)
+            .expect("invariant: position came from entries");
+        let cell = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        return cell;
+    }
+    if entries.len() == MAX_SIGNAL_FILES {
+        entries.pop_front();
+    }
+    let cell = Arc::new(OnceCell::new());
+    entries.push_back((key.to_owned(), Arc::clone(&cell)));
+    cell
+}
 
 impl SignalFiles {
     /// The parsed `TDMRep` rule table at `url`: kept, or fetched with `fetch`
@@ -696,13 +668,8 @@ impl SignalFiles {
     where
         F: Future<Output = Option<Vec<u8>>>,
     {
-        let cell = Arc::clone(
-            self.tdmrep
-                .lock()
-                .await
-                .entry(url.as_str().to_owned())
-                .or_default(),
-        );
+        let key = &url[..Position::AfterQuery];
+        let cell = lru_cell(&self.tdmrep, key);
         cell.get_or_init(|| async {
             match fetch.await {
                 Some(body) => parse_tdmrep_file(&body, url, limits),
@@ -713,9 +680,9 @@ impl SignalFiles {
         .clone()
     }
 
-    /// The parsed RSL license list at `url`: kept, or fetched with `fetch`
-    /// and parsed by the first reader, every concurrent reader waiting for
-    /// that fetch and parse.
+    /// The parsed RSL license list at `url` (stripped of any `#fragment`):
+    /// kept, or fetched with `fetch` and parsed by the first reader, every
+    /// concurrent reader waiting for that fetch and parse.
     ///
     /// # Cancel safety
     ///
@@ -727,13 +694,8 @@ impl SignalFiles {
     where
         F: Future<Output = Option<Vec<u8>>>,
     {
-        let cell = Arc::clone(
-            self.rsl
-                .lock()
-                .await
-                .entry(url.as_str().to_owned())
-                .or_default(),
-        );
+        let key = &url[..Position::AfterQuery];
+        let cell = lru_cell(&self.rsl, key);
         cell.get_or_init(|| async { fetch.await.and_then(|body| parse_rsl_file(&body)) })
             .await
             .clone()

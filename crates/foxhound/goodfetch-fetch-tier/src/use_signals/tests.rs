@@ -13,8 +13,8 @@ use rstest::rstest;
 use url::Url;
 
 use super::{
-    Purpose, SignalNames, TdmReservation, UseSignals, content_signals_refusing, names_signals,
-    rsl_refusing, tdmrep_file_refusing,
+    MAX_SIGNAL_FILES, Purpose, SignalFiles, SignalNames, TdmReservation, UseSignals,
+    content_signals_refusing, names_signals, tdmrep_location,
 };
 use crate::headers::Headers;
 use crate::untouched::{UntouchedDemand, UntouchedReaders};
@@ -34,11 +34,25 @@ fn headers(pairs: &[(&str, &str)]) -> Headers {
     pairs.iter().copied().collect()
 }
 
+/// Drives an immediately-ready in-memory [`SignalFiles`] future to completion
+/// without spawning a runtime.
+fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("in-memory SignalFiles future was unexpectedly pending"),
+    }
+}
+
 /// Which of `ai-input`, `ai-train` and `collect` the headers refuse.
 fn refused(pairs: &[(&str, &str)]) -> [bool; 3] {
     let signals = UseSignals::of(&headers(pairs));
-    [Purpose::AiInput, Purpose::AiTrain, Purpose::Collect]
-        .map(|purpose| signals.refusing(purpose).is_some())
+    [Purpose::AiInput, Purpose::AiTrain, Purpose::Collect].map(|purpose| {
+        signals
+            .refusing_with(purpose, TdmReservation::Unset, &[])
+            .is_some()
+    })
 }
 
 #[rstest]
@@ -69,7 +83,10 @@ fn no_signal_is_judged_against_search() {
         ("content-usage", "ai-use=n, search=n"),
     ]));
 
-    assert_eq!(signals.refusing(Purpose::Search), None);
+    assert_eq!(
+        signals.refusing_with(Purpose::Search, TdmReservation::Unset, &[]),
+        None
+    );
 }
 
 #[rstest]
@@ -220,7 +237,22 @@ fn tdmrep(
     purpose: Purpose,
     limits: &Limits,
 ) -> Result<Option<&'static str>, LimitExceeded> {
-    tdmrep_file_refusing(file, (&FILE.parse().unwrap(), at), purpose, limits)
+    let location = url(FILE);
+    let reservation = poll_ready(SignalFiles::default().tdmrep(
+        &location,
+        limits,
+        std::future::ready(Some(file.to_vec())),
+    ))?
+    .map_or(TdmReservation::Unset, |parsed| parsed.reservation_for(at));
+    Ok(UseSignals::default().refusing_with(purpose, reservation, &[]))
+}
+
+/// An RSL file's judgment of `purpose` through [`SignalFiles::rsl`] and
+/// [`super::ParsedRsl::refusing`].
+fn rsl_refusing(file: &[u8], purpose: Purpose) -> Option<&'static str> {
+    let location = url("https://example.test/license.xml");
+    poll_ready(SignalFiles::default().rsl(&location, std::future::ready(Some(file.to_vec()))))
+        .and_then(|parsed| parsed.refusing(purpose))
 }
 
 const FILE: &str = "https://example.test/.well-known/tdmrep.json";
@@ -373,7 +405,10 @@ fn no_file_is_judged_against_search() {
 fn a_documents_meta_reserves_its_rights(#[case] html: &str, #[case] reserved: bool) {
     let (signals, _) = read_markup(&Headers::new(), html, &url("https://example.test/a/b"));
 
-    assert_eq!(refusals(|purpose| signals.refusing(purpose)), [reserved; 3]);
+    assert_eq!(
+        refusals(|purpose| signals.refusing_with(purpose, TdmReservation::Unset, &[])),
+        [reserved; 3]
+    );
 }
 
 /// An RSL `Link` header field value naming `target`.
@@ -473,7 +508,12 @@ fn a_document_whose_tree_the_pass_cannot_vouch_for_is_parsed_once() {
     let (signals, parses) = read_markup(&Headers::new(), html, &url("https://example.test/"));
 
     assert_eq!(
-        (signals.refusing(Purpose::Collect).is_some(), parses),
+        (
+            signals
+                .refusing_with(Purpose::Collect, TdmReservation::Unset, &[])
+                .is_some(),
+            parses
+        ),
         (true, 1)
     );
 }
@@ -614,7 +654,10 @@ async fn signal_files_caches_parsed_tdmrep_and_rsl_once_per_url_and_stays_cancel
         .unwrap()
         .unwrap();
     assert_eq!(tdm_fetches.load(Ordering::SeqCst), 1);
-    assert!(first_tdm.shares_parsed_rules(&second_tdm));
+    assert_eq!(
+        first_tdm.reservation_for(&url("https://example.test/catalog/1")),
+        super::TdmReservation::Reserved
+    );
     assert_eq!(
         second_tdm.reservation_for(&url("https://example.test/catalog/1")),
         super::TdmReservation::Reserved
@@ -644,7 +687,206 @@ async fn signal_files_caches_parsed_tdmrep_and_rsl_once_per_url_and_stays_cancel
         .await
         .unwrap();
     assert_eq!(rsl_fetches.load(Ordering::SeqCst), 1);
-    assert!(first_rsl.shares_parsed_licenses(&second_rsl));
+    assert!(first_rsl.refusing(Purpose::AiInput).is_some());
     assert!(second_rsl.refusing(Purpose::AiInput).is_some());
     assert!(second_rsl.refusing(Purpose::AiTrain).is_none());
+}
+
+#[rstest]
+#[case::https_strips_path_query_fragment_and_userinfo(
+    "https://alice:secret@example.test:8443/a/b?x=1#frag",
+    Some("https://example.test:8443/.well-known/tdmrep.json")
+)]
+#[case::http_origin(
+    "http://example.test/page",
+    Some("http://example.test/.well-known/tdmrep.json")
+)]
+#[case::ftp_rejected("ftp://example.test/file", None)]
+#[case::data_rejected("data:text/html,hello", None)]
+#[case::file_rejected("file:///etc/hosts", None)]
+fn tdmrep_location_normalizes_http_origins_and_rejects_other_schemes(
+    #[case] input: &str,
+    #[case] expected: Option<&str>,
+) {
+    assert_eq!(
+        tdmrep_location(&url(input)).as_ref().map(Url::as_str),
+        expected
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SignalFiles fragment-stripping checks"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count fetch invocations"
+)]
+#[tokio::test]
+async fn signal_files_strips_rsl_fragments_while_preserving_queries() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let files = SignalFiles::default();
+    let rsl_body = license(r#"<prohibits type="usage">ai-train</prohibits>"#);
+
+    // `#fragment` variations on the same RSL URL (with or without query) share one cache entry,
+    // while distinct query strings stay separate.
+    let frag_fetches = Arc::new(AtomicUsize::new(0));
+    for candidate in [
+        "https://example.test/license.xml#first",
+        "https://example.test/license.xml#second",
+        "https://example.test/license.xml",
+    ] {
+        let fetched = files
+            .rsl(&url(candidate), {
+                let fetches = Arc::clone(&frag_fetches);
+                let body = rsl_body.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some(body.into_bytes())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(fetched.refusing(Purpose::AiTrain).is_some());
+    }
+    assert_eq!(frag_fetches.load(Ordering::SeqCst), 1);
+
+    let query_fetches = Arc::new(AtomicUsize::new(0));
+    for candidate in [
+        "https://example.test/license.xml?v=1#a",
+        "https://example.test/license.xml?v=1#b",
+        "https://example.test/license.xml?v=2#a",
+    ] {
+        let _ = files
+            .rsl(&url(candidate), {
+                let fetches = Arc::clone(&query_fetches);
+                let body = rsl_body.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some(body.into_bytes())
+                }
+            })
+            .await;
+    }
+    assert_eq!(query_fetches.load(Ordering::SeqCst), 2);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SignalFiles LRU bound checks"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses AtomicUsize to count fetch invocations"
+)]
+#[tokio::test]
+async fn signal_files_bounds_tdmrep_and_rsl_caches_by_lru() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rsl_body = license(r#"<prohibits type="usage">ai-train</prohibits>"#);
+    let bounded = SignalFiles::default();
+    let rsl_count = Arc::new(AtomicUsize::new(0));
+    let tdm_count = Arc::new(AtomicUsize::new(0));
+    let limits = Limits::default();
+
+    for index in 0..MAX_SIGNAL_FILES {
+        let rsl_u = url(&format!("https://o{index}.example.test/license.xml"));
+        let _ = bounded
+            .rsl(&rsl_u, {
+                let fetches = Arc::clone(&rsl_count);
+                let body = rsl_body.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some(body.into_bytes())
+                }
+            })
+            .await;
+        let tdm_u = url(&format!(
+            "https://o{index}.example.test/.well-known/tdmrep.json"
+        ));
+        let _ = bounded
+            .tdmrep(&tdm_u, &limits, {
+                let fetches = Arc::clone(&tdm_count);
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some(CATALOG_RESERVED.as_bytes().to_vec())
+                }
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(rsl_count.load(Ordering::SeqCst), MAX_SIGNAL_FILES);
+    assert_eq!(tdm_count.load(Ordering::SeqCst), MAX_SIGNAL_FILES);
+
+    // Touch entry 0 so entry 1 becomes LRU.
+    let rsl_0 = url("https://o0.example.test/license.xml");
+    let tdm_0 = url("https://o0.example.test/.well-known/tdmrep.json");
+    let _ = bounded
+        .rsl(&rsl_0, async { panic!("entry 0 should be cached") })
+        .await;
+    let _ = bounded
+        .tdmrep(&tdm_0, &limits, async {
+            panic!("entry 0 should be cached")
+        })
+        .await
+        .unwrap();
+
+    // Insert entry MAX_SIGNAL_FILES -> evicts entry 1 (LRU), keeps entry 0.
+    let _ = bounded
+        .rsl(&url("https://overflow.example.test/license.xml"), {
+            let body = rsl_body.clone();
+            async move { Some(body.into_bytes()) }
+        })
+        .await;
+    let _ = bounded
+        .tdmrep(
+            &url("https://overflow.example.test/.well-known/tdmrep.json"),
+            &limits,
+            async { Some(CATALOG_RESERVED.as_bytes().to_vec()) },
+        )
+        .await
+        .unwrap();
+
+    let _ = bounded
+        .rsl(&rsl_0, async { panic!("entry 0 must stay cached") })
+        .await;
+    let _ = bounded
+        .tdmrep(&tdm_0, &limits, async {
+            panic!("entry 0 must stay cached")
+        })
+        .await
+        .unwrap();
+
+    let rsl_1_refetched = Arc::new(AtomicUsize::new(0));
+    let _ = bounded
+        .rsl(&url("https://o1.example.test/license.xml"), {
+            let fetches = Arc::clone(&rsl_1_refetched);
+            let body = rsl_body.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(body.into_bytes())
+            }
+        })
+        .await;
+    assert_eq!(rsl_1_refetched.load(Ordering::SeqCst), 1);
+
+    let tdm_1_refetched = Arc::new(AtomicUsize::new(0));
+    let _ = bounded
+        .tdmrep(
+            &url("https://o1.example.test/.well-known/tdmrep.json"),
+            &limits,
+            {
+                let fetches = Arc::clone(&tdm_1_refetched);
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some(CATALOG_RESERVED.as_bytes().to_vec())
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tdm_1_refetched.load(Ordering::SeqCst), 1);
 }

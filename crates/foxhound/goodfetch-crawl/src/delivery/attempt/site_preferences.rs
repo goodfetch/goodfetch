@@ -154,7 +154,12 @@ impl On<'_> {
             .document_judged(url, signals, |location| self.hand_over.site_file(location))
             .await
             .err()
-            .map(|refusal| answer(run.identity(), leased.crawl_request.id.as_str(), refusal))
+            .map(|not_allowed| match not_allowed {
+                NotAllowed::Refused(refusal) => {
+                    answer(run.identity(), leased.crawl_request.id.as_str(), refusal)
+                }
+                NotAllowed::PastALimit(limit) => failed(&limit.error()),
+            })
     }
 }
 

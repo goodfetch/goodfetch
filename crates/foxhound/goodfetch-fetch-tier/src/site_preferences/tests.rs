@@ -482,8 +482,15 @@ async fn tdmrep_page_zero_overrides_origin_file_and_header_zero_overrides_meta_o
         )
         .await
         .unwrap_err();
-    assert_eq!(err.by, super::RefusedBy::UseSignals);
-    assert!(err.message.contains("tdmrep.json"), "{}", err.message);
+    let super::NotAllowed::Refused(refusal) = err else {
+        panic!("expected Refused, got {err:?}");
+    };
+    assert_eq!(refusal.by, super::RefusedBy::UseSignals);
+    assert!(
+        refusal.message.contains("tdmrep.json"),
+        "{}",
+        refusal.message
+    );
     assert_eq!(tdmrep_fetches.load(Ordering::SeqCst), 1);
 
     // HTTP `tdm-reservation: 0` overrides origin `tdmrep.json` `1` and `<meta>` `1`.
@@ -591,13 +598,191 @@ async fn robots_txt_content_usage_combines_with_http_content_usage_header_preced
         .document_judged(closed_url.as_str(), &UseSignals::default(), no_file)
         .await
         .unwrap_err();
-    assert_eq!(err.by, super::RefusedBy::UseSignals);
-    assert!(err.message.contains("Content-Usage"), "{}", err.message);
+    let super::NotAllowed::Refused(refusal) = err else {
+        panic!("expected Refused, got {err:?}");
+    };
+    assert_eq!(refusal.by, super::RefusedBy::UseSignals);
+    assert!(
+        refusal.message.contains("Content-Usage"),
+        "{}",
+        refusal.message
+    );
     let http_allow = UseSignals::of(&[("content-usage", "train-ai=y")].into_iter().collect());
     assert!(
         prefs
             .document_judged(closed_url.as_str(), &http_allow, no_file)
             .await
             .is_ok()
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SitePreferences::document_judged in unit tests"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test uses Mutex to record fetched tdmrep URLs"
+)]
+#[tokio::test]
+async fn document_judged_fails_closed_on_tdmrep_json_depth_limit_and_strips_userinfo() {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::response_limits::LimitSetting;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use crate::use_signals::UseSignals;
+
+    let Value::Object(given) = json!({
+        "site_preferences": {
+            "respect_robots_txt": false,
+            "respect_use_signals": true,
+            "purpose": "collect",
+        },
+        "network": {
+            "max_json_depth": 3,
+        }
+    }) else {
+        unreachable!("a JSON object");
+    };
+    let layers = Layers {
+        run: Values::read(SettingsLayer::Run, &given, Product::Foxhound).unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let prefs = SitePreferences::of(&resolved);
+
+    // Deeply nested tdmrep.json (depth 4 > limit 3) must fail closed in `document_judged`
+    // even when reached without a prior `judged()` pre-fetch, and must request `/.well-known/tdmrep.json`
+    // without userinfo.
+    let fetched_urls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deep_body = br#"[{"location":"/","tdm-reservation":1,"nested":[[]]}]"#.to_vec();
+    let err = prefs
+        .document_judged(
+            "https://alice:secret@deep.example.test/page?q=1#frag",
+            &UseSignals::default(),
+            {
+                let urls = Arc::clone(&fetched_urls);
+                let body = deep_body.clone();
+                move |location: Url| {
+                    let urls = Arc::clone(&urls);
+                    let body = body.clone();
+                    async move {
+                        urls.lock().unwrap().push(location.to_string());
+                        Answer::Response { status: 200, body }
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+    let super::NotAllowed::PastALimit(exceeded) = err else {
+        panic!("expected PastALimit, got {err:?}");
+    };
+    assert_eq!(exceeded.setting, LimitSetting::MaxJsonDepth);
+    assert_eq!(exceeded.limit, 3);
+    assert_eq!(
+        *fetched_urls.lock().unwrap(),
+        vec!["https://deep.example.test/.well-known/tdmrep.json".to_owned()]
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async SitePreferences::judged and document_judged for LRU eviction"
+)]
+#[tokio::test]
+async fn robots_content_usage_cache_is_bounded_by_lru() {
+    use crate::use_signals::UseSignals;
+
+    let prefs = preferences_of(&json!({
+        "respect_robots_txt": false,
+        "respect_use_signals": true,
+        "purpose": "ai-train",
+    }));
+    let no_file = |_url: Url| async {
+        Answer::Response {
+            status: 404,
+            body: Vec::new(),
+        }
+    };
+    let refusing_robots = b"User-agent: *\nContent-Usage: train-ai=n\n";
+
+    // Fill all MAX_ROBOTS_CONTENT_USAGE slots (0..64).
+    for index in 0..super::MAX_ROBOTS_CONTENT_USAGE {
+        let origin_url = Url::parse(&format!("https://u{index}.example.test/page")).unwrap();
+        let reading = super::Reading {
+            location: Url::parse(&format!("https://u{index}.example.test/robots.txt")).unwrap(),
+            copy: Arc::new(Fetched::File(goodfetch_engine::robots_txt::parse(
+                refusing_robots,
+            ))),
+            fetched: None,
+        };
+        assert!(
+            prefs
+                .judged(
+                    super::Request::CrawlRequest,
+                    &origin_url,
+                    Some(&reading),
+                    no_file,
+                )
+                .await
+                .is_ok()
+        );
+    }
+
+    // Touch origin 0 via `document_judged` so origin 1 becomes the LRU entry.
+    assert!(
+        prefs
+            .document_judged(
+                "https://u0.example.test/page",
+                &UseSignals::default(),
+                no_file,
+            )
+            .await
+            .is_err()
+    );
+
+    // Insert one more origin -> evicts origin 1, retains origin 0.
+    let overflow_url = Url::parse("https://overflow.example.test/page").unwrap();
+    let overflow_reading = super::Reading {
+        location: Url::parse("https://overflow.example.test/robots.txt").unwrap(),
+        copy: Arc::new(Fetched::File(goodfetch_engine::robots_txt::parse(
+            refusing_robots,
+        ))),
+        fetched: None,
+    };
+    assert!(
+        prefs
+            .judged(
+                super::Request::CrawlRequest,
+                &overflow_url,
+                Some(&overflow_reading),
+                no_file,
+            )
+            .await
+            .is_ok()
+    );
+
+    assert!(
+        prefs
+            .document_judged(
+                "https://u0.example.test/page",
+                &UseSignals::default(),
+                no_file,
+            )
+            .await
+            .is_err(),
+        "recently used origin 0 must stay cached"
+    );
+    assert!(
+        prefs
+            .document_judged(
+                "https://u1.example.test/page",
+                &UseSignals::default(),
+                no_file,
+            )
+            .await
+            .is_ok(),
+        "LRU origin 1 must have been evicted"
     );
 }

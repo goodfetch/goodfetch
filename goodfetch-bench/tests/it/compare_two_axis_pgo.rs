@@ -197,6 +197,14 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
     assert!(!matched.tls_aligned);
     assert!(!matched.extraction_enabled);
     assert_eq!(matched.settings_json["fetch"]["tier"], "browser");
+    assert_eq!(
+        matched.settings_json["fetch"]["block_classification"],
+        false
+    );
+    assert_eq!(
+        matched.settings_json["browser"]["block_classification"],
+        false
+    );
     assert_eq!(matched.settings_json["run_state"]["durability"], "off");
     assert_eq!(matched.settings_json["politeness"]["sharing"], "run");
     assert_eq!(matched.settings_json["politeness"]["domain"]["delay"], 0);
@@ -233,6 +241,14 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
     assert!(!default_axis.tls_aligned);
     assert!(!default_axis.extraction_enabled);
     assert_eq!(default_axis.settings_json["fetch"]["tier"], "browser");
+    assert_eq!(
+        default_axis.settings_json["fetch"]["block_classification"],
+        true
+    );
+    assert!(
+        default_axis.settings_json.get("browser").is_none(),
+        "browser.block_classification stays omitted on Default so catalog default stays ON"
+    );
     assert_eq!(
         default_axis.settings_json["run_state"]["durability"],
         "batch"

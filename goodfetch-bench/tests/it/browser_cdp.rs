@@ -9,6 +9,8 @@ use goodfetch_bench::competitor::{
 use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
+use goodfetch_test_support::{BrowserCacheError, TestEnv, browser_cache};
 use rstest::rstest;
 
 use crate::run_and_parse;
@@ -99,6 +101,33 @@ fn browser_cdp_c7_runs_in_wall_mode_and_discloses_chrome_status() {
 fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
     #[case] guarantee_axis: GuaranteeAxis,
 ) {
+    // Cleanly skip on platforms without a pinned Chrome for Testing build
+    // (such as linux-arm64 and musl Release suite cells).
+    if Platform::current()
+        .build_platform()
+        .and_then(BuildPlatform::chrome_for_testing_executable)
+        .is_none()
+    {
+        return;
+    }
+
+    let env = TestEnv::new();
+    let isolated_browsers_path = match browser_cache(&env) {
+        Ok(root) => root,
+        Err(BrowserCacheError::NoBuild) => return,
+        Err(BrowserCacheError::NotInstalled(path)) => {
+            crate::skip_or_fail_missing_tool(
+                "foxhound rendered validate",
+                &format!(
+                    "Playwright Chrome for Testing not installed at {}",
+                    path.display()
+                ),
+            );
+            return;
+        }
+        Err(err) => panic!("failed to stage isolated pinned browser cache: {err}"),
+    };
+
     let ws = default_workspace_root();
     let registry = default_registry_dir(&ws);
     let mut req = ValidateRequest::for_target("foxhound");
@@ -108,6 +137,7 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
     req.guarantee_axis = guarantee_axis;
     req.scenario_filter = Some("rendered".to_owned());
     req.trial_timeout = Duration::from_secs(60);
+    req.browsers_path = Some(isolated_browsers_path);
 
     let report = validate_competitor(&req).expect("foxhound rendered validate run");
     assert!(

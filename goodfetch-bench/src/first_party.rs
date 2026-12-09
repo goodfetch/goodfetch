@@ -14,14 +14,16 @@
 )]
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::browser_cache::{CacheLocation, Platform};
+use goodfetch_engine::browser_cache::{
+    BuildPlatform, CHROME_FOR_TESTING, CacheLocation, Platform, entry_present,
+};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -32,6 +34,7 @@ use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_extractor::{Attempts, BuiltIn, Chosen, Context, Document, Serialization, formats};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::page::{Asked, FormatsRequest};
@@ -163,6 +166,12 @@ pub fn foxhound_settings_for_scenario(
             "block_classification": defaults_on,
         }),
     );
+    if scenario == "rendered" && matched {
+        settings_obj.insert(
+            "browser".to_owned(),
+            json!({ "block_classification": false }),
+        );
+    }
     settings_obj.insert("run_state".to_owned(), json!({ "durability": durability }));
     settings_obj.insert(
         "site_preferences".to_owned(),
@@ -341,26 +350,50 @@ fn write_ndjson_stdout(msg: &WarmMessageOut) -> Result<(), MicroError> {
         })
 }
 
-/// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
-fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-    let started = Instant::now();
-    match execute_foxhound_inner(spec) {
+struct FoxhoundTrialError {
+    source: MicroError,
+    browser_launched: bool,
+}
+
+impl From<MicroError> for FoxhoundTrialError {
+    fn from(source: MicroError) -> Self {
+        Self {
+            source,
+            browser_launched: false,
+        }
+    }
+}
+
+fn trial_output_from_result(
+    result: Result<AdapterTrialOutput, FoxhoundTrialError>,
+    elapsed_ms: f64,
+) -> AdapterTrialOutput {
+    match result {
         Ok(mut out) => {
-            out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            out.elapsed_ms = elapsed_ms;
             out
         }
         Err(err) => AdapterTrialOutput {
             ok: false,
-            error: Some(err.to_string()),
+            error: Some(err.source.to_string()),
             pages_fetched: 0,
             items: Vec::new(),
-            browser_launched: false,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            browser_launched: err.browser_launched,
+            elapsed_ms,
         },
     }
 }
 
-fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
+/// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
+fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
+    let started = Instant::now();
+    let result = execute_foxhound_inner(spec);
+    trial_output_from_result(result, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn execute_foxhound_inner(
+    spec: &AdapterTrialSpec,
+) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
     })?;
@@ -445,13 +478,15 @@ fn execute_foxhound_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput,
     })
 }
 
-/// Locates the Browser cache root containing a pinned Chrome for Testing build
-/// for Foxhound's `rendered` scenario.
+/// Locates the Browser cache root containing the pinned Chrome for Testing
+/// build for Foxhound's `rendered` scenario.
 ///
 /// Checks explicit `browsers_path` (`GOODFETCH_BROWSERS_PATH`),
-/// `$GOODFETCH_HOME/browsers`, and user cache/data roots, recognizing both the
-/// canonical ADR 0098 `<root>/browser/chrome-for-testing/<ver>/files/<exe>`
-/// layout and the flat `<root>/chrome-for-testing/<ver>/files/<exe>` layout.
+/// `$GOODFETCH_HOME/browsers`, and user cache/data roots, matching ONLY the
+/// canonical ADR 0098 `<root>/browser/chrome-for-testing/<PINNED_BUILD>/files/<exe>`
+/// layout with a readable `entry.json` (normalizing `<parent>/browser` back to
+/// `<parent>`). Flat `<root>/chrome-for-testing/` layouts and stale build
+/// versions are never accepted.
 ///
 /// # Errors
 ///
@@ -470,6 +505,9 @@ pub fn resolve_foxhound_browsers_path(
     };
     let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
         return Err("no pinned Chrome for Testing executable path for this platform".to_owned());
+    };
+    let Some(artifact_id) = pinned_chrome_for_testing_artifact(build_platform) else {
+        return Err("no pinned Chrome for Testing artifact metadata for this platform".to_owned());
     };
 
     let mut candidates = Vec::new();
@@ -491,29 +529,51 @@ pub fn resolve_foxhound_browsers_path(
     }
 
     for root in &candidates {
-        if cache_has_chrome_for_testing(root, rel_exe) {
-            return Ok(root.clone());
+        if let Some(canonical) = canonical_cache_root(root, &artifact_id, rel_exe) {
+            return Ok(canonical);
         }
     }
     Err(format!(
-        "pinned Chrome for Testing not found in {candidates:?}; run `foxhound browser install`"
+        "pinned Chrome for Testing `{}` not found in {candidates:?}; run `foxhound browser install`",
+        artifact_id.build
     ))
 }
 
-fn cache_has_chrome_for_testing(root: &Path, rel_exe: &str) -> bool {
-    for cft_dir in [
-        root.join("browser").join("chrome-for-testing"),
-        root.join("chrome-for-testing"),
-    ] {
-        if let Ok(entries) = std::fs::read_dir(&cft_dir)
-            && entries
-                .flatten()
-                .any(|entry| entry.path().join("files").join(rel_exe).is_file())
-        {
-            return true;
-        }
+fn pinned_chrome_for_testing_artifact(build_platform: BuildPlatform) -> Option<ArtifactId> {
+    goodfetch_collie::pinned_artifacts()
+        .into_iter()
+        .find(|pin| {
+            pin.id.kind == ArtifactKind::Browser
+                && pin.id.name == CHROME_FOR_TESTING
+                && pin.platform == Some(build_platform)
+        })
+        .map(|pin| pin.id)
+}
+
+fn has_pinned_chrome_entry(root: &Path, artifact_id: &ArtifactId, rel_exe: &str) -> bool {
+    entry_present(root, artifact_id)
+        && CacheLocation::new(root, Some(root.to_path_buf()))
+            .artifact_files(artifact_id)
+            .join(rel_exe)
+            .is_file()
+}
+
+fn canonical_cache_root(
+    candidate: &Path,
+    artifact_id: &ArtifactId,
+    rel_exe: &str,
+) -> Option<PathBuf> {
+    if has_pinned_chrome_entry(candidate, artifact_id, rel_exe) {
+        return Some(candidate.to_path_buf());
     }
-    false
+    if candidate.file_name() == Some(OsStr::new(artifact_id.kind.as_str()))
+        && let Some(parent) = candidate.parent()
+        && !parent.as_os_str().is_empty()
+        && has_pinned_chrome_entry(parent, artifact_id, rel_exe)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
 }
 
 fn resolve_host_foxhound_browsers_path() -> Result<PathBuf, String> {
@@ -582,6 +642,23 @@ fn attached_browser_launched(
     report_browser_time_ms > 0 || (fetch_tier == "browser" && succeeded > 0)
 }
 
+fn finalize_linked_crawl_result(
+    result: Result<FoxhoundCrawlOutcome, MicroError>,
+    work: &CountedWork,
+) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
+    match result {
+        Ok(mut outcome) => {
+            outcome.browser_launched =
+                linked_browser_launched(work, outcome.report_browser_time_ms);
+            Ok(outcome)
+        }
+        Err(source) => Err(FoxhoundTrialError {
+            source,
+            browser_launched: linked_browser_launched(work, 0),
+        }),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, extraction flag, and label"
@@ -596,7 +673,7 @@ fn run_foxhound_linked_crawl(
     read_dataset: bool,
     expected_pages: u64,
     label: &str,
-) -> Result<FoxhoundCrawlOutcome, MicroError> {
+) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
     let work = metrics.counted_work().clone();
     let identity = Identity {
         product: Product::Foxhound,
@@ -638,7 +715,7 @@ fn run_foxhound_linked_crawl(
         },
     };
 
-    let mut outcome = run_in_memory_engine(
+    let crawl_res = run_in_memory_engine(
         engine,
         deps,
         label,
@@ -654,9 +731,8 @@ fn run_foxhound_linked_crawl(
                 label,
             )
         },
-    )?;
-    outcome.browser_launched = linked_browser_launched(&work, outcome.report_browser_time_ms);
-    Ok(outcome)
+    );
+    finalize_linked_crawl_result(crawl_res, &work)
 }
 
 #[expect(
@@ -838,7 +914,7 @@ where
         .as_u64()
         .or_else(|| report["pages"]["succeeded"].as_u64())
         .or_else(|| report["counts"]["succeeded"].as_u64())
-        .unwrap_or(1);
+        .unwrap_or(0);
     let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
     Ok(FoxhoundCrawlOutcome {
         succeeded,
@@ -1185,45 +1261,153 @@ mod tests {
     }
 
     #[test]
-    fn resolve_foxhound_browsers_path_finds_nested_and_flat_layouts_with_precedence() {
-        let Some(build_platform) = Platform::current().build_platform() else {
+    fn drive_foxhound_crawl_defaults_missing_requests_to_zero_not_browser_launched() {
+        let runtime = build_runtime("foxhound-rpc-absent-requests", 2, 1).expect("runtime");
+        runtime.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(srv_r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str().expect("method");
+                    let result = match method {
+                        "run.finish" => json!({ "lifecycle": "finished" }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    srv_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write reply");
+                    srv_w.flush().await.expect("flush reply");
+                }
+            });
+
+            let (cli_r, cli_w) = tokio::io::split(client_io);
+            let outcome = drive_foxhound_crawl(
+                cli_r,
+                cli_w,
+                "http://rendered.localhost:8080/sites/5/1",
+                &json!({}),
+                false,
+                5,
+                "test/foxhound-rpc-absent",
+            )
+            .await
+            .expect("drive_foxhound_crawl succeeds");
+            assert_eq!(outcome.succeeded, 0);
+            assert_eq!(outcome.report_browser_time_ms, 0);
+            assert!(
+                !attached_browser_launched(
+                    "browser",
+                    outcome.succeeded,
+                    outcome.report_browser_time_ms
+                ),
+                "finished crawl with absent requests must never report browser_launched = true"
+            );
+
+            let _ = srv_set.join_next().await;
+        });
+    }
+
+    fn write_browser_entry(entry_dir: &Path, build: &str, rel_exe: &str, with_entry_json: bool) {
+        let exe = entry_dir.join("files").join(rel_exe);
+        std::fs::create_dir_all(exe.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&exe, b"stub").expect("write exe");
+        if with_entry_json {
+            let entry = json!({
+                "format_version": "0.1",
+                "artifact": {
+                    "kind": "browser",
+                    "name": "chrome-for-testing",
+                    "build": build,
+                },
+                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "installed_at": "2026-01-05T09:00:00Z",
+                "used_at": "2026-01-05T09:00:00Z",
+            });
+            std::fs::write(entry_dir.join("entry.json"), entry.to_string()).expect("write entry");
+        }
+    }
+
+    #[test]
+    fn resolve_foxhound_browsers_path_enforces_canonical_pinned_layout() {
+        let Some(rel_exe) = Platform::current()
+            .build_platform()
+            .and_then(BuildPlatform::chrome_for_testing_executable)
+        else {
             return;
         };
-        let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
-            return;
-        };
+        let pinned_build = goodfetch_test_support::CHROME_FOR_TESTING_BUILD;
         let tmp = TempDir::new().expect("tempdir");
 
-        // Canonical ADR 0098 layout: <cache>/browsers/browser/chrome-for-testing/<ver>/files/<exe>.
+        // Canonical ADR 0098 layout: <cache>/browsers/browser/chrome-for-testing/<PINNED_BUILD>/{entry.json,files/<exe>}.
         let cache_home = tmp.path().join("cache-goodfetch");
-        let nested_root = cache_home.join("browsers");
-        let nested_exe = nested_root
-            .join("browser")
-            .join("chrome-for-testing")
-            .join("156.0.8078.4")
-            .join("files")
-            .join(rel_exe);
-        std::fs::create_dir_all(nested_exe.parent().expect("parent")).expect("mkdirs");
-        std::fs::write(&nested_exe, b"stub").expect("write");
+        let canonical_root = cache_home.join("browsers");
+        let cft =
+            |root: &Path, build: &str| root.join("browser").join("chrome-for-testing").join(build);
+        write_browser_entry(
+            &cft(&canonical_root, pinned_build),
+            pinned_build,
+            rel_exe,
+            true,
+        );
+        let fallback = std::slice::from_ref(&cache_home);
         assert_eq!(
-            resolve_foxhound_browsers_path(None, None, std::slice::from_ref(&cache_home))
-                .expect("nested cache layout"),
-            nested_root
+            resolve_foxhound_browsers_path(None, None, fallback).expect("canonical cache layout"),
+            canonical_root
         );
 
-        // Flat layout: <explicit>/chrome-for-testing/<ver>/files/<exe> takes precedence when explicit.
-        let explicit_root = tmp.path().join("explicit-browsers");
-        let flat_exe = explicit_root
-            .join("chrome-for-testing")
-            .join("156.0.8078.4")
-            .join("files")
-            .join(rel_exe);
-        std::fs::create_dir_all(flat_exe.parent().expect("parent")).expect("mkdirs");
-        std::fs::write(&flat_exe, b"stub").expect("write");
+        // Flat layout (<root>/chrome-for-testing/...) MUST be rejected and never shadow valid fallback.
+        let flat_root = tmp.path().join("flat-browsers");
+        write_browser_entry(
+            &flat_root.join("chrome-for-testing").join(pinned_build),
+            pinned_build,
+            rel_exe,
+            true,
+        );
+        assert!(resolve_foxhound_browsers_path(Some(&flat_root), None, &[]).is_err());
         assert_eq!(
-            resolve_foxhound_browsers_path(Some(&explicit_root), None, &[cache_home])
-                .expect("explicit overrides fallback"),
-            explicit_root
+            resolve_foxhound_browsers_path(Some(&flat_root), None, fallback)
+                .expect("falls back past flat layout"),
+            canonical_root
+        );
+
+        // Missing entry.json MUST be rejected.
+        let no_entry_root = tmp.path().join("missing-entry-json");
+        write_browser_entry(
+            &cft(&no_entry_root, pinned_build),
+            pinned_build,
+            rel_exe,
+            false,
+        );
+        assert!(resolve_foxhound_browsers_path(Some(&no_entry_root), None, &[]).is_err());
+
+        // Stale Chrome build MUST NOT match or shadow a valid pinned build in a later fallback.
+        let stale_root = tmp.path().join("stale-browsers");
+        write_browser_entry(&cft(&stale_root, "99.0.0.1"), "99.0.0.1", rel_exe, true);
+        assert!(resolve_foxhound_browsers_path(Some(&stale_root), None, &[]).is_err());
+        assert_eq!(
+            resolve_foxhound_browsers_path(Some(&stale_root), None, fallback)
+                .expect("stale explicit must not shadow valid fallback"),
+            canonical_root
+        );
+
+        // Passing `<parent>/browser` normalizes back to `<parent>` and takes precedence over fallback.
+        let explicit_parent = tmp.path().join("explicit-parent");
+        write_browser_entry(
+            &cft(&explicit_parent, pinned_build),
+            pinned_build,
+            rel_exe,
+            true,
+        );
+        assert_eq!(
+            resolve_foxhound_browsers_path(Some(&explicit_parent.join("browser")), None, fallback)
+                .expect("normalizes <parent>/browser back to <parent>"),
+            explicit_parent
         );
 
         let empty = tmp.path().join("empty");
@@ -1249,5 +1433,73 @@ mod tests {
         assert!(attached_browser_launched("http", 5, 10));
         assert!(attached_browser_launched("browser", 5, 0));
         assert!(!attached_browser_launched("browser", 0, 0));
+    }
+
+    #[test]
+    fn linked_error_path_preserves_browser_launched_from_counted_work() {
+        let runtime = build_runtime("foxhound-linked-err-test", 2, 1).expect("runtime");
+        runtime.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(srv_r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str().expect("method");
+                    let result = match method {
+                        "run.finish" => json!({ "lifecycle": "failed" }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    srv_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write reply");
+                    srv_w.flush().await.expect("flush reply");
+                }
+            });
+
+            let (cli_r, cli_w) = tokio::io::split(client_io);
+            let err_res = drive_foxhound_crawl(
+                cli_r,
+                cli_w,
+                "http://rendered.localhost:8080/sites/5/1",
+                &json!({}),
+                false,
+                5,
+                "test/foxhound-linked-err",
+            )
+            .await;
+            assert!(err_res.is_err());
+
+            let launched_work = CountedWork::default();
+            launched_work.count(Row::ContextsCreated);
+            let failed_with_browser = finalize_linked_crawl_result(err_res, &launched_work)
+                .map(|_| unreachable!("error expected"));
+            let out = trial_output_from_result(failed_with_browser, 12.5);
+            assert!(!out.ok);
+            assert!(out.error.is_some());
+            assert!(
+                out.browser_launched,
+                "linked error path must preserve browser_launched when browser contexts were created before failure"
+            );
+
+            let empty_work = CountedWork::default();
+            let failed_without_browser = finalize_linked_crawl_result(
+                Err(MicroError::WorkerFailed {
+                    brick: "test/no-browser".to_owned(),
+                    detail: "failed before launch".to_owned(),
+                }),
+                &empty_work,
+            )
+            .map(|_| unreachable!("error expected"));
+            let out_no_browser = trial_output_from_result(failed_without_browser, 3.0);
+            assert!(!out_no_browser.ok);
+            assert!(!out_no_browser.browser_launched);
+
+            let _ = srv_set.join_next().await;
+        });
     }
 }

@@ -1323,6 +1323,29 @@ impl Drop for ClosingOnDrop {
     }
 }
 
+/// Completes a browser-fetch hop's [`EnginePage`] after its body finishes:
+/// records retained bytes and releases healthy whole-body hops back to the
+/// Session, or closes cut hops immediately.
+async fn finish_hop_body(
+    sessions: &crate::sessions::Sessions,
+    session: &SessionId,
+    mut engine_page: crate::sessions::EnginePage,
+    reuse: crate::page_value::ReleaseOptions,
+    body: browser_fetch::Body,
+) -> FetchedBody {
+    match body {
+        browser_fetch::Body::Whole(bytes) => {
+            engine_page.record_retained_body(bytes.len());
+            sessions.release_hop_page(session, engine_page, reuse);
+            FetchedBody::Whole(bytes)
+        }
+        browser_fetch::Body::Cut { received, expected } => {
+            engine_page.close().await;
+            FetchedBody::Cut { received, expected }
+        }
+    }
+}
+
 /// Owns the [`crate::sessions::EnginePage`] and paused [`browser_fetch::PendingBody`]
 /// handed out by `BrowserPages::fetch` until the caller reads or aborts it
 /// (issue 1632).
@@ -1356,15 +1379,14 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
             })
             .await;
             match result {
-                Ok(browser_fetch::Body::Whole(bytes)) => {
-                    self.sessions
-                        .release_hop_page(&self.session, engine_page, self.reuse);
-                    Ok(FetchedBody::Whole(bytes))
-                }
-                Ok(browser_fetch::Body::Cut { received, expected }) => {
-                    engine_page.close().await;
-                    Ok(FetchedBody::Cut { received, expected })
-                }
+                Ok(body) => Ok(finish_hop_body(
+                    &self.sessions,
+                    &self.session,
+                    engine_page,
+                    self.reuse,
+                    body,
+                )
+                .await),
                 Err(error) => {
                     engine_page.close().await;
                     Err(error)
@@ -1802,20 +1824,14 @@ impl BrowserPages for Opener {
             };
             let (response, body, forwarded) = match opened {
                 browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    let body = match fetched.body {
-                        browser_fetch::Body::Whole(bytes) => {
-                            self.pages.sessions.release_hop_page(
-                                &session,
-                                engine_page,
-                                request.reuse,
-                            );
-                            FetchedBody::Whole(bytes)
-                        }
-                        browser_fetch::Body::Cut { received, expected } => {
-                            engine_page.close().await;
-                            FetchedBody::Cut { received, expected }
-                        }
-                    };
+                    let body = finish_hop_body(
+                        &self.pages.sessions,
+                        &session,
+                        engine_page,
+                        request.reuse,
+                        fetched.body,
+                    )
+                    .await;
                     (fetched.response, body, forwarded)
                 }
                 browser_fetch::Opened::Paused {

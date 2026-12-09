@@ -1,0 +1,7 @@
+# Which of goodfetch-sink-http's top-level modules may import which (ADR 0126).
+[modules]
+config = ["error"]
+error = []
+files = ["config", "error"]
+protocol = ["config", "error"]
+table = ["config", "error"]

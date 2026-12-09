@@ -65,9 +65,10 @@ pub use schedule::{
 };
 pub use sftp::{SftpDestination, SftpError, map_sftp_error};
 pub use sink_process::{
-    CachedSinkProcess, ENGINE_VERSION, ENV_DATABASE, ENV_DESTINATION, ENV_PROCESS_DIR, ENV_TARGET,
-    Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink,
-    SinkProcessSpec, default_search_dirs, first_party_sink_process, map_sink_process_failure,
+    CachedSinkProcess, ENGINE_VERSION, ENV_DATABASE, ENV_DESTINATION, ENV_FILES_JSON,
+    ENV_PROCESS_DIR, ENV_SCHEMA_JSON, ENV_SINK_NAME, ENV_TARGET, Sha256Digest, SinkProcessCache,
+    SinkProcessError, SinkProcessLaunch, SinkProcessSink, SinkProcessSpec, default_search_dirs,
+    first_party_sink_process, map_sink_process_failure,
 };
 pub use smtp_sink::{SmtpError, SmtpSink, map_smtp_error};
 pub use sqlite::{SqliteError, SqliteSink};

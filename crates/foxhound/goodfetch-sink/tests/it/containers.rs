@@ -23,8 +23,9 @@ use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use goodfetch_protocol::foxhound::sink::SinkType;
 use goodfetch_sink::{default_search_dirs, first_party_sink_process};
@@ -36,55 +37,72 @@ use goodfetch_test_support::{
 use goodfetch_test_support::{child_cargo, unicode_record};
 use serde_json::Value;
 
+/// Locates a built first-party Sink process executable beside the test binary
+/// (or builds it once via sanitized `child_cargo` if absent).
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test once-per-process binary location cache"
+)]
+pub(crate) fn sink_process_binary(sink_type: SinkType) -> PathBuf {
+    static BINS: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
+    let spec = first_party_sink_process(sink_type).expect("first-party sink process spec");
+    let cache = BINS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(path) = cache.lock().unwrap().get(spec.binary_name()).cloned() {
+        return path;
+    }
+    let filename = spec.executable_filename();
+    for dir in default_search_dirs() {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            cache
+                .lock()
+                .unwrap()
+                .insert(spec.binary_name().to_owned(), candidate.clone());
+            return candidate;
+        }
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("workspace root")
+        .to_path_buf();
+    let mut cmd = child_cargo::command("cargo");
+    cmd.current_dir(&workspace_root).args([
+        "build",
+        "-p",
+        spec.binary_name(),
+        "--bin",
+        spec.binary_name(),
+    ]);
+    let output = cmd.output().expect("spawn cargo build for sink process");
+    assert!(
+        output.status.success(),
+        "failed to build {}: {}",
+        spec.binary_name(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = default_search_dirs()
+        .into_iter()
+        .map(|dir| dir.join(&filename))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| workspace_root.join("target/debug").join(&filename));
+    assert!(
+        found.is_file(),
+        "built {} not found at {}",
+        spec.binary_name(),
+        found.display()
+    );
+    cache
+        .lock()
+        .unwrap()
+        .insert(spec.binary_name().to_owned(), found.clone());
+    found
+}
+
 /// Locates the built `goodfetch-plugin-sink-mongodb` executable beside the
 /// test binary (or builds it once via sanitized `child_cargo` if absent).
 pub(crate) fn mongodb_sink_binary() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
-        let filename = spec.executable_filename();
-        for dir in default_search_dirs() {
-            let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .expect("workspace root")
-            .to_path_buf();
-        let mut cmd = child_cargo::command("cargo");
-        cmd.current_dir(&workspace_root).args([
-            "build",
-            "-p",
-            spec.binary_name(),
-            "--bin",
-            spec.binary_name(),
-        ]);
-        let output = cmd.output().expect("spawn cargo build for mongodb sink");
-        assert!(
-            output.status.success(),
-            "failed to build {}: {}",
-            spec.binary_name(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        for dir in default_search_dirs() {
-            let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        let fallback = workspace_root.join("target/debug").join(&filename);
-        assert!(
-            fallback.is_file(),
-            "built {} not found at {}",
-            spec.binary_name(),
-            fallback.display()
-        );
-        fallback
-    })
-    .clone()
+    sink_process_binary(SinkType::Mongodb)
 }
 
 /// Builds a URL with RFC 3986 percent-encoded `user` and `pass` credentials

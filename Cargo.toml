@@ -254,6 +254,10 @@ goodfetch-session-pool = { path = "crates/foxhound/goodfetch-session-pool" }
 goodfetch-simulation = { path = "crates/goodfetch-simulation" }
 # Foxhound's Sinks; only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
 goodfetch-sink = { path = "crates/foxhound/goodfetch-sink" }
+# Shared stdio JSON-RPC, ADR 0127 HTTP error classification, Files-mode part
+# encoding, and table helpers for first-party HTTP Sink processes (ADR 0026;
+# issue 1187); only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
+goodfetch-sink-http = { path = "crates/foxhound/sinks/goodfetch-sink-http" }
 # Foxhound's SQL tab, DuckDB's read path; only crates under `crates/foxhound/` and `xtask` take it (ADR 0087).
 goodfetch-sql-tab = { path = "crates/foxhound/goodfetch-sql-tab" }
 # The protocol-aware test helpers; only ever a dev-dependency (ADR 0062's note

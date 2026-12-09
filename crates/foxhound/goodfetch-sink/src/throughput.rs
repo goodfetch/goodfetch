@@ -208,19 +208,41 @@ impl Preset {
                 initial_concurrency: 4,
                 max_concurrency: 16,
             },
-            // File transfer and cloud drives.
-            Some(
-                SinkType::Sftp
-                | SinkType::Ftp
-                | SinkType::GoogleDrive
-                | SinkType::Dropbox
-                | SinkType::Onedrive
-                | SinkType::Box,
-            ) => Self {
+            // File transfer (SFTP, FTP/FTPS).
+            Some(SinkType::Sftp | SinkType::Ftp) => Self {
                 rate: RateLimit::new(10, 10),
                 batch: BatchPolicy::new(10_000, 16 * 1024 * 1024),
                 initial_concurrency: 2,
                 max_concurrency: 8,
+            },
+            // Google Drive API v3: 10 req/s per user, 16 MiB upload chunks.
+            Some(SinkType::GoogleDrive) => Self {
+                rate: RateLimit::new(10, 10),
+                batch: BatchPolicy::new(10_000, 16 * 1024 * 1024),
+                initial_concurrency: 2,
+                max_concurrency: 8,
+            },
+            // Dropbox API v2: 4 concurrent uploads/sec per namespace to avoid
+            // `too_many_write_operations` contention.
+            Some(SinkType::Dropbox) => Self {
+                rate: RateLimit::new(4, 8),
+                batch: BatchPolicy::new(10_000, 16 * 1024 * 1024),
+                initial_concurrency: 2,
+                max_concurrency: 4,
+            },
+            // Microsoft Graph OneDrive/SharePoint: 10 req/s per tenant/app.
+            Some(SinkType::Onedrive) => Self {
+                rate: RateLimit::new(10, 10),
+                batch: BatchPolicy::new(10_000, 16 * 1024 * 1024),
+                initial_concurrency: 2,
+                max_concurrency: 4,
+            },
+            // Box Content API v2.0: 4 uploads/sec (1,000 API calls/min per user).
+            Some(SinkType::Box) => Self {
+                rate: RateLimit::new(4, 10),
+                batch: BatchPolicy::new(10_000, 16 * 1024 * 1024),
+                initial_concurrency: 2,
+                max_concurrency: 4,
             },
             // Email providers.
             Some(

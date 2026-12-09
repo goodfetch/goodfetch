@@ -15,4 +15,11 @@ sinks = [
     "sftp",
     "ftp",
     "mongodb",
+    "google_drive",
+    "google_sheets",
+    "dropbox",
+    "onedrive",
+    "box",
+    "airtable",
+    "notion",
 ]

@@ -28,6 +28,7 @@ mod sftp_ftp;
 // tokio_unstable` by `just simulate` and `just simulation`.
 #[cfg(tokio_unstable)]
 mod simulation;
+mod table_file_sinks;
 mod throughput;
 mod webhook;
 mod write_modes;

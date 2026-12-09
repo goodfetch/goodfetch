@@ -59,6 +59,12 @@ pub const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";
 pub const ENV_TARGET: &str = "GOODFETCH_SINK_TARGET";
 /// Environment variable supplying an optional explicit database / namespace name.
 pub const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
+/// Environment variable supplying the configured Sink name (`sinks.<name>`).
+pub const ENV_SINK_NAME: &str = "GOODFETCH_SINK_NAME";
+/// Environment variable supplying Files-mode encoding and part-rolling JSON.
+pub const ENV_FILES_JSON: &str = "GOODFETCH_SINK_FILES_JSON";
+/// Environment variable supplying Schema contract/flatten settings JSON.
+pub const ENV_SCHEMA_JSON: &str = "GOODFETCH_SINK_SCHEMA_JSON";
 /// Optional environment variable pointing to a directory containing built
 /// first-party Sink process binaries (used in development and tests).
 pub const ENV_PROCESS_DIR: &str = "GOODFETCH_SINK_PROCESS_DIR";
@@ -84,6 +90,7 @@ pub struct SinkProcessSpec {
     sink_type: SinkType,
     binary_name: &'static str,
     default_target: &'static str,
+    holds_files: bool,
 }
 
 impl SinkProcessSpec {
@@ -103,6 +110,12 @@ impl SinkProcessSpec {
     #[must_use]
     pub const fn default_target(self) -> &'static str {
         self.default_target
+    }
+
+    /// Whether this destination holds Files-mode numbered Export parts (ADR 0026).
+    #[must_use]
+    pub const fn holds_files(self) -> bool {
+        self.holds_files
     }
 
     /// Platform executable filename (appends `.exe` on Windows).
@@ -125,6 +138,49 @@ pub const fn first_party_sink_process(sink_type: SinkType) -> Option<SinkProcess
             sink_type: SinkType::Mongodb,
             binary_name: "goodfetch-plugin-sink-mongodb",
             default_target: "records",
+            holds_files: false,
+        }),
+        SinkType::GoogleDrive => Some(SinkProcessSpec {
+            sink_type: SinkType::GoogleDrive,
+            binary_name: "goodfetch-plugin-sink-google-drive",
+            default_target: "goodfetch",
+            holds_files: true,
+        }),
+        SinkType::GoogleSheets => Some(SinkProcessSpec {
+            sink_type: SinkType::GoogleSheets,
+            binary_name: "goodfetch-plugin-sink-google-sheets",
+            default_target: "records",
+            holds_files: false,
+        }),
+        SinkType::Dropbox => Some(SinkProcessSpec {
+            sink_type: SinkType::Dropbox,
+            binary_name: "goodfetch-plugin-sink-dropbox",
+            default_target: "goodfetch",
+            holds_files: true,
+        }),
+        SinkType::Onedrive => Some(SinkProcessSpec {
+            sink_type: SinkType::Onedrive,
+            binary_name: "goodfetch-plugin-sink-onedrive",
+            default_target: "goodfetch",
+            holds_files: true,
+        }),
+        SinkType::Box => Some(SinkProcessSpec {
+            sink_type: SinkType::Box,
+            binary_name: "goodfetch-plugin-sink-box",
+            default_target: "goodfetch",
+            holds_files: true,
+        }),
+        SinkType::Airtable => Some(SinkProcessSpec {
+            sink_type: SinkType::Airtable,
+            binary_name: "goodfetch-plugin-sink-airtable",
+            default_target: "records",
+            holds_files: false,
+        }),
+        SinkType::Notion => Some(SinkProcessSpec {
+            sink_type: SinkType::Notion,
+            binary_name: "goodfetch-plugin-sink-notion",
+            default_target: "records",
+            holds_files: false,
         }),
         _ => None,
     }
@@ -1150,6 +1206,10 @@ pub struct SinkProcessLaunch {
     pub target: String,
     /// Optional explicit database / namespace name.
     pub database: Option<String>,
+    /// Optional serialized Files-mode configuration (`GOODFETCH_SINK_FILES_JSON`).
+    pub files_json: Option<String>,
+    /// Optional serialized Schema configuration (`GOODFETCH_SINK_SCHEMA_JSON`).
+    pub schema_json: Option<String>,
     /// Write mode (`append`, `upsert`, `insert_only`, `replace`, `history`).
     pub mode: WriteMode,
     /// Optional key fields for keyed write modes.
@@ -1294,6 +1354,8 @@ impl SinkProcessSink {
             destination: config.destination,
             target: config.target,
             database: config.database,
+            files_json: config.files_json,
+            schema_json: config.schema_json,
             work_dir: work_dir.clone(),
             masks: config.masks,
         };
@@ -1427,6 +1489,8 @@ struct SinkProcessRestartConfig {
     destination: SecretString,
     target: String,
     database: Option<String>,
+    files_json: Option<String>,
+    schema_json: Option<String>,
     work_dir: PathBuf,
     masks: Masks,
 }
@@ -1820,8 +1884,15 @@ fn build_sink_process_command(config: &SinkProcessRestartConfig, verified_file: 
     command.env(COOKIE_VARIABLE, COOKIE);
     command.env(ENV_DESTINATION, config.destination.expose_secret());
     command.env(ENV_TARGET, &config.target);
+    command.env(ENV_SINK_NAME, &config.name);
     if let Some(ref db) = config.database {
         command.env(ENV_DATABASE, db);
+    }
+    if let Some(ref files_json) = config.files_json {
+        command.env(ENV_FILES_JSON, files_json);
+    }
+    if let Some(ref schema_json) = config.schema_json {
+        command.env(ENV_SCHEMA_JSON, schema_json);
     }
     #[cfg(windows)]
     #[expect(
@@ -1933,7 +2004,27 @@ mod tests {
         assert_eq!(spec.binary_name(), "goodfetch-plugin-sink-mongodb");
         assert_eq!(spec.default_target(), "records");
         assert_eq!(spec.sink_type(), SinkType::Mongodb);
+        assert!(!spec.holds_files());
         assert!(first_party_sink_process(SinkType::Postgres).is_none());
+    }
+
+    #[rstest]
+    #[case::google_drive(SinkType::GoogleDrive, "goodfetch-plugin-sink-google-drive", true)]
+    #[case::google_sheets(SinkType::GoogleSheets, "goodfetch-plugin-sink-google-sheets", false)]
+    #[case::dropbox(SinkType::Dropbox, "goodfetch-plugin-sink-dropbox", true)]
+    #[case::onedrive(SinkType::Onedrive, "goodfetch-plugin-sink-onedrive", true)]
+    #[case::box_sink(SinkType::Box, "goodfetch-plugin-sink-box", true)]
+    #[case::airtable(SinkType::Airtable, "goodfetch-plugin-sink-airtable", false)]
+    #[case::notion(SinkType::Notion, "goodfetch-plugin-sink-notion", false)]
+    fn table_and_file_sinks_are_registered_as_first_party_sink_processes(
+        #[case] sink_type: SinkType,
+        #[case] binary_name: &str,
+        #[case] holds_files: bool,
+    ) {
+        let spec = first_party_sink_process(sink_type).expect("registered sink process");
+        assert_eq!(spec.sink_type(), sink_type);
+        assert_eq!(spec.binary_name(), binary_name);
+        assert_eq!(spec.holds_files(), holds_files);
     }
 
     #[test]
@@ -2223,6 +2314,8 @@ mod tests {
                     destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
                     target: "records".to_owned(),
                     database: None,
+                    files_json: None,
+                    schema_json: None,
                     mode: WriteMode::Append,
                     key: None,
                     clock: Clock::system(),
@@ -2455,6 +2548,8 @@ mod tests {
                     destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
                     target: "records".to_owned(),
                     database: None,
+                    files_json: None,
+                    schema_json: None,
                     mode: WriteMode::Append,
                     key: None,
                     clock: Clock::system(),

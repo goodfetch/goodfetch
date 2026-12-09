@@ -561,6 +561,25 @@ impl Destination<'_> {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(spec.default_target())
             .to_owned();
+        let files_json = spec.holds_files().then(|| {
+            let cfg = FilesConfig::from_settings_with_rotation(
+                self.settings.files.as_ref(),
+                self.files_rotation,
+            );
+            serde_json::json!({
+                "format": cfg.format,
+                "compression": cfg.compression,
+                "max_records": cfg.max_records,
+                "max_bytes": cfg.max_bytes,
+                "max_age_ms": u64::try_from(cfg.max_age.as_millis()).unwrap_or(u64::MAX).max(1),
+            })
+            .to_string()
+        });
+        let schema_json = self
+            .settings
+            .schema
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
         let sink = SinkProcessSink::start_async(
             owner,
             SinkProcessLaunch {
@@ -569,6 +588,8 @@ impl Destination<'_> {
                 destination: resolved_dest,
                 target,
                 database: None,
+                files_json,
+                schema_json,
                 mode,
                 key: self.settings.key.clone(),
                 clock,
@@ -949,12 +970,44 @@ async fn judge_destination_endpoint_with(
     if let Some(is_srv) = mongodb_uri_scheme(trimmed) {
         return judge_mongodb_uri_with(endpoint, no_private_endpoints, trimmed, is_srv).await;
     }
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        for key in ["api_base", "upload_base", "endpoint"] {
+            if let Some(raw_ep) = map.get(key).and_then(serde_json::Value::as_str)
+                && let Ok(ep_url) = Url::parse(raw_ep.trim())
+                && matches!(ep_url.scheme(), "http" | "https")
+            {
+                endpoint
+                    .judge(&ep_url)
+                    .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+                if let Some(host) = ep_url.host_str() {
+                    let port = ep_url
+                        .port_or_known_default()
+                        .unwrap_or(if ep_url.scheme() == "https" { 443 } else { 80 });
+                    endpoint
+                        .judge_host(ep_url.as_str(), host, port)
+                        .await
+                        .map_err(|_| {
+                            "Sink destination endpoint refused by egress policy".to_owned()
+                        })?;
+                }
+            }
+        }
+        return Ok(());
+    }
     let Ok(url) = Url::parse(trimmed) else {
         return judge_libpq_dsn_with(endpoint, trimmed).await;
     };
     let endpoint_param = url
         .query_pairs()
-        .find(|(k, _)| k == "endpoint" || k == "emulator_host")
+        .find(|(k, _)| {
+            matches!(
+                k.as_ref(),
+                "endpoint" | "emulator_host" | "api_base" | "upload_base"
+            )
+        })
         .map(|(_, v)| v.into_owned());
     if let Some(ep) = endpoint_param
         && let Ok(ep_url) = Url::parse(&ep).or_else(|_| Url::parse(&format!("http://{ep}")))
@@ -1188,6 +1241,8 @@ async fn judge_libpq_dsn_with(
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
         "postgres" | "postgresql" => Some(5432),
         "mysql" => Some(3306),
         "mongodb" | "mongodb+srv" => Some(27017),
@@ -1360,6 +1415,21 @@ fn mask_destination_components(placeholder: &str, destination: &str, mask: &Mask
             &SecretString::from(trimmed.to_owned()),
             Reach::Value,
         );
+    }
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        for (k, v) in &map {
+            let lower = k.to_ascii_lowercase();
+            if (is_credential_query_key(&lower) || lower == "refresh_token")
+                && let Some(val) = v.as_str()
+                && !val.is_empty()
+            {
+                join_secret_variants(mask, placeholder, val);
+            }
+        }
+        return;
     }
     let is_mongodb = mongodb_uri_scheme(trimmed).is_some();
     if is_mongodb && let Some((_, after_scheme)) = trimmed.split_once("://") {
@@ -1612,5 +1682,40 @@ mod tests {
                 "hash URI mask leaked `{secret}`: {masked}"
             );
         }
+    }
+
+    #[test]
+    fn json_destination_masks_oauth_tokens_and_enforces_egress_on_api_base() {
+        let masks = Masks::new();
+        let run_mask = masks.for_run(Redaction::On);
+        let dest = json!({
+            "access_token": "oauth_access_canary_912",
+            "refresh_token": "oauth_refresh_canary_913",
+            "api_base": "http://127.0.0.1:9999",
+        })
+        .to_string();
+        mask_destination_components("sinks.drive.destination", &dest, &run_mask);
+        for secret in ["oauth_access_canary_912", "oauth_refresh_canary_913"] {
+            let masked = masks.apply(&format!("log {secret}"), MaskScope::Kept);
+            assert!(!masked.contains(secret), "leaked `{secret}`: {masked}");
+        }
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let strict = endpoint_with_policy(true);
+            let relaxed = endpoint_with_policy(false);
+            assert!(
+                judge_destination_endpoint_with(&strict, true, &dest)
+                    .await
+                    .is_err(),
+                "private JSON api_base must be refused under no_private_endpoints"
+            );
+            judge_destination_endpoint_with(&relaxed, false, &dest)
+                .await
+                .expect("loopback JSON api_base allowed when no_private_endpoints is false");
+        });
     }
 }

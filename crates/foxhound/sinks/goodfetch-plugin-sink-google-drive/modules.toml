@@ -1,0 +1,4 @@
+# Which of goodfetch-plugin-sink-google-drive's top-level modules may import which (ADR 0126).
+[modules]
+backend = ["error"]
+error = []

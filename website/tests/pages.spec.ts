@@ -3,7 +3,7 @@
 // accessibility statement in its footer, and the header's switcher, the
 // version switcher, the copy buttons and the section-scoped search work.
 // Accessibility (axe) shards live in `pages-axe.spec.ts`.
-import { expect, test } from "@goodfetch/test-support/playwright";
+import { expect, expectAccessible, test } from "@goodfetch/test-support/playwright";
 import type { Locator, Page } from "@playwright/test";
 import { keptVersions, serveSite, sitemapPages, type Site } from "./site.ts";
 import { openHydratedPage, shardSitemapPages, sweepSitemapPages } from "./sitemap-sweep.ts";
@@ -18,21 +18,6 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await site.close();
-});
-
-// Docusaurus's `@docusaurus/theme-classic` renders `nprogress` (`#nprogress`
-// with `<div class="bar" role="bar">`) on slow client-side route transitions
-// (>200ms) and removes it after its fade-out. Wait for any in-flight progress
-// bar to detach before the `axe` fixture audits the settled page.
-test.afterEach(async ({ context }, testInfo) => {
-  if (testInfo.status !== testInfo.expectedStatus) {
-    return;
-  }
-  for (const openPage of context.pages()) {
-    if (openPage.url() !== "about:blank") {
-      await expect(openPage.locator("#nprogress")).toHaveCount(0);
-    }
-  }
 });
 
 /** Opens `path` under the base URL, and waits until React has hydrated it. */
@@ -90,6 +75,42 @@ test.describe(
       await expect(page).toHaveURL(site.at("foxhound"));
       await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(previousHeading);
     });
+  },
+);
+
+test(
+  "the route-transition progress bar has no invalid ARIA role and passes axe while mounted",
+  { annotation: { type: "covers", description: "story:1-116" } },
+  async ({ page }) => {
+    await open(page, "collie/install");
+    const previousHeading = (await page.getByRole("heading", { level: 1 }).textContent()) ?? "";
+    expect(previousHeading).not.toBe("");
+
+    const chunks = Promise.withResolvers<void>();
+    await page.route("**/assets/js/*.js", async (route) => {
+      await chunks.promise;
+      await route.continue();
+    });
+
+    try {
+      await page
+        .getByRole("navigation", { name: "Product" })
+        .getByRole("link", { name: "Foxhound" })
+        .click();
+
+      const bar = page.locator("#nprogress .bar");
+      await expect(bar).toBeVisible();
+      await expect(bar).not.toHaveAttribute("role");
+      await expect(bar).toHaveAttribute("aria-hidden", "true");
+      await expect(page.locator("#nprogress .spinner")).toHaveCount(0);
+      await expectAccessible(page);
+    } finally {
+      chunks.resolve();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+
+    await expect(page).toHaveURL(site.at("foxhound"));
+    await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(previousHeading);
   },
 );
 

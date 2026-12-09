@@ -36,10 +36,10 @@ use serde_json::{Value, json};
 use super::{PEER_PREPARE_MEMBER, PEER_REGISTER, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DrainDomainsRequest, DrainDomainsResponse,
-    EndedSourceError, HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest,
-    ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
-    PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
-    PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
+    EndedSourceError, FencedDomainMove, HandoffDomainRequest, HandoffDomainResponse,
+    ListDomainsRequest, ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
+    PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP,
+    PEER_REMOVE_MEMBER_MAP, PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
     RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, TransferredRefetchStop,
     compute_moves, install_ended_domain_snapshot, map_with_added_member, map_without_member,
     read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
@@ -281,6 +281,7 @@ fn decline_not_live_handoff(req: &HandoffDomainRequest, domain_key: &str) -> Val
         acked: false,
         map_epoch: req.map_epoch,
         installed: 0,
+        already_activated: false,
     })
     .expect("invariant: HandoffDomainResponse encodes")
 }
@@ -301,6 +302,15 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                 )
             })?;
             let domain_key = req.snapshot.domain_key.clone();
+            if req.adopted && state.is_activated(&req.to_run_id, &domain_key, req.map_epoch) {
+                return Ok(serde_json::to_value(HandoffDomainResponse {
+                    acked: true,
+                    map_epoch: req.map_epoch,
+                    installed: 0,
+                    already_activated: true,
+                })
+                .expect("invariant: HandoffDomainResponse encodes"));
+            }
             let offline_adopt_eligible = req.adopted && req.snapshot.pending.is_empty();
             let initially_live = state.runtime.is_live(&req.to_run_id).await;
             if !initially_live && !offline_adopt_eligible {
@@ -376,6 +386,7 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                 acked: true,
                 map_epoch: req.map_epoch,
                 installed,
+                already_activated: false,
             })
             .expect("invariant: HandoffDomainResponse encodes"))
         })
@@ -445,16 +456,30 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
             if let Some(new_map) = map_without_member(&old_map, &req.member) {
                 let mut all_domains: BTreeSet<String> =
                     state.known_domains_of(&req.crawl_id).into_iter().collect();
-                all_domains.extend(req.moving_domains);
+                all_domains.extend(req.moving_domains.iter().cloned());
                 let domain_list: Vec<String> = all_domains.into_iter().collect();
+                let req_moving: BTreeSet<&str> =
+                    req.moving_domains.iter().map(String::as_str).collect();
                 let mut hold_by_member = req.hold_by_member;
+                let mut fenced_moves = Vec::new();
                 for mv in compute_moves(&old_map, &new_map, &domain_list) {
                     if mv.from_member == req.member {
+                        if req.from_removal_drain && req_moving.contains(mv.domain_key.as_str()) {
+                            fenced_moves.push(FencedDomainMove {
+                                domain_key: mv.domain_key.clone(),
+                                from_member: mv.from_member,
+                                to_member: mv.to_member.clone(),
+                                map_epoch: new_map.map_epoch,
+                            });
+                        }
                         let entry = hold_by_member.entry(mv.to_member).or_default();
                         if !entry.contains(&mv.domain_key) {
                             entry.push(mv.domain_key);
                         }
                     }
+                }
+                if !fenced_moves.is_empty() {
+                    state.record_fenced_removals(&req.crawl_id, fenced_moves);
                 }
                 trace_publish_map(new_map.map_epoch);
                 record.map = new_map.clone();
@@ -464,10 +489,12 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
                     broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
                 }
             }
-            Ok(
-                serde_json::to_value(RemoveMemberMapResponse { map: record.map })
-                    .expect("invariant: RemoveMemberMapResponse encodes"),
-            )
+            let already_fenced_domains = state.fenced_removals_for(&req.crawl_id, &req.member);
+            Ok(serde_json::to_value(RemoveMemberMapResponse {
+                map: record.map,
+                already_fenced_domains,
+            })
+            .expect("invariant: RemoveMemberMapResponse encodes"))
         })
     }
 }
@@ -1497,6 +1524,7 @@ async fn archive_finished_crawl_departure(
                 member: member.to_owned(),
                 hold_by_member: BTreeMap::new(),
                 moving_domains: Vec::new(),
+                from_removal_drain: false,
             })
             .expect("invariant: RemoveMemberMapRequest encodes"),
         )
@@ -1581,6 +1609,13 @@ async fn drain_local_partition_for_removal(
 
     let now = ctx.clock.now();
     if now >= deadline {
+        if !moves.is_empty() {
+            let move_domains: Vec<String> = moves.iter().map(|m| m.domain_key.clone()).collect();
+            state.fence_live_domains(part_run_id, move_domains).await;
+            for mv in &moves {
+                trace_fence_domain(&mv.domain_key, member, &mv.to_member, new_map.map_epoch);
+            }
+        }
         state.flush_run_state(part_run_id).await;
         return;
     }
@@ -1644,6 +1679,7 @@ async fn request_removal_map(
                 member: member.to_owned(),
                 hold_by_member,
                 moving_domains: domain_list.to_vec(),
+                from_removal_drain: true,
             })
             .expect("invariant: RemoveMemberMapRequest encodes"),
         )

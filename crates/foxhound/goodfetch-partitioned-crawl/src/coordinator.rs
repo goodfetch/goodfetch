@@ -73,11 +73,11 @@ use crate::forwarding::{
     classify_incoming,
 };
 use crate::handoff::{
-    PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
-    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PEER_REROUTE_ADOPTED_DOMAIN,
-    PartitionAdoptHook, lookup_run_folder_in_index, read_partition_dataset_records_offline,
-    trace_assign_initial, trace_finish_fetch, trace_reroute_forward, trace_start_fetch,
-    try_distinct_domains_in_run_file,
+    FencedDomainMove, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
+    PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
+    PEER_REROUTE_ADOPTED_DOMAIN, PartitionAdoptHook, lookup_run_folder_in_index,
+    read_partition_dataset_records_offline, trace_assign_initial, trace_finish_fetch,
+    trace_reroute_forward, trace_start_fetch, try_distinct_domains_in_run_file,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
@@ -202,6 +202,10 @@ struct CrawlRegistry {
     /// `ActivateDomainHandler` so retried/fallback activations stay idempotent
     /// and never emit duplicate `admit_domain` transitions (ADR 0054).
     activated_domains: BTreeSet<(RunId, String, u64)>,
+    /// Domain handoffs already fenced during `on_removal_drain`, keyed by
+    /// Partitioned crawl ID, so a later `runs adopt` emits `adopt_handoff`
+    /// directly without duplicating `fence_domain` (ADRs 0054 and 0060).
+    fenced_removals: BTreeMap<RunId, BTreeSet<FencedDomainMove>>,
 }
 
 /// Shared state of the Partitioned crawl contribution on one engine instance.
@@ -245,6 +249,34 @@ impl State {
             domain_key.to_owned(),
             map_epoch,
         ))
+    }
+
+    fn record_fenced_removals(
+        &self,
+        crawl_id: &RunId,
+        moves: impl IntoIterator<Item = FencedDomainMove>,
+    ) {
+        self.registry
+            .write()
+            .fenced_removals
+            .entry(crawl_id.clone())
+            .or_default()
+            .extend(moves);
+    }
+
+    fn fenced_removals_for(&self, crawl_id: &RunId, from_member: &str) -> Vec<FencedDomainMove> {
+        self.registry
+            .read()
+            .fenced_removals
+            .get(crawl_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.from_member == from_member)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn live_map_handle(

@@ -492,7 +492,11 @@ impl AdoptPeerClient for FakeAdoptPeer {
         let map = self.new_map.clone();
         Box::pin(async move {
             assert_eq!(extension_method, PEER_REMOVE_MEMBER_MAP);
-            Ok(serde_json::to_value(RemoveMemberMapResponse { map }).unwrap())
+            Ok(serde_json::to_value(RemoveMemberMapResponse {
+                map,
+                already_fenced_domains: Vec::new(),
+            })
+            .unwrap())
         })
     }
 
@@ -517,12 +521,14 @@ impl AdoptPeerClient for FakeAdoptPeer {
                 acked: true,
                 map_epoch: req.map_epoch,
                 installed: req.snapshot.pending.len(),
+                already_activated: false,
             })
             .unwrap()),
             Some(FakeHandoffOutcome::Unacked) => Ok(serde_json::to_value(HandoffDomainResponse {
                 acked: false,
                 map_epoch: req.map_epoch,
                 installed: 0,
+                already_activated: false,
             })
             .unwrap()),
             Some(FakeHandoffOutcome::Error(message)) => Err(CallError::protocol(

@@ -242,6 +242,12 @@ pub struct HandoffDomainResponse {
     pub map_epoch: u64,
     /// Number of pending work items installed.
     pub installed: usize,
+    /// `true` when `runs adopt` reached a receiver that already activated this
+    /// `(target_run_id, domain_key, map_epoch)` during an earlier handoff
+    /// (so nothing was re-fenced and `runs adopt` must not re-emit trace
+    /// transitions).
+    #[serde(default)]
+    pub already_activated: bool,
 }
 
 /// Payload for `partition.activate_domain`.
@@ -256,6 +262,22 @@ pub struct ActivateDomainRequest {
     /// Domain key whose handoff was acknowledged.
     pub domain_key: String,
     /// Partition-map epoch of the completed handoff.
+    pub map_epoch: u64,
+}
+
+/// A domain handoff already fenced during `on_removal_drain` for a specific
+/// `(domain_key, from_member, to_member, map_epoch)` transition so a later
+/// `runs adopt` emits `adopt_handoff` directly without duplicating
+/// `fence_domain` (ADRs 0054 and 0060).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FencedDomainMove {
+    /// Domain key whose handoff was fenced.
+    pub domain_key: String,
+    /// Departing Group member that fenced the domain.
+    pub from_member: String,
+    /// Target owning Group member under `map_epoch`.
+    pub to_member: String,
+    /// Partition-map epoch under which `fence_domain` was emitted.
     pub map_epoch: u64,
 }
 
@@ -274,6 +296,10 @@ pub struct RemoveMemberMapRequest {
     /// also compute fences from its authoritative map.
     #[serde(default)]
     pub moving_domains: Vec<String>,
+    /// `true` when sent by `on_removal_drain`, which immediately fences the
+    /// departing member's `moving_domains` under the newly published map epoch.
+    #[serde(default)]
+    pub from_removal_drain: bool,
 }
 
 /// Response for `partition.remove_member_map`.
@@ -281,6 +307,11 @@ pub struct RemoveMemberMapRequest {
 pub struct RemoveMemberMapResponse {
     /// Current [`PartitionMap`] without the removed member.
     pub map: PartitionMap,
+    /// Domain handoffs already fenced by `on_removal_drain` for this departed
+    /// member so `runs adopt` skips re-emitting `fence_domain` for the same
+    /// `(domain_key, from_member, to_member, map_epoch)` transition.
+    #[serde(default)]
+    pub already_fenced_domains: Vec<FencedDomainMove>,
 }
 
 /// Payload for `partition.list_domains`.
@@ -903,11 +934,55 @@ fn read_kept_domain_snapshot(
 /// standalone Run (ADRs 0052, 0054 and 0055).
 pub struct PartitionAdoptHook;
 
-async fn adopt_one_domain_snapshot(
-    peer: &Arc<dyn AdoptPeerClient>,
-    crawl_id: &RunId,
+struct AdoptTarget<'a> {
+    peer: &'a Arc<dyn AdoptPeerClient>,
+    crawl_id: &'a RunId,
     partition_index: u32,
-    departed: &str,
+    departed: &'a str,
+    already_fenced: &'a BTreeSet<FencedDomainMove>,
+}
+
+async fn activate_adopted_domain(
+    target: &AdoptTarget<'_>,
+    owner: &PartitionSlot,
+    domain_key: String,
+    map_epoch: u64,
+) -> Result<(), CallError> {
+    // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
+    // `handoffState[d] \in {"fenced", "drained", "sent"}`): skip
+    // `fence_domain` when `on_removal_drain` already fenced this
+    // exact `(domain, from, to, map_epoch)` move.
+    let fenced_move = FencedDomainMove {
+        domain_key: domain_key.clone(),
+        from_member: target.departed.to_owned(),
+        to_member: owner.member.clone(),
+        map_epoch,
+    };
+    if !target.already_fenced.contains(&fenced_move) {
+        trace_fence_domain(&domain_key, target.departed, &owner.member, map_epoch);
+    }
+    trace_adopt_handoff(&domain_key, target.departed, &owner.member, map_epoch);
+    let activate = ActivateDomainRequest {
+        crawl_id: target.crawl_id.clone(),
+        target_run_id: owner.run_id.clone(),
+        member: owner.member.clone(),
+        domain_key,
+        map_epoch,
+    };
+    let _ = target
+        .peer
+        .call_member_extension(
+            owner.member.clone(),
+            owner.peer_address.clone(),
+            PEER_ACTIVATE_DOMAIN.to_owned(),
+            serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn adopt_one_domain_snapshot(
+    target: &AdoptTarget<'_>,
     current_map: &mut PartitionMap,
     snapshot: DomainHandoffSnapshot,
     stops: Vec<TransferredRefetchStop>,
@@ -919,9 +994,9 @@ async fn adopt_one_domain_snapshot(
     for _ in 0..max_attempts {
         let owner = current_map.owner_of(&domain_key).clone();
         let req = HandoffDomainRequest {
-            crawl_id: crawl_id.clone(),
-            from_partition: partition_index,
-            from_member: departed.to_owned(),
+            crawl_id: target.crawl_id.clone(),
+            from_partition: target.partition_index,
+            from_member: target.departed.to_owned(),
             to_partition: owner.partition,
             to_run_id: owner.run_id.clone(),
             to_member: owner.member.clone(),
@@ -931,7 +1006,8 @@ async fn adopt_one_domain_snapshot(
             refetch_stops: stops.clone(),
             adopted: true,
         };
-        let raw = peer
+        let raw = target
+            .peer
             .call_member_extension(
                 owner.member.clone(),
                 owner.peer_address.clone(),
@@ -946,26 +1022,9 @@ async fn adopt_one_domain_snapshot(
             )
         })?;
         if ack.acked {
-            // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
-            // `handoffState[d] \in {"fenced", "drained", "sent"}`).
-            trace_fence_domain(&domain_key, departed, &owner.member, current_map.map_epoch);
-            trace_adopt_handoff(&domain_key, departed, &owner.member, current_map.map_epoch);
-            let activate = ActivateDomainRequest {
-                crawl_id: crawl_id.clone(),
-                target_run_id: owner.run_id.clone(),
-                member: owner.member.clone(),
-                domain_key,
-                map_epoch: current_map.map_epoch,
-            };
-            let _ = peer
-                .call_member_extension(
-                    owner.member.clone(),
-                    owner.peer_address.clone(),
-                    PEER_ACTIVATE_DOMAIN.to_owned(),
-                    serde_json::to_value(&activate)
-                        .expect("invariant: ActivateDomainRequest encodes"),
-                )
-                .await?;
+            if !ack.already_activated {
+                activate_adopted_domain(target, &owner, domain_key, current_map.map_epoch).await?;
+            }
             return Ok(Some(AdoptedRun {
                 run_id: owner.run_id,
                 owner: owner.member,
@@ -978,11 +1037,12 @@ async fn adopt_one_domain_snapshot(
         if !excluded_partitions.contains(&owner.partition) {
             excluded_partitions.push(owner.partition);
         }
-        let reroute_raw = peer
+        let reroute_raw = target
+            .peer
             .call_lead_extension(
                 PEER_REROUTE_ADOPTED_DOMAIN.to_owned(),
                 serde_json::to_value(RerouteAdoptedDomainRequest {
-                    crawl_id: crawl_id.clone(),
+                    crawl_id: target.crawl_id.clone(),
                     domain_key: domain_key.clone(),
                     excluded_partitions: excluded_partitions.clone(),
                 })
@@ -1060,6 +1120,7 @@ async fn adopt_empty_kept_partition(
                 member: departed.to_owned(),
                 hold_by_member: BTreeMap::new(),
                 moving_domains: Vec::new(),
+                from_removal_drain: false,
             })
             .expect("invariant: RemoveMemberMapRequest encodes"),
         )
@@ -1107,6 +1168,7 @@ impl RunAdoptHook for PartitionAdoptHook {
                         member: departed.clone(),
                         hold_by_member: BTreeMap::new(),
                         moving_domains,
+                        from_removal_drain: false,
                     })
                     .expect("invariant: RemoveMemberMapRequest encodes"),
                 )
@@ -1121,22 +1183,23 @@ impl RunAdoptHook for PartitionAdoptHook {
 
             let total_snapshots = export.snapshots.len();
             let mut current_map = map_resp.map;
+            let already_fenced: BTreeSet<FencedDomainMove> =
+                map_resp.already_fenced_domains.into_iter().collect();
+            let adopt_target = AdoptTarget {
+                peer: &peer,
+                crawl_id: &export.crawl_id,
+                partition_index: export.partition_index,
+                departed: &departed,
+                already_fenced: &already_fenced,
+            };
             let mut adopted = Vec::new();
             let mut handed_to_members = BTreeSet::new();
             let mut acked_domains = Vec::new();
             for snapshot in export.snapshots {
                 let domain_key = snapshot.domain_key.clone();
                 let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
-                match adopt_one_domain_snapshot(
-                    &peer,
-                    &export.crawl_id,
-                    export.partition_index,
-                    &departed,
-                    &mut current_map,
-                    snapshot,
-                    stops,
-                )
-                .await
+                match adopt_one_domain_snapshot(&adopt_target, &mut current_map, snapshot, stops)
+                    .await
                 {
                     Ok(Some(run)) => {
                         acked_domains.push(domain_key);

@@ -784,6 +784,10 @@ fn tls(
             .add(CertificateDer::from(certificate.clone()))
             .map_err(|error| format!("a trusted certificate is unusable: {error}"))?;
     }
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()

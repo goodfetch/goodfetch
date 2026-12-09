@@ -259,6 +259,10 @@ pub(crate) fn service_account(text: &str) -> Result<ServiceAccount, String> {
 pub(crate) fn assertion(account: &ServiceAccount, now: u64) -> Result<SecretString, &'static str> {
     let der = PrivateKeyDer::from_pem_slice(account.private_key.expose_secret().as_bytes())
         .map_err(|_| "is no PEM private key")?;
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let signer = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(der)

@@ -126,7 +126,7 @@ impl SharedTrust {
     /// presenting `client` when a server asks for a client certificate and
     /// offering HTTP/1.1 alone in ALPN, which a transport replaces.
     pub fn client_config(&self, client: Option<Arc<CertifiedKey>>) -> rustls::ClientConfig {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::ring_provider());
         let verifier = Deciding {
             inner: Verifier::new(&self.trust, &provider),
             shared: self.clone(),

@@ -23,7 +23,6 @@ use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, Setti
 use goodfetch_protocol::tls::{ClientCertificateConfiguration, TLS_CLIENT_CERTIFICATES};
 use rustls::SignatureScheme;
 use rustls::client::ResolvesClientCert;
-use rustls::crypto::ring;
 use rustls::sign::CertifiedKey;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
@@ -352,7 +351,7 @@ impl ClientCertificates {
             .map_err(ClientCertificateFailure::Secret)?;
         let key = read_private_key(value.expose_secret().as_bytes())
             .map_err(|error| unusable(format!("the value of its key's reference: {error}")))?;
-        let certified = CertifiedKey::from_der(chain, key, &ring::default_provider())
+        let certified = CertifiedKey::from_der(chain, key, &crate::tls::ring_provider())
             .map_err(|_| unusable("its key is not the key of its certificate".to_owned()))?;
         Ok(Arc::new(Loaded {
             certified: Arc::new(certified),

@@ -8,7 +8,7 @@ pub const CHROME_FOR_TESTING_BUILD: &str = "156.0.8078.4";
 /// The Lightpanda build Foxhound pins.
 ///
 /// From `crates/foxhound/goodfetch-fetch-tier/src/light_browser/pins.json`.
-pub const LIGHTPANDA_BUILD: &str = "1.0.2";
+pub const LIGHTPANDA_BUILD: &str = "1.0.7";
 
 /// The `tracing` target of `rpc`'s dispatch records.
 ///

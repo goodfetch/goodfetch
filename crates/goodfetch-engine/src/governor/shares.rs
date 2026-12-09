@@ -226,14 +226,15 @@ impl Shares {
         self.browsers.shed_at_critical()
     }
 
-    /// The tracked browser `(id, pid)` pairs for the sampler's next footprint read.
-    pub(crate) fn browser_processes(&self) -> Vec<(u64, u32)> {
-        self.browsers.processes()
+    /// Begins a browser footprint sample, returning its sample number and the
+    /// tracked browser `(id, pid)` pairs for the sampler's next footprint read.
+    pub(crate) fn begin_browser_sample(&self) -> (u64, Vec<(u64, u32)>) {
+        self.browsers.begin_sample()
     }
 
-    /// Records the latest measured browser memory footprints.
-    pub(crate) fn measured_browsers(&self, footprints: &[(u64, u64)]) {
-        self.browsers.measured(footprints);
+    /// Records the latest measured browser memory footprints for `sample`.
+    pub(crate) fn measured_browsers(&self, sample: u64, footprints: &[(u64, u64)]) {
+        self.browsers.measured(sample, footprints);
     }
 
     /// Registers a browser process for `run`.
@@ -635,6 +636,13 @@ impl RunShare {
     /// at critical (ADR 0040).
     pub fn browser(&self, process: u32) -> GovernedBrowser {
         self.shares.join_browser(self.run, process)
+    }
+
+    /// How many browser footprint samples the governor has begun: a sample
+    /// numbered up to it began reading process memory no later than work done
+    /// after this answer; zero when the governor never samples.
+    pub fn browser_samples_begun(&self) -> u64 {
+        self.shares.browsers.samples_begun()
     }
 
     /// The level the governor found at each sample, which changes at every

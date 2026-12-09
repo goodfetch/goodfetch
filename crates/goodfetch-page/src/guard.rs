@@ -1216,14 +1216,23 @@ async fn perform_pointer(
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
-            let plain_left =
-                opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero();
-            let landed = if plain_left
+            let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
+            let landed = if single_left
                 && !forced
                 && let Some(input) = &request.human_input
             {
-                let clicked = human::click(turn, input, (target, viewport), timing);
-                Box::pin(watch.during(clicked)).await?
+                if opts.delay.is_zero() {
+                    let clicked = human::click(turn, input, (target, viewport), timing);
+                    Box::pin(watch.during(clicked)).await?
+                } else {
+                    let held = human::press_and_hold(
+                        turn,
+                        Some(input),
+                        (target, viewport, opts.delay),
+                        timing,
+                    );
+                    Box::pin(watch.during(held)).await?
+                }
             } else {
                 let clicked = dispatch_click(
                     page,

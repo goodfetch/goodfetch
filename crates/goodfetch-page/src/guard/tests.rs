@@ -1464,3 +1464,89 @@ fn android_mobile_tap_emits_cdp_touch_contact_geometry() {
         connection.await;
     });
 }
+
+/// A delayed single left `Action::Click` under `stealth.human_input` routes
+/// through human-like press-and-hold (approach, press, correlated tremor
+/// moves, and release at the final tremor coordinate) and counts on
+/// `Row::ActionHumanInputCommands` (#4619).
+#[test]
+fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.click").await;
+        let input = PageHumanInput::new(Entropy::seeded(19), Arc::new(Shapes::GhostCursor));
+        let opts = super::ClickOptions {
+            button: super::MouseButton::Left,
+            click_count: 1,
+            delay: Duration::from_millis(250),
+        };
+        assert_eq!(
+            Action::Click(opts).commands(true),
+            Row::ActionHumanInputCommands
+        );
+        let target = Point { x: 240.0, y: 180.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(5);
+        let mut events: Vec<(String, f64, f64)> = Vec::new();
+        let outcome = {
+            let action = human::press_and_hold(
+                &mut turn,
+                Some(&input),
+                (target, viewport, opts.delay),
+                (&clock, end),
+            );
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        let answer = match command["method"].as_str().unwrap_or_default() {
+                            "Input.dispatchMouseEvent" => {
+                                let kind = command["params"]["type"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let x = command["params"]["x"].as_f64().unwrap_or_default();
+                                let y = command["params"]["y"].as_f64().unwrap_or_default();
+                                events.push((kind, x, y));
+                                json!({})
+                            }
+                            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+                            "Runtime.evaluate" => {
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } })
+                            }
+                            "Runtime.callFunctionOn" => {
+                                json!({ "result": { "type": "object", "value": { "state": "landed" } } })
+                            }
+                            _ => json!({}),
+                        };
+                        played.send(&[replay::answer(&command, answer)]).await;
+                    }
+                }
+            }
+        };
+        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        let down_idx = events
+            .iter()
+            .position(|(k, _, _)| k == "mousePressed")
+            .expect("mousePressed sent");
+        let up_idx = events
+            .iter()
+            .position(|(k, _, _)| k == "mouseReleased")
+            .expect("mouseReleased sent");
+        assert!(down_idx > 0, "approach moves precede mousePressed");
+        assert!(
+            up_idx > down_idx + 1,
+            "250ms hold emits OU tremor moves before mouseReleased: {events:?}"
+        );
+        drop((turn, driver, played));
+        connection.await;
+    });
+}

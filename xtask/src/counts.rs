@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 177] = [
+static ROWS: [Row; 178] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1320,6 +1320,13 @@ static ROWS: [Row; 177] = [
         happens: true,
         valgrind: None,
     },
+    Row {
+        name: "C3.commands.human_input",
+        family: "B2",
+        unit: "human_input_attempts",
+        happens: false,
+        valgrind: None,
+    },
     // An action attempt's ask to its Page's owner (ADR 0146), over every
     // kind's attempts.
     Row {
@@ -1377,7 +1384,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 14] = [
+const NOT_RUN_YET: [NotRunYet; 13] = [
     NotRunYet {
         name: "F6.opens",
         family: "B1",
@@ -1459,12 +1466,6 @@ const NOT_RUN_YET: [NotRunYet; 14] = [
         family: "B2",
         builder: "#1783",
         capped: true,
-    },
-    NotRunYet {
-        name: "C3.commands.human_input",
-        family: "B2",
-        builder: "#1018",
-        capped: false,
     },
 ];
 
@@ -2005,7 +2006,12 @@ fn run_selected_rows(
             arguments,
             environment,
         )?;
-        findings.extend(verdict(&of_group, &cells, register, VerdictMode::Normal)?);
+        let verdict_mode = if plant.is_some() {
+            VerdictMode::Prove
+        } else {
+            VerdictMode::Normal
+        };
+        findings.extend(verdict(&of_group, &cells, register, verdict_mode)?);
         if bucket == RowBucket::Example {
             findings.extend(
                 not_run_yet

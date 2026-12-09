@@ -118,6 +118,14 @@ const PROXIED_UNLIMITED: &str = "proxied_unlimited";
 /// bodies; ADR 0140, #2381).
 const GATED_OBSERVER: &str = "gated_observer";
 
+/// A `stealth` pool Session with `stealth.human_input` on exercising guarded
+/// clicks, typing, scrolling, and press-and-hold (ADR 0140, #4619).
+const STEALTH_HUMAN_INPUT_ON: &str = "stealth_human_input_on";
+
+/// A `stealth` pool Session with `stealth.human_input` off verifying zero
+/// `C3.commands.human_input` counted work (ADR 0140, #4619).
+const STEALTH_HUMAN_INPUT_OFF: &str = "stealth_human_input_off";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -227,6 +235,7 @@ fn cells() -> Vec<Cell> {
     cells.extend(pool_cells());
     cells.extend(proxied_cells());
     cells.push(gated_observer_cell());
+    cells.extend(stealth_human_input_cells());
     cells
 }
 
@@ -419,6 +428,42 @@ fn gated_observer_cell() -> Cell {
     }
 }
 
+/// Stealth pool Session cells measuring `C3.commands.human_input` with
+/// `stealth.human_input` on and asserting zero counted work when off
+/// (ADR 0140, #4619).
+fn stealth_human_input_cells() -> [Cell; 2] {
+    [
+        Cell {
+            name: STEALTH_HUMAN_INPUT_ON,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "browser": { "access_mode": "stealth", "headless": true },
+                "stealth": { "human_input": true, "generated_identity": false },
+                "egress": { "offline": true },
+            }),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        Cell {
+            name: STEALTH_HUMAN_INPUT_OFF,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "browser": { "access_mode": "stealth", "headless": true },
+                "stealth": { "human_input": false, "generated_identity": false },
+                "egress": { "offline": true },
+            }),
+            removes: &[],
+            counts_none_of: &[
+                Row::CacheDigests,
+                Row::PageReleaseCommands,
+                Row::ActionHumanInputCommands,
+            ],
+        },
+    ]
+}
+
 /// The plant of `bypass`: one raw unit of its work per command beside the
 /// counted function, in a Run trace of its own under `home`, created first
 /// through what counts.
@@ -480,6 +525,8 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
         PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
         GATED_OBSERVER => session::Armed::GatedObserver,
+        STEALTH_HUMAN_INPUT_ON => session::Armed::HumanInputOn,
+        STEALTH_HUMAN_INPUT_OFF => session::Armed::HumanInputOff,
         _ => session::Armed::Nothing,
     };
     Counted {
@@ -543,6 +590,12 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
             json!(session.attempts.values().sum::<u64>()),
         ),
     ]);
+    for kind in ["click", "fill", "press", "human_input"] {
+        units.insert(
+            format!("{kind}_attempts"),
+            json!(session.attempts.get(kind).copied().unwrap_or(0)),
+        );
+    }
     units.extend(
         session
             .attempts
@@ -1030,6 +1083,15 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     encodings_read(cell);
     blocks_classified(cell);
     page_events_counted(cell, planted);
+    if cell.name == STEALTH_HUMAN_INPUT_ON {
+        let human_attempts = session.attempts.get("human_input").copied().unwrap_or(0);
+        let human_commands = session.count(Row::ActionHumanInputCommands);
+        assert!(
+            human_attempts > 0 && human_commands > 0,
+            "the cell {} ran {human_attempts} human-like input attempts with {human_commands} commands",
+            cell.name
+        );
+    }
     assert_eq!(
         session.frames > 0,
         cell.viewer == session::Viewer::On,

@@ -1278,7 +1278,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap yet (ADR 0140, open question 2)" }
-today = { by_kind = { click = 5, fill = 2, press = 4 }, note = "a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022)" }
+today = { by_kind = { click = 5, fill = 2, press = 4, human_input = 9.945 }, note = "a scroll collection's scroll and a separate human-like typing kind not run yet (#807, #1022)" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

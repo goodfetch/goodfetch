@@ -340,8 +340,9 @@ impl Driver {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future cancels the download before renaming; `destination`
-    /// is never partially written.
+    /// Dropping the future cancels any in-flight HTTP download; once the local
+    /// blocking write has started, it finishes atomically on the blocking
+    /// thread so `destination` is never partially written.
     pub async fn download(
         &self,
         object: &ObjectLocation,
@@ -897,7 +898,7 @@ async fn resolve_azure_config(
     })
 }
 
-fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     durable::create_folder(parent)?;
     durable::replace(destination, bytes)

@@ -205,11 +205,14 @@ pub fn beneath_connection_for_run(
 }
 
 /// Preliminary run-layer settings for staging a remote Checkpoint before its
-/// recorded Recipe is read: merges `connection` beneath `own` while keeping
-/// only keys and value parts honoured by `Product::Collie` so Foxhound-only
-/// keys (such as `crawl.*`, `fetch.backend`, or Foxhound `hooks`) do not
-/// fail before the Checkpoint's Recipe is known (preserving ADR 0096 Recipe
-/// refusal wording on both Collie and Foxhound engines).
+/// recorded Recipe is read: validates all Collie-honoured keys in `connection`
+/// and `own` (so unknown keys and malformed Collie values fail immediately),
+/// merges `connection` beneath `own`, and retains only download-relevant keys
+/// (`checkpoint.object_storage.*`, `egress.*`, `secrets.*`, `timeout.*`) for
+/// the preliminary [`Opening`](super::Opening) so unrelated authority, lock,
+/// or Foxhound `others_part` checks are left to the full post-staging
+/// resolution (preserving ADR 0096 error parity between local and remote
+/// resume).
 ///
 /// # Errors
 ///
@@ -221,5 +224,16 @@ pub fn beneath_connection_for_staging(
 ) -> Result<Map<String, Value>, SettingsError> {
     let connection = Values::read_for_product(SettingsLayer::Run, connection, Product::Collie)?;
     let own = Values::read_for_product(SettingsLayer::Run, own, Product::Collie)?;
-    Ok(overlay_values(connection, own))
+    let mut layer = overlay_values(connection, own);
+    layer.retain(|key, _| is_staging_download_key(key));
+    Ok(layer)
+}
+
+/// Whether `key` affects downloading a remote object-storage Checkpoint before
+/// its recorded Recipe is known.
+fn is_staging_download_key(key: &str) -> bool {
+    key.starts_with("checkpoint.object_storage.")
+        || key.starts_with("egress.")
+        || key.starts_with("secrets.")
+        || key.starts_with("timeout.")
 }

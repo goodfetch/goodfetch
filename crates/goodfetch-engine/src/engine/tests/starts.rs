@@ -1626,3 +1626,220 @@ fn collie_recipe_resume_from_remote_object_checkpoint() {
         "expected no leftover staged checkpoint files on Collie"
     );
 }
+
+fn run_foxhound_others_part_phase(
+    env: &TestEnv,
+    extra: Contribution,
+    object_url: &'static str,
+    endpoint: String,
+) -> [Value; 3] {
+    super::attached_on_runtime(
+        &goodfetch_test_support::real_time_runtime(),
+        &engine_with(Product::Foxhound, Some(extra)),
+        || real_time_dependencies(env),
+        |mut client| async move {
+            let mut hi = hello("foxhound", "0.1");
+            hi["params"]["settings"] = json!({
+                "egress.private_ranges": ["127.0.0.1/32"],
+            });
+            client.send(&[hi]).await;
+            client.next().await;
+
+            [
+                call(
+                    &mut client,
+                    1,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "no.such.setting": true,
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    2,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "hooks": "not-a-list",
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    3,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "hooks": [{
+                                "name": "sample",
+                                "stage": "sample_crawled_page",
+                                "plugin": "sampler",
+                            }],
+                        },
+                    }),
+                )
+                .await,
+            ]
+        },
+    )
+}
+
+fn run_collie_others_part_phase(
+    env: &TestEnv,
+    object_url: &'static str,
+    endpoint: String,
+) -> [Value; 2] {
+    super::attached_on_runtime(
+        &goodfetch_test_support::real_time_runtime(),
+        &engine_with(Product::Collie, None),
+        || real_time_dependencies(env),
+        |mut client| async move {
+            let mut hi = hello("collie", "0.1");
+            hi["params"]["settings"] = json!({
+                "egress.private_ranges": ["127.0.0.1/32"],
+            });
+            client.send(&[hi]).await;
+            client.next().await;
+
+            [
+                call(
+                    &mut client,
+                    1,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "mcp.profile": "crawl",
+                        },
+                    }),
+                )
+                .await,
+                call(
+                    &mut client,
+                    2,
+                    "run.resume",
+                    json!({
+                        "run_id": "r-resume",
+                        "checkpoint": object_url,
+                        "settings": {
+                            "checkpoint.object_storage.s3.endpoint": endpoint,
+                            "notifications.channels": {
+                                "ops": {
+                                    "type": "webhook",
+                                    "url": "env:WEBHOOK_URL",
+                                    "webhook": { "secret": "env:HOOK_SECRET" },
+                                    "events": ["sink_failed"],
+                                },
+                            },
+                        },
+                    }),
+                )
+                .await,
+            ]
+        },
+    )
+}
+
+/// Resuming from a remote `s3://` Checkpoint preserves `not_in_product` error
+/// parity with local resume for Collie keys carrying Foxhound `others_part`
+/// values (`mcp.profile: "crawl"`, `notifications.channels` with
+/// `sink_failed`, and `hooks` with `sample_crawled_page` even under
+/// `[lock] hooks = []`), while still rejecting unknown keys and malformed
+/// Collie values before contacting object storage (ADR 0096).
+#[test]
+fn remote_object_checkpoint_resume_preserves_not_in_product_for_others_part_settings() {
+    let origin = TestEnv::new();
+    let foxhound_dest = TestEnv::new();
+    let collie_dest = TestEnv::new();
+    let extra = foxhound_ops_contribution();
+
+    start_and_pause_collie_recipe_run(&origin, extra.clone());
+    let checkpoint_bytes = std::fs::read(
+        origin
+            .home()
+            .join("1")
+            .join("runs")
+            .join("r-resume")
+            .join("checkpoint.sqlite"),
+    )
+    .unwrap();
+    let s3 = StubS3Server::start(checkpoint_bytes);
+    let endpoint = s3.endpoint();
+    let object_url = "s3://checkpoints/runs/r-resume/cp.sqlite";
+
+    // Lock `hooks = []` in operator-policy.toml on the Foxhound destination.
+    let policy_dir = foxhound_dest.home().join("1");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("operator-policy.toml"),
+        "version = \"0.1\"\n\n[lock]\nhooks = []\n",
+    )
+    .unwrap();
+
+    // Pre-staging validation still rejects unknown keys and malformed Collie
+    // values immediately before downloading from S3.
+    let [unknown_key, malformed_hooks, locked_foxhound_hook] =
+        run_foxhound_others_part_phase(&foxhound_dest, extra, object_url, endpoint.clone());
+
+    assert_eq!(
+        unknown_key["error"]["data"]["code"],
+        json!("setting_unknown"),
+        "{unknown_key}"
+    );
+    assert_eq!(
+        malformed_hooks["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{malformed_hooks}"
+    );
+    assert_recipe_not_in_product(
+        "locked hooks with Foxhound stage",
+        &locked_foxhound_hook,
+        "sample_crawled_page",
+    );
+    assert_eq!(
+        s3.request_count(),
+        1,
+        "unknown/malformed keys must fail before S3 GET; only the valid Foxhound hook resume downloads"
+    );
+    assert!(
+        leftover_staged_checkpoints(&foxhound_dest, "r-resume").is_empty(),
+        "expected no leftover staged checkpoint files on Foxhound"
+    );
+
+    // On a Collie engine, `mcp.profile: "crawl"` and `notifications.channels`
+    // with `sink_failed` must return `not_in_product` (not `setting_locked`
+    // or `setting_not_applicable`).
+    let [mcp_profile, notifications_channel] =
+        run_collie_others_part_phase(&collie_dest, object_url, endpoint);
+
+    assert_recipe_not_in_product("collie remote mcp.profile", &mcp_profile, "crawl");
+    assert_recipe_not_in_product(
+        "collie remote notifications.channels",
+        &notifications_channel,
+        "sink_failed",
+    );
+    assert_eq!(
+        s3.request_count(),
+        3,
+        "expected one GET each for the two Collie engine resume calls"
+    );
+    assert!(
+        leftover_staged_checkpoints(&collie_dest, "r-resume").is_empty(),
+        "expected no leftover staged checkpoint files on Collie"
+    );
+}

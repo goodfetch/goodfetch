@@ -498,11 +498,12 @@ impl CrawlRuntime {
     }
 
     /// Rolls back `draining_out` on surviving live source Partition `run_id`
-    /// when a live handoff fails or returns `acked: false`: clears any durable
-    /// `__goodfetch_draining_out` sentinel, clears in-memory `draining_out`,
-    /// and unfences `domains` in the delivery loop so the surviving Partition
-    /// resumes crawling them instead of deadlocking in `Lifecycle::Running`
-    /// (#4475).
+    /// when a live handoff fails pre-activation or returns `acked: false`:
+    /// clears any durable `__goodfetch_draining_out` sentinel, clears
+    /// in-memory `draining_out`, and unfences `domains` in the delivery loop
+    /// (even if clearing the SQLite sentinel fails after a failed pre-activation
+    /// write) so the surviving Partition resumes crawling them instead of
+    /// deadlocking in `Lifecycle::Running` (#4475).
     ///
     /// # Errors
     ///
@@ -525,23 +526,26 @@ impl CrawlRuntime {
             return Err(partition_not_live(run_id));
         };
         let domains_for_write = domains.clone();
-        live.run
+        let sqlite_error = live
+            .run
             .state()
             .write(move |connection| {
                 crate::partition::clear_draining_out_domains(connection, &domains_for_write)
             })
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!("failed clearing durable draining_out fence on `{run_id}`: {error}"),
-                )
-            })?;
+            .err();
         live.invariants.clear_draining_out(&domains);
-        live.asking
-            .unfence_domains(domains)
-            .await
-            .map_err(|error| map_handoff_state_error(run_id, "rollback drained domains", &error))
+        let unfence_result =
+            live.asking.unfence_domains(domains).await.map_err(|error| {
+                map_handoff_state_error(run_id, "rollback drained domains", &error)
+            });
+        if let Some(error) = sqlite_error {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed clearing durable draining_out fence on `{run_id}`: {error}"),
+            ));
+        }
+        unfence_result
     }
 
     /// Commits a previously drained domain's source-side deletion on live
@@ -590,6 +594,8 @@ impl CrawlRuntime {
             .forget_visited(&drained.deleted_pending_visits);
         live.invariants
             .commit_draining_out(&domain_key, drained.tally_delta);
+        live.invariants
+            .clear_held_incoming(std::slice::from_ref(&domain_key));
         if let Err(error) = live.asking.finish_drained_domain(domain_key).await {
             tracing::debug!(
                 %error,

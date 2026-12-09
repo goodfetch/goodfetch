@@ -1228,8 +1228,8 @@ impl Stored {
             .writer
             .write(move |connection| {
                 let snapshots = work_items::export_domains(connection, &domains)?;
-                invariants.mark_draining_out(&domains);
                 let tally = Tally::read(connection)?;
+                invariants.mark_draining_out(&domains);
                 Ok((snapshots, tally))
             })
             .await?)

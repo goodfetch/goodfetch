@@ -337,7 +337,7 @@ async fn handle_handoff_domain(
         domain_key: domain_key.clone(),
         map_epoch: req.map_epoch,
     };
-    if req.adopted && state.is_activated(&activated_key) {
+    if state.is_activated(&activated_key) {
         return Ok(serde_json::to_value(HandoffDomainResponse {
             acked: true,
             map_epoch: req.map_epoch,
@@ -416,10 +416,11 @@ async fn handle_handoff_domain(
     state.record_domains(&req.crawl_id, [domain_key.clone()]);
     let already_acked = if req.adopted {
         state.is_acked(&activated_key)
-    } else {
-        state.record_acked(activated_key);
+    } else if state.record_acked(activated_key) {
         trace_ack_handoff(&domain_key, &req.from_member, &req.to_member, req.map_epoch);
         false
+    } else {
+        true
     };
     Ok(serde_json::to_value(HandoffDomainResponse {
         acked: true,
@@ -448,6 +449,9 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                     format!("invalid `partition.activate_domain` payload: {error}"),
                 )
             })?;
+            let domain_handoff_lock =
+                state.domain_handoff_lock(&req.target_run_id, &req.domain_key);
+            let _domain_handoff_guard = domain_handoff_lock.lock().await;
             let activated_key = ActivatedHandoffKey {
                 target_run_id: req.target_run_id.clone(),
                 from_member: req.from_member.clone(),
@@ -586,7 +590,7 @@ impl PeerExtensionHandler for ListDomainsHandler {
                     format!("invalid `partition.list_domains` payload: {error}"),
                 )
             })?;
-            let domains = state.seal_and_list_domains(&req.run_id).await;
+            let domains = state.try_seal_and_list_domains(&req.run_id).await?;
             state.record_domains(&req.crawl_id, domains.iter().cloned());
             Ok(serde_json::to_value(ListDomainsResponse { domains })
                 .expect("invariant: ListDomainsResponse encodes"))
@@ -1147,14 +1151,20 @@ fn log_unacked_domain_handoff(
 /// 4. Persists durable `__goodfetch_draining_out` on a live source before
 ///    sending `partition.activate_domain` (so the new owner starts admitting
 ///    ONLY after acknowledgement and a source crash/resume never fetches
-///    concurrently), then removes source rows and transferred refetch stops
+///    concurrently), retries idempotent `partition.activate_domain` with
+///    bounded backoff, and removes source rows and transferred refetch stops
 ///    after activation succeeds (ADR 0054, #4475, #4502). On a surviving live
-///    source (`HandoffOrigin::Rebalance`), any failed or unacked move rolls
-///    back `draining_out` so the source never deadlocks.
+///    source (`HandoffOrigin::Rebalance`), pre-activation failures roll back
+///    `draining_out` so the source never deadlocks; once
+///    `partition.activate_domain` is dispatched, `draining_out` is NEVER
+///    rolled back (keeping `__goodfetch_draining_out` fenced on unrecovered
+///    error preserves `NoConcurrentFetch` even if the RPC succeeded remotely
+///    before its response dropped).
 struct AckedMoveContext<'a> {
     state: &'a State,
     peer: &'a Arc<dyn GroupPeer>,
     run_index: &'a RunIndex,
+    clock: &'a Clock,
     crawl_id: &'a RunId,
     source_run_id: &'a RunId,
     map_epoch: u64,
@@ -1206,7 +1216,9 @@ async fn finish_acked_or_unacked_move(
         }
         return None;
     }
-    if let Err(error) = activate_acked_domain(ctx.peer, ctx.crawl_id, &mv, ctx.map_epoch).await {
+    if let Err(error) =
+        activate_acked_domain(ctx.peer, ctx.clock, ctx.crawl_id, &mv, ctx.map_epoch).await
+    {
         tracing::warn!(
             crawl_id = %ctx.crawl_id,
             source_run_id = %ctx.source_run_id,
@@ -1215,13 +1227,8 @@ async fn finish_acked_or_unacked_move(
             domain = %mv.domain_key,
             map_epoch = ctx.map_epoch,
             %error,
-            "failed activating acked domain on receiver; skipping source cleanup and continuing remaining handoffs"
+            "failed activating acked domain on receiver after retries; keeping durable draining_out fence and skipping source cleanup"
         );
-        if ctx.rollback_live {
-            ctx.state
-                .rollback_drained_domains_if_live(ctx.source_run_id, vec![mv.domain_key])
-                .await;
-        }
         return None;
     }
     cleanup_acked_source_domain(
@@ -1282,6 +1289,43 @@ async fn rollback_live_if_enabled(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "helper fencing live domains, emitting fence traces, and exporting source snapshots with rollback on error"
+)]
+async fn fence_and_export_handoff_source(
+    state: &State,
+    clock: &Clock,
+    source_run_id: &RunId,
+    from_member: &str,
+    map_epoch: u64,
+    moves: &[crate::handoff::DomainMove],
+    domains: &[String],
+    origin: HandoffOrigin,
+) -> Result<(SourceCleanup, u64, Vec<DomainHandoffSnapshot>), CallError> {
+    if origin != HandoffOrigin::RemovalDrain {
+        state
+            .fence_live_domains(source_run_id, domains.to_vec())
+            .await;
+        for mv in moves {
+            trace_fence_domain(&mv.domain_key, from_member, &mv.to_member, map_epoch);
+        }
+    }
+    match export_handoff_source(state, source_run_id, domains.to_vec(), clock).await {
+        Ok(source) => Ok(source.into_parts()),
+        Err(error) => {
+            rollback_live_if_enabled(
+                state,
+                origin == HandoffOrigin::Rebalance,
+                source_run_id,
+                domains.iter().cloned(),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "handoff coordinator helper passing peer, run_index, clock, crawl/run ids, epoch, moves and origin"
 )]
 async fn execute_domain_handoffs(
@@ -1301,24 +1345,24 @@ async fn execute_domain_handoffs(
     }
     let from_member = peer.member_name().to_owned();
     let domains: Vec<String> = moves.iter().map(|m| m.domain_key.clone()).collect();
-    if origin != HandoffOrigin::RemovalDrain {
-        state
-            .fence_live_domains(source_run_id, domains.clone())
-            .await;
-        for mv in &moves {
-            trace_fence_domain(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
-        }
-    }
-    let (cleanup, run_epoch, snapshots) =
-        export_handoff_source(state, source_run_id, domains.clone(), clock)
-            .await?
-            .into_parts();
+    let (cleanup, run_epoch, snapshots) = fence_and_export_handoff_source(
+        state,
+        clock,
+        source_run_id,
+        &from_member,
+        map_epoch,
+        &moves,
+        &domains,
+        origin,
+    )
+    .await?;
     let rollback_live =
         matches!(cleanup, SourceCleanup::Live) && origin == HandoffOrigin::Rebalance;
     let move_ctx = AckedMoveContext {
         state,
         peer,
         run_index,
+        clock,
         crawl_id,
         source_run_id,
         map_epoch,
@@ -1389,8 +1433,12 @@ async fn execute_domain_handoffs(
     Ok(handed_off)
 }
 
+const ACTIVATE_MAX_ATTEMPTS: u32 = 5;
+const ACTIVATE_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+
 async fn activate_acked_domain(
     peer: &Arc<dyn GroupPeer>,
+    clock: &Clock,
     crawl_id: &RunId,
     mv: &crate::handoff::DomainMove,
     map_epoch: u64,
@@ -1404,15 +1452,30 @@ async fn activate_acked_domain(
         domain_key: mv.domain_key.clone(),
         map_epoch,
     };
-    let _ = peer
-        .call_member_extension(
-            mv.to_member.clone(),
-            mv.to_peer_address.clone(),
-            PEER_ACTIVATE_DOMAIN.to_owned(),
-            serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
-        )
-        .await?;
-    Ok(())
+    let payload =
+        serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes");
+    let mut last_err = None;
+    for attempt in 0..ACTIVATE_MAX_ATTEMPTS {
+        match peer
+            .call_member_extension(
+                mv.to_member.clone(),
+                mv.to_peer_address.clone(),
+                PEER_ACTIVATE_DOMAIN.to_owned(),
+                payload.clone(),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                last_err = Some(error);
+                if attempt + 1 < ACTIVATE_MAX_ATTEMPTS {
+                    let backoff = ACTIVATE_INITIAL_BACKOFF.saturating_mul(1_u32 << attempt.min(4));
+                    clock.sleep(backoff).await;
+                }
+            }
+        }
+    }
+    Err(last_err.expect("invariant: activate_acked_domain ran at least one attempt"))
 }
 
 async fn broadcast_publish_map(
@@ -1445,6 +1508,55 @@ async fn broadcast_publish_map(
 /// [`GroupMembershipHook`] handling Group member additions, removals, and
 /// removal drains for live Partitioned crawls (ADRs 0054 and 0055).
 pub(super) struct PartitionMembershipHook(pub(super) Arc<State>);
+
+async fn list_slot_domains_with_warm_retry(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    slot: &PartitionSlot,
+) -> Vec<String> {
+    let req = ListDomainsRequest {
+        crawl_id: crawl_id.clone(),
+        run_id: slot.run_id.clone(),
+    };
+    let payload = serde_json::to_value(&req).expect("invariant: ListDomainsRequest encodes");
+    let list_result = match peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_LIST_DOMAINS.to_owned(),
+            payload.clone(),
+        )
+        .await
+    {
+        Ok(raw) => Ok(raw),
+        Err(error) if is_host_handles_uninitialized(&error) => {
+            warm_member_host_handles(peer, &slot.member, &slot.peer_address, &slot.run_id).await;
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_LIST_DOMAINS.to_owned(),
+                payload,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    match list_result {
+        Ok(raw) => serde_json::from_value::<ListDomainsResponse>(raw)
+            .map(|resp| resp.domains)
+            .unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(
+                crawl_id = %crawl_id,
+                run_id = %slot.run_id,
+                member = %slot.member,
+                %error,
+                "`partition.list_domains` failed during member addition"
+            );
+            Vec::new()
+        }
+    }
+}
 
 async fn rebalance_crawl_for_added_member(
     state: &State,
@@ -1480,23 +1592,8 @@ async fn rebalance_crawl_for_added_member(
         .into_iter()
         .collect();
     for slot in &old_map.slots {
-        let req = ListDomainsRequest {
-            crawl_id: record.crawl_id.clone(),
-            run_id: slot.run_id.clone(),
-        };
-        if let Ok(raw) = ctx
-            .peer
-            .call_member_extension(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                PEER_LIST_DOMAINS.to_owned(),
-                serde_json::to_value(&req).expect("invariant: ListDomainsRequest encodes"),
-            )
-            .await
-            && let Ok(resp) = serde_json::from_value::<ListDomainsResponse>(raw)
-        {
-            domain_set.extend(resp.domains);
-        }
+        domain_set
+            .extend(list_slot_domains_with_warm_retry(&ctx.peer, &record.crawl_id, slot).await);
     }
     state.record_domains(&record.crawl_id, domain_set.iter().cloned());
     record.known_domains.extend(domain_set.iter().cloned());

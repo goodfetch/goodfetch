@@ -9,6 +9,8 @@
 //! removal drain, and archival live in `coordinator::handoff`.
 
 mod handoff;
+#[cfg(test)]
+mod handoff_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -57,7 +59,7 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -100,10 +102,11 @@ const PEER_PREPARE_MEMBER: &str = "partition.prepare_member";
 const PEER_READ_RECORDS: &str = "partition.read_records";
 
 /// Error marker returned by peer-extension handlers (`partition.read_records`,
-/// `partition.handoff_domain`, `partition.drain_domains`) when a freshly
-/// restarted Worker Daemon has not yet populated its `HostHandles`, signaling
-/// callers to hydrate the member via a unary `run.progress` RPC and retry
-/// rather than silently dropping records (#4504).
+/// `partition.handoff_domain`, `partition.drain_domains`,
+/// `partition.list_domains`) when a freshly restarted Worker Daemon has not yet
+/// populated its `HostHandles`, signaling callers to hydrate the member via a
+/// unary `run.progress` RPC and retry rather than silently dropping records or
+/// domains (#4504).
 const HOST_HANDLES_UNINITIALIZED: &str = "host handles not initialized";
 
 fn is_host_handles_uninitialized(error: &CallError) -> bool {
@@ -271,7 +274,7 @@ struct State {
     hydrated: Mutex<bool>,
     /// In-memory Partitioned crawl records, live map handles, preparations,
     /// run folders, domain keys, and activated domains.
-    registry: RwLock<CrawlRegistry>,
+    registry: Arc<RwLock<CrawlRegistry>>,
     /// Per-`(target_run_id, domain_key)` async serialization locks for
     /// `HandoffDomainHandler` so concurrent handoff retries never interleave
     /// `refetch_stops` insert, snapshot commit, and rollback (#4502).
@@ -287,7 +290,7 @@ impl State {
             runtime,
             host: Mutex::new(HostHandles::default()),
             hydrated: Mutex::new(false),
-            registry: RwLock::new(CrawlRegistry::default()),
+            registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: Mutex::new(BTreeMap::new()),
             store_write_lock: Arc::new(Mutex::new(())),
         }
@@ -717,25 +720,53 @@ impl State {
             return;
         };
         let write_lock = Arc::clone(&self.store_write_lock);
-        let latest = self
-            .get_known(&record.crawl_id)
-            .filter(|known| known.map.map_epoch >= record.map.map_epoch)
-            .unwrap_or(record);
+        let registry = Arc::clone(&self.registry);
         self.run_blocking(move || {
             let _guard = write_lock.lock();
-            if let Ok(conn) = Connection::open(&path) {
+            let latest = registry
+                .read()
+                .known
+                .get(&record.crawl_id)
+                .cloned()
+                .filter(|known| known.map.map_epoch >= record.map.map_epoch)
+                .unwrap_or(record);
+            if let Ok(mut conn) = Connection::open(&path) {
+                let _ = conn.busy_timeout(Duration::from_secs(5));
                 for stmt in store::STORE_STATEMENTS {
                     let _ = conn.execute_batch(stmt);
                 }
-                let record_json = serde_json::to_string(&latest)
-                    .expect("invariant: PartitionedCrawlRecord encodes");
-                if let Ok(mut stmt) = conn.prepare_cached(
-                    "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
-                ) {
-                    let _ =
-                        stmt.execute((latest.crawl_id.as_str(), record_json, latest.created_at));
+                if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                    let persisted_epoch = tx
+                        .prepare_cached(
+                            "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
+                        )
+                        .ok()
+                        .and_then(|mut stmt| {
+                            stmt.query_row([latest.crawl_id.as_str()], |row| {
+                                row.get::<_, String>(0)
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                        })
+                        .and_then(|json| serde_json::from_str::<PartitionedCrawlRecord>(&json).ok())
+                        .map(|existing| existing.map.map_epoch);
+                    if persisted_epoch.is_none_or(|epoch| latest.map.map_epoch >= epoch) {
+                        let record_json = serde_json::to_string(&latest)
+                            .expect("invariant: PartitionedCrawlRecord encodes");
+                        if let Ok(mut stmt) = tx.prepare_cached(
+                            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
+                        ) {
+                            let _ = stmt.execute((
+                                latest.crawl_id.as_str(),
+                                record_json,
+                                latest.created_at,
+                            ));
+                        }
+                    }
+                    let _ = tx.commit();
                 }
             }
         })
@@ -901,6 +932,14 @@ impl State {
             }
         }
         let Some(folder) = self.resolve_run_folder(run_id).await else {
+            if self.per_major().is_none() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "{HOST_HANDLES_UNINITIALIZED} when listing domains for Partition `{run_id}`"
+                    ),
+                ));
+            }
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("cannot resolve run folder for `{run_id}`"),
@@ -920,12 +959,6 @@ impl State {
                     ),
                 )
             })
-    }
-
-    async fn seal_and_list_domains(&self, run_id: &RunId) -> Vec<String> {
-        self.try_seal_and_list_domains(run_id)
-            .await
-            .unwrap_or_default()
     }
 
     async fn live_folder(&self, run_id: &RunId) -> Option<PathBuf> {
@@ -3125,112 +3158,19 @@ mod tests {
         use goodfetch_crawl::CrawlRuntime;
         use goodfetch_engine::clock::Clock;
         use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-        use goodfetch_engine::{CallError, GroupPeer, PeerExtensionHandler as _, RunIndex};
+        use goodfetch_engine::{GroupPeer, PeerExtensionHandler as _, RunIndex};
         use goodfetch_protocol::connection::ProductVersion;
-        use goodfetch_protocol::group::{LeadEpoch, MemberRoute, PlacementRequest};
+        use goodfetch_protocol::group::LeadEpoch;
         use goodfetch_protocol::run::{RunId, RunUsage};
-        use serde_json::{Value, json};
+        use serde_json::json;
 
         use super::State;
         use super::handoff::RerouteAdoptedDomainHandler;
+        use super::handoff_tests::ScriptedPeer;
         use crate::handoff::{RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse};
         use crate::rendezvous::{PartitionMap, PartitionSlot};
         use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
         use crate::sync::Mutex;
-
-        struct RacingPeer {
-            member: String,
-            state: Arc<State>,
-            crawl_id: RunId,
-            bumped: Mutex<bool>,
-            concurrent_slot: PartitionSlot,
-            concurrent_archived: ArchivedPartition,
-        }
-
-        impl GroupPeer for RacingPeer {
-            fn member_name(&self) -> &str {
-                &self.member
-            }
-
-            fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
-                Box::pin(async { Ok(true) })
-            }
-
-            fn member_route(
-                &self,
-                _member: String,
-            ) -> Pin<Box<dyn Future<Output = Result<Option<MemberRoute>, CallError>> + Send>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-
-            fn eligible_members(
-                &self,
-                _request: PlacementRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<Vec<MemberRoute>, CallError>> + Send>>
-            {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-
-            fn call_lead_extension(
-                &self,
-                _extension_method: String,
-                _payload: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-                Box::pin(async { Ok(json!({ "ok": true })) })
-            }
-
-            fn call_member_extension(
-                &self,
-                _member: String,
-                _peer_address: String,
-                _extension_method: String,
-                _payload: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-                Box::pin(async { Ok(json!({ "ok": true })) })
-            }
-
-            fn call_member_rpc(
-                &self,
-                _member: String,
-                _peer_address: String,
-                _method: String,
-                _params: Value,
-            ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-                let should_bump = {
-                    let mut bumped = self.bumped.lock();
-                    let first = !*bumped;
-                    *bumped = true;
-                    first
-                };
-                if should_bump {
-                    // Simulate a concurrent membership change + archival bumping
-                    // epoch 2 -> 3 while `is_partition_slot_live` is awaiting!
-                    let mut current = self.state.get_known(&self.crawl_id).unwrap();
-                    let mut next_map = current.map.clone();
-                    next_map.map_epoch = 3;
-                    next_map.slots.push(self.concurrent_slot.clone());
-                    next_map
-                        .domain_overrides
-                        .insert("other.test".to_owned(), self.concurrent_slot.partition);
-                    current.map = next_map;
-                    current.departed.push(self.concurrent_archived.clone());
-                    self.state.cache_record(current);
-                }
-                Box::pin(async move {
-                    Ok(json!({
-                        "run_id": "reroute-race-p1",
-                        "position": 1,
-                        "at": "2026-12-09T00:00:00Z",
-                        "lifecycle": "running",
-                        "writer": "live",
-                        "epoch": 1,
-                        "pauses": [],
-                        "last": false
-                    }))
-                })
-            }
-        }
 
         let env = goodfetch_test_support::TestEnv::new();
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
@@ -3275,14 +3215,47 @@ mod tests {
             departed: Vec::new(),
         });
 
-        let peer: Arc<dyn GroupPeer> = Arc::new(RacingPeer {
-            member: "lead".to_owned(),
-            state: Arc::clone(&state),
-            crawl_id: crawl_id.clone(),
-            bumped: Mutex::new(false),
-            concurrent_slot: slot_c.clone(),
-            concurrent_archived: archived_a.clone(),
-        });
+        let bumped = Mutex::new(false);
+        let state_for_peer = Arc::clone(&state);
+        let crawl_id_for_peer = crawl_id.clone();
+        let slot_c_for_peer = slot_c.clone();
+        let archived_a_for_peer = archived_a.clone();
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            |_, _| Ok(json!({ "ok": true })),
+            move |_, _| {
+                let should_bump = {
+                    let mut flag = bumped.lock();
+                    let first = !*flag;
+                    *flag = true;
+                    first
+                };
+                if should_bump {
+                    // Simulate a concurrent membership change + archival bumping
+                    // epoch 2 -> 3 while `is_partition_slot_live` is awaiting!
+                    let mut current = state_for_peer.get_known(&crawl_id_for_peer).unwrap();
+                    let mut next_map = current.map.clone();
+                    next_map.map_epoch = 3;
+                    next_map.slots.push(slot_c_for_peer.clone());
+                    next_map
+                        .domain_overrides
+                        .insert("other.test".to_owned(), slot_c_for_peer.partition);
+                    current.map = next_map;
+                    current.departed.push(archived_a_for_peer.clone());
+                    state_for_peer.cache_record(current);
+                }
+                Ok(json!({
+                    "run_id": "reroute-race-p1",
+                    "position": 1,
+                    "at": "2026-12-09T00:00:00Z",
+                    "lifecycle": "running",
+                    "writer": "live",
+                    "epoch": 1,
+                    "pauses": [],
+                    "last": false
+                }))
+            },
+        ));
         let run_index = RunIndex::of(
             env.home().join("0.1").join("run-index.sqlite"),
             &version,

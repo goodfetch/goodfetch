@@ -580,6 +580,7 @@ impl Session {
             owner: TaskStarter::clone(&self.owner),
             document_continued: false,
             isolated: false,
+            retained_body_bytes: 0,
         })
     }
 
@@ -1269,6 +1270,9 @@ pub(crate) struct EnginePage {
     /// Whether `CdpPage::isolate_opening` has already run on this page
     /// (ADR 0143; #3266).
     isolated: bool,
+    /// Cumulative decoded body bytes retained in Chromium's durable message
+    /// buffer across reused hops on this page (#4467).
+    retained_body_bytes: u64,
 }
 
 impl EnginePage {
@@ -1291,6 +1295,15 @@ impl EnginePage {
             &mut self.document_continued,
             &mut self.isolated,
         )
+    }
+
+    /// Records decoded body bytes read from this hop page so `release_hop_page`
+    /// closes the target once cumulative retained bytes reach its ceiling
+    /// (#4467).
+    pub(crate) fn record_retained_body(&mut self, bytes: usize) {
+        self.retained_body_bytes = self
+            .retained_body_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
     /// Closes it now, stopping subresources first if a document was handed to

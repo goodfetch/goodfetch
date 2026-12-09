@@ -99,7 +99,10 @@ allowBuilds:
 # and search page pass axe (ADR 0073).
 # n8n-workflow@2.49.6 uses Zod v3 APIs (`z.string().ip()`), so it imports from
 # `zod/v3` while the workspace overrides zod to 4.6.7 (GHSA-mrhx-c7xc-m3w5).
+# nprogress@0.2.0 omits invalid `role="bar"`/`role="spinner"` so Docusaurus
+# route-transition indicators pass axe (ADR 0073).
 patchedDependencies:
   "@easyops-cn/autocomplete.js@0.38.1": patches/@easyops-cn__autocomplete.js@0.38.1.patch
   "@easyops-cn/docusaurus-search-local@0.55.3": patches/@easyops-cn__docusaurus-search-local@0.55.3.patch
   n8n-workflow@2.49.6: patches/n8n-workflow@2.49.6.patch
+  "nprogress@0.2.0": patches/nprogress@0.2.0.patch

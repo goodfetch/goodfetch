@@ -1,12 +1,16 @@
 //! `drift.reference` (ADR 0140): each counted figure against a pinned
 //! reference build, which `ci/perf-reference.toml` names: #1577's tuned build,
 //! then each release tag. ADR 0071's comparison with the base sees one change
-//! at a time, so steps under +5 % add up unseen; this one sees them. A figure
-//! past `budget::DRIFT_PERCENT` over its reference fails whatever `GATING`
-//! says and whatever a pull request accepts: only an ADR amendment the owner
-//! approves passes it: the pin file's `accepted` list names each figure such
-//! an amendment accepts, with the value it is held to instead. With no
-//! revision pinned, it reports that it has not run.
+//! at a time, so steps under +5 % add up unseen; this one sees them. Per
+//! ADR 0140's note of 2026-12-09, a figure past `budget::DRIFT_PERCENT` over
+//! its reference (or past its `[[accepted]]` value plus
+//! `budget::INCREASE_PERCENT` for benchmark figures) follows `budget::GATING`
+//! (noted while `Informational`, failing when `Enforced`, where only an ADR
+//! amendment the owner approves passes it); a reference that measured none of
+//! the head's figures (`drift-reference-not-measured`) always fails as a
+//! broken measurement; and an acceptance whose figure returned within 1.10×
+//! (`drift-reference-acceptance-unneeded`) is always an informational note.
+//! With no revision pinned, it reports that it has not run.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -21,7 +25,7 @@ use serde::Deserialize;
 
 use crate::check::Finding;
 
-use super::budget;
+use super::budget::{self, Gating};
 use super::compare::Row;
 use super::figure::{Figure, Measured, Sign, away_from_zero, hundredths, id};
 use super::table;
@@ -44,8 +48,9 @@ struct Pin {
 }
 
 /// A figure the owner accepted over `budget::DRIFT_PERCENT`, by a note of
-/// ADR 0140: it is held to `up_to` instead, with the 0.5 % the register
-/// gives a figure read under Valgrind.
+/// ADR 0140: it is held to `up_to` instead, with `budget::INCREASE_PERCENT`
+/// (+5 %) for a benchmark figure (ADR 0140, note of 2026-12-09) and exact for
+/// a non-benchmark figure.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Accepted {
@@ -60,18 +65,16 @@ pub(crate) struct Accepted {
 }
 
 impl Accepted {
-    /// Whether `head` is past `up_to`, with the register's 0.5 % for a
-    /// figure read under Valgrind (Callgrind's and DHAT's) and none for a
-    /// size-limit entry's or a resident-memory peak.
+    /// Whether `head` is past `up_to`, with `budget::INCREASE_PERCENT` (+5 %)
+    /// for a benchmark figure (Callgrind's and DHAT's; ADR 0140, note of
+    /// 2026-12-09) and exact for a size-limit entry's or a resident-memory
+    /// peak.
     fn passed_by(&self, figure: Figure, head: u64) -> bool {
-        // In thousandths, as `xtask counts` holds its rows.
-        let thousandths = |value: u64| u128::from(value) * 1_000;
-        let limit = if figure.is_benchmark() {
-            budget::with_valgrind_tolerance(thousandths(self.up_to))
+        if figure.is_benchmark() {
+            budget::exceeds_increase_percent(self.up_to, head)
         } else {
-            thousandths(self.up_to)
-        };
-        thousandths(head) > limit
+            head > self.up_to
+        }
     }
 }
 
@@ -248,25 +251,33 @@ fn verdict(held: &Held<'_>) -> String {
     }
 }
 
-/// What fails the change: each figure over its limit, each acceptance of a
-/// figure back within the limit, which outlived its cause, and a reference
-/// that held none of the head's figures, which compared nothing.
-pub(crate) fn findings(check: &Check<'_>) -> Vec<Finding> {
+/// A reference that held none of the head's figures compared nothing: a broken
+/// measurement, which always fails whatever `budget::GATING` says.
+pub(crate) fn not_measured(check: &Check<'_>) -> Vec<Finding> {
     let Check::Compared(held) = check else {
         return Vec::new();
     };
     if !held.is_empty() && held.iter().all(|held| held.reference.is_none()) {
-        return vec![Finding::new(
+        vec![Finding::new(
             "drift-reference-not-measured",
             ROW,
             format!(
                 "the pinned reference build measured none of the head's {} figures, so nothing was compared",
                 held.len()
             ),
-        )];
+        )]
+    } else {
+        Vec::new()
     }
-    let mut findings: Vec<Finding> = held
-        .iter()
+}
+
+/// Each figure over its `drift.reference` limit, governed by `gating`
+/// (ADR 0140, note of 2026-12-09).
+pub(crate) fn drift(check: &Check<'_>, gating: Gating) -> Vec<Finding> {
+    let Check::Compared(held) = check else {
+        return Vec::new();
+    };
+    held.iter()
         .filter(|held| held.over())
         .filter_map(|held| {
             let measured = measured(held)?;
@@ -282,27 +293,37 @@ pub(crate) fn findings(check: &Check<'_>) -> Vec<Finding> {
                 "drift-reference",
                 id(held.subject, held.figure),
                 format!(
-                    "{measured}, {over}; no pull request accepts this: only an ADR amendment the owner approves does (ADR 0140)"
+                    "{measured}, {over}; {}",
+                    gating.remedy(
+                        "no pull request accepts this: only an ADR amendment the owner approves does (ADR 0140)"
+                    )
                 ),
             ))
         })
-        .collect();
-    findings.extend(
-        held.iter()
-            .filter(|held| held.acceptance_unneeded())
-            .filter_map(|held| {
-                Some(Finding::new(
-                    "drift-reference-acceptance-unneeded",
-                    id(held.subject, held.figure),
-                    format!(
-                        "{}, within {} ({ROW}): remove its acceptance from {PIN_FILE}",
-                        measured(held)?,
-                        limit()
-                    ),
-                ))
-            }),
-    );
-    findings
+        .collect()
+}
+
+/// Each acceptance whose figure returned within 1.10× of its reference:
+/// advisory only, so a benchmark getting faster never fails a gate (ADR 0140,
+/// note of 2026-12-09).
+pub(crate) fn acceptance_unneeded(check: &Check<'_>) -> Vec<Finding> {
+    let Check::Compared(held) = check else {
+        return Vec::new();
+    };
+    held.iter()
+        .filter(|held| held.acceptance_unneeded())
+        .filter_map(|held| {
+            Some(Finding::new(
+                "drift-reference-acceptance-unneeded",
+                id(held.subject, held.figure),
+                format!(
+                    "{}, within {} ({ROW}): remove its acceptance from {PIN_FILE}",
+                    measured(held)?,
+                    limit()
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// The figure against its reference, `1250 is 1.25 times its reference's
@@ -318,4 +339,160 @@ fn measured(held: &Held<'_>) -> Option<String> {
         ),
         None => format!("{figure} where its reference measured 0"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Accepted, Check, Held, acceptance_unneeded, check, drift, not_measured};
+    use crate::perf::budget::Gating;
+    use crate::perf::compare::{self, Row};
+    use crate::perf::figure::{Figure, Measured};
+
+    const SUBJECT: &str = "goodfetch-frontier/instructions::frontier::push";
+
+    fn row(subject: &str, figure: Figure, head: u64) -> Row {
+        compare::row(Measured {
+            subject: subject.to_owned(),
+            figure,
+            base: None,
+            head,
+        })
+    }
+
+    fn reference_measured(subject: &str, figure: Figure, value: u64) -> Measured {
+        Measured {
+            subject: subject.to_owned(),
+            figure,
+            base: None,
+            head: value,
+        }
+    }
+
+    fn accepted(figure: &str, up_to: u64) -> Accepted {
+        Accepted {
+            figure: figure.to_owned(),
+            up_to,
+            cause: "deliberate cost".to_owned(),
+            decision: "ADR 0140, note of 2026-12-09".to_owned(),
+        }
+    }
+
+    #[test]
+    fn accepted_passed_by_allows_five_percent_on_benchmarks_and_exact_on_non_benchmarks() {
+        let entry = accepted(&format!("{SUBJECT} instructions"), 1_200);
+        for figure in [
+            Figure::Instructions,
+            Figure::TotalAllocations,
+            Figure::TotalBytes,
+            Figure::GlobalMaximumBytes,
+        ] {
+            assert!(
+                !entry.passed_by(figure, 1_260),
+                "{figure} at +5.00% of accepted must stay within tolerance"
+            );
+            assert!(
+                entry.passed_by(figure, 1_261),
+                "{figure} past +5.00% of accepted must exceed tolerance"
+            );
+        }
+
+        let bundle = accepted("size-limit/collie-sdk brotli", 115_000);
+        assert!(!bundle.passed_by(Figure::Brotli, 115_000));
+        assert!(bundle.passed_by(Figure::Brotli, 115_001));
+    }
+
+    #[test]
+    fn drift_honors_both_informational_and_enforced_gating_remedies() {
+        let rows = [row(SUBJECT, Figure::Instructions, 1_250)];
+        let checked = check(
+            &rows,
+            Some(vec![reference_measured(
+                SUBJECT,
+                Figure::Instructions,
+                1_000,
+            )]),
+            &[],
+        );
+
+        let info = drift(&checked, Gating::Informational);
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].kind, "drift-reference");
+        assert_eq!(info[0].subject, format!("{SUBJECT} instructions"));
+        assert!(
+            info[0]
+                .message
+                .contains("1250 is 1.25 times its reference's 1000, over 1.10"),
+            "{}",
+            info[0].message
+        );
+        assert!(
+            info[0].message.contains("noted only:"),
+            "informational remedy expected: {}",
+            info[0].message
+        );
+
+        let enforced = drift(&checked, Gating::Enforced);
+        assert_eq!(enforced.len(), 1);
+        assert_eq!(enforced[0].kind, "drift-reference");
+        assert!(
+            enforced[0]
+                .message
+                .contains("no pull request accepts this: only an ADR amendment the owner approves does (ADR 0140)"),
+            "enforced remedy expected: {}",
+            enforced[0].message
+        );
+    }
+
+    #[test]
+    fn not_measured_flags_empty_reference_only() {
+        assert!(not_measured(&Check::NotRunYet).is_empty());
+
+        let rows = [row(SUBJECT, Figure::Instructions, 1_000)];
+        let empty_ref = check(&rows, Some(Vec::new()), &[]);
+        let findings = not_measured(&empty_ref);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, "drift-reference-not-measured");
+        assert_eq!(findings[0].subject, "drift.reference");
+        assert!(drift(&empty_ref, Gating::Enforced).is_empty());
+        assert!(acceptance_unneeded(&empty_ref).is_empty());
+
+        let matching_ref = check(
+            &rows,
+            Some(vec![reference_measured(
+                SUBJECT,
+                Figure::Instructions,
+                1_000,
+            )]),
+            &[],
+        );
+        assert!(not_measured(&matching_ref).is_empty());
+    }
+
+    #[test]
+    fn acceptance_unneeded_reports_advisory_when_figure_returns_within_1_10x() {
+        let entry = accepted(&format!("{SUBJECT} instructions"), 1_200);
+
+        let within = Check::Compared(vec![Held {
+            subject: SUBJECT,
+            figure: Figure::Instructions,
+            reference: Some(1_000),
+            head: 1_100,
+            accepted: Some(&entry),
+        }]);
+        let unneeded = acceptance_unneeded(&within);
+        assert_eq!(unneeded.len(), 1);
+        assert_eq!(unneeded[0].kind, "drift-reference-acceptance-unneeded");
+        assert_eq!(unneeded[0].subject, format!("{SUBJECT} instructions"));
+        assert!(drift(&within, Gating::Enforced).is_empty());
+
+        let still_over = Check::Compared(vec![Held {
+            subject: SUBJECT,
+            figure: Figure::Instructions,
+            reference: Some(1_000),
+            head: 1_250,
+            accepted: Some(&entry),
+        }]);
+        assert!(acceptance_unneeded(&still_over).is_empty());
+        assert!(drift(&still_over, Gating::Enforced).is_empty());
+    }
 }

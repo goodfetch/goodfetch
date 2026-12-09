@@ -4,7 +4,7 @@ expression: summary
 ---
 1 x received notification $/chunk, 123 bytes
 2 x received request crawl_request.handle, 1283 bytes
-9 x received response, 173980 bytes
+9 x received response, 174703 bytes
 2 x sent notification $/credit, 135 bytes
 1 x sent request crawl.start, 262 bytes
 1 x sent request crawl_request.enqueue, 273 bytes
@@ -15,4 +15,4 @@ expression: summary
 1 x sent request run.export, 126 bytes
 1 x sent request run.report, 91 bytes
 2 x sent response, 72 bytes
-totals: sent_requests=11 received_answers=9 received_events=1 sent_bytes=2027 received_bytes=175386
+totals: sent_requests=11 received_answers=9 received_events=1 sent_bytes=2027 received_bytes=176109

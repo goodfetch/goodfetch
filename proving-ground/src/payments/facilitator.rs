@@ -27,22 +27,34 @@ const BODY_LIMIT: usize = 256 * 1024;
 /// Supported x402 schemes.
 pub(crate) const SCHEMES: [&str; 3] = ["exact", "upto", "batch-settlement"];
 
-/// Decoded x402 payment payload carried in `payment-signature` (base64 JSON)
+/// Resource metadata optionally echoed on an x402 v2 [`PaymentPayload`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ResourceInfo {
+    pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mime_type: Option<String>,
+}
+
+/// Decoded x402 v2 payment payload carried in `payment-signature` (base64 JSON)
 /// or submitted to the facilitator's `/verify` and `/settle` endpoints.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PaymentPayload {
     pub(crate) x402_version: u8,
-    pub(crate) scheme: String,
-    pub(crate) network: String,
-    #[serde(default)]
-    pub(crate) payment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource: Option<ResourceInfo>,
+    pub(crate) accepted: PaymentRequirements,
     pub(crate) payload: Authorization,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extensions: Option<serde_json::Value>,
 }
 
 /// Payment authorization fields inside [`PaymentPayload`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Authorization {
     pub(crate) from: String,
     pub(crate) to: String,
@@ -54,15 +66,19 @@ pub(crate) struct Authorization {
 
 /// Requirements against which the facilitator verifies or settles a payment.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PaymentRequirements {
     pub(crate) scheme: String,
     pub(crate) network: String,
-    pub(crate) max_amount_required: String,
+    pub(crate) amount: String,
     pub(crate) asset: String,
     pub(crate) pay_to: String,
-    /// Optional actual amount to settle for `upto` (defaults to `max_amount_required`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extra: Option<serde_json::Value>,
+    /// Optional actual amount to settle for `upto` (defaults to `amount`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) settle_amount: Option<String>,
 }
 
@@ -82,6 +98,7 @@ pub(crate) struct Settlement {
 pub(crate) enum Rejection {
     UnsupportedScheme,
     WrongNetwork,
+    WrongAsset,
     WrongPayee,
     WrongAmount,
     Unsigned,
@@ -96,6 +113,7 @@ impl Rejection {
         match self {
             Self::UnsupportedScheme => "unsupported_scheme",
             Self::WrongNetwork => "wrong_network",
+            Self::WrongAsset => "wrong_asset",
             Self::WrongPayee => "wrong_payee",
             Self::WrongAmount => "wrong_amount",
             Self::Unsigned => "unsigned",
@@ -135,36 +153,55 @@ impl Facilitator {
         payment: &PaymentPayload,
         requirements: &PaymentRequirements,
     ) -> Result<u128, Rejection> {
-        if payment.x402_version != 2 || !SCHEMES.contains(&payment.scheme.as_str()) {
+        if payment.x402_version != 2 || !SCHEMES.contains(&payment.accepted.scheme.as_str()) {
             return Err(Rejection::UnsupportedScheme);
         }
-        if payment.scheme != requirements.scheme {
+        if payment.accepted.scheme != requirements.scheme {
             return Err(Rejection::UnsupportedScheme);
         }
-        if payment.network != NETWORK || payment.network != requirements.network {
+        if payment.accepted.network != NETWORK || payment.accepted.network != requirements.network {
             return Err(Rejection::WrongNetwork);
         }
         if !payment
-            .payload
-            .to
+            .accepted
+            .asset
+            .eq_ignore_ascii_case(&requirements.asset)
+        {
+            return Err(Rejection::WrongAsset);
+        }
+        if !payment
+            .accepted
+            .pay_to
             .eq_ignore_ascii_case(&requirements.pay_to)
+            || !payment
+                .payload
+                .to
+                .eq_ignore_ascii_case(&requirements.pay_to)
         {
             return Err(Rejection::WrongPayee);
+        }
+        let accepted_amount: u128 = payment
+            .accepted
+            .amount
+            .parse()
+            .map_err(|_| Rejection::Malformed)?;
+        let required: u128 = requirements
+            .amount
+            .parse()
+            .map_err(|_| Rejection::Malformed)?;
+        if accepted_amount != required {
+            return Err(Rejection::WrongAmount);
         }
         let offered: u128 = payment
             .payload
             .value
             .parse()
             .map_err(|_| Rejection::Malformed)?;
-        let required: u128 = requirements
-            .max_amount_required
-            .parse()
-            .map_err(|_| Rejection::Malformed)?;
         let settle_amount = match &requirements.settle_amount {
             Some(amount) => amount.parse().map_err(|_| Rejection::Malformed)?,
             None => required,
         };
-        match payment.scheme.as_str() {
+        match payment.accepted.scheme.as_str() {
             "exact" | "batch-settlement" => {
                 if offered != required {
                     return Err(Rejection::WrongAmount);
@@ -178,8 +215,8 @@ impl Facilitator {
             _ => return Err(Rejection::UnsupportedScheme),
         }
         let signing_input = SigningInput {
-            scheme: &payment.scheme,
-            network: &payment.network,
+            scheme: &payment.accepted.scheme,
+            network: &payment.accepted.network,
             from: &payment.payload.from,
             to: &payment.payload.to,
             value: offered,
@@ -216,7 +253,7 @@ impl Facilitator {
         let tx = self
             .chain
             .settle(
-                &payment.scheme,
+                &payment.accepted.scheme,
                 &payment.payload.from,
                 &payment.payload.to,
                 settled_amount,

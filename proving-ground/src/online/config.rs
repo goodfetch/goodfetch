@@ -15,7 +15,7 @@ pub(crate) struct Config {
     /// the bound port.
     pub(super) origin: Option<String>,
     pub(super) turnstile: Option<TokenSection>,
-    pub(super) recaptcha: Option<TokenSection>,
+    pub(super) recaptcha: Option<RecaptchaSection>,
     pub(super) hcaptcha: Option<TokenSection>,
     pub(super) cap: Option<TokenSection>,
     pub(super) altcha: Option<AltchaSection>,
@@ -30,7 +30,7 @@ pub(crate) struct Config {
     pub(super) klaro: Option<KlaroSection>,
 }
 
-/// A token vendor's section.
+/// A token vendor's section (Turnstile, hCaptcha, Cap).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TokenSection {
@@ -39,8 +39,39 @@ pub(super) struct TokenSection {
     pub(super) secret_env: String,
     /// The vendor's verification endpoint, its own unless set.
     pub(super) siteverify: Option<String>,
-    /// reCAPTCHA's lowest passing score.
+    /// Optional expected hostname override (Turnstile local stand-ins).
+    pub(super) expected_hostname: Option<String>,
+}
+
+/// Google reCAPTCHA Enterprise assessment mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecaptchaMode {
+    #[default]
+    Score,
+    Checkbox,
+}
+
+/// Google reCAPTCHA Enterprise's section (`CreateAssessment`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecaptchaSection {
+    pub(super) site_key: String,
+    /// GCP project ID used for the default `CreateAssessment` endpoint.
+    pub(super) project_id: String,
+    /// The environment variable holding the GCP API key (`x-goog-api-key`).
+    pub(super) secret_env: String,
+    /// Optional `CreateAssessment` endpoint override for local stand-ins.
+    pub(super) endpoint: Option<String>,
+    /// Assessment mode: `score` (default) or `checkbox`.
+    #[serde(default)]
+    pub(super) mode: RecaptchaMode,
+    /// Lowest passing score in `score` mode (refused when `mode = "checkbox"`).
     pub(super) min_score: Option<f64>,
+    /// Expected `tokenProperties.action` in `score` mode.
+    pub(super) expected_action: Option<String>,
+    /// Optional expected `tokenProperties.hostname` override for local stand-ins.
+    pub(super) expected_hostname: Option<String>,
 }
 
 /// ALTCHA's section.
@@ -112,6 +143,16 @@ impl Config {
             .filter_map(|section| section.origin.as_deref());
         for origin in config.origin.as_deref().into_iter().chain(edge_origins) {
             bare_origin(origin)?;
+        }
+        if let Some(recaptcha) = &config.recaptcha {
+            if recaptcha.project_id.trim().is_empty() {
+                bail!("the recaptcha section requires a non-empty project_id");
+            }
+            if recaptcha.mode == RecaptchaMode::Checkbox && recaptcha.min_score.is_some() {
+                bail!(
+                    "the recaptcha section sets min_score, which is not allowed in checkbox mode"
+                );
+            }
         }
         Ok(config)
     }

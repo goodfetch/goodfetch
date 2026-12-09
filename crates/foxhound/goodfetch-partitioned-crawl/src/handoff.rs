@@ -21,7 +21,7 @@ use goodfetch_crawl::partition::{
     distinct_handoff_visited_domains,
 };
 use goodfetch_engine::{
-    AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook, RunIndex,
+    AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook,
 };
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::home::RUN_FILE;
@@ -37,9 +37,10 @@ use crate::store::read_partition_membership;
 mod ended_source;
 
 pub(crate) use ended_source::{
-    EndedSourceError, install_ended_domain_snapshot, lookup_run_folder_in_index,
-    read_ended_domain_snapshots, read_partition_dataset_records_offline,
-    read_partition_records_offline, remove_ended_domain_state,
+    EndedSourceError, delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
+    install_ended_domain_snapshot, lookup_run_folder_in_index, read_ended_domain_snapshots,
+    read_partition_dataset_records_offline, read_partition_records_offline,
+    remove_ended_domain_state,
 };
 
 /// Tracing target for `PartitionHandoff.tla` / `TracePartitionHandoff.tla`
@@ -243,11 +244,18 @@ pub struct HandoffDomainResponse {
     /// Number of pending work items installed.
     pub installed: usize,
     /// `true` when `runs adopt` reached a receiver that already activated this
-    /// `(target_run_id, domain_key, map_epoch)` during an earlier handoff
-    /// (so nothing was re-fenced and `runs adopt` must not re-emit trace
-    /// transitions).
+    /// exact `(target_run_id, from_member, from_partition, domain_key, map_epoch)`
+    /// source handoff during an earlier delivery (so nothing was re-fenced and
+    /// `runs adopt` must not re-emit trace transitions).
     #[serde(default)]
     pub already_activated: bool,
+    /// `true` when `runs adopt` reached a receiver that already emitted
+    /// `ack_handoff` for this exact source handoff during `on_removal_drain`
+    /// (`handoffState[d] = "acked"`) before `activate_domain` completed, so
+    /// `runs adopt` skips `fence_domain`/`adopt_handoff` and calls
+    /// `activate_domain` directly (`admit_domain` from `"acked"`, #4505).
+    #[serde(default)]
+    pub already_acked: bool,
 }
 
 /// Payload for `partition.activate_domain`.
@@ -255,6 +263,12 @@ pub struct HandoffDomainResponse {
 pub struct ActivateDomainRequest {
     /// Partitioned crawl ID.
     pub crawl_id: RunId,
+    /// Departing Group member whose handoff was acknowledged.
+    #[serde(default)]
+    pub from_member: String,
+    /// Departing Partition index whose handoff was acknowledged.
+    #[serde(default)]
+    pub from_partition: u32,
     /// New owning Partition Run ID.
     pub target_run_id: RunId,
     /// New owning Group member name.
@@ -296,10 +310,16 @@ pub struct RemoveMemberMapRequest {
     /// also compute fences from its authoritative map.
     #[serde(default)]
     pub moving_domains: Vec<String>,
-    /// `true` when sent by `on_removal_drain`, which immediately fences the
-    /// departing member's `moving_domains` under the newly published map epoch.
+    /// `true` when sent by `on_removal_drain` (skips `runs adopt` remote-slot
+    /// warmup). Fencing confirmation is sent separately in `confirm_fenced`
+    /// only after `fence_live_domains` completes (#4505).
     #[serde(default)]
     pub from_removal_drain: bool,
+    /// Explicit domain moves confirmed fenced on the departing member AFTER
+    /// `fence_live_domains` succeeded, recorded on Lead so `runs adopt` skips
+    /// duplicate `fence_domain` only when fencing actually happened (#4505).
+    #[serde(default)]
+    pub confirm_fenced: Vec<FencedDomainMove>,
 }
 
 /// Response for `partition.remove_member_map`.
@@ -787,17 +807,18 @@ fn read_kept_partition_in_txn(
     domains.extend(distinct_handoff_visited_domains(conn)?);
 
     // Read Wall allowance refetch stops from sibling `run-index.sqlite` on the
-    // kept volume (`<per_major>/runs/<run_id>` -> `<per_major>/run-index.sqlite`).
+    // kept volume (`<per_major>/runs/<run_id>` -> `<per_major>/run-index.sqlite`),
+    // recovering WAL-without-`-shm` and propagating SQLite errors (#4502).
     let mut refetch_stops: BTreeMap<String, Vec<TransferredRefetchStop>> = BTreeMap::new();
     if let Some(index_path) = ended_source::sibling_run_index_path(folder)
         && index_path.is_file()
     {
-        for stop in RunIndex::read_refetch_stops_file(&index_path, &slot.run_id) {
+        for stop in ended_source::read_refetch_stops_offline(&index_path, &slot.run_id)? {
             domains.insert(stop.domain.clone());
             refetch_stops
                 .entry(stop.domain.clone())
                 .or_default()
-                .push(TransferredRefetchStop::from_index(stop));
+                .push(stop);
         }
     }
 
@@ -947,23 +968,31 @@ async fn activate_adopted_domain(
     owner: &PartitionSlot,
     domain_key: String,
     map_epoch: u64,
+    already_acked: bool,
 ) -> Result<(), CallError> {
-    // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
-    // `handoffState[d] \in {"fenced", "drained", "sent"}`): skip
-    // `fence_domain` when `on_removal_drain` already fenced this
-    // exact `(domain, from, to, map_epoch)` move.
-    let fenced_move = FencedDomainMove {
-        domain_key: domain_key.clone(),
-        from_member: target.departed.to_owned(),
-        to_member: owner.member.clone(),
-        map_epoch,
-    };
-    if !target.already_fenced.contains(&fenced_move) {
-        trace_fence_domain(&domain_key, target.departed, &owner.member, map_epoch);
+    // Align with `PartitionHandoff.tla`:
+    // - If `on_removal_drain` already received `ack_handoff` (`already_acked`),
+    //   `handoffState[d]` is already `"acked"` — skip both `fence_domain` and
+    //   `adopt_handoff` and go straight to `activate_domain` (`admit_domain`).
+    // - Otherwise `AdoptHandoff` requires `handoffState[d] \in {"fenced", "drained", "sent"}`,
+    //   so skip `fence_domain` only when `on_removal_drain` confirmed it fenced
+    //   this exact `(domain, from, to, map_epoch)` move.
+    if !already_acked {
+        let fenced_move = FencedDomainMove {
+            domain_key: domain_key.clone(),
+            from_member: target.departed.to_owned(),
+            to_member: owner.member.clone(),
+            map_epoch,
+        };
+        if !target.already_fenced.contains(&fenced_move) {
+            trace_fence_domain(&domain_key, target.departed, &owner.member, map_epoch);
+        }
+        trace_adopt_handoff(&domain_key, target.departed, &owner.member, map_epoch);
     }
-    trace_adopt_handoff(&domain_key, target.departed, &owner.member, map_epoch);
     let activate = ActivateDomainRequest {
         crawl_id: target.crawl_id.clone(),
+        from_member: target.departed.to_owned(),
+        from_partition: target.partition_index,
         target_run_id: owner.run_id.clone(),
         member: owner.member.clone(),
         domain_key,
@@ -1023,7 +1052,14 @@ async fn adopt_one_domain_snapshot(
         })?;
         if ack.acked {
             if !ack.already_activated {
-                activate_adopted_domain(target, &owner, domain_key, current_map.map_epoch).await?;
+                activate_adopted_domain(
+                    target,
+                    &owner,
+                    domain_key,
+                    current_map.map_epoch,
+                    ack.already_acked,
+                )
+                .await?;
             }
             return Ok(Some(AdoptedRun {
                 run_id: owner.run_id,
@@ -1121,6 +1157,7 @@ async fn adopt_empty_kept_partition(
                 hold_by_member: BTreeMap::new(),
                 moving_domains: Vec::new(),
                 from_removal_drain: false,
+                confirm_fenced: Vec::new(),
             })
             .expect("invariant: RemoveMemberMapRequest encodes"),
         )
@@ -1169,6 +1206,7 @@ impl RunAdoptHook for PartitionAdoptHook {
                         hold_by_member: BTreeMap::new(),
                         moving_domains,
                         from_removal_drain: false,
+                        confirm_fenced: Vec::new(),
                     })
                     .expect("invariant: RemoveMemberMapRequest encodes"),
                 )

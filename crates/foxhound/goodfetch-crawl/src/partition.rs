@@ -43,6 +43,14 @@ pub const ADOPTED_DOMAIN_STATE_AREA: &str = "__goodfetch_adopted";
 /// (#4502).
 pub const HELD_INCOMING_DOMAIN_STATE_AREA: &str = "__goodfetch_held_incoming";
 
+/// Sentinel `partition_domain_state.area` recording that `domain_key` was
+/// acknowledged by its receiving Partition and is draining out of this source
+/// Partition (written before `partition.activate_domain` and deleted atomically
+/// with source rows in `remove_drained_domain`) so a source crash + `run.resume`
+/// never concurrently fetches a domain already activated on the receiver
+/// (#4475, #4502).
+pub const DRAINING_OUT_DOMAIN_STATE_AREA: &str = "__goodfetch_draining_out";
+
 /// Sentinel `partition_domain_state.area` recording that a kept Partition's
 /// committed outputs (report, usage, datasets, records) were archived on the
 /// Lead Daemon during `runs adopt` (#4501).
@@ -68,26 +76,87 @@ pub(crate) fn has_partition_domain_state_table(connection: &Connection) -> rusql
         .is_some())
 }
 
-/// Reads every domain key durably fenced as `held_incoming` in
-/// `partition_domain_state` (`area = '__goodfetch_held_incoming'`, #4502).
+/// Reads every domain key durably fenced as `held_incoming` or `draining_out`
+/// in `partition_domain_state` in a single query on `run.resume` (#4475, #4502).
 ///
 /// # Errors
 ///
 /// SQLite errors while querying `partition_domain_state`.
-pub(crate) fn read_held_incoming_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn read_fenced_domains(
+    connection: &Connection,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
     if !has_partition_domain_state_table(connection)? {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut held = Vec::new();
+    let mut draining = Vec::new();
+    let mut stmt = connection.prepare_cached(
+        "SELECT domain_key, area FROM partition_domain_state
+         WHERE area IN (?1, ?2)
+         ORDER BY domain_key",
+    )?;
+    let rows = stmt.query_map(
+        (
+            HELD_INCOMING_DOMAIN_STATE_AREA,
+            DRAINING_OUT_DOMAIN_STATE_AREA,
+        ),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (domain, area) = row?;
+        if area == HELD_INCOMING_DOMAIN_STATE_AREA {
+            held.push(domain);
+        } else if area == DRAINING_OUT_DOMAIN_STATE_AREA {
+            draining.push(domain);
+        }
+    }
+    Ok((held, draining))
+}
+
+/// Persists the durable `draining_out` sentinel row for `domain_key` in
+/// `partition_domain_state` before activating the receiving Partition (#4475,
+/// #4502).
+///
+/// # Errors
+///
+/// SQLite errors while writing to `partition_domain_state`.
+pub(crate) fn mark_draining_out_domain(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<()> {
+    if !has_partition_domain_state_table(connection)? {
+        return Ok(());
     }
     connection
         .prepare_cached(
-            "SELECT domain_key FROM partition_domain_state
-             WHERE area = ?1
-             ORDER BY domain_key",
+            "INSERT INTO partition_domain_state (domain_key, area, state_json)
+             VALUES (?1, ?2, 'true')
+             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
         )?
-        .query_map([HELD_INCOMING_DOMAIN_STATE_AREA], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect()
+        .execute((domain_key, DRAINING_OUT_DOMAIN_STATE_AREA))?;
+    Ok(())
+}
+
+/// Deletes the durable `draining_out` sentinel rows for `domains` from
+/// `partition_domain_state` when a live handoff rolls back on a surviving
+/// source (#4475).
+///
+/// # Errors
+///
+/// SQLite errors while deleting from `partition_domain_state`.
+pub(crate) fn clear_draining_out_domains(
+    connection: &Connection,
+    domains: &[String],
+) -> rusqlite::Result<()> {
+    if domains.is_empty() || !has_partition_domain_state_table(connection)? {
+        return Ok(());
+    }
+    let mut stmt = connection
+        .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2")?;
+    for domain in domains {
+        stmt.execute((domain.as_str(), DRAINING_OUT_DOMAIN_STATE_AREA))?;
+    }
+    Ok(())
 }
 
 /// Deletes the durable `held_incoming` sentinel rows for `domains` from

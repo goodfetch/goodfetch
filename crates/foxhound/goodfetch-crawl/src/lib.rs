@@ -57,5 +57,5 @@ mod work_items;
 
 pub use dataset_list::read_dataset_summaries;
 pub use delivery::count_hook_wire_message;
-pub use start::{CrawlRuntime, contribution, contribution_with};
+pub use start::{CallContextObserver, CrawlRuntime, contribution, contribution_with};
 pub use work_items::url_of;

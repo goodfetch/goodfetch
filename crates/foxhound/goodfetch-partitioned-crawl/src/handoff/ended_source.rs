@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_crawl::partition::{
     ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot,
@@ -18,8 +18,10 @@ use goodfetch_crawl::partition::{
     handoff_visit_tag,
 };
 use goodfetch_dataset::Query;
+use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
 use goodfetch_engine::run_state::{RunStateOptions, run_row};
+use goodfetch_engine::runs::{Writer, test_writer};
 use goodfetch_engine::sync::StaticMutex;
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
 use goodfetch_protocol::foxhound::usage::PAID_FETCH;
@@ -37,6 +39,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use serde_json::Value;
 
+use super::TransferredRefetchStop;
 use crate::store::ArchivedPartition;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -183,32 +186,80 @@ where
     }
 }
 
+fn is_vfs_unregistered_or_cantopen(error: &rusqlite::Error) -> bool {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) {
+        return true;
+    }
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+            if msg.to_ascii_lowercase().contains("no such vfs")
+    )
+}
+
+/// Checks read-only whether `run_file` has a stored entry inside
+/// `install_path`'s `files` table (`<run_id>/run.sqlite`), without opening a
+/// competing RW `InstallDatabase` connection (which runs DDL and
+/// `WalOnClose::Checkpointed`). Returns `Ok(true)` if the entry exists OR if
+/// `install_path` needs WAL recovery (meaning no live Daemon currently holds
+/// `-shm` for it), and `Ok(false)` when `install_path` is readable and has no
+/// such entry (#4504).
+fn install_db_has_run_entry(
+    install_path: &Path,
+    runs_dir: &Path,
+    run_file: &Path,
+) -> rusqlite::Result<bool> {
+    let Ok(rel) = run_file.strip_prefix(runs_dir) else {
+        return Ok(false);
+    };
+    let entry_name = rel.to_string_lossy().replace('\\', "/");
+    let conn = match open_read_only(install_path, None) {
+        Ok(conn) => conn,
+        Err(ref err) if is_readonly_recovery(err) => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    let query = in_cached_txn(&conn, "BEGIN DEFERRED", |conn| {
+        if !has_sqlite_table(conn, "files")? {
+            return Ok(false);
+        }
+        Ok(conn
+            .prepare_cached("SELECT 1 FROM files WHERE name = ?1 LIMIT 1")?
+            .query_row([entry_name.as_str()], |_| Ok(()))
+            .optional()?
+            .is_some())
+    });
+    match query {
+        Ok(exists) => Ok(exists),
+        Err(ref err) if is_readonly_recovery(err) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 fn try_live_vfs_read<T, E>(
     run_file: &Path,
     work: &impl Fn(&Connection) -> Result<T, E>,
     is_recovery: &impl Fn(&E) -> bool,
-) -> Option<Result<T, E>>
+) -> Result<T, Result<rusqlite::Error, E>>
 where
     E: From<rusqlite::Error>,
 {
     match open_read_only(run_file, Some(INSTALL_VFS_NAME)) {
-        Ok(conn) => Some(match work(&conn) {
+        Ok(conn) => match work(&conn) {
+            Ok(value) => Ok(value),
             Err(ref error) if is_recovery(error) => {
                 drop(conn);
-                match open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
-                    Ok(rw_conn) => work(&rw_conn),
-                    Err(error) => Err(error.into()),
-                }
+                let rw_conn = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME))
+                    .map_err(|err| Err(err.into()))?;
+                work(&rw_conn).map_err(Err)
             }
-            outcome => outcome,
-        }),
-        Err(ref error) if is_readonly_recovery(error) => Some(
-            match open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
-                Ok(rw_conn) => work(&rw_conn),
-                Err(error) => Err(error.into()),
-            },
-        ),
-        Err(_) => None,
+            Err(error) => Err(Err(error)),
+        },
+        Err(ref error) if is_readonly_recovery(error) => {
+            let rw_conn = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME))
+                .map_err(|err| Err(err.into()))?;
+            work(&rw_conn).map_err(Err)
+        }
+        Err(error) => Err(Ok(error)),
     }
 }
 
@@ -217,9 +268,11 @@ where
 /// SQLite reports `SQLITE_READONLY_RECOVERY` (uncheckpointed WAL without `-shm`).
 ///
 /// When `run_file` is absent on disk (`per_install` layout, ADR 0002 / #4504),
-/// tries VFS `"goodfetch-install"` first (in case the live Daemon already
-/// registered `runs_dir`), then opens a scoped [`InstallDatabase`] backed by
-/// `<per_major>/run-state.sqlite`.
+/// holds `scoped_install_lock()` across BOTH the live `"goodfetch-install"`
+/// VFS probe and any scoped [`InstallDatabase`] fallback so concurrent threads
+/// never latch onto an ephemeral `InstallDatabase` handle, and only falls back
+/// to `InstallDatabase::open` when no live VFS registration serves `runs_dir`
+/// and the entry exists in `<per_major>/run-state.sqlite`.
 pub(super) fn with_offline_read<T, E>(
     run_file: &Path,
     per_major: Option<&Path>,
@@ -232,24 +285,37 @@ where
     if run_file.is_file() {
         return run_read_with_vfs(run_file, None, &work, &is_recovery);
     }
-    if let Some(outcome) = try_live_vfs_read(run_file, &work, &is_recovery) {
-        return outcome;
+    let guard = scoped_install_lock().lock();
+    let probe_err = match try_live_vfs_read(run_file, &work, &is_recovery) {
+        Ok(value) => return Ok(value),
+        Err(Err(error)) => return Err(error),
+        Err(Ok(open_err)) => open_err,
+    };
+    if !is_vfs_unregistered_or_cantopen(&probe_err) {
+        return Err(probe_err.into());
     }
     if let Some((install_path, runs_dir)) = resolve_install_target(run_file, per_major) {
-        let _guard = scoped_install_lock().lock();
-        let _install = match open_install_scoped(&install_path, &runs_dir) {
+        if !install_db_has_run_entry(&install_path, &runs_dir, run_file)? {
+            return Err(probe_err.into());
+        }
+        let install = match open_install_scoped(&install_path, &runs_dir) {
             ScopedInstall::Opened(install) => Some(install),
             ScopedInstall::AlreadyRegistered => None,
             ScopedInstall::Failed(error) => return Err(error.into()),
         };
-        return run_read_with_vfs(run_file, Some(INSTALL_VFS_NAME), &work, &is_recovery);
+        let outcome = run_read_with_vfs(run_file, Some(INSTALL_VFS_NAME), &work, &is_recovery);
+        drop(install);
+        return outcome;
     }
+    drop(guard);
     run_read_with_vfs(run_file, None, &work, &is_recovery)
 }
 
 /// Opens `run_file` read-write without `CREATE` and with
 /// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, supporting both per-run files and
-/// `per_install` VFS `"goodfetch-install"` (live or scoped [`InstallDatabase`]).
+/// `per_install` VFS `"goodfetch-install"` (live or scoped [`InstallDatabase`])
+/// while holding `scoped_install_lock()` across both the live probe and scoped
+/// fallback (#4504).
 pub(super) fn with_offline_write<T, E>(
     run_file: &Path,
     per_major: Option<&Path>,
@@ -262,12 +328,23 @@ where
         let conn = open_read_write_no_create(run_file, None)?;
         return work(&conn);
     }
-    if let Ok(conn) = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
-        return work(&conn);
+    let guard = scoped_install_lock().lock();
+    let probe_err = match open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME)) {
+        Ok(conn) => {
+            let outcome = work(&conn);
+            drop(conn);
+            return outcome;
+        }
+        Err(error) => error,
+    };
+    if !is_vfs_unregistered_or_cantopen(&probe_err) {
+        return Err(probe_err.into());
     }
     if let Some((install_path, runs_dir)) = resolve_install_target(run_file, per_major) {
-        let _guard = scoped_install_lock().lock();
-        let _install = match open_install_scoped(&install_path, &runs_dir) {
+        if !install_db_has_run_entry(&install_path, &runs_dir, run_file)? {
+            return Err(probe_err.into());
+        }
+        let install = match open_install_scoped(&install_path, &runs_dir) {
             ScopedInstall::Opened(install) => Some(install),
             ScopedInstall::AlreadyRegistered => None,
             ScopedInstall::Failed(error) => return Err(error.into()),
@@ -275,8 +352,10 @@ where
         let conn = open_read_write_no_create(run_file, Some(INSTALL_VFS_NAME))?;
         let outcome = work(&conn);
         drop(conn);
+        drop(install);
         return outcome;
     }
+    drop(guard);
     let conn = open_read_write_no_create(run_file, None)?;
     work(&conn)
 }
@@ -457,6 +536,33 @@ pub(crate) fn read_ended_domain_snapshots(
     )
 }
 
+/// Runs `work` inside a `BEGIN IMMEDIATE` write transaction on an ended
+/// Partition's `run.sqlite` after verifying both `run.lock` (`test_writer`) and
+/// `run.lifecycle != Running` so a concurrent `run.resume` is never raced
+/// (#4501).
+fn with_ended_run_write_txn<T>(
+    run_file: &Path,
+    per_major: Option<&Path>,
+    work: impl FnOnce(&Connection) -> Result<T, EndedSourceError>,
+) -> Result<T, EndedSourceError> {
+    with_offline_write(run_file, per_major, |conn| {
+        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| {
+            if let Some(folder) = run_file.parent()
+                && matches!(test_writer(folder), Ok(Writer::Live))
+            {
+                return Err(EndedSourceError::NotEnded {
+                    lifecycle: Lifecycle::Running,
+                });
+            }
+            let lifecycle = run_row::lifecycle(conn)?;
+            if lifecycle == Lifecycle::Running {
+                return Err(EndedSourceError::NotEnded { lifecycle });
+            }
+            work(conn)
+        })
+    })
+}
+
 /// Deletes only the transferred `(domain_key, area)` rows from
 /// `partition_domain_state` after a receiver acknowledges the handoff, leaving
 /// `visited` and non-transferred areas intact.
@@ -480,28 +586,22 @@ pub(crate) fn remove_ended_domain_state(
     if areas.is_empty() {
         return Ok(0);
     }
-    with_offline_write(run_file, per_major, |conn| {
-        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| {
-            let lifecycle = run_row::lifecycle(conn)?;
-            if lifecycle == Lifecycle::Running {
-                return Err(EndedSourceError::NotEnded { lifecycle });
-            }
-            let found = run_row::epoch(conn)?;
-            if found != expected_run_epoch {
-                return Err(EndedSourceError::EpochMismatch {
-                    expected: expected_run_epoch,
-                    found,
-                });
-            }
-            let mut stmt = conn.prepare_cached(
-                "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
-            )?;
-            let mut removed = 0usize;
-            for area in areas {
-                removed += stmt.execute((domain_key, area.as_str()))?;
-            }
-            Ok(removed)
-        })
+    with_ended_run_write_txn(run_file, per_major, |conn| {
+        let found = run_row::epoch(conn)?;
+        if found != expected_run_epoch {
+            return Err(EndedSourceError::EpochMismatch {
+                expected: expected_run_epoch,
+                found,
+            });
+        }
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
+        )?;
+        let mut removed = 0usize;
+        for area in areas {
+            removed += stmt.execute((domain_key, area.as_str()))?;
+        }
+        Ok(removed)
     })
 }
 
@@ -510,6 +610,122 @@ pub(super) fn sibling_run_index_path(folder: &Path) -> Option<PathBuf> {
         .parent()
         .and_then(Path::parent)
         .map(|per_major| per_major.join(RUN_INDEX))
+}
+
+/// Reads Wall allowance refetch stops recorded for `run_id` from a kept
+/// volume's `run-index.sqlite` via WAL-recovery [`with_offline_read`],
+/// propagating SQLite errors instead of swallowing them (#4502).
+pub(super) fn read_refetch_stops_offline(
+    index_path: &Path,
+    run_id: &RunId,
+) -> rusqlite::Result<Vec<TransferredRefetchStop>> {
+    with_offline_read(
+        index_path,
+        None,
+        |conn| {
+            in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                if !has_sqlite_table(conn, "refetch_stops")? {
+                    return Ok(Vec::new());
+                }
+                let mut stmt = conn.prepare_cached(
+                    "SELECT domain, stopped_at, run_id, cause, project_file
+                     FROM refetch_stops
+                     WHERE run_id = ?1
+                     ORDER BY domain",
+                )?;
+                let rows = stmt.query_map([run_id.as_str()], |row| {
+                    let domain: String = row.get(0)?;
+                    let StoredTime(first_stopped) = row.get::<_, StoredTime>(1)?;
+                    let stored_run_id: String = row.get(2)?;
+                    let cause: String = row.get(3)?;
+                    let project_file: Option<String> = row.get(4)?;
+                    let last_run = RunId::parse(&stored_run_id).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
+                    let first_stopped_ms = u64::try_from(
+                        first_stopped
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(0);
+                    Ok(TransferredRefetchStop {
+                        domain,
+                        first_stopped_ms,
+                        last_run,
+                        cause,
+                        project_file,
+                    })
+                })?;
+                rows.collect()
+            })
+        },
+        is_readonly_recovery,
+    )
+}
+
+/// Atomically inserts transferred Wall allowance `stops` into
+/// `<per_major>/run-index.sqlite` inside a single `BEGIN IMMEDIATE` write
+/// transaction, returning ONLY the domain names where `INSERT ... ON CONFLICT
+/// DO NOTHING` actually inserted a new row (`changes() > 0`) so rollback never
+/// deletes a pre-existing or concurrently acknowledged stop (#4502).
+pub(crate) fn insert_transferred_refetch_stops_atomic(
+    index_path: &Path,
+    target_run_id: &RunId,
+    stops: &[TransferredRefetchStop],
+) -> rusqlite::Result<Vec<String>> {
+    if stops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = open_read_write_no_create(index_path, None)?;
+    in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO refetch_stops (domain, run_id, cause, project_file, stopped_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (domain, run_id) DO NOTHING",
+        )?;
+        let mut inserted_domains = Vec::new();
+        for stop in stops {
+            let stopped_at = UNIX_EPOCH + Duration::from_millis(stop.first_stopped_ms);
+            let changed = stmt.execute((
+                stop.domain.as_str(),
+                target_run_id.as_str(),
+                stop.cause.as_str(),
+                stop.project_file.as_deref(),
+                StoredTime(stopped_at),
+            ))?;
+            if changed > 0 && !inserted_domains.contains(&stop.domain) {
+                inserted_domains.push(stop.domain.clone());
+            }
+        }
+        Ok(inserted_domains)
+    })
+}
+
+/// Atomically deletes only the newly inserted `domains` from `refetch_stops`
+/// in `<per_major>/run-index.sqlite` when handoff Step 2 fails or declines
+/// (#4502).
+pub(crate) fn delete_refetch_stops_atomic(
+    index_path: &Path,
+    target_run_id: &RunId,
+    domains: &[String],
+) -> rusqlite::Result<()> {
+    if domains.is_empty() {
+        return Ok(());
+    }
+    let conn = open_read_write_no_create(index_path, None)?;
+    in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
+        let mut stmt =
+            conn.prepare_cached("DELETE FROM refetch_stops WHERE run_id = ?1 AND domain = ?2")?;
+        for domain in domains {
+            stmt.execute((target_run_id.as_str(), domain.as_str()))?;
+        }
+        Ok(())
+    })
 }
 
 fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
@@ -702,6 +918,39 @@ fn record_plugin_unit_part(
     }
 }
 
+fn read_dataset_pages_on_conn(
+    conn: &Connection,
+    dataset: &str,
+    after: u64,
+    through: Option<u64>,
+    wall: Option<bool>,
+) -> rusqlite::Result<Vec<DatasetRecord>> {
+    const PAGE_SIZE: usize = 512;
+    let mut all = Vec::new();
+    let mut cursor = after;
+    loop {
+        let page = goodfetch_dataset::read(
+            conn,
+            Query {
+                dataset,
+                after: cursor,
+                through,
+                wall,
+            },
+            PAGE_SIZE,
+        )?;
+        let page_len = page.len();
+        if let Some(last) = page.last() {
+            cursor = last.number;
+        }
+        all.extend(page);
+        if page_len < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 fn read_committed_records_on_conn(
     conn: &Connection,
     dataset_names: &[String],
@@ -718,28 +967,7 @@ fn read_committed_records_on_conn(
         dataset_names.to_vec()
     };
     for dataset in names {
-        let mut all = Vec::new();
-        let mut cursor = 0_u64;
-        loop {
-            let page = goodfetch_dataset::read(
-                conn,
-                Query {
-                    dataset: &dataset,
-                    after: cursor,
-                    through: None,
-                    wall: None,
-                },
-                512,
-            )?;
-            let page_len = page.len();
-            if let Some(last) = page.last() {
-                cursor = last.number;
-            }
-            all.extend(page);
-            if page_len < 512 {
-                break;
-            }
-        }
+        let all = read_dataset_pages_on_conn(conn, &dataset, 0, None, None)?;
         if !all.is_empty() {
             by_name.insert(dataset, all);
         }
@@ -786,29 +1014,7 @@ pub(crate) fn read_partition_dataset_records_offline(
                 if !has_sqlite_table(conn, "records")? {
                     return Ok(Vec::new());
                 }
-                let mut all = Vec::new();
-                let mut cursor = after;
-                loop {
-                    let page = goodfetch_dataset::read(
-                        conn,
-                        Query {
-                            dataset,
-                            after: cursor,
-                            through,
-                            wall,
-                        },
-                        512,
-                    )?;
-                    let page_len = page.len();
-                    if let Some(last) = page.last() {
-                        cursor = last.number;
-                    }
-                    all.extend(page);
-                    if page_len < 512 {
-                        break;
-                    }
-                }
-                Ok(all)
+                read_dataset_pages_on_conn(conn, dataset, after, through, wall)
             })
         },
         is_readonly_recovery,
@@ -914,38 +1120,30 @@ pub(crate) fn install_ended_domain_snapshot(
             count: u64::try_from(snapshot.pending.len()).unwrap_or(u64::MAX),
         });
     }
-    with_offline_write(run_file, per_major, |conn| {
-        in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| {
-            let lifecycle = run_row::lifecycle(conn)?;
-            if lifecycle == Lifecycle::Running {
-                return Err(EndedSourceError::NotEnded { lifecycle });
+    with_ended_run_write_txn(run_file, per_major, |conn| {
+        if !snapshot.seen_fingerprints.is_empty() {
+            ensure_handoff_visit_index(conn)?;
+            let tag = handoff_visit_tag(&snapshot.domain_key);
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+            )?;
+            for identity in &snapshot.seen_fingerprints {
+                stmt.execute((identity.as_str(), tag.as_str()))?;
             }
-            if !snapshot.seen_fingerprints.is_empty() {
-                ensure_handoff_visit_index(conn)?;
-                let tag = handoff_visit_tag(&snapshot.domain_key);
-                let mut stmt = conn.prepare_cached(
-                    "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
-                )?;
-                for identity in &snapshot.seen_fingerprints {
-                    stmt.execute((identity.as_str(), tag.as_str()))?;
-                }
+        }
+        if !snapshot.domain_state.is_empty() && has_sqlite_table(conn, "partition_domain_state")? {
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?;
+            for (area, val) in &snapshot.domain_state {
+                let encoded = serde_json::to_string(val)
+                    .expect("invariant: domain state value encodes as JSON");
+                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
             }
-            if !snapshot.domain_state.is_empty()
-                && has_sqlite_table(conn, "partition_domain_state")?
-            {
-                let mut stmt = conn.prepare_cached(
-                    "INSERT INTO partition_domain_state (domain_key, area, state_json)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-                )?;
-                for (area, val) in &snapshot.domain_state {
-                    let encoded = serde_json::to_string(val)
-                        .expect("invariant: domain state value encodes as JSON");
-                    stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     })
 }
 

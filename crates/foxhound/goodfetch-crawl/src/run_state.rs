@@ -786,6 +786,19 @@ impl RunState {
         self.stored.end_unsent(unsent, ended_at).await
     }
 
+    /// Applies any pending post-ack drained-domain tally decrements queued on
+    /// `Invariants` after `commit_drained_domain` deleted source rows (#4475).
+    pub(crate) fn apply_drained_tally_deltas(&mut self) {
+        let deltas = self.stored.invariants().take_drained_tally_deltas();
+        if deltas.is_empty() {
+            return;
+        }
+        let tally = Arc::make_mut(&mut self.tally);
+        for delta in deltas {
+            tally.apply_drained_domain(delta.deleted_pending, &delta.outcome_decrements);
+        }
+    }
+
     /// The pending work items of `key`, or of every key when `None`, at
     /// most `bound` of each key, in the order its per-domain queue admits
     /// them, as the crawl knows them, with no seal (ADR 0142): the run
@@ -797,17 +810,6 @@ impl RunState {
     /// # Errors
     ///
     /// The run file's.
-    fn apply_drained_tally_deltas(&mut self) {
-        let deltas = self.stored.invariants().take_drained_tally_deltas();
-        if deltas.is_empty() {
-            return;
-        }
-        let tally = Arc::make_mut(&mut self.tally);
-        for delta in deltas {
-            tally.apply_drained_domain(delta.deleted_pending, &delta.outcome_decrements);
-        }
-    }
-
     pub(crate) async fn waiting(
         &mut self,
         key: Option<String>,

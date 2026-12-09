@@ -1079,3 +1079,75 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
         crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
     assert!(!resumed_after_clear.has_held_incoming());
 }
+
+/// Regression for #4475 / #4502 (Disprove #2 & #3): `mark_draining_out_domain`
+/// persists `__goodfetch_draining_out` in `partition_domain_state`,
+/// `Invariants::read` restores it on `run.resume`, user exports and
+/// `distinct_domains` ignore it, `clear_draining_out_domains` removes it on
+/// rollback, and `remove_drained_domain` removes it atomically on commit.
+#[test]
+fn draining_out_sentinel_persists_across_resume_and_clears_on_rollback_or_commit() {
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+        crate::labels::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+        ) STRICT;",
+    )
+    .unwrap();
+
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    invariants.record(&conn).unwrap();
+
+    crate::partition::mark_draining_out_domain(&conn, "drain.test").unwrap();
+    assert!(
+        super::distinct_domains(&conn).unwrap().is_empty(),
+        "__goodfetch_draining_out sentinel must not appear in distinct_domains"
+    );
+    let resumed =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(resumed.has_draining_out());
+    assert!(resumed.is_draining_out("drain.test"));
+    assert_eq!(
+        resumed.draining_out_domains(),
+        vec!["drain.test".to_owned()]
+    );
+
+    // Rollback clears the durable sentinel.
+    crate::partition::clear_draining_out_domains(&conn, &["drain.test".to_owned()]).unwrap();
+    resumed.clear_draining_out(&["drain.test".to_owned()]);
+    assert!(!resumed.has_draining_out());
+    let after_rollback =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!after_rollback.has_draining_out());
+
+    // Re-mark and verify `remove_drained_domain` removes it atomically.
+    crate::partition::mark_draining_out_domain(&conn, "drain.test").unwrap();
+    let _ = super::remove_drained_domain(&conn, "drain.test").unwrap();
+    let after_commit =
+        crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
+    assert!(!after_commit.has_draining_out());
+}

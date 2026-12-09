@@ -807,11 +807,10 @@ impl PartitionHandoffs {
             let result = match state.seal().await {
                 Ok(()) => match state.export_and_remove_domains(drain.domains.clone()).await {
                     Ok((snapshots, tally)) => {
-                        for d in &drain.domains {
-                            admission.remove_key(d);
-                            state.remove_domain_pending(d);
-                            self.held_incoming.remove(d);
-                        }
+                        // Keep `drain.domains` fenced in `admission` and retained
+                        // in `state.kept` until `commit_drained_domain` runs
+                        // post-ack (or `rollback_drained_domains` unfences them
+                        // on a surviving source after failure, #4475).
                         state.replace_tally(tally);
                         show_counted(run, state, in_flight, []).await;
                         Ok(snapshots)
@@ -1704,6 +1703,16 @@ async fn handle_partition_command(
                 handoffs.held_incoming.remove(d);
                 admission.unfence_key(d);
             }
+            let _ = answer.send(Ok(()));
+            true
+        }
+        PartitionCommand::FinishDrained { domain_key, answer } => {
+            admission.remove_key(&domain_key);
+            state.remove_domain_pending(&domain_key);
+            handoffs.held_incoming.remove(&domain_key);
+            admission.unfence_key(&domain_key);
+            state.apply_drained_tally_deltas();
+            show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(()));
             true
         }
@@ -3698,12 +3707,24 @@ async fn open(
         .await
         .map_err(|error| error.to_string())?;
     // As the crawl opens it has claimed nothing: the run file holds every
-    // pending work item.
+    // pending work item. Keep durably `draining_out` domains fenced and out of
+    // Admission so a resumed source never concurrently fetches a domain that
+    // was already activated on a receiver (#4475, #4502).
+    let invariants = &arrivals.invariants;
+    let has_draining = invariants.has_draining_out();
+    if has_draining {
+        for domain in invariants.draining_out_domains() {
+            admission.fence_key(&domain);
+        }
+    }
     for waiting in stored
         .waiting(None, admission.bound(), false)
         .await
         .map_err(|error| error.to_string())?
     {
+        if has_draining && invariants.is_draining_out(&waiting.key) {
+            continue;
+        }
         admission.enqueue(waiting);
     }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);

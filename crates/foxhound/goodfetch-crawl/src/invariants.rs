@@ -171,6 +171,32 @@ impl Invariants {
         self.draining.lock().draining_out.contains(domain_key)
     }
 
+    /// Snapshot of all currently draining-out domains (lock-free fast path
+    /// when empty).
+    pub(crate) fn draining_out_domains(&self) -> Vec<String> {
+        if !self.has_draining_out() {
+            return Vec::new();
+        }
+        self.draining.lock().draining_out.iter().cloned().collect()
+    }
+
+    /// Clears `domains` from the draining-out fence without applying any tally
+    /// deletion delta when a live handoff rolls back on a surviving source
+    /// (#4475).
+    pub(crate) fn clear_draining_out(&self, domains: &[String]) {
+        if domains.is_empty() || !self.has_draining_out() {
+            return;
+        }
+        let mut state = self.draining.lock();
+        for domain in domains {
+            state.draining_out.remove(domain);
+        }
+        self.draining_out_count.store(
+            u64::try_from(state.draining_out.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
     /// Clears `domain_key` from the draining-out fence and queues `delta` for
     /// the delivery loop's in-memory tally once its source rows have been
     /// deleted post-ack (#4475).
@@ -278,8 +304,9 @@ impl Invariants {
             PayloadRules::read(connection)?,
             fragments,
         );
-        let held = crate::partition::read_held_incoming_domains(connection)?;
+        let (held, draining) = crate::partition::read_fenced_domains(connection)?;
         invariants.mark_held_incoming(&held);
+        invariants.mark_draining_out(&draining);
         Ok(invariants)
     }
 

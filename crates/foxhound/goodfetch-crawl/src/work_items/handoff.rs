@@ -316,7 +316,6 @@ pub(crate) fn install_domain_handoff(
             }
         }
     }
-    invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
 
     let mut visited_ids = Vec::new();
     for item in &snapshot.pending {
@@ -371,5 +370,7 @@ pub(crate) fn install_domain_handoff(
     }
     let mut changed = Changed::default();
     let added = leasable_added(connection, &changed.adds(positions))?;
-    Ok((added, changed.with_sitemaps(connection)?))
+    let changed = changed.with_sitemaps(connection)?;
+    invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
+    Ok((added, changed))
 }

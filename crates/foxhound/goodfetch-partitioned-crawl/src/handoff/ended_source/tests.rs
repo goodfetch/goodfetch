@@ -522,6 +522,7 @@ impl AdoptPeerClient for FakeAdoptPeer {
                 map_epoch: req.map_epoch,
                 installed: req.snapshot.pending.len(),
                 already_activated: false,
+                already_acked: false,
             })
             .unwrap()),
             Some(FakeHandoffOutcome::Unacked) => Ok(serde_json::to_value(HandoffDomainResponse {
@@ -529,6 +530,7 @@ impl AdoptPeerClient for FakeAdoptPeer {
                 map_epoch: req.map_epoch,
                 installed: 0,
                 already_activated: false,
+                already_acked: false,
             })
             .unwrap()),
             Some(FakeHandoffOutcome::Error(message)) => Err(CallError::protocol(
@@ -1743,4 +1745,332 @@ fn lookup_run_folder_in_index_resolves_relative_and_absolute_custom_locations() 
         lookup_run_folder_in_index(&per_major, &RunId::parse("missing-p2").unwrap()),
         None
     );
+}
+
+/// Regression for #4502 (Disprove #4b): `read_kept_partition_for_adopt` reads
+/// kept `run-index.sqlite` through WAL-recovery `with_offline_read` (recovering
+/// uncheckpointed WAL-without-`-shm`) and propagates SQLite errors instead of
+/// silently swallowing them into `Vec::new()`.
+#[test]
+fn read_kept_partition_recovers_wal_run_index_and_propagates_corrupt_index() {
+    let (_env, folder, index_path, _new_map) = create_archive_and_index_fixture();
+
+    // Rewrite `run-index.sqlite` in WAL mode with an uncheckpointed stop and
+    // delete `-shm` so a plain `SQLITE_OPEN_READ_ONLY` fails with
+    // `SQLITE_READONLY_RECOVERY`.
+    {
+        let idx = Connection::open(&index_path).unwrap();
+        idx.pragma_update(None, "journal_mode", "WAL").unwrap();
+        idx.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        idx.execute(
+            "INSERT OR REPLACE INTO refetch_stops (domain, run_id, cause, project_file, stopped_at)
+             VALUES ('wal-only.test', 'adopt-arch-crawl-p1', 'challenge', NULL, '2026-12-09T01:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let shm_file = PathBuf::from(format!("{}-shm", index_path.display()));
+    if shm_file.exists() {
+        std::fs::remove_file(&shm_file).unwrap();
+    }
+
+    let export = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .expect("WAL-without-shm run-index.sqlite must recover cleanly")
+        .expect("Partition export present");
+    assert!(
+        export.refetch_stops.contains_key("wal-only.test"),
+        "uncheckpointed WAL refetch stop must be read from kept run-index.sqlite: {:?}",
+        export.refetch_stops
+    );
+
+    // Corrupt `run-index.sqlite`: must propagate an error instead of returning empty stops.
+    std::fs::write(&index_path, b"not a valid sqlite database").unwrap();
+    let wal_file = PathBuf::from(format!("{}-wal", index_path.display()));
+    let _ = std::fs::remove_file(&wal_file);
+    let _ = std::fs::remove_file(&shm_file);
+    let err = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .err()
+        .expect("corrupt kept run-index.sqlite must fail closed instead of swallowing errors");
+    assert!(
+        err.to_string().contains("run-index")
+            || err.to_string().contains("SQLite")
+            || err.to_string().contains("database"),
+        "error should report SQLite failure: {err}"
+    );
+}
+
+/// Regression for #4502 (Disprove #4a): `insert_transferred_refetch_stops_atomic`
+/// inserts stops in a single `BEGIN IMMEDIATE` transaction checking exact
+/// `changes() > 0` per row, so rollback via `delete_refetch_stops_atomic`
+/// deletes ONLY newly inserted rows and NEVER deletes pre-existing stops; a
+/// trigger failure mid-batch rolls back the entire transaction cleanly.
+#[test]
+fn atomic_refetch_stops_insert_and_rollback_preserves_preexisting_stops() {
+    use crate::handoff::TransferredRefetchStop;
+    let (_env, _folder, index_path, _new_map) = create_archive_and_index_fixture();
+    let target_run = RunId::parse("adopt-arch-crawl-p1").unwrap();
+
+    // `acked.test` already exists on `target_run`; `fresh.test` is new.
+    let stops = vec![
+        TransferredRefetchStop {
+            domain: "acked.test".to_owned(),
+            first_stopped_ms: 1_765_238_400_000,
+            last_run: target_run.clone(),
+            cause: "challenge".to_owned(),
+            project_file: None,
+        },
+        TransferredRefetchStop {
+            domain: "fresh.test".to_owned(),
+            first_stopped_ms: 1_765_238_400_000,
+            last_run: target_run.clone(),
+            cause: "challenge".to_owned(),
+            project_file: None,
+        },
+    ];
+    let inserted = super::insert_transferred_refetch_stops_atomic(&index_path, &target_run, &stops)
+        .expect("atomic insert succeeds");
+    assert_eq!(
+        inserted,
+        vec!["fresh.test".to_owned()],
+        "pre-existing stop must have changes()==0 and not be marked for rollback"
+    );
+
+    // Rollback must delete `fresh.test` while keeping pre-existing `acked.test` & `unacked.test`.
+    super::delete_refetch_stops_atomic(&index_path, &target_run, &inserted)
+        .expect("atomic rollback succeeds");
+    assert_eq!(
+        read_index_refetch_stops(&index_path),
+        vec![
+            ("acked.test".to_owned(), "adopt-arch-crawl-p1".to_owned()),
+            ("acked.test".to_owned(), "other-run".to_owned()),
+            ("unacked.test".to_owned(), "adopt-arch-crawl-p1".to_owned()),
+        ]
+    );
+
+    // Mid-batch trigger failure rolls back the entire BEGIN IMMEDIATE transaction.
+    {
+        let idx = Connection::open(&index_path).unwrap();
+        idx.execute_batch(
+            "CREATE TRIGGER fail_second_stop
+             BEFORE INSERT ON refetch_stops
+             WHEN NEW.domain = 'boom.test'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected stop insert failure');
+             END;",
+        )
+        .unwrap();
+    }
+    let failing_batch = vec![
+        TransferredRefetchStop {
+            domain: "would-commit.test".to_owned(),
+            first_stopped_ms: 1_765_238_400_000,
+            last_run: target_run.clone(),
+            cause: "challenge".to_owned(),
+            project_file: None,
+        },
+        TransferredRefetchStop {
+            domain: "boom.test".to_owned(),
+            first_stopped_ms: 1_765_238_400_000,
+            last_run: target_run.clone(),
+            cause: "challenge".to_owned(),
+            project_file: None,
+        },
+    ];
+    assert!(
+        super::insert_transferred_refetch_stops_atomic(&index_path, &target_run, &failing_batch)
+            .is_err(),
+        "mid-batch trigger failure must return Err"
+    );
+    assert_eq!(
+        read_index_refetch_stops(&index_path),
+        vec![
+            ("acked.test".to_owned(), "adopt-arch-crawl-p1".to_owned()),
+            ("acked.test".to_owned(), "other-run".to_owned()),
+            ("unacked.test".to_owned(), "adopt-arch-crawl-p1".to_owned()),
+        ],
+        "failed BEGIN IMMEDIATE transaction must leave zero partial rows"
+    );
+}
+
+/// Regression for #4501 (Disprove #5): `install_ended_domain_snapshot` must
+/// reject writes with `EndedSourceError::NotEnded { lifecycle: Running }` when
+/// a concurrent `run.resume` already holds the folder's `run.lock` writer lock
+/// even before it updates `run.lifecycle = 'running'` in `run.sqlite`.
+#[test]
+fn install_ended_domain_snapshot_rejects_live_writer_lock() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let folder = env.folder().join("ended-target-p0");
+    std::fs::create_dir_all(&folder).unwrap();
+    let run_file = folder.join("run.sqlite");
+    {
+        let conn = Connection::open(&run_file).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE run (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                lifecycle TEXT NOT NULL,
+                run_epoch INTEGER NOT NULL DEFAULT 1
+             ) STRICT;
+             INSERT INTO run (id, lifecycle, run_epoch) VALUES (1, 'finished', 1);
+             CREATE TABLE visited (
+                identity TEXT PRIMARY KEY,
+                crawl_request TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE partition_domain_state (
+                domain_key TEXT NOT NULL,
+                area TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                PRIMARY KEY (domain_key, area)
+             ) STRICT;",
+        )
+        .unwrap();
+    }
+    // Hold an exclusive OS lock on `run.lock` (exactly as `run.resume` does
+    // before updating `run.lifecycle` to `'running'`).
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join("run.lock"))
+        .unwrap();
+    lock_file.try_lock().expect("acquire exclusive run.lock");
+
+    let snapshot = goodfetch_crawl::partition::DomainHandoffSnapshot {
+        domain_key: "raced.test".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec!["GET https://raced.test/1".to_owned()],
+        domain_state: BTreeMap::from([("wall_allowance".to_owned(), json!({ "stopped": true }))]),
+    };
+    let err = install_ended_domain_snapshot(&run_file, None, &snapshot)
+        .expect_err("live run.lock must reject offline snapshot install");
+    assert!(
+        matches!(
+            err,
+            EndedSourceError::NotEnded {
+                lifecycle: Lifecycle::Running
+            }
+        ),
+        "expected NotEnded(Running), got {err:?}"
+    );
+    drop(lock_file);
+
+    // Verify nothing was written while locked, and install succeeds once released.
+    let conn = Connection::open(&run_file).unwrap();
+    let visited_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM visited", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(visited_count, 0);
+    drop(conn);
+
+    install_ended_domain_snapshot(&run_file, None, &snapshot)
+        .expect("offline install succeeds once writer lock is released");
+}
+
+/// Regression for #4504 (Disprove #6a):
+/// 1. Probing a missing `run_id` while a live `InstallDatabase` owns `runs_dir`
+///    must fail cleanly without calling `InstallDatabase::open` or disturbing
+///    the live `InstallDatabase` registration.
+/// 2. Concurrent multi-threaded offline reads and writes on an offline
+///    `per_install` `run-state.sqlite` must serialize cleanly across the live
+///    VFS probe and scoped `InstallDatabase::open` fallback without split-brain
+///    `SQLITE_CANTOPEN` errors.
+#[test]
+fn per_install_concurrent_scoped_access_and_missing_run_do_not_clobber_vfs() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let (per_major, run_file, install) = open_per_install_fixture(&env);
+
+    // 1. Probing a missing run while a live `InstallDatabase` is active must
+    //    NOT open a competing `InstallDatabase` or disturb live VFS access.
+    let missing_run_file = run_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("does-not-exist-p9")
+        .join(RUN_FILE);
+    let err = read_ended_domain_snapshots(
+        &missing_run_file,
+        Some(&per_major),
+        &["alpha.test".to_owned()],
+    )
+    .expect_err("missing per_install run must fail cleanly");
+    assert!(
+        matches!(err, EndedSourceError::Sqlite(_)),
+        "expected sqlite open error for missing run, got {err:?}"
+    );
+    // Live VFS must still read the real run cleanly afterward.
+    let live_export =
+        read_ended_domain_snapshots(&run_file, Some(&per_major), &["alpha.test".to_owned()])
+            .expect("live InstallDatabase must remain intact after missing-run probe");
+    assert_eq!(live_export.snapshots.len(), 1);
+    assert_eq!(
+        live_export.snapshots[0].seen_fingerprints,
+        vec!["https://alpha.test/1".to_owned()]
+    );
+
+    // 2. Drop the live `InstallDatabase`, then race 8 concurrent threads mixing
+    //    offline reads and writes via the scoped `InstallDatabase::open` path.
+    drop(install);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let barrier = std::sync::Arc::clone(&barrier);
+        let run_file = run_file.clone();
+        let per_major = per_major.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..3usize {
+                if idx % 2 == 0 {
+                    let domain = format!("t{idx}-i{iter}.test");
+                    let snapshot = goodfetch_crawl::partition::DomainHandoffSnapshot {
+                        domain_key: domain.clone(),
+                        pending: Vec::new(),
+                        seen_fingerprints: vec![format!("https://{domain}/1")],
+                        domain_state: BTreeMap::from([(
+                            "politeness".to_owned(),
+                            json!({ "worker": idx, "iter": iter }),
+                        )]),
+                    };
+                    install_ended_domain_snapshot(&run_file, Some(&per_major), &snapshot)
+                        .expect("concurrent scoped per_install write must succeed");
+                } else {
+                    let export = read_ended_domain_snapshots(
+                        &run_file,
+                        Some(&per_major),
+                        &["alpha.test".to_owned()],
+                    )
+                    .expect("concurrent scoped per_install read must succeed");
+                    assert_eq!(export.snapshots.len(), 1);
+                    assert_eq!(
+                        export.snapshots[0].seen_fingerprints,
+                        vec!["https://alpha.test/1".to_owned()]
+                    );
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker thread must not panic");
+    }
+
+    // All 4 writers * 3 iterations = 12 domains + alpha.test must be durably present.
+    let domains = crate::handoff::try_distinct_domains_in_run_file(&run_file, Some(&per_major))
+        .expect("all concurrent scoped writes must persist cleanly");
+    assert!(domains.contains(&"alpha.test".to_owned()));
+    for idx in (0..8usize).step_by(2) {
+        for iter in 0..3usize {
+            let domain = format!("t{idx}-i{iter}.test");
+            let export = read_ended_domain_snapshots(
+                &run_file,
+                Some(&per_major),
+                std::slice::from_ref(&domain),
+            )
+            .expect("written domain must be readable after concurrent run");
+            assert_eq!(
+                export.snapshots[0].seen_fingerprints,
+                vec![format!("https://{domain}/1")]
+            );
+        }
+    }
 }

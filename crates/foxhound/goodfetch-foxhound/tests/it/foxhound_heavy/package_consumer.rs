@@ -77,21 +77,14 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
 
     let collie_stdout_path = work.join("collie-install.stdout");
     let collie_stderr_path = work.join("collie-install.stderr");
-    let mut collie_child = build_cargo(&env, &workspace_root)
-        .args(["install", "--path"])
-        .arg(workspace_root.join("crates/goodfetch-collie"))
-        .args(["--features", "executable", "--root"])
-        .arg(&cargo_root)
-        .args(["--offline", "--locked", "--debug", "--target-dir"])
-        .arg(&collie_target)
-        .stdout(std::process::Stdio::from(
-            File::create(&collie_stdout_path).unwrap(),
-        ))
-        .stderr(std::process::Stdio::from(
-            File::create(&collie_stderr_path).unwrap(),
-        ))
-        .spawn()
-        .expect("cargo install goodfetch-collie spawns");
+    let collie_child = spawn_collie_install(
+        &env,
+        &workspace_root,
+        &cargo_root,
+        &collie_target,
+        &collie_stdout_path,
+        &collie_stderr_path,
+    );
 
     // 1. Build and run a temporary consumer project against the unpacked `.crate`.
     // Enabling `executable` matches step 2's `cargo install --features executable`
@@ -442,7 +435,7 @@ fn write_unpacked_install_workspace(
     // Reconcile the copied workspace `Cargo.lock` for the stripped
     // `goodfetch-foxhound` manifest (no `goodfetch-workspace-hack` or
     // `dev-dependencies`) while preserving every locked crates.io version so
-    // `cargo install --locked` succeeds and shares `shared_target` with step 1.
+    // `cargo install --locked` succeeds and shares `foxhound_target` with step 1.
     let metadata = cargo_command(env)
         .args([
             "metadata",
@@ -479,6 +472,7 @@ fn build_cargo(env: &TestEnv, workspace_root: &Path) -> std::process::Command {
         let forward = matches!(
             key.as_str(),
             "RUSTC_WRAPPER"
+                | "GOODFETCH_SCCACHE"
                 | "CARGO_BUILD_JOBS"
                 | "CARGO_PROFILE_DEV_DEBUG"
                 | "CMAKE_C_COMPILER_LAUNCHER"
@@ -527,8 +521,59 @@ fn forward_sccache_host_paths(cmd: &mut std::process::Command) {
     }
     if std::env::var_os("SCCACHE_DIR").is_none()
         && let Some(cache_dir) = default_sccache_dir(home.as_deref())
+        && cache_dir.is_dir()
     {
         cmd.env("SCCACHE_DIR", cache_dir);
+    }
+}
+
+fn spawn_collie_install(
+    env: &TestEnv,
+    workspace_root: &Path,
+    cargo_root: &Path,
+    collie_target: &Path,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> ChildGuard {
+    ChildGuard::new(
+        build_cargo(env, workspace_root)
+            .args(["install", "--path"])
+            .arg(workspace_root.join("crates/goodfetch-collie"))
+            .args(["--features", "executable", "--root"])
+            .arg(cargo_root)
+            .args(["--offline", "--locked", "--debug", "--target-dir"])
+            .arg(collie_target)
+            .stdout(std::process::Stdio::from(
+                File::create(stdout_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                File::create(stderr_path).unwrap(),
+            ))
+            .spawn()
+            .expect("cargo install goodfetch-collie spawns"),
+    )
+}
+
+/// Kills and reaps a background child process if the test unwinds early.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().expect("child guard holds child until wait");
+        child.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

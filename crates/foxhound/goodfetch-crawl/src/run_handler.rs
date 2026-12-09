@@ -1031,9 +1031,9 @@ async fn execute_attempt(
     })
 }
 
-/// Extracts a [`BlockCause`] from `BLOCKED` or `CHALLENGE_UNSOLVED` error
-/// details (defaulting to [`BlockCause::Challenge`] when the cause field is
-/// absent or unrecognized, matching `delivery::failure`).
+/// Extracts a [`BlockCause`] from `BLOCKED` (`cause`) or `CHALLENGE_UNSOLVED`
+/// (`block_cause`) error details, defaulting to [`BlockCause::Challenge`] when
+/// the cause field is absent or unrecognized.
 fn blocked_cause(code: &str, details: Option<&Map<String, Value>>) -> Option<BlockCause> {
     let field = if code == BLOCKED.name {
         "cause"

@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_state::{RunState, RunStateError};
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::secrets::RunSecrets;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::catalog::Product;
@@ -192,6 +193,8 @@ pub fn configured_channels(settings: &Resolved) -> Vec<(String, ChannelSettings)
 pub struct DeliveryContext<'a> {
     /// The Run's state holding the delivery ledger.
     pub run_state: &'a RunState,
+    /// Optional Run trace for counting failed delivery attempts.
+    pub trace: Option<&'a RunTrace>,
     /// Secrets resolver for channel URLs and signing secrets.
     pub secrets: &'a RunSecrets,
     /// Notification HTTP endpoint.
@@ -228,7 +231,8 @@ pub async fn deliver_webhook_channels(
         return Ok(Vec::new());
     }
     let ledger = Ledger::new(context.run_state.clone());
-    let driver = Driver::new(ledger, Arc::clone(context.rate_limit), *context.clock);
+    let driver = Driver::new(ledger, Arc::clone(context.rate_limit), *context.clock)
+        .with_trace_opt(context.trace.cloned());
     let overrides = ProviderEndpoints::default();
     let inputs = BuildInputs {
         run_id: message.run_id.as_ref(),

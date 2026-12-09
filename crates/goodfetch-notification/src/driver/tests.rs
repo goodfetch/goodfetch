@@ -12,15 +12,20 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::future::join_all;
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::mask::{Mask, Masks, Reach, Redaction};
 use goodfetch_engine::run_state::{RunState, RunStateOptions};
+use goodfetch_engine::run_trace::{NotificationFailure, RunTrace};
 use goodfetch_engine::secrets::PartyText;
 use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::home::RUN_TRACE_NOTIFICATIONS;
 use goodfetch_protocol::notifications::NotificationEvent;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
+use secrecy::SecretString;
 
 use super::{Channel, Driver};
 use crate::failure::Failure;
@@ -39,6 +44,7 @@ enum Answer {
 /// A channel whose party answers as scripted, then takes every message,
 /// and which notes the second of each send.
 struct Scripted {
+    name: &'static str,
     clock: Clock,
     answers: Mutex<VecDeque<Answer>>,
     sent: Mutex<Vec<u64>>,
@@ -46,7 +52,12 @@ struct Scripted {
 
 impl Scripted {
     fn new(clock: Clock, answers: impl IntoIterator<Item = Answer>) -> Self {
+        Self::named("ops", clock, answers)
+    }
+
+    fn named(name: &'static str, clock: Clock, answers: impl IntoIterator<Item = Answer>) -> Self {
         Self {
+            name,
             clock,
             answers: Mutex::new(answers.into_iter().collect()),
             sent: Mutex::new(Vec::new()),
@@ -63,7 +74,7 @@ impl Channel for Scripted {
     type Failure = Failure;
 
     fn name(&self) -> &'static str {
-        "ops"
+        self.name
     }
 
     fn destination(&self) -> &'static str {
@@ -89,7 +100,7 @@ impl Channel for Scripted {
 /// A Run's run file, opened by each engine that holds the Run in turn.
 struct Run {
     env: TestEnv,
-    owner: TaskOwner,
+    owner: Arc<TaskOwner>,
     rate_limit: Arc<RateLimit>,
     clock: Clock,
 }
@@ -98,7 +109,7 @@ impl Run {
     fn new(clock: Clock) -> Self {
         Self {
             env: TestEnv::in_memory(),
-            owner: TaskOwner::root(BlockingPolicy::Inline),
+            owner: Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
             rate_limit: Arc::new(RateLimit::new(clock)),
             clock,
         }
@@ -118,11 +129,34 @@ impl Run {
         Driver::new(Ledger::new(state), Arc::clone(&self.rate_limit), self.clock)
     }
 
+    /// A driver wired to a [`RunTrace`] rooted at this Run's folder.
+    async fn traced_driver(&self, epoch: u64, mask: Mask) -> Driver {
+        let trace = RunTrace::new(
+            Arc::clone(&self.owner),
+            self.env.folder(),
+            mask,
+            CountedWork::default(),
+            false,
+        );
+        self.driver(epoch).await.with_trace(trace)
+    }
+
+    /// Reads all [`NotificationFailure`] lines written to `trace/notifications.jsonl`.
+    fn trace_failures(&self) -> Vec<NotificationFailure> {
+        let path = self.env.folder().join(RUN_TRACE_NOTIFICATIONS);
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     /// Stops the engine that holds the Run, its run file's writer with it.
     async fn stop(&mut self, driver: Driver) {
         drop(driver);
         self.owner.wait().await;
-        self.owner = TaskOwner::root(BlockingPolicy::Inline);
+        self.owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     }
 }
 
@@ -314,5 +348,238 @@ fn concurrent_events_to_one_destination_are_spaced_by_the_rate_limit() {
         let mut sent = channel.sent().await;
         sent.sort_unstable();
         assert_eq!(sent, [0, 0, 0, 0, 0, 1, 2, 3]);
+    });
+}
+
+/// Covers: story:11-270
+#[rstest]
+#[case::unreachable(Failure::Unreachable, "unreachable", true)]
+#[case::timeout(Failure::Timeout, "timeout", true)]
+#[case::rate_limited(Failure::RateLimited { retry_after: None }, "rate_limited", true)]
+#[case::server_error(Failure::ServerError, "server_error", true)]
+#[case::unrecognized(
+    Failure::Unrecognized(PartyText::new("raw-party-error-body")),
+    "unrecognized",
+    true
+)]
+#[case::unauthorized(Failure::Unauthorized, "unauthorized", false)]
+#[case::gone(Failure::Gone, "gone", false)]
+#[case::rejected(Failure::Rejected, "rejected", false)]
+fn each_delivery_failure_name_is_counted_once_in_the_run_trace_next_to_the_ledger(
+    #[case] failure: Failure,
+    #[case] expected_name: &str,
+    #[case] transient: bool,
+) {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let mut run = Run::new(clock);
+        let mask = Masks::new().for_run(Redaction::On);
+        let driver = run.traced_driver(1, mask.clone()).await;
+        let channel = Scripted::new(clock, [Answer::Fail(failure)]);
+
+        let held = driver.deliver(&channel, &message("evt-1")).await.unwrap();
+
+        if transient {
+            assert_eq!(held, Entry::Delivered { attempt: 1 });
+        } else {
+            assert_eq!(
+                held,
+                Entry::Failed {
+                    attempt: 0,
+                    failure: expected_name.to_owned(),
+                }
+            );
+            // Resuming the Run must not recount an already-settled permanent failure.
+            run.stop(driver).await;
+            let resumed = run.traced_driver(2, mask).await;
+            let reheld = resumed.deliver(&channel, &message("evt-1")).await.unwrap();
+            assert_eq!(reheld, held);
+            run.stop(resumed).await;
+        }
+
+        let raw = std::fs::read_to_string(run.env.folder().join(RUN_TRACE_NOTIFICATIONS)).unwrap();
+        assert!(
+            !raw.contains("raw-party-error-body"),
+            "party error text must never appear in trace/notifications.jsonl: {raw}"
+        );
+        let recorded = run.trace_failures();
+        assert_eq!(
+            recorded,
+            vec![NotificationFailure {
+                channel: "ops".to_owned(),
+                failure: expected_name.to_owned(),
+                event_id: "evt-1".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 0,
+                transient,
+                occurred_at: UNIX_EPOCH,
+            }]
+        );
+    });
+}
+
+/// Covers: story:11-270
+#[test]
+fn multi_attempt_and_multi_channel_failures_are_each_counted_with_channel_and_attempt() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let run = Run::new(clock);
+        let driver = run
+            .traced_driver(1, Masks::new().for_run(Redaction::On))
+            .await;
+        let ops = Scripted::named(
+            "ops",
+            clock,
+            [
+                Answer::Fail(Failure::Timeout),
+                Answer::Fail(Failure::RateLimited { retry_after: None }),
+                Answer::Fail(Failure::ServerError),
+            ],
+        );
+        let billing = Scripted::named("billing", clock, [Answer::Fail(Failure::Rejected)]);
+
+        let ops_outcome = driver.deliver(&ops, &message("evt-multi")).await.unwrap();
+        let billing_outcome = driver
+            .deliver(&billing, &message("evt-multi"))
+            .await
+            .unwrap();
+
+        assert_eq!(ops_outcome, Entry::Delivered { attempt: 3 });
+        assert_eq!(
+            billing_outcome,
+            Entry::Failed {
+                attempt: 0,
+                failure: "rejected".to_owned(),
+            }
+        );
+
+        let recorded = run.trace_failures();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[0],
+            NotificationFailure {
+                channel: "ops".to_owned(),
+                failure: "timeout".to_owned(),
+                event_id: "evt-multi".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 0,
+                transient: true,
+                occurred_at: UNIX_EPOCH,
+            }
+        );
+        assert_eq!(
+            recorded[1],
+            NotificationFailure {
+                channel: "ops".to_owned(),
+                failure: "rate_limited".to_owned(),
+                event_id: "evt-multi".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 1,
+                transient: true,
+                occurred_at: UNIX_EPOCH + Duration::from_secs(5),
+            }
+        );
+        assert_eq!(
+            recorded[2],
+            NotificationFailure {
+                channel: "ops".to_owned(),
+                failure: "server_error".to_owned(),
+                event_id: "evt-multi".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 2,
+                transient: true,
+                occurred_at: UNIX_EPOCH + Duration::from_secs(305),
+            }
+        );
+        assert_eq!(
+            recorded[3],
+            NotificationFailure {
+                channel: "billing".to_owned(),
+                failure: "rejected".to_owned(),
+                event_id: "evt-multi".to_owned(),
+                event: "run_failed".to_owned(),
+                attempt: 0,
+                transient: false,
+                occurred_at: UNIX_EPOCH + Duration::from_secs(2_105),
+            }
+        );
+    });
+}
+
+/// Covers: story:11-270
+#[test]
+fn first_attempt_delivery_and_uncertain_attempts_write_no_notification_trace_file() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let run = Run::new(clock);
+        let driver = run
+            .traced_driver(1, Masks::new().for_run(Redaction::On))
+            .await;
+        let ok_channel = Scripted::named("ok", clock, []);
+        let uncertain_channel = Scripted::named("uncertain", clock, [Answer::Fail(Failure::Uncertain)]);
+
+        assert_eq!(
+            driver.deliver(&ok_channel, &message("evt-ok")).await.unwrap(),
+            Entry::Delivered { attempt: 0 }
+        );
+        assert_eq!(
+            driver
+                .deliver(&uncertain_channel, &message("evt-uncertain"))
+                .await
+                .unwrap(),
+            Entry::Uncertain { attempt: 0 }
+        );
+        assert!(
+            !run.env.folder().join(RUN_TRACE_NOTIFICATIONS).exists(),
+            "first-attempt deliveries and uncertain outcomes must not open trace/notifications.jsonl"
+        );
+    });
+}
+
+/// Covers: story:11-270
+#[test]
+fn trace_failure_logging_masks_secrets_and_ignores_trace_io_errors() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let run = Run::new(clock);
+        let mask = Masks::new().for_run(Redaction::On);
+        mask.join(
+            "hook.secret",
+            &SecretString::from("s3cr3t-value"),
+            Reach::Value,
+        );
+        let driver = run.traced_driver(1, mask).await;
+        let channel = Scripted::named("ops-s3cr3t-value", clock, [Answer::Fail(Failure::Gone)]);
+
+        let held = driver
+            .deliver(&channel, &message("evt-mask"))
+            .await
+            .unwrap();
+        assert_eq!(
+            held,
+            Entry::Failed {
+                attempt: 0,
+                failure: "gone".to_owned(),
+            }
+        );
+        let recorded = run.trace_failures();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].channel, "ops-%hook.secret%");
+        assert_eq!(recorded[0].failure, "gone");
+
+        // Block trace file creation by placing a directory at trace/notifications.jsonl:
+        // delivery must still succeed and settle in the ledger.
+        let io_run = Run::new(clock);
+        let blocked = io_run.env.folder().join(RUN_TRACE_NOTIFICATIONS);
+        std::fs::create_dir_all(&blocked).unwrap();
+        let io_driver = io_run
+            .traced_driver(1, Masks::new().for_run(Redaction::On))
+            .await;
+        let io_channel = Scripted::new(clock, [Answer::Fail(Failure::ServerError)]);
+        let io_held = io_driver
+            .deliver(&io_channel, &message("evt-io"))
+            .await
+            .unwrap();
+        assert_eq!(io_held, Entry::Delivered { attempt: 1 });
     });
 }

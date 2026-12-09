@@ -1215,8 +1215,10 @@ impl Stored {
             .await?)
     }
 
-    /// Exports and removes moving `domains` from the sealed run file and
-    /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
+    /// Exports moving `domains` from the sealed run file without deleting
+    /// source rows pre-RPC, marks them as draining out in `invariants`, and
+    /// reads the current [`Tally`] (ADR 0054, ADR 0142, #4475). Source rows
+    /// are removed post-ack by [`crate::CrawlRuntime::commit_drained_domain`].
     pub(super) async fn export_and_remove_domains(
         &self,
         domains: Vec<String>,
@@ -1225,12 +1227,17 @@ impl Stored {
         Ok(self
             .writer
             .write(move |connection| {
-                let snapshots =
-                    work_items::export_and_remove_domains(connection, &invariants, &domains)?;
+                let snapshots = work_items::export_domains(connection, &domains)?;
                 let tally = Tally::read(connection)?;
+                invariants.mark_draining_out(&domains);
                 Ok((snapshots, tally))
             })
             .await?)
+    }
+
+    /// The crawl's shared [`Invariants`].
+    pub(super) fn invariants(&self) -> &Invariants {
+        &self.invariants
     }
 
     /// Lists every distinct domain key persisted in the sealed run file

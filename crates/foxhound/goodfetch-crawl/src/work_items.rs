@@ -63,7 +63,9 @@ pub(crate) use admission::{
     Adding, Decided, Positions, SitemapHintPolicy, TrapJudgement, admit, admit_discovered_feeds,
     admit_keyed, admit_seeds, read_sitemap, read_syndication, read_syndication_unchanged,
 };
-pub(crate) use handoff::{distinct_domains, export_and_remove_domains, install_domain_handoff};
+pub(crate) use handoff::{
+    distinct_domains, export_domains, install_domain_handoff, remove_drained_domain,
+};
 pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, is_http_token_byte};
 
 /// The tables of a crawl's work items, Records and outcomes.

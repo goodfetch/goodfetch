@@ -71,6 +71,7 @@ pub(crate) fn refresh(_arguments: &Arguments, _environment: &Environment) -> Res
 
 #[cfg(target_os = "linux")]
 pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
+    training::verify_workload_disjointness()?;
     let Some(target) = test_tools::shipped_target() else {
         bail!("this host ships no musl build to guide");
     };
@@ -244,6 +245,7 @@ fn profile(environment: &Environment, work: &Path, proving_ground: &Path) -> Res
 /// Runs every training workload once on the instrumented executables,
 /// failing on one that wrote no raw profile.
 pub(crate) fn train(arguments: &TrainArguments, environment: &Environment) -> Result<ExitCode> {
+    training::verify_workload_disjointness()?;
     let instrumented = ToolManifest::read(&environment.path(&arguments.instrumented))?;
     let proving_ground = ToolManifest::read(&environment.path(&arguments.proving_ground))?;
     let raw = environment.path(&arguments.raw);

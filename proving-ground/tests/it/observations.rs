@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+mod benchmark;
+
 use regex::Regex;
 use serde_json::{Value, json};
 

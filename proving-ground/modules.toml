@@ -90,6 +90,9 @@ chunked = []
 http1 = ["chunked"]
 http2 = []
 
+[submodules.observation]
+benchmark = []
+
 [submodules.online]
 config = []
 consent = ["config"]

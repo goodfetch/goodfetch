@@ -7,6 +7,10 @@
 //! connection is read before hyper reads it, so a page whose head hyper
 //! cannot write, such as one with a NUL in a header value, is answered with
 //! its own bytes.
+//!
+//! Size: one concern, the Proving ground's HTTP/TLS/WebSocket listener,
+//! connection dispatch (full tap and lock-free benchmark-counter modes), and
+//! request/response adapter.
 #![expect(
     clippy::disallowed_types,
     reason = "the Proving ground opens its own listening socket, outside the engine's transport (ADR 0060)"
@@ -47,7 +51,7 @@ use crate::exchange::{self, Reply};
 use crate::interface::ServeLine;
 use crate::model::{self, Ending};
 use crate::network_fixture::NetworkFixtures;
-use crate::observation::{self, Observations};
+use crate::observation::{self, ObservationMode, Observations};
 use crate::online::Online;
 use crate::push::{self, EventStream, Push};
 use crate::raw;
@@ -92,6 +96,18 @@ struct Tls {
     client_certificate: Arc<ServerConfig>,
 }
 
+impl Tls {
+    fn select(&self, name: Option<&str>) -> Arc<ServerConfig> {
+        if name.is_some_and(certificates::requires_client_certificate) {
+            Arc::clone(&self.client_certificate)
+        } else if name.is_some_and(|name| raw_site::http1_only(name) || Site::http1_only(name)) {
+            Arc::clone(&self.http1)
+        } else {
+            Arc::clone(&self.any)
+        }
+    }
+}
+
 impl Server {
     /// Binds the address; port 0 binds a free port. Clients reach it on
     /// `reached_on` when a latency proxy stands in front of it, else on the
@@ -102,6 +118,7 @@ impl Server {
         seed: u64,
         builds: BrowserBuilds,
         online: Option<Online>,
+        observation_mode: ObservationMode,
     ) -> Result<Self> {
         let listener = TcpListener::bind(address)
             .await
@@ -120,7 +137,7 @@ impl Server {
             http1: authority.http1_server_config(),
             client_certificate: authority.client_certificate_server_config(),
         };
-        let observations = Arc::new(Observations::new(hosts));
+        let observations = Arc::new(Observations::with_mode(hosts, observation_mode));
         let blackhole = if address.is_ipv4() {
             Blackhole::bind(port).await
         } else {
@@ -209,6 +226,7 @@ impl Server {
                         // concerns only its client.
                         continue;
                     };
+                    configure_accepted_stream(&stream);
                     let connection = Connection {
                         site: Arc::clone(&self.site),
                         observations: Arc::clone(&self.observations),
@@ -254,6 +272,10 @@ impl Connection {
     /// Serves one connection to its end; a failed one concerns only its
     /// client. A TLS connection to a host the raw server answers is its.
     async fn serve(self, stream: TcpStream, source: SocketAddr) {
+        if self.observations.is_benchmark_mode() {
+            self.serve_benchmark(stream).await;
+            return;
+        }
         let Ok(destination) = stream.local_addr() else {
             return;
         };
@@ -270,7 +292,9 @@ impl Connection {
             // The handshake ended before the first request arrived.
             let tls = connection.tls();
             async move {
-                Ok::<_, hyper::Error>(answer(&site, &tunnels, request, peer, tls.as_deref()).await)
+                Ok::<_, hyper::Error>(
+                    answer(&site, &tunnels, None, request, peer, tls.as_deref()).await,
+                )
             }
         });
         let builder = auto::Builder::new(self.executor);
@@ -286,19 +310,7 @@ impl Connection {
                 .client_hello()
                 .server_name()
                 .map(observation::host_name);
-            let config = if name
-                .as_deref()
-                .is_some_and(certificates::requires_client_certificate)
-            {
-                Arc::clone(&self.tls.client_certificate)
-            } else if name
-                .as_deref()
-                .is_some_and(|name| raw_site::http1_only(name) || Site::http1_only(name))
-            {
-                Arc::clone(&self.tls.http1)
-            } else {
-                Arc::clone(&self.tls.any)
-            };
+            let config = self.tls.select(name.as_deref());
             let stream = match start.into_stream(config).into_fallible().await {
                 Ok(stream) => stream,
                 // Any alert has had its one write attempt; the client's
@@ -344,6 +356,59 @@ impl Connection {
                 Box::pin(raw::serve(stream, false, None, observed, &*self.raw_site)).await;
                 return;
             }
+            let _ = builder
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await;
+        }
+    }
+
+    /// Serves one connection in lock-free `--benchmark-observations` mode:
+    /// skips `ConnectionRecord` locking, `Wire` `ClientHello` parsing, `Tap`
+    /// byte-by-byte parsing, and `first_head` buffering, counting each request
+    /// directly via lock-free per-host atomics (#4689).
+    async fn serve_benchmark(self, stream: TcpStream) {
+        let mut first = [0; 1];
+        let Ok(read) = stream.peek(&mut first).await else {
+            return;
+        };
+        let (site, tunnels, observations, peer) =
+            (self.site, self.tunnels, self.observations, self.peer);
+        let service = service_fn(move |request| {
+            let (site, tunnels, observations) = (
+                Arc::clone(&site),
+                tunnels.clone(),
+                Arc::clone(&observations),
+            );
+            async move {
+                Ok::<_, hyper::Error>(
+                    answer(&site, &tunnels, Some(&observations), request, peer, None).await,
+                )
+            }
+        });
+        let builder = auto::Builder::new(self.executor);
+        let tls = read == 1 && first[0] == TLS_HANDSHAKE;
+        if tls {
+            let Ok(start) =
+                LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await
+            else {
+                return;
+            };
+            let name = start
+                .client_hello()
+                .server_name()
+                .map(observation::host_name);
+            let config = self.tls.select(name.as_deref());
+            let stream = match start.into_stream(config).into_fallible().await {
+                Ok(stream) => stream,
+                Err((_, mut stream)) => {
+                    crate::linger::linger(&mut stream).await;
+                    return;
+                }
+            };
+            let _ = builder
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await;
+        } else {
             let _ = builder
                 .serve_connection_with_upgrades(TokioIo::new(stream), service)
                 .await;
@@ -529,6 +594,7 @@ impl StopSignal {
 async fn answer(
     site: &Site,
     tunnels: &Tunnels,
+    benchmark_observations: Option<&Observations>,
     request: Request<Incoming>,
     peer: IpAddr,
     tls: Option<&ClientHello>,
@@ -537,7 +603,7 @@ async fn answer(
         return tunnels.open(site, request);
     }
     if let Some(push) = pushed(&request) {
-        return tunnels.hold_open(push, request);
+        return answer_push(tunnels, push, benchmark_observations, request);
     }
     let (parts, body) = request.into_parts();
     let header = |name| {
@@ -546,15 +612,11 @@ async fn answer(
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
-    let host = header(HOST)
-        .or_else(|| {
-            parts
-                .uri
-                .authority()
-                .map(hyper::http::uri::Authority::as_str)
-        })
-        .unwrap_or_default()
-        .to_owned();
+    let host = request_host(&parts.headers, &parts.uri);
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", hyper::http::uri::PathAndQuery::as_str);
     // HTTP/2 may split the `Cookie` header into one field per cookie
     // (RFC 9113, section 8.2.3); they are joined back as HTTP/1.1 sends them.
     let cookies = parts
@@ -564,13 +626,10 @@ async fn answer(
         .filter_map(|value| value.to_str().ok())
         .collect::<Vec<_>>()
         .join("; ");
-    let (reply, held) = match Limited::new(body, BODY_LIMIT).collect().await {
+    let (reply, held, request_body_len) = match Limited::new(body, BODY_LIMIT).collect().await {
         Ok(body) => {
             let body = body.to_bytes();
-            let target = parts
-                .uri
-                .path_and_query()
-                .map_or("/", hyper::http::uri::PathAndQuery::as_str);
+            let body_len = body.len();
             site.sight_canaries(
                 &host,
                 target,
@@ -581,10 +640,20 @@ async fn answer(
                 &body,
             );
             if let Some(answer) = site.model(&parts.method, &host, target, &body) {
-                return model_response(answer).await;
+                let response = model_response(answer).await;
+                record_benchmark_exchange(
+                    benchmark_observations,
+                    &host,
+                    &parts,
+                    target,
+                    body_len,
+                    &response,
+                    0,
+                );
+                return response;
             }
             let path = parts.uri.path();
-            if let Some(reply) = site
+            let (reply, held) = if let Some(reply) = site
                 .async_reply(&parts.method, &host, target, path, &parts.headers, &body)
                 .await
             {
@@ -608,16 +677,67 @@ async fn answer(
                         tls,
                     },
                 )
-            }
+            };
+            (reply, held, body_len)
         }
         Err(_) => (
             Reply::error(StatusCode::PAYLOAD_TOO_LARGE, "body_unreadable"),
             None,
+            0,
         ),
     };
     if let Some(held) = held {
         held.release().await;
     }
+    let response_body_len = reply.body.len();
+    let response = build_reply_response(reply);
+    record_benchmark_exchange(
+        benchmark_observations,
+        &host,
+        &parts,
+        target,
+        request_body_len,
+        &response,
+        response_body_len,
+    );
+    response
+}
+
+fn answer_push(
+    tunnels: &Tunnels,
+    push: Push,
+    benchmark_observations: Option<&Observations>,
+    request: Request<Incoming>,
+) -> Response<Body> {
+    let meta = benchmark_observations.map(|_| {
+        let host = request_host(request.headers(), request.uri());
+        let method = request.method().as_str().to_owned();
+        let target = request
+            .uri()
+            .path_and_query()
+            .map_or("/", hyper::http::uri::PathAndQuery::as_str)
+            .to_owned();
+        let received = encoded_request_bytes(request.method(), &target, request.headers(), 0);
+        (host, method, target, received)
+    });
+    let response = tunnels.hold_open(push, request);
+    if let (Some(observations), Some((host, method, target, received))) =
+        (benchmark_observations, meta)
+    {
+        let sent = encoded_response_bytes(&response, 0);
+        observations.record_benchmark_request(
+            &host,
+            &method,
+            &target,
+            response.status().as_u16(),
+            received,
+            sent,
+        );
+    }
+    response
+}
+
+fn build_reply_response(reply: Reply) -> Response<Body> {
     let mut response = Response::new(Either::Left(Full::new(reply.body)));
     *response.status_mut() = reply.status;
     let headers = response.headers_mut();
@@ -631,6 +751,67 @@ async fn answer(
         headers.append(name, value);
     }
     response
+}
+
+fn record_benchmark_exchange(
+    benchmark_observations: Option<&Observations>,
+    host: &str,
+    parts: &hyper::http::request::Parts,
+    target: &str,
+    request_body_len: usize,
+    response: &Response<Body>,
+    response_body_len: usize,
+) {
+    if let Some(observations) = benchmark_observations {
+        let received =
+            encoded_request_bytes(&parts.method, target, &parts.headers, request_body_len);
+        let sent = encoded_response_bytes(response, response_body_len);
+        observations.record_benchmark_request(
+            host,
+            parts.method.as_str(),
+            target,
+            response.status().as_u16(),
+            received,
+            sent,
+        );
+    }
+}
+
+fn request_host(headers: &hyper::HeaderMap, uri: &hyper::Uri) -> String {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| uri.authority().map(hyper::http::uri::Authority::as_str))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Byte count of an HTTP request (request line, headers, and body) computed
+/// without touching the wire tap in `--benchmark-observations` mode.
+fn encoded_request_bytes(
+    method: &Method,
+    target: &str,
+    headers: &hyper::HeaderMap,
+    body_len: usize,
+) -> u64 {
+    // `<METHOD> <TARGET> HTTP/1.1\r\n` + headers + `\r\n` + body
+    let mut total = method.as_str().len() + 1 + target.len() + " HTTP/1.1\r\n".len() + 2 + body_len;
+    for (name, value) in headers {
+        total += name.as_str().len() + 2 + value.len() + 2;
+    }
+    total as u64
+}
+
+/// Byte count of an HTTP response (status line, headers, and body) computed
+/// without touching the wire tap in `--benchmark-observations` mode.
+fn encoded_response_bytes(response: &Response<Body>, body_len: usize) -> u64 {
+    let reason = response.status().canonical_reason().unwrap_or_default();
+    // `HTTP/1.1 <NNN> <REASON>\r\n` + headers + `\r\n` + body
+    let mut total = "HTTP/1.1 000 ".len() + reason.len() + 2 + 2 + body_len;
+    for (name, value) in response.headers() {
+        total += name.as_str().len() + 2 + value.len() + 2;
+    }
+    total as u64
 }
 
 /// What a `CONNECT` to the replay proxy needs: the server's own address,
@@ -744,6 +925,7 @@ async fn tunnel(request: Request<Incoming>, address: SocketAddr) {
     let Ok(mut inner) = TcpStream::connect(address).await else {
         return;
     };
+    configure_accepted_stream(&inner);
     let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut inner).await;
 }
 
@@ -813,5 +995,45 @@ impl hyper::body::Body for Cut {
         Poll::Ready(Some(Err(std::io::Error::other(
             "the Fake model cuts its answer",
         ))))
+    }
+}
+
+/// Enables `TCP_NODELAY` unconditionally on every accepted Proving ground TCP
+/// stream so Nagle delayed-ACK stalls never distort local HTTP/1.1, HTTP/2, or
+/// WebSocket exchanges (#4689).
+fn configure_accepted_stream(stream: &TcpStream) {
+    // Only fails if the peer already reset or closed the socket before accept
+    // completed; nothing useful can be done on a dead socket.
+    let _ = stream.set_nodelay(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    #[test]
+    fn configure_accepted_stream_enables_tcp_nodelay() {
+        let runtime = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime builds");
+        runtime.block_on(async {
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("loopback listener binds");
+            let addr = listener.local_addr().expect("bound addr");
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _client = client.expect("client connects");
+            let (server_stream, _) = accepted.expect("server accepts");
+
+            configure_accepted_stream(&server_stream);
+
+            assert!(
+                server_stream.nodelay().expect("nodelay query succeeds"),
+                "accepted Proving ground TCP stream must enable TCP_NODELAY"
+            );
+        });
     }
 }

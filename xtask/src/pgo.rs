@@ -85,6 +85,7 @@ pub(crate) struct CheckArguments {
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
+    training::verify_workload_disjointness()?;
     match command {
         Command::Check(arguments) => {
             let target = arguments.target.clone().or_else(test_tools::shipped_target);

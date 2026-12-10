@@ -6,9 +6,11 @@
 # `Informational`, failing when `Enforced`, where a figure over 1.10 times it
 # goes to the owner with its cause and the pin is not moved to a later commit
 # to pass); a broken reference measurement (`drift-reference-not-measured`)
-# always fails. Startup Callgrind benches use the `startup_code` group (ADR 0071
-# / ADR 0140 note of 2026-12-09), so their toggled figures are not compared to
-# `5d900125ec`'s untoggled `startup` figures until the pin moves.
+# always fails. `version` uses `--toggle-collect=main` in the `startup_code`
+# gungraun group (ADR 0071 / ADR 0140 note of 2026-12-09) so its toggled
+# figure is not compared to `5d900125ec`'s untoggled `startup::version` figure
+# until the pin moves; `attached_engine_answers_hello` and
+# `engine_info_on_auto` remain in `startup` with `_dl_start` / `_dl_init`.
 #
 # With no revision, the check reports that it has not run yet. `xtask perf build`
 # fails when this file is missing.

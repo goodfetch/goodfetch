@@ -381,6 +381,24 @@ impl FollowedEvents {
     }
 }
 
+/// Outcome of reading a finished response's decoded body via
+/// `Network.getResponseBody`.
+#[derive(Debug)]
+pub(crate) enum ResponseBody {
+    /// The browser returned the decoded body bytes.
+    Bytes(Vec<u8>),
+    /// The browser reported that no resource body is held for the request ID
+    /// (`-32000 No resource with given identifier found` / `No data found for
+    /// resource with given identifier`), e.g. empty body or eviction from
+    /// `Network.configureDurableMessages`.
+    NotFound,
+    /// The browser's answer exceeded what one CDP pipe message carries.
+    PastAMessage,
+    /// A non-eviction CDP failure (transport/protocol error) or Base64 payload
+    /// that did not decode.
+    Failed,
+}
+
 impl CdpPage {
     /// The page's events its events follow, from now.
     pub(crate) fn followed_events(&self) -> FollowedEvents {
@@ -489,19 +507,15 @@ impl CdpPage {
 
     /// The body of the finished request's hop `network_id`, after any
     /// content coding, as the browser holds it, read on the out-of-process
-    /// frame's `session` its events came on, else the page's; `Ok(None)`
-    /// when the browser no longer holds it, and `Err(PastAMessage)` when
-    /// the browser's answer was past what one CDP message carries.
-    ///
-    /// # Errors
-    ///
-    /// [`PastAMessage`](super::driver::cdp_response::PastAMessage) when the
-    /// browser's answer was past what one message carries.
+    /// frame's `session` its events came on, else the page's; distinguishing
+    /// [`ResponseBody::NotFound`] (resource gone / evicted) from
+    /// [`ResponseBody::PastAMessage`] (answer exceeded one CDP pipe frame) and
+    /// [`ResponseBody::Failed`] (other CDP error or undecodable Base64).
     pub(crate) async fn response_body(
         &self,
         network_id: &str,
         session: Option<&TargetSession>,
-    ) -> Result<Option<Vec<u8>>, super::driver::cdp_response::PastAMessage> {
+    ) -> ResponseBody {
         let params = network::GetResponseBodyParams {
             request_id: network_id.to_owned(),
         };
@@ -512,10 +526,29 @@ impl CdpPage {
         let read = match read {
             Ok(read) => read,
             Err(goodfetch_cdp::Failure::TooLarge { .. }) => {
-                return Err(super::driver::cdp_response::PastAMessage);
+                return ResponseBody::PastAMessage;
             }
-            Err(_) => return Ok(None),
+            Err(goodfetch_cdp::Failure::Refused {
+                refusal: goodfetch_cdp::Refusal::ResourceGone,
+                ..
+            }) => return ResponseBody::NotFound,
+            Err(failure) => {
+                tracing::debug!(
+                    %failure,
+                    "Network.getResponseBody failed with a non-eviction error"
+                );
+                return ResponseBody::Failed;
+            }
         };
-        Ok(bytes_of(read.body, read.base64_encoded).ok())
+        match bytes_of(read.body, read.base64_encoded) {
+            Ok(bytes) => ResponseBody::Bytes(bytes),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Network.getResponseBody returned Base64 that does not decode"
+                );
+                ResponseBody::Failed
+            }
+        }
     }
 }

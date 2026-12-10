@@ -492,11 +492,16 @@ fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
         SchemaScope::Def => SchemaScope::Def,
     };
 
+    rewrite_bare_true_subschemas(map);
+
     visit_child_subschemas_mut(map, false, &mut |child| {
         normalize_schema_map(child, child_scope);
     });
     if let Some(Value::Object(defs)) = map.get_mut("$defs") {
         for def_schema in defs.values_mut() {
+            if *def_schema == Value::Bool(true) {
+                *def_schema = Value::Object(Map::new());
+            }
             if let Some(def_map) = def_schema.as_object_mut() {
                 normalize_schema_map(def_map, SchemaScope::Def);
             }
@@ -522,6 +527,41 @@ fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
             }
         } else if let Some(Value::Array(branches)) = map.get_mut("oneOf") {
             *branches = merged;
+        }
+    }
+}
+
+/// Rewrites bare `true` boolean subschemas to `{}` in Draft 2020-12 subschema
+/// positions other than `additionalProperties` so strict MCP validators (such
+/// as MCP Inspector `--strict`) accept every tool `inputSchema` while keeping
+/// `"additionalProperties": true` intact.
+fn rewrite_bare_true_subschemas(map: &mut Map<String, Value>) {
+    for &key in SUBSCHEMA_MAP_KEYWORDS {
+        if let Some(Value::Object(entries)) = map.get_mut(key) {
+            for sub in entries.values_mut() {
+                if *sub == Value::Bool(true) {
+                    *sub = Value::Object(Map::new());
+                }
+            }
+        }
+    }
+    for &key in SUBSCHEMA_VALUE_KEYWORDS {
+        if key == "additionalProperties" {
+            continue;
+        }
+        if let Some(sub) = map.get_mut(key)
+            && *sub == Value::Bool(true)
+        {
+            *sub = Value::Object(Map::new());
+        }
+    }
+    for &key in SUBSCHEMA_ARRAY_KEYWORDS {
+        if let Some(Value::Array(items)) = map.get_mut(key) {
+            for sub in items {
+                if *sub == Value::Bool(true) {
+                    *sub = Value::Object(Map::new());
+                }
+            }
         }
     }
 }
@@ -853,7 +893,7 @@ mod tests {
     use crate::page::identity::IDENTITY_IMPORT;
     use crate::page::pause::PAGE_PAUSE;
     use crate::page::read::PAGE_READ;
-    use crate::run::CATALOG_RUN_START;
+    use crate::run::{CATALOG_RUN_START, RUN_START};
 
     fn assert_no_ref_cycles(
         op_name: &str,
@@ -1873,5 +1913,101 @@ mod tests {
         assert!(validator.is_valid(&json!({ "outer": "ok", "kind": "a" })));
         assert!(!validator.is_valid(&json!({ "outer": "ok", "kind": "c" })));
         assert!(!validator.is_valid(&json!({ "outer": 123, "kind": "a" })));
+    }
+
+    fn assert_no_bare_true_subschemas(op_name: &str, root: &Map<String, Value>) {
+        walk_subschemas(root, true, &mut |map| {
+            for &key in super::SUBSCHEMA_MAP_KEYWORDS {
+                if let Some(Value::Object(entries)) = map.get(key) {
+                    for (entry_key, sub) in entries {
+                        assert_ne!(
+                            sub,
+                            &Value::Bool(true),
+                            "operation `{op_name}` emitted bare `true` at `{key}.{entry_key}`"
+                        );
+                    }
+                }
+            }
+            if let Some(Value::Object(defs)) = map.get("$defs") {
+                for (def_name, sub) in defs {
+                    assert_ne!(
+                        sub,
+                        &Value::Bool(true),
+                        "operation `{op_name}` emitted bare `true` at `$defs.{def_name}`"
+                    );
+                }
+            }
+            for &key in super::SUBSCHEMA_VALUE_KEYWORDS {
+                if key == "additionalProperties" {
+                    continue;
+                }
+                assert_ne!(
+                    map.get(key),
+                    Some(&Value::Bool(true)),
+                    "operation `{op_name}` emitted bare `true` at `{key}`"
+                );
+            }
+            for &key in super::SUBSCHEMA_ARRAY_KEYWORDS {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    for (idx, sub) in items.iter().enumerate() {
+                        assert_ne!(
+                            sub,
+                            &Value::Bool(true),
+                            "operation `{op_name}` emitted bare `true` at `{key}[{idx}]`"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn all_mcp_input_schemas_rewrite_bare_true_subschemas_to_empty_object() {
+        for product in [Product::Collie, Product::Foxhound] {
+            for op in operations_of(product).filter(|op| is_mcp_eligible(op)) {
+                let schema = input_schema_for(op);
+                assert_no_bare_true_subschemas(op.name, &schema);
+            }
+        }
+
+        let run_start = input_schema_for(&RUN_START);
+        assert_eq!(
+            run_start["$defs"]["Exposure"]["properties"]["one_of"]["items"],
+            json!({}),
+            "run.start Exposure.one_of.items must normalize bare `true` to `{{}}`"
+        );
+
+        let mut synthetic: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+                "any_val": true,
+                "values": { "type": "array", "items": true },
+                "union": { "anyOf": [true, { "type": "string" }] },
+                "extra": {
+                    "type": "object",
+                    "additionalProperties": true
+                }
+            },
+            "$defs": {
+                "Any": true
+            }
+        }))
+        .unwrap();
+
+        compact_schema(&mut synthetic);
+
+        assert_eq!(synthetic["additionalProperties"], Value::Bool(true));
+        assert_eq!(
+            synthetic["properties"]["extra"]["additionalProperties"],
+            Value::Bool(true)
+        );
+        assert_eq!(synthetic["properties"]["any_val"], json!({}));
+        assert_eq!(synthetic["properties"]["values"]["items"], json!({}));
+        assert_eq!(
+            synthetic["properties"]["union"]["anyOf"],
+            json!([{}, { "type": "string" }])
+        );
+        assert_no_bare_true_subschemas("synthetic.bare_true", &synthetic);
     }
 }

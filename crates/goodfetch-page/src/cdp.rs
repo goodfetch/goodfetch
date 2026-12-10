@@ -160,7 +160,7 @@ pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};
 pub(crate) use self::driver::identity::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
 use self::driver::{PageDriver, mouse_event, pointer_click};
 pub(crate) use self::followed::{
-    FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, SocketFrame,
+    FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, ResponseBody, SocketFrame,
 };
 pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents, durable_body_cap};

@@ -63,10 +63,37 @@ pub const BASELINE_0_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.baseline-0.v
 /// Schema version matching `xtask/src/perf/checkpoint_series.rs` (`SCHEMA_VERSION = 1`).
 pub const EDIVISIVE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 
-/// Exact count of Layer 1 atomic microbenchmark families (Spec #4142 / #4145).
-pub const BASELINE_0_LAYER1_FAMILIES: [&str; 8] = [
-    "html", "frontier", "adblock", "network", "storage", "collie", "memory", "async",
-];
+/// Default Layer 3 scenarios scheduled by Baseline 0, aligned with
+/// [`baseline_0_required_families`] (including Collie's required `"browser"` scenario).
+pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = ["raw", "polite", "extraction", "browser"];
+
+/// Default Layer 1 smoke reproduction command embedded in Baseline 0 reports,
+/// targeting a registered non-opt-in brick (`parse-extract/dom-query-tree`).
+pub const BASELINE_0_SMOKE_REPRODUCTION_COMMAND: &str =
+    "just bench micro parse-extract/dom-query-tree --mode counted --skip-valgrind";
+
+/// Derives the distinct Layer 1 microbenchmark family names in deterministic
+/// registration order from [`all_bricks`], retaining every family that has at
+/// least one non-`opt_in_scale` brick so whole-family dispatch always resolves.
+#[must_use]
+pub fn baseline_0_layer1_families() -> Vec<String> {
+    let mut families = Vec::new();
+    for brick in all_bricks() {
+        if !brick.opt_in_scale && !families.iter().any(|f: &String| f == brick.family) {
+            families.push(brick.family.to_owned());
+        }
+    }
+    families
+}
+
+/// Required `(product -> families)` map enforced by Baseline 0's `release-gate`.
+#[must_use]
+pub fn baseline_0_required_families() -> BTreeMap<String, Vec<String>> {
+    let mut required_families = BTreeMap::new();
+    required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
+    required_families.insert("collie".to_owned(), vec!["browser".to_owned()]);
+    required_families
+}
 
 /// Exact Layer 2 Foxhound ablation toggle count (`12` features, Spec #4143 / #4145).
 pub const BASELINE_0_FOXHOUND_ABLATION_FEATURES: usize = 12;
@@ -80,10 +107,12 @@ pub const BASELINE_0_EXTRACTION_TEMPLATES: usize = 5;
 /// Deterministic execution plan for a full Layers 1–3 Baseline 0 campaign.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline0CampaignPlan {
-    /// Layer 1 brick families executed under `--mode both`.
+    /// Layer 1 brick families derived from [`all_bricks`] and executed under `--mode both`.
     pub layer1_families: Vec<String>,
-    /// Layer 1 brick count across all 8 families.
+    /// Scheduled Layer 1 brick count executed across [`Self::layer1_families`] (excluding `opt_in_scale` bricks).
     pub layer1_brick_count: usize,
+    /// Count of `opt_in_scale` Layer 1 bricks excluded from whole-family sweeps.
+    pub layer1_opt_in_scale_brick_count: usize,
     /// Layer 1 measurement mode (`both`).
     pub layer1_mode: MeasurementMode,
     /// Layer 2 Foxhound ablation feature count (`12`).
@@ -98,6 +127,8 @@ pub struct Baseline0CampaignPlan {
     pub layer2_open_loop_targets: Vec<String>,
     /// Layer 3 competitor tier (`core`).
     pub layer3_tier: CampaignTier,
+    /// Layer 3 scenarios scheduled for every network profile (aligned with required families).
+    pub layer3_scenarios: Vec<String>,
     /// Layer 3 orthogonal 2-axis cells (`Base x Matched`, `Peak x Default`, `Peak x Matched`).
     pub layer3_axes: Vec<(CompileAxis, GuaranteeAxis)>,
     /// Layer 3 shaped RTT profiles (`0 / 20 / 100 / 300 ms`).
@@ -198,10 +229,11 @@ pub struct EDivisiveCheckpoint {
     pub metrics: BTreeMap<String, f64>,
 }
 
-/// Ranked optimization bottleneck row for the Baseline 0 Innovation Brief (`#4180`).
+/// Per-metric optimization bottleneck row for the Baseline 0 Innovation Brief (`#4180`, `#4458`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InnovationBottleneckRow {
-    /// Rank (`1` = highest ROI opportunity).
+    /// Deterministic rank (`1` = highest normalized compute-density cost `$/1,000 verified`,
+    /// tie-broken by `CPU·s`, `RAM·GB·s`, product, and family without unit-mixing scores).
     pub rank: usize,
     /// Goodfetch Product (`foxhound` or `collie`).
     pub product: String,
@@ -217,8 +249,6 @@ pub struct InnovationBottleneckRow {
     pub on_cpu_share: f64,
     /// Off-CPU waiting share (explicitly tagged `Missing(NotInstrumented)` unless kernel scheduler probes exist).
     pub off_cpu_share: Metric<f64>,
-    /// Composite ROI priority score (higher = larger opportunity).
-    pub roi_score: f64,
 }
 
 /// Rendered internal Baseline 0 Innovation Brief (`#4180`).
@@ -350,17 +380,18 @@ pub fn plan_baseline_0_campaign(
     req: &Baseline0Request,
 ) -> Baseline0CampaignPlan {
     let bricks = all_bricks();
+    let layer1_families = baseline_0_layer1_families();
+    let layer1_brick_count = bricks.iter().filter(|b| !b.opt_in_scale).count();
+    let layer1_opt_in_scale_brick_count = bricks.iter().filter(|b| b.opt_in_scale).count();
     let network_shaper = if req.allow_userspace_shaper {
         NetworkShaperMode::ProvingGroundUserSpace
     } else {
         NetworkShaperMode::KernelTcNetem
     };
     Baseline0CampaignPlan {
-        layer1_families: BASELINE_0_LAYER1_FAMILIES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        layer1_brick_count: bricks.len(),
+        layer1_families,
+        layer1_brick_count,
+        layer1_opt_in_scale_brick_count,
         layer1_mode: MeasurementMode::Both,
         layer2_foxhound_features: BASELINE_0_FOXHOUND_ABLATION_FEATURES,
         layer2_collie_controls: BASELINE_0_COLLIE_ABLATION_CONTROLS,
@@ -371,6 +402,10 @@ pub fn plan_baseline_0_campaign(
             .map(|t| t.label().to_owned())
             .collect(),
         layer3_tier: CampaignTier::Core,
+        layer3_scenarios: BASELINE_0_LAYER3_SCENARIOS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         layer3_axes: selected_axis_pairs(false),
         layer3_network_profiles: NetworkLatencyProfile::BASELINE_0_PROFILES.to_vec(),
         layer3_blocks: calibration.blocks,
@@ -457,9 +492,7 @@ pub fn run_baseline_0_with_backend(
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&outputs.layer3_trials, &rate_card)?;
 
-    let mut required_families: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
-    required_families.insert("collie".to_owned(), vec!["browser".to_owned()]);
+    let required_families = baseline_0_required_families();
     let gate_calibration = if req.dry_run && req.calibration_config.is_none() {
         let mut dry_cal = calibration.clone();
         dry_cal.calibrated = true;
@@ -490,8 +523,7 @@ pub fn run_baseline_0_with_backend(
         run_baseline_0_self_checks(&outputs.layer3_trials, &release_gate, execution_class);
     let innovation_brief = render_innovation_brief(&outputs.layer3_trials, &views);
 
-    let smoke_reproduction_command =
-        "just bench micro html/dom-parse --mode counted --skip-valgrind".to_owned();
+    let smoke_reproduction_command = BASELINE_0_SMOKE_REPRODUCTION_COMMAND.to_owned();
     let report_markdown = render_baseline_0_markdown(
         &commit,
         &session.host_identity,
@@ -915,7 +947,6 @@ pub fn render_innovation_brief(
             0.0_f64
         };
         let off_cpu_share = Metric::Missing(MissingReason::NotInstrumented);
-        let roi_score = cost * 100.0 + mean_cpu + mean_ram_gb_s;
         rows.push(InnovationBottleneckRow {
             rank: 0,
             product: view.product.clone(),
@@ -925,13 +956,14 @@ pub fn render_innovation_brief(
             compute_density_usd_per_1k: cost,
             on_cpu_share,
             off_cpu_share,
-            roi_score,
         });
     }
 
     rows.sort_by(|a, b| {
-        b.roi_score
-            .total_cmp(&a.roi_score)
+        b.compute_density_usd_per_1k
+            .total_cmp(&a.compute_density_usd_per_1k)
+            .then_with(|| b.cpu_seconds.total_cmp(&a.cpu_seconds))
+            .then_with(|| b.ram_gb_seconds.total_cmp(&a.ram_gb_seconds))
             .then_with(|| a.product.cmp(&b.product))
             .then_with(|| a.family.cmp(&b.family))
     });
@@ -978,7 +1010,7 @@ fn execute_live_baseline_0_layers(
     backend: &dyn HostBackend,
     plan: &Baseline0CampaignPlan,
 ) -> Result<LiveLayerOutputs, MicroError> {
-    // Layer 1: all 8 atomic families, --mode both (outer baseline-0 holds the host lock).
+    // Layer 1: all registered atomic families, --mode both (outer baseline-0 holds the host lock).
     let mut layer1_micro = Vec::with_capacity(plan.layer1_families.len());
     for family in &plan.layer1_families {
         let micro_req = MicroRunRequest {
@@ -1100,6 +1132,53 @@ fn execute_live_baseline_0_layers(
     })
 }
 
+/// Builds the Layer 3 [`CompareRequest`] for one Baseline 0 network profile,
+/// explicitly passing [`Baseline0CampaignPlan::layer3_scenarios`] so required
+/// Collie `"browser"` and Foxhound `"raw"` scenarios are always scheduled.
+#[must_use]
+pub fn build_baseline_0_layer3_compare_request(
+    req: &Baseline0Request,
+    plan: &Baseline0CampaignPlan,
+    profile: NetworkLatencyProfile,
+    ndjson_out: PathBuf,
+) -> CompareRequest {
+    CompareRequest {
+        campaign: format!("baseline-0-{}", profile.proving_ground_arg()),
+        tier: plan.layer3_tier,
+        competitors: Vec::new(),
+        scenarios: plan.layer3_scenarios.clone(),
+        blocks: plan.layer3_blocks,
+        pages: 10,
+        concurrency: 4,
+        lifecycle: LifecycleKind::Warm,
+        include_base_default: false,
+        allow_dev_slot: req.allow_dev_slot,
+        allow_invalidated_artifact: false,
+        network_profile: profile,
+        netem: !req.allow_userspace_shaper,
+        seed: DEFAULT_COMPARE_SEED,
+        trial_timeout: Duration::from_secs(60),
+        redo_ledger: None,
+        redo_reason: None,
+        collie_ablation: None,
+        registry_dir: None,
+        workspace_root: None,
+        proving_ground_bin: None,
+        lock_path: req.lock_path.clone(),
+        ndjson_out: Some(ndjson_out),
+        json_out: None,
+        reproduction_command: format!(
+            "just bench compare --tier core --network-profile {} {}",
+            profile.proving_ground_arg(),
+            if req.allow_userspace_shaper {
+                ""
+            } else {
+                "--netem"
+            }
+        ),
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "reads per-profile Layer 3 NDJSON ledger from a dedicated TempDir synchronously"
@@ -1118,41 +1197,8 @@ fn execute_live_layer3_profiles(
         let tmp_ndjson = temp_dir
             .path()
             .join(format!("layer3-{}.ndjson", profile.proving_ground_arg()));
-        let cmp_req = CompareRequest {
-            campaign: format!("baseline-0-{}", profile.proving_ground_arg()),
-            tier: CampaignTier::Core,
-            competitors: Vec::new(),
-            scenarios: Vec::new(),
-            blocks: plan.layer3_blocks,
-            pages: 10,
-            concurrency: 4,
-            lifecycle: LifecycleKind::Warm,
-            include_base_default: false,
-            allow_dev_slot: req.allow_dev_slot,
-            allow_invalidated_artifact: false,
-            network_profile: profile,
-            netem: !req.allow_userspace_shaper,
-            seed: DEFAULT_COMPARE_SEED,
-            trial_timeout: Duration::from_secs(60),
-            redo_ledger: None,
-            redo_reason: None,
-            collie_ablation: None,
-            registry_dir: None,
-            workspace_root: None,
-            proving_ground_bin: None,
-            lock_path: req.lock_path.clone(),
-            ndjson_out: Some(tmp_ndjson.clone()),
-            json_out: None,
-            reproduction_command: format!(
-                "just bench compare --tier core --network-profile {} {}",
-                profile.proving_ground_arg(),
-                if req.allow_userspace_shaper {
-                    ""
-                } else {
-                    "--netem"
-                }
-            ),
-        };
+        let cmp_req =
+            build_baseline_0_layer3_compare_request(req, plan, profile, tmp_ndjson.clone());
         let _ = run_competitive_campaign_with_backend_locked(&cmp_req, backend, true)?;
         let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
             context: format!(
@@ -1312,9 +1358,10 @@ fn render_baseline_0_markdown(
     );
     let _ = writeln!(
         out,
-        "- **Layer 1:** {} families (`{}` bricks, `--mode {}`)",
+        "- **Layer 1:** {} families (`{}` scheduled bricks, `{}` opt-in scale bricks excluded, `--mode {}`)",
         plan.layer1_families.len(),
         plan.layer1_brick_count,
+        plan.layer1_opt_in_scale_brick_count,
         plan.layer1_mode.label()
     );
     let _ = writeln!(
@@ -1328,7 +1375,8 @@ fn render_baseline_0_markdown(
     );
     let _ = writeln!(
         out,
-        "- **Layer 3:** `--tier core`, {} axis cells, RTT profiles: {} (shaper: `{}`)",
+        "- **Layer 3:** `--tier core`, scenarios: {}, {} axis cells, RTT profiles: {} (shaper: `{}`)",
+        plan.layer3_scenarios.join(", "),
         plan.layer3_axes.len(),
         plan.layer3_network_profiles
             .iter()

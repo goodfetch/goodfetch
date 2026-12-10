@@ -14,12 +14,14 @@ use std::sync::Mutex;
 
 use goodfetch_bench::baseline::{
     BASELINE_0_COLLIE_ABLATION_CONTROLS, BASELINE_0_EXTRACTION_TEMPLATES,
-    BASELINE_0_FOXHOUND_ABLATION_FEATURES, BASELINE_0_LAYER1_FAMILIES,
-    BASELINE_0_REPORT_SCHEMA_VERSION, Baseline0Request, EDIVISIVE_CHECKPOINT_SCHEMA_VERSION,
-    EDivisiveCheckpoint, detect_ci_image_digest, extract_reproduction_command,
-    parse_smoke_reproduction_command, run_baseline_0_self_checks, run_baseline_0_with_backend,
+    BASELINE_0_FOXHOUND_ABLATION_FEATURES, BASELINE_0_LAYER3_SCENARIOS,
+    BASELINE_0_REPORT_SCHEMA_VERSION, BASELINE_0_SMOKE_REPRODUCTION_COMMAND, Baseline0Request,
+    EDIVISIVE_CHECKPOINT_SCHEMA_VERSION, EDivisiveCheckpoint, baseline_0_layer1_families,
+    baseline_0_required_families, build_baseline_0_layer3_compare_request, detect_ci_image_digest,
+    extract_reproduction_command, parse_smoke_reproduction_command, run_baseline_0_self_checks,
+    run_baseline_0_with_backend,
 };
-use goodfetch_bench::bricks::resolve_target;
+use goodfetch_bench::bricks::{all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{
     AA_CALIBRATION_REPLICATES, CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest,
     DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, ENVP_PADDING_SIZES_BYTES, decompose_variance,
@@ -728,9 +730,18 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     );
 
     // Layers 1-3 plan completeness.
+    assert_eq!(report.plan.layer1_families, baseline_0_layer1_families());
+    assert_eq!(report.plan.layer1_families.len(), 9);
     assert_eq!(
-        report.plan.layer1_families.len(),
-        BASELINE_0_LAYER1_FAMILIES.len()
+        report.plan.layer1_brick_count + report.plan.layer1_opt_in_scale_brick_count,
+        all_bricks().len()
+    );
+    assert_eq!(
+        report.plan.layer3_scenarios,
+        BASELINE_0_LAYER3_SCENARIOS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         report.plan.layer2_foxhound_features,
@@ -1081,4 +1092,116 @@ fn calibrate_aa_refuses_calibrated_true_and_write_config_when_self_checks_fail()
     .expect_err("dev-isolated must refuse --write-config");
     assert!(err_dev.to_string().contains("--write-config"), "{err_dev}");
     assert!(!dev_cfg.exists());
+}
+
+#[test]
+fn baseline_0_layer1_families_smoke_command_and_innovation_brief_contract() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = Baseline0Request {
+        dry_run: true,
+        lock_path: Some(dir.path().join("b0-contract.lock")),
+        ..Baseline0Request::default()
+    };
+    let report = run_baseline_0_with_backend(&req, &backend).expect("baseline-0 dry-run");
+
+    // 1. All 9 Layer 1 families resolve cleanly via resolve_target and match scheduled brick count.
+    assert_eq!(
+        report.plan.layer1_families,
+        vec![
+            "synthetic",
+            "http-fetch",
+            "parse-extract",
+            "frontier",
+            "storage-sqlite",
+            "memory",
+            "politeness",
+            "ipc-runtime",
+            "browser-cdp",
+        ],
+        "Baseline-0 Layer 1 families must derive from all_bricks() in registration order"
+    );
+    let mut resolved_brick_total = 0usize;
+    for family in &report.plan.layer1_families {
+        let matched = resolve_target(family)
+            .unwrap_or_else(|err| panic!("planned family `{family}` must resolve: {err}"));
+        assert!(
+            !matched.is_empty(),
+            "planned family `{family}` must match at least one non-opt-in brick"
+        );
+        resolved_brick_total += matched.len();
+    }
+    assert_eq!(
+        report.plan.layer1_brick_count, resolved_brick_total,
+        "layer1_brick_count must equal scheduled non-opt-in bricks"
+    );
+    let expected_opt_in = all_bricks().iter().filter(|b| b.opt_in_scale).count();
+    assert!(
+        expected_opt_in >= 1,
+        "registry includes at least one opt_in_scale brick (frontier/spill-10m)"
+    );
+    assert_eq!(
+        report.plan.layer1_opt_in_scale_brick_count, expected_opt_in,
+        "opt_in_scale bricks must be explicitly accounted for"
+    );
+    assert_eq!(
+        report.plan.layer1_brick_count + report.plan.layer1_opt_in_scale_brick_count,
+        all_bricks().len()
+    );
+
+    // 2. Collie's required "browser" scenario and Foxhound's "raw" scenario are scheduled.
+    let required = baseline_0_required_families();
+    assert_eq!(
+        required.get("collie").map(Vec::as_slice),
+        Some(["browser".to_owned()].as_slice())
+    );
+    let cmp_req = build_baseline_0_layer3_compare_request(
+        &req,
+        &report.plan,
+        NetworkLatencyProfile::Rtt0,
+        dir.path().join("layer3-rtt0.ndjson"),
+    );
+    assert!(
+        !cmp_req.scenarios.is_empty(),
+        "Baseline-0 Layer 3 compare request must pass explicit scenarios instead of empty default"
+    );
+    for (product, families) in &required {
+        for family in families {
+            assert!(
+                cmp_req.scenarios.contains(family),
+                "required scenario `{family}` for `{product}` must be present in scheduled scenarios {:?}",
+                cmp_req.scenarios
+            );
+        }
+    }
+
+    // 3. Unit-mixing roi_score must be absent from Innovation Brief outputs.
+    let brief_json =
+        serde_json::to_string(&report.innovation_brief).expect("serialize innovation brief");
+    assert!(
+        !brief_json.contains("roi_score"),
+        "Innovation Brief must not emit unit-mixing roi_score: {brief_json}"
+    );
+    assert!(report.innovation_brief.ranked_bottlenecks.len() >= 2);
+    for window in report.innovation_brief.ranked_bottlenecks.windows(2) {
+        assert!(
+            window[0].compute_density_usd_per_1k >= window[1].compute_density_usd_per_1k,
+            "Innovation Brief rows must be ordered honestly by single-unit $/1k verified cost"
+        );
+    }
+
+    // 4. Embedded smoke_reproduction_command must resolve to parse-extract/dom-query-tree.
+    assert_eq!(
+        report.smoke_reproduction_command,
+        BASELINE_0_SMOKE_REPRODUCTION_COMMAND
+    );
+    let extracted_cmd = extract_reproduction_command(&report.report_markdown)
+        .expect("reproduction command embedded in report.md");
+    assert_eq!(extracted_cmd, report.smoke_reproduction_command);
+    let tokens =
+        parse_smoke_reproduction_command(&extracted_cmd).expect("valid smoke reproduction command");
+    assert_eq!(tokens[3], "parse-extract/dom-query-tree");
+    let resolved = resolve_target(&tokens[3]).expect("smoke brick must resolve");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].id(), "parse-extract/dom-query-tree");
 }

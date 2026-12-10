@@ -15,11 +15,12 @@ use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
+use serde::Serialize;
 
 #[cfg(target_os = "linux")]
 use super::guided;
-use super::training::{self, Executables};
-use super::{ORDER, PROFILE, committed, order};
+use super::training::{self, Executables, WorkloadDescriptor};
+use super::{MANIFEST, ORDER, PROFILE, committed, order, sha256};
 use crate::environment::Environment;
 use crate::output;
 use crate::test_tools::{self, Tool, ToolManifest};
@@ -51,6 +52,59 @@ pub(crate) struct TrainArguments {
     /// workload must add one.
     #[arg(long)]
     raw: PathBuf,
+}
+
+/// Schema version of the committed `ci/pgo/<target>/manifest.json`
+/// (mirrors `goodfetch_bench::pgo::PGO_MANIFEST_SCHEMA_VERSION`).
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Committed PGO training manifest written alongside `merged.profdata.zst`
+/// (mirrors `goodfetch_bench::pgo::PgoTrainingManifest`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TrainingManifest {
+    pub(crate) schema_version: u32,
+    pub(crate) target: String,
+    pub(crate) profdata_file: String,
+    pub(crate) profdata_sha256: String,
+    pub(crate) training_workloads: Vec<WorkloadDescriptor>,
+    pub(crate) held_out_workloads: Vec<WorkloadDescriptor>,
+}
+
+/// Builds the real PGO training manifest from the canonical training and
+/// held-out descriptors plus the SHA-256 digest of the uncompressed
+/// `merged.profdata` file.
+pub(crate) fn build_training_manifest(
+    target: &str,
+    profdata_file: &str,
+    uncompressed_profile: &Path,
+) -> Result<TrainingManifest> {
+    training::verify_workload_disjointness()?;
+    let profdata_sha256 = sha256(uncompressed_profile)?;
+    Ok(TrainingManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        target: target.to_owned(),
+        profdata_file: profdata_file.to_owned(),
+        profdata_sha256,
+        training_workloads: training::TRAINING.iter().map(|w| w.descriptor()).collect(),
+        held_out_workloads: training::HELD_OUT.iter().map(|w| w.descriptor()).collect(),
+    })
+}
+
+/// Writes `manifest.json` into `committed_dir` recording the actual training
+/// and held-out workloads plus the uncompressed `merged.profdata` SHA-256.
+pub(crate) fn write_training_manifest(
+    committed_dir: &Path,
+    target: &str,
+    uncompressed_profile: &Path,
+) -> Result<PathBuf> {
+    let manifest =
+        build_training_manifest(target, &format!("{PROFILE}.zst"), uncompressed_profile)?;
+    let path = committed_dir.join(MANIFEST);
+    let mut rendered =
+        serde_json::to_string_pretty(&manifest).context("serializing PGO training manifest")?;
+    rendered.push('\n');
+    std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 /// The Products' executables, which the profile is trained on.
@@ -120,12 +174,14 @@ pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Resul
     let ordered = work.join(ORDER);
     write_lines(&ordered, &order)?;
     commit(&ordered, &committed, ORDER)?;
+    let manifest_path = write_training_manifest(&committed, &target, &profile)?;
     output::line(&format!(
-        "pgo: {} profiled functions; the crawls touched {:.1} MiB of Foxhound's image; {} entries ordered in {}",
+        "pgo: {} profiled functions; the crawls touched {:.1} MiB of Foxhound's image; {} entries ordered in {}; manifest {}",
         hot.len(),
         super::touch::mebibytes(&touched),
         order.len(),
-        committed.join(format!("{ORDER}.zst")).display()
+        committed.join(format!("{ORDER}.zst")).display(),
+        manifest_path.display()
     ));
     Ok(ExitCode::SUCCESS)
 }
@@ -381,4 +437,56 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
     let mut text = lines.join("\n");
     text.push('\n');
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_training_manifest_records_real_workloads_and_profdata_sha256() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let profile_path = dir.path().join("merged.profdata");
+        // Known SHA-256 of ASCII "test".
+        std::fs::write(&profile_path, b"test").expect("write profdata");
+
+        let manifest_path =
+            write_training_manifest(dir.path(), "x86_64-unknown-linux-musl", &profile_path)
+                .expect("write manifest");
+        assert_eq!(manifest_path, dir.path().join("manifest.json"));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
+                .expect("parse manifest json");
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["target"], "x86_64-unknown-linux-musl");
+        assert_eq!(parsed["profdata_file"], "merged.profdata.zst");
+        assert_eq!(
+            parsed["profdata_sha256"],
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        );
+
+        let training = parsed["training_workloads"]
+            .as_array()
+            .expect("training_workloads array");
+        assert_eq!(training.len(), training::TRAINING.len());
+        for entry in training {
+            let host = entry["host"].as_str().expect("host string");
+            assert_ne!(host, "scale.test");
+            if !host.is_empty() {
+                assert!(host.ends_with(training::PGO_TRAINING_HOST_SUFFIX), "{host}");
+                assert!(
+                    entry["path_prefix"]
+                        .as_str()
+                        .expect("path_prefix")
+                        .starts_with(training::PGO_TRAINING_PATH_PREFIX)
+                );
+            }
+        }
+
+        let held_out = parsed["held_out_workloads"]
+            .as_array()
+            .expect("held_out_workloads array");
+        assert_eq!(held_out.len(), training::HELD_OUT.len());
+    }
 }

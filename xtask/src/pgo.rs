@@ -11,11 +11,13 @@
 )]
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
+use sha2::{Digest as _, Sha256};
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
@@ -36,6 +38,8 @@ const COMMITTED: &str = "ci/pgo";
 const PROFILE: &str = "merged.profdata";
 /// The order file's name in its folder.
 const ORDER: &str = "order.txt";
+/// The training manifest's name in its folder.
+const MANIFEST: &str = "manifest.json";
 /// The share of the order file's symbols, in percent, below which a build
 /// is not the one the profile was trained on: halfway between the 90% a
 /// build held of the 2026-11-14 profile's symbols in the crates whose names
@@ -104,6 +108,23 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
 /// The folder of `target`'s committed profile and order file.
 fn committed(root: &Path, target: &str) -> PathBuf {
     root.join(COMMITTED).join(target)
+}
+
+/// The SHA-256 of the file at `path`, in lowercase hexadecimal.
+pub(crate) fn sha256(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            return Ok(format!("{:x}", digest.finalize()));
+        }
+        digest.update(&buffer[..read]);
+    }
 }
 
 /// The text of a committed file, stored compressed with zstd as

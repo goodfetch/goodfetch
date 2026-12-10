@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn validation_gates_solely_on_held_out_and_ignores_in_sample_regressions() {
         let in_sample = vec![measurement(
-            Workload::Defaults,
+            Workload::HttpMesh,
             &[(1.0, 1.50), (1.0, 1.45), (1.0, 1.55)],
         )];
         let held_out = vec![
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn validation_rejects_held_out_regression_even_when_in_sample_improves() {
         let in_sample = vec![measurement(
-            Workload::Defaults,
+            Workload::HttpMesh,
             &[(1.0, 0.70), (1.0, 0.72), (1.0, 0.71)],
         )];
         let held_out = vec![
@@ -463,8 +463,8 @@ mod tests {
 
     #[test]
     fn validation_fails_closed_when_held_out_overlaps_training() {
-        let in_sample = vec![measurement(Workload::Defaults, &[(1.0, 0.9)])];
-        let leaking_held_out = vec![measurement(Workload::Defaults, &[(1.0, 0.9)])];
+        let in_sample = vec![measurement(Workload::HttpMesh, &[(1.0, 0.9)])];
+        let leaking_held_out = vec![measurement(Workload::HttpMesh, &[(1.0, 0.9)])];
 
         let err = evaluate_validation(&in_sample, &leaking_held_out, DEFAULT_MAX_REGRESSION_PCT)
             .expect_err("training workload in held-out set must fail closed");
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn report_separates_in_sample_diagnostic_from_held_out_gate() {
-        let in_sample = vec![measurement(Workload::Defaults, &[(1.0, 0.90)])];
+        let in_sample = vec![measurement(Workload::HttpMesh, &[(1.0, 0.90)])];
         let held_out = vec![measurement(Workload::HeldOutCrawl100, &[(1.0, 0.95)])];
         let verdict = evaluate_validation(&in_sample, &held_out, DEFAULT_MAX_REGRESSION_PCT)
             .expect("verdict");

@@ -53,8 +53,8 @@ use crate::trial_schema::{
     RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use crate::types::{
-    ExecutionClass, HostError, HostFailureStatus, HostProbe, NetworkLatencyProfile,
-    NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
+    ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
+    NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
 use crate::validate::{build_smoke_spec, matches_scenario_host};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -460,24 +460,80 @@ pub fn selected_axis_pairs(include_base_default: bool) -> Vec<(CompileAxis, Guar
     pairs
 }
 
-/// Summary figures consumed by `xtask::targets` (ADR 0134).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Explicit named cell binding [`TargetsSummary`] throughput, peak memory,
+/// `site_pages`, and `concurrency` to one measured cell (#4449).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetsCell {
+    /// Scenario / family name (for example `"raw"`).
+    pub family: String,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
+    /// Site page count measured in this cell.
+    pub site_pages: u64,
+    /// Worker concurrency measured in this cell.
+    pub concurrency: u32,
+}
+
+impl Default for TargetsCell {
+    fn default() -> Self {
+        Self {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 0,
+            concurrency: 0,
+        }
+    }
+}
+
+/// One Spider size-cell measurement binding `site_pages`, `concurrency`, and
+/// tagged peak resident memory to a single measured cell (#4449).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetsSizePoint {
+    /// Site page count measured at this point.
+    pub site_pages: u64,
+    /// Worker concurrency measured at this point.
+    pub concurrency: u32,
+    /// Tagged Spider peak resident memory in bytes (`memory.peak`).
+    pub spider_peak_memory_bytes: Metric<u64>,
+}
+
+/// Summary figures consumed by `xtask::targets` (ADR 0134, #4449).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetsSummary {
-    /// Foxhound peak verified pages/sec across raw/handled crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foxhound_pages_per_sec: Option<f64>,
-    /// Spider peak verified pages/sec across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spider_pages_per_sec: Option<f64>,
-    /// Spider peak resident memory in bytes (`memory.peak`) across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spider_peak_memory_bytes: Option<u64>,
-    /// Spider peak resident memory in bytes keyed by site page count (`100`, `1000`, `10000`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub spider_peak_bytes_by_pages: BTreeMap<u64, u64>,
-    /// Foxhound peak resident memory in bytes (`memory.peak`) across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foxhound_peak_memory_bytes: Option<u64>,
+    /// Explicit named cell to which all throughput and peak-memory figures are bound.
+    pub cell: TargetsCell,
+    /// Foxhound verified pages/sec measured in `cell`.
+    pub foxhound_pages_per_sec: Metric<f64>,
+    /// Spider verified pages/sec measured in `cell`.
+    pub spider_pages_per_sec: Metric<f64>,
+    /// Spider peak resident memory in bytes (`memory.peak`) measured in `cell`.
+    pub spider_peak_memory_bytes: Metric<u64>,
+    /// Foxhound peak resident memory in bytes (`memory.peak`) measured in `cell`.
+    pub foxhound_peak_memory_bytes: Metric<u64>,
+    /// Spider peak resident memory points with explicit `(site_pages, concurrency)` binding.
+    pub spider_size_points: Vec<TargetsSizePoint>,
+}
+
+impl Default for TargetsSummary {
+    fn default() -> Self {
+        Self {
+            cell: TargetsCell::default(),
+            foxhound_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
+            foxhound_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_size_points: Vec::new(),
+        }
+    }
 }
 
 /// Request parameters for [`run_competitive_campaign`].
@@ -1065,7 +1121,15 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         &["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM],
         &stats_cfg,
     );
-    let targets_summary = compute_targets_summary(&views, req.pages.max(1));
+    let targets_cell = TargetsCell {
+        family: "raw".to_owned(),
+        compile_axis: CompileAxis::Peak,
+        guarantee_axis: GuaranteeAxis::Matched,
+        network_profile: req.network_profile,
+        site_pages: req.pages.max(1),
+        concurrency: req.concurrency.max(1),
+    };
+    let targets_summary = compute_targets_summary(&views, &targets_cell);
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
@@ -1608,34 +1672,52 @@ fn compute_extraction_scores(
     (Some(f1_sum / denom), Some(rouge_sum / denom))
 }
 
-/// Extracts Foxhound throughput and Spider peak memory bars for `xtask::targets`.
+/// Extracts Foxhound and Spider throughput and peak memory bars for `xtask::targets`,
+/// strictly bound to the single explicit named [`TargetsCell`] (#4449).
 #[must_use]
-pub fn compute_targets_summary(views: &[CellThreePlusOneViews], site_pages: u64) -> TargetsSummary {
-    let mut summary = TargetsSummary::default();
-    let mut best_by_arm: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
-    for view in views {
-        if !view.invalidation.is_valid() || view.view1_raw.verified_results == 0 {
-            continue;
+pub fn compute_targets_summary(
+    views: &[CellThreePlusOneViews],
+    cell: &TargetsCell,
+) -> TargetsSummary {
+    let mut summary = TargetsSummary {
+        cell: cell.clone(),
+        ..TargetsSummary::default()
+    };
+    let matching_view = |arm: &str| {
+        views.iter().find(|view| {
+            view.invalidation.is_valid()
+                && view.view1_raw.verified_results > 0
+                && view.arm == arm
+                && view.family == cell.family
+                && view.compile_axis == cell.compile_axis
+                && view.guarantee_axis == cell.guarantee_axis
+                && view.concurrency == cell.concurrency
+                && view.network_profile == cell.network_profile
+        })
+    };
+
+    if let Some(view) = matching_view("foxhound") {
+        let rate = view.view1_raw.throughput_verified_per_sec;
+        if rate.is_finite() && rate > 0.0 {
+            summary.foxhound_pages_per_sec = Metric::Measured(rate);
         }
-        let entry = best_by_arm.entry(view.arm.as_str()).or_insert((0.0, 0));
-        if view.view1_raw.throughput_verified_per_sec > entry.0 {
-            entry.0 = view.view1_raw.throughput_verified_per_sec;
+        summary.foxhound_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();
+    }
+    if let Some(view) = matching_view("spider") {
+        let rate = view.view1_raw.throughput_verified_per_sec;
+        if rate.is_finite() && rate > 0.0 {
+            summary.spider_pages_per_sec = Metric::Measured(rate);
         }
-        if let Some(peak) = view.view2_per_verified.peak_memory_bytes.copied_value()
-            && peak > entry.1
+        summary.spider_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();
+        if summary.spider_peak_memory_bytes.is_present()
+            && cell.site_pages > 0
+            && cell.concurrency > 0
         {
-            entry.1 = peak;
-        }
-    }
-    if let Some(&(rate, mem)) = best_by_arm.get("foxhound") {
-        summary.foxhound_pages_per_sec = (rate > 0.0).then_some(rate);
-        summary.foxhound_peak_memory_bytes = (mem > 0).then_some(mem);
-    }
-    if let Some(&(rate, mem)) = best_by_arm.get("spider") {
-        summary.spider_pages_per_sec = (rate > 0.0).then_some(rate);
-        summary.spider_peak_memory_bytes = (mem > 0).then_some(mem);
-        if mem > 0 && site_pages > 0 {
-            summary.spider_peak_bytes_by_pages.insert(site_pages, mem);
+            summary.spider_size_points.push(TargetsSizePoint {
+                site_pages: cell.site_pages,
+                concurrency: cell.concurrency,
+                spider_peak_memory_bytes: summary.spider_peak_memory_bytes.clone(),
+            });
         }
     }
     summary
@@ -2785,5 +2867,218 @@ done\n",
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = server_thread.join();
+    }
+
+    fn synthetic_view(
+        cell: &TargetsCell,
+        arm: &str,
+        throughput: f64,
+        peak_memory: Metric<u64>,
+        invalidation: InvalidationState,
+    ) -> CellThreePlusOneViews {
+        CellThreePlusOneViews {
+            campaign: "targets-test".to_owned(),
+            host_hard_hash: "sha256:test".to_owned(),
+            family: cell.family.clone(),
+            product: arm.to_owned(),
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            concurrency: cell.concurrency,
+            network_profile: cell.network_profile,
+            arm: arm.to_owned(),
+            blocks_total: 1,
+            blocks_completed: 1,
+            completion_rate: 1.0,
+            invalidation,
+            rate_card_version: "goodfetch-rate-card.v1".to_owned(),
+            view1_raw: crate::views::RawView {
+                throughput_verified_per_sec: throughput,
+                harmonic_mean_rate_per_sec: Some(throughput),
+                true_window_seconds: 1.0,
+                verified_results: 10,
+                false_success_count: 0,
+                latency_quantiles: None,
+            },
+            view2_per_verified: crate::views::PerVerifiedView {
+                wall_ms_per_verified: Some(100.0),
+                cpu_seconds_per_verified: Some(0.01),
+                ram_gb_seconds_per_verified: Some(0.001),
+                peak_memory_bytes: peak_memory,
+            },
+            view3_dedicated_host: crate::views::DedicatedHostView {
+                dedicated_host_seconds: 1.0,
+                usd_per_1k_verified: crate::views::CostValue::unknown(),
+            },
+            view4_compute_density: crate::views::ComputeDensityView {
+                cpu_seconds_per_1k_verified: Some(10.0),
+                ram_gb_seconds_per_1k_verified: Some(1.0),
+                usd_per_1k_verified: crate::views::CostValue::unknown(),
+            },
+            mean_extraction_f1: None,
+            mean_extraction_rouge_lsum: None,
+        }
+    }
+
+    #[test]
+    fn compute_targets_summary_binds_throughput_and_peak_memory_to_one_named_cell() {
+        let mib = 1024 * 1024;
+        let cell = TargetsCell {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 10,
+            concurrency: 4,
+        };
+        let other_axis = TargetsCell {
+            compile_axis: CompileAxis::Base,
+            concurrency: 16,
+            ..cell.clone()
+        };
+        let other_family = TargetsCell {
+            family: "polite".to_owned(),
+            ..cell.clone()
+        };
+        let views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Measured(25 * mib),
+                InvalidationState::Valid,
+            ),
+            // Distractor cells with higher throughput & peak memory that MUST be ignored.
+            synthetic_view(
+                &other_axis,
+                "foxhound",
+                999.0,
+                Metric::Measured(80 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &other_family,
+                "spider",
+                888.0,
+                Metric::Measured(90 * mib),
+                InvalidationState::Valid,
+            ),
+        ];
+
+        let summary = compute_targets_summary(&views, &cell);
+        assert_eq!(summary.cell, cell);
+        assert_eq!(summary.foxhound_pages_per_sec, Metric::Measured(120.0));
+        assert_eq!(
+            summary.foxhound_peak_memory_bytes,
+            Metric::Measured(30 * mib)
+        );
+        assert_eq!(summary.spider_pages_per_sec, Metric::Measured(100.0));
+        assert_eq!(summary.spider_peak_memory_bytes, Metric::Measured(25 * mib));
+        assert_eq!(
+            summary.spider_size_points,
+            vec![TargetsSizePoint {
+                site_pages: 10,
+                concurrency: 4,
+                spider_peak_memory_bytes: Metric::Measured(25 * mib),
+            }]
+        );
+
+        // Invalidated target cell must not leak figures from another cell.
+        let invalidated_views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::InvalidatedHost {
+                    reason: "cpu busy".to_owned(),
+                },
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Denied,
+                InvalidationState::Valid,
+            ),
+        ];
+        let inv_summary = compute_targets_summary(&invalidated_views, &cell);
+        assert_eq!(
+            inv_summary.foxhound_pages_per_sec,
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        );
+        assert_eq!(inv_summary.spider_peak_memory_bytes, Metric::Denied);
+        assert_eq!(inv_summary.spider_size_points, Vec::new());
+    }
+
+    #[test]
+    fn targets_summary_round_trips_tagged_metrics_and_cell_parameters() {
+        let mib = 1024 * 1024;
+        let cell = TargetsCell {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 10,
+            concurrency: 4,
+        };
+        let views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Measured(25 * mib),
+                InvalidationState::Valid,
+            ),
+        ];
+        let summary = compute_targets_summary(&views, &cell);
+        let report = CompetitiveReport {
+            schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            campaign: "targets-roundtrip".to_owned(),
+            execution_class: ExecutionClass::StrictExclusive,
+            publishable: true,
+            host: test_host_identity(),
+            axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            rate_card: ComputeRateCard::default_public(),
+            views,
+            standings: Vec::new(),
+            marginal_callgrind: Vec::new(),
+            targets_summary: summary,
+            collie_scenario: None,
+            total_trial_records: 2,
+        };
+        let encoded = serde_json::to_value(&report).expect("serialize CompetitiveReport");
+        assert_eq!(encoded["schema_version"], COMPETITIVE_REPORT_SCHEMA_VERSION);
+        assert_eq!(encoded["targets_summary"]["cell"]["site_pages"], 10);
+        assert_eq!(encoded["targets_summary"]["cell"]["concurrency"], 4);
+        assert_eq!(
+            encoded["targets_summary"]["foxhound_pages_per_sec"],
+            serde_json::json!({ "status": "measured", "data": 120.0 })
+        );
+        assert_eq!(
+            encoded["targets_summary"]["spider_size_points"][0],
+            serde_json::json!({
+                "site_pages": 10,
+                "concurrency": 4,
+                "spider_peak_memory_bytes": { "status": "measured", "data": 25 * mib }
+            })
+        );
+        let decoded: CompetitiveReport =
+            serde_json::from_value(encoded).expect("round-trip CompetitiveReport");
+        assert_eq!(decoded.targets_summary.cell, cell);
     }
 }

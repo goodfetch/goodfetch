@@ -92,20 +92,43 @@ fn spider_report(
     spider: (f64, u64),
     sizes: &[(u64, u64)],
 ) {
-    let mut by_pages = serde_json::Map::new();
-    for (pages, peak) in sizes {
-        by_pages.insert(pages.to_string(), json!(*peak));
-    }
+    let size_points: Vec<Value> = sizes
+        .iter()
+        .map(|(pages, peak)| {
+            json!({
+                "site_pages": *pages,
+                "concurrency": 16,
+                "spider_peak_memory_bytes": { "status": "measured", "data": *peak },
+            })
+        })
+        .collect();
     let report = json!({
         "schema_version": "goodfetch-bench.layer3.report.v1",
         "commit": "0123456789abcdef0123456789abcdef01234567",
+        "campaign": "targets-fixture",
+        "execution_class": "strict-exclusive",
+        "publishable": true,
+        "host": {},
+        "axes": [["peak", "matched"]],
+        "rate_card": {},
+        "views": [],
+        "standings": [],
         "targets_summary": {
-            "foxhound_pages_per_sec": foxhound.0,
-            "spider_pages_per_sec": spider.0,
-            "spider_peak_memory_bytes": spider.1,
-            "spider_peak_bytes_by_pages": by_pages,
-            "foxhound_peak_memory_bytes": foxhound.1,
+            "cell": {
+                "family": "raw",
+                "compile_axis": "peak",
+                "guarantee_axis": "matched",
+                "network_profile": "none",
+                "site_pages": 1000,
+                "concurrency": 16,
+            },
+            "foxhound_pages_per_sec": { "status": "measured", "data": foxhound.0 },
+            "spider_pages_per_sec": { "status": "measured", "data": spider.0 },
+            "spider_peak_memory_bytes": { "status": "measured", "data": spider.1 },
+            "foxhound_peak_memory_bytes": { "status": "measured", "data": foxhound.1 },
+            "spider_size_points": size_points,
         },
+        "total_trial_records": 10,
     });
     workspace.write(SPIDER, report.to_string().as_bytes());
 }

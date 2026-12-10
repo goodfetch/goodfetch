@@ -16,8 +16,10 @@ use goodfetch_bench::release_gate::{
     evaluate_release_gate_input, evaluate_release_gate_path,
 };
 use goodfetch_bench::stats::{
-    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
-    exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
+    BrunnerMunzelConfig, BrunnerMunzelResult, BrunnerMunzelStatistic, CorrectionMode,
+    PairedStatsConfig, PermutationMode, ShiftFunctionConfig, ShiftFunctionResult, StandingVerdict,
+    brunner_munzel_permutation, compare_paired_blocks, exact_wilcoxon_signed_rank_p,
+    harrell_davis_quantile, paired_hodges_lehmann, shift_function_deciles,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -1098,4 +1100,82 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         row.statistical_reason.as_deref(),
         Some(standing.reason.as_str())
     );
+}
+
+#[test]
+fn studentized_permutation_brunner_munzel_and_shift_function_public_api_roundtrip_and_tail_detection()
+ {
+    // 1. Unpaired heteroscedastic contrast via public `brunner_munzel_permutation` + JSON roundtrip.
+    let lat_a: Vec<f64> = (0..10).map(|i| f64::from(101 + i) / 10.0).collect();
+    let lat_b = [10.5, 11.2, 11.8, 12.1, 12.9, 13.4, 14.0, 15.2, 16.5, 18.0];
+    let bm_cfg = BrunnerMunzelConfig::with_seed(4693).with_resamples(4_999);
+    let bm = brunner_munzel_permutation(&lat_a, &lat_b, &bm_cfg).expect("bm unpaired contrast");
+    let bm_repeat =
+        brunner_munzel_permutation(&lat_a, &lat_b, &bm_cfg).expect("bm deterministic repeat");
+    assert_eq!(bm, bm_repeat);
+    assert_eq!(
+        bm.mode,
+        PermutationMode::MonteCarlo {
+            resamples: 4_999,
+            seed: 4693,
+        }
+    );
+    assert!((bm.relative_effect - 189.0 / 200.0).abs() < 1e-12);
+    assert!((bm.degrees_of_freedom - 6_244_578.0 / 596_921.0).abs() < 1e-10);
+    assert!(bm.p_value > 0.0 && bm.p_value < 0.005);
+
+    let bm_json = serde_json::to_string(&bm).expect("serialize bm");
+    let bm_parsed: BrunnerMunzelResult = serde_json::from_str(&bm_json).expect("deserialize bm");
+    assert_eq!(bm, bm_parsed);
+
+    // Complete-separation variant also round-trips cleanly through JSON without producing `null`.
+    let bm_sep = brunner_munzel_permutation(
+        &[1.0, 2.0, 3.0, 4.0, 5.0],
+        &[20.0, 21.0, 22.0, 23.0, 24.0],
+        &BrunnerMunzelConfig::default(),
+    )
+    .expect("complete separation");
+    assert_eq!(
+        bm_sep.statistic,
+        BrunnerMunzelStatistic::CompleteSeparationUpper
+    );
+    let bm_sep_json = serde_json::to_string(&bm_sep).expect("serialize complete separation");
+    let bm_sep_parsed: BrunnerMunzelResult =
+        serde_json::from_str(&bm_sep_json).expect("deserialize complete separation");
+    assert_eq!(bm_sep, bm_sep_parsed);
+
+    // 2. Harrell-Davis quantile oracle + Shift Function pure tail shift with matching medians.
+    let hd_oracle = harrell_davis_quantile(&[10.0, 1.0, 2.0], 0.5).expect("hd oracle");
+    assert!((hd_oracle - 103.0 / 27.0).abs() < 1e-13);
+
+    let mut base_lat = Vec::with_capacity(48);
+    let mut regressed_tail_lat = Vec::with_capacity(48);
+    for i in 0..48_u32 {
+        let v = 50.0 + f64::from(i) * (10.0 / 47.0);
+        base_lat.push(v);
+        if i < 34 {
+            regressed_tail_lat.push(v);
+        } else {
+            regressed_tail_lat.push(v + 30.0 + f64::from(i - 34) * 2.5);
+        }
+    }
+    let sf_cfg = ShiftFunctionConfig::with_seed(4693).with_resamples(2_999);
+    let sf = shift_function_deciles(&base_lat, &regressed_tail_lat, &sf_cfg)
+        .expect("shift function tail regression");
+    assert_eq!(sf.deciles.len(), 9);
+    let d50 = sf.decile(0.5).expect("median decile");
+    let d90 = sf.decile(0.9).expect("p90 decile");
+    assert!(
+        !d50.significant && d50.ci_low <= 0.0 && d50.ci_high >= 0.0,
+        "matching median must stay non-significant: {d50:?}"
+    );
+    assert!(
+        d90.significant && d90.ci_low > 0.0 && d90.adjusted_p_value < 0.05,
+        "pure upper-tail regression must be caught at 0.9 decile: {d90:?}"
+    );
+
+    let sf_json = serde_json::to_string(&sf).expect("serialize shift function");
+    let sf_parsed: ShiftFunctionResult =
+        serde_json::from_str(&sf_json).expect("deserialize shift function");
+    assert_eq!(sf, sf_parsed);
 }

@@ -76,12 +76,13 @@ fn detect_allocator() -> String {
             return trimmed.to_owned();
         }
     }
-    if std::env::var_os("CARGO_FEATURE_MIMALLOC").is_some() {
-        "mimalloc".to_owned()
-    } else if std::env::var_os("CARGO_FEATURE_JEMALLOC").is_some() {
+    if std::env::var_os("CARGO_FEATURE_JEMALLOC").is_some() {
         "jemalloc".to_owned()
     } else {
-        "system".to_owned()
+        // `goodfetch-bench` links Goodfetch's production `MiMalloc` allocator
+        // for wall-time trials while DHAT uses the dedicated `System`-allocated
+        // `goodfetch-bench-dhat-worker` binary (#4717).
+        "mimalloc".to_owned()
     }
 }
 

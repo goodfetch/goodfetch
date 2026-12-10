@@ -18,7 +18,8 @@
 pub mod collie;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use chacha20::ChaCha20Rng;
@@ -61,6 +62,319 @@ pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 /// Default path of the unified `goodfetch-bench compare` JSON report, aligned
 /// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
 pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
+/// Early-exit CLI flag invoked on shipped Collie/Foxhound executables to read
+/// compile-time [`ShippedBinaryBuildInfo`] JSON (spec #4660, tickets #4716 and #4717).
+pub const BUILD_INFO_JSON_FLAG: &str = "--build-info-json";
+
+/// Compile-time metadata emitted by a shipped Product executable on
+/// `--build-info-json` (spec #4660, tickets #4716 and #4717).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShippedBinaryBuildInfo {
+    /// Compiled global allocator (`mimalloc`, `system`, etc.).
+    pub allocator: String,
+    /// Cargo build profile (`release`, `debug`, etc.).
+    pub profile: String,
+    /// Lowercase SHA-256 hex digest of the active PGO profile, or `None` when PGO is off.
+    pub pgo_corpus_sha256: Option<String>,
+    /// Whether linker symbol ordering was enabled at link time.
+    pub symbol_ordering: bool,
+    /// Rust compilation target triple.
+    pub target_triple: String,
+    /// Git commit SHA baked into the binary at build time.
+    pub commit_sha: String,
+    /// Whether the source tree had uncommitted changes when built.
+    pub tree_dirty: bool,
+}
+
+/// Verified shipped executable path and its parsed `--build-info-json` metadata (#4717).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedShippedBinary {
+    /// Requested compile axis (`base` or `peak`).
+    pub axis: CompileAxis,
+    /// Path to the verified executable.
+    pub path: PathBuf,
+    /// Parsed compile-time build metadata reported by `--build-info-json`.
+    pub build_info: ShippedBinaryBuildInfo,
+}
+
+/// Shipped `Base` and `Peak` executable metadata recorded on a Layer 3 campaign report (#4717).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShippedBinariesMetadata {
+    /// Verified shipped `Base` executable (`--base-bin`), when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<VerifiedShippedBinary>,
+    /// Verified shipped `Peak` executable (`--peak-bin`), when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<VerifiedShippedBinary>,
+}
+
+/// Host-identity `soft.transient_notes` key storing the verified `--base-bin`
+/// [`VerifiedShippedBinary`] JSON payload (#4717).
+pub const SHIPPED_BASE_BUILD_INFO_NOTE: &str = "shipped_base_build_info";
+
+/// Host-identity `soft.transient_notes` key storing the verified `--peak-bin`
+/// [`VerifiedShippedBinary`] JSON payload (#4717).
+pub const SHIPPED_PEAK_BUILD_INFO_NOTE: &str = "shipped_peak_build_info";
+
+impl ShippedBinariesMetadata {
+    /// Returns `true` when neither `--base-bin` nor `--peak-bin` was recorded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.base.is_none() && self.peak.is_none()
+    }
+
+    /// Returns the verified shipped binary matching `axis`, if one was supplied.
+    #[must_use]
+    pub fn for_axis(&self, axis: CompileAxis) -> Option<&VerifiedShippedBinary> {
+        match axis {
+            CompileAxis::Base => self.base.as_ref(),
+            CompileAxis::Peak => self.peak.as_ref(),
+        }
+    }
+
+    /// Records verified shipped binary metadata into the campaign [`HostIdentity`]
+    /// card so every serialized [`CompetitiveReport`] carries the verified
+    /// `--build-info-json` payloads (#4717).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if serialization fails.
+    pub fn record_into_host(&self, host: &mut HostIdentity) -> Result<(), MicroError> {
+        for (note_key, version_key, entry) in [
+            (
+                SHIPPED_BASE_BUILD_INFO_NOTE,
+                "shipped-base-bin",
+                self.base.as_ref(),
+            ),
+            (
+                SHIPPED_PEAK_BUILD_INFO_NOTE,
+                "shipped-peak-bin",
+                self.peak.as_ref(),
+            ),
+        ] {
+            if let Some(verified) = entry {
+                let encoded =
+                    serde_json::to_string(verified).map_err(|source| MicroError::Json {
+                        context: format!("serializing `{note_key}` shipped binary metadata"),
+                        source,
+                    })?;
+                host.soft
+                    .transient_notes
+                    .insert(note_key.to_owned(), encoded);
+                let pgo_label = verified
+                    .build_info
+                    .pgo_corpus_sha256
+                    .as_deref()
+                    .unwrap_or("none");
+                host.soft.pinned_versions.insert(
+                    version_key.to_owned(),
+                    format!(
+                        "{} (profile={}, allocator={}, pgo={pgo_label}, dirty={})",
+                        verified.build_info.commit_sha,
+                        verified.build_info.profile,
+                        verified.build_info.allocator,
+                        verified.build_info.tree_dirty
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Extracts verified shipped binary metadata recorded on a campaign [`HostIdentity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if a recorded entry cannot be parsed.
+    pub fn from_host(host: &HostIdentity) -> Result<Self, MicroError> {
+        let parse = |key: &str| -> Result<Option<VerifiedShippedBinary>, MicroError> {
+            host.soft
+                .transient_notes
+                .get(key)
+                .map(|raw| {
+                    serde_json::from_str::<VerifiedShippedBinary>(raw).map_err(|source| {
+                        MicroError::Json {
+                            context: format!("parsing `{key}` shipped binary metadata"),
+                            source,
+                        }
+                    })
+                })
+                .transpose()
+        };
+        Ok(Self {
+            base: parse(SHIPPED_BASE_BUILD_INFO_NOTE)?,
+            peak: parse(SHIPPED_PEAK_BUILD_INFO_NOTE)?,
+        })
+    }
+}
+
+/// Invokes `<bin> --build-info-json` and parses its compile-time
+/// [`ShippedBinaryBuildInfo`] JSON payload (#4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if the executable cannot be spawned,
+/// exits non-zero, emits non-UTF-8 or malformed JSON, or leaves mandatory
+/// metadata fields empty.
+pub fn probe_shipped_binary_build_info(bin: &Path) -> Result<ShippedBinaryBuildInfo, MicroError> {
+    let output = Command::new(bin)
+        .arg(BUILD_INFO_JSON_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| {
+            MicroError::InvalidArgument(format!(
+                "failed to invoke `{}` {BUILD_INFO_JSON_FLAG}: {err}",
+                bin.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(MicroError::InvalidArgument(format!(
+            "shipped binary `{}` {BUILD_INFO_JSON_FLAG} exited with {}: {}",
+            bin.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "shipped binary `{}` {BUILD_INFO_JSON_FLAG} emitted non-UTF-8 output: {err}",
+            bin.display()
+        ))
+    })?;
+    let info: ShippedBinaryBuildInfo = serde_json::from_str(stdout.trim()).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "parsing `{}` {BUILD_INFO_JSON_FLAG} payload: {err}",
+            bin.display()
+        ))
+    })?;
+    for (field, value) in [
+        ("allocator", info.allocator.as_str()),
+        ("profile", info.profile.as_str()),
+        ("target_triple", info.target_triple.as_str()),
+        ("commit_sha", info.commit_sha.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(MicroError::InvalidArgument(format!(
+                "shipped binary `{}` reported empty `{field}` in {BUILD_INFO_JSON_FLAG}",
+                bin.display()
+            )));
+        }
+    }
+    Ok(info)
+}
+
+/// Probes `bin` via `--build-info-json` and, on publishable runs, enforces a
+/// clean working tree (`tree_dirty == false`), `commit_sha == expected_head`,
+/// release optimization profile, and compile-axis build metadata parity
+/// (`Base` without PGO/symbol ordering; `Peak` with held-out PGO and `mimalloc`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if probing fails or any publishable
+/// verification gate is violated.
+pub fn verify_shipped_binary(
+    bin: &Path,
+    axis: CompileAxis,
+    expected_head: &str,
+    publishable: bool,
+) -> Result<VerifiedShippedBinary, MicroError> {
+    let build_info = probe_shipped_binary_build_info(bin)?;
+    if publishable {
+        if build_info.tree_dirty {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses dirty `{}` shipped binary `{}` (`tree_dirty == true`)",
+                axis.label(),
+                bin.display()
+            )));
+        }
+        let head = expected_head.trim();
+        if head.is_empty() || head == "unknown" || build_info.commit_sha != head {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}`: commit_sha `{}` != HEAD `{head}`",
+                axis.label(),
+                bin.display(),
+                build_info.commit_sha
+            )));
+        }
+        if build_info.profile.eq_ignore_ascii_case("debug")
+            || build_info.profile.eq_ignore_ascii_case("dev")
+        {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}` built with non-release profile `{}`",
+                axis.label(),
+                bin.display(),
+                build_info.profile
+            )));
+        }
+        match axis {
+            CompileAxis::Base => {
+                if build_info.pgo_corpus_sha256.is_some() {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `base` shipped binary `{}` with PGO enabled (`pgo_corpus_sha256` present)",
+                        bin.display()
+                    )));
+                }
+                if build_info.symbol_ordering {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `base` shipped binary `{}` with `symbol_ordering == true`",
+                        bin.display()
+                    )));
+                }
+            }
+            CompileAxis::Peak => {
+                let has_pgo = build_info
+                    .pgo_corpus_sha256
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty());
+                if !has_pgo {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `peak` shipped binary `{}` without `pgo_corpus_sha256`",
+                        bin.display()
+                    )));
+                }
+                if !build_info.allocator.eq_ignore_ascii_case("mimalloc") {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `peak` shipped binary `{}` using allocator `{}` (expected `mimalloc`)",
+                        bin.display(),
+                        build_info.allocator
+                    )));
+                }
+            }
+        }
+    }
+    Ok(VerifiedShippedBinary {
+        axis,
+        path: bin.to_path_buf(),
+        build_info,
+    })
+}
+
+/// Verifies any explicitly supplied `--base-bin` and `--peak-bin` executables
+/// before executing Layer 3 trials (#4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if either supplied binary fails
+/// `--build-info-json` probing or publishable verification.
+pub fn verify_requested_shipped_binaries(
+    base_bin: Option<&Path>,
+    peak_bin: Option<&Path>,
+    expected_head: &str,
+    publishable: bool,
+) -> Result<ShippedBinariesMetadata, MicroError> {
+    let base = base_bin
+        .map(|path| verify_shipped_binary(path, CompileAxis::Base, expected_head, publishable))
+        .transpose()?;
+    let peak = peak_bin
+        .map(|path| verify_shipped_binary(path, CompileAxis::Peak, expected_head, publishable))
+        .transpose()?;
+    Ok(ShippedBinariesMetadata { base, peak })
+}
 
 /// Campaign tier selector (`core` < 20 min on quiet CCX53, `full` all registered).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -204,6 +518,10 @@ pub struct CompareRequest {
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
     /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
     pub collie_ablation: Option<PathBuf>,
+    /// Optional explicit shipped `Base` executable verified via `--build-info-json` (#4717).
+    pub base_bin: Option<PathBuf>,
+    /// Optional explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
+    pub peak_bin: Option<PathBuf>,
     /// Optional registry directory override.
     pub registry_dir: Option<PathBuf>,
     /// Optional workspace root override.
@@ -265,6 +583,16 @@ impl CompetitiveReport {
             .as_ref()
             .map(collie::CollieScenarioReport::format_markdown)
     }
+
+    /// Returns the verified shipped `Base` and `Peak` executable `BuildInfo`
+    /// metadata recorded into this campaign report (#4717).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if recorded shipped-binary metadata is malformed.
+    pub fn shipped_binaries(&self) -> Result<ShippedBinariesMetadata, MicroError> {
+        ShippedBinariesMetadata::from_host(&self.host)
+    }
 }
 
 /// Runs a Layer 3 orthogonal 2-axis competitive campaign on the native [`HostBackend`].
@@ -320,6 +648,18 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         .workspace_root
         .clone()
         .unwrap_or_else(default_workspace_root);
+    let commit_sha = resolve_git_head_sha(&workspace_root);
+    let execution_class = if req.allow_dev_slot {
+        ExecutionClass::DevIsolated
+    } else {
+        ExecutionClass::StrictExclusive
+    };
+    let shipped_binaries = verify_requested_shipped_binaries(
+        req.base_bin.as_deref(),
+        req.peak_bin.as_deref(),
+        &commit_sha,
+        execution_class.publishable(),
+    )?;
     let registry_dir = req
         .registry_dir
         .clone()
@@ -357,11 +697,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
-    let execution_class = if req.allow_dev_slot {
-        ExecutionClass::DevIsolated
-    } else {
-        ExecutionClass::StrictExclusive
-    };
     let network_shaper = req
         .network_profile
         .resolve_shaper_mode(req.netem)
@@ -406,8 +741,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     } else {
         req.scenarios.clone()
     };
-
-    let commit_sha = resolve_git_head_sha(&workspace_root);
 
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
@@ -499,6 +832,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         req.trial_timeout,
                     );
                     spec.concurrency = req.concurrency.max(1);
+                    if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
+                        && let Some(verified) = shipped_binaries.for_axis(compile)
+                    {
+                        spec.extra.insert(
+                            "shipped_bin".to_owned(),
+                            serde_json::Value::String(verified.path.display().to_string()),
+                        );
+                    }
                     if let Some(mode) = guard_mode {
                         apply_collie_scenario_spec(&mut spec, mode);
                     }
@@ -584,13 +925,16 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
+    let mut host_identity = session.host_identity;
+    shipped_binaries.record_into_host(&mut host_identity)?;
+
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
         commit: commit_sha,
         campaign: req.campaign.clone(),
         execution_class,
         publishable: execution_class.publishable() && host_invalidation.is_none(),
-        host: session.host_identity,
+        host: host_identity,
         axes,
         rate_card,
         views,
@@ -1050,6 +1394,8 @@ mod tests {
             seed,
             trial_timeout: Duration::from_secs(10),
             workspace_root: Some(ws),
+            base_bin: None,
+            peak_bin: None,
             registry_dir: None,
             lock_path: None,
             proving_ground_bin: None,

@@ -22,6 +22,25 @@ const CONTAINER_BIN_MOUNT: &str = "/work/bin";
 const CONTAINER_OUT_MOUNT: &str = "/work/out";
 const WORKER_VALGRIND_OUT_FILE: &str = "worker-valgrind.json";
 
+/// Binary name of the dedicated `std::alloc::System`-allocated worker used
+/// exclusively for Valgrind DHAT heap-measurement runs (spec #4660, #4717).
+pub const DHAT_WORKER_BIN_NAME: &str = "goodfetch-bench-dhat-worker";
+
+/// Resolves the dedicated `System`-allocated DHAT worker executable alongside
+/// `worker_program`, falling back to `worker_program` when no sibling binary
+/// is present (for example when tests pass an explicit stub script).
+#[must_use]
+pub fn resolve_dhat_worker_sibling(worker_program: &Path) -> PathBuf {
+    let sibling_name = format!("{DHAT_WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(parent) = worker_program.parent() {
+        let candidate = parent.join(sibling_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    worker_program.to_path_buf()
+}
+
 /// Policy controlling Valgrind Callgrind/DHAT execution on counted runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ValgrindPolicy {
@@ -165,6 +184,35 @@ pub fn run_callgrind_and_dhat(
     units_completed: u64,
     config: &ValgrindConfig,
 ) -> Result<ValgrindOutcome, MicroError> {
+    let dhat_worker = resolve_dhat_worker_sibling(worker_program);
+    run_callgrind_and_dhat_with_dhat_worker(
+        brick_id,
+        worker_program,
+        &dhat_worker,
+        worker_args_without_out,
+        units_completed,
+        config,
+    )
+}
+
+/// Executes Callgrind against `callgrind_worker_program` (Goodfetch's shipped
+/// `MiMalloc` harness binary) and DHAT against `dhat_worker_program` (the
+/// dedicated `System`-allocated worker binary, #4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError::Host`] (`UnsupportedOnOs`) if `--require-valgrind` is
+/// set without an available transport or when container routing is given a
+/// non-ELF worker binary, or [`MicroError::WorkerFailed`] if Valgrind exits
+/// non-zero or produces unparsable output.
+pub fn run_callgrind_and_dhat_with_dhat_worker(
+    brick_id: &str,
+    callgrind_worker_program: &Path,
+    dhat_worker_program: &Path,
+    worker_args_without_out: &[String],
+    units_completed: u64,
+    config: &ValgrindConfig,
+) -> Result<ValgrindOutcome, MicroError> {
     let transport = match resolve_transport(config)? {
         Ok(transport) => transport,
         Err(status) => {
@@ -176,26 +224,28 @@ pub fn run_callgrind_and_dhat(
         }
     };
 
-    if matches!(transport, ValgrindTransport::ContainerLinux { .. })
-        && !is_linux_elf_binary(worker_program)
-    {
-        let os = std::env::consts::OS.to_owned();
-        let detail = format!(
-            "container Valgrind requires a Linux ELF worker binary, but `{}` is not an ELF executable (supply a Linux ELF binary via `--counted-worker-bin`)",
-            worker_program.display()
-        );
-        if config.policy == ValgrindPolicy::Require {
-            return Err(MicroError::Host(HostError::UnsupportedOnOs {
-                capability: "valgrind".to_owned(),
-                os,
-                detail,
-            }));
+    if matches!(transport, ValgrindTransport::ContainerLinux { .. }) {
+        for candidate in [callgrind_worker_program, dhat_worker_program] {
+            if !is_linux_elf_binary(candidate) {
+                let os = std::env::consts::OS.to_owned();
+                let detail = format!(
+                    "container Valgrind requires a Linux ELF worker binary, but `{}` is not an ELF executable (supply a Linux ELF binary via `--counted-worker-bin` / `--dhat-worker-bin`)",
+                    candidate.display()
+                );
+                if config.policy == ValgrindPolicy::Require {
+                    return Err(MicroError::Host(HostError::UnsupportedOnOs {
+                        capability: "valgrind".to_owned(),
+                        os,
+                        detail,
+                    }));
+                }
+                return Ok(ValgrindOutcome {
+                    callgrind: None,
+                    dhat: None,
+                    status: ValgrindStatus::UnsupportedOnOs { os, reason: detail },
+                });
+            }
         }
-        return Ok(ValgrindOutcome {
-            callgrind: None,
-            dhat: None,
-            status: ValgrindStatus::UnsupportedOnOs { os, reason: detail },
-        });
     }
 
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
@@ -206,7 +256,7 @@ pub fn run_callgrind_and_dhat(
     let callgrind = run_callgrind_samples(
         brick_id,
         &transport,
-        worker_program,
+        callgrind_worker_program,
         worker_args_without_out,
         tmp.path(),
         config,
@@ -214,7 +264,7 @@ pub fn run_callgrind_and_dhat(
     let dhat = run_dhat_sample(
         brick_id,
         &transport,
-        worker_program,
+        dhat_worker_program,
         worker_args_without_out,
         tmp.path(),
         units_completed,

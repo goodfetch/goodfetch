@@ -1084,3 +1084,317 @@ fn page_load_control_readings_extract_interception_and_egress_relay_from_collie_
         "expected clear diagnostic on stderr, got: {stderr}"
     );
 }
+
+fn write_stub_build_info_binary(
+    dir: &std::path::Path,
+    name: &str,
+    json: &str,
+) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        let escaped = json.replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{escaped}'\n  exit 0\nfi\nexit 1\n"
+        );
+        std::fs::write(&path, script).expect("write unix stub binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub binary");
+        path
+    }
+    #[cfg(windows)]
+    {
+        let path = dir.join(format!("{name}.cmd"));
+        let script = format!(
+            "@echo off\r\nif \"%~1\"==\"--build-info-json\" (\r\n  echo {json}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
+        );
+        std::fs::write(&path, script).expect("write windows stub binary");
+        path
+    }
+}
+
+fn write_stub_build_info(
+    dir: &std::path::Path,
+    name: &str,
+    info: &goodfetch_bench::compare::ShippedBinaryBuildInfo,
+) -> std::path::PathBuf {
+    let json = serde_json::to_string(info).expect("serialize ShippedBinaryBuildInfo");
+    write_stub_build_info_binary(dir, name, &json)
+}
+
+#[test]
+fn compare_verifies_base_and_peak_shipped_binaries_and_fails_closed_on_dirty_or_mismatch() {
+    use goodfetch_bench::compare::{
+        ShippedBinaryBuildInfo, verify_requested_shipped_binaries, verify_shipped_binary,
+    };
+    use goodfetch_bench::session::resolve_git_head_sha;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let head = resolve_git_head_sha(&default_workspace_root());
+    assert_ne!(head, "unknown", "workspace must have a real git HEAD");
+
+    let base_info = ShippedBinaryBuildInfo {
+        allocator: "mimalloc".to_owned(),
+        profile: "release".to_owned(),
+        pgo_corpus_sha256: None,
+        symbol_ordering: false,
+        target_triple: "x86_64-unknown-linux-musl".to_owned(),
+        commit_sha: head.clone(),
+        tree_dirty: false,
+    };
+    let peak_info = ShippedBinaryBuildInfo {
+        pgo_corpus_sha256: Some("a".repeat(64)),
+        symbol_ordering: true,
+        ..base_info.clone()
+    };
+    let base_bin = write_stub_build_info(tmp.path(), "stub-base", &base_info);
+    let peak_bin = write_stub_build_info(tmp.path(), "stub-peak", &peak_info);
+
+    let verified = verify_requested_shipped_binaries(Some(&base_bin), Some(&peak_bin), &head, true)
+        .expect("clean matching Base and Peak stubs must pass publishable verification");
+    assert_eq!(
+        verified.base.expect("base").build_info.pgo_corpus_sha256,
+        None
+    );
+    assert_eq!(
+        verified
+            .peak
+            .expect("peak")
+            .build_info
+            .pgo_corpus_sha256
+            .as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+
+    let dirty_bin = write_stub_build_info(
+        tmp.path(),
+        "stub-dirty",
+        &ShippedBinaryBuildInfo {
+            tree_dirty: true,
+            ..base_info
+        },
+    );
+    let stale_bin = write_stub_build_info(
+        tmp.path(),
+        "stub-stale",
+        &ShippedBinaryBuildInfo {
+            commit_sha: "0000000000000000000000000000000000000000".to_owned(),
+            ..peak_info
+        },
+    );
+
+    assert!(
+        verify_shipped_binary(&dirty_bin, CompileAxis::Base, &head, true)
+            .expect_err("dirty binary must fail closed")
+            .to_string()
+            .contains("tree_dirty")
+    );
+    assert!(
+        verify_shipped_binary(&stale_bin, CompileAxis::Peak, &head, true)
+            .expect_err("stale commit_sha must fail closed")
+            .to_string()
+            .contains("commit_sha")
+    );
+    assert!(
+        verify_shipped_binary(&peak_bin, CompileAxis::Base, &head, true)
+            .expect_err("Peak binary with PGO must fail closed as Base")
+            .to_string()
+            .contains("PGO")
+    );
+    assert!(
+        verify_shipped_binary(&base_bin, CompileAxis::Peak, &head, true)
+            .expect_err("Base binary without PGO must fail closed as Peak")
+            .to_string()
+            .contains("pgo_corpus_sha256")
+    );
+
+    assert_compare_cli_shipped_binary_gates(
+        tmp.path(),
+        &head,
+        &base_bin,
+        &peak_bin,
+        &dirty_bin,
+        &stale_bin,
+    );
+}
+
+fn assert_compare_cli_shipped_binary_gates(
+    dir: &std::path::Path,
+    head: &str,
+    base_bin: &std::path::Path,
+    peak_bin: &std::path::Path,
+    dirty_bin: &std::path::Path,
+    stale_bin: &std::path::Path,
+) {
+    let base_s = base_bin.to_str().expect("utf-8");
+    let peak_s = peak_bin.to_str().expect("utf-8");
+    let dirty_s = dirty_bin.to_str().expect("utf-8");
+    let stale_s = stale_bin.to_str().expect("utf-8");
+
+    for (b, p, expected) in [
+        (dirty_s, peak_s, "tree_dirty"),
+        (base_s, stale_s, "commit_sha"),
+    ] {
+        let out = crate::run_cli(&[
+            "compare",
+            "--competitor",
+            "foxhound",
+            "--scenario",
+            "raw",
+            "--blocks",
+            "1",
+            "--pages",
+            "2",
+            "--base-bin",
+            b,
+            "--peak-bin",
+            p,
+        ]);
+        assert!(
+            !out.status.success(),
+            "publishable compare must fail on {expected}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}` on stderr, got: {stderr}"
+        );
+    }
+
+    let registry_dir = write_stub_compare_competitor(dir);
+    let report_path = dir.join("compare-dev.json");
+    let lock_path = dir.join("compare-dev.lock");
+    let cli_ok = crate::run_cli(&[
+        "compare",
+        "--registry",
+        registry_dir.to_str().expect("utf-8"),
+        "--competitor",
+        "stub-comp",
+        "--scenario",
+        "raw",
+        "--blocks",
+        "1",
+        "--pages",
+        "2",
+        "--lifecycle",
+        "cold",
+        "--allow-dev-slot",
+        "--allow-invalidated-artifact",
+        "--base-bin",
+        base_s,
+        "--peak-bin",
+        peak_s,
+        "--lock-path",
+        lock_path.to_str().expect("utf-8"),
+        "--json",
+        report_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        cli_ok.status.success(),
+        "dev-isolated compare with clean stubs failed: stderr={}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    let report: goodfetch_bench::compare::CompetitiveReport =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).expect("read report"))
+            .expect("parse CompetitiveReport");
+    let recorded = report
+        .shipped_binaries()
+        .expect("decode recorded shipped_binaries");
+    assert_eq!(recorded.base.expect("base").build_info.commit_sha, head);
+    assert_eq!(
+        recorded
+            .peak
+            .expect("peak")
+            .build_info
+            .pgo_corpus_sha256
+            .as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+}
+
+fn write_stub_compare_competitor(dir: &std::path::Path) -> std::path::PathBuf {
+    let registry = dir.join("registry");
+    let comp_dir = registry.join("stub-comp");
+    std::fs::create_dir_all(&comp_dir).expect("mkdir stub-comp");
+    let adapter = write_stub_cold_adapter(&comp_dir);
+    let manifest = format!(
+        r#"name = "stub-comp"
+display_name = "Stub Comp"
+ecosystem = "rust"
+tier = "core"
+version = "0.1.0"
+lockfile = "{{workspace}}/Cargo.lock"
+license = "MIT"
+homepage = "https://example.invalid"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["{}"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+"#,
+        adapter.display().to_string().replace('\\', "\\\\")
+    );
+    std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write competitor.toml");
+    registry
+}
+
+fn write_stub_cold_adapter(dir: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join("adapter.sh");
+        let script = "#!/bin/sh\n\
+out=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\n\
+done\n\
+printf '{\"ok\":true,\"pages_fetched\":2,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}\\n' > \"$out\"\n\
+exit 0\n";
+        std::fs::write(&path, script).expect("write unix stub adapter");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub adapter");
+        path
+    }
+    #[cfg(windows)]
+    {
+        let path = dir.join("adapter.cmd");
+        let script = "@echo off\r\n\
+:loop\r\n\
+if \"%~1\"==\"\" goto done\r\n\
+if \"%~1\"==\"--out\" (set OUT=%~2& shift & shift & goto loop)\r\n\
+shift\r\n\
+goto loop\r\n\
+:done\r\n\
+echo {\"ok\":true,\"pages_fetched\":2,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}>\"%OUT%\"\r\n\
+exit /b 0\r\n";
+        std::fs::write(&path, script).expect("write windows stub adapter");
+        path
+    }
+}

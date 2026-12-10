@@ -34,7 +34,8 @@ use crate::bricks::build_runtime;
 use crate::platform::{accumulate_ram_gb_seconds, self_cpu_time_ns};
 use crate::schema::{CountingVfsMetrics, MicroError};
 use crate::session::write_pretty_json;
-use crate::telemetry::snapshot_counted_work;
+use crate::telemetry::{merge_counted_work, snapshot_counted_work};
+use crate::types::Metric;
 
 /// Host served by the local Proving ground for Foxhound ablation crawls.
 pub const FOXHOUND_ABLATION_HOST: &str = "article.localhost";
@@ -397,10 +398,10 @@ fn core_settings_map() -> BTreeMap<String, Value> {
 /// Telemetry emitted by the Attached engine subprocess on clean EOF shutdown so
 /// `+attached_ipc` reports real engine-side `CountingVfs`, `CountedWork`, CPU,
 /// and memory counters instead of zeroed client-side counters.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttachedEngineTelemetry {
     counting_vfs: CountingVfsMetrics,
-    counted_work: BTreeMap<String, u64>,
+    counted_work: Metric<BTreeMap<String, u64>>,
     cpu_user_s: f64,
     cpu_sys_s: f64,
     memory_peak_bytes: u64,
@@ -547,9 +548,7 @@ pub fn run_foxhound_worker(
         peak_rss = peak_rss.saturating_add(child.memory_peak_bytes);
         counting_vfs.syncs = counting_vfs.syncs.saturating_add(child.counting_vfs.syncs);
         counting_vfs.opens = counting_vfs.opens.saturating_add(child.counting_vfs.opens);
-        for (k, v) in child.counted_work {
-            *counted_work.entry(k).or_insert(0) += v;
-        }
+        counted_work = merge_counted_work([counted_work, child.counted_work]);
     }
 
     let ram_gb_s = accumulate_ram_gb_seconds(peak_rss, wall_s);

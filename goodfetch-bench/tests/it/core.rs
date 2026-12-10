@@ -54,14 +54,21 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(trial.case, "cpu-bound");
     assert_eq!(trial.mode, TrialMode::Wall);
     let wall = trial.wall.as_ref().expect("wall metrics present");
+    let on_cpu = wall
+        .on_cpu_share
+        .copied_value()
+        .expect("measured on_cpu_share");
     assert!(
-        wall.on_cpu_share > 0.85,
-        "expected on_cpu_share > 0.85 on CPU-bound fixture, got {:.3} (wall_ns={}, cpu_total_ns={})",
-        wall.on_cpu_share,
+        on_cpu > 0.85,
+        "expected on_cpu_share > 0.85 on CPU-bound fixture, got {:.3} (wall_ns={}, cpu_total_ns={:?})",
+        on_cpu,
         wall.wall_ns,
         wall.cpu_total_ns
     );
-    assert!(wall.memory_peak_bytes > 0, "expected non-zero memory.peak");
+    assert!(
+        wall.memory_peak_bytes.copied_value().unwrap_or(0) > 0,
+        "expected non-zero memory.peak"
+    );
     let tokio_metrics = wall
         .tokio_runtime
         .as_ref()
@@ -89,10 +96,11 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
         .as_ref()
         .expect("wall metrics present");
     let min_off_cpu = (wall.wall_ns * 8) / 10;
+    let off_cpu = wall.off_cpu_ns.copied_value().expect("measured off_cpu_ns");
     assert!(
-        wall.off_cpu_ns > min_off_cpu,
-        "expected off_cpu_ns ({}) > 0.8 * wall_ns ({}), on_cpu_share={:.3}",
-        wall.off_cpu_ns,
+        off_cpu > min_off_cpu,
+        "expected off_cpu_ns ({}) > 0.8 * wall_ns ({}), on_cpu_share={:?}",
+        off_cpu,
         min_off_cpu,
         wall.on_cpu_share
     );
@@ -353,4 +361,54 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
             assert!(!sample_html.contains(marker));
         }
     }
+}
+
+#[test]
+fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_bench::types::{Metric, MissingReason};
+
+    let unmeasured_artifact = run_and_parse(&[
+        "micro",
+        "frontier/normalize-key",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "16",
+    ]);
+    let unmeasured_counted = unmeasured_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert_eq!(
+        unmeasured_counted.counted_work,
+        Metric::Missing(MissingReason::NotInstrumented)
+    );
+    assert_eq!(unmeasured_counted.counting_vfs, Metric::NotApplicable);
+
+    let measured_artifact = run_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "1000",
+    ]);
+    let measured_counted = measured_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert_eq!(
+        measured_counted.counted_work,
+        Metric::Measured(BTreeMap::new())
+    );
+    assert_ne!(
+        unmeasured_counted.counted_work,
+        measured_counted.counted_work
+    );
 }

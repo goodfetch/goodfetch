@@ -38,7 +38,7 @@ mod native {
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
+        CommandSpec, HostCapabilities, HostError, HostProbe, MemorySample, Metric, MissingReason,
         OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
         TransparentHugePagesState, WorkloadRun,
     };
@@ -328,15 +328,48 @@ mod native {
         }
 
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
-            let (cpu, _, lifetime_peak_sum) = aggregate_tree_rusage(&self.per_pid, &[]);
+            let (cpu_raw, _, lifetime_peak_sum) = aggregate_tree_rusage(&self.per_pid, &[]);
+            let cpu = if self.per_pid.is_empty() {
+                Metric::Missing(MissingReason::ProcessExitedBeforeSample)
+            } else {
+                Metric::Measured(cpu_raw)
+            };
+            let phys_footprint_bytes = if self.memory_samples > 0 {
+                Metric::Measured(self.peak_footprint_bytes)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+            let max_rss_bytes = if lifetime_peak_sum > 0 {
+                Metric::Measured(lifetime_peak_sum)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+            let peak_memory_bytes = if self.memory_samples > 0 {
+                Metric::Measured(self.peak_memory_bytes.max(lifetime_peak_sum))
+            } else if lifetime_peak_sum > 0 {
+                Metric::Measured(lifetime_peak_sum)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+            let ram_gb_seconds = if self.memory_samples > 0 {
+                Metric::Measured(self.ram_gb_seconds)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
             ProcessTreeUsage {
                 cpu,
-                peak_memory_bytes: self.peak_memory_bytes.max(lifetime_peak_sum),
-                ram_gb_seconds: self.ram_gb_seconds,
+                peak_memory_bytes,
+                ram_gb_seconds,
                 memory_samples: self.memory_samples,
-                memory_breakdown: MemoryBreakdown {
-                    phys_footprint_bytes: Some(self.peak_footprint_bytes),
-                    ..MemoryBreakdown::default()
+                memory_sample: MemorySample {
+                    sum_pss_bytes: Metric::Unsupported,
+                    sum_uss_bytes: Metric::Unsupported,
+                    rss_anon_bytes: Metric::Unsupported,
+                    cgroup_working_set_bytes: Metric::Unsupported,
+                    cgroup_peak_bytes: Metric::Unsupported,
+                    phys_footprint_bytes,
+                    private_working_set_bytes: Metric::Unsupported,
+                    max_rss_bytes,
                 },
                 processes_observed: self.max_processes.max(1),
                 wall_seconds,

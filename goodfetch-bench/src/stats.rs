@@ -481,8 +481,10 @@ fn summarize_block_arm(
     let mut block_window_ms = 0.0_f64;
     let mut total_verified = 0_u64;
     let mut total_cpu = 0.0_f64;
+    let mut saw_cpu = false;
     let mut total_ram = 0.0_f64;
-    let mut peak_mem = 0_u64;
+    let mut saw_ram = false;
+    let mut peak_mem: Option<u64> = None;
     let mut task_values = Vec::with_capacity(records.len());
 
     for &rec in records {
@@ -494,9 +496,17 @@ fn summarize_block_arm(
             block_window_ms = rec.window_ms;
         }
         total_verified = total_verified.saturating_add(rec.verified_results);
-        total_cpu += rec.usage.cpu.total_seconds().max(0.0);
-        total_ram += rec.usage.ram_gb_seconds.max(0.0);
-        peak_mem = peak_mem.max(rec.usage.peak_memory_bytes);
+        if let Some(cpu) = rec.usage.cpu.copied_value() {
+            total_cpu += cpu.total_seconds().max(0.0);
+            saw_cpu = true;
+        }
+        if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
+            total_ram += ram.max(0.0);
+            saw_ram = true;
+        }
+        if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
+            peak_mem = Some(peak_mem.map_or(peak, |p| p.max(peak)));
+        }
         if let Some(tv) = single_record_metric(rec, metric, rate_card) {
             task_values.push(tv);
         }
@@ -509,8 +519,8 @@ fn summarize_block_arm(
             metric,
             block_window_ms,
             total_verified,
-            total_cpu,
-            total_ram,
+            saw_cpu.then_some(total_cpu),
+            saw_ram.then_some(total_ram),
             peak_mem,
             rate_card,
         )
@@ -536,9 +546,12 @@ fn single_record_metric(
         metric,
         rec.window_ms,
         rec.verified_results,
-        rec.usage.cpu.total_seconds().max(0.0),
-        rec.usage.ram_gb_seconds.max(0.0),
-        rec.usage.peak_memory_bytes,
+        rec.usage
+            .cpu
+            .copied_value()
+            .map(|c| c.total_seconds().max(0.0)),
+        rec.usage.ram_gb_seconds.copied_value().map(|r| r.max(0.0)),
+        rec.usage.peak_memory_bytes.copied_value(),
         rate_card,
     )
 }
@@ -551,9 +564,9 @@ fn aggregate_block_metric(
     metric: PrimaryMetric,
     window_ms: f64,
     verified: u64,
-    cpu_seconds: f64,
-    ram_gb_seconds: f64,
-    peak_memory_bytes: u64,
+    cpu_seconds: Option<f64>,
+    ram_gb_seconds: Option<f64>,
+    peak_memory_bytes: Option<u64>,
     rate_card: &ComputeRateCard,
 ) -> Option<f64> {
     let window_secs = window_ms / 1000.0;
@@ -583,16 +596,18 @@ fn aggregate_block_metric(
         PrimaryMetric::ComputeDensityUsdPer1k => {
             let cpu_r = rate_card.usd_per_cpu_second?;
             let ram_r = rate_card.usd_per_ram_gb_second?;
+            let cpu = cpu_seconds?;
+            let ram = ram_gb_seconds?;
             if verified > 0 {
-                let cost =
-                    ((cpu_seconds * cpu_r + ram_gb_seconds * ram_r) / verified as f64) * 1000.0;
+                let cost = ((cpu * cpu_r + ram * ram_r) / verified as f64) * 1000.0;
                 (cost > 0.0).then_some(cost)
             } else {
                 None
             }
         }
         PrimaryMetric::PeakMemoryBytes => {
-            (peak_memory_bytes > 0).then_some(peak_memory_bytes as f64)
+            let peak = peak_memory_bytes?;
+            (peak > 0).then_some(peak as f64)
         }
     };
     val.filter(|v| v.is_finite() && *v > 0.0)
@@ -987,7 +1002,7 @@ mod tests {
     use super::*;
     use crate::competitor::LifecycleKind;
     use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
-    use crate::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+    use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
     fn make_single_task_block(
         family: &str,
@@ -1026,14 +1041,14 @@ mod tests {
             timed_out: false,
             failed_reason: None,
             usage: ProcessTreeUsage {
-                cpu: CpuUsage {
+                cpu: Metric::Measured(CpuUsage {
                     user_seconds: 0.1,
                     system_seconds: 0.05,
-                },
-                peak_memory_bytes: 32 * 1024 * 1024,
-                ram_gb_seconds: 0.032,
+                }),
+                peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.032),
                 memory_samples: 4,
-                memory_breakdown: MemoryBreakdown::default(),
+                memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
                 wall_seconds: window_ms / 1_000.0,
             },

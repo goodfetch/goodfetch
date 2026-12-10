@@ -20,7 +20,7 @@ use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
     apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
-use goodfetch_bench::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+use goodfetch_bench::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 use goodfetch_bench::views::{
     ComputeRateCard, CostValue, build_views, geometric_mean, weighted_arithmetic_mean,
     weighted_harmonic_mean,
@@ -70,14 +70,14 @@ fn make_trial(
         timed_out: false,
         failed_reason: None,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage {
+            cpu: Metric::Measured(CpuUsage {
                 user_seconds: 0.4,
                 system_seconds: 0.1,
-            },
-            peak_memory_bytes: 64 * 1024 * 1024,
-            ram_gb_seconds: 0.064,
+            }),
+            peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.064),
             memory_samples: 10,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds: wall_ms / 1000.0,
         },

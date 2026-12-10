@@ -156,7 +156,10 @@ fn foxhound_ablation_executes_representative_toggles_end_to_end_against_proving_
         .expect("attached_ipc metrics");
     assert!(attached_metrics.verified_results >= 5);
     assert!(
-        !attached_metrics.counted_work.is_empty(),
+        attached_metrics
+            .counted_work
+            .value()
+            .is_some_and(|m| !m.is_empty()),
         "+attached_ipc must propagate engine-side CountedWork from the Attached engine child"
     );
     assert!(

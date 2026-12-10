@@ -81,8 +81,8 @@ pub use schema::{
 };
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile,
-    NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
-    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
-    TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    HostError, HostFailureStatus, HostProbe, MemorySample, Metric, MissingReason,
+    NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
+    OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination,
+    ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
 };

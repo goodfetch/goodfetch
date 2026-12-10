@@ -9,8 +9,9 @@ use goodfetch_counted_work::CountedWork;
 use tokio::sync::mpsc;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
+use crate::schema::{MicroError, TrialMode, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::types::Metric;
 
 /// Registered synthetic calibration bricks.
 pub const BRICKS: [BrickSpec; 2] = [
@@ -70,7 +71,7 @@ fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
         units_completed: iterations,
         unit_label: "iterations".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -127,7 +128,7 @@ fn run_async_wait(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError>
         units_completed: completed,
         unit_label: "waits".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

@@ -18,7 +18,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::{Ended, Gate, Waiting};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
@@ -36,7 +35,8 @@ use tokio::time::Instant;
 
 use crate::bricks::{BrickRunOptions, BrickSpec};
 use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
-use crate::telemetry::snapshot_counted_work;
+use crate::telemetry::{snapshot_counted_work, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::{DEV_HOST_SUFFIX, DEV_PATH_PREFIX};
 
 const FRONTIER_BENCH_TARGET: &str = "goodfetch-frontier/benches/instructions";
@@ -175,8 +175,8 @@ fn run_normalize_key(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
         case: "normalize-key".to_owned(),
         units_completed: urls,
         unit_label: "urls".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -245,8 +245,8 @@ fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
         case: "admit-ram".to_owned(),
         units_completed: admitted,
         unit_label: "urls".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -502,10 +502,10 @@ fn run_spill_tier(
         units_completed: u64::try_from(total_urls).unwrap_or(u64::MAX),
         unit_label: "urls".to_owned(),
         counted_work: snapshot_counted_work(metrics.counted_work()),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: None,
         extra,
     })

@@ -762,7 +762,7 @@ pub(crate) fn build_trial_record(
         oracle_ok,
         timed_out,
         failed_reason,
-        usage: exec.usage,
+        usage: exec.usage.clone(),
         surviving_children: exec.surviving_children,
         open_loop: None,
         latency_histogram: None,
@@ -925,8 +925,10 @@ pub fn compute_targets_summary(views: &[CellThreePlusOneViews], site_pages: u64)
         if view.view1_raw.throughput_verified_per_sec > entry.0 {
             entry.0 = view.view1_raw.throughput_verified_per_sec;
         }
-        if view.view2_per_verified.peak_memory_bytes > entry.1 {
-            entry.1 = view.view2_per_verified.peak_memory_bytes;
+        if let Some(peak) = view.view2_per_verified.peak_memory_bytes.copied_value()
+            && peak > entry.1
+        {
+            entry.1 = peak;
         }
     }
     if let Some(&(rate, mem)) = best_by_arm.get("foxhound") {

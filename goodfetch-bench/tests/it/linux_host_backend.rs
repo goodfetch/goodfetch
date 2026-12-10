@@ -66,18 +66,24 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
     assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
     assert_eq!(run.surviving_children, 0);
     assert!(
-        run.usage.cpu.total_seconds() > 0.01,
+        run.usage
+            .cpu
+            .copied_value()
+            .is_some_and(|c| c.total_seconds() > 0.01),
         "expected measurable CPU·s, got {:?}",
         run.usage.cpu
     );
     assert!(
-        run.usage.peak_memory_bytes >= 6 * 1024 * 1024,
-        "expected >= 6 MiB peak memory across parent+child, got {}",
+        run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024,
+        "expected >= 6 MiB peak memory across parent+child, got {:?}",
         run.usage.peak_memory_bytes
     );
     assert!(
-        run.usage.ram_gb_seconds > 0.0,
-        "expected positive RAM·GB·s, got {}",
+        run.usage
+            .ram_gb_seconds
+            .copied_value()
+            .is_some_and(|v| v > 0.0),
+        "expected positive RAM·GB·s, got {:?}",
         run.usage.ram_gb_seconds
     );
     assert!(
@@ -85,8 +91,14 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         "expected at least one memory sample"
     );
     assert!(
-        run.usage.memory_breakdown.pss_bytes.unwrap_or(0) > 0,
-        "expected smaps_rollup PSS reading"
+        run.usage
+            .memory_sample
+            .sum_pss_bytes
+            .copied_value()
+            .unwrap_or(0)
+            > 0,
+        "expected smaps_rollup sum(PSS) reading, got {:?}",
+        run.usage.memory_sample
     );
 
     let child_pid: i32 = std::fs::read_to_string(&pid_file)

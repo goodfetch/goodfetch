@@ -19,6 +19,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
+use crate::types::{Metric, MissingReason};
 
 /// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
 ///
@@ -157,7 +158,7 @@ pub struct PerVerifiedView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_gb_seconds_per_verified: Option<f64>,
     /// Peak resident memory observed across the process tree (`memory.peak`).
-    pub peak_memory_bytes: u64,
+    pub peak_memory_bytes: Metric<u64>,
 }
 
 /// View 3 (ADR 0025): Dedicated host economics (`$/1,000 verified`).
@@ -386,8 +387,11 @@ fn aggregate_cell_view(
     let mut total_verified = 0_u64;
     let mut total_false_success = 0_u64;
     let mut total_cpu_seconds = 0.0_f64;
+    let mut saw_cpu = false;
     let mut total_ram_gb_seconds = 0.0_f64;
-    let mut peak_memory_bytes = 0_u64;
+    let mut saw_ram = false;
+    let mut peak_memory_bytes: Option<u64> = None;
+    let mut first_absent_peak: Option<Metric<u64>> = None;
     let mut block_rates: Vec<(f64, f64)> = Vec::new();
     let mut snapshots: Vec<&HdrHistogramSnapshot> = Vec::new();
     let mut f1_values: Vec<(f64, f64)> = Vec::new();
@@ -408,9 +412,24 @@ fn aggregate_cell_view(
             }
             block_verified = block_verified.saturating_add(rec.verified_results);
             total_false_success = total_false_success.saturating_add(rec.false_success_count);
-            total_cpu_seconds += rec.usage.cpu.total_seconds().max(0.0);
-            total_ram_gb_seconds += rec.usage.ram_gb_seconds.max(0.0);
-            peak_memory_bytes = peak_memory_bytes.max(rec.usage.peak_memory_bytes);
+            if let Some(cpu) = rec.usage.cpu.copied_value() {
+                total_cpu_seconds += cpu.total_seconds().max(0.0);
+                saw_cpu = true;
+            }
+            if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
+                total_ram_gb_seconds += ram.max(0.0);
+                saw_ram = true;
+            }
+            match &rec.usage.peak_memory_bytes {
+                Metric::Measured(v) | Metric::Partial { value: v, .. } => {
+                    peak_memory_bytes = Some(peak_memory_bytes.map_or(*v, |p| p.max(*v)));
+                }
+                absent => {
+                    if first_absent_peak.is_none() {
+                        first_absent_peak = Some(absent.clone());
+                    }
+                }
+            }
             if let Some(snap) = &rec.latency_histogram {
                 snapshots.push(snap);
             }
@@ -447,18 +466,22 @@ fn aggregate_cell_view(
     let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
         if total_verified > 0 {
             let v = total_verified as f64;
-            let cpu_v = total_cpu_seconds / v;
-            let ram_v = total_ram_gb_seconds / v;
+            let cpu_v = saw_cpu.then_some(total_cpu_seconds / v);
+            let ram_v = saw_ram.then_some(total_ram_gb_seconds / v);
             (
                 Some((true_window_seconds * 1000.0) / v),
-                Some(cpu_v),
-                Some(ram_v),
-                Some(cpu_v * 1000.0),
-                Some(ram_v * 1000.0),
+                cpu_v,
+                ram_v,
+                cpu_v.map(|c| c * 1000.0),
+                ram_v.map(|r| r * 1000.0),
             )
         } else {
             (None, None, None, None, None)
         };
+    let peak_memory_metric = peak_memory_bytes.map_or_else(
+        || first_absent_peak.unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
+        Metric::Measured,
+    );
 
     let dedicated_usd_per_1k = match (rate_card.dedicated_host_usd_per_hour, total_verified) {
         (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 => {
@@ -516,7 +539,7 @@ fn aggregate_cell_view(
             wall_ms_per_verified,
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
-            peak_memory_bytes,
+            peak_memory_bytes: peak_memory_metric,
         },
         view3_dedicated_host: DedicatedHostView {
             dedicated_host_seconds: true_window_seconds,

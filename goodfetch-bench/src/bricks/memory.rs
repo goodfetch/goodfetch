@@ -40,8 +40,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::schema::{MicroError, TrialMode, WorkerOutput};
+use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::{dev_url, generate_dev_html_specimen};
 
 const RSS_TARGET: &str = "xtask/src/rss/scenario.rs";
@@ -297,7 +298,7 @@ fn run_dhat_per_page(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -383,8 +384,8 @@ fn run_idle_attached(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
         case: "idle-attached".to_owned(),
         units_completed: 1,
         unit_label: "instances".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -506,8 +507,8 @@ fn run_idle_daemon(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError
         case: "idle-daemon".to_owned(),
         units_completed: 1,
         unit_label: "instances".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -670,8 +671,8 @@ fn run_resident_breakdown(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
         case: "resident-breakdown".to_owned(),
         units_completed: mib,
         unit_label: "mib".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -711,8 +712,8 @@ fn run_thp_case(
         case: case.to_owned(),
         units_completed: mib,
         unit_label: "mib".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -903,8 +904,8 @@ fn run_sequential_engine_runs(
         case: case.to_owned(),
         units_completed: u64::try_from(warmup_runs + measured_runs).unwrap_or(u64::MAX),
         unit_label: "runs".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

@@ -36,7 +36,8 @@ use crate::schema::{
 };
 use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
 use crate::types::{
-    CommandSpec, CoreAssignment, ExecutionClass, PageCacheMode, ProcessTreeUsage, RunTermination,
+    CommandSpec, CoreAssignment, ExecutionClass, Metric, PageCacheMode, ProcessTreeUsage,
+    RunTermination,
 };
 use crate::valgrind::{ValgrindConfig, ValgrindPolicy, resolve_transport, run_callgrind_and_dhat};
 
@@ -167,8 +168,7 @@ pub struct AblationWorkerOutput {
     #[serde(default)]
     pub bytes_transferred: u64,
     /// Structural `CountedWork` counters observed.
-    #[serde(default)]
-    pub counted_work: BTreeMap<String, u64>,
+    pub counted_work: Metric<BTreeMap<String, u64>>,
     /// Deterministic `CountingVfs` sync/open counts observed.
     #[serde(default)]
     pub counting_vfs: CountingVfsMetrics,
@@ -213,8 +213,7 @@ pub struct AblationMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valgrind_status: Option<ValgrindStatus>,
     /// Structural `CountedWork` snapshot.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub counted_work: BTreeMap<String, u64>,
+    pub counted_work: Metric<BTreeMap<String, u64>>,
 }
 
 /// Marginal cost delta of an ablation row relative to its minimal core (`row - core`).
@@ -857,7 +856,7 @@ fn measure_collie_row(
         if needs_wall { pinned_cores } else { &[] },
     )?;
 
-    let (marginal_ir, allocs, callgrind_n1, dhat, valgrind_status) = if needs_counted {
+    let vg = if needs_counted {
         let vg_config = ValgrindConfig {
             policy: request.valgrind_policy,
             valgrind_bin: request.valgrind_bin.clone(),
@@ -867,46 +866,22 @@ fn measure_collie_row(
             trace_children: true,
         };
         let outcome = run_callgrind_and_dhat(&brick, worker_bin, &args_without_out, 1, &vg_config)?;
-        let ir = outcome
-            .callgrind
-            .as_ref()
-            .map(|cg| i64::try_from(cg.ir).unwrap_or(i64::MAX));
-        let allocs = outcome.dhat.as_ref().map(|d| d.allocs);
-        (
-            ir,
-            allocs,
-            outcome.callgrind,
-            outcome.dhat,
-            Some(outcome.status),
-        )
+        TwoPointValgrind {
+            marginal_ir: outcome
+                .callgrind
+                .as_ref()
+                .map(|cg| i64::try_from(cg.ir).unwrap_or(i64::MAX)),
+            allocs: outcome.dhat.as_ref().map(|d| d.allocs),
+            callgrind_n1: outcome.callgrind,
+            callgrind_n2: None,
+            dhat: outcome.dhat,
+            valgrind_status: Some(outcome.status),
+        }
     } else {
-        (None, None, None, None, None)
+        TwoPointValgrind::default()
     };
 
-    let wall_ms = usage.wall_seconds * 1_000.0;
-    let cpu_s = usage.cpu.user_seconds + usage.cpu.system_seconds;
-    let ram_gb_s = usage.ram_gb_seconds;
-    let memory_peak_bytes = usage.peak_memory_bytes.max(worker.memory_peak_bytes);
-    let usd_per_1k_verified =
-        normalized_usd_per_1k(cpu_s, ram_gb_s, worker.verified_results, cost_model);
-
-    Ok(AblationMetrics {
-        verified_results: worker.verified_results,
-        wall_ms,
-        cpu_s,
-        ram_gb_s,
-        memory_peak_bytes,
-        bytes_transferred: worker.bytes_transferred,
-        marginal_ir,
-        allocs,
-        fsyncs: worker.counting_vfs.syncs,
-        usd_per_1k_verified,
-        callgrind_n1,
-        callgrind_n2: None,
-        dhat,
-        valgrind_status,
-        counted_work: worker.counted_work,
-    })
+    Ok(assemble_ablation_metrics(worker, &usage, vg, cost_model))
 }
 
 /// Builds the selected Foxhound rows for `feature_filter` (always including
@@ -1189,15 +1164,30 @@ fn measure_foxhound_row(
         TwoPointValgrind::default()
     };
 
-    let wall_ms = usage.wall_seconds * 1_000.0;
-    let cpu_s = usage.cpu.user_seconds + usage.cpu.system_seconds;
-    let ram_gb_s = usage.ram_gb_seconds;
-    let memory_peak_bytes = usage.peak_memory_bytes.max(worker.memory_peak_bytes);
+    Ok(assemble_ablation_metrics(worker, &usage, vg, cost_model))
+}
 
+fn assemble_ablation_metrics(
+    worker: AblationWorkerOutput,
+    usage: &ProcessTreeUsage,
+    vg: TwoPointValgrind,
+    cost_model: &CostModel,
+) -> AblationMetrics {
+    let wall_ms = usage.wall_seconds * 1_000.0;
+    let cpu_s = usage
+        .cpu
+        .copied_value()
+        .map_or(0.0, |c| c.user_seconds + c.system_seconds);
+    let ram_gb_s = usage.ram_gb_seconds.copied_value().unwrap_or(0.0);
+    let memory_peak_bytes = usage
+        .peak_memory_bytes
+        .copied_value()
+        .unwrap_or(0)
+        .max(worker.memory_peak_bytes);
     let usd_per_1k_verified =
         normalized_usd_per_1k(cpu_s, ram_gb_s, worker.verified_results, cost_model);
 
-    Ok(AblationMetrics {
+    AblationMetrics {
         verified_results: worker.verified_results,
         wall_ms,
         cpu_s,
@@ -1213,7 +1203,7 @@ fn measure_foxhound_row(
         dhat: vg.dhat,
         valgrind_status: vg.valgrind_status,
         counted_work: worker.counted_work,
-    })
+    }
 }
 
 #[expect(
@@ -1630,7 +1620,7 @@ mod tests {
                 callgrind_n2: None,
                 dhat: None,
                 valgrind_status: None,
-                counted_work: BTreeMap::new(),
+                counted_work: Metric::Measured(BTreeMap::new()),
             }
         };
 

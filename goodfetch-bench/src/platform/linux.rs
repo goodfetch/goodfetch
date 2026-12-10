@@ -35,8 +35,8 @@ mod native {
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
         CommandSpec, CoreIsolationMode, CpuUsage, HostCapabilities, HostError, HostProbe,
-        MemoryBreakdown, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
-        ProcessTreeUsage, RunTermination, TransparentHugePagesState, WorkloadRun,
+        MemorySample, Metric, MissingReason, OptionalCapabilities, OptionalCapabilityState,
+        PageCacheMode, ProcessTreeUsage, RunTermination, TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Linux [`HostBackend`] backed by rootless user `cgroup v2` scopes,
@@ -236,28 +236,90 @@ mod native {
     #[derive(Default)]
     struct SampleAccumulator {
         cpu_stat: CgroupCpuStat,
+        saw_cgroup_cpu: bool,
         per_pid_cpu: BTreeMap<u32, ProcPidCpuTicks>,
         root_pid: u32,
-        peak_memory_bytes: u64,
+        has_cgroup: bool,
+        peak_memory_bytes: Option<u64>,
+        cgroup_peak_bytes: Option<u64>,
+        cgroup_working_set_bytes: Option<u64>,
         ram_gb_seconds: f64,
         memory_samples: u64,
-        peak_breakdown: MemoryBreakdown,
+        peak_pss_bytes: Option<u64>,
+        peak_uss_bytes: Option<u64>,
+        peak_anon_bytes: Option<u64>,
+        smaps_denied: bool,
+        smaps_partial_reason: Option<String>,
         max_processes: u32,
     }
 
     impl SampleAccumulator {
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
-            let cpu = if self.cpu_stat.usage_usec > 0 {
-                self.cpu_stat.to_cpu_usage()
+            let cpu = if self.saw_cgroup_cpu && self.cpu_stat.usage_usec > 0 {
+                Metric::Measured(self.cpu_stat.to_cpu_usage())
+            } else if !self.per_pid_cpu.is_empty() {
+                Metric::Measured(fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid))
+            } else if self.saw_cgroup_cpu {
+                Metric::Measured(self.cpu_stat.to_cpu_usage())
             } else {
-                fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid)
+                Metric::Missing(MissingReason::ProcessExitedBeforeSample)
             };
+
+            let wrap_smaps = |val: Option<u64>| match (val, &self.smaps_partial_reason) {
+                (Some(v), Some(reason)) => Metric::Partial {
+                    value: v,
+                    reason: reason.clone(),
+                },
+                (Some(v), None) => Metric::Measured(v),
+                (None, _) if self.smaps_denied => Metric::Denied,
+                (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+            };
+
+            let cgroup_metric = |val: Option<u64>| {
+                if self.has_cgroup {
+                    val.map_or(
+                        Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+                        Metric::Measured,
+                    )
+                } else {
+                    Metric::Unsupported
+                }
+            };
+
+            let memory_sample = MemorySample {
+                sum_pss_bytes: wrap_smaps(self.peak_pss_bytes),
+                sum_uss_bytes: wrap_smaps(self.peak_uss_bytes),
+                rss_anon_bytes: wrap_smaps(self.peak_anon_bytes),
+                cgroup_working_set_bytes: cgroup_metric(self.cgroup_working_set_bytes),
+                cgroup_peak_bytes: cgroup_metric(self.cgroup_peak_bytes),
+                phys_footprint_bytes: Metric::Unsupported,
+                private_working_set_bytes: Metric::Unsupported,
+                max_rss_bytes: Metric::NotApplicable,
+            };
+
+            let peak_memory_bytes = self.peak_memory_bytes.map_or(
+                if self.smaps_denied && !self.has_cgroup {
+                    Metric::Denied
+                } else {
+                    Metric::Missing(MissingReason::NoSamplesCollected)
+                },
+                Metric::Measured,
+            );
+
+            let ram_gb_seconds = if self.memory_samples > 0 {
+                Metric::Measured(self.ram_gb_seconds)
+            } else if self.smaps_denied && !self.has_cgroup {
+                Metric::Denied
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+
             ProcessTreeUsage {
                 cpu,
-                peak_memory_bytes: self.peak_memory_bytes,
-                ram_gb_seconds: self.ram_gb_seconds,
+                peak_memory_bytes,
+                ram_gb_seconds,
                 memory_samples: self.memory_samples,
-                memory_breakdown: self.peak_breakdown,
+                memory_sample,
                 processes_observed: self.max_processes.max(1),
                 wall_seconds,
             }
@@ -456,8 +518,10 @@ mod native {
 
     fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
         if let Some(cg) = &guard.cgroup_dir {
+            acc.has_cgroup = true;
             if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.stat")) {
                 let parsed = parse_cpu_stat(&raw);
+                acc.saw_cgroup_cpu = true;
                 if parsed.usage_usec >= acc.cpu_stat.usage_usec {
                     acc.cpu_stat = parsed;
                 }
@@ -465,18 +529,25 @@ mod native {
             if let Ok(raw) = std::fs::read_to_string(cg.join("memory.peak"))
                 && let Ok(peak) = raw.trim().parse::<u64>()
             {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(peak);
+                acc.cgroup_peak_bytes = Some(acc.cgroup_peak_bytes.map_or(peak, |p| p.max(peak)));
+                acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(peak, |p| p.max(peak)));
             }
         }
     }
 
     fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulator) {
         let pids: Vec<u32> = if let Some(cg) = &guard.cgroup_dir {
+            acc.has_cgroup = true;
             read_final_cgroup_counters(guard, acc);
             if let Ok(raw) = std::fs::read_to_string(cg.join("memory.current"))
                 && let Ok(current) = raw.trim().parse::<u64>()
             {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(current);
+                acc.cgroup_working_set_bytes = Some(
+                    acc.cgroup_working_set_bytes
+                        .map_or(current, |prev| prev.max(current)),
+                );
+                acc.peak_memory_bytes =
+                    Some(acc.peak_memory_bytes.map_or(current, |p| p.max(current)));
                 acc.ram_gb_seconds += accumulate_ram_gb_seconds(current, dt);
                 acc.memory_samples = acc.memory_samples.saturating_add(1);
             }
@@ -516,35 +587,49 @@ mod native {
         let mut unique_set_total = 0u64;
         let mut total_anon = 0u64;
         let mut saw_any = false;
+        let mut denied_in_sample = 0usize;
+        let mut unreadable_in_sample = 0usize;
         for pid in &pids {
-            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-                let breakdown = parse_smaps_rollup(&raw);
-                if let Some(pss) = breakdown.pss_bytes {
-                    total_pss = total_pss.saturating_add(pss);
-                    saw_any = true;
+            match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+                Ok(raw) => {
+                    let sample = parse_smaps_rollup(&raw);
+                    if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                        total_pss = total_pss.saturating_add(pss);
+                        saw_any = true;
+                    }
+                    if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                        unique_set_total = unique_set_total.saturating_add(uss);
+                    }
+                    if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                        total_anon = total_anon.saturating_add(anon);
+                    }
                 }
-                if let Some(uss) = breakdown.uss_bytes {
-                    unique_set_total = unique_set_total.saturating_add(uss);
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    acc.smaps_denied = true;
+                    denied_in_sample += 1;
                 }
-                if let Some(anon) = breakdown.rss_anon_bytes {
-                    total_anon = total_anon.saturating_add(anon);
+                Err(_) => {
+                    unreadable_in_sample += 1;
                 }
             }
         }
+        let _ = unreadable_in_sample;
         if saw_any {
             if guard.cgroup_dir.is_none() {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(total_pss);
+                acc.peak_memory_bytes = Some(
+                    acc.peak_memory_bytes
+                        .map_or(total_pss, |p| p.max(total_pss)),
+                );
                 acc.ram_gb_seconds += accumulate_ram_gb_seconds(total_pss, dt);
                 acc.memory_samples = acc.memory_samples.saturating_add(1);
             }
-            if total_pss >= acc.peak_breakdown.pss_bytes.unwrap_or(0) {
-                acc.peak_breakdown = MemoryBreakdown {
-                    pss_bytes: Some(total_pss),
-                    uss_bytes: Some(unique_set_total),
-                    rss_anon_bytes: Some(total_anon),
-                    phys_footprint_bytes: None,
-                    private_working_set_bytes: None,
-                };
+            if total_pss >= acc.peak_pss_bytes.unwrap_or(0) {
+                acc.peak_pss_bytes = Some(total_pss);
+                acc.peak_uss_bytes = Some(unique_set_total);
+                acc.peak_anon_bytes = Some(total_anon);
+                acc.smaps_partial_reason = (denied_in_sample > 0).then(|| {
+                    format!("{denied_in_sample} child process(es) denied smaps_rollup read")
+                });
             }
         }
     }

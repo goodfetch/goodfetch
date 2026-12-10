@@ -34,7 +34,7 @@ baseline = [
     "valgrind",
     "views",
 ]
-bricks = ["schema", "telemetry", "workloads"]
+bricks = ["schema", "telemetry", "types", "workloads"]
 calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
 calibration = []
 collie_actions = []
@@ -119,5 +119,5 @@ validate = [
     "types",
 ]
 valgrind = ["schema", "types"]
-views = ["competitor", "open_loop", "schema", "trial_schema"]
+views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
 workloads = ["schema"]

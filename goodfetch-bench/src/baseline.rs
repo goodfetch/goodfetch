@@ -51,7 +51,7 @@ use crate::trial_schema::{
     serialize_ndjson,
 };
 use crate::types::{
-    CpuUsage, ExecutionClass, MemoryBreakdown, NetworkLatencyProfile, NetworkShaperMode,
+    CpuUsage, ExecutionClass, MemorySample, Metric, NetworkLatencyProfile, NetworkShaperMode,
     PageCacheMode, ProcessTreeUsage,
 };
 use crate::valgrind::ValgrindPolicy;
@@ -879,10 +879,19 @@ pub fn render_innovation_brief(
         let mean_wall = matching.iter().map(|t| t.usage.wall_seconds).sum::<f64>() / n;
         let mean_cpu = matching
             .iter()
-            .map(|t| t.usage.cpu.user_seconds + t.usage.cpu.system_seconds)
+            .map(|t| {
+                t.usage
+                    .cpu
+                    .copied_value()
+                    .map_or(0.0, |c| c.user_seconds + c.system_seconds)
+            })
             .sum::<f64>()
             / n;
-        let mean_ram_gb_s = matching.iter().map(|t| t.usage.ram_gb_seconds).sum::<f64>() / n;
+        let mean_ram_gb_s = matching
+            .iter()
+            .map(|t| t.usage.ram_gb_seconds.copied_value().unwrap_or(0.0))
+            .sum::<f64>()
+            / n;
         let cost = view
             .view4_compute_density
             .usd_per_1k_verified
@@ -1214,19 +1223,20 @@ fn synthesize_baseline_0_layer3_trials(
                     failed_reason: None,
                     usage: ProcessTreeUsage {
                         wall_seconds: wall,
-                        cpu: CpuUsage {
+                        cpu: Metric::Measured(CpuUsage {
                             user_seconds: base_cpu,
                             system_seconds: base_sys,
-                        },
-                        peak_memory_bytes: peak_mem,
-                        ram_gb_seconds: (peak_mem as f64 / 1_073_741_824.0) * wall,
+                        }),
+                        peak_memory_bytes: Metric::Measured(peak_mem),
+                        ram_gb_seconds: Metric::Measured(
+                            (peak_mem as f64 / 1_073_741_824.0) * wall,
+                        ),
                         memory_samples: 5,
-                        memory_breakdown: MemoryBreakdown {
-                            pss_bytes: Some(peak_mem),
-                            uss_bytes: Some(peak_mem),
-                            rss_anon_bytes: Some(peak_mem),
-                            phys_footprint_bytes: None,
-                            private_working_set_bytes: None,
+                        memory_sample: MemorySample {
+                            sum_pss_bytes: Metric::Measured(peak_mem),
+                            sum_uss_bytes: Metric::Measured(peak_mem),
+                            rss_anon_bytes: Metric::Measured(peak_mem),
+                            ..MemorySample::not_applicable()
                         },
                         processes_observed: 1,
                     },

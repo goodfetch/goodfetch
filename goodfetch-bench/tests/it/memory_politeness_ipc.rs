@@ -53,8 +53,13 @@ fn memory_resident_breakdown_runs_in_wall_mode() {
         "4",
     ]);
     let wall_metrics = wall.trials[0].wall.as_ref().expect("wall metrics");
-    assert!(wall_metrics.memory_peak_bytes > 0);
-    assert!(wall_metrics.ram_gb_seconds >= 0.0);
+    assert!(wall_metrics.memory_peak_bytes.copied_value().unwrap_or(0) > 0);
+    assert!(
+        wall_metrics
+            .ram_gb_seconds
+            .copied_value()
+            .is_some_and(|v| v >= 0.0)
+    );
 }
 
 #[rstest]
@@ -82,7 +87,10 @@ fn politeness_brick_runs_in_counted_mode(#[case] target: &str, #[case] expects_s
     let metrics = counted.trials[0].counted.as_ref().expect("counted");
     if expects_sqlite_opens {
         assert!(
-            metrics.counting_vfs.opens > 0,
+            metrics
+                .counting_vfs
+                .copied_value()
+                .is_some_and(|v| v.opens > 0),
             "{target} must open real SQLite Politeness file through CountingVfs"
         );
     }
@@ -133,8 +141,8 @@ fn ipc_runtime_brick_runs_in_counted_mode(#[case] target: &str) {
                 .as_ref()
                 .expect("counted")
                 .counting_vfs
-                .opens
-                > 0
+                .copied_value()
+                .is_some_and(|v| v.opens > 0)
         );
     }
 }

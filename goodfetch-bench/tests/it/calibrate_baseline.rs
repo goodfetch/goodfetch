@@ -35,7 +35,7 @@ use goodfetch_bench::stats::PairedStatsConfig;
 use goodfetch_bench::trial_schema::{InvalidationState, parse_ndjson};
 use goodfetch_bench::types::{
     CommandSpec, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, HostError,
-    HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile, NetworkShaperMode,
+    HostFailureStatus, HostProbe, MemorySample, Metric, NetworkLatencyProfile, NetworkShaperMode,
     OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
     ThermalState, TransparentHugePagesState, WorkloadRun,
 };
@@ -155,14 +155,14 @@ impl HostBackend for MockHostBackend {
             termination: RunTermination::Exited { code: Some(0) },
             usage: ProcessTreeUsage {
                 wall_seconds: wall,
-                cpu: CpuUsage {
+                cpu: Metric::Measured(CpuUsage {
                     user_seconds: wall * 0.8,
                     system_seconds: wall * 0.1,
-                },
-                peak_memory_bytes: 32 * 1024 * 1024,
-                ram_gb_seconds: 0.03 * wall,
+                }),
+                peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.03 * wall),
                 memory_samples: 2,
-                memory_breakdown: MemoryBreakdown::default(),
+                memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
             },
             surviving_children: 0,

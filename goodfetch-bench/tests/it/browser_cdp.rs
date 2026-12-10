@@ -62,7 +62,11 @@ fn browser_cdp_brick_runs_real_goodfetch_cdp_in_counted_mode(
         .expect("counted")
         .counted_work;
     assert!(
-        work.get("C1.encodes").copied().unwrap_or(0) > 0,
+        work.value()
+            .and_then(|m| m.get("C1.encodes"))
+            .copied()
+            .unwrap_or(0)
+            > 0,
         "{target} must drive real goodfetch-cdp::Connection producing C1.encodes: {work:?}"
     );
 

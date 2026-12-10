@@ -31,7 +31,7 @@ use goodfetch_bench::schema::MeasurementMode;
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
 };
-use goodfetch_bench::types::{CpuUsage, ExecutionClass, MemoryBreakdown, ProcessTreeUsage};
+use goodfetch_bench::types::{CpuUsage, ExecutionClass, MemorySample, Metric, ProcessTreeUsage};
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use serde_json::json;
 
@@ -576,14 +576,14 @@ fn synthetic_collie_trial_with_axes(
         timed_out: false,
         failed_reason: None,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage {
+            cpu: Metric::Measured(CpuUsage {
                 user_seconds: cpu_seconds,
                 system_seconds: 0.0,
-            },
-            peak_memory_bytes: 64 * 1024 * 1024,
-            ram_gb_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.05),
             memory_samples: 4,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds: wall_ms / 1_000.0,
         },

@@ -22,7 +22,7 @@ use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, serialize_ndjson,
 };
 use goodfetch_bench::types::{
-    CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemoryBreakdown,
+    CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemorySample, Metric,
     NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
     PageCacheMode, PgoDisclosure, ProcessTreeUsage, TransparentHugePagesState,
 };
@@ -279,14 +279,14 @@ fn make_trial(
         timed_out: false,
         failed_reason: None,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage {
+            cpu: Metric::Measured(CpuUsage {
                 user_seconds: window_ms / 1000.0 * 0.8,
                 system_seconds: window_ms / 1000.0 * 0.2,
-            },
-            peak_memory_bytes: 64 * 1024 * 1024,
-            ram_gb_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.05),
             memory_samples: 10,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds: window_ms / 1000.0,
         },

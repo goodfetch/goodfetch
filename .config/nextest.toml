@@ -222,6 +222,30 @@ filter = "binary_id(goodfetch-bench::it) & test(/^core::synthetic_cpu_bound/)"
 threads-required = "num-test-threads"
 priority = 100
 
+# `foxhound_heavy::package_consumer::` spawns two nested ~590-crate Cargo
+# builds (up to 48 `rustc` jobs), and `case_1_spider` spawns a 24-job
+# `cargo build --release` for Spider; running either beside the rest of a T3
+# wave at t=0 starves CPU/IO past the 300 s kill cap, so each runs alone.
+[[profile.default.overrides]]
+filter = "binary_id(goodfetch-foxhound::it) & test(/^foxhound_heavy::package_consumer::/)"
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = "binary_id(goodfetch-bench::it) & test(/^validate_core_competitors::core_competitor_passes_live_validate_against_proving_ground::case_1_spider$/)"
+threads-required = "num-test-threads"
+priority = 100
+
+# `goodfetch-conformance::it`'s `browser_host` conformance driver spawns 6
+# parallel threads with Chromium sessions; reserving 6 test threads inside
+# `browser-fleet` prevents t=0 browser/CPU stampedes without serializing the
+# other fast `browser_host::` tests or raising timeouts.
+[[profile.default.overrides]]
+filter = "binary_id(goodfetch-conformance::it) & test(=browser_host::a_session_driven_through_browser_host_passes_page_api_conformance_cases)"
+threads-required = 6
+test-group = "browser-fleet"
+priority = 90
+
 # `goodfetch-crawl`'s start-table and delivery state-machine model tests shard
 # their 256-case Pre-merge/T3 runs across 6 deterministic worker threads via
 # `run_state_machine_sharded` (up to 6x CPU/wall when `cases >= 16`), so each

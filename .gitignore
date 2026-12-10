@@ -7,7 +7,21 @@ node_modules/
 # (#1761); ci/ignored-sources.sh checks both.
 /target
 target/
-!**/src/**/target/
+# Anchor each Rust source-root negation instead of bare `!**/src/**/target/`:
+# Playwright's Minimatch partial-match downgrades `/target` from ignored to
+# ignored-but-recurse on an unanchored `**` negation, scanning live
+# `target/debug/deps/` while parallel builds write transient `rmeta*` files.
+!/crates/**/src/**/target/
+!/xtask/**/src/**/target/
+!/goodfetch-bench/**/src/**/target/
+!/kennel/**/src/**/target/
+!/proving-ground/**/src/**/target/
+!/conformance/**/src/**/target/
+!/fuzz/**/src/**/target/
+!/ci/**/src/**/target/
+!/vendor/**/src/**/target/
+!/rnd/**/src/**/target/
+!/.agents/**/src/**/target/
 # Output of a failing insta assertion, which `cargo insta review` reads
 *.snap.new
 *.pending-snap

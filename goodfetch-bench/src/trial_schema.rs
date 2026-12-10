@@ -225,7 +225,6 @@ pub struct Layer3TrialRecord {
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
     /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
-    #[serde(default)]
     pub network_profile: NetworkLatencyProfile,
     /// True wall-clock cell window duration in milliseconds for the block/arm
     /// (fixes legacy bug B: never replaced with summed task wall durations).

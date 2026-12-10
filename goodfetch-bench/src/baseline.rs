@@ -1081,7 +1081,7 @@ fn execute_live_baseline_0_layers(
             wall_worker_bin: None,
             valgrind_bin: None,
             valgrind_container_image: None,
-            build_profile: Some("release".to_owned()),
+            build_profile: Some("auto".to_owned()),
             reproduction_command: format!("just bench micro {family} --mode both"),
         };
         layer1_micro.push(run_micro_with_backend_locked(&micro_req, backend, true)?);
@@ -1135,7 +1135,7 @@ fn execute_live_baseline_0_layers(
         allow_invalidated_artifact: false,
         quiet_cores: Vec::new(),
         lock_path: req.lock_path.clone(),
-        build_profile: "release".to_owned(),
+        build_profile: "auto".to_owned(),
         reproduction_command: "just bench extraction".to_owned(),
         json_out: None,
     };
@@ -1161,7 +1161,7 @@ fn execute_live_baseline_0_layers(
         allow_invalidated_artifact: false,
         quiet_cores: Vec::new(),
         lock_path: req.lock_path.clone(),
-        build_profile: "release".to_owned(),
+        build_profile: "auto".to_owned(),
         reproduction_command: "just bench open-loop".to_owned(),
         json_out: None,
     };

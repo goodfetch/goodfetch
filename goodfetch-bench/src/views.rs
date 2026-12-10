@@ -202,7 +202,6 @@ pub struct CellThreePlusOneViews {
     /// Active worker concurrency.
     pub concurrency: u32,
     /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
-    #[serde(default)]
     pub network_profile: NetworkLatencyProfile,
     /// Arm identifier.
     pub arm: String,
@@ -309,16 +308,17 @@ pub fn merge_histograms(
     Ok(Some(QuantileSummary::from_histogram(&merged)))
 }
 
-type CellGroupKey = (
-    String,
-    String,
-    String,
-    CompileAxis,
-    GuaranteeAxis,
-    u32,
-    NetworkLatencyProfile,
-    String,
-);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CellGroupKey<'a> {
+    campaign: &'a str,
+    host_hard_hash: &'a str,
+    family: &'a str,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    concurrency: u32,
+    network_profile: NetworkLatencyProfile,
+    arm: &'a str,
+}
 
 /// Builds deterministic ADR 0025 3+1 views for every active `(campaign,
 /// host_hard_hash, family, compile_axis, guarantee_axis, concurrency,
@@ -338,54 +338,29 @@ pub fn build_views(
     let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
-    let mut groups: BTreeMap<CellGroupKey, Vec<&Layer3TrialRecord>> = BTreeMap::new();
+    let mut groups: BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for rec in active {
-        let key = (
-            rec.key.campaign.clone(),
-            rec.key.host_id.clone(),
-            rec.family.clone(),
-            rec.key.compile_axis,
-            rec.key.guarantee_axis,
-            rec.key.concurrency,
-            rec.network_profile,
-            rec.key.arm.clone(),
-        );
+        let key = CellGroupKey {
+            campaign: rec.key.campaign.as_str(),
+            host_hard_hash: rec.key.host_id.as_str(),
+            family: rec.family.as_str(),
+            compile_axis: rec.key.compile_axis,
+            guarantee_axis: rec.key.guarantee_axis,
+            concurrency: rec.key.concurrency,
+            network_profile: rec.network_profile,
+            arm: rec.key.arm.as_str(),
+        };
         groups.entry(key).or_default().push(rec);
     }
 
     let mut views = Vec::with_capacity(groups.len());
-    for (
-        (
-            campaign,
-            host_hard_hash,
-            family,
-            compile_axis,
-            guarantee_axis,
-            concurrency,
-            network_profile,
-            arm,
-        ),
-        cell_records,
-    ) in groups
-    {
-        views.push(aggregate_cell_view(
-            campaign,
-            host_hard_hash,
-            family,
-            compile_axis,
-            guarantee_axis,
-            concurrency,
-            network_profile,
-            arm,
-            &cell_records,
-            rate_card,
-        )?);
+    for (key, cell_records) in groups {
+        views.push(aggregate_cell_view(key, &cell_records, rate_card)?);
     }
     Ok(views)
 }
 
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "cell aggregation computes all four ADR 0025 views in one pass over canonically grouped blocks"
 )]
@@ -394,20 +369,13 @@ pub fn build_views(
     reason = "verified result counts and block counts fit well within f64 exact integer precision"
 )]
 fn aggregate_cell_view(
-    campaign: String,
-    host_hard_hash: String,
-    family: String,
-    compile_axis: CompileAxis,
-    guarantee_axis: GuaranteeAxis,
-    concurrency: u32,
-    network_profile: NetworkLatencyProfile,
-    arm: String,
+    key: CellGroupKey<'_>,
     cell_records: &[&Layer3TrialRecord],
     rate_card: &ComputeRateCard,
 ) -> Result<CellThreePlusOneViews, MicroError> {
     let product = cell_records
         .first()
-        .map_or_else(|| arm.clone(), |r| r.product.clone());
+        .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
 
     let mut by_block: BTreeMap<u32, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for &rec in cell_records {
@@ -549,15 +517,15 @@ fn aggregate_cell_view(
     };
 
     Ok(CellThreePlusOneViews {
-        campaign,
-        host_hard_hash,
-        family,
+        campaign: key.campaign.to_owned(),
+        host_hard_hash: key.host_hard_hash.to_owned(),
+        family: key.family.to_owned(),
         product,
-        compile_axis,
-        guarantee_axis,
-        concurrency,
-        network_profile,
-        arm,
+        compile_axis: key.compile_axis,
+        guarantee_axis: key.guarantee_axis,
+        concurrency: key.concurrency,
+        network_profile: key.network_profile,
+        arm: key.arm.to_owned(),
         blocks_total,
         blocks_completed,
         completion_rate,

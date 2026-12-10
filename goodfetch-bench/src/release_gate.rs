@@ -87,9 +87,7 @@ pub struct BlockingReason {
     pub message: String,
 }
 
-/// Measured root cause (empty unless supplied by real profiling/counted-work
-/// diagnostics; never populated with statistical decision prose from
-/// `StandingComparison::reason`).
+/// Behind-competitor row surfaced for owner acceptance without blocking release (ADR 0025).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BehindCompetitorRow {
     /// Goodfetch Product name.
@@ -103,7 +101,6 @@ pub struct BehindCompetitorRow {
     /// Measured gap description.
     pub gap: String,
     /// Measured root cause (empty unless supplied by real diagnostics; never copies statistical prose).
-    #[serde(default)]
     pub measured_cause: String,
     /// Optional statistical decision summary from paired-block Standings, kept strictly
     /// separate from [`Self::measured_cause`].
@@ -720,10 +717,62 @@ fn prev_cell_match_key<'a>(rec: &'a Layer3TrialRecord, base_arm: &'a str) -> Pre
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PreviousCellKey {
+    campaign: String,
+    host_hard_hash: String,
+    base_arm: String,
+    family: String,
+    lifecycle: crate::competitor::LifecycleKind,
+    workload_digest: String,
+    compile_axis: crate::competitor::CompileAxis,
+    guarantee_axis: crate::competitor::GuaranteeAxis,
+    concurrency: u32,
+}
+
+impl PreviousCellKey {
+    fn from_match_key(mk: PrevCellMatchKey<'_>, campaign: &str, host_hard_hash: &str) -> Self {
+        Self {
+            campaign: campaign.to_owned(),
+            host_hard_hash: host_hard_hash.to_owned(),
+            base_arm: mk.base_arm.to_owned(),
+            family: mk.family.to_owned(),
+            lifecycle: mk.lifecycle,
+            workload_digest: mk.workload_digest.to_owned(),
+            compile_axis: mk.compile_axis,
+            guarantee_axis: mk.guarantee_axis,
+            concurrency: mk.concurrency,
+        }
+    }
+
+    fn from_standing(st: &StandingComparison) -> Self {
+        Self {
+            campaign: st.campaign.clone(),
+            host_hard_hash: st.host_hard_hash.clone(),
+            base_arm: st.candidate_arm.clone(),
+            family: st.family.clone(),
+            lifecycle: st.lifecycle,
+            workload_digest: st.workload_digest.clone(),
+            compile_axis: st.compile_axis,
+            guarantee_axis: st.guarantee_axis,
+            concurrency: st.concurrency,
+        }
+    }
+}
+
+fn is_required_product_family(input: &ReleaseGateInput, product: &str, family: &str) -> bool {
+    input.required_products.iter().any(|p| p == product)
+        && input
+            .required_families
+            .get(product)
+            .is_some_and(|families| families.iter().any(|f| f == family))
+}
+
 struct PreparedPreviousTrials {
     combined: Vec<Layer3TrialRecord>,
     has_previous: bool,
-    expected_blocks_by_product_family: BTreeMap<(String, String), usize>,
+    expected_blocks_by_cell: BTreeMap<PreviousCellKey, usize>,
+    flagged_pair_cells: BTreeSet<PreviousCellKey>,
 }
 
 #[expect(
@@ -934,42 +983,50 @@ fn prepare_previous_trials(
         }
     }
 
-    let mut expected_blocks_by_product_family: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut expected_blocks_by_cell: BTreeMap<PreviousCellKey, usize> = BTreeMap::new();
+    for (&mk, camp_hosts) in &cand_cells {
+        if !is_required_product_family(input, mk.base_arm, mk.family) {
+            continue;
+        }
+        for (&(camp, host), cand_blocks) in camp_hosts {
+            expected_blocks_by_cell.insert(
+                PreviousCellKey::from_match_key(mk, camp, host),
+                cand_blocks.len(),
+            );
+        }
+    }
+
+    let mut flagged_pair_cells: BTreeSet<PreviousCellKey> = BTreeSet::new();
     for ((mk, camp, host), prev_blocks) in &matched_prev_blocks {
         if let Some(cand_blocks) = cand_cells
             .get(mk)
             .and_then(|m| m.get(&(camp.as_str(), host.as_str())))
+            && cand_blocks != prev_blocks
         {
-            let entry = expected_blocks_by_product_family
-                .entry((mk.base_arm.to_owned(), mk.family.to_owned()))
-                .or_insert(0);
-            *entry = (*entry).max(cand_blocks.len());
-            if cand_blocks != prev_blocks {
-                let missing_in_prev: Vec<u32> =
-                    cand_blocks.difference(prev_blocks).copied().collect();
-                let extra_in_prev: Vec<u32> =
-                    prev_blocks.difference(cand_blocks).copied().collect();
-                push_unique(
-                    mk.base_arm,
-                    mk.family,
-                    "missing_previous_pair",
-                    format!(
-                        "@previous block pairing incomplete for `{}:{}` (missing in @previous: {missing_in_prev:?}, unmatched in @previous: {extra_in_prev:?})",
-                        mk.base_arm, mk.family
-                    ),
-                    false,
-                    blocking,
-                    saw_insufficient,
-                    saw_hard_failure,
-                );
-            }
+            flagged_pair_cells.insert(PreviousCellKey::from_match_key(*mk, camp, host));
+            let missing_in_prev: Vec<u32> = cand_blocks.difference(prev_blocks).copied().collect();
+            let extra_in_prev: Vec<u32> = prev_blocks.difference(cand_blocks).copied().collect();
+            push_unique(
+                mk.base_arm,
+                mk.family,
+                "missing_previous_pair",
+                format!(
+                    "@previous block pairing incomplete for `{}:{}` (missing in @previous: {missing_in_prev:?}, unmatched in @previous: {extra_in_prev:?})",
+                    mk.base_arm, mk.family
+                ),
+                false,
+                blocking,
+                saw_insufficient,
+                saw_hard_failure,
+            );
         }
     }
 
     PreparedPreviousTrials {
         combined,
         has_previous,
-        expected_blocks_by_product_family,
+        expected_blocks_by_cell,
+        flagged_pair_cells,
     }
 }
 
@@ -992,12 +1049,14 @@ fn evaluate_standings_and_regressions(
     .with_rate_card(input.rate_card.clone());
     let all_standings = compare_campaign_arms(&prepared.combined, &candidate_arms, &cfg);
 
-    let mut paired_previous_blocks: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut paired_previous_blocks: BTreeMap<PreviousCellKey, usize> = BTreeMap::new();
     for st in &all_standings {
-        if st.rival_arm.ends_with("@previous") {
-            let entry = paired_previous_blocks
-                .entry((st.candidate_arm.as_str(), st.family.as_str()))
-                .or_insert(0);
+        if let Some(prev_base) = st.rival_arm.strip_suffix("@previous") {
+            if prev_base != st.candidate_arm {
+                continue;
+            }
+            let cell_key = PreviousCellKey::from_standing(st);
+            let entry = paired_previous_blocks.entry(cell_key).or_insert(0);
             *entry = (*entry).max(st.blocks_total);
 
             if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
@@ -1059,7 +1118,8 @@ fn evaluate_standings_and_regressions(
     if prepared.has_previous && mode == ReleaseGateMode::Release {
         check_required_previous_coverage(
             input,
-            &prepared.expected_blocks_by_product_family,
+            &prepared.expected_blocks_by_cell,
+            &prepared.flagged_pair_cells,
             &paired_previous_blocks,
             blocking,
             saw_insufficient,
@@ -1071,46 +1131,81 @@ fn evaluate_standings_and_regressions(
 
 fn check_required_previous_coverage(
     input: &ReleaseGateInput,
-    expected_blocks_by_product_family: &BTreeMap<(String, String), usize>,
-    paired_previous_blocks: &BTreeMap<(&str, &str), usize>,
+    expected_blocks_by_cell: &BTreeMap<PreviousCellKey, usize>,
+    flagged_pair_cells: &BTreeSet<PreviousCellKey>,
+    paired_previous_blocks: &BTreeMap<PreviousCellKey, usize>,
     blocking: &mut Vec<BlockingReason>,
     saw_insufficient: &mut bool,
 ) {
+    fn has_host_or_campaign_error(
+        blocking: &[BlockingReason],
+        product: &str,
+        family: &str,
+    ) -> bool {
+        blocking.iter().any(|b| {
+            b.product == product
+                && b.family_or_capability == family
+                && matches!(
+                    b.kind.as_str(),
+                    "mismatched_previous_host_identity" | "ambiguous_previous_campaign"
+                )
+        })
+    }
+
+    let mut covered_product_families: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (cell_key, &expected) in expected_blocks_by_cell {
+        covered_product_families.insert((cell_key.base_arm.as_str(), cell_key.family.as_str()));
+        if flagged_pair_cells.contains(cell_key)
+            || has_host_or_campaign_error(blocking, &cell_key.base_arm, &cell_key.family)
+        {
+            continue;
+        }
+        let paired = paired_previous_blocks.get(cell_key).copied().unwrap_or(0);
+        if paired < expected {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: cell_key.base_arm.clone(),
+                family_or_capability: cell_key.family.clone(),
+                kind: "missing_previous_pair".to_owned(),
+                message: format!(
+                    "required product/family `{}:{}` cell (campaign={}, compile={}, guarantee={}, lifecycle={}, concurrency={}) has {paired} paired @previous block(s) (expected {expected})",
+                    cell_key.base_arm,
+                    cell_key.family,
+                    cell_key.campaign,
+                    cell_key.compile_axis.label(),
+                    cell_key.guarantee_axis.label(),
+                    cell_key.lifecycle.label(),
+                    cell_key.concurrency,
+                ),
+            });
+        }
+    }
+
     for req_product in &input.required_products {
         if let Some(req_families) = input.required_families.get(req_product) {
             for fam in req_families {
+                if covered_product_families.contains(&(req_product.as_str(), fam.as_str()))
+                    || has_host_or_campaign_error(blocking, req_product, fam)
+                {
+                    continue;
+                }
                 let already_flagged = blocking.iter().any(|b| {
                     b.product == *req_product
                         && b.family_or_capability == *fam
-                        && matches!(
-                            b.kind.as_str(),
-                            "mismatched_previous_host_identity"
-                                | "missing_previous_pair"
-                                | "ambiguous_previous_campaign"
-                        )
+                        && b.kind == "missing_previous_pair"
                 });
                 if already_flagged {
                     continue;
                 }
-                let paired = paired_previous_blocks
-                    .get(&(req_product.as_str(), fam.as_str()))
-                    .copied()
-                    .unwrap_or(0);
-                let expected = expected_blocks_by_product_family
-                    .get(&(req_product.clone(), fam.clone()))
-                    .copied()
-                    .unwrap_or(1);
-                if paired < expected {
-                    *saw_insufficient = true;
-                    blocking.push(BlockingReason {
-                        product: req_product.clone(),
-                        family_or_capability: fam.clone(),
-                        kind: "missing_previous_pair".to_owned(),
-                        message: format!(
-                            "required product/family `{req_product}:{fam}` has {paired} paired @previous block(s) (expected {expected})"
-                        ),
-                    });
-                }
+                *saw_insufficient = true;
+                blocking.push(BlockingReason {
+                    product: req_product.clone(),
+                    family_or_capability: fam.clone(),
+                    kind: "missing_previous_pair".to_owned(),
+                    message: format!(
+                        "required product/family `{req_product}:{fam}` has 0 paired @previous block(s) (expected at least 1)"
+                    ),
+                });
             }
         }
     }
@@ -1121,6 +1216,12 @@ struct CalendarDate {
     year: i32,
     month: u8,
     day: u8,
+}
+
+impl std::fmt::Display for CalendarDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
 }
 
 impl CalendarDate {
@@ -1246,6 +1347,13 @@ fn check_regression_waiver(
             last_rejection = Some(format!(
                 "waiver `expires_on` ({}) precedes `approved_on` ({})",
                 waiver.expires_on, waiver.approved_on
+            ));
+            continue;
+        }
+        if evaluated_on < approved_on {
+            last_rejection = Some(format!(
+                "waiver is not yet active: `approved_on` ({}) is after evaluation date ({evaluated_on})",
+                waiver.approved_on
             ));
             continue;
         }

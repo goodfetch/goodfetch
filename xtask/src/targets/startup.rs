@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::catalog::Product;
 
 use crate::output;
-use crate::rss::platform::{QuietHostOptions, acquire_quiet_host};
+use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::rss::scenario::{as_shipped, hello_line};
 use crate::test_tools::{Tool, ToolManifest};
 

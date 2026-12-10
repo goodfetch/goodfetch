@@ -140,7 +140,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             } else {
                 arguments.scenarios
             };
-            let quiet_host = platform::QuietHostOptions {
+            let quiet_host = crate::quiet_host::QuietHostOptions {
                 allow_dev_slot: arguments.allow_dev_slot,
                 lock_path: arguments
                     .lock_path

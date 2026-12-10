@@ -18,13 +18,14 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::catalog::Product;
 
 use crate::output;
+use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
 use super::crawl::{self, Site};
 use super::page_cache::{self, PageCache};
 use super::peak::{self, Resident};
 use super::peaks::{self, Peak};
-use super::platform::{Platform, QuietHostOptions, acquire_quiet_host};
+use super::platform::Platform;
 use super::scenario::Scenario;
 
 /// Runs each scenario `runs` times on each executable it runs on, each run

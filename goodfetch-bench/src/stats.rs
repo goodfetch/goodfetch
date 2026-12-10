@@ -691,6 +691,12 @@ pub fn compare_campaign_arms(
                 if rival == cand {
                     continue;
                 }
+                if rival
+                    .strip_suffix("@previous")
+                    .is_some_and(|base| base != cand)
+                {
+                    continue;
+                }
                 let pair_key = (cell_idx, cand.to_owned(), rival.to_owned());
                 if seen_pairs.insert(pair_key.clone()) {
                     planned_pairs.push(pair_key);

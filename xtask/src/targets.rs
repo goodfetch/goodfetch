@@ -77,7 +77,7 @@ pub(crate) struct ReportArguments {
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     match command {
         Command::Startup(arguments) => {
-            let quiet_host = crate::rss::platform::QuietHostOptions {
+            let quiet_host = crate::quiet_host::QuietHostOptions {
                 allow_dev_slot: arguments.allow_dev_slot,
                 lock_path: arguments
                     .lock_path

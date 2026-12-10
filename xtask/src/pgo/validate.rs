@@ -16,7 +16,7 @@ use clap::Args;
 use super::training::{self, Executables, Workload};
 use crate::environment::Environment;
 use crate::output;
-use crate::rss::platform::{QuietHostOptions, acquire_quiet_host};
+use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
 /// Default maximum permitted paired regression on any held-out workload before

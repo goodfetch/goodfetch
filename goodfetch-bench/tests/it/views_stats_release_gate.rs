@@ -16,8 +16,8 @@ use goodfetch_bench::release_gate::{
     evaluate_release_gate_input, evaluate_release_gate_path,
 };
 use goodfetch_bench::stats::{
-    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
-    exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
+    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
+    compare_paired_blocks, exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -1097,5 +1097,243 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
     assert_eq!(
         row.statistical_reason.as_deref(),
         Some(standing.reason.as_str())
+    );
+}
+
+#[test]
+fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms() {
+    let mut trials = Vec::new();
+    for block in 0..8_u32 {
+        // Both required products share the same (campaign, family, host, lifecycle, workload, axes, concurrency) cell.
+        // Neither regresses vs its own @previous, but foxhound is 5x faster than collie.
+        trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        trials.push(make_trial(
+            "browser",
+            "collie",
+            "collie@previous",
+            1,
+            block,
+            "t1",
+            500.0,
+            500.0,
+            10,
+        ));
+        trials.push(make_trial(
+            "browser", "foxhound", "foxhound", 1, block, "t1", 100.0, 100.0, 10,
+        ));
+        trials.push(make_trial(
+            "browser",
+            "foxhound",
+            "foxhound@previous",
+            1,
+            block,
+            "t1",
+            100.0,
+            100.0,
+            10,
+        ));
+    }
+
+    let cfg = PairedStatsConfig::confirmatory("collie");
+    let standings = compare_campaign_arms(&trials, &["collie", "foxhound"], &cfg);
+    assert!(
+        standings.iter().all(|st| {
+            st.rival_arm
+                .strip_suffix("@previous")
+                .is_none_or(|base| base == st.candidate_arm)
+        }),
+        "compare_campaign_arms must never cross-pair a candidate with a foreign @previous arm: {standings:?}"
+    );
+    // Expected pairs: collie vs collie@previous, collie vs foxhound, foxhound vs foxhound@previous, foxhound vs collie.
+    assert_eq!(
+        standings.len(),
+        4,
+        "foreign @previous arms must not inflate Holm-Bonferroni family size m"
+    );
+
+    let input = ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["browser".to_owned()]),
+        ]),
+        candidate_trials: trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:browser".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: Some("2026-12-10".to_owned()),
+    };
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "shared cell with non-regressing products must not trigger false foreign @previous regression, got {:?}",
+        decision.blocking_reasons
+    );
+    assert!(
+        decision
+            .behind_competitors
+            .iter()
+            .all(|row| !row.competitor.ends_with("@previous")),
+        "foreign @previous arm must never leak into behind_competitors: {:?}",
+        decision.behind_competitors
+    );
+}
+
+#[test]
+fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without_flagging_competitors()
+ {
+    let mut cand_trials = Vec::new();
+    let mut prev_trials = Vec::new();
+    for block in 0..8_u32 {
+        // Required collie:browser cell (fully paired).
+        let mut c_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.2.0".clone_into(&mut c_collie.key.campaign);
+        let mut p_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.1.0".clone_into(&mut p_collie.key.campaign);
+        cand_trials.push(c_collie);
+        prev_trials.push(p_collie);
+
+        // Required foxhound:raw Cell A (concurrency=1, CompileAxis::Base) — fully paired.
+        let mut c_fox_a = make_trial(
+            "raw", "foxhound", "foxhound", 1, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.2.0".clone_into(&mut c_fox_a.key.campaign);
+        let mut p_fox_a = make_trial(
+            "raw", "foxhound", "foxhound", 1, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.1.0".clone_into(&mut p_fox_a.key.campaign);
+        cand_trials.push(c_fox_a);
+        prev_trials.push(p_fox_a);
+
+        // Required foxhound:raw Cell B (concurrency=4, CompileAxis::Peak) — MISSING @previous!
+        let mut c_fox_b = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.2.0".clone_into(&mut c_fox_b.key.campaign);
+        c_fox_b.key.compile_axis = CompileAxis::Peak;
+        cand_trials.push(c_fox_b);
+
+        // Competitor arm in `raw` with NO @previous — must NEVER be flagged.
+        let mut c_spider = make_trial("raw", "spider", "spider", 1, block, "t1", 500.0, 500.0, 100);
+        "rc-0.2.0".clone_into(&mut c_spider.key.campaign);
+        cand_trials.push(c_spider);
+    }
+
+    let mut input = ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: cand_trials,
+        candidate_trials_path: None,
+        previous_release_trials: prev_trials,
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: Some("2026-12-10".to_owned()),
+    };
+
+    let missing_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_ne!(
+        missing_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "uncovered second cell for required foxhound:raw must fail closed"
+    );
+    assert!(
+        missing_res.blocking_reasons.iter().any(|r| {
+            r.kind == "missing_previous_pair"
+                && r.product == "foxhound"
+                && r.family_or_capability == "raw"
+        }),
+        "expected missing_previous_pair for foxhound:raw Cell B, got {:?}",
+        missing_res.blocking_reasons
+    );
+    assert!(
+        missing_res
+            .blocking_reasons
+            .iter()
+            .all(|r| r.product != "spider"),
+        "competitor arms without @previous must never be flagged: {:?}",
+        missing_res.blocking_reasons
+    );
+
+    // Once Cell B's @previous blocks are supplied (competitor spider still has none), gate passes.
+    for block in 0..8_u32 {
+        let mut p_fox_b = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.1.0".clone_into(&mut p_fox_b.key.campaign);
+        p_fox_b.key.compile_axis = CompileAxis::Peak;
+        input.previous_release_trials.push(p_fox_b);
+    }
+    let covered_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        covered_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "covering all required candidate cells (without competitor @previous) must pass, got {:?}",
+        covered_res.blocking_reasons
+    );
+}
+
+#[test]
+fn release_gate_rejects_future_dated_regression_waiver_before_approval_date() {
+    let mut input = cross_campaign_regression_gate_input();
+    input.evaluated_on = Some("2026-12-10".to_owned());
+    input.regression_waivers = vec![RegressionWaiver {
+        product: "foxhound".to_owned(),
+        family: "raw".to_owned(),
+        approved_by: "owner".to_owned(),
+        approved_on: "2026-12-15".to_owned(),
+        expires_on: "2027-01-30".to_owned(),
+        reason: "future-dated waiver not yet effective".to_owned(),
+    }];
+
+    let early_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        early_res.decision,
+        ReleaseGateDecisionKind::Failed,
+        "future-dated waiver before approved_on must fail closed, got {:?}",
+        early_res.blocking_reasons
+    );
+    assert!(
+        early_res.blocking_reasons.iter().any(|r| {
+            r.kind == "performance_regression"
+                && r.product == "foxhound"
+                && r.message.contains("2026-12-15")
+        }),
+        "expected future-dated waiver rejection citing approved_on date, got {:?}",
+        early_res.blocking_reasons
+    );
+
+    // On the approval date itself, the waiver becomes active and passes.
+    input.evaluated_on = Some("2026-12-15".to_owned());
+    let active_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        active_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "waiver must be active on its approved_on date, got {:?}",
+        active_res.blocking_reasons
     );
 }

@@ -754,11 +754,12 @@ mod native {
                         total_anon = total_anon.saturating_add(anon);
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    acc.smaps_denied = true;
-                    denied_in_sample += 1;
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        acc.smaps_denied = true;
+                        denied_in_sample += 1;
+                    }
                 }
-                Err(_) => {}
             }
         }
         if saw_any {

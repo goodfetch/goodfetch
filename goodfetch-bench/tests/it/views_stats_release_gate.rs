@@ -18,7 +18,7 @@ use goodfetch_bench::stats::{
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
-    apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+    RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use goodfetch_bench::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 use goodfetch_bench::views::{
@@ -50,6 +50,7 @@ fn make_trial(
             commit: "deadbeef".to_owned(),
             run_id: "run-1".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
+            workload_digest: format!("workload-{family}-c{concurrency}"),
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency,
@@ -89,6 +90,7 @@ fn make_trial(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
@@ -358,17 +360,36 @@ fn non_destructive_interleaved_redo_and_invalidation_propagation() {
         "raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100,
     )];
     assert!(
-        apply_interleaved_redo(&orig, &bad_redo, "2026-11-30T16:00:00Z", 99).is_err(),
+        apply_interleaved_redo(
+            &orig,
+            &bad_redo,
+            "2026-11-30T16:00:00Z",
+            99,
+            Some(RedoInvalidationReason::HostInvalidated),
+        )
+        .is_err(),
         "single-arm redo must fail closed"
     );
 
-    // Valid interleaved --redo of block 0 archives originals and clears invalidation cleanly.
+    // Missing typed invalidation reason MUST be rejected.
     let good_redo = vec![
         make_trial("raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100),
         make_trial("raw", "spider", "spider", 4, 0, "t1", 1000.0, 1000.0, 100),
     ];
-    let merged =
-        apply_interleaved_redo(&orig, &good_redo, "2026-11-30T16:00:00Z", 99).expect("redo");
+    assert!(
+        apply_interleaved_redo(&orig, &good_redo, "2026-11-30T16:00:00Z", 99, None).is_err(),
+        "--redo without typed reason must fail closed"
+    );
+
+    // Valid interleaved --redo of block 0 archives originals, persists typed reason, and clears invalidation cleanly.
+    let merged = apply_interleaved_redo(
+        &orig,
+        &good_redo,
+        "2026-11-30T16:00:00Z",
+        99,
+        Some(RedoInvalidationReason::HostInvalidated),
+    )
+    .expect("redo");
     assert_eq!(
         merged.len(),
         orig.len() + 2,
@@ -376,6 +397,12 @@ fn non_destructive_interleaved_redo_and_invalidation_propagation() {
     );
     assert_eq!(merged.iter().filter(|r| r.archived).count(), 2);
     assert_eq!(merged.iter().filter(|r| r.redo_generation == 1).count(), 2);
+    assert!(
+        merged
+            .iter()
+            .filter(|r| r.redo_generation == 1)
+            .all(|r| r.redo_reason == Some(RedoInvalidationReason::HostInvalidated))
+    );
 
     let clean_views = build_views(&merged, &ComputeRateCard::default_public()).expect("views");
     assert!(clean_views.iter().all(|v| v.invalidation.is_valid()));
@@ -457,30 +484,58 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
 
 #[test]
 fn five_block_strongly_separated_cell_ranks_ahead_under_block_bootstrap() {
-    let mut trials = Vec::new();
+    // Under exact paired-block sign-flip inference (#4444), B=5 has minimum two-sided
+    // p-value 2/2^5 = 0.0625 >= 0.05 (below the confirmatory floor ceil(log2(2*1/0.05)) = 6),
+    // so both confirmatory and dev-isolated B=5 clamp to Inconclusive, while B=6 ranks Ahead.
+    let mut b5_trials = Vec::new();
     for block in 0..5_u32 {
-        trials.push(make_trial(
+        b5_trials.push(make_trial(
             "raw", "foxhound", "foxhound", 4, block, "t1", 200.0, 200.0, 100,
         ));
-        trials.push(make_trial(
+        b5_trials.push(make_trial(
             "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
         ));
     }
-    let standings = compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
-    assert_eq!(standings.len(), 1);
-    assert_eq!(standings[0].blocks_total, 5);
-    assert_eq!(
-        standings[0].verdict,
-        StandingVerdict::Ahead,
-        "strongly separated B=5 cell must rank Ahead (not blocked by Wilcoxon 2/2^5=0.0625): {:?}",
-        standings[0]
+    let b5_conf = compare_paired_blocks(&b5_trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(b5_conf.len(), 1);
+    assert_eq!(b5_conf[0].blocks_total, 5);
+    assert_eq!(b5_conf[0].confirmatory_block_floor, 6);
+    assert_eq!(b5_conf[0].verdict, StandingVerdict::Inconclusive);
+    assert!(!b5_conf[0].publishable);
+    assert!(
+        (b5_conf[0].raw_p_value.expect("raw_p") - 0.0625).abs() < 1e-12,
+        "exact B=5 all-same-sign sign-flip p-value must equal 2/32 = 0.0625"
     );
-    assert!(standings[0].wilcoxon_p_value.is_some());
 
-    // Exploratory BH mode produces bounded adjusted p-values and ranks the same separation.
+    let b5_dev = compare_paired_blocks(
+        &b5_trials,
+        &PairedStatsConfig::exploratory_dev_isolated("foxhound"),
+    );
+    assert_eq!(b5_dev[0].verdict, StandingVerdict::Inconclusive);
+    assert!(b5_dev[0].exploratory);
+    assert!(!b5_dev[0].publishable);
+
+    // Adding the 6th paired block satisfies the confirmatory floor (ceil(log2(40)) = 6):
+    // exact sign-flip p = 2/64 = 0.03125 < 0.05 and 95% inversion CI > ROPE -> Ahead.
+    let mut b6_trials = b5_trials;
+    b6_trials.push(make_trial(
+        "raw", "foxhound", "foxhound", 4, 5, "t1", 200.0, 200.0, 100,
+    ));
+    b6_trials.push(make_trial(
+        "raw", "spider", "spider", 4, 5, "t1", 1000.0, 1000.0, 100,
+    ));
+    let b6_standings =
+        compare_paired_blocks(&b6_trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(b6_standings.len(), 1);
+    assert_eq!(b6_standings[0].blocks_total, 6);
+    assert_eq!(b6_standings[0].verdict, StandingVerdict::Ahead);
+    assert!(b6_standings[0].publishable);
+    assert!(b6_standings[0].wilcoxon_p_value.is_some());
+
+    // Exploratory BH mode produces bounded adjusted p-values and ranks the same B=6 separation.
     let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
     bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
-    let bh = compare_paired_blocks(&trials, &bh_cfg);
+    let bh = compare_paired_blocks(&b6_trials, &bh_cfg);
     assert_eq!(bh.len(), 1);
     assert!(bh[0].adjusted_p_value.is_some_and(|p| p < 0.05));
     assert_eq!(bh[0].verdict, StandingVerdict::Ahead);

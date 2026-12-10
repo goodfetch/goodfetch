@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::load_builtin_calibration;
 use crate::stats::{
     MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
-    compare_paired_blocks,
+    compare_campaign_arms,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -624,45 +624,44 @@ fn evaluate_standings_and_regressions(
         combined.push(tagged);
     }
 
-    let mut all_standings = Vec::new();
-    for product in &input.required_products {
-        let cfg = PairedStatsConfig::confirmatory(product.clone())
-            .with_rope_delta(input.rope_delta)
-            .with_rate_card(input.rate_card.clone());
-        let standings = compare_paired_blocks(&combined, &cfg);
-        for st in &standings {
-            if st.rival_arm.ends_with("@previous") {
-                if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
-                    *saw_hard_failure = true;
-                    blocking.push(BlockingReason {
-                        product: product.clone(),
-                        family_or_capability: st.family.clone(),
-                        kind: "performance_regression".to_owned(),
-                        message: format!(
-                            "regressed vs previous release on `{}`: {}",
-                            st.primary_metric.label(),
-                            st.reason
-                        ),
-                    });
-                }
-            } else if st.verdict == StandingVerdict::Behind {
-                // ADR 0025: behind-competitor rows are surfaced for owner acceptance, never block release alone.
-                let gap = st.effect_ratio_geomean.map_or_else(
-                    || "behind".to_owned(),
-                    |r| format!("{r:.3}x vs {}", st.rival_arm),
-                );
-                behind_competitors.push(BehindCompetitorRow {
-                    product: product.clone(),
-                    family: st.family.clone(),
-                    competitor: st.rival_arm.clone(),
-                    metric: st.primary_metric.label().to_owned(),
-                    gap,
-                    measured_cause: st.reason.clone(),
-                    next_cut: "pending owner review".to_owned(),
+    let candidate_arms: Vec<&str> = input.required_products.iter().map(String::as_str).collect();
+    let cfg = PairedStatsConfig::confirmatory(
+        input.required_products.first().cloned().unwrap_or_default(),
+    )
+    .with_rope_delta(input.rope_delta)
+    .with_rate_card(input.rate_card.clone());
+    let all_standings = compare_campaign_arms(&combined, &candidate_arms, &cfg);
+    for st in &all_standings {
+        if st.rival_arm.ends_with("@previous") {
+            if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
+                *saw_hard_failure = true;
+                blocking.push(BlockingReason {
+                    product: st.candidate_arm.clone(),
+                    family_or_capability: st.family.clone(),
+                    kind: "performance_regression".to_owned(),
+                    message: format!(
+                        "regressed vs previous release on `{}`: {}",
+                        st.primary_metric.label(),
+                        st.reason
+                    ),
                 });
             }
+        } else if st.verdict == StandingVerdict::Behind {
+            // ADR 0025: behind-competitor rows are surfaced for owner acceptance, never block release alone.
+            let gap = st.effect_ratio_geomean.map_or_else(
+                || "behind".to_owned(),
+                |r| format!("{r:.3}x vs {}", st.rival_arm),
+            );
+            behind_competitors.push(BehindCompetitorRow {
+                product: st.candidate_arm.clone(),
+                family: st.family.clone(),
+                competitor: st.rival_arm.clone(),
+                metric: st.primary_metric.label().to_owned(),
+                gap,
+                measured_cause: st.reason.clone(),
+                next_cut: "pending owner review".to_owned(),
+            });
         }
-        all_standings.extend(standings);
     }
     all_standings
 }

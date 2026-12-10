@@ -2,6 +2,10 @@
 //! `Default | Matched`), 2-point marginal Callgrind (`I(N2) - I(N1)`), and
 //! unified report output (spec #4144, ticket #4174).
 //!
+//! Size: one concern — the Layer 3 competitive campaign orchestrator
+//! (interleaved block execution, `--redo` ledger merge, trial record
+//! construction, and unified report assembly) kept together in one module.
+//!
 //! Executes interleaved paired blocks inside Spec 1's [`HostBackend`] (zero
 //! trial retries, per-attempt Proving ground reset, non-destructive interleaved
 //! `--redo`), emits raw NDJSON trials + ADR 0025 3+1 views + paired-block
@@ -21,6 +25,7 @@ use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use goodfetch_test_support::ReceivedRequests;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor, run_cold_trial,
@@ -38,10 +43,10 @@ use crate::session::{
     HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
     write_pretty_json,
 };
-use crate::stats::{PairedStatsConfig, StandingComparison, compare_paired_blocks};
+use crate::stats::{PairedStatsConfig, StandingComparison, compare_campaign_arms};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
-    apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+    RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use crate::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode, RunTermination};
 use crate::validate::{build_smoke_spec, matches_scenario_host};
@@ -190,6 +195,8 @@ pub struct CompareRequest {
     pub trial_timeout: Duration,
     /// Optional existing NDJSON ledger for non-destructive interleaved `--redo`.
     pub redo_ledger: Option<PathBuf>,
+    /// Mandatory typed invalidation reason whenever `redo_ledger` is supplied.
+    pub redo_reason: Option<RedoInvalidationReason>,
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
     /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
     pub collie_ablation: Option<PathBuf>,
@@ -288,6 +295,17 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     backend: &dyn HostBackend,
     lock_already_held: bool,
 ) -> Result<CompetitiveReport, MicroError> {
+    if req.redo_ledger.is_some() && req.redo_reason.is_none() {
+        return Err(MicroError::InvalidArgument(
+            "--redo requires a typed --redo-reason (`host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`)".to_owned(),
+        ));
+    }
+    if req.redo_ledger.is_none() && req.redo_reason.is_some() {
+        return Err(MicroError::InvalidArgument(
+            "--redo-reason may only be supplied together with --redo <ledger>".to_owned(),
+        ));
+    }
+
     let collie_page_load_readings = req
         .collie_ablation
         .as_deref()
@@ -531,7 +549,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         let existing =
             parse_ndjson(&raw).map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
         let now_utc = format_utc_now();
-        apply_interleaved_redo(&existing, &new_records, &now_utc, req.seed)
+        apply_interleaved_redo(&existing, &new_records, &now_utc, req.seed, req.redo_reason)
             .map_err(|err| MicroError::InvalidArgument(err.to_string()))?
     } else {
         new_records
@@ -550,16 +568,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
 
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&final_records, &rate_card)?;
-    let mut standings =
-        compare_paired_blocks(&final_records, &PairedStatsConfig::confirmatory("foxhound"));
-    standings.extend(compare_paired_blocks(
+    let stats_cfg = PairedStatsConfig::confirmatory("foxhound")
+        .with_execution_class(execution_class)
+        .with_rate_card(rate_card.clone());
+    let standings = compare_campaign_arms(
         &final_records,
-        &PairedStatsConfig::confirmatory("collie"),
-    ));
-    standings.extend(compare_paired_blocks(
-        &final_records,
-        &PairedStatsConfig::confirmatory(collie::COLLIE_GUARD_OFF_ARM),
-    ));
+        &["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM],
+        &stats_cfg,
+    );
     let targets_summary = compute_targets_summary(&views, req.pages.max(1));
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
@@ -662,6 +678,7 @@ fn failed_exec(lifecycle: LifecycleKind, detail: String) -> AdapterTrialExecutio
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
 )]
 pub(crate) fn build_trial_record(
@@ -735,6 +752,16 @@ pub(crate) fn build_trial_record(
         None => InvalidationState::Valid,
     };
 
+    let workload_digest = compute_workload_digest(
+        scenario,
+        req.pages,
+        spec.concurrency,
+        req.network_profile,
+        exec.lifecycle,
+        compile,
+        guarantee,
+    );
+
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
         key: PairingKey {
@@ -743,6 +770,7 @@ pub(crate) fn build_trial_record(
             commit: commit.to_owned(),
             run_id: format!("run-{}", req.seed),
             host_id: host.host_hard_hash.clone(),
+            workload_digest,
             compile_axis: compile,
             guarantee_axis: guarantee,
             concurrency: spec.concurrency,
@@ -771,10 +799,43 @@ pub(crate) fn build_trial_record(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1,
         extraction_rouge_lsum,
         collie_actions,
     }
+}
+
+fn compute_workload_digest(
+    scenario: &str,
+    pages: u64,
+    concurrency: u32,
+    network_profile: NetworkLatencyProfile,
+    lifecycle: LifecycleKind,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(scenario.as_bytes());
+    hasher.update(b"|");
+    hasher.update(pages.to_le_bytes());
+    hasher.update(b"|");
+    hasher.update(concurrency.to_le_bytes());
+    hasher.update(b"|");
+    hasher.update(network_profile.proving_ground_arg().as_bytes());
+    hasher.update(b"|");
+    hasher.update(lifecycle.label().as_bytes());
+    hasher.update(b"|");
+    hasher.update(compile.label().as_bytes());
+    hasher.update(b"|");
+    hasher.update(guarantee.label().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn evaluate_trial_verification(
@@ -990,6 +1051,7 @@ mod tests {
             reproduction_command: "goodfetch-bench compare".to_owned(),
             ndjson_out: None,
             redo_ledger: None,
+            redo_reason: None,
             collie_ablation: None,
             json_out: None,
         }
@@ -1188,5 +1250,19 @@ mod tests {
         assert!(valid.same_work_ok);
         assert!(valid.oracle_ok);
         assert_eq!(valid.verified_results, 1);
+    }
+
+    #[test]
+    fn compare_request_rejects_redo_without_typed_reason() {
+        let mut req = test_compare_request(default_workspace_root(), "spider", "raw", 10, 1);
+        req.redo_ledger = Some(PathBuf::from("nonexistent-ledger.ndjson"));
+        req.redo_reason = None;
+        let backend = native_backend();
+        let err = run_competitive_campaign_with_backend(&req, backend.as_ref())
+            .expect_err("--redo without --redo-reason must fail closed");
+        assert!(
+            err.to_string().contains("--redo-reason"),
+            "unexpected error: {err}"
+        );
     }
 }

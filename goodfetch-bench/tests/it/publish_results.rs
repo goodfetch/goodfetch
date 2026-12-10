@@ -16,7 +16,7 @@ use goodfetch_bench::publish::{
     publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
-    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
+    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, serialize_ndjson,
@@ -266,6 +266,7 @@ fn make_trial(
             commit: commit.to_owned(),
             run_id: "run-001".to_owned(),
             host_id: "hetzner-ccx53".to_owned(),
+            workload_digest: format!("workload-{family}"),
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency: 16,
@@ -305,6 +306,7 @@ fn make_trial(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
@@ -382,12 +384,11 @@ fn build_synthetic_run(
 
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&trials, &rate_card).expect("build views");
-    let mut standings =
-        compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
-    standings.extend(compare_paired_blocks(
+    let standings = compare_campaign_arms(
         &trials,
-        &PairedStatsConfig::confirmatory("collie"),
-    ));
+        &["foxhound", "collie"],
+        &PairedStatsConfig::confirmatory("foxhound"),
+    );
 
     let publishable = host.is_publishable();
     let report = CompetitiveReport {
@@ -887,7 +888,7 @@ fn publishes_whole_run_including_losses_and_inconclusive_with_product_names_and_
     let (raw_report, _) = build_synthetic_run(
         &run_dir,
         VERSION_COMMIT,
-        5,
+        8,
         sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
         true,
     );

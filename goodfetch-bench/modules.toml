@@ -104,7 +104,7 @@ runner = [
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
-stats = ["calibration", "competitor", "trial_schema", "views"]
+stats = ["calibration", "competitor", "trial_schema", "types", "views"]
 telemetry = ["schema", "types"]
 trial_schema = ["collie_actions", "competitor", "open_loop", "types"]
 types = []

@@ -1122,6 +1122,7 @@ fn execute_live_layer3_profiles(
             seed: DEFAULT_COMPARE_SEED,
             trial_timeout: Duration::from_secs(60),
             redo_ledger: None,
+            redo_reason: None,
             collie_ablation: None,
             registry_dir: None,
             workspace_root: None,
@@ -1203,6 +1204,10 @@ fn synthesize_baseline_0_layer3_trials(
                         commit: commit.to_owned(),
                         run_id: "baseline-0-dry-run".to_owned(),
                         host_id: host.host_hard_hash.clone(),
+                        workload_digest: format!(
+                            "baseline-0-{family}-{}",
+                            profile.proving_ground_arg()
+                        ),
                         compile_axis: CompileAxis::Base,
                         guarantee_axis: GuaranteeAxis::Matched,
                         concurrency: 4,
@@ -1252,6 +1257,7 @@ fn synthesize_baseline_0_layer3_trials(
                     archived_at_utc: None,
                     redo_generation: 0,
                     redo_seed: None,
+                    redo_reason: None,
                     extraction_f1: None,
                     extraction_rouge_lsum: None,
                     collie_actions: None,

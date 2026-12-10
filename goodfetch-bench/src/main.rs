@@ -44,6 +44,7 @@ use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
+use goodfetch_bench::trial_schema::RedoInvalidationReason;
 use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
@@ -504,6 +505,10 @@ struct CompareArgs {
     /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
     #[arg(long)]
     redo: Option<PathBuf>,
+    /// Mandatory typed invalidation reason when `--redo` is supplied
+    /// (`host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`).
+    #[arg(long, value_enum)]
+    redo_reason: Option<RedoInvalidationReason>,
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) populating
     /// Interception and Egress relay rows in the Collie price table (`#2440`).
     #[arg(long)]
@@ -770,6 +775,16 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.redo.is_some() && args.redo_reason.is_none() {
+        eprintln!(
+            "error: `--redo` requires `--redo-reason <host_invalidated|network_shaper_invalidated|infrastructure_fault>`"
+        );
+        return ExitCode::from(2);
+    }
+    if args.redo.is_none() && args.redo_reason.is_some() {
+        eprintln!("error: `--redo-reason` requires `--redo <ledger>`");
+        return ExitCode::from(2);
+    }
     let blocks = args
         .blocks
         .unwrap_or_else(|| load_builtin_calibration().blocks);
@@ -790,6 +805,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         seed: args.seed,
         trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
         redo_ledger: args.redo,
+        redo_reason: args.redo_reason,
         collie_ablation: args.collie_ablation,
         registry_dir: args.registry,
         workspace_root: None,

@@ -552,6 +552,7 @@ fn synthetic_collie_trial_with_axes(
             commit: "deadbeef".to_owned(),
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
+            workload_digest: "collie-2440-workload".to_owned(),
             compile_axis,
             guarantee_axis,
             concurrency: 1,
@@ -595,6 +596,7 @@ fn synthetic_collie_trial_with_axes(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: Some(CollieActionSummary {

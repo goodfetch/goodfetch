@@ -810,3 +810,258 @@ fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missi
     let missing_stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(missing_stderr.contains("unsupported_on_os") && missing_stderr.contains("oha"));
 }
+
+mod wan_network_shaping {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use goodfetch_bench::compare::{
+        CampaignTier, CompareRequest, run_competitive_campaign_with_backend,
+    };
+    use goodfetch_bench::competitor::LifecycleKind;
+    use goodfetch_bench::identity::{HostIdentity, HostSystemMetadata};
+    use goodfetch_bench::network::{
+        NetAdminPrivilege, NetworkShapingCapabilities, ResolvedNetworkPlan, WanProfileSpec,
+        validate_wan_shaping_capability,
+    };
+    use goodfetch_bench::proving_ground::{
+        build_serve_command_args, build_veth_serve_command_args,
+    };
+    use goodfetch_bench::schema::MicroError;
+    use goodfetch_bench::session::format_utc_now;
+    use goodfetch_bench::types::{
+        CommandSpec, CoreIsolationMode, ExecutionClass, HostCapabilities, HostError,
+        HostFailureStatus, HostProbe, NetworkLatencyProfile, NetworkShaperMode,
+        OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ThermalState,
+        TransparentHugePagesState, WorkloadRun,
+    };
+    use goodfetch_bench::{HostBackend, IdentityContext};
+
+    struct UnprivilegedLinuxBackend;
+
+    impl HostBackend for UnprivilegedLinuxBackend {
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: OptionalCapabilityState::Available {
+                        detail: "1".to_owned(),
+                    },
+                    cgroup_v2: OptionalCapabilityState::Available {
+                        detail: "user.slice delegated".to_owned(),
+                    },
+                    tc_netem: OptionalCapabilityState::Unavailable {
+                        reason: "CAP_NET_ADMIN and netns/ifb unavailable".to_owned(),
+                    },
+                    valgrind: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<HostProbe, HostError> {
+            Ok(HostProbe {
+                cpu_idle_percent: Some(98.0),
+                cpu_psi_some_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(85.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.0),
+                disk_busy_percent: Some(0.1),
+                thermal_state: ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.0),
+                thp_state: TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            })
+        }
+
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Test Node".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "7.0.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(false),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("test-node".to_owned()),
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn run_workload(&self, _spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+            Err(HostError::ExecutionFailed {
+                detail: "unused in fail-closed network capability test".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn strict_exclusive_wan_compare_fails_closed_with_invalidated_network_without_degrading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("compare-wan.lock");
+        let backend = UnprivilegedLinuxBackend;
+
+        for profile in [
+            NetworkLatencyProfile::Rtt20,
+            NetworkLatencyProfile::Rtt100,
+            NetworkLatencyProfile::Rtt300,
+        ] {
+            // Even with `netem = false`, strict-exclusive + non-local WAN MUST NOT
+            // silently degrade to loopback or proxy sleep timers; it must fail closed
+            // with HostError::InvalidatedNetwork.
+            let req = CompareRequest {
+                campaign: "wan-fail-closed".to_owned(),
+                tier: CampaignTier::Core,
+                competitors: vec!["foxhound".to_owned()],
+                scenarios: vec!["raw".to_owned()],
+                blocks: 1,
+                pages: 1,
+                concurrency: 1,
+                lifecycle: LifecycleKind::Cold,
+                include_base_default: false,
+                allow_dev_slot: false,
+                quiet_cores: Vec::new(),
+                allow_invalidated_artifact: false,
+                network_profile: profile,
+                netem: false,
+                seed: 4691,
+                trial_timeout: Duration::from_secs(10),
+                redo_ledger: None,
+                redo_reason: None,
+                collie_ablation: None,
+                base_bin: None,
+                peak_bin: None,
+                registry_dir: None,
+                workspace_root: None,
+                proving_ground_bin: None,
+                lock_path: Some(lock_path.clone()),
+                ndjson_out: None,
+                json_out: None,
+                reproduction_command: format!(
+                    "goodfetch-bench compare --network-profile {}",
+                    profile.proving_ground_arg()
+                ),
+            };
+            let err = run_competitive_campaign_with_backend(&req, &backend)
+                .expect_err("strict-exclusive WAN without shaping capability must fail closed");
+            match &err {
+                MicroError::Host(host_err) => {
+                    assert_eq!(
+                        host_err.failure_status(),
+                        Some(HostFailureStatus::InvalidatedNetwork),
+                        "expected InvalidatedNetwork for {}, got: {err}",
+                        profile.proving_ground_arg()
+                    );
+                }
+                other => panic!(
+                    "expected MicroError::Host(InvalidatedNetwork) for {}, got: {other:?}",
+                    profile.proving_ground_arg()
+                ),
+            }
+            assert!(
+                err.to_string()
+                    .contains(HostFailureStatus::InvalidatedNetwork.code()),
+                "error text must carry invalidated_network status: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_args_never_simulate_sleep_loss_and_veth_args_disable_loopback_shaping() {
+        let proxy_args = build_serve_command_args(
+            4691,
+            "127.0.0.1:0",
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::ProvingGroundUserSpace,
+        );
+        assert!(proxy_args.windows(2).any(|w| w == ["--shaper", "proxy"]));
+        assert!(
+            proxy_args.windows(2).any(|w| w == ["--loss", "0"]),
+            "proxy link shaping must pin --loss 0 (no async-sleep packet-loss simulation): {proxy_args:?}"
+        );
+
+        let veth_args = build_veth_serve_command_args(4691, "10.201.1.2:0");
+        assert!(
+            veth_args
+                .windows(2)
+                .any(|w| w == ["--address", "10.201.1.2:0"])
+        );
+        assert!(
+            veth_args
+                .windows(2)
+                .any(|w| w == ["--network-profile", "none"]),
+            "veth/IFB server runs with --network-profile none so kernel veth/IFB owns shaping: {veth_args:?}"
+        );
+        assert!(!veth_args.iter().any(|a| a == "--shaper"));
+
+        let missing_caps = NetworkShapingCapabilities {
+            os: "linux".to_owned(),
+            has_ip_command: true,
+            has_tc_command: true,
+            privilege: NetAdminPrivilege::Unavailable {
+                reason: "no CAP_NET_ADMIN".to_owned(),
+            },
+            has_veth_support: true,
+            has_ifb_support: true,
+            has_netem_support: true,
+            has_netns_support: false,
+        };
+        let loss_spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt100)
+            .expect("rtt-100")
+            .with_loss_bps(50)
+            .expect("0.5% loss");
+        let err = validate_wan_shaping_capability(
+            ExecutionClass::DevIsolated,
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::ProvingGroundUserSpace,
+            Some(loss_spec),
+            &missing_caps,
+        )
+        .expect_err("proxy shaper must reject sleep-timer packet loss");
+        assert_eq!(
+            err.failure_status(),
+            Some(HostFailureStatus::InvalidatedNetwork)
+        );
+
+        let ready = NetworkShapingCapabilities::ready_linux(NetAdminPrivilege::SudoNonInteractive);
+        let plan = validate_wan_shaping_capability(
+            ExecutionClass::StrictExclusive,
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::KernelTcNetem,
+            Some(loss_spec),
+            &ready,
+        )
+        .expect("strict-exclusive WAN with ready caps selects SymmetricVethIfb");
+        assert!(matches!(plan, ResolvedNetworkPlan::SymmetricVethIfb { .. }));
+    }
+}

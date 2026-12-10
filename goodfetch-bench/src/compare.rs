@@ -45,6 +45,7 @@ use crate::gate::{
     evaluate_mid_block_breach,
 };
 use crate::identity::HostIdentity;
+use crate::network::{NetworkShapingCapabilities, validate_wan_shaping_capability};
 use crate::pgo::disclose_profile_pgo;
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
@@ -818,10 +819,24 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
+    let require_netem = req.netem
+        || (execution_class == ExecutionClass::StrictExclusive
+            && req.network_profile.is_non_local_wan());
     let network_shaper = req
         .network_profile
-        .resolve_shaper_mode(req.netem)
+        .resolve_shaper_mode(require_netem)
         .map_err(MicroError::InvalidArgument)?;
+    let net_caps = NetworkShapingCapabilities::from_host_capabilities(&backend.capabilities());
+    if execution_class == ExecutionClass::StrictExclusive && req.network_profile.is_non_local_wan()
+    {
+        validate_wan_shaping_capability(
+            execution_class,
+            req.network_profile,
+            network_shaper,
+            None,
+            &net_caps,
+        )?;
+    }
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -872,20 +887,30 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             .as_ref()
             .map_or_else(Vec::new, |c| c.proving_ground_cores.clone()),
     };
-    let pg = ProvingGroundHandle::start_with_options(
+    let pg = ProvingGroundHandle::start_for_execution_class_with_options(
         req.seed,
         req.proving_ground_bin.as_deref(),
+        execution_class,
         &pg_options,
+        None,
+        &net_caps,
     )?;
-    let network_invalidation = evaluate_network_shaper_invalidation(
-        req.network_profile,
-        network_shaper,
-        pg.serve_line().map(|line| &line.network),
-    );
+    let uses_veth_ifb = pg.network_link().is_some_and(|link| {
+        link.topology.is_some() && link.shaper_mode == NetworkShaperMode::KernelTcNetem
+    });
+    let network_invalidation = if uses_veth_ifb {
+        None
+    } else {
+        evaluate_network_shaper_invalidation(
+            req.network_profile,
+            network_shaper,
+            pg.serve_line().map(|line| &line.network),
+        )
+    };
     if let Some(reason) = &network_invalidation {
         if !req.allow_invalidated_artifact {
-            return Err(MicroError::Host(HostError::ExecutionFailed {
-                detail: format!("invalidated_network: {reason}"),
+            return Err(MicroError::Host(HostError::InvalidatedNetwork {
+                reasons: vec![reason.clone()],
             }));
         }
         host_identity

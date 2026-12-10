@@ -1479,36 +1479,7 @@ mod native {
     }
 
     fn probe_tc_netem() -> OptionalCapabilityState {
-        let tc_ok = Command::new("tc")
-            .arg("-V")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !tc_ok {
-            return OptionalCapabilityState::Unavailable {
-                reason: "`tc` command not found".to_owned(),
-            };
-        }
-        let has_cap_net_admin = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("CapEff:"))
-                    .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-            })
-            .is_some_and(|mask| (mask & (1u64 << 12)) != 0);
-        if has_cap_net_admin {
-            OptionalCapabilityState::Available {
-                detail: "tc present with CAP_NET_ADMIN".to_owned(),
-            }
-        } else {
-            OptionalCapabilityState::Unavailable {
-                reason: "tc present without CAP_NET_ADMIN".to_owned(),
-            }
-        }
+        crate::network::NetworkShapingCapabilities::probe().to_optional_state()
     }
 
     fn probe_cli_tool(program: &str, args: &[&str]) -> OptionalCapabilityState {

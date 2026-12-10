@@ -173,6 +173,16 @@ impl NetworkLatencyProfile {
         !matches!(self, Self::None)
     }
 
+    /// Whether this profile models a non-local WAN link (`rtt-20`, `rtt-100`, `rtt-300`).
+    ///
+    /// Non-local WAN profiles require symmetric `veth` (`MTU = 1500`) + `IFB` `tc netem`
+    /// shaping under [`ExecutionClass::StrictExclusive`] and fail closed with
+    /// [`HostFailureStatus::InvalidatedNetwork`] whenever shaping capability is unavailable.
+    #[must_use]
+    pub const fn is_non_local_wan(self) -> bool {
+        matches!(self, Self::Rtt20 | Self::Rtt100 | Self::Rtt300)
+    }
+
     /// Resolves and validates the [`NetworkShaperMode`] for this profile and `--netem` flag.
     ///
     /// Fails closed when `require_netem` is `true` with [`NetworkLatencyProfile::None`],
@@ -231,6 +241,9 @@ impl CoreIsolationMode {
 pub enum HostFailureStatus {
     /// Quiet-host contract was breached before or during a block.
     InvalidatedHost,
+    /// Required WAN network shaping (`veth`/`IFB` `tc netem`, netns, or shared DNS)
+    /// was unavailable or compromised under `strict-exclusive`.
+    InvalidatedNetwork,
     /// A requested strict capability is not supported on the active OS.
     UnsupportedOnOs,
 }
@@ -240,6 +253,7 @@ impl HostFailureStatus {
     pub const fn code(self) -> &'static str {
         match self {
             Self::InvalidatedHost => "invalidated_host",
+            Self::InvalidatedNetwork => "invalidated_network",
             Self::UnsupportedOnOs => "unsupported_on_os",
         }
     }
@@ -263,6 +277,13 @@ pub enum HostError {
     #[error("invalidated_host: {}", reasons.join("; "))]
     InvalidatedHost {
         /// One or more specific threshold breaches observed on the host.
+        reasons: Vec<String>,
+    },
+    /// Non-local WAN network shaping capability was missing or setup failed
+    /// under `strict-exclusive` (never degrades silently to loopback or sleep timers).
+    #[error("invalidated_network: {}", reasons.join("; "))]
+    InvalidatedNetwork {
+        /// Specific missing network-administration, namespace, qdisc, or policy breaches.
         reasons: Vec<String>,
     },
     /// Another exclusive benchmark, build, gate, or agent holds the host lock.
@@ -306,6 +327,7 @@ impl HostError {
             Self::InvalidatedHost { .. } | Self::QuietWindowExpired { .. } => {
                 Some(HostFailureStatus::InvalidatedHost)
             }
+            Self::InvalidatedNetwork { .. } => Some(HostFailureStatus::InvalidatedNetwork),
             Self::HostLockHeld { .. } | Self::ExecutionFailed { .. } | Self::Io { .. } => None,
         }
     }

@@ -57,6 +57,7 @@ use crate::chrome::{
     resolve_pinned_chrome_cache_and_executable, verify_first_party_chrome_version,
 };
 use crate::competitor::GuaranteeAxis;
+use crate::network::SharedFixtureDnsResolver;
 use crate::schema::MicroError;
 
 /// Returns the host core count used to size the Foxhound first-party adapter's
@@ -550,6 +551,7 @@ fn execute_foxhound_inner(
     let seed_host = parsed_seed.host_str().unwrap_or("realistic.localhost");
 
     let hosts = collect_scenario_hosts(&spec.scenario, seed_host, spec.expected_pages);
+    let site_ip = resolve_scenario_site_ip(spec, seed_host, pg_addr)?;
     let transport = match spec.extra.get("transport").and_then(Value::as_str) {
         Some("attached") => EngineTransportMode::Attached,
         _ => EngineTransportMode::Linked,
@@ -557,7 +559,7 @@ fn execute_foxhound_inner(
     let cfg = foxhound_settings_for_scenario(
         &spec.scenario,
         spec.guarantee_axis,
-        &pg_addr.ip().to_string(),
+        &site_ip,
         &hosts,
         spec.concurrency,
         transport,
@@ -639,6 +641,29 @@ fn execute_foxhound_inner(
 #[must_use]
 pub(crate) fn foxhound_tier_needs_browser(fetch_tier: &str) -> bool {
     matches!(fetch_tier, "browser" | "auto")
+}
+
+/// Resolves the Proving ground fixture host IP through the shared Proving ground
+/// DNS fixture resolver when `spec.extra["dns_server"]` is wired (mandatory for
+/// shaped WAN profiles), falling back to `pg_addr.ip()` only when no shared DNS
+/// fixture address is supplied.
+fn resolve_scenario_site_ip(
+    spec: &AdapterTrialSpec,
+    seed_host: &str,
+    pg_addr: SocketAddr,
+) -> Result<String, MicroError> {
+    let Some(dns_raw) = spec.extra.get("dns_server").and_then(Value::as_str) else {
+        return Ok(pg_addr.ip().to_string());
+    };
+    let resolver = SharedFixtureDnsResolver::parse(dns_raw)?;
+    let addresses = resolver.resolve_ipv4(seed_host)?;
+    let first = addresses.first().ok_or_else(|| MicroError::WorkerFailed {
+        brick: "proving-ground-dns".to_owned(),
+        detail: format!(
+            "shared DNS fixture `{dns_raw}` returned no IPv4 address for `{seed_host}`"
+        ),
+    })?;
+    Ok(first.to_string())
 }
 
 /// Locates the Browser cache root containing the pinned Chrome for Testing

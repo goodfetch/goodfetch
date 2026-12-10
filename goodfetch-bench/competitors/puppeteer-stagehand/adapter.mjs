@@ -1,53 +1,202 @@
 /**
- * Layer 3 Puppeteer Core (`puppeteer-core@25.17.0`) / Stagehand (`@browserbasehq/stagehand@4.4.0`)
- * competitor adapter speaking symmetric `cold` (`--spec <in> --out <out>`) and
- * `warm` (`--warm` NDJSON `ready` -> `run` -> `done` -> `quit`) protocols
- * (spec #4144, ticket #4175).
+ * Layer 3 Puppeteer Core (`puppeteer-core@25.17.0`) and Stagehand
+ * (`@browserbasehq/stagehand@4.4.0`) competitor adapter speaking symmetric
+ * `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
+ * `ready` -> `run` -> `done` -> `quit`) protocols
+ * (spec #4144, ticket #4175; fairness & arm separation in #4728).
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { launch } from "puppeteer-core";
 
-function discoverChromeBinary() {
-  const envBin = process.env.CHROME_BIN || process.env.GOODFETCH_CHROME_BIN;
-  if (envBin && fs.existsSync(envBin)) {
-    return envBin;
+const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CHROME_VERSION_CACHE = new Map();
+
+function extractChromeNumericVersion(versionText) {
+  const match = String(versionText || "").match(/\b(\d+\.\d+\.\d+\.\d+)\b/);
+  return match ? match[1] : null;
+}
+
+function probeChromeVersion(executablePath) {
+  if (CHROME_VERSION_CACHE.has(executablePath)) {
+    return CHROME_VERSION_CACHE.get(executablePath);
+  }
+  let stdout;
+  try {
+    stdout = execFileSync(executablePath, ["--version"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    throw new Error(
+      `failed to probe Chrome version via \`${executablePath} --version\`: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  const versionString = stdout.trim();
+  if (!versionString) {
+    throw new Error(`\`${executablePath} --version\` returned an empty version string`);
+  }
+  const info = {
+    executablePath,
+    versionString,
+    numericVersion: extractChromeNumericVersion(versionString),
+  };
+  CHROME_VERSION_CACHE.set(executablePath, info);
+  return info;
+}
+
+function assertChromeVersionMatches(actualInfo, expectedRaw) {
+  const expected = typeof expectedRaw === "string" ? expectedRaw.trim() : "";
+  if (!expected) {
+    return;
+  }
+  const expectedNumeric = extractChromeNumericVersion(expected);
+  const matchesFull = actualInfo.versionString === expected;
+  const matchesNumeric =
+    expectedNumeric !== null &&
+    actualInfo.numericVersion !== null &&
+    expected === expectedNumeric &&
+    actualInfo.numericVersion === expectedNumeric;
+  if (!matchesFull && !matchesNumeric) {
+    throw new Error(
+      `CHROME_BIN version mismatch for \`${actualInfo.executablePath}\`: expected \`${expected}\`, got \`${actualInfo.versionString}\``,
+    );
+  }
+}
+
+function readPinnedChromeBuild() {
+  const pinsPath = path.resolve(
+    ADAPTER_DIR,
+    "..",
+    "..",
+    "..",
+    "crates",
+    "goodfetch-collie",
+    "src",
+    "pins.json",
+  );
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pinsPath, "utf8"));
+    const build = parsed?.chrome_for_testing?.build;
+    return typeof build === "string" && build.trim() ? build.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function platformChromeRelPath() {
+  if (process.platform === "win32") {
+    return path.join("chrome-win64", "chrome.exe");
+  }
+  if (process.platform === "darwin") {
+    const archDir = process.arch === "arm64" ? "chrome-mac-arm64" : "chrome-mac-x64";
+    return path.join(
+      archDir,
+      "Google Chrome for Testing.app",
+      "Contents",
+      "MacOS",
+      "Google Chrome for Testing",
+    );
+  }
+  return path.join("chrome-linux64", "chrome");
+}
+
+function resolveFallbackPinnedChrome() {
+  const relExe = platformChromeRelPath();
+  const pinnedBuild = readPinnedChromeBuild();
+  const browsersRoots = [];
+  if (process.env.GOODFETCH_BROWSERS_PATH) {
+    browsersRoots.push(process.env.GOODFETCH_BROWSERS_PATH);
   }
   const home = os.homedir();
-  const roots = [
-    path.join(home, ".cache", "goodfetch", "chrome-for-testing"),
-    path.join(home, ".cache", "puppeteer", "chrome-headless-shell"),
-    path.join(home, ".cache", "puppeteer", "chrome"),
-  ];
-  const candidateNames =
-    process.platform === "win32"
-      ? ["chrome.exe", "chrome-headless-shell.exe"]
-      : ["chrome", "chrome-headless-shell", "Chromium"];
-  for (const root of roots) {
-    if (!fs.existsSync(root)) continue;
-    const queue = [root];
-    while (queue.length > 0) {
-      const current = queue.shift();
-      let entries;
-      try {
-        entries = fs.readdirSync(current, { withFileTypes: true });
-      } catch {
-        continue;
+  browsersRoots.push(path.join(home, ".cache", "goodfetch", "browsers"));
+  if (process.env.XDG_CACHE_HOME) {
+    browsersRoots.push(path.join(process.env.XDG_CACHE_HOME, "goodfetch", "browsers"));
+  }
+
+  for (const root of browsersRoots) {
+    if (pinnedBuild) {
+      const exact = path.join(root, "browser", "chrome-for-testing", pinnedBuild, "files", relExe);
+      if (fs.existsSync(exact)) {
+        return exact;
       }
-      for (const entry of entries) {
-        const full = path.join(current, entry.name);
-        if (entry.isDirectory()) {
-          queue.push(full);
-        } else if (candidateNames.includes(entry.name)) {
-          return full;
-        }
+    }
+  }
+
+  // Fallback to Playwright's installed Chromium root when CHROME_BIN and
+  // GOODFETCH_BROWSERS_PATH are both unset during standalone validation.
+  const pwRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    "/ms-playwright",
+    path.join(home, ".cache", "ms-playwright"),
+  ].filter(Boolean);
+  for (const root of pwRoots) {
+    if (!fs.existsSync(root)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const dirs = entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("chromium-"))
+      .map((entry) => entry.name)
+      .toSorted((a, b) => b.localeCompare(a));
+    for (const dirName of dirs) {
+      const candidate = path.join(root, dirName, relExe);
+      if (fs.existsSync(candidate)) {
+        return candidate;
       }
     }
   }
   return null;
+}
+
+function resolveCanonicalChrome(spec) {
+  const envBin = (process.env.CHROME_BIN || "").trim();
+  let executablePath;
+  if (envBin) {
+    if (!fs.existsSync(envBin)) {
+      throw new Error(`injected CHROME_BIN does not exist: ${envBin}`);
+    }
+    executablePath = envBin;
+  } else {
+    executablePath = resolveFallbackPinnedChrome();
+    if (!executablePath) {
+      throw new Error(
+        "no canonical Chromium binary found (inject CHROME_BIN or prepare GOODFETCH_BROWSERS_PATH)",
+      );
+    }
+  }
+  const info = probeChromeVersion(executablePath);
+  const expectedVersion =
+    spec?.extra?.expected_chrome_version ||
+    process.env.GOODFETCH_EXPECTED_CHROME_VERSION ||
+    process.env.EXPECTED_CHROME_VERSION ||
+    "";
+  assertChromeVersionMatches(info, expectedVersion);
+  return info;
+}
+
+function assertLaunchedBrowserParity(launchedVersionRaw, chromeInfo, armLabel) {
+  const launchedVersion = String(launchedVersionRaw || "").trim();
+  const launchedNumeric = extractChromeNumericVersion(launchedVersion);
+  if (
+    chromeInfo.numericVersion &&
+    launchedNumeric &&
+    launchedNumeric !== chromeInfo.numericVersion
+  ) {
+    throw new Error(
+      `launched ${armLabel} browser version \`${launchedVersion}\` does not match CHROME_BIN \`${chromeInfo.versionString}\``,
+    );
+  }
 }
 
 function resolverArgsForSpec(spec) {
@@ -136,6 +285,26 @@ function waitForEffectsAndDone(timeoutMs) {
   });
 }
 
+// Direct input parity matching Collie and Playwright `fill` without
+// character-by-character `page.type()` keystroke inflation.
+async function directFillInput(page, selector, value) {
+  await page.focus(selector);
+  await page.$eval(
+    selector,
+    (el, newValue) => {
+      const valString = String(newValue);
+      if (el.isContentEditable) {
+        el.innerText = valString;
+      } else {
+        el.value = valString;
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    },
+    value,
+  );
+}
+
 // Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
 // keep the adapter process warm across `--warm` trials, but always launch and
 // close a fresh Chromium instance per trial (never reusing `sharedBrowserState`).
@@ -155,19 +324,9 @@ async function runCollieActionabilityTrial(spec, started) {
     }
   }
 
-  const executablePath = discoverChromeBinary();
-  if (!executablePath) {
-    return {
-      ok: false,
-      error: "no Chromium binary found (set CHROME_BIN or install chrome-for-testing)",
-      pages_fetched: 0,
-      items: [],
-      browser_launched: false,
-      elapsed_ms: performance.now() - started,
-    };
-  }
+  const chromeInfo = resolveCanonicalChrome(spec);
   const browser = await launch({
-    executablePath,
+    executablePath: chromeInfo.executablePath,
     headless: true,
     args: resolverArgsForSpec(spec),
   });
@@ -178,6 +337,7 @@ async function runCollieActionabilityTrial(spec, started) {
   let totalSucceeded = 0;
 
   try {
+    assertLaunchedBrowserParity(await browser.version(), chromeInfo, "Puppeteer");
     const context = await browser.createBrowserContext();
     try {
       const page = await context.newPage();
@@ -203,8 +363,7 @@ async function runCollieActionabilityTrial(spec, started) {
             if (step.action === "click") {
               await page.click(step.selector);
             } else if (step.action === "fill") {
-              await page.focus(step.selector);
-              await page.type(step.selector, step.value);
+              await directFillInput(page, step.selector, step.value);
             } else if (step.action === "press") {
               await page.focus(step.selector);
               await page.keyboard.press(step.key);
@@ -273,64 +432,178 @@ async function runCollieActionabilityTrial(spec, started) {
   };
 }
 
-async function runTrial(spec, sharedBrowserState) {
+async function runBoundedCrawl({ seedUrl, seedOrigin, target, concurrency, openPage, visitPage }) {
+  const poolSize = Math.min(Math.max(1, concurrency), target);
+  const items = [];
+  const visited = new Set([seedUrl]);
+  const queue = [seedUrl];
+  const waiters = [];
+  let inFlight = 0;
+
+  const wakeAll = () => {
+    while (waiters.length > 0) {
+      const resolve = waiters.shift();
+      resolve();
+    }
+  };
+
+  const worker = async (workerIndex) => {
+    const { page, close } = await openPage(workerIndex);
+    try {
+      while (items.length < target) {
+        const current = queue.shift();
+        if (!current) {
+          if (inFlight === 0) {
+            wakeAll();
+            break;
+          }
+          await new Promise((resolve) => {
+            waiters.push(resolve);
+          });
+          continue;
+        }
+        inFlight += 1;
+        try {
+          const visit = await visitPage(page, current);
+          if (visit.status === 200 && items.length < target) {
+            items.push({
+              url: current,
+              status: visit.status,
+              title: visit.title,
+              bytes: visit.bytes,
+            });
+          }
+          if (items.length < target) {
+            let enqueued = false;
+            for (const href of visit.hrefs) {
+              try {
+                const resolved = new URL(href, current);
+                resolved.hash = "";
+                if (
+                  (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+                  resolved.origin === seedOrigin &&
+                  !visited.has(resolved.href)
+                ) {
+                  visited.add(resolved.href);
+                  queue.push(resolved.href);
+                  enqueued = true;
+                }
+              } catch {
+                // ignore malformed href
+              }
+            }
+            if (enqueued) {
+              wakeAll();
+            }
+          }
+        } finally {
+          inFlight -= 1;
+          if (items.length >= target || (queue.length === 0 && inFlight === 0)) {
+            wakeAll();
+          }
+        }
+      }
+    } finally {
+      await close();
+    }
+  };
+
+  await Promise.all(Array.from({ length: poolSize }, (_, index) => worker(index)));
+  return items;
+}
+
+async function runStagehandTrial(spec, started) {
+  const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
+  const chromeInfo = resolveCanonicalChrome(spec);
+  const target = Math.max(1, Number(spec.expected_pages || 1));
+  const concurrency = Math.max(1, Number(spec.concurrency || 4));
+  const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const seedUrl = String(spec.seed_url);
+  const seedOrigin = new URL(seedUrl).origin;
+
+  const browser = await localBrowser.launch({
+    executablePath: chromeInfo.executablePath,
+    headless: true,
+    args: resolverArgsForSpec(spec),
+  });
+  let stagehand = null;
+  try {
+    stagehand = await Stagehand.create({
+      browser,
+      logging: { level: "off" },
+    });
+    const ctx = stagehand.browser.context;
+    const initialPages = await ctx.pages();
+    const firstPage = initialPages[0] ?? (await ctx.newPage());
+
+    const items = await runBoundedCrawl({
+      seedUrl,
+      seedOrigin,
+      target,
+      concurrency,
+      openPage: async (index) => {
+        if (index === 0) {
+          return { page: firstPage, close: async () => {} };
+        }
+        const page = await ctx.newPage();
+        return { page, close: () => page.close() };
+      },
+      visitPage: async (page, url) => {
+        const resp = await page.goto(url, { waitUntil: "load", timeout });
+        const status = typeof resp?.status === "function" ? resp.status() : (resp?.status ?? 200);
+        const title = await page.title();
+        const html = await page.evaluate(() => document.documentElement.outerHTML);
+        const hrefs =
+          target > 1
+            ? await page.evaluate(() =>
+                Array.from(document.querySelectorAll("a[href]")).map(
+                  (a) => a.getAttribute("href") || "",
+                ),
+              )
+            : [];
+        return { status, title, bytes: Buffer.byteLength(html, "utf8"), hrefs };
+      },
+    });
+
+    const fetched = items.length;
+    const ok = fetched >= target;
+    return {
+      ok,
+      error: ok ? null : `Stagehand fetched ${fetched}/${target} pages`,
+      pages_fetched: fetched,
+      items,
+      browser_launched: true,
+      elapsed_ms: performance.now() - started,
+    };
+  } finally {
+    if (stagehand) {
+      await stagehand.close();
+    }
+    await browser.close();
+  }
+}
+
+async function runTrial(spec, sharedBrowserState, arm) {
   const started = performance.now();
+  const useStagehand = arm === "stagehand" || spec.extra?.stagehand === true;
+  if (useStagehand) {
+    return runStagehandTrial(spec, started);
+  }
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
   }
   const target = Math.max(1, Number(spec.expected_pages || 1));
+  const concurrency = Math.max(1, Number(spec.concurrency || 4));
+  const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
-
-  if (spec.extra?.stagehand === true) {
-    const { Stagehand } = await import("@browserbasehq/stagehand");
-    const executablePath = discoverChromeBinary();
-    const stagehand = new Stagehand({
-      env: "LOCAL",
-      localBrowserLaunchOptions: {
-        executablePath: executablePath ?? undefined,
-        headless: true,
-        args: resolverArgsForSpec(spec),
-      },
-    });
-    await stagehand.init();
-    try {
-      const page = stagehand.context.pages()[0];
-      await page.goto(seedUrl, {
-        waitUntil: "domcontentloaded",
-        timeoutMs: Math.max(5000, Number(spec.timeout_ms || 30000)),
-      });
-      const title = await page.title();
-      const html = await page.evaluate(() => document.documentElement.outerHTML);
-      return {
-        ok: true,
-        error: null,
-        pages_fetched: 1,
-        items: [{ url: seedUrl, status: 200, title, bytes: Buffer.byteLength(html, "utf8") }],
-        browser_launched: true,
-        elapsed_ms: performance.now() - started,
-      };
-    } finally {
-      await stagehand.close();
-    }
-  }
+  const chromeInfo = resolveCanonicalChrome(spec);
 
   let browser = sharedBrowserState?.browser ?? null;
   let ownsBrowser = false;
   if (!browser) {
-    const executablePath = discoverChromeBinary();
-    if (!executablePath) {
-      return {
-        ok: false,
-        error: "no Chromium binary found (set CHROME_BIN or install chrome-for-testing)",
-        pages_fetched: 0,
-        items: [],
-        browser_launched: false,
-        elapsed_ms: performance.now() - started,
-      };
-    }
     browser = await launch({
-      executablePath,
+      executablePath: chromeInfo.executablePath,
       headless: true,
       args: resolverArgsForSpec(spec),
     });
@@ -341,51 +614,34 @@ async function runTrial(spec, sharedBrowserState) {
     }
   }
 
-  const items = [];
-  const visited = new Set();
-  const queue = [seedUrl];
-
+  let items = [];
   try {
+    assertLaunchedBrowserParity(await browser.version(), chromeInfo, "Puppeteer");
     const context = await browser.createBrowserContext();
     try {
-      const page = await context.newPage();
-      while (queue.length > 0 && items.length < target) {
-        const current = queue.shift();
-        if (!current || visited.has(current)) continue;
-        visited.add(current);
-        const resp = await page.goto(current, {
-          waitUntil: "domcontentloaded",
-          timeout: Math.max(5000, Number(spec.timeout_ms || 30000)),
-        });
-        const status = resp ? resp.status() : 200;
-        const html = await page.content();
-        const title = await page.title();
-        if (status === 200) {
-          items.push({
-            url: current,
-            status,
-            title,
-            bytes: Buffer.byteLength(html, "utf8"),
-          });
-        }
-        if (items.length < target) {
-          const hrefs = await page.$$eval("a[href]", (anchors) =>
-            anchors.map((a) => a.getAttribute("href") || ""),
-          );
-          for (const href of hrefs) {
-            try {
-              const resolved = new URL(href, current);
-              resolved.hash = "";
-              if (resolved.origin === seedOrigin && !visited.has(resolved.href)) {
-                queue.push(resolved.href);
-              }
-            } catch {
-              // ignore malformed href
-            }
-          }
-        }
-      }
-      await page.close();
+      items = await runBoundedCrawl({
+        seedUrl,
+        seedOrigin,
+        target,
+        concurrency,
+        openPage: async () => {
+          const page = await context.newPage();
+          return { page, close: () => page.close() };
+        },
+        visitPage: async (page, url) => {
+          const resp = await page.goto(url, { waitUntil: "load", timeout });
+          const status = resp ? resp.status() : 200;
+          const html = await page.content();
+          const title = await page.title();
+          const hrefs =
+            target > 1
+              ? await page.$$eval("a[href]", (anchors) =>
+                  anchors.map((a) => a.getAttribute("href") || ""),
+                )
+              : [];
+          return { status, title, bytes: Buffer.byteLength(html, "utf8"), hrefs };
+        },
+      });
     } finally {
       await context.close();
     }
@@ -418,7 +674,15 @@ function emit(payload) {
 
 async function main() {
   const args = process.argv.slice(2);
+  const arm = argValue(args, "--arm") || "puppeteer";
+  if (arm !== "puppeteer" && arm !== "stagehand") {
+    process.stderr.write(`invalid --arm value: ${arm} (expected puppeteer or stagehand)\n`);
+    process.exit(2);
+  }
+
   if (args.includes("--warm")) {
+    // Verify canonical CHROME_BIN and version parity at browser-arm startup (fail closed).
+    resolveCanonicalChrome(null);
     const sharedBrowserState = { browser: null };
     emit({ type: "ready", protocol: 1, pid: process.pid });
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -434,8 +698,16 @@ async function main() {
         }
         if (msg.type === "quit") break;
         if (msg.type === "run") {
-          const result = await runTrial(msg.spec, sharedBrowserState);
-          emit({ type: "done", id: msg.id, result });
+          try {
+            const result = await runTrial(msg.spec, sharedBrowserState, arm);
+            emit({ type: "done", id: msg.id, result });
+          } catch (err) {
+            emit({
+              type: "error",
+              id: msg.id,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
     } finally {
@@ -449,11 +721,13 @@ async function main() {
   const specPath = argValue(args, "--spec");
   const outPath = argValue(args, "--out");
   if (!specPath || !outPath) {
-    process.stderr.write("usage: adapter.mjs --spec <in.json> --out <out.json> | --warm\n");
+    process.stderr.write(
+      "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
+    );
     process.exit(2);
   }
   const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
-  const result = await runTrial(spec, null);
+  const result = await runTrial(spec, null, arm);
   fs.writeFileSync(outPath, JSON.stringify(result, null, 2));
 }
 

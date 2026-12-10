@@ -18,6 +18,7 @@ mod linux_host_backend;
 #[cfg(target_os = "macos")]
 mod macos_host_backend;
 mod memory_politeness_ipc;
+mod network_shaping;
 mod open_loop;
 mod publish_results;
 mod validate_core_competitors;

@@ -134,6 +134,15 @@ impl<T> DerivedViewEnvelope<T> {
             .invalidated(HostFailureStatus::InvalidatedHost);
         self
     }
+
+    /// Returns a copy stamped with `invalidated_network` and `publishable = false`.
+    #[must_use]
+    pub fn with_invalidated_network(mut self) -> Self {
+        self.identity = self
+            .identity
+            .invalidated(HostFailureStatus::InvalidatedNetwork);
+        self
+    }
 }
 
 /// Validates that the active OS supports every strict capability demanded by
@@ -871,12 +880,20 @@ mod tests {
                 Some(HostFailureStatus::InvalidatedHost)
             );
         }
-        let wrapped =
-            DerivedViewEnvelope::new("per_verified", identity, 42u64).with_invalidated_host();
+        let wrapped = DerivedViewEnvelope::new("per_verified", identity.clone(), 42u64)
+            .with_invalidated_host();
         assert_eq!(
             wrapped.identity.host_status,
             Some(HostFailureStatus::InvalidatedHost)
         );
         assert!(!wrapped.identity.is_publishable());
+
+        let net_wrapped =
+            DerivedViewEnvelope::new("per_verified", identity, 42u64).with_invalidated_network();
+        assert_eq!(
+            net_wrapped.identity.host_status,
+            Some(HostFailureStatus::InvalidatedNetwork)
+        );
+        assert!(!net_wrapped.identity.is_publishable());
     }
 }

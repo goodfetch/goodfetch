@@ -4,8 +4,9 @@
 //! Ensures every spawned `goodfetch-proving-ground` child process is cleanly
 //! terminated and reaped on [`Drop`] on Linux, macOS, and Windows.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,8 +29,12 @@ use serde_json::Value;
 )]
 use tokio::net::TcpStream;
 
+use crate::network::{
+    ActiveNetworkLink, ETHERNET_MTU, NetworkShapingCapabilities, ResolvedNetworkPlan,
+    SharedFixtureDnsResolver, VethIfbShaper, WanProfileSpec, validate_wan_shaping_capability,
+};
 use crate::schema::MicroError;
-use crate::types::{NetworkLatencyProfile, NetworkShaperMode};
+use crate::types::{ExecutionClass, HostError, NetworkLatencyProfile, NetworkShaperMode};
 
 /// Builds the exact `goodfetch-proving-ground serve` argument vector for `seed`,
 /// `address`, `network_profile`, and `shaper_mode`.
@@ -37,7 +42,8 @@ use crate::types::{NetworkLatencyProfile, NetworkShaperMode};
 /// Unshaped profiles (`NetworkLatencyProfile::None`) emit `--network-profile none`
 /// without `--shaper`; shaped profiles (`rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`)
 /// append `--shaper netem` for [`NetworkShaperMode::KernelTcNetem`] or
-/// `--shaper proxy` for [`NetworkShaperMode::ProvingGroundUserSpace`].
+/// `--shaper proxy --loss 0` (never simulating packet loss via async sleep timers)
+/// for [`NetworkShaperMode::ProvingGroundUserSpace`].
 #[must_use]
 pub fn build_serve_command_args(
     seed: u64,
@@ -53,17 +59,38 @@ pub fn build_serve_command_args(
         };
         args.push("--shaper".to_owned());
         args.push(shaper.to_owned());
+        if shaper == "proxy" {
+            // Proxy link shaping must never simulate packet loss via async sleep timers.
+            args.push("--loss".to_owned());
+            args.push("0".to_owned());
+        }
     }
     args
 }
 
+/// Builds the `goodfetch-proving-ground serve` argument vector for a server
+/// running inside a symmetric `veth` (`MTU = 1500`) + `IFB` `tc netem` network
+/// namespace bound directly to the peer `veth` address.
+///
+/// Passes `--network-profile none` so neither loopback `tc netem` nor proxy
+/// async-sleep packet-loss timers run inside the Proving ground process: all
+/// delay, jitter, loss, and MTU-1500 framing are applied symmetrically by the
+/// kernel `veth`/`IFB` qdiscs.
+#[must_use]
+pub fn build_veth_serve_command_args(seed: u64, peer_bind_address: &str) -> Vec<String> {
+    serve_arguments(seed, peer_bind_address, "none").to_vec()
+}
+
 /// Handle to either an externally managed or harness-spawned local
-/// `goodfetch-proving-ground` server.
+/// `goodfetch-proving-ground` server, optionally owning an ephemeral Linux
+/// `veth` (`MTU = 1500`) + `IFB` `tc netem` network namespace.
 #[derive(Debug)]
 pub struct ProvingGroundHandle {
     address: SocketAddr,
     serve_line: Option<ServeLine>,
     child: Option<Child>,
+    network_link: Option<ActiveNetworkLink>,
+    veth_shaper: Option<VethIfbShaper>,
 }
 
 impl ProvingGroundHandle {
@@ -74,6 +101,8 @@ impl ProvingGroundHandle {
             address,
             serve_line: None,
             child: None,
+            network_link: None,
+            veth_shaper: None,
         }
     }
 
@@ -93,84 +122,186 @@ impl ProvingGroundHandle {
         )
     }
 
-    /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
-    /// with the given deterministic `seed`, [`NetworkLatencyProfile`], and
-    /// [`NetworkShaperMode`] (`tc netem` or user-space latency proxy).
+    /// Starts a fresh `goodfetch-proving-ground` process using the given
+    /// deterministic `seed`, [`NetworkLatencyProfile`], and [`NetworkShaperMode`].
+    ///
+    /// When `network_profile` is shaped with [`NetworkShaperMode::KernelTcNetem`],
+    /// configures a symmetric `veth` (`MTU = 1500`) + `IFB` `tc netem` pair
+    /// (never egress-only loopback `tc netem` or proxy sleep timers).
     ///
     /// # Errors
     ///
-    /// Returns [`MicroError`] if the binary cannot be located, fails to start,
-    /// or fails to emit a valid JSON [`ServeLine`].
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "spawns the local proving-ground fixture server synchronously"
-    )]
+    /// Returns [`MicroError`] if required shaping capability is unavailable,
+    /// the binary cannot be located, fails to start, or fails to emit a valid
+    /// JSON [`ServeLine`].
     pub fn start_with_network(
         seed: u64,
         bin_override: Option<&Path>,
         network_profile: NetworkLatencyProfile,
         shaper_mode: NetworkShaperMode,
     ) -> Result<Self, MicroError> {
+        let execution_class = if shaper_mode == NetworkShaperMode::KernelTcNetem {
+            ExecutionClass::StrictExclusive
+        } else {
+            ExecutionClass::DevIsolated
+        };
+        let capabilities =
+            if network_profile.is_shaped() && shaper_mode == NetworkShaperMode::KernelTcNetem {
+                NetworkShapingCapabilities::probe()
+            } else {
+                NetworkShapingCapabilities {
+                    os: std::env::consts::OS.to_owned(),
+                    has_ip_command: false,
+                    has_tc_command: false,
+                    privilege: crate::network::NetAdminPrivilege::Unavailable {
+                        reason: "not probed for non-netem dev-isolated run".to_owned(),
+                    },
+                    has_veth_support: false,
+                    has_ifb_support: false,
+                    has_netem_support: false,
+                    has_netns_support: false,
+                }
+            };
+        Self::start_for_execution_class(
+            seed,
+            bin_override,
+            execution_class,
+            network_profile,
+            shaper_mode,
+            None,
+            &capabilities,
+        )
+    }
+
+    /// Starts a fresh `goodfetch-proving-ground` process enforcing
+    /// [`ExecutionClass`] fail-closed WAN shaping rules (`#4691`).
+    ///
+    /// - Under [`ExecutionClass::StrictExclusive`] with any non-local WAN
+    ///   profile (`rtt-20`, `rtt-100`, `rtt-300`), missing `CAP_NET_ADMIN` /
+    ///   `netns` / `veth` / `IFB` / `sch_netem` capability fails closed with
+    ///   [`MicroError::Host`]`(`[`HostError::InvalidatedNetwork`]`)`.
+    /// - When symmetric `veth`/`IFB` shaping is active, spawns the Proving
+    ///   ground inside the ephemeral MTU-1500 peer network namespace bound to
+    ///   its `veth` IP so both HTTP and the shared DNS fixture traverse the
+    ///   shaped Ethernet link.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on fail-closed network invalidation, binary
+    /// resolution failure, process startup failure, or invalid [`ServeLine`].
+    pub fn start_for_execution_class(
+        seed: u64,
+        bin_override: Option<&Path>,
+        execution_class: ExecutionClass,
+        network_profile: NetworkLatencyProfile,
+        shaper_mode: NetworkShaperMode,
+        spec_override: Option<WanProfileSpec>,
+        capabilities: &NetworkShapingCapabilities,
+    ) -> Result<Self, MicroError> {
+        let plan = validate_wan_shaping_capability(
+            execution_class,
+            network_profile,
+            shaper_mode,
+            spec_override,
+            capabilities,
+        )?;
         let program = resolve_proving_ground_bin(bin_override)?;
-        let args = build_serve_command_args(seed, LOOPBACK_PORT_0, network_profile, shaper_mode);
-        let mut child = Command::new(&program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|source| MicroError::Io {
-                context: format!("spawning proving-ground `{}`", program.display()),
-                source,
-            })?;
 
-        let Some(stdout) = child.stdout.take() else {
-            terminate_child(&mut child);
-            return Err(MicroError::WorkerFailed {
-                brick: "proving-ground".to_owned(),
-                detail: "proving-ground stdout pipe was unavailable".to_owned(),
-            });
-        };
-
-        let mut reader = BufReader::new(stdout);
-        let mut first_line = String::new();
-        if let Err(source) = reader.read_line(&mut first_line) {
-            terminate_child(&mut child);
-            return Err(MicroError::Io {
-                context: "reading proving-ground serve line".to_owned(),
-                source,
-            });
-        }
-        if first_line.trim().is_empty() {
-            let status = child.try_wait().ok().flatten();
-            terminate_child(&mut child);
-            return Err(MicroError::WorkerFailed {
-                brick: "proving-ground".to_owned(),
-                detail: format!(
-                    "proving-ground exited before printing serve line (status={status:?})"
-                ),
-            });
-        }
-
-        let serve_line: ServeLine = match serde_json::from_str(&first_line) {
-            Ok(line) => line,
-            Err(source) => {
-                terminate_child(&mut child);
-                return Err(MicroError::Json {
-                    context: format!("parsing proving-ground serve line `{}`", first_line.trim()),
-                    source,
-                });
+        match plan {
+            ResolvedNetworkPlan::UnshapedLoopback => Self::start_loopback_mode(
+                &program,
+                seed,
+                NetworkLatencyProfile::None,
+                NetworkShaperMode::None,
+            ),
+            ResolvedNetworkPlan::DevProxyNoSleepLoss { profile, .. } => Self::start_loopback_mode(
+                &program,
+                seed,
+                profile,
+                NetworkShaperMode::ProvingGroundUserSpace,
+            ),
+            ResolvedNetworkPlan::SymmetricVethIfb { spec, privilege } => {
+                Self::start_symmetric_veth_ifb(&program, seed, spec, privilege)
             }
-        };
+        }
+    }
 
+    fn start_loopback_mode(
+        program: &Path,
+        seed: u64,
+        profile: NetworkLatencyProfile,
+        shaper_mode: NetworkShaperMode,
+    ) -> Result<Self, MicroError> {
+        let args = build_serve_command_args(seed, LOOPBACK_PORT_0, profile, shaper_mode);
+        let (child, serve_line) = spawn_and_read_serve_line(program, &args, None)?;
+        let shared_dns_server = serve_line.fixtures.dns.parse::<SocketAddr>().ok();
         Ok(Self {
             address: serve_line.address,
             serve_line: Some(serve_line),
             child: Some(child),
+            network_link: Some(ActiveNetworkLink {
+                profile,
+                shaper_mode,
+                mtu: None,
+                wan_spec: None,
+                topology: None,
+                shared_dns_server,
+                uses_proxy_sleep_loss: false,
+            }),
+            veth_shaper: None,
         })
     }
 
-    /// Returns the bound loopback socket address.
+    fn start_symmetric_veth_ifb(
+        program: &Path,
+        seed: u64,
+        spec: WanProfileSpec,
+        privilege: crate::network::NetAdminPrivilege,
+    ) -> Result<Self, MicroError> {
+        let shaper = VethIfbShaper::create(spec, privilege)?;
+        let bind_addr = shaper.topology().server_bind_addr();
+        let args = build_veth_serve_command_args(seed, &bind_addr);
+        let (child, serve_line) = spawn_and_read_serve_line(program, &args, Some(&shaper))?;
+        let expected_ip = IpAddr::V4(shaper.topology().peer_ip);
+        if serve_line.address.ip() != expected_ip {
+            return Err(MicroError::Host(HostError::InvalidatedNetwork {
+                reasons: vec![format!(
+                    "proving-ground bound `{}` instead of shaped veth peer IP `{expected_ip}`",
+                    serve_line.address
+                )],
+            }));
+        }
+        let shared_dns_server = serve_line
+            .fixtures
+            .dns
+            .parse::<SocketAddr>()
+            .map_err(|err| {
+                MicroError::Host(HostError::InvalidatedNetwork {
+                    reasons: vec![format!(
+                        "proving-ground omitted or emitted invalid shared DNS address `{}`: {err}",
+                        serve_line.fixtures.dns
+                    )],
+                })
+            })?;
+        let topology = shaper.topology().clone();
+        Ok(Self {
+            address: serve_line.address,
+            serve_line: Some(serve_line),
+            child: Some(child),
+            network_link: Some(ActiveNetworkLink {
+                profile: spec.profile,
+                shaper_mode: NetworkShaperMode::KernelTcNetem,
+                mtu: Some(ETHERNET_MTU),
+                wan_spec: Some(spec),
+                topology: Some(topology),
+                shared_dns_server: Some(shared_dns_server),
+                uses_proxy_sleep_loss: false,
+            }),
+            veth_shaper: Some(shaper),
+        })
+    }
+
+    /// Returns the bound server socket address (loopback or shaped `veth` peer IP).
     #[must_use]
     pub const fn address(&self) -> SocketAddr {
         self.address
@@ -180,6 +311,54 @@ impl ProvingGroundHandle {
     #[must_use]
     pub const fn serve_line(&self) -> Option<&ServeLine> {
         self.serve_line.as_ref()
+    }
+
+    /// Returns the active [`ActiveNetworkLink`] metadata for this server, if started by the harness.
+    #[must_use]
+    pub const fn network_link(&self) -> Option<&ActiveNetworkLink> {
+        self.network_link.as_ref()
+    }
+
+    /// Returns the shared Proving ground DNS fixture address (`ServeLine.fixtures.dns`), if known.
+    #[must_use]
+    pub fn dns_address(&self) -> Option<SocketAddr> {
+        self.serve_line
+            .as_ref()
+            .and_then(|line| line.fixtures.dns.parse::<SocketAddr>().ok())
+    }
+
+    /// Returns a [`SharedFixtureDnsResolver`] wired to this Proving ground's shared DNS fixture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::WorkerFailed`] if this handle has no reported DNS fixture address.
+    pub fn shared_dns_resolver(&self) -> Result<SharedFixtureDnsResolver, MicroError> {
+        let addr = self.dns_address().ok_or_else(|| MicroError::WorkerFailed {
+            brick: "proving-ground-dns".to_owned(),
+            detail: "proving-ground handle has no shared DNS fixture address".to_owned(),
+        })?;
+        Ok(SharedFixtureDnsResolver::new(addr))
+    }
+
+    /// Resolves a fixture hostname through this Proving ground's shared DNS fixture server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the DNS fixture is unavailable or resolution fails.
+    pub fn resolve_fixture_host(&self, host: &str) -> Result<Vec<IpAddr>, MicroError> {
+        self.shared_dns_resolver()?.resolve_ipv4(host)
+    }
+
+    /// Resolves a batch of fixture hostnames through this Proving ground's shared DNS fixture server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if any host fails to resolve.
+    pub fn resolve_fixture_hosts(
+        &self,
+        hosts: &[String],
+    ) -> Result<BTreeMap<String, Vec<IpAddr>>, MicroError> {
+        self.shared_dns_resolver()?.resolve_hosts(hosts)
     }
 
     /// Builds an HTTP URL pointing to `host` and `path` on this Proving ground's port.
@@ -383,10 +562,108 @@ impl ProvingGroundHandle {
 
 impl Drop for ProvingGroundHandle {
     fn drop(&mut self) {
+        if let Some(shaper) = self.veth_shaper.as_ref() {
+            shaper.terminate_netns_processes();
+        }
         if let Some(child) = self.child.as_mut() {
             terminate_child(child);
         }
+        if let Some(shaper) = self.veth_shaper.as_mut() {
+            shaper.teardown();
+        }
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the local proving-ground fixture server synchronously"
+)]
+fn spawn_and_read_serve_line(
+    program: &Path,
+    args: &[String],
+    shaper: Option<&VethIfbShaper>,
+) -> Result<(Child, ServeLine), MicroError> {
+    let mut child = match shaper {
+        Some(active) => active.spawn_in_netns(program, args)?,
+        None => Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|source| MicroError::Io {
+                context: format!("spawning proving-ground `{}`", program.display()),
+                source,
+            })?,
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        if let Some(active) = shaper {
+            active.terminate_netns_processes();
+        }
+        terminate_child(&mut child);
+        return Err(MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: "proving-ground stdout pipe was unavailable".to_owned(),
+        });
+    };
+
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    if let Err(source) = reader.read_line(&mut first_line) {
+        if let Some(active) = shaper {
+            active.terminate_netns_processes();
+        }
+        terminate_child(&mut child);
+        return Err(MicroError::Io {
+            context: "reading proving-ground serve line".to_owned(),
+            source,
+        });
+    }
+    if first_line.trim().is_empty() {
+        let status = child.try_wait().ok().flatten();
+        let stderr_note = child
+            .stderr
+            .take()
+            .and_then(|mut s| {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
+                let trimmed = buf.trim().to_owned();
+                (!trimmed.is_empty()).then_some(trimmed)
+            })
+            .unwrap_or_default();
+        if let Some(active) = shaper {
+            active.terminate_netns_processes();
+        }
+        terminate_child(&mut child);
+        let detail = if stderr_note.is_empty() {
+            format!("proving-ground exited before printing serve line (status={status:?})")
+        } else {
+            format!(
+                "proving-ground exited before printing serve line (status={status:?}): {stderr_note}"
+            )
+        };
+        return Err(MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail,
+        });
+    }
+
+    let serve_line: ServeLine = match serde_json::from_str(&first_line) {
+        Ok(line) => line,
+        Err(source) => {
+            if let Some(active) = shaper {
+                active.terminate_netns_processes();
+            }
+            terminate_child(&mut child);
+            return Err(MicroError::Json {
+                context: format!("parsing proving-ground serve line `{}`", first_line.trim()),
+                source,
+            });
+        }
+    };
+
+    Ok((child, serve_line))
 }
 
 fn terminate_child(child: &mut Child) {

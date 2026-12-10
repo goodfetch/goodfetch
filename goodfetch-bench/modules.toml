@@ -57,6 +57,7 @@ compare = [
     "competitor",
     "extraction",
     "identity",
+    "network",
     "pgo",
     "proving_ground",
     "schema",
@@ -79,10 +80,11 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "collie_actions", "competitor", "proving_ground", "schema"]
+first_party = ["ablation", "adapter", "bricks", "collie_actions", "competitor", "network", "proving_ground", "schema"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
+network = ["schema", "types"]
 open_loop = [
     "backend",
     "bricks",
@@ -94,9 +96,9 @@ open_loop = [
     "types",
 ]
 pgo = ["competitor", "types"]
-platform = ["backend", "identity", "types"]
+platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
-proving_ground = ["schema", "types"]
+proving_ground = ["network", "schema", "types"]
 publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
 release_gate = ["calibration", "stats", "trial_schema", "views"]
 runner = [

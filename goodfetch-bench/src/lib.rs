@@ -21,6 +21,7 @@ pub mod first_party;
 pub mod gate;
 pub mod identity;
 pub mod lock;
+pub mod network;
 pub mod open_loop;
 pub mod pgo;
 pub mod platform;
@@ -65,6 +66,11 @@ pub use identity::{
     HostSystemMetadata,
 };
 pub use lock::{HostLockGuard, HostLockManager};
+pub use network::{
+    ActiveNetworkLink, ETHERNET_MTU, NetAdminPrivilege, NetCommand, NetworkShapingCapabilities,
+    ResolvedNetworkPlan, SharedFixtureDnsResolver, VethIfbPlan, VethIfbShaper, VethIfbTopology,
+    WanProfileSpec, validate_wan_shaping_capability, validate_wan_shaping_for_host_capabilities,
+};
 pub use open_loop::{
     ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
     OpenLoopRequest, OpenLoopTarget, OpenLoopTrialRecord, SimulatedTrial, TargetOpenLoopReport,

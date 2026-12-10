@@ -36,6 +36,7 @@ use crate::competitor::{
     default_registry_dir, default_workspace_root, discover_competitors,
 };
 use crate::identity::HostIdentity;
+use crate::network::{NetworkShapingCapabilities, validate_wan_shaping_capability};
 use crate::pgo::disclose_profile_pgo;
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
@@ -358,10 +359,24 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     } else {
         ExecutionClass::StrictExclusive
     };
+    let require_netem = req.netem
+        || (execution_class == ExecutionClass::StrictExclusive
+            && req.network_profile.is_non_local_wan());
     let network_shaper = req
         .network_profile
-        .resolve_shaper_mode(req.netem)
+        .resolve_shaper_mode(require_netem)
         .map_err(MicroError::InvalidArgument)?;
+    let net_caps = NetworkShapingCapabilities::from_host_capabilities(&backend.capabilities());
+    if execution_class == ExecutionClass::StrictExclusive && req.network_profile.is_non_local_wan()
+    {
+        validate_wan_shaping_capability(
+            execution_class,
+            req.network_profile,
+            network_shaper,
+            None,
+            &net_caps,
+        )?;
+    }
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -379,11 +394,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         backend,
     )?;
 
-    let pg = ProvingGroundHandle::start_with_network(
+    let pg = ProvingGroundHandle::start_for_execution_class(
         req.seed,
         req.proving_ground_bin.as_deref(),
+        execution_class,
         req.network_profile,
         network_shaper,
+        None,
+        &net_caps,
     )?;
     let mut new_records = Vec::new();
     let mut seed_bytes = [0u8; 32];

@@ -237,13 +237,13 @@ threads-required = "num-test-threads"
 priority = 100
 
 # `goodfetch-conformance::it`'s `browser_host` conformance driver spawns 6
-# parallel threads with Chromium sessions; reserving 6 test threads inside
-# `browser-fleet` prevents t=0 browser/CPU stampedes without serializing the
+# parallel threads with Chromium sessions; reserving 6 test threads (outside
+# `browser-fleet`, whose `max-threads = 2` would leave a 6-thread test
+# unschedulable) prevents t=0 browser/CPU stampedes without serializing the
 # other fast `browser_host::` tests or raising timeouts.
 [[profile.default.overrides]]
 filter = "binary_id(goodfetch-conformance::it) & test(=browser_host::a_session_driven_through_browser_host_passes_page_api_conformance_cases)"
 threads-required = 6
-test-group = "browser-fleet"
 priority = 90
 
 # `goodfetch-crawl`'s start-table and delivery state-machine model tests shard

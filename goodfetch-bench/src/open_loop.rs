@@ -1,19 +1,30 @@
 //! Coordinated-omission-free open-loop arrival generator and merged
-//! `HdrHistogram` service benchmarks (`just bench open-loop`, spec #4143,
-//! ticket #4169).
+//! `HdrHistogram` service benchmarks (`just bench open-loop`, specs #4143 and
+//! #4661, tickets #4169 and #4692).
 //!
-//! Emits arrivals on independent constant-rate or Poisson schedules, records
-//! `(scheduled_at, started_at, finished_at, queue_depth)`, computes full
-//! response time strictly from `scheduled_at` (never masking stalls behind
-//! closed-loop request-after-reply timers), aggregates across trials strictly
-//! by merging [`HdrHistogram`] instances, and enforces statistical modesty on
-//! small-sample quantiles (`p95` suppressed below `N = 20`, `p99` suppressed
-//! below `N = 100`, `p99.9` suppressed below `N = 1,000`).
+//! Emits arrivals on independent constant-rate or Poisson schedules from an
+//! isolated OS thread and runtime pinned disjoint from the system under test,
+//! records `(scheduled_at, started_at, finished_at, queue_depth)` alongside
+//! the Generator Health Tuple, inspects every JSON-RPC reply for error
+//! payloads, aggregates across trials strictly by merging [`HdrHistogram`]
+//! instances, and enforces NIST quantile floors (`p95` requires `N >= 59`,
+//! `p99` requires `N >= 299`, `p99.9` requires `N >= 2,995`).
 
+pub mod generator;
 pub mod histogram;
 mod targets;
 
-pub use targets::drive_open_loop;
+pub use generator::{
+    ArrivalOutcome, DEFAULT_ARRIVAL_QUEUE_CAPACITY, GeneratorHealthTuple, IsolatedGeneratorConfig,
+    JsonRpcReplyError, MAX_DROPPED_ARRIVAL_FRACTION, MAX_SCHEDULE_LAG_P99_RATIO, OpenLoopCorePlan,
+    OpenLoopDriveOutcome, build_pinned_runtime, drive_isolated_open_loop, inspect_json_rpc_reply,
+    pin_current_thread_to_cores,
+};
+pub use histogram::{QuantileMetric, QuantileMissingReason};
+pub use targets::{
+    MAX_LIVE_VIEW_ACK_WINDOW, drive_json_rpc_io_open_loop, drive_open_loop,
+    run_live_view_trial_with_ack_window,
+};
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -301,21 +312,53 @@ where
     })
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a by-reference predicate signature"
+)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Serializable record of one executed open-loop trial.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenLoopTrialRecord {
     /// Zero-based trial index.
     pub trial_index: u32,
-    /// Number of completed arrivals in this trial.
+    /// Total arrivals scheduled for this trial.
+    pub scheduled_requests: u64,
+    /// Number of completed successful arrivals in this trial (matches `response_summary.sample_count`).
     pub requests: u64,
+    /// Number of JSON-RPC or application errors excluded from success latency histograms.
+    #[serde(default)]
+    pub errored_requests: u64,
+    /// Number of arrivals dropped by the generator before dispatch.
+    #[serde(default)]
+    pub dropped_arrivals: u64,
+    /// Number of Live view frames coalesced by latest-frame backpressure (when `ack_window > 1`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub coalesced_frames: u64,
     /// Maximum queue depth observed in this trial.
     pub max_queue_depth: u64,
+    /// Whether this trial passed Generator Health Tuple and zero-error validity checks.
+    pub valid: bool,
+    /// Specific invalidation reasons when `valid` is `false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalidation_reasons: Vec<String>,
+    /// Enforced Generator Health Tuple (`dropped <= 0.1%`, `schedule_lag p99 <= 5% * SUT p99`).
+    pub generator_health: GeneratorHealthTuple,
+    /// Bounded diagnostic error samples when `errored_requests > 0`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_samples: Vec<String>,
     /// Statistically modest response-time summary for this single trial.
     pub response_summary: QuantileSummary,
     /// Lossless `HdrHistogram` snapshot for response times (`finished_at - scheduled_at`).
     pub response_histogram: HdrHistogramSnapshot,
     /// Lossless `HdrHistogram` snapshot for pure service times (`finished_at - started_at`).
     pub service_histogram: HdrHistogramSnapshot,
+    /// Lossless `HdrHistogram` snapshot for generator schedule lag (`dispatched_at - scheduled_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_lag_histogram: Option<HdrHistogramSnapshot>,
     /// Optional lossless `HdrHistogram` snapshot for Politeness delay jitter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter_histogram: Option<HdrHistogramSnapshot>,
@@ -328,8 +371,24 @@ pub struct TargetOpenLoopReport {
     pub target: String,
     /// Arrival schedule used for every trial.
     pub schedule: ArrivalSchedule,
+    /// Disjoint CPU core plan separating the open-loop generator from the SUT.
+    pub core_plan: OpenLoopCorePlan,
+    /// Parameterized Live view `ack_gate` window concurrency (for `live-view` target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_view_ack_window: Option<usize>,
     /// Number of trials merged into the aggregate `HdrHistogram`.
     pub trials_merged: usize,
+    /// Total JSON-RPC/application errors across all trials (excluded from success histograms).
+    #[serde(default)]
+    pub errored_requests: u64,
+    /// Total arrivals dropped by the generator across all trials.
+    #[serde(default)]
+    pub dropped_arrivals: u64,
+    /// Whether every trial for this target passed Generator Health Tuple and validity checks.
+    pub valid: bool,
+    /// Aggregated invalidation reasons across invalid trials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalidation_reasons: Vec<String>,
     /// Maximum queue depth observed across all trials.
     pub max_queue_depth: u64,
     /// Response-time quantile summary derived strictly from the merged `HdrHistogram`.
@@ -434,7 +493,7 @@ impl Default for OpenLoopRequest {
             schedule: ArrivalSchedule::ConstantRate {
                 rate_per_sec: 100.0,
             },
-            requests_per_trial: 120,
+            requests_per_trial: 300,
             trials: 2,
             concurrency: 4,
             execution_class: ExecutionClass::StrictExclusive,
@@ -505,6 +564,9 @@ pub(crate) fn run_open_loop_with_backend_locked(
         backend,
     )?;
 
+    let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let core_plan = OpenLoopCorePlan::resolve(session.core_assignment.as_ref(), logical_cpus);
+
     let selected: Vec<OpenLoopTarget> = match request.target {
         Some(single) => vec![single],
         None => OpenLoopTarget::all().to_vec(),
@@ -512,12 +574,13 @@ pub(crate) fn run_open_loop_with_backend_locked(
 
     let mut target_reports = Vec::with_capacity(selected.len());
     for target in selected {
-        target_reports.push(run_open_loop_target(target, request)?);
+        target_reports.push(run_open_loop_target(target, request, &core_plan)?);
     }
 
+    let all_targets_valid = target_reports.iter().all(|t| t.valid);
     let report = OpenLoopReport {
         schema_version: OPEN_LOOP_REPORT_SCHEMA_VERSION.to_owned(),
-        publishable: session.host_identity.is_publishable(),
+        publishable: session.host_identity.is_publishable() && all_targets_valid,
         host_identity: Some(session.host_identity),
         execution_class: Some(request.execution_class),
         host_warnings: session.host_warnings,
@@ -527,15 +590,80 @@ pub(crate) fn run_open_loop_with_backend_locked(
     Ok(report)
 }
 
+struct BuiltTrial {
+    record: OpenLoopTrialRecord,
+    resp_hist: HdrHistogram,
+    svc_hist: HdrHistogram,
+    jitter_hist: Option<HdrHistogram>,
+}
+
+fn build_trial_record(
+    target: OpenLoopTarget,
+    trial_idx: u32,
+    outcome: OpenLoopDriveOutcome,
+) -> BuiltTrial {
+    let mut resp_hist = HdrHistogram::default_nanos();
+    let mut svc_hist = HdrHistogram::default_nanos();
+    let mut jitter_hist =
+        matches!(target, OpenLoopTarget::PolitenessJitter).then(HdrHistogram::default_nanos);
+    let mut max_queue = 0u64;
+
+    for sample in &outcome.samples {
+        resp_hist.record(sample.response_time_ns);
+        svc_hist.record(sample.service_time_ns);
+        max_queue = max_queue.max(sample.queue_depth);
+        if let (Some(jhist), Some(jitter)) = (jitter_hist.as_mut(), sample.jitter_ns) {
+            jhist.record(jitter);
+        }
+    }
+
+    let mut trial_reasons = outcome.generator_health.invalidation_reasons.clone();
+    if outcome.errored_requests > 0 {
+        trial_reasons.push(format!(
+            "{} errored response(s) excluded from success histograms",
+            outcome.errored_requests
+        ));
+    }
+    let valid = trial_reasons.is_empty();
+    let record = OpenLoopTrialRecord {
+        trial_index: trial_idx,
+        scheduled_requests: outcome.scheduled_arrivals,
+        requests: u64::try_from(outcome.samples.len()).unwrap_or(0),
+        errored_requests: outcome.errored_requests,
+        dropped_arrivals: outcome.dropped_arrivals,
+        coalesced_frames: outcome.coalesced_frames,
+        max_queue_depth: max_queue,
+        valid,
+        invalidation_reasons: trial_reasons,
+        generator_health: outcome.generator_health,
+        error_samples: outcome.error_samples,
+        response_summary: QuantileSummary::from_histogram(&resp_hist),
+        response_histogram: resp_hist.to_snapshot(),
+        service_histogram: svc_hist.to_snapshot(),
+        schedule_lag_histogram: Some(outcome.schedule_lag_histogram.to_snapshot()),
+        jitter_histogram: jitter_hist.as_ref().map(HdrHistogram::to_snapshot),
+    };
+    BuiltTrial {
+        record,
+        resp_hist,
+        svc_hist,
+        jitter_hist,
+    }
+}
+
 fn run_open_loop_target(
     target: OpenLoopTarget,
     request: &OpenLoopRequest,
+    core_plan: &OpenLoopCorePlan,
 ) -> Result<TargetOpenLoopReport, MicroError> {
     let mut response_hists = Vec::with_capacity(request.trials as usize);
     let mut service_hists = Vec::with_capacity(request.trials as usize);
     let mut jitter_hists: Vec<HdrHistogram> = Vec::new();
     let mut trial_records = Vec::with_capacity(request.trials as usize);
     let mut overall_max_queue = 0u64;
+    let mut total_errored = 0u64;
+    let mut total_dropped = 0u64;
+    let mut target_invalidation_reasons = Vec::new();
 
     for trial_idx in 0..request.trials {
         let trial_schedule = match request.schedule {
@@ -547,42 +675,24 @@ fn run_open_loop_target(
                 seed: seed.wrapping_add(u64::from(trial_idx)),
             },
         };
-        let samples = targets::run_target_trial(
+        let outcome = targets::run_target_trial(
             target,
             trial_schedule,
             request.requests_per_trial,
             request.concurrency,
+            core_plan,
         )?;
-
-        let mut resp_hist = HdrHistogram::default_nanos();
-        let mut svc_hist = HdrHistogram::default_nanos();
-        let mut maybe_jitter =
-            matches!(target, OpenLoopTarget::PolitenessJitter).then(HdrHistogram::default_nanos);
-        let mut max_queue = 0u64;
-
-        for sample in &samples {
-            resp_hist.record(sample.response_time_ns);
-            svc_hist.record(sample.service_time_ns);
-            max_queue = max_queue.max(sample.queue_depth);
-            if let (Some(jhist), Some(jitter)) = (maybe_jitter.as_mut(), sample.jitter_ns) {
-                jhist.record(jitter);
-            }
+        let built = build_trial_record(target, trial_idx, outcome);
+        overall_max_queue = overall_max_queue.max(built.record.max_queue_depth);
+        total_errored = total_errored.saturating_add(built.record.errored_requests);
+        total_dropped = total_dropped.saturating_add(built.record.dropped_arrivals);
+        for reason in &built.record.invalidation_reasons {
+            target_invalidation_reasons.push(format!("trial {trial_idx}: {reason}"));
         }
-        overall_max_queue = overall_max_queue.max(max_queue);
-
-        trial_records.push(OpenLoopTrialRecord {
-            trial_index: trial_idx,
-            requests: u64::try_from(samples.len()).unwrap_or(0),
-            max_queue_depth: max_queue,
-            response_summary: QuantileSummary::from_histogram(&resp_hist),
-            response_histogram: resp_hist.to_snapshot(),
-            service_histogram: svc_hist.to_snapshot(),
-            jitter_histogram: maybe_jitter.as_ref().map(HdrHistogram::to_snapshot),
-        });
-
-        response_hists.push(resp_hist);
-        service_hists.push(svc_hist);
-        if let Some(jhist) = maybe_jitter {
+        trial_records.push(built.record);
+        response_hists.push(built.resp_hist);
+        service_hists.push(built.svc_hist);
+        if let Some(jhist) = built.jitter_hist {
             jitter_hists.push(jhist);
         }
     }
@@ -600,7 +710,14 @@ fn run_open_loop_target(
     Ok(TargetOpenLoopReport {
         target: target.label().to_owned(),
         schedule: request.schedule,
+        core_plan: core_plan.clone(),
+        live_view_ack_window: matches!(target, OpenLoopTarget::LiveView)
+            .then_some(request.concurrency.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW)),
         trials_merged: trial_records.len(),
+        errored_requests: total_errored,
+        dropped_arrivals: total_dropped,
+        valid: target_invalidation_reasons.is_empty(),
+        invalidation_reasons: target_invalidation_reasons,
         max_queue_depth: overall_max_queue,
         merged_response: QuantileSummary::from_histogram(&merged_resp),
         merged_service: QuantileSummary::from_histogram(&merged_svc),
@@ -613,11 +730,15 @@ fn run_open_loop_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open_loop::histogram::ns_to_ms;
+    use crate::open_loop::histogram::{
+        MIN_SAMPLES_FOR_P95, MIN_SAMPLES_FOR_P99, MIN_SAMPLES_FOR_P999, QuantileMetric,
+        QuantileMissingReason, ns_to_ms,
+    };
 
     #[test]
     fn analytical_stall_benchmark_exposes_tail_without_coordinated_omission() {
-        // Analytical stall benchmark from spec #4143 / #4169:
+        // Analytical stall benchmark from spec #4143 / #4169, scaled to 3,000
+        // arrivals so p99.9 satisfies the NIST floor (2,995 samples, #4692):
         // 100 req/s (10 ms inter-arrival), 1 ms normal service, one 1,000 ms stall.
         let one_ms = 1_000_000u64;
         let one_sec = 1_000_000_000u64;
@@ -625,12 +746,12 @@ mod tests {
             ArrivalSchedule::ConstantRate {
                 rate_per_sec: 100.0,
             },
-            1_200,
+            3_000,
             |req_idx, _scheduled| if req_idx == 100 { one_sec } else { one_ms },
         )
         .expect("simulate analytical stall");
 
-        assert_eq!(trial.samples.len(), 1_200);
+        assert_eq!(trial.samples.len(), 3_000);
         // During a 1,000 ms stall at 100 req/s, ~100 arrivals accumulate in the queue.
         assert!(
             trial.max_queue_depth >= 95,
@@ -639,14 +760,17 @@ mod tests {
         );
 
         let summary = QuantileSummary::from_histogram(&trial.response_histogram);
-        assert_eq!(summary.sample_count, 1_200);
-        let p999_ns = summary.p999_ns.expect("p99.9 present for N=1200");
+        assert_eq!(summary.sample_count, 3_000);
+        let p999_ns = summary
+            .p999_ns
+            .expect("p99.9 present for N=3000 (>= NIST floor 2995)");
+        assert_eq!(summary.p999_metric, QuantileMetric::Measured(p999_ns));
         assert!(
             p999_ns >= 900_000_000,
             "expected p99.9 >= 900 ms under 1 s stall, got {:.3} ms",
             ns_to_ms(p999_ns)
         );
-        // Pure service time only saw ONE 1,000 ms sample out of 1,200 (p99 is still ~1 ms),
+        // Pure service time only saw ONE 1,000 ms sample out of 3,000 (p99 is still ~1 ms),
         // proving the 900+ ms response-time tail comes from open-loop queueing from scheduled_at.
         let svc_summary = QuantileSummary::from_histogram(&trial.service_histogram);
         assert!(
@@ -700,55 +824,103 @@ mod tests {
         }
     }
 
+    fn assert_below_floor(metric: QuantileMetric, observed: u64, required: u64) {
+        assert_eq!(
+            metric,
+            QuantileMetric::Missing(QuantileMissingReason::BelowFloor { observed, required })
+        );
+    }
+
     #[test]
     fn quantile_modesty_enforces_sample_size_thresholds_and_prints_sample_counts() {
-        // N = 19 -> p95, p99, p99.9 all suppressed.
-        let mut h19 = HdrHistogram::default_nanos();
-        for i in 1..=19u64 {
-            h19.record(i * 1_000_000);
-        }
-        let s19 = QuantileSummary::from_histogram(&h19);
-        assert_eq!(s19.sample_count, 19);
-        assert!(s19.p50_ns.is_some());
-        assert_eq!(s19.p95_ns, None);
-        assert_eq!(s19.p99_ns, None);
-        assert_eq!(s19.p999_ns, None);
-        assert!(
-            s19.p95_suppressed
-                .as_deref()
-                .is_some_and(|r| r.contains("19 < 20"))
+        assert_eq!(MIN_SAMPLES_FOR_P95, 59);
+        assert_eq!(MIN_SAMPLES_FOR_P99, 299);
+        assert_eq!(MIN_SAMPLES_FOR_P999, 2_995);
+
+        let empty = HdrHistogram::default_nanos();
+        let s0 = QuantileSummary::from_histogram(&empty);
+        assert_eq!(
+            s0.p50_metric,
+            QuantileMetric::Missing(QuantileMissingReason::NoSamplesCollected)
         );
-        let inline19 = s19.format_inline();
-        assert!(inline19.contains("N=19"));
-        assert!(inline19.contains("suppressed"));
+        assert_below_floor(s0.p95_metric, 0, 59);
 
-        // N = 20 -> p95 unlocked, p99 still suppressed.
-        h19.record(20_000_000);
-        let s20 = QuantileSummary::from_histogram(&h19);
-        assert!(s20.p95_ns.is_some());
-        assert_eq!(s20.p99_ns, None);
+        // N = 58 -> p95, p99, p99.9 all below NIST floor.
+        let mut hist = HdrHistogram::default_nanos();
+        for i in 1..=58_u64 {
+            hist.record(i * 1_000_000);
+        }
+        let s58 = QuantileSummary::from_histogram(&hist);
+        assert_eq!(s58.sample_count, 58);
+        assert_eq!(
+            s58.p50_metric,
+            QuantileMetric::Measured(s58.p50_ns.unwrap())
+        );
+        assert_eq!((s58.p95_ns, s58.p99_ns, s58.p999_ns), (None, None, None));
+        assert_below_floor(s58.p95_metric, 58, 59);
         assert!(
-            s20.p99_suppressed
+            s58.p95_suppressed
                 .as_deref()
-                .is_some_and(|r| r.contains("20 < 100"))
+                .is_some_and(|r| r.contains("58 < 59"))
+        );
+        assert!(s58.format_inline().contains("N=58"));
+        assert!(s58.format_inline().contains("suppressed"));
+
+        let json58 = serde_json::to_value(&s58).expect("serialize QuantileSummary");
+        assert_eq!(json58["p95_metric"]["status"], "missing");
+        assert_eq!(json58["p95_metric"]["data"]["reason"], "below_floor");
+        assert_eq!(json58["p95_metric"]["data"]["observed"], 58);
+        assert_eq!(json58["p95_metric"]["data"]["required"], 59);
+
+        // N = 59 -> p95 unlocks to Measured, p99 still BelowFloor.
+        hist.record(59_000_000);
+        let s59 = QuantileSummary::from_histogram(&hist);
+        let p95_59 = s59.p95_ns.expect("p95 unlocked at N=59");
+        assert_eq!(s59.p95_metric, QuantileMetric::Measured(p95_59));
+        assert_eq!(s59.p95_suppressed, None);
+        assert_below_floor(s59.p99_metric, 59, 299);
+        let json59 = serde_json::to_value(&s59).expect("serialize QuantileSummary");
+        assert_eq!(json59["p95_metric"]["status"], "measured");
+        assert_eq!(json59["p95_metric"]["data"], p95_59);
+
+        // N = 298 / 299 boundary for p99.
+        for i in 60..=298_u64 {
+            hist.record(i * 1_000_000);
+        }
+        let s298 = QuantileSummary::from_histogram(&hist);
+        assert_eq!(s298.p99_ns, None);
+        assert_below_floor(s298.p99_metric, 298, 299);
+        assert!(
+            s298.p99_suppressed
+                .as_deref()
+                .is_some_and(|r| r.contains("298 < 299"))
         );
 
-        // N = 100 -> p99 unlocked, p99.9 still suppressed.
-        for i in 21..=100u64 {
-            h19.record(i * 1_000_000);
-        }
-        let s100 = QuantileSummary::from_histogram(&h19);
-        assert!(s100.p95_ns.is_some());
-        assert!(s100.p99_ns.is_some());
-        assert_eq!(s100.p999_ns, None);
+        hist.record(299_000_000);
+        let s299 = QuantileSummary::from_histogram(&hist);
+        let p99_299 = s299.p99_ns.expect("p99 unlocked at N=299");
+        assert_eq!(s299.p99_metric, QuantileMetric::Measured(p99_299));
+        assert_below_floor(s299.p999_metric, 299, 2_995);
 
-        // N = 1,000 -> p99.9 unlocked.
-        for i in 101..=1_000u64 {
-            h19.record(i * 1_000_000);
+        // N = 2,994 / 2,995 boundary for p99.9.
+        for i in 300..=2_994_u64 {
+            hist.record(i * 100_000);
         }
-        let s1000 = QuantileSummary::from_histogram(&h19);
-        assert!(s1000.p999_ns.is_some());
-        assert!(s1000.format_inline().contains("N=1000"));
+        let s2994 = QuantileSummary::from_histogram(&hist);
+        assert_eq!(s2994.p999_ns, None);
+        assert_below_floor(s2994.p999_metric, 2_994, 2_995);
+        assert!(
+            s2994
+                .p999_suppressed
+                .as_deref()
+                .is_some_and(|r| r.contains("2994 < 2995"))
+        );
+
+        hist.record(2_995 * 100_000);
+        let s2995 = QuantileSummary::from_histogram(&hist);
+        let p999_2995 = s2995.p999_ns.expect("p99.9 unlocked at N=2995");
+        assert_eq!(s2995.p999_metric, QuantileMetric::Measured(p999_2995));
+        assert!(s2995.format_inline().contains("N=2995"));
     }
 
     #[test]

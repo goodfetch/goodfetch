@@ -21,14 +21,14 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{CountingVfs, OracleSubmission, ROUTES, ToolStatus};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use url::Url;
 
 use crate::ablation::collie::{CollieRow, run_in_memory_engine};
@@ -372,62 +372,9 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    let mut next_id = 1_u64;
-
-    let hello = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "hello",
-        &json!({
-            "protocol_version": PROTOCOL_VERSION.to_string(),
-            "surface": "rust",
-            "needs": "collie",
-            "product_version": "0.0.0",
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&hello, "hello", label)?;
-
-    let started = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.start",
-        &json!({
-            "run_id": COLLIE_ACTIONS_RUN_ID,
-            "settings": settings,
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&started, "run.start", label)?;
-
-    let opened = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.new_page",
-        &json!({
-            "run_id": COLLIE_ACTIONS_RUN_ID,
-            "settings": {},
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&opened, "run.new_page", label)?;
-    let page_id = opened["result"]["page_id"]
-        .as_str()
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("run.new_page returned no page_id: {opened}"),
-        })?
-        .to_owned();
+    let (mut lines, mut next_id, page_id) =
+        super::open_collie_run_page(reader, &mut writer, COLLIE_ACTIONS_RUN_ID, settings, label)
+            .await?;
 
     let force = guard_mode.force();
     let mut results = Vec::with_capacity(plan.len());

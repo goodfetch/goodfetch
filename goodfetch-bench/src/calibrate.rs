@@ -32,7 +32,8 @@ use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
     DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL,
     ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
-    derive_calibration_params, load_builtin_calibration, save_calibration_to_path,
+    confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
+    save_calibration_to_path,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::identity::HostIdentity;
@@ -304,16 +305,19 @@ pub fn run_calibrate_aa_with_backend(
     req: &CalibrateAaRequest,
     backend: &dyn HostBackend,
 ) -> Result<CalibrateAaReport, MicroError> {
-    if req.blocks < MIN_CALIBRATED_BLOCKS {
-        return Err(MicroError::InvalidArgument(format!(
-            "--blocks ({}) must be >= {MIN_CALIBRATED_BLOCKS}",
-            req.blocks
-        )));
-    }
     if !req.alpha.is_finite() || req.alpha <= 0.0 || req.alpha >= 1.0 {
         return Err(MicroError::InvalidArgument(format!(
             "--alpha ({}) must be finite and in (0.0, 1.0)",
             req.alpha
+        )));
+    }
+    let min_blocks = u32::try_from(confirmatory_block_floor(1, req.alpha))
+        .unwrap_or(u32::MAX)
+        .max(MIN_CALIBRATED_BLOCKS);
+    if req.blocks < min_blocks {
+        return Err(MicroError::InvalidArgument(format!(
+            "--blocks ({}) must be >= {min_blocks} (confirmatory A/A floor for alpha = {})",
+            req.blocks, req.alpha
         )));
     }
     match resolve_target(&req.probe_brick) {
@@ -369,7 +373,7 @@ pub fn run_calibrate_aa_with_backend(
             network_shaper: NetworkShaperMode::None,
             quiet_cores: &quiet_cores,
             lock_path: req.lock_path.as_deref(),
-            build_profile: "release",
+            build_profile: "auto",
             reproduction_command: &req.reproduction_command,
         },
         backend,
@@ -412,7 +416,6 @@ pub fn run_calibrate_aa_with_backend(
         dev_invalidated_blocks: 0,
     };
 
-    let builtin = load_builtin_calibration();
     let derived_params = derive_calibration_params(
         variance.sigma_exec,
         variance.sigma_build.copied_value(),
@@ -435,7 +438,6 @@ pub fn run_calibrate_aa_with_backend(
         chromium_control_rope_delta: ROPE_DELTA_CHROMIUM_CONTROL,
         counted_work_rope_delta: ROPE_DELTA_COUNTED_WORK,
         alpha: req.alpha,
-        bootstrap_resamples: builtin.bootstrap_resamples,
         adblock_callgrind_tolerance_pct: adblock_tol,
     };
 
@@ -625,6 +627,7 @@ pub fn evaluate_intra_binary_aa(
     }
 
     let empirical_false_positive_rate = false_positives as f64 / replicates as f64;
+    let has_confirmatory_floor = pair_log_ratios.len() >= confirmatory_block_floor(1, alpha);
     let observed_ok = !matches!(
         observed_standing,
         StandingVerdict::Ahead | StandingVerdict::Behind
@@ -641,8 +644,12 @@ pub fn evaluate_intra_binary_aa(
         equivalent_replicates,
         inconclusive_replicates,
         empirical_false_positive_rate,
-        false_positive_rate_within_alpha: observed_ok && empirical_false_positive_rate <= alpha,
-        zero_false_positives_target_met: observed_ok && false_positives == 0,
+        false_positive_rate_within_alpha: has_confirmatory_floor
+            && observed_ok
+            && empirical_false_positive_rate <= alpha,
+        zero_false_positives_target_met: has_confirmatory_floor
+            && observed_ok
+            && false_positives == 0,
         sigma_exec,
         invalidated_host_blocks,
     }
@@ -1193,6 +1200,60 @@ mod tests {
             matches!(measured.sigma_build, Metric::Measured(v) if v > 0.0),
             "multi-binary variance decomposition must measure sigma_build, got {:?}",
             measured.sigma_build
+        );
+    }
+
+    #[test]
+    fn evaluate_intra_binary_aa_fails_closed_below_confirmatory_block_floor() {
+        // B = 5 at alpha = 0.05 (floor = 6): even extreme systematic bias clamps to
+        // Inconclusive in Standing, so evaluate_intra_binary_aa must fail closed.
+        let biased_b5 = vec![0.50; 5];
+        let res_b5 =
+            evaluate_intra_binary_aa(&biased_b5, ROPE_DELTA_THROUGHPUT_MEMORY_COST, 0.05, 4178, 0);
+        assert_eq!(res_b5.observed_standing, StandingVerdict::Inconclusive);
+        assert!(!res_b5.false_positive_rate_within_alpha);
+        assert!(!res_b5.zero_false_positives_target_met);
+
+        // B = 6 at alpha = 0.01 (floor = ceil(log2(200)) = 8) must also fail closed.
+        let biased_b6_a01 = vec![0.50; 6];
+        let res_b6 = evaluate_intra_binary_aa(
+            &biased_b6_a01,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.01,
+            4178,
+            0,
+        );
+        assert!(!res_b6.false_positive_rate_within_alpha);
+        assert!(!res_b6.zero_false_positives_target_met);
+    }
+
+    #[test]
+    fn run_calibrate_aa_rejects_blocks_below_confirmatory_floor_for_alpha() {
+        let backend = native_backend();
+        let req_b5 = CalibrateAaRequest {
+            blocks: 5,
+            alpha: 0.05,
+            dry_run: true,
+            ..CalibrateAaRequest::default()
+        };
+        let err_b5 = run_calibrate_aa_with_backend(&req_b5, backend.as_ref())
+            .expect_err("B = 5 at alpha = 0.05 must be rejected below floor 6");
+        assert!(
+            err_b5.to_string().contains(">= 6"),
+            "unexpected error for B=5, alpha=0.05: {err_b5}"
+        );
+
+        let req_b6_a01 = CalibrateAaRequest {
+            blocks: 6,
+            alpha: 0.01,
+            dry_run: true,
+            ..CalibrateAaRequest::default()
+        };
+        let err_b6 = run_calibrate_aa_with_backend(&req_b6_a01, backend.as_ref())
+            .expect_err("B = 6 at alpha = 0.01 must be rejected below floor 8");
+        assert!(
+            err_b6.to_string().contains(">= 8"),
+            "unexpected error for B=6, alpha=0.01: {err_b6}"
         );
     }
 }

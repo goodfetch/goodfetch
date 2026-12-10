@@ -694,3 +694,96 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         path_cal.blocking_reasons
     );
 }
+
+fn summary_row_json(product: &str, family: &str, value: f64) -> serde_json::Value {
+    serde_json::json!({
+        "family": family,
+        "product": product,
+        "is_competitor": false,
+        "gate_passed": true,
+        "verified": 15,
+        "false_success": 0,
+        "failed": 0,
+        "primary_metric_value": value
+    })
+}
+
+fn summary_gate_payload(with_calibration: bool) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "mode": "release",
+        "claims": [
+            {
+                "family": "extraction",
+                "product": "collie",
+                "primary_metric": "task_p50_ms_verified",
+                "delta": 0.1,
+                "delta_approved_by_owner": true
+            },
+            {
+                "family": "http-crawl",
+                "product": "foxhound",
+                "primary_metric": "verified_tasks_per_second",
+                "delta": 0.1,
+                "delta_approved_by_owner": true
+            }
+        ],
+        "candidate_rows": [
+            summary_row_json("collie", "extraction", 100.0),
+            summary_row_json("foxhound", "http-crawl", 200.0)
+        ],
+        "previous_release_rows": [
+            summary_row_json("collie", "extraction", 100.0),
+            summary_row_json("foxhound", "http-crawl", 200.0)
+        ]
+    });
+    if with_calibration {
+        obj["calibration"] = serde_json::json!({
+            "schema_version": 1,
+            "calibrated": true,
+            "source": "ccx53-summary-test",
+            "blocks": 12,
+            "rope_delta": 0.05,
+            "chromium_control_rope_delta": 0.02,
+            "counted_work_rope_delta": 0.01,
+            "alpha": 0.05,
+            "adblock_callgrind_tolerance_pct": 1.0
+        });
+    }
+    obj
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test fixture write"
+)]
+fn summary_release_gate_fails_closed_when_calibration_omitted_and_passes_when_calibrated() {
+    let tmp = TempDir::new().expect("tempdir");
+    let uncal_summary = tmp.path().join("summary-no-cal.json");
+    std::fs::write(&uncal_summary, summary_gate_payload(false).to_string())
+        .expect("write summary without cal");
+    let uncal_res = evaluate_release_gate_path(&uncal_summary, ReleaseGateMode::Release);
+    assert_eq!(
+        uncal_res.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        uncal_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config"),
+        "expected uncalibrated_config when calibration omitted in SummaryGateInput, got {:?}",
+        uncal_res.blocking_reasons
+    );
+
+    let cal_summary = tmp.path().join("summary-with-cal.json");
+    std::fs::write(&cal_summary, summary_gate_payload(true).to_string())
+        .expect("write summary with cal");
+    let cal_res = evaluate_release_gate_path(&cal_summary, ReleaseGateMode::Release);
+    assert_eq!(
+        cal_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "expected calibrated summary gate to pass, got {:?}",
+        cal_res.blocking_reasons
+    );
+}

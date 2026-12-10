@@ -36,7 +36,6 @@ pub struct PairingKey {
     /// Stable host identity digest (`HostIdentityHard` SHA-256 fingerprint).
     pub host_id: String,
     /// Deterministic workload configuration digest preventing cross-workload pairing.
-    #[serde(default)]
     pub workload_digest: String,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
@@ -427,17 +426,18 @@ pub fn serialize_ndjson(records: &[Layer3TrialRecord]) -> Result<String, serde_j
 }
 
 /// Cell-block scope key targeted by a non-destructive interleaved `--redo`.
-type RedoBlockKey = (
-    String,
-    String,
-    String,
-    LifecycleKind,
-    String,
-    CompileAxis,
-    GuaranteeAxis,
-    u32,
-    u32,
-);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RedoBlockKey<'a> {
+    campaign: &'a str,
+    family: &'a str,
+    host_id: &'a str,
+    lifecycle: LifecycleKind,
+    workload_digest: &'a str,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    concurrency: u32,
+    block: u32,
+}
 
 /// Applies a non-destructive, interleaved `--redo` batch to an existing trial ledger.
 ///
@@ -478,7 +478,7 @@ pub fn apply_interleaved_redo(
         });
     }
 
-    let mut redo_arms_by_block: BTreeMap<RedoBlockKey, BTreeSet<&str>> = BTreeMap::new();
+    let mut redo_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
     for rec in redo_records {
         redo_arms_by_block
             .entry(redo_block_key(rec))
@@ -486,12 +486,12 @@ pub fn apply_interleaved_redo(
             .insert(rec.key.arm.as_str());
     }
 
-    let mut existing_arms_by_block: BTreeMap<RedoBlockKey, BTreeSet<&str>> = BTreeMap::new();
-    let mut max_gen_by_block: BTreeMap<RedoBlockKey, u32> = BTreeMap::new();
+    let mut existing_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
+    let mut max_gen_by_block: BTreeMap<RedoBlockKey<'_>, u32> = BTreeMap::new();
     for rec in existing.iter().filter(|r| r.is_active()) {
         let bk = redo_block_key(rec);
         existing_arms_by_block
-            .entry(bk.clone())
+            .entry(bk)
             .or_default()
             .insert(rec.key.arm.as_str());
         let entry = max_gen_by_block.entry(bk).or_insert(0);
@@ -503,7 +503,7 @@ pub fn apply_interleaved_redo(
             return Err(TrialLedgerError::InvalidRedo {
                 detail: format!(
                     "block {} in family `{}` only re-ran arm(s) {:?}; --redo must re-run both arms interleaved",
-                    bk.8, bk.1, new_arms
+                    bk.block, bk.family, new_arms
                 ),
             });
         }
@@ -513,7 +513,7 @@ pub fn apply_interleaved_redo(
                 return Err(TrialLedgerError::InvalidRedo {
                     detail: format!(
                         "block {} in family `{}` omitted existing arm(s) {:?}; --redo must re-interleave every arm",
-                        bk.8, bk.1, missing
+                        bk.block, bk.family, missing
                     ),
                 });
             }
@@ -523,7 +523,7 @@ pub fn apply_interleaved_redo(
     let mut merged = Vec::with_capacity(existing.len() + redo_records.len());
     for rec in existing {
         let mut cloned = rec.clone();
-        if cloned.is_active() && redo_arms_by_block.contains_key(&redo_block_key(&cloned)) {
+        if cloned.is_active() && redo_arms_by_block.contains_key(&redo_block_key(rec)) {
             cloned.archived = true;
             cloned.archived_at_utc = Some(archived_at_utc.to_owned());
             cloned.redo_reason = Some(reason);
@@ -533,7 +533,7 @@ pub fn apply_interleaved_redo(
 
     for rec in redo_records {
         let mut cloned = rec.clone();
-        let bk = redo_block_key(&cloned);
+        let bk = redo_block_key(rec);
         let prev_gen = max_gen_by_block.get(&bk).copied().unwrap_or(0);
         cloned.archived = false;
         cloned.archived_at_utc = None;
@@ -546,16 +546,16 @@ pub fn apply_interleaved_redo(
     Ok(merged)
 }
 
-fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey {
-    (
-        rec.key.campaign.clone(),
-        rec.family.clone(),
-        rec.key.host_id.clone(),
-        rec.lifecycle,
-        rec.key.workload_digest.clone(),
-        rec.key.compile_axis,
-        rec.key.guarantee_axis,
-        rec.key.concurrency,
-        rec.key.block,
-    )
+fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey<'_> {
+    RedoBlockKey {
+        campaign: rec.key.campaign.as_str(),
+        family: rec.family.as_str(),
+        host_id: rec.key.host_id.as_str(),
+        lifecycle: rec.lifecycle,
+        workload_digest: rec.key.workload_digest.as_str(),
+        compile_axis: rec.key.compile_axis,
+        guarantee_axis: rec.key.guarantee_axis,
+        concurrency: rec.key.concurrency,
+        block: rec.key.block,
+    }
 }

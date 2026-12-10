@@ -372,8 +372,6 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
 
 #[test]
 fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
-    use std::collections::BTreeMap;
-
     use goodfetch_bench::types::{Metric, MissingReason};
 
     let unmeasured_artifact = run_and_parse(&[
@@ -396,7 +394,7 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
     );
     assert_eq!(unmeasured_counted.counting_vfs, Metric::NotApplicable);
 
-    let measured_artifact = run_and_parse(&[
+    let synthetic_artifact = run_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
@@ -406,13 +404,33 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         "--scale",
         "1000",
     ]);
-    let measured_counted = measured_artifact.trials[0]
+    let synthetic_counted = synthetic_artifact.trials[0]
         .counted
         .as_ref()
         .expect("counted metrics");
     assert_eq!(
-        measured_counted.counted_work,
-        Metric::Measured(BTreeMap::new())
+        synthetic_counted.counted_work,
+        Metric::Missing(MissingReason::NotInstrumented)
+    );
+
+    let measured_artifact = run_and_parse(&[
+        "micro",
+        "parse-extract/dom-query-tree",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "4",
+    ]);
+    let measured_counted = measured_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert!(
+        matches!(measured_counted.counted_work, Metric::Measured(ref map) if !map.is_empty()),
+        "expected genuinely CountedWork-instrumented brick to emit non-empty Metric::Measured, got {:?}",
+        measured_counted.counted_work
     );
     assert_ne!(
         unmeasured_counted.counted_work,

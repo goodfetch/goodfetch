@@ -638,7 +638,7 @@ struct PublishArgs {
     #[arg(long)]
     correction_link: Option<String>,
     /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
-    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_PAIRED_BLOCKS)]
+    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS)]
     min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
@@ -1329,11 +1329,11 @@ fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
 }
 
 fn run_publish_cli(args: PublishArgs) -> ExitCode {
-    if args.min_blocks < goodfetch_bench::stats::MIN_PAIRED_BLOCKS {
+    if args.min_blocks < goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS {
         eprintln!(
             "error: `--min-blocks` ({}) must be at least {} (ADR 0025)",
             args.min_blocks,
-            goodfetch_bench::stats::MIN_PAIRED_BLOCKS
+            goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS
         );
         return ExitCode::from(2);
     }

@@ -39,14 +39,6 @@ pub const ROPE_DELTA_COUNTED_WORK: f64 = 0.01;
 /// Embedded default `calibration.toml` compiled into `goodfetch-bench`.
 const BUILTIN_CALIBRATION_TOML: &str = include_str!("../calibration.toml");
 
-const fn default_chromium_control_rope_delta() -> f64 {
-    ROPE_DELTA_CHROMIUM_CONTROL
-}
-
-const fn default_counted_work_rope_delta() -> f64 {
-    ROPE_DELTA_COUNTED_WORK
-}
-
 /// Fixed ADR 0025 (`D1`) practical equivalence (`SESOI`/`ROPE`) margin classes.
 ///
 /// Margins are fixed by product decision and never widened by measured host noise `sigma`.
@@ -146,16 +138,12 @@ pub struct CalibrationConfig {
     pub rope_delta: f64,
     /// Fixed `D1` Region of Practical Equivalence half-width `±Δ` (`±2%`) for
     /// `Goodfetch Chromium` vs `Control build` latency delta.
-    #[serde(default = "default_chromium_control_rope_delta")]
     pub chromium_control_rope_delta: f64,
     /// Fixed `D1` Region of Practical Equivalence half-width `±Δ` (`±1%`) for
     /// deterministic `Counted work`.
-    #[serde(default = "default_counted_work_rope_delta")]
     pub counted_work_rope_delta: f64,
     /// Confirmatory family-wise significance level `α` in `(0, 1)`.
     pub alpha: f64,
-    /// Deterministic hierarchical block bootstrap resample count.
-    pub bootstrap_resamples: usize,
     /// Calibrated `adblock` median-of-3 Callgrind tolerance percentage.
     pub adblock_callgrind_tolerance_pct: f64,
 }
@@ -212,12 +200,6 @@ impl CalibrationConfig {
             return Err(CalibrationConfigError::Invalid(format!(
                 "alpha ({}) must be finite and in (0.0, 1.0)",
                 self.alpha
-            )));
-        }
-        if self.bootstrap_resamples < 100 {
-            return Err(CalibrationConfigError::Invalid(format!(
-                "bootstrap_resamples ({}) must be >= 100",
-                self.bootstrap_resamples
             )));
         }
         if !self.adblock_callgrind_tolerance_pct.is_finite()

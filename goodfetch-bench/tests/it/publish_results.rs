@@ -19,7 +19,7 @@ use goodfetch_bench::publish::{
     publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
-    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
+    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, serialize_ndjson,
@@ -661,7 +661,7 @@ fn refuses_incomplete_unnamed_machine_missing_report_and_failed_same_work() {
         publish_run_with_git(&req, &git).expect_err("fewer than 5 blocks must fail"),
         PublishError::InsufficientTrials {
             found_blocks: 3,
-            required_blocks: MIN_PAIRED_BLOCKS,
+            required_blocks: MIN_EXPLORATORY_BLOCKS,
             ..
         }
     ));
@@ -1196,7 +1196,7 @@ fn review_regressions_redaction_json_min_blocks_and_claims_metadata() {
     assert!(!redacted.contains("bob@example.com"));
     assert_eq!(parsed["url"], "http://corpus.localhost/p1");
 
-    // S5: min_blocks < MIN_PAIRED_BLOCKS (5) is refused fail-closed.
+    // S5: min_blocks < MIN_EXPLORATORY_BLOCKS (5) is refused fail-closed.
     let tmp = tempfile::tempdir().expect("tempdir");
     let run_dir = tmp.path().join("run");
     let repo_root = tmp.path().join("repo");

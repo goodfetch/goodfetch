@@ -37,9 +37,6 @@ use crate::types::ExecutionClass;
 use crate::views::{ComputeRateCard, geometric_mean};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
-pub const MIN_PAIRED_BLOCKS: usize = 5;
-
-/// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
 pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
 
 /// Default confirmatory paired block count (`ceil(log2(2 * 100 / 0.05)) = 12`).
@@ -53,9 +50,6 @@ pub const MIN_MONTE_CARLO_RESAMPLES: usize = 9_999;
 
 /// Maximum candidate block failure fraction (`20%`) before marking `Unreliable`.
 pub const MAX_FAILURE_RATE_RELIABLE: f64 = 0.20;
-
-/// Default number of deterministic resamples carried for config compatibility.
-pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 2_000;
 
 /// Two-sided 95% standard normal quantile (`z_{0.975}`) for Wilson score intervals.
 const WILSON_Z95: f64 = 1.959_963_984_540_054;
@@ -253,8 +247,6 @@ pub struct PairedStatsConfig {
     /// Optional pre-registered hypothesis count `m` for confirmatory block floor
     /// and Monte Carlo resample sizing.
     pub expected_hypotheses: Option<usize>,
-    /// Legacy resample configuration knob retained for calibration config compatibility.
-    pub bootstrap_resamples: usize,
     /// Versioned compute rate card for cost-based primary metrics.
     pub rate_card: ComputeRateCard,
 }
@@ -273,7 +265,6 @@ impl PairedStatsConfig {
             correction: CorrectionMode::HolmBonferroni,
             execution_class: ExecutionClass::StrictExclusive,
             expected_hypotheses: None,
-            bootstrap_resamples: cal.bootstrap_resamples,
             rate_card: ComputeRateCard::default_public(),
         }
     }
@@ -518,10 +509,6 @@ impl PairedStatsConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Paired-block Standing comparison between `candidate_arm` and `rival_arm`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandingComparison {
@@ -530,13 +517,10 @@ pub struct StandingComparison {
     /// ADR 0025 family / scenario name.
     pub family: String,
     /// Deterministic `HostIdentityHard` SHA-256 fingerprint for this paired cell.
-    #[serde(default)]
     pub host_hard_hash: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`) for this paired cell.
-    #[serde(default = "default_lifecycle_warm")]
     pub lifecycle: LifecycleKind,
     /// Deterministic workload digest for this paired cell.
-    #[serde(default)]
     pub workload_digest: String,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
@@ -553,14 +537,11 @@ pub struct StandingComparison {
     /// Effective paired block count `B` (multi-task blocks count as 1 block each).
     pub blocks_total: usize,
     /// Required confirmatory paired-block floor `ceil(log2(2m / alpha))` for this campaign.
-    #[serde(default)]
     pub confirmatory_block_floor: usize,
     /// Whether this comparison ran in exploratory mode (`dev-isolated` or BH).
-    #[serde(default)]
     pub exploratory: bool,
     /// Whether this Standing is eligible for publication (`false` for `dev-isolated`,
     /// exploratory runs, invalidated runs, or `B < confirmatory_block_floor`).
-    #[serde(default = "default_true")]
     pub publishable: bool,
     /// Candidate completed blocks `k_ok`.
     pub candidate_blocks_ok: usize,
@@ -621,10 +602,6 @@ pub struct StandingComparison {
     pub reason: String,
     /// Propagated invalidation status.
     pub invalidation: InvalidationState,
-}
-
-const fn default_lifecycle_warm() -> LifecycleKind {
-    LifecycleKind::Warm
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2009,8 +1986,7 @@ mod tests {
         let mut shuffled = records.clone();
         shuffled.reverse();
 
-        let mut holm_cfg = PairedStatsConfig::confirmatory("foxhound");
-        holm_cfg.bootstrap_resamples = 1_000;
+        let holm_cfg = PairedStatsConfig::confirmatory("foxhound");
         let holm = compare_paired_blocks(&shuffled, &holm_cfg);
         assert_eq!(
             holm,
@@ -2124,8 +2100,7 @@ mod tests {
         let replicates = 150_u32;
         let blocks = 12_u32;
         let shift_15pct = 1.15_f64.ln();
-        let mut cfg = PairedStatsConfig::confirmatory("foxhound");
-        cfg.bootstrap_resamples = 200;
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
 
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let mut h0_false_positives = 0_u32;
@@ -2232,8 +2207,7 @@ mod tests {
                 records.push(make_single_task_block("raw", "foxhound", block, a));
                 records.push(make_single_task_block("raw", "spider", block, b));
             }
-            let mut cfg = PairedStatsConfig::confirmatory("foxhound");
-            cfg.bootstrap_resamples = 200;
+            let cfg = PairedStatsConfig::confirmatory("foxhound");
             let comps = compare_paired_blocks(&records, &cfg);
             prop_assert_eq!(comps.len(), 1);
             let comp = &comps[0];

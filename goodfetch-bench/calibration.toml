@@ -10,5 +10,4 @@ rope_delta = 0.05
 chromium_control_rope_delta = 0.02
 counted_work_rope_delta = 0.01
 alpha = 0.05
-bootstrap_resamples = 2000
 adblock_callgrind_tolerance_pct = 1.0

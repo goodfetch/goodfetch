@@ -17,13 +17,16 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo::rerun-if-env-changed=RUSTFLAGS");
     println!("cargo::rerun-if-env-changed=GOODFETCH_BENCH_ALLOCATOR");
+    println!("cargo::rerun-if-env-changed=GOODFETCH_MUSL_ORDER_FILE");
 
     let profile = detect_profile();
     let opt_level = std::env::var("OPT_LEVEL").unwrap_or_else(|_| "0".to_owned());
     let rustflags = collect_rustflags();
     let allocator = detect_allocator();
     let pgo_profile = extract_pgo_profile(&rustflags).unwrap_or_default();
-    let symbol_ordering = if has_symbol_ordering_flag(&rustflags) {
+    let musl_order_file =
+        std::env::var("GOODFETCH_MUSL_ORDER_FILE").is_ok_and(|v| !v.trim().is_empty());
+    let symbol_ordering = if has_symbol_ordering_flag(&rustflags) || musl_order_file {
         "enabled"
     } else {
         "disabled"
@@ -84,14 +87,18 @@ fn detect_allocator() -> String {
 
 fn extract_pgo_profile(flags: &[String]) -> Option<String> {
     for (idx, flag) in flags.iter().enumerate() {
-        if let Some(path) = flag.strip_prefix("-Cprofile-use=")
+        if let Some(path) = flag
+            .strip_prefix("-Cprofile-use=")
+            .or_else(|| flag.strip_prefix("-Cprofile_use="))
             && !path.is_empty()
         {
             return Some(path.to_owned());
         }
         if flag == "-C"
             && let Some(next) = flags.get(idx + 1)
-            && let Some(path) = next.strip_prefix("profile-use=")
+            && let Some(path) = next
+                .strip_prefix("profile-use=")
+                .or_else(|| next.strip_prefix("profile_use="))
             && !path.is_empty()
         {
             return Some(path.to_owned());

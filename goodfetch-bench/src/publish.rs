@@ -33,7 +33,7 @@ use crate::calibration::{
 use crate::compare::CompetitiveReport;
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::identity::HostIdentity;
-use crate::stats::{MIN_PAIRED_BLOCKS, PrimaryMetric, StandingComparison, StandingVerdict};
+use crate::stats::{MIN_EXPLORATORY_BLOCKS, PrimaryMetric, StandingComparison, StandingVerdict};
 use crate::trial_schema::{Layer3TrialRecord, parse_ndjson, serialize_ndjson};
 use crate::views::CellThreePlusOneViews;
 
@@ -1628,7 +1628,7 @@ pub struct PublishRequest {
     pub assets_out_dir: Option<PathBuf>,
     /// Optional link to the harness-correction commit or PR when the run commit differs only in harness files.
     pub correction_link: Option<String>,
-    /// Minimum required paired blocks per matrix cell (defaults to [`MIN_PAIRED_BLOCKS`]).
+    /// Minimum required paired blocks per matrix cell (defaults to [`MIN_EXPLORATORY_BLOCKS`]).
     pub min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction (`story:2-26`).
     pub proving_ground_seed: u64,
@@ -1651,7 +1651,7 @@ impl PublishRequest {
             release_tag: None,
             assets_out_dir: None,
             correction_link: None,
-            min_blocks: MIN_PAIRED_BLOCKS,
+            min_blocks: MIN_EXPLORATORY_BLOCKS,
             proving_ground_seed: crate::compare::DEFAULT_COMPARE_SEED,
             calibration_config: None,
         }
@@ -1702,11 +1702,11 @@ pub fn publish_run_with_git(
     req: &PublishRequest,
     git: &dyn GitInspector,
 ) -> Result<PublishOutcome, PublishError> {
-    // 1. Validate target (--version vs --commit) and completeness floor (B >= MIN_PAIRED_BLOCKS).
-    if req.min_blocks < MIN_PAIRED_BLOCKS {
+    // 1. Validate target (--version vs --commit) and completeness floor (B >= MIN_EXPLORATORY_BLOCKS).
+    if req.min_blocks < MIN_EXPLORATORY_BLOCKS {
         return Err(PublishError::InvalidRunData {
             reason: format!(
-                "`min_blocks` ({}) cannot be lower than ADR 0025's minimum paired-block floor ({MIN_PAIRED_BLOCKS})",
+                "`min_blocks` ({}) cannot be lower than ADR 0025's minimum paired-block floor ({MIN_EXPLORATORY_BLOCKS})",
                 req.min_blocks
             ),
         });

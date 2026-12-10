@@ -26,7 +26,7 @@ use crate::calibration::{
     load_calibrated_from_path,
 };
 use crate::stats::{
-    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
+    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
     compare_campaign_arms,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
@@ -278,12 +278,13 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
     };
 
     let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
-    if input.calibration.is_none()
+    if mode == ReleaseGateMode::Release
+        && input.calibration.is_none()
         && let Some(rel) = &input.calibration_path
     {
-        match load_calibrated_relative(base_dir, rel) {
+        match load_calibrated_relative(base_dir, rel, mode) {
             Ok(cfg) => input.calibration = Some(cfg),
-            Err(decision) => return decision(mode),
+            Err(decision) => return *decision,
         }
     }
     if let Some(rel) = &input.candidate_trials_path {
@@ -626,14 +627,14 @@ fn check_required_coverage(
                         .get(&(req_product.as_str(), fam.as_str()))
                         .copied()
                         .unwrap_or(0);
-                    if blocks < MIN_PAIRED_BLOCKS {
+                    if blocks < MIN_EXPLORATORY_BLOCKS {
                         *saw_insufficient = true;
                         blocking.push(BlockingReason {
                             product: req_product.clone(),
                             family_or_capability: fam.clone(),
                             kind: "insufficient_blocks".to_owned(),
                             message: format!(
-                                "family `{fam}` has {blocks} completed blocks (< {MIN_PAIRED_BLOCKS} minimum)"
+                                "family `{fam}` has {blocks} completed blocks (< {MIN_EXPLORATORY_BLOCKS} minimum)"
                             ),
                         });
                     }
@@ -741,7 +742,8 @@ fn fail_closed_insufficient(
 fn load_calibrated_relative(
     base_dir: &Path,
     rel: &Path,
-) -> Result<CalibrationConfig, Box<dyn FnOnce(ReleaseGateMode) -> ReleaseGateDecision>> {
+    mode: ReleaseGateMode,
+) -> Result<CalibrationConfig, Box<ReleaseGateDecision>> {
     let full = if rel.is_absolute() {
         rel.to_path_buf()
     } else {
@@ -749,16 +751,15 @@ fn load_calibrated_relative(
     };
     load_calibrated_from_path(&full).map_err(|err| {
         let msg = err.to_string();
-        match err {
-            CalibrationConfigError::Io { .. } => Box::new(move |mode| {
+        Box::new(match err {
+            CalibrationConfigError::Io { .. } => {
                 fail_closed_insufficient(mode, "missing_calibration_config", msg)
-            })
-                as Box<dyn FnOnce(ReleaseGateMode) -> ReleaseGateDecision>,
-            CalibrationConfigError::Uncalibrated { .. } => {
-                Box::new(move |mode| fail_closed_insufficient(mode, "uncalibrated_config", msg))
             }
-            _ => Box::new(move |mode| fail_closed_failed(mode, "invalid_calibration_config", msg)),
-        }
+            CalibrationConfigError::Uncalibrated { .. } => {
+                fail_closed_insufficient(mode, "uncalibrated_config", msg)
+            }
+            _ => fail_closed_failed(mode, "invalid_calibration_config", msg),
+        })
     })
 }
 
@@ -1003,6 +1004,13 @@ fn check_summary_calibration(
         };
         record_calibration_error(
             load_calibrated_from_path(&full).map(|_| ()),
+            blocking,
+            saw_insufficient,
+            saw_hard_failure,
+        );
+    } else {
+        record_calibration_error(
+            load_builtin_calibrated().map(|_| ()),
             blocking,
             saw_insufficient,
             saw_hard_failure,

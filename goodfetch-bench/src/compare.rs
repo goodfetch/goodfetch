@@ -373,7 +373,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             network_shaper,
             quiet_cores: &[],
             lock_path: req.lock_path.as_deref(),
-            build_profile: "release",
+            build_profile: "auto",
             reproduction_command: &req.reproduction_command,
         },
         backend,

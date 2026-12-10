@@ -739,7 +739,6 @@ mod native {
         let mut total_anon = 0u64;
         let mut saw_any = false;
         let mut denied_in_sample = 0usize;
-        let mut unreadable_in_sample = 0usize;
         for pid in &pids {
             match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
                 Ok(raw) => {
@@ -759,12 +758,9 @@ mod native {
                     acc.smaps_denied = true;
                     denied_in_sample += 1;
                 }
-                Err(_) => {
-                    unreadable_in_sample += 1;
-                }
+                Err(_) => {}
             }
         }
-        let _ = unreadable_in_sample;
         if saw_any {
             if guard.cgroup_dir.is_none() {
                 acc.peak_memory_bytes = Some(

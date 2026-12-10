@@ -5,12 +5,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use goodfetch_counted_work::CountedWork;
 use tokio::sync::mpsc;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{MicroError, TrialMode, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::telemetry::{TokioMetricsSnapshot, unmeasured_counted_work};
 use crate::types::Metric;
 
 /// Registered synthetic calibration bricks.
@@ -60,7 +59,6 @@ fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
     });
     let after = TokioMetricsSnapshot::capture(handle);
 
-    let work = CountedWork::default();
     let mut extra = BTreeMap::new();
     extra.insert("checksum".to_owned(), serde_json::json!(checksum));
     extra.insert("kind".to_owned(), serde_json::json!("cpu_bound"));
@@ -70,7 +68,7 @@ fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
         case: "cpu-bound".to_owned(),
         units_completed: iterations,
         unit_label: "iterations".to_owned(),
-        counted_work: snapshot_counted_work(&work),
+        counted_work: unmeasured_counted_work(),
         counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
@@ -117,7 +115,6 @@ fn run_async_wait(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError>
     });
     let after = TokioMetricsSnapshot::capture(handle);
 
-    let work = CountedWork::default();
     let mut extra = BTreeMap::new();
     extra.insert("per_wait_ms".to_owned(), serde_json::json!(per_wait_ms));
     extra.insert("kind".to_owned(), serde_json::json!("async_wait"));
@@ -127,7 +124,7 @@ fn run_async_wait(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError>
         case: "async-wait".to_owned(),
         units_completed: completed,
         unit_label: "waits".to_owned(),
-        counted_work: snapshot_counted_work(&work),
+        counted_work: unmeasured_counted_work(),
         counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,

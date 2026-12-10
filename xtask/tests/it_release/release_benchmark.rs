@@ -94,6 +94,17 @@ fn sample_gate_input(collie_false_success: u64, collie_p50_ms: u64) -> String {
             "host_class": "local-controlled",
             "host_label": "owner-workstation",
             "refused_by_host_gates": false
+        },
+        "calibration": {
+            "schema_version": 1,
+            "calibrated": true,
+            "source": "ccx53-release-test",
+            "blocks": 12,
+            "rope_delta": 0.05,
+            "chromium_control_rope_delta": 0.02,
+            "counted_work_rope_delta": 0.01,
+            "alpha": 0.05,
+            "adblock_callgrind_tolerance_pct": 1.0
         }
     })
     .to_string()

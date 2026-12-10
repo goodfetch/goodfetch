@@ -223,7 +223,7 @@ fn calibration_loader_rejects_invalid_blocks_below_floor() {
     let path = dir.path().join("bad-calibration.toml");
     std::fs::write(
         &path,
-        "schema_version = 1\ncalibrated = true\nsource = \"test\"\nblocks = 3\nrope_delta = 0.05\nalpha = 0.05\nbootstrap_resamples = 2000\nadblock_callgrind_tolerance_pct = 1.0\n",
+        "schema_version = 1\ncalibrated = true\nsource = \"test\"\nblocks = 3\nrope_delta = 0.05\nchromium_control_rope_delta = 0.02\ncounted_work_rope_delta = 0.01\nalpha = 0.05\nadblock_callgrind_tolerance_pct = 1.0\n",
     )
     .expect("write bad toml");
     let err = load_calibration_from_path(&path).expect_err("blocks < 5 must fail closed");

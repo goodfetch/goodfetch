@@ -143,3 +143,43 @@ fn serve_first_prints_the_certificate_authority_it_serves_under() {
         Some(proving_ground.certificate_authority().as_str())
     );
 }
+
+#[test]
+fn serve_accepts_bounded_workers_flag() {
+    let mut args = goodfetch_test_support::serve_arguments(
+        341,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--workers".to_owned(), "2".to_owned()]);
+
+    let proving_ground = ProvingGround::start_with(&args);
+    let answer = proving_ground.get(&proving_ground.url("catalog.test", "/catalog/1"));
+
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
+#[test]
+fn serve_rejects_zero_workers() {
+    let mut args = goodfetch_test_support::serve_arguments(
+        341,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--workers".to_owned(), "0".to_owned()]);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+        .args(&args)
+        .env_clear()
+        .output()
+        .expect("the Proving ground starts");
+
+    assert!(
+        !output.status.success(),
+        "expected --workers 0 to fail, stdout={:?}, stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -770,13 +770,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
-                    match WarmAdapterSession::start(
+                    match WarmAdapterSession::start_with_class(
                         backend,
                         comp,
                         profile,
                         &[],
                         PageCacheMode::Unchanged,
                         Duration::from_secs(30),
+                        execution_class,
                     ) {
                         Ok(warm) => {
                             warm_sessions.insert(comp.manifest.name.clone(), warm);
@@ -814,6 +815,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 }
             }
 
+            let cell_records_start = new_records.len();
             for block in 0..req.blocks.max(1) {
                 let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
                 shuffle_indices(&mut order, &mut rng);
@@ -880,8 +882,15 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 }
             }
 
-            for (_, warm) in warm_sessions {
-                let _ = warm.close();
+            for (comp_name, warm) in warm_sessions {
+                let survivors = warm.close();
+                if survivors > 0 {
+                    propagate_warm_close_orphans(
+                        &mut new_records[cell_records_start..],
+                        &comp_name,
+                        survivors,
+                    );
+                }
             }
         }
     }
@@ -1021,6 +1030,34 @@ fn failed_exec(lifecycle: LifecycleKind, detail: String) -> AdapterTrialExecutio
         surviving_children: 0,
         output: None,
         diagnostic: Some(detail),
+    }
+}
+
+/// Propagates any non-zero surviving-child count returned by
+/// [`WarmAdapterSession::close`] into every warm trial recorded for `product`
+/// in the current cell, failing those blocks and the cell (#4719).
+pub(crate) fn propagate_warm_close_orphans(
+    cell_records: &mut [Layer3TrialRecord],
+    product: &str,
+    surviving_children: u32,
+) {
+    if surviving_children == 0 {
+        return;
+    }
+    let reason = format!(
+        "warm session for `{product}` left {surviving_children} surviving child process(es) after quit"
+    );
+    for rec in cell_records {
+        if rec.product == product && rec.lifecycle == LifecycleKind::Warm {
+            rec.surviving_children = rec.surviving_children.saturating_add(surviving_children);
+            match &mut rec.failed_reason {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&reason);
+                }
+                None => rec.failed_reason = Some(reason.clone()),
+            }
+        }
     }
 }
 
@@ -1615,5 +1652,116 @@ mod tests {
             err.to_string().contains("--redo-reason"),
             "unexpected error: {err}"
         );
+    }
+
+    fn make_passing_warm_trial(
+        req: &CompareRequest,
+        host: &HostIdentity,
+        comp: &LoadedCompetitor,
+        spec: &AdapterTrialSpec,
+        attempt_id: &str,
+    ) -> Layer3TrialRecord {
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.2,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 5,
+                items: Vec::new(),
+                browser_launched: false,
+                elapsed_ms: 200.0,
+                collie_actions: None,
+            }),
+            diagnostic: None,
+        };
+        let mut rec = build_trial_record(
+            req,
+            "abc123",
+            host,
+            comp,
+            &comp.manifest.name,
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            attempt_id,
+            spec,
+            &exec,
+            None,
+            None,
+            None,
+        );
+        rec.verified_results = 5;
+        rec.same_work_ok = true;
+        rec.oracle_ok = true;
+        rec
+    }
+
+    #[test]
+    fn propagate_warm_close_orphans_fails_cell_and_preserves_other_products() {
+        let ws = default_workspace_root();
+        let foxhound = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let spider = load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws)
+            .expect("load spider");
+        let req = test_compare_request(ws, "foxhound", "raw", 5, 42);
+        let host = test_host_identity();
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://realistic.localhost:8080/sites/5/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 5,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+
+        let mut records = vec![
+            make_passing_warm_trial(&req, &host, &foxhound, &spec, "fx-b0"),
+            make_passing_warm_trial(&req, &host, &spider, &spec, "sp-b0"),
+        ];
+        assert!(!records[0].is_failed_or_disqualified());
+        assert!(!records[1].is_failed_or_disqualified());
+
+        propagate_warm_close_orphans(&mut records, "foxhound", 2);
+
+        assert_eq!(records[0].surviving_children, 2);
+        assert!(records[0].is_failed_or_disqualified());
+        assert!(
+            records[0]
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("2 surviving child")),
+            "expected surviving child diagnostic, got {:?}",
+            records[0].failed_reason
+        );
+        assert_eq!(records[1].surviving_children, 0);
+        assert!(!records[1].is_failed_or_disqualified());
+
+        let views = build_views(&records, &ComputeRateCard::default_public()).expect("views");
+        let fx_view = views
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("foxhound view");
+        let sp_view = views
+            .iter()
+            .find(|v| v.arm == "spider")
+            .expect("spider view");
+        assert_eq!(fx_view.blocks_completed, 0);
+        assert!((fx_view.completion_rate - 0.0).abs() < 1e-12);
+        assert_eq!(sp_view.blocks_completed, 1);
+        assert!((sp_view.completion_rate - 1.0).abs() < 1e-12);
     }
 }

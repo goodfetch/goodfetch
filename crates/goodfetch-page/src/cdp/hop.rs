@@ -38,10 +38,12 @@ pub(crate) enum HopEvent {
     /// A request was challenged.
     AuthRequired(AuthChallenge),
     /// The response of the hop `network_id` arrived, from the network or,
-    /// unless `from_the_network`, from the cache or a service worker.
+    /// unless `from_the_network`, from the cache or a service worker, with
+    /// `header_encoded` wire header bytes reported by CDP.
     ResponseReceived {
         network_id: String,
         from_the_network: bool,
+        header_encoded: u64,
     },
     /// Decoded body bytes arrived for `network_id`.
     DataReceived {
@@ -79,6 +81,7 @@ impl HopEvents {
             if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
                 return Some(HopEvent::ResponseReceived {
                     from_the_network: cdp_response::from_the_network(&received.response),
+                    header_encoded: cdp_response::header_encoded_bytes(&received.response),
                     network_id: received.request_id,
                 });
             }

@@ -171,6 +171,18 @@ pub(crate) fn encoded_bytes(encoded: f64) -> Option<u64> {
     (encoded.is_finite() && encoded >= 1.0).then_some(encoded as u64)
 }
 
+/// The wire bytes of a response's headers reported on
+/// `Network.responseReceived`, falling back to `headersText` when
+/// `encodedDataLength` is absent or zero.
+pub(crate) fn header_encoded_bytes(response: &network::Response) -> u64 {
+    encoded_bytes(response.encoded_data_length).unwrap_or_else(|| {
+        response
+            .headers_text
+            .as_deref()
+            .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+    })
+}
+
 /// Whether `response`, as the browser handed it to the page, came from
 /// the network: an `http:` or `https:` response that neither a cache nor
 /// a service worker answered, so its load counts the bytes it took.

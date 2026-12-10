@@ -133,7 +133,8 @@ use crate::cdp::driver::cdp_response::{
 };
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
-    CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, SocketFrame, TargetSession,
+    CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, ResponseBody, SocketFrame,
+    TargetSession,
 };
 use crate::errors::events_lost;
 use crate::page_children::{Child, ChildKind, OnChild};
@@ -1522,7 +1523,11 @@ async fn body_bytes(
             .get(browser)
             .and_then(|tracked| tracked.session.clone())
     };
-    shared.cdp.response_body(browser, session.as_ref()).await
+    match shared.cdp.response_body(browser, session.as_ref()).await {
+        ResponseBody::Bytes(bytes) => Ok(Some(bytes)),
+        ResponseBody::NotFound | ResponseBody::Failed => Ok(None),
+        ResponseBody::PastAMessage => Err(PastAMessage),
+    }
 }
 
 /// Builds a job for the page's response observer when it keeps `response`'s

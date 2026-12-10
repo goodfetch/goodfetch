@@ -4,6 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use goodfetch_bench::calibration::{
+    CalibrationConfigError, load_builtin_calibration, save_calibration_to_path,
+};
 use goodfetch_bench::compare::{
     COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
 };
@@ -419,6 +422,11 @@ fn build_synthetic_run(
         serialize_ndjson(&trials).expect("serialize trials"),
     )
     .expect("write trials.ndjson");
+    let mut cal = load_builtin_calibration();
+    cal.calibrated = true;
+    "synthetic-ccx53-calibrated".clone_into(&mut cal.source);
+    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
+        .expect("write calibrated calibration.toml");
 
     (report, trials)
 }
@@ -1392,5 +1400,59 @@ fn review_regression_is_on_main_rejects_feature_branch_and_accepts_origin_main()
             .is_on_main(&repo_root, &origin_main_sha)
             .expect("check origin/main"),
         "commit on origin/main ahead of lagging local main must be accepted"
+    );
+}
+
+#[test]
+fn publish_rejects_uncalibrated_or_missing_calibration_config() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path().join("repo");
+    let run_dir = tmp.path().join("run");
+    let git = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+    build_synthetic_run(&run_dir, VERSION_COMMIT, 6, host, true);
+
+    // 1. Overwrite run_dir/calibration.toml with `calibrated = false` -> rejected fail-closed.
+    let uncal = load_builtin_calibration();
+    assert!(!uncal.calibrated);
+    save_calibration_to_path(&run_dir.join("calibration.toml"), &uncal)
+        .expect("write uncalibrated calibration.toml");
+    let mut req = PublishRequest::new(run_dir.clone(), repo_root.clone());
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-10").expect("date"));
+    let err_uncal =
+        publish_run_with_git(&req, &git).expect_err("uncalibrated run calibration.toml must fail");
+    assert!(
+        matches!(
+            err_uncal,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error, got: {err_uncal:?}"
+    );
+
+    // 2. Removing run_dir/calibration.toml falls back to uncalibrated built-in -> rejected fail-closed.
+    std::fs::remove_file(run_dir.join("calibration.toml")).expect("remove calibration.toml");
+    let err_missing = publish_run_with_git(&req, &git)
+        .expect_err("missing calibration.toml with uncalibrated built-in must fail");
+    assert!(
+        matches!(
+            err_missing,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error on built-in fallback, got: {err_missing:?}"
+    );
+
+    // 3. Explicit `--calibration-config` pointing to an uncalibrated file -> rejected fail-closed.
+    let explicit_uncal = tmp.path().join("explicit-uncal.toml");
+    save_calibration_to_path(&explicit_uncal, &uncal).expect("write explicit uncal");
+    req.calibration_config = Some(explicit_uncal);
+    let err_explicit = publish_run_with_git(&req, &git)
+        .expect_err("explicit uncalibrated --calibration-config must fail");
+    assert!(
+        matches!(
+            err_explicit,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error on explicit path, got: {err_explicit:?}"
     );
 }

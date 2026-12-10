@@ -14,6 +14,10 @@
 //! `SESOI`/`ROPE` margins (`±5%` / `±2%` / `±1%`), and runs automated
 //! calibration artifact self-checks.
 
+//! Size: one cohesive concern — empirical A/A variance-component calibration
+//! (`just bench calibrate-aa`: platform pre-check, probe execution, Standing A/A
+//! evaluation, variance decomposition, self-checks, and gated config persistence).
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,6 +27,7 @@ use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::HostBackend;
+use crate::bricks::resolve_target;
 use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
     DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL,
@@ -41,7 +46,7 @@ use crate::trial_schema::{
 };
 use crate::types::{
     CommandSpec, CoreAssignment, CpuUsage, ExecutionClass, MemorySample, Metric, MissingReason,
-    NetworkShaperMode, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
+    NetworkShaperMode, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
     TransparentHugePagesState,
 };
 
@@ -56,7 +61,7 @@ pub const DEFAULT_AA_BLOCKS: u32 = 15;
 pub const AA_CALIBRATION_REPLICATES: usize = 299;
 
 /// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
-pub const DEFAULT_AA_PROBE_BRICK: &str = "html/dom-parse";
+pub const DEFAULT_AA_PROBE_BRICK: &str = "parse-extract/dom-query-tree";
 
 /// Deterministic `envp` padding sizes (bytes) used to isolate `sigma_env`
 /// (`0`, `1 KiB`, `8 KiB`).
@@ -199,7 +204,7 @@ pub struct CalibrateAaRequest {
     pub alpha: f64,
     /// Deterministic PRNG seed for interleaving and dry-run synthesis.
     pub seed: u64,
-    /// Layer 1 brick `<family>/<case>` executed by live A/A probes (default: `html/dom-parse`).
+    /// Layer 1 brick `<family>/<case>` executed by live A/A probes (default: `parse-extract/dom-query-tree`).
     pub probe_brick: String,
     /// Distinct rebuild binary paths compared to measure `sigma_build`
     /// (at least two distinct paths are required for publishable `strict-exclusive`
@@ -311,12 +316,31 @@ pub fn run_calibrate_aa_with_backend(
             req.alpha
         )));
     }
+    match resolve_target(&req.probe_brick) {
+        Ok(list) if list.len() == 1 => {}
+        Ok(_) => {
+            return Err(MicroError::InvalidArgument(format!(
+                "--probe-brick must resolve to a single `<family>/<case>`, got `{}`",
+                req.probe_brick
+            )));
+        }
+        Err(err) => return Err(err),
+    }
 
     let execution_class = if req.allow_dev_slot {
         ExecutionClass::DevIsolated
     } else {
         ExecutionClass::StrictExclusive
     };
+    if req.write_config.is_some()
+        && (req.dry_run || execution_class != ExecutionClass::StrictExclusive)
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "refusing --write-config: persisting calibration.toml requires a non-dry-run strict-exclusive calibrate-aa run (dry_run={}, execution_class={})",
+            req.dry_run,
+            execution_class.label()
+        )));
+    }
     let distinct_binaries = distinct_compare_binaries(&req.compare_binaries);
     if !req.dry_run
         && execution_class == ExecutionClass::StrictExclusive
@@ -398,11 +422,9 @@ pub fn run_calibrate_aa_with_backend(
         RopeMarginClass::ThroughputMemoryCost,
     );
     let adblock_tol = ((3.0 * variance.sigma_exec * 100.0).clamp(0.5, 5.0) * 100.0).round() / 100.0;
-    let derived_config = CalibrationConfig {
+    let mut derived_config = CalibrationConfig {
         schema_version: CALIBRATION_SCHEMA_VERSION,
-        calibrated: !req.dry_run
-            && execution_class == ExecutionClass::StrictExclusive
-            && variance.sigma_build.is_measured(),
+        calibrated: false,
         source: if req.dry_run {
             "calibrate-aa-dry-run".to_owned()
         } else {
@@ -426,20 +448,18 @@ pub fn run_calibrate_aa_with_backend(
         execution_class,
     );
 
-    if let Some(config_path) = req.write_config.as_deref() {
-        save_calibration_to_path(config_path, &derived_config)
-            .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
-    }
+    let can_calibrate = !req.dry_run
+        && execution_class == ExecutionClass::StrictExclusive
+        && session.host_warnings.is_empty()
+        && variance.sigma_build.is_measured()
+        && self_check.passed;
+    derived_config.calibrated = can_calibrate;
 
     let report = CalibrateAaReport {
         schema_version: CALIBRATE_REPORT_SCHEMA_VERSION.to_owned(),
         dry_run: req.dry_run,
         execution_class,
-        publishable: !req.dry_run
-            && execution_class.publishable()
-            && session.host_warnings.is_empty()
-            && variance.sigma_build.is_measured()
-            && self_check.passed,
+        publishable: can_calibrate && execution_class.publishable(),
         precheck,
         intra_binary_aa,
         variance,
@@ -450,6 +470,18 @@ pub fn run_calibrate_aa_with_backend(
     };
 
     write_pretty_json(req.json_out.as_deref(), &report, "CalibrateAaReport")?;
+    if let Some(config_path) = req.write_config.as_deref() {
+        if !can_calibrate {
+            return Err(MicroError::InvalidArgument(format!(
+                "refusing --write-config `{}`: calibration config can only be persisted as calibrated=true for non-dry-run strict-exclusive runs with passing self-checks (failures: {})",
+                config_path.display(),
+                report.self_check.failures.join("; ")
+            )));
+        }
+        save_calibration_to_path(config_path, &report.derived_config)
+            .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
+    }
+
     Ok(report)
 }
 
@@ -956,6 +988,49 @@ fn run_aa_probe(
         sample_interval: Duration::from_millis(50),
     };
     let run = backend.run_workload(&spec)?;
+    match run.termination {
+        RunTermination::Exited { code: Some(0) } => {}
+        RunTermination::Exited { code: Some(code) } => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!(
+                    "calibrate-aa worker `{}` exited with non-zero status code {code}",
+                    exe.display()
+                ),
+            });
+        }
+        RunTermination::Exited { code: None } => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!(
+                    "calibrate-aa worker `{}` terminated by signal",
+                    exe.display()
+                ),
+            });
+        }
+        RunTermination::TimedOut => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!("calibrate-aa worker `{}` timed out", exe.display()),
+            });
+        }
+        RunTermination::Cancelled => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!("calibrate-aa worker `{}` was cancelled", exe.display()),
+            });
+        }
+    }
+    if run.surviving_children > 0 {
+        return Err(MicroError::WorkerFailed {
+            brick: probe_brick.to_owned(),
+            detail: format!(
+                "calibrate-aa worker `{}` left {} surviving child process(es)",
+                exe.display(),
+                run.surviving_children
+            ),
+        });
+    }
     Ok(run.usage.wall_seconds.max(1e-6))
 }
 

@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::calibration::{
+    CalibrationConfigError, load_builtin_calibrated, load_calibrated_from_path,
+};
 use crate::compare::CompetitiveReport;
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::identity::HostIdentity;
@@ -124,6 +127,10 @@ pub enum PublishError {
         /// Why the run cannot be published.
         reason: String,
     },
+
+    /// Calibration configuration is invalid, unreadable, or uncalibrated (`calibrated = false`).
+    #[error(transparent)]
+    Calibration(#[from] CalibrationConfigError),
 
     /// Machine identity in `HostIdentity` is incomplete or unnamed.
     #[error("run machine is not fully named; missing or unknown fields: {}", missing_fields.join(", "))]
@@ -1625,6 +1632,10 @@ pub struct PublishRequest {
     pub min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction (`story:2-26`).
     pub proving_ground_seed: u64,
+    /// Optional explicit calibrated `calibration.toml` path (when omitted, checks
+    /// `<run_dir>/calibration.toml`, `<repo_root>/goodfetch-bench/calibration.toml`,
+    /// and the built-in config via [`load_builtin_calibrated`]).
+    pub calibration_config: Option<PathBuf>,
 }
 
 impl PublishRequest {
@@ -1642,6 +1653,7 @@ impl PublishRequest {
             correction_link: None,
             min_blocks: MIN_PAIRED_BLOCKS,
             proving_ground_seed: crate::compare::DEFAULT_COMPARE_SEED,
+            calibration_config: None,
         }
     }
 }
@@ -1705,8 +1717,10 @@ pub fn publish_run_with_git(
     // 2. Load report.json and trials file from run_dir (missing report => failed same-work / incomplete).
     let (report, trials) = load_run_artifacts(&req.run_dir)?;
 
-    // 3. Validate publishable flag, named machine, same-work, and minimum blocks/trials.
+    // 3. Validate publishable flag, named machine, same-work, minimum blocks/trials,
+    //    and fail-closed calibrated calibration.toml (#4456).
     validate_report_and_trials(&report, &trials, req.min_blocks)?;
+    require_publish_calibration(req)?;
 
     // 4. Validate commit and harness-only diff rule.
     let (version_str, folder_name, release_tag, harness_correction) = match &target {
@@ -1971,6 +1985,25 @@ fn load_run_artifacts(
     };
 
     Ok((report, trials))
+}
+
+fn require_publish_calibration(req: &PublishRequest) -> Result<(), PublishError> {
+    if let Some(path) = req.calibration_config.as_deref() {
+        load_calibrated_from_path(path)?;
+        return Ok(());
+    }
+    let run_cal = req.run_dir.join("calibration.toml");
+    if run_cal.is_file() {
+        load_calibrated_from_path(&run_cal)?;
+        return Ok(());
+    }
+    let repo_cal = req.repo_root.join("goodfetch-bench/calibration.toml");
+    if repo_cal.is_file() {
+        load_calibrated_from_path(&repo_cal)?;
+        return Ok(());
+    }
+    load_builtin_calibrated()?;
+    Ok(())
 }
 
 fn validate_report_and_trials(

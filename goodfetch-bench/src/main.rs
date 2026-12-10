@@ -639,6 +639,9 @@ struct PublishArgs {
     /// Proving ground seed recorded for standalone reproduction.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
     seed: u64,
+    /// Optional explicit calibrated `calibration.toml` path.
+    #[arg(long)]
+    calibration_config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -1348,6 +1351,7 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         correction_link: args.correction_link,
         min_blocks: args.min_blocks,
         proving_ground_seed: args.seed,
+        calibration_config: args.calibration_config,
     };
     match publish_run(&request) {
         Ok(outcome) => {

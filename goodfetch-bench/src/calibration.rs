@@ -119,6 +119,14 @@ pub enum CalibrationConfigError {
     /// Domain invariant violation (for example `blocks < 5` or non-finite `rope_delta`).
     #[error("invalid calibration config: {0}")]
     Invalid(String),
+    /// Configuration has `calibrated = false` where an empirically calibrated config is required.
+    #[error(
+        "calibration config (source `{provenance}`) is not calibrated (`calibrated = false`); run `just bench calibrate-aa --write-config ...` on a quiet strict-exclusive host before release-gate or publish"
+    )]
+    Uncalibrated {
+        /// Provenance label recorded on the rejected config (`CalibrationConfig::source`).
+        provenance: String,
+    },
 }
 
 /// Persistent A/A-calibrated statistical parameters for `goodfetch-bench`.
@@ -222,6 +230,25 @@ impl CalibrationConfig {
         }
         Ok(())
     }
+
+    /// Validates every domain invariant and requires `self.calibrated == true`.
+    ///
+    /// Consumed by fail-closed publishable and release-gate flows so pre-Baseline-0
+    /// defaults or dry-run/dev-isolated configs are rejected automatically (`#4456`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CalibrationConfigError::Invalid`] if any parameter is out of range,
+    /// or [`CalibrationConfigError::Uncalibrated`] if `self.calibrated` is `false`.
+    pub fn require_calibrated(&self) -> Result<(), CalibrationConfigError> {
+        self.validate()?;
+        if !self.calibrated {
+            return Err(CalibrationConfigError::Uncalibrated {
+                provenance: self.source.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Parses and validates the built-in `goodfetch-bench/calibration.toml`.
@@ -229,6 +256,19 @@ impl CalibrationConfig {
 pub fn load_builtin_calibration() -> CalibrationConfig {
     parse_calibration_toml(BUILTIN_CALIBRATION_TOML)
         .expect("invariant: built-in calibration.toml is valid")
+}
+
+/// Loads the built-in `goodfetch-bench/calibration.toml` and fails closed unless
+/// `calibrated == true`.
+///
+/// # Errors
+///
+/// Returns [`CalibrationConfigError::Uncalibrated`] while pre-Baseline-0 defaults
+/// remain active.
+pub fn load_builtin_calibrated() -> Result<CalibrationConfig, CalibrationConfigError> {
+    let config = load_builtin_calibration();
+    config.require_calibrated()?;
+    Ok(config)
 }
 
 /// Parses and validates a [`CalibrationConfig`] from TOML text.
@@ -244,6 +284,18 @@ pub fn parse_calibration_toml(raw: &str) -> Result<CalibrationConfig, Calibratio
         })?;
     parsed.validate()?;
     Ok(parsed)
+}
+
+/// Parses and validates a [`CalibrationConfig`] from TOML text and fails closed
+/// unless `calibrated == true`.
+///
+/// # Errors
+///
+/// Returns [`CalibrationConfigError`] on parse, validation, or uncalibrated failure.
+pub fn parse_calibrated_toml(raw: &str) -> Result<CalibrationConfig, CalibrationConfigError> {
+    let config = parse_calibration_toml(raw)?;
+    config.require_calibrated()?;
+    Ok(config)
 }
 
 /// Reads, parses, and validates a [`CalibrationConfig`] from `path`.
@@ -263,6 +315,18 @@ pub fn load_calibration_from_path(
         source,
     })?;
     parse_calibration_toml(&raw)
+}
+
+/// Reads, parses, and validates a [`CalibrationConfig`] from `path`, failing closed
+/// unless `calibrated == true`.
+///
+/// # Errors
+///
+/// Returns [`CalibrationConfigError`] on I/O, parse, validation, or uncalibrated failure.
+pub fn load_calibrated_from_path(path: &Path) -> Result<CalibrationConfig, CalibrationConfigError> {
+    let config = load_calibration_from_path(path)?;
+    config.require_calibrated()?;
+    Ok(config)
 }
 
 /// Validates and writes a [`CalibrationConfig`] as TOML to `path`.
@@ -482,5 +546,51 @@ mod tests {
         assert!((cfg.rope_delta_for(RopeMarginClass::ThroughputMemoryCost) - 0.05).abs() < 1e-12);
         assert!((cfg.rope_delta_for(RopeMarginClass::ChromiumVsControl) - 0.02).abs() < 1e-12);
         assert!((cfg.rope_delta_for(RopeMarginClass::CountedWork) - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn calibrated_readers_reject_uncalibrated_and_accept_calibrated_configs() {
+        let err = load_builtin_calibrated()
+            .expect_err("built-in pre-Baseline-0 calibration.toml must fail closed");
+        assert!(
+            matches!(err, CalibrationConfigError::Uncalibrated { ref provenance } if provenance == "pre-baseline-0-default"),
+            "expected Uncalibrated for built-in default, got: {err:?}"
+        );
+
+        let mut cfg = load_builtin_calibration();
+        assert!(matches!(
+            cfg.require_calibrated(),
+            Err(CalibrationConfigError::Uncalibrated { .. })
+        ));
+
+        let uncalibrated_toml = toml::to_string_pretty(&cfg).expect("serialize uncalibrated");
+        assert!(matches!(
+            parse_calibrated_toml(&uncalibrated_toml),
+            Err(CalibrationConfigError::Uncalibrated { .. })
+        ));
+
+        cfg.calibrated = true;
+        "ccx53-baseline-0".clone_into(&mut cfg.source);
+        cfg.require_calibrated()
+            .expect("calibrated config must pass require_calibrated");
+        let calibrated_toml = toml::to_string_pretty(&cfg).expect("serialize calibrated");
+        let parsed = parse_calibrated_toml(&calibrated_toml)
+            .expect("calibrated TOML must pass parse_calibrated_toml");
+        assert_eq!(parsed, cfg);
+
+        let mut uncal_cfg = load_builtin_calibration();
+        uncal_cfg.calibrated = false;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uncal_path = dir.path().join("uncal.toml");
+        let cal_path = dir.path().join("cal.toml");
+        save_calibration_to_path(&uncal_path, &uncal_cfg).expect("write uncal");
+        save_calibration_to_path(&cal_path, &cfg).expect("write cal");
+
+        assert!(matches!(
+            load_calibrated_from_path(&uncal_path),
+            Err(CalibrationConfigError::Uncalibrated { .. })
+        ));
+        let loaded = load_calibrated_from_path(&cal_path).expect("load calibrated file");
+        assert_eq!(loaded, cfg);
     }
 }

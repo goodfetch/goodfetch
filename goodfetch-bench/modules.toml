@@ -37,6 +37,7 @@ baseline = [
 bricks = ["schema", "telemetry", "types", "workloads"]
 calibrate = [
     "backend",
+    "bricks",
     "calibration",
     "competitor",
     "identity",
@@ -96,7 +97,7 @@ pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema", "types"]
-publish = ["compare", "competitor", "identity", "stats", "trial_schema", "views"]
+publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
 release_gate = ["calibration", "stats", "trial_schema", "views"]
 runner = [
     "backend",

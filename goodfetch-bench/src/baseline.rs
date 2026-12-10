@@ -460,6 +460,14 @@ pub fn run_baseline_0_with_backend(
     let mut required_families: BTreeMap<String, Vec<String>> = BTreeMap::new();
     required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
     required_families.insert("collie".to_owned(), vec!["browser".to_owned()]);
+    let gate_calibration = if req.dry_run && req.calibration_config.is_none() {
+        let mut dry_cal = calibration.clone();
+        dry_cal.calibrated = true;
+        "baseline-0-dry-run-fixture".clone_into(&mut dry_cal.source);
+        dry_cal
+    } else {
+        calibration.clone()
+    };
     let gate_input = ReleaseGateInput {
         candidate_version: req.candidate_version.clone(),
         required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
@@ -472,6 +480,8 @@ pub fn run_baseline_0_with_backend(
         rate_card,
         rope_delta: calibration.rope_delta,
         declared_views_valid: Some(true),
+        calibration: Some(gate_calibration),
+        calibration_path: None,
     };
     let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
     let self_check =

@@ -4,6 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_bench::calibration::{
+    CalibrationConfig, load_builtin_calibration, save_calibration_to_path,
+};
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::open_loop::histogram::{
     DEFAULT_HIGHEST_NS, DEFAULT_LOWEST_NS, DEFAULT_SIGFIGS, HdrHistogram,
@@ -427,6 +430,9 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
     );
 
     // 3. Empty candidate_trials -> InsufficientData.
+    let mut calibrated_fixture = load_builtin_calibration();
+    calibrated_fixture.calibrated = true;
+    "synthetic-calibrated-test".clone_into(&mut calibrated_fixture.source);
     let empty_input = ReleaseGateInput {
         candidate_version: "0.1.0-rc.1".to_owned(),
         required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
@@ -442,6 +448,8 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
+        calibration: Some(calibrated_fixture),
+        calibration_path: None,
     };
     let empty_res = evaluate_release_gate_input(&empty_input, ReleaseGateMode::Release);
     assert_eq!(
@@ -582,5 +590,107 @@ fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
         res.blocking_reasons
             .iter()
             .any(|r| r.kind == "empty_claims")
+    );
+}
+
+#[test]
+fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
+    let mut valid_trials = Vec::new();
+    for block in 0..6_u32 {
+        valid_trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        valid_trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        ));
+    }
+    let mut input = ReleaseGateInput {
+        candidate_version: "0.1.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: valid_trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: None,
+        calibration_path: None,
+    };
+    // 1. Omitted calibration falls back to built-in pre-Baseline-0 default (`calibrated = false`) -> rejected.
+    let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(res.decision.exit_code(), 75);
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config"),
+        "expected uncalibrated_config blocking reason, got: {:?}",
+        res.blocking_reasons
+    );
+
+    // 2. Explicit inline `calibrated = false` -> rejected.
+    let uncalibrated: CalibrationConfig = load_builtin_calibration();
+    assert!(!uncalibrated.calibrated);
+    input.calibration = Some(uncalibrated.clone());
+    let explicit_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        explicit_res.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        explicit_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config")
+    );
+
+    // 3. File-based `calibration_path` rejects uncalibrated file and accepts calibrated file.
+    let tmp = TempDir::new().expect("tempdir");
+    let uncal_path = tmp.path().join("uncal.toml");
+    save_calibration_to_path(&uncal_path, &uncalibrated).expect("write uncal.toml");
+    input.calibration = None;
+    input.calibration_path = Some(uncal_path.clone());
+    let gate_json = tmp.path().join("gate-uncal.json");
+    std::fs::write(
+        &gate_json,
+        serde_json::to_string_pretty(&input).expect("serialize gate-uncal"),
+    )
+    .expect("write gate-uncal.json");
+    let path_uncal = evaluate_release_gate_path(&gate_json, ReleaseGateMode::Release);
+    assert_eq!(
+        path_uncal.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        path_uncal
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config")
+    );
+
+    let mut calibrated = uncalibrated;
+    calibrated.calibrated = true;
+    "ccx53-calibrated".clone_into(&mut calibrated.source);
+    let cal_path = tmp.path().join("cal.toml");
+    save_calibration_to_path(&cal_path, &calibrated).expect("write cal.toml");
+    input.calibration_path = Some(cal_path);
+    let gate_cal_json = tmp.path().join("gate-cal.json");
+    std::fs::write(
+        &gate_cal_json,
+        serde_json::to_string_pretty(&input).expect("serialize gate-cal"),
+    )
+    .expect("write gate-cal.json");
+    let path_cal = evaluate_release_gate_path(&gate_cal_json, ReleaseGateMode::Release);
+    assert_eq!(
+        path_cal.decision,
+        ReleaseGateDecisionKind::Pass,
+        "calibrated config must pass release-gate, got: {:?}",
+        path_cal.blocking_reasons
     );
 }

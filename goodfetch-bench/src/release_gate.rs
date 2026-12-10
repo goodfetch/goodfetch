@@ -7,6 +7,10 @@
 //!
 //! Preserves the exact `ReleaseGateDecision` JSON fields (`decision`,
 //! `blocking_reasons`, `behind_competitors`) expected by `ci/release/rc-benchmark.sh`.
+//! Size: one cohesive concern — fail-closed ADR 0025 release-gate evaluator
+//! (input/summary loading, calibrated-config enforcement, invalidation and
+//! coverage guards, paired-block Standings regression checks, and Baseline-0
+//! establishment summaries).
 #![expect(
     clippy::disallowed_methods,
     reason = "release-gate reads campaign files and directories synchronously from disk (STYLE.md)"
@@ -17,7 +21,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::calibration::load_builtin_calibration;
+use crate::calibration::{
+    CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_builtin_calibration,
+    load_calibrated_from_path,
+};
 use crate::stats::{
     MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
     compare_campaign_arms,
@@ -135,6 +142,14 @@ pub struct ReleaseGateInput {
     /// (`Some(false)` triggers an explicit `unpropagated_invalidation` failure).
     #[serde(default)]
     pub declared_views_valid: Option<bool>,
+    /// Optional explicit calibration configuration (`calibrated = true` required in `release` mode).
+    /// When omitted in `release` mode, the built-in `calibration.toml` is validated via
+    /// [`crate::calibration::load_builtin_calibrated`] and rejected if uncalibrated.
+    #[serde(default)]
+    pub calibration: Option<CalibrationConfig>,
+    /// Optional path to `calibration.toml` relative to the input JSON file.
+    #[serde(default)]
+    pub calibration_path: Option<PathBuf>,
 }
 
 fn default_required_products() -> Vec<String> {
@@ -263,6 +278,14 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
     };
 
     let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
+    if input.calibration.is_none()
+        && let Some(rel) = &input.calibration_path
+    {
+        match load_calibrated_relative(base_dir, rel) {
+            Ok(cfg) => input.calibration = Some(cfg),
+            Err(decision) => return decision(mode),
+        }
+    }
     if let Some(rel) = &input.candidate_trials_path {
         let full = if rel.is_absolute() {
             rel.clone()
@@ -304,6 +327,26 @@ pub fn evaluate_release_gate_input(
     let mut invalidated_cells = Vec::new();
     let mut saw_insufficient = false;
     let mut saw_hard_failure = false;
+
+    if mode == ReleaseGateMode::Release {
+        let calibration_check = match &input.calibration {
+            Some(cfg) => cfg.require_calibrated(),
+            None => load_builtin_calibrated().map(|_| ()),
+        };
+        record_calibration_error(
+            calibration_check,
+            &mut blocking,
+            &mut saw_insufficient,
+            &mut saw_hard_failure,
+        );
+    } else if let Some(cfg) = &input.calibration {
+        record_calibration_error(
+            cfg.validate(),
+            &mut blocking,
+            &mut saw_insufficient,
+            &mut saw_hard_failure,
+        );
+    }
 
     if input.required_products.is_empty() {
         saw_insufficient = true;
@@ -695,6 +738,80 @@ fn fail_closed_insufficient(
     }
 }
 
+fn load_calibrated_relative(
+    base_dir: &Path,
+    rel: &Path,
+) -> Result<CalibrationConfig, Box<dyn FnOnce(ReleaseGateMode) -> ReleaseGateDecision>> {
+    let full = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        base_dir.join(rel)
+    };
+    load_calibrated_from_path(&full).map_err(|err| {
+        let msg = err.to_string();
+        match err {
+            CalibrationConfigError::Io { .. } => Box::new(move |mode| {
+                fail_closed_insufficient(mode, "missing_calibration_config", msg)
+            })
+                as Box<dyn FnOnce(ReleaseGateMode) -> ReleaseGateDecision>,
+            CalibrationConfigError::Uncalibrated { .. } => {
+                Box::new(move |mode| fail_closed_insufficient(mode, "uncalibrated_config", msg))
+            }
+            _ => Box::new(move |mode| fail_closed_failed(mode, "invalid_calibration_config", msg)),
+        }
+    })
+}
+
+fn record_calibration_error(
+    result: Result<(), CalibrationConfigError>,
+    blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) {
+    let Err(err) = result else {
+        return;
+    };
+    let kind = match &err {
+        CalibrationConfigError::Io { .. } => {
+            *saw_insufficient = true;
+            "missing_calibration_config"
+        }
+        CalibrationConfigError::Uncalibrated { .. } => {
+            *saw_insufficient = true;
+            "uncalibrated_config"
+        }
+        _ => {
+            *saw_hard_failure = true;
+            "invalid_calibration_config"
+        }
+    };
+    blocking.push(BlockingReason {
+        product: "all".to_owned(),
+        family_or_capability: "calibration".to_owned(),
+        kind: kind.to_owned(),
+        message: err.to_string(),
+    });
+}
+
+fn fail_closed_failed(mode: ReleaseGateMode, kind: &str, message: String) -> ReleaseGateDecision {
+    ReleaseGateDecision {
+        schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+        decision: ReleaseGateDecisionKind::Failed,
+        mode,
+        blocking_reasons: vec![BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "calibration".to_owned(),
+            kind: kind.to_owned(),
+            message,
+        }],
+        behind_competitors: Vec::new(),
+        invalidated_cells: Vec::new(),
+        views: Vec::new(),
+        standings: Vec::new(),
+        baseline_established: None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SummaryClaim {
     family: String,
@@ -744,6 +861,10 @@ struct SummaryGateInput {
     behind_competitors: Vec<BehindCompetitorRow>,
     #[serde(default)]
     host: Option<SummaryHost>,
+    #[serde(default)]
+    calibration: Option<CalibrationConfig>,
+    #[serde(default)]
+    calibration_path: Option<PathBuf>,
 }
 
 fn evaluate_summary_gate_value(
@@ -802,6 +923,16 @@ fn evaluate_summary_gate_value(
     let mut saw_insufficient = false;
     let mut saw_hard_failure = false;
 
+    if mode == ReleaseGateMode::Release {
+        check_summary_calibration(
+            &parsed,
+            input_file,
+            &mut blocking,
+            &mut saw_insufficient,
+            &mut saw_hard_failure,
+        );
+    }
+
     check_summary_rows(
         &first_party_rows,
         &mut blocking,
@@ -846,6 +977,36 @@ fn evaluate_summary_gate_value(
         views: Vec::new(),
         standings: Vec::new(),
         baseline_established: None,
+    }
+}
+
+fn check_summary_calibration(
+    parsed: &SummaryGateInput,
+    input_file: &Path,
+    blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) {
+    if let Some(cfg) = &parsed.calibration {
+        record_calibration_error(
+            cfg.require_calibrated(),
+            blocking,
+            saw_insufficient,
+            saw_hard_failure,
+        );
+    } else if let Some(rel) = &parsed.calibration_path {
+        let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
+        let full = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            base_dir.join(rel)
+        };
+        record_calibration_error(
+            load_calibrated_from_path(&full).map(|_| ()),
+            blocking,
+            saw_insufficient,
+            saw_hard_failure,
+        );
     }
 }
 

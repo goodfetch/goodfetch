@@ -19,6 +19,7 @@ use goodfetch_bench::baseline::{
     EDivisiveCheckpoint, detect_ci_image_digest, extract_reproduction_command,
     parse_smoke_reproduction_command, run_baseline_0_self_checks, run_baseline_0_with_backend,
 };
+use goodfetch_bench::bricks::resolve_target;
 use goodfetch_bench::calibrate::{
     AA_CALIBRATION_REPLICATES, CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest,
     DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, ENVP_PADDING_SIZES_BYTES, decompose_variance,
@@ -46,6 +47,9 @@ struct MockHostBackend {
     caps: HostCapabilities,
     probe: HostProbe,
     recorded_args: Mutex<Vec<Vec<String>>>,
+    termination: RunTermination,
+    surviving_children: u32,
+    biased_aa: bool,
 }
 
 impl MockHostBackend {
@@ -95,7 +99,25 @@ impl MockHostBackend {
                 thp_state: TransparentHugePagesState::Madvise,
             },
             recorded_args: Mutex::new(Vec::new()),
+            termination: RunTermination::Exited { code: Some(0) },
+            surviving_children: 0,
+            biased_aa: false,
         }
+    }
+
+    fn with_termination(mut self, termination: RunTermination) -> Self {
+        self.termination = termination;
+        self
+    }
+
+    fn with_surviving_children(mut self, surviving_children: u32) -> Self {
+        self.surviving_children = surviving_children;
+        self
+    }
+
+    fn with_biased_aa(mut self) -> Self {
+        self.biased_aa = true;
+        self
     }
 }
 
@@ -153,14 +175,18 @@ impl HostBackend for MockHostBackend {
             .expect("invariant: mock lock not poisoned");
         let idx = guard.len();
         guard.push(spec.args.clone());
-        let jitter = if idx.is_multiple_of(2) {
-            0.0005
+        let wall = if self.biased_aa {
+            if idx.is_multiple_of(2) { 0.050 } else { 0.090 }
         } else {
-            -0.0005
+            let jitter = if idx.is_multiple_of(2) {
+                0.0005
+            } else {
+                -0.0005
+            };
+            0.050 + jitter + ((idx % 5) as f64) * 0.0001
         };
-        let wall = 0.050 + jitter + ((idx % 5) as f64) * 0.0001;
         Ok(WorkloadRun {
-            termination: RunTermination::Exited { code: Some(0) },
+            termination: self.termination,
             usage: ProcessTreeUsage {
                 wall_seconds: wall,
                 cpu: Metric::Measured(CpuUsage {
@@ -173,7 +199,7 @@ impl HostBackend for MockHostBackend {
                 memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
             },
-            surviving_children: 0,
+            surviving_children: self.surviving_children,
         })
     }
 }
@@ -393,7 +419,7 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         allow_invalidated_artifact: false,
         quiet_cores: vec![0, 1, 2, 3],
         lock_path: Some(lock_path),
-        write_config: Some(cfg_path.clone()),
+        write_config: None,
         json_out: Some(json_path.clone()),
         reproduction_command: "just bench calibrate-aa --dry-run".to_owned(),
     };
@@ -495,16 +521,46 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         (report.derived_config.counted_work_rope_delta - ROPE_DELTA_COUNTED_WORK).abs() < 1e-12
     );
 
-    // Self-check & persisted config round-trip.
+    // Self-check on dry-run stays uncalibrated (`calibrated = false`); live strict-exclusive
+    // with 2 distinct compare binaries persists a valid `calibrated = true` config.
     assert!(
         report.self_check.passed,
         "self-check failures: {:?}",
         report.self_check.failures
     );
+    assert!(!report.derived_config.calibrated);
     assert!(report.derived_config.blocks >= MIN_CALIBRATED_BLOCKS);
     assert!(json_path.is_file());
+
+    let bin_a = dir.path().join("cal-bin-a");
+    let bin_b = dir.path().join("cal-bin-b");
+    std::fs::write(&bin_a, b"a").expect("write cal-bin-a");
+    std::fs::write(&bin_b, b"b").expect("write cal-bin-b");
+    let live_report = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: DEFAULT_AA_BLOCKS,
+            alpha: 0.05,
+            seed: 4178,
+            probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+            compare_binaries: vec![bin_a, bin_b],
+            dry_run: false,
+            allow_dev_slot: false,
+            allow_invalidated_artifact: false,
+            quiet_cores: vec![0, 1, 2, 3],
+            lock_path: Some(dir.path().join("cal-live.lock")),
+            write_config: Some(cfg_path.clone()),
+            json_out: None,
+            reproduction_command: "just bench calibrate-aa --write-config calibration.toml"
+                .to_owned(),
+        },
+        &backend,
+    )
+    .expect("live strict-exclusive calibrate-aa writes valid calibrated config");
+    assert!(live_report.self_check.passed);
+    assert!(live_report.derived_config.calibrated);
     let reloaded = load_calibration_from_path(&cfg_path).expect("reload written calibration.toml");
-    assert_eq!(reloaded, report.derived_config);
+    assert_eq!(reloaded, live_report.derived_config);
+    assert!(reloaded.calibrated);
 }
 
 #[test]
@@ -815,4 +871,214 @@ fn baseline_0_fails_closed_when_tc_netem_unavailable_and_userspace_not_allowed()
             .contains(HostFailureStatus::UnsupportedOnOs.code()),
         "expected unsupported_on_os, got: {err}"
     );
+}
+
+#[test]
+fn calibrate_aa_default_brick_resolves_and_unknown_brick_rejected_before_probes() {
+    assert_eq!(DEFAULT_AA_PROBE_BRICK, "parse-extract/dom-query-tree");
+    let resolved = resolve_target(DEFAULT_AA_PROBE_BRICK)
+        .expect("default A/A probe brick must resolve to a registered Layer 1 brick");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].id(), "parse-extract/dom-query-tree");
+
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("goodfetch-bench-a");
+    let bin_b = dir.path().join("goodfetch-bench-b");
+    std::fs::write(&bin_a, b"bin-a").expect("write bin-a");
+    std::fs::write(&bin_b, b"bin-b").expect("write bin-b");
+
+    // Nonexistent legacy brick must be rejected before launching any worker probes.
+    let err_unknown = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            probe_brick: "html/dom-parse".to_owned(),
+            compare_binaries: vec![bin_a.clone(), bin_b.clone()],
+            dry_run: false,
+            lock_path: Some(dir.path().join("unknown-brick.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect_err("unknown probe brick must fail closed upfront");
+    assert!(
+        err_unknown.to_string().contains("html/dom-parse"),
+        "unexpected error: {err_unknown}"
+    );
+
+    // Whole-family selector matching multiple bricks must also fail upfront.
+    let err_family = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            probe_brick: "parse-extract".to_owned(),
+            compare_binaries: vec![bin_a, bin_b],
+            dry_run: false,
+            lock_path: Some(dir.path().join("family-brick.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect_err("ambiguous family selector must fail closed upfront");
+    assert!(
+        err_family.to_string().contains("parse-extract"),
+        "unexpected error: {err_family}"
+    );
+
+    let recorded = backend
+        .recorded_args
+        .lock()
+        .expect("invariant: mock lock not poisoned");
+    assert!(
+        recorded.is_empty(),
+        "no worker probes may run after upfront brick validation fails, got {recorded:?}"
+    );
+}
+
+#[test]
+fn calibrate_aa_probe_fails_closed_on_nonzero_exit_signal_timeout_or_surviving_children() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("goodfetch-bench-a");
+    let bin_b = dir.path().join("goodfetch-bench-b");
+    std::fs::write(&bin_a, b"bin-a").expect("write bin-a");
+    std::fs::write(&bin_b, b"bin-b").expect("write bin-b");
+
+    for (label, backend, expected_substr) in [
+        (
+            "exit_code_2",
+            MockHostBackend::quiet_linux(true)
+                .with_termination(RunTermination::Exited { code: Some(2) }),
+            "2",
+        ),
+        (
+            "signal",
+            MockHostBackend::quiet_linux(true)
+                .with_termination(RunTermination::Exited { code: None }),
+            "signal",
+        ),
+        (
+            "timeout",
+            MockHostBackend::quiet_linux(true).with_termination(RunTermination::TimedOut),
+            "timed out",
+        ),
+        (
+            "cancelled",
+            MockHostBackend::quiet_linux(true).with_termination(RunTermination::Cancelled),
+            "cancelled",
+        ),
+        (
+            "surviving_children",
+            MockHostBackend::quiet_linux(true).with_surviving_children(2),
+            "surviving",
+        ),
+    ] {
+        let err = run_calibrate_aa_with_backend(
+            &CalibrateAaRequest {
+                blocks: 15,
+                probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+                compare_binaries: vec![bin_a.clone(), bin_b.clone()],
+                dry_run: false,
+                lock_path: Some(dir.path().join(format!("{label}.lock"))),
+                ..CalibrateAaRequest::default()
+            },
+            &backend,
+        )
+        .expect_err("abnormal worker termination must fail closed");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "case `{label}` expected `{expected_substr}` in error: {err}"
+        );
+    }
+}
+
+#[test]
+fn calibrate_aa_refuses_calibrated_true_and_write_config_when_self_checks_fail() {
+    let backend = MockHostBackend::quiet_linux(true).with_biased_aa();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("goodfetch-bench-a");
+    let bin_b = dir.path().join("goodfetch-bench-b");
+    std::fs::write(&bin_a, b"bin-a").expect("write bin-a");
+    std::fs::write(&bin_b, b"bin-b").expect("write bin-b");
+    let cfg_path = dir.path().join("should-not-exist.toml");
+    let json_path = dir.path().join("failed-report.json");
+
+    // Without --write-config: returns report with self_check.passed = false and calibrated = false.
+    let report = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+            compare_binaries: vec![bin_a.clone(), bin_b.clone()],
+            dry_run: false,
+            lock_path: Some(dir.path().join("biased-nowrite.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect("biased run without --write-config returns diagnostic report");
+    assert!(!report.self_check.passed);
+    assert!(
+        !report.derived_config.calibrated,
+        "derived_config.calibrated must be false whenever self-checks fail"
+    );
+    assert!(!report.publishable);
+
+    // With --write-config: fails closed and refuses to persist any calibration.toml.
+    let err = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+            compare_binaries: vec![bin_a, bin_b],
+            dry_run: false,
+            lock_path: Some(dir.path().join("biased-write.lock")),
+            write_config: Some(cfg_path.clone()),
+            json_out: Some(json_path.clone()),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect_err("--write-config must fail closed when self-checks fail");
+    assert!(
+        err.to_string().contains("--write-config"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !cfg_path.exists(),
+        "failed self-check must never write calibration.toml"
+    );
+    assert!(
+        json_path.is_file(),
+        "diagnostic JSON report should still be written on failed self-check"
+    );
+
+    // Dry-run and dev-isolated must also refuse --write-config.
+    let quiet_backend = MockHostBackend::quiet_linux(true);
+    let dry_cfg = dir.path().join("dry-run.toml");
+    let err_dry = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            dry_run: true,
+            lock_path: Some(dir.path().join("dry-write.lock")),
+            write_config: Some(dry_cfg.clone()),
+            ..CalibrateAaRequest::default()
+        },
+        &quiet_backend,
+    )
+    .expect_err("dry-run must refuse --write-config");
+    assert!(err_dry.to_string().contains("--write-config"), "{err_dry}");
+    assert!(!dry_cfg.exists());
+
+    let dev_cfg = dir.path().join("dev-slot.toml");
+    let err_dev = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            allow_dev_slot: true,
+            dry_run: false,
+            lock_path: Some(dir.path().join("dev-write.lock")),
+            write_config: Some(dev_cfg.clone()),
+            ..CalibrateAaRequest::default()
+        },
+        &quiet_backend,
+    )
+    .expect_err("dev-isolated must refuse --write-config");
+    assert!(err_dev.to_string().contains("--write-config"), "{err_dev}");
+    assert!(!dev_cfg.exists());
 }

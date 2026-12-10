@@ -278,7 +278,9 @@ struct FinishedBytes {
     received_decoded: u64,
     /// Total wire bytes (headers + body) reported on `Network.loadingFinished`.
     encoded: f64,
-    /// Wire response header bytes reported on `Network.responseReceived`.
+    /// Wire response header bytes for the hop
+    /// (`Network.responseReceivedExtraInfo.headersText` when present, else
+    /// `Network.responseReceived`).
     header_encoded: u64,
 }
 
@@ -582,7 +584,7 @@ pub(crate) struct PendingBody {
     limits: Limits,
     relay_mark: Option<u64>,
     from_the_network: bool,
-    header_encoded: u64,
+    header_encoded: Option<u64>,
     received_decoded: u64,
     recording_request: Option<CacheRequest>,
     caching: Option<Arc<Caching>>,
@@ -686,6 +688,15 @@ impl PendingBody {
                 }
                 None
             }
+            HopEvent::ResponseHeaderBytes {
+                network_id,
+                header_encoded,
+            } => {
+                if self.ours(&network_id) {
+                    self.header_encoded = Some(header_encoded);
+                }
+                None
+            }
             HopEvent::ResponseReceived {
                 network_id,
                 from_the_network,
@@ -693,7 +704,7 @@ impl PendingBody {
             } => {
                 if self.ours(&network_id) {
                     self.from_the_network = from_the_network;
-                    self.header_encoded = header_encoded;
+                    self.header_encoded.get_or_insert(header_encoded);
                 }
                 None
             }
@@ -772,7 +783,7 @@ impl PendingBody {
             FinishedBytes {
                 received_decoded: self.received_decoded,
                 encoded,
-                header_encoded: self.header_encoded,
+                header_encoded: self.header_encoded.unwrap_or(0),
             },
         )
         .await?;
@@ -979,7 +990,7 @@ struct PausedHead {
     chain: Vec<String>,
     relay_mark: Option<u64>,
     from_the_network: bool,
-    header_encoded: u64,
+    header_encoded: Option<u64>,
     recording_request: Option<CacheRequest>,
 }
 
@@ -1025,9 +1036,11 @@ struct Load<'a> {
     /// Whether the page was handed the response from the network, not
     /// from the cache: so until the browser says otherwise.
     from_the_network: bool,
-    /// Wire header bytes reported on `Network.responseReceived` for the active
-    /// response, subtracted from `Network.loadingFinished.encodedDataLength`.
-    header_encoded: u64,
+    /// Wire header bytes for the active hop, preferring
+    /// `Network.responseReceivedExtraInfo.headersText` over
+    /// `Network.responseReceived.response.encodedDataLength`, subtracted from
+    /// `Network.loadingFinished.encodedDataLength`.
+    header_encoded: Option<u64>,
     /// Decoded bytes observed via `Network.dataReceived` for the active response.
     received_decoded: u64,
     /// The permit the page's navigation gate gave the hop under way, held
@@ -1067,7 +1080,7 @@ impl<'a> Load<'a> {
             relay_mark: driver.relay().map(crate::egress_relay::EgressRelay::mark),
             answered: None,
             from_the_network: true,
-            header_encoded: 0,
+            header_encoded: None,
             received_decoded: 0,
             permit: None,
             recording_request: None,
@@ -1124,6 +1137,15 @@ impl<'a> Load<'a> {
         match event {
             HopEvent::Paused(paused) => self.paused(paused).await,
             HopEvent::AuthRequired(challenge) => self.authenticate(challenge).await.map(Err),
+            HopEvent::ResponseHeaderBytes {
+                network_id,
+                header_encoded,
+            } => {
+                if self.ours(&network_id) {
+                    self.header_encoded = Some(header_encoded);
+                }
+                None
+            }
             HopEvent::ResponseReceived {
                 network_id,
                 from_the_network,
@@ -1131,7 +1153,7 @@ impl<'a> Load<'a> {
             } => {
                 if self.ours(&network_id) {
                     self.from_the_network = from_the_network;
-                    self.header_encoded = header_encoded;
+                    self.header_encoded.get_or_insert(header_encoded);
                 }
                 None
             }
@@ -1219,7 +1241,7 @@ impl<'a> Load<'a> {
             FinishedBytes {
                 received_decoded: self.received_decoded,
                 encoded,
-                header_encoded: self.header_encoded,
+                header_encoded: self.header_encoded.unwrap_or(0),
             },
         )
         .await?;
@@ -1251,6 +1273,7 @@ impl<'a> Load<'a> {
             return self.responded(paused).await;
         }
         let first = self.network_id.is_none();
+        self.header_encoded = None;
         let overrides = if first {
             self.network_id = paused.network_id().cloned();
             self.overrides(&paused)
@@ -1282,70 +1305,68 @@ impl<'a> Load<'a> {
             method: paused.method(),
             headers: paused.headers(),
         };
-        match self.sender.send_on(&request, &overrides) {
-            Ok(mut command) => {
-                // Step 5 (replay): answer from the Run's Response recording
-                // before the gate and before any request leaves the browser
-                // (ADR 0105).
-                if let Some(replayed) = self
-                    .try_replay(&paused, &url, carries_body, &mut command)
-                    .await
-                {
-                    return Some(replayed.map(FollowOutcome::Ready));
-                }
-                // Step 6: the page's navigation gate, for each hop.
-                let navigation = Navigation {
-                    method: command
-                        .method
-                        .clone()
-                        .unwrap_or_else(|| paused.method().to_owned()),
-                    url,
-                    kind: if first {
-                        NavigationKind::Request
-                    } else {
-                        NavigationKind::Redirect
-                    },
-                };
-                match self.driver.admit(&navigation).await {
-                    Ok(permit) => self.permit = permit,
-                    Err(refusal) => {
-                        self.fail(paused.id(), AbortReason::Aborted).await;
-                        return Some(Err(gate_refused(&navigation.url, &refusal)));
-                    }
-                }
-                // Step 7: the Secret placeholders' values, at a hop
-                // admitted above.
-                if let Some(placeholders) = self.request.placeholders
-                    && let Err(refused) = placeholders
-                        .fill(
-                            &navigation.url,
-                            carries_body,
-                            paused.headers(),
-                            &mut command,
-                        )
-                        .await
-                {
-                    self.permit = None;
-                    self.fail(paused.id(), AbortReason::BlockedByClient).await;
-                    return Some(Err(refused));
-                }
-                self.capture_outgoing_request(&paused, &navigation, &command);
-                self.sent_at = self
-                    .driver
-                    .value()
-                    .gate()
-                    .and_then(|_| self.driver.clock())
-                    .map(|clock| clock.now());
-                went(self.page.continue_request(command).await);
-                // The gate that admitted it hears it leave (ADR 0086).
-                self.driver.sent(&navigation.url).await;
-                None
-            }
+        let mut command = match self.sender.send_on(&request, &overrides) {
+            Ok(command) => command,
             Err(stopped) => {
                 self.fail(paused.id(), AbortReason::BlockedByClient).await;
-                Some(Err(stopped))
+                return Some(Err(stopped));
+            }
+        };
+        // Step 5 (replay): answer from the Run's Response recording
+        // before the gate and before any request leaves the browser
+        // (ADR 0105).
+        if let Some(replayed) = self
+            .try_replay(&paused, &url, carries_body, &mut command)
+            .await
+        {
+            return Some(replayed.map(FollowOutcome::Ready));
+        }
+        // Step 6: the page's navigation gate, for each hop.
+        let navigation = Navigation {
+            method: command
+                .method
+                .clone()
+                .unwrap_or_else(|| paused.method().to_owned()),
+            url,
+            kind: if first {
+                NavigationKind::Request
+            } else {
+                NavigationKind::Redirect
+            },
+        };
+        match self.driver.admit(&navigation).await {
+            Ok(permit) => self.permit = permit,
+            Err(refusal) => {
+                self.fail(paused.id(), AbortReason::Aborted).await;
+                return Some(Err(gate_refused(&navigation.url, &refusal)));
             }
         }
+        // Step 7: the Secret placeholders' values, at a hop admitted above.
+        if let Some(placeholders) = self.request.placeholders
+            && let Err(refused) = placeholders
+                .fill(
+                    &navigation.url,
+                    carries_body,
+                    paused.headers(),
+                    &mut command,
+                )
+                .await
+        {
+            self.permit = None;
+            self.fail(paused.id(), AbortReason::BlockedByClient).await;
+            return Some(Err(refused));
+        }
+        self.capture_outgoing_request(&paused, &navigation, &command);
+        self.sent_at = self
+            .driver
+            .value()
+            .gate()
+            .and_then(|_| self.driver.clock())
+            .map(|clock| clock.now());
+        went(self.page.continue_request(command).await);
+        // The gate that admitted it hears it leave (ADR 0086).
+        self.driver.sent(&navigation.url).await;
+        None
     }
 
     /// If the Run replays a Response recording, fills Secret placeholders
@@ -1635,6 +1656,7 @@ impl<'a> Load<'a> {
     ) -> Option<Result<FollowOutcome, CallError>> {
         if !paused.responded() {
             self.sent_at = None;
+            self.header_encoded = None;
             // The browser reports how it failed as the load fails.
             self.continue_as_it_came(paused.id()).await;
             return None;
@@ -1662,6 +1684,7 @@ impl<'a> Load<'a> {
                 self.fail(paused.id(), AbortReason::Aborted).await;
                 return Some(Err(self.too_many_redirects()));
             }
+            self.header_encoded = None;
             self.continue_as_it_came(paused.id()).await;
             return None;
         }
@@ -1709,7 +1732,6 @@ impl<'a> Load<'a> {
         }
         let headers = inline_text_headers(&paused);
         self.recording_headers = raw_headers;
-        self.header_encoded = 0;
         self.received_decoded = 0;
         self.answered = Some(response);
         match self.page.continue_response_with(&paused, headers).await {
@@ -1892,6 +1914,7 @@ impl<'a> Load<'a> {
         // The load's hop leaves only now, with the credentials: its gate
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
+            self.header_encoded = None;
             self.sent_at = self
                 .driver
                 .value()
@@ -2018,12 +2041,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     use goodfetch_engine::response_limits::Limits;
-    use goodfetch_protocol::page::PageResponse;
+    use goodfetch_protocol::page::{PageId, PageResponse};
     use goodfetch_protocol::response_limits::RESPONSE_LIMIT_EXCEEDED;
+    use goodfetch_test_support::runtime;
+    use serde_json::{Value, json};
+
+    use crate::cdp::driver::PageDriver;
+    use crate::cdp::driver::replay::{self, Played};
+    use crate::interception::tests::{hold_page, session_side};
 
     use super::{
-        FinishedBytes, ResponseBody, classify_cut_response_body, classify_finished_response_body,
-        classify_missing_cut_body, classify_missing_finished_body,
+        Body, BodyRead, FinishedBytes, Opened, Request, ResponseBody, classify_cut_response_body,
+        classify_finished_response_body, classify_missing_cut_body, classify_missing_finished_body,
+        open, send,
     };
 
     fn finished_bytes(received_decoded: u64, encoded: f64, header_encoded: u64) -> FinishedBytes {
@@ -2352,5 +2382,499 @@ mod tests {
             .expect("aborted small gzip that cannot exceed cap must stay cut"),
             0
         );
+    }
+
+    enum ExtraInfo {
+        Absent,
+        NoHeadersText,
+        HeadersText(String),
+    }
+
+    struct ScriptedHop {
+        url: String,
+        status: u16,
+        status_text: &'static str,
+        response_headers: Vec<(&'static str, String)>,
+        extra_info: ExtraInfo,
+    }
+
+    struct ScriptedFetch {
+        hops: Vec<ScriptedHop>,
+        response_received_encoded: f64,
+        loading_finished_encoded: f64,
+    }
+
+    fn request_paused_event(pause_id: &str, network_id: &str, url: &str) -> Value {
+        replay::event(
+            "Fetch.requestPaused",
+            json!({
+                "requestId": pause_id,
+                "networkId": network_id,
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "no-referrer"
+                }
+            }),
+        )
+    }
+
+    fn response_extra_info_event(
+        network_id: &str,
+        status: u16,
+        headers_text: Option<&str>,
+    ) -> Value {
+        let mut params = json!({
+            "requestId": network_id,
+            "blockedCookies": [],
+            "headers": {},
+            "resourceIPAddressSpace": "Public",
+            "statusCode": status,
+        });
+        if let Some(text) = headers_text {
+            params["headersText"] = json!(text);
+        }
+        replay::event("Network.responseReceivedExtraInfo", params)
+    }
+
+    fn response_paused_event(pause_id: &str, network_id: &str, hop: &ScriptedHop) -> Value {
+        let headers: Vec<Value> = hop
+            .response_headers
+            .iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        replay::event(
+            "Fetch.requestPaused",
+            json!({
+                "requestId": pause_id,
+                "networkId": network_id,
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": hop.url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "no-referrer"
+                },
+                "responseStatusCode": hop.status,
+                "responseStatusText": hop.status_text,
+                "responseHeaders": headers
+            }),
+        )
+    }
+
+    fn response_received_event(network_id: &str, hop: &ScriptedHop, encoded: f64) -> Value {
+        replay::event(
+            "Network.responseReceived",
+            json!({
+                "requestId": network_id,
+                "loaderId": "loader-1",
+                "timestamp": 1.0,
+                "type": "Document",
+                "hasExtraInfo": !matches!(hop.extra_info, ExtraInfo::Absent),
+                "frameId": replay::FRAME,
+                "response": {
+                    "url": hop.url,
+                    "status": hop.status,
+                    "statusText": hop.status_text,
+                    "headers": {},
+                    "mimeType": "text/plain",
+                    "charset": "",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": encoded,
+                    "securityState": "insecure"
+                }
+            }),
+        )
+    }
+
+    fn loading_finished_event(network_id: &str, encoded: f64) -> Value {
+        replay::event(
+            "Network.loadingFinished",
+            json!({
+                "requestId": network_id,
+                "timestamp": 2.0,
+                "encodedDataLength": encoded
+            }),
+        )
+    }
+
+    fn not_found_error(command: &Value) -> Value {
+        json!({
+            "id": command["id"],
+            "sessionId": replay::SESSION,
+            "error": {
+                "code": -32000,
+                "message": "No resource with given identifier found"
+            }
+        })
+    }
+
+    async fn play_scripted_fetch(played: &mut Played, script: &ScriptedFetch) {
+        let network_id = "req-1";
+        let mut hop_index = 0usize;
+        loop {
+            let command = played.command().await;
+            let method = command["method"].as_str().unwrap_or_default();
+            match method {
+                "Page.navigate" => {
+                    let first = &script.hops[0];
+                    played
+                        .send(&[
+                            replay::answer(
+                                &command,
+                                json!({ "frameId": replay::FRAME, "loaderId": "loader-1" }),
+                            ),
+                            request_paused_event("pause-req-0", network_id, &first.url),
+                        ])
+                        .await;
+                }
+                "Fetch.continueRequest" => {
+                    let pause_id = command["params"]["requestId"].as_str().unwrap_or_default();
+                    if pause_id.starts_with("pause-req-") {
+                        let hop = &script.hops[hop_index];
+                        let mut messages = vec![replay::answer(&command, json!({}))];
+                        match &hop.extra_info {
+                            ExtraInfo::Absent => {}
+                            ExtraInfo::NoHeadersText => {
+                                messages
+                                    .push(response_extra_info_event(network_id, hop.status, None));
+                            }
+                            ExtraInfo::HeadersText(text) => {
+                                messages.push(response_extra_info_event(
+                                    network_id,
+                                    hop.status,
+                                    Some(text.as_str()),
+                                ));
+                            }
+                        }
+                        messages.push(response_paused_event(
+                            &format!("pause-resp-{hop_index}"),
+                            network_id,
+                            hop,
+                        ));
+                        played.send(&messages).await;
+                    } else {
+                        hop_index += 1;
+                        let next_hop = &script.hops[hop_index];
+                        played
+                            .send(&[
+                                replay::answer(&command, json!({})),
+                                request_paused_event(
+                                    &format!("pause-req-{hop_index}"),
+                                    network_id,
+                                    &next_hop.url,
+                                ),
+                            ])
+                            .await;
+                    }
+                }
+                "Fetch.continueResponse" => {
+                    let final_hop = &script.hops[hop_index];
+                    played
+                        .send(&[
+                            replay::answer(&command, json!({})),
+                            response_received_event(
+                                network_id,
+                                final_hop,
+                                script.response_received_encoded,
+                            ),
+                            loading_finished_event(network_id, script.loading_finished_encoded),
+                        ])
+                        .await;
+                }
+                "Network.getResponseBody" => {
+                    played.send(&[not_found_error(&command)]).await;
+                    return;
+                }
+                _ => {
+                    played.send(&[replay::answer(&command, json!({}))]).await;
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScriptedEntry {
+        Send,
+        OpenAndRead,
+    }
+
+    fn run_scripted(
+        entry: ScriptedEntry,
+        limits: Limits,
+        max_redirects: u32,
+        script: &ScriptedFetch,
+    ) -> Result<Body, goodfetch_engine::CallError> {
+        runtime().block_on(async {
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection);
+            let reading = driver.reading(None);
+            let session = session_side();
+            let held = hold_page(&PageId("page-1".to_owned()), &session);
+            let sender = held
+                .engine_requests()
+                .expect("held page provides engine requests");
+            let url = script.hops[0].url.clone();
+            let request = Request {
+                url: &url,
+                method: None,
+                headers: None,
+                post_data: None,
+                max_redirects,
+                option: "fetch.redirect.max",
+                limits,
+                read: BodyRead::Whole,
+                placeholders: None,
+                observer: None,
+            };
+            let mut document_continued = false;
+            let (result, (), ()) = tokio::join!(
+                async {
+                    let body = match entry {
+                        ScriptedEntry::Send => {
+                            send(&driver, &mut document_continued, &sender, &request)
+                                .await
+                                .map(|fetched| fetched.body)
+                        }
+                        ScriptedEntry::OpenAndRead => {
+                            let mut isolated = false;
+                            match open(
+                                &driver,
+                                &mut document_continued,
+                                &mut isolated,
+                                &sender,
+                                &request,
+                            )
+                            .await
+                            {
+                                Ok(Opened::Ready { fetched, .. }) => Ok(fetched.body),
+                                Ok(Opened::Paused { pending, .. }) => {
+                                    pending.read(&driver, &mut document_continued).await
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    };
+                    drop(driver);
+                    body
+                },
+                async {
+                    play_scripted_fetch(&mut played, script).await;
+                    played.hold().await;
+                },
+                async {
+                    let _ = tokio::join!(conn_driver.run(), reading);
+                },
+            );
+            result
+        })
+    }
+
+    #[test]
+    fn extra_info_headers_text_prevents_under_subtraction_on_empty_chunked_response() {
+        let disposition = format!("attachment; filename=\"{}.txt\"", "a".repeat(180));
+        let wire_headers = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Disposition: {disposition}\r\n\r\n"
+        );
+        let wire_len = u64::try_from(wire_headers.len()).expect("fits in u64");
+        assert!(wire_len > 250);
+        let limits = Limits {
+            max_body_size: 64,
+            ..Limits::default()
+        };
+        let script = ScriptedFetch {
+            hops: vec![ScriptedHop {
+                url: "http://empty-chunked.test/".to_owned(),
+                status: 200,
+                status_text: "OK",
+                response_headers: vec![
+                    ("Transfer-Encoding", "chunked".to_owned()),
+                    ("Content-Disposition", disposition),
+                ],
+                extra_info: ExtraInfo::HeadersText(wire_headers),
+            }],
+            // Post-Fetch.continueResponse rewritten headers (Content-Disposition stripped).
+            response_received_encoded: 98.0,
+            // Wire headers + 5-byte `0\r\n\r\n` terminator.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "small test header byte count is exact in f64"
+            )]
+            loading_finished_encoded: (wire_len + 5) as f64,
+        };
+
+        for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
+            let body = run_scripted(entry, limits, 5, &script)
+                .expect("must return empty body rather than response_limit_exceeded");
+            assert!(matches!(body, Body::Whole(ref bytes) if bytes.is_empty()));
+        }
+    }
+
+    #[test]
+    fn extra_info_headers_text_prevents_over_subtraction_on_chunked_coded_bomb() {
+        // 71-byte wire headers without Content-Type; inline_text_headers injects
+        // Content-Type + X-Content-Type-Options so ResponseReceived.encodedDataLength (120)
+        // exceeds the true wire headers (71).
+        let wire_headers =
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_owned();
+        assert_eq!(wire_headers.len(), 71);
+        let limits = Limits {
+            max_body_size: 16 * 1024,
+            ..Limits::default()
+        };
+        let script = ScriptedFetch {
+            hops: vec![ScriptedHop {
+                url: "http://coded-bomb.test/".to_owned(),
+                status: 200,
+                status_text: "OK",
+                response_headers: vec![
+                    ("Content-Encoding", "gzip".to_owned()),
+                    ("Transfer-Encoding", "chunked".to_owned()),
+                ],
+                extra_info: ExtraInfo::HeadersText(wire_headers),
+            }],
+            response_received_encoded: 120.0,
+            // 71 B wire headers + 46 B chunked gzip bomb + 5 B terminator = 122 B.
+            loading_finished_encoded: 122.0,
+        };
+
+        for entry in [ScriptedEntry::Send, ScriptedEntry::OpenAndRead] {
+            let err = run_scripted(entry, limits, 5, &script)
+                .err()
+                .expect("must report response_limit_exceeded for evicted coded bomb");
+            assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+        }
+    }
+
+    #[test]
+    fn falls_back_to_response_received_header_bytes_when_extra_info_lacks_headers_text() {
+        let limits = Limits {
+            max_body_size: 64,
+            ..Limits::default()
+        };
+        // Covers: (1) no ResponseReceivedExtraInfo, (2) HTTP/2 headersText: None,
+        // and (3) empty headersText: Some("").
+        for extra_info in [
+            ExtraInfo::Absent,
+            ExtraInfo::NoHeadersText,
+            ExtraInfo::HeadersText(String::new()),
+        ] {
+            let body = run_scripted(
+                ScriptedEntry::Send,
+                limits,
+                5,
+                &ScriptedFetch {
+                    hops: vec![ScriptedHop {
+                        url: "http://h2-empty.test/".to_owned(),
+                        status: 200,
+                        status_text: "OK",
+                        response_headers: vec![("Transfer-Encoding", "chunked".to_owned())],
+                        extra_info,
+                    }],
+                    response_received_encoded: 200.0,
+                    loading_finished_encoded: 205.0,
+                },
+            )
+            .expect("missing/empty extraInfo headersText must fall back to ResponseReceived");
+            assert!(matches!(body, Body::Whole(ref bytes) if bytes.is_empty()));
+        }
+    }
+
+    #[test]
+    fn redirect_resets_extra_info_header_bytes_between_hops() {
+        let hop1_headers = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://redirect.test/final\r\nX-Pad: {}\r\n\r\n",
+            "x".repeat(240)
+        );
+        assert!(hop1_headers.len() > 280);
+        let limits = Limits {
+            max_body_size: 16 * 1024,
+            ..Limits::default()
+        };
+
+        // Case 1: Hop 1 has large HTTP/1.1 headersText, Hop 2 is HTTP/2 (no headersText).
+        // If hop 1's header length leaked, `150 - 300 - 5 = 0` would falsely return empty Ok.
+        let err = run_scripted(
+            ScriptedEntry::Send,
+            limits,
+            5,
+            &ScriptedFetch {
+                hops: vec![
+                    ScriptedHop {
+                        url: "http://redirect.test/start".to_owned(),
+                        status: 302,
+                        status_text: "Found",
+                        response_headers: vec![(
+                            "Location",
+                            "http://redirect.test/final".to_owned(),
+                        )],
+                        extra_info: ExtraInfo::HeadersText(hop1_headers.clone()),
+                    },
+                    ScriptedHop {
+                        url: "http://redirect.test/final".to_owned(),
+                        status: 200,
+                        status_text: "OK",
+                        response_headers: vec![
+                            ("Content-Encoding", "gzip".to_owned()),
+                            ("Transfer-Encoding", "chunked".to_owned()),
+                        ],
+                        extra_info: ExtraInfo::NoHeadersText,
+                    },
+                ],
+                response_received_encoded: 90.0,
+                loading_finished_encoded: 150.0,
+            },
+        )
+        .err()
+        .expect("hop 1 headersText must not leak into hop 2 HTTP/2 fallback");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+
+        // Case 2: Both hops are HTTP/1.1; hop 2's 71 B headersText replaces hop 1's large headersText
+        // and overrides rewritten ResponseReceived.encodedDataLength (120 B).
+        let hop2_headers =
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_owned();
+        let err = run_scripted(
+            ScriptedEntry::Send,
+            limits,
+            5,
+            &ScriptedFetch {
+                hops: vec![
+                    ScriptedHop {
+                        url: "http://redirect.test/start".to_owned(),
+                        status: 302,
+                        status_text: "Found",
+                        response_headers: vec![(
+                            "Location",
+                            "http://redirect.test/final".to_owned(),
+                        )],
+                        extra_info: ExtraInfo::HeadersText(hop1_headers),
+                    },
+                    ScriptedHop {
+                        url: "http://redirect.test/final".to_owned(),
+                        status: 200,
+                        status_text: "OK",
+                        response_headers: vec![
+                            ("Content-Encoding", "gzip".to_owned()),
+                            ("Transfer-Encoding", "chunked".to_owned()),
+                        ],
+                        extra_info: ExtraInfo::HeadersText(hop2_headers),
+                    },
+                ],
+                response_received_encoded: 120.0,
+                loading_finished_encoded: 122.0,
+            },
+        )
+        .err()
+        .expect("hop 2 headersText must override both hop 1 and rewritten ResponseReceived");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
     }
 }

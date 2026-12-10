@@ -37,9 +37,18 @@ pub(crate) enum HopEvent {
     Paused(PausedRequest),
     /// A request was challenged.
     AuthRequired(AuthChallenge),
+    /// Wire response header bytes of the hop `network_id` from
+    /// `Network.responseReceivedExtraInfo.headersText`, matching the wire
+    /// headers counted by `Network.loadingFinished.encodedDataLength` before
+    /// `Fetch.continueResponse` rewrites response headers.
+    ResponseHeaderBytes {
+        network_id: String,
+        header_encoded: u64,
+    },
     /// The response of the hop `network_id` arrived, from the network or,
     /// unless `from_the_network`, from the cache or a service worker, with
-    /// `header_encoded` wire header bytes reported by CDP.
+    /// `header_encoded` header bytes reported by CDP on
+    /// `Network.responseReceived`.
     ResponseReceived {
         network_id: String,
         from_the_network: bool,
@@ -77,6 +86,16 @@ impl HopEvents {
             }
             if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
                 return Some(HopEvent::AuthRequired(AuthChallenge::of(required)));
+            }
+            if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>()
+                && let Some(text) = extra.headers_text.as_deref()
+                && !text.is_empty()
+                && let Ok(header_encoded) = u64::try_from(text.len())
+            {
+                return Some(HopEvent::ResponseHeaderBytes {
+                    network_id: extra.request_id,
+                    header_encoded,
+                });
             }
             if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
                 return Some(HopEvent::ResponseReceived {
@@ -265,5 +284,87 @@ impl CdpPage {
     /// [`NotTaken`] when it was closed already, or the page went first.
     pub(crate) async fn close_body_stream(&self, stream: BodyStream) -> Result<(), NotTaken> {
         self.taken(&io::CloseParams { handle: stream.0 }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_test_support::runtime;
+    use serde_json::json;
+
+    use super::{CdpPage, HopEvent};
+    use crate::cdp::driver::{PageDriver, replay};
+
+    #[test]
+    fn hop_events_emits_response_header_bytes_only_for_non_empty_headers_text() {
+        runtime().block_on(async {
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection);
+            let reading = driver.reading(None);
+            let mut events = CdpPage::of(&driver).hop_events();
+            let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+            let ((), ()) = tokio::join!(
+                async {
+                    played
+                        .send(&[
+                            // HTTP/2 response with absent headersText: skipped.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200
+                                }),
+                            ),
+                            // Empty headersText: skipped.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200,
+                                    "headersText": ""
+                                }),
+                            ),
+                            // HTTP/1.1 raw wire headers: emitted with exact byte length.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200,
+                                    "headersText": headers
+                                }),
+                            ),
+                        ])
+                        .await;
+                    let first = events.next().await.expect("expected ResponseHeaderBytes");
+                    assert!(
+                        matches!(
+                            first,
+                            HopEvent::ResponseHeaderBytes {
+                                ref network_id,
+                                header_encoded,
+                            } if network_id == "req-1"
+                                && header_encoded == u64::try_from(headers.len()).expect("fits")
+                        ),
+                        "expected ResponseHeaderBytes, got {first:?}"
+                    );
+                    drop(events);
+                    drop(driver);
+                    drop(played);
+                },
+                async {
+                    let _ = tokio::join!(conn_driver.run(), reading);
+                },
+            );
+        });
     }
 }

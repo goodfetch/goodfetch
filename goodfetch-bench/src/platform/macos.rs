@@ -11,6 +11,125 @@ pub use parse::{
     parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
 };
 
+/// Cross-platform per-trial delta tracker for macOS warm adapter sessions
+/// using recursive `proc_listchildpids` trees and simultaneous
+/// `proc_pid_rusage` (`ri_phys_footprint`) samples (#4719).
+#[derive(Clone, Debug, Default)]
+pub struct MacOsWarmTrialTracker {
+    baseline_cpu: std::collections::BTreeMap<u32, (u64, u64)>,
+    latest_cpu: std::collections::BTreeMap<u32, (u64, u64)>,
+    peak_footprint_bytes: u64,
+    ram_gb_seconds: f64,
+    memory_samples: u64,
+    max_processes: u32,
+}
+
+impl MacOsWarmTrialTracker {
+    /// Creates a trial tracker anchored to the cumulative per-PID CPU counters
+    /// observed right before the trial starts.
+    #[must_use]
+    pub fn with_baseline(live_pids: &[u32], samples: &[(u32, MacOsRusageSample)]) -> Self {
+        let mut tracker = Self::default();
+        for &(pid, sample) in samples {
+            tracker
+                .baseline_cpu
+                .insert(pid, (sample.user_ns, sample.system_ns));
+            tracker
+                .latest_cpu
+                .insert(pid, (sample.user_ns, sample.system_ns));
+        }
+        tracker.record_sample(live_pids, samples, 0.0);
+        tracker
+    }
+
+    /// Records one simultaneous sample across all live descendants in the tree.
+    pub fn record_sample(
+        &mut self,
+        live_pids: &[u32],
+        samples: &[(u32, MacOsRusageSample)],
+        dt: f64,
+    ) {
+        let mut by_pid = std::collections::BTreeMap::new();
+        for &(pid, sample) in samples {
+            by_pid.insert(pid, sample);
+            self.latest_cpu
+                .entry(pid)
+                .and_modify(|(u, s)| {
+                    *u = (*u).max(sample.user_ns);
+                    *s = (*s).max(sample.system_ns);
+                })
+                .or_insert((sample.user_ns, sample.system_ns));
+        }
+        self.max_processes = self
+            .max_processes
+            .max(u32::try_from(live_pids.len()).unwrap_or(u32::MAX));
+        let simultaneous_fp: u64 = live_pids
+            .iter()
+            .filter_map(|pid| by_pid.get(pid))
+            .map(|s| s.phys_footprint_bytes)
+            .fold(0u64, u64::saturating_add);
+        if simultaneous_fp > 0 {
+            self.peak_footprint_bytes = self.peak_footprint_bytes.max(simultaneous_fp);
+            self.ram_gb_seconds += crate::platform::accumulate_ram_gb_seconds(simultaneous_fp, dt);
+            self.memory_samples = self.memory_samples.saturating_add(1);
+        }
+    }
+
+    /// Finalizes tagged [`crate::types::ProcessTreeUsage`] for this warm trial.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "nanosecond CPU deltas stay well below 2^52 precision threshold"
+    )]
+    pub fn into_usage(self, wall_seconds: f64) -> crate::types::ProcessTreeUsage {
+        use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
+
+        let mut delta_user_ns = 0u64;
+        let mut delta_system_ns = 0u64;
+        for (&pid, &(end_u, end_s)) in &self.latest_cpu {
+            let (base_u, base_s) = self.baseline_cpu.get(&pid).copied().unwrap_or((0, 0));
+            delta_user_ns = delta_user_ns.saturating_add(end_u.saturating_sub(base_u));
+            delta_system_ns = delta_system_ns.saturating_add(end_s.saturating_sub(base_s));
+        }
+        let cpu = if self.latest_cpu.is_empty() {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        } else {
+            Metric::Measured(CpuUsage {
+                user_seconds: delta_user_ns as f64 / 1_000_000_000.0,
+                system_seconds: delta_system_ns as f64 / 1_000_000_000.0,
+            })
+        };
+        let phys_footprint_bytes = if self.memory_samples > 0 {
+            Metric::Measured(self.peak_footprint_bytes)
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        let ram_gb_seconds = if self.memory_samples > 0 {
+            Metric::Measured(self.ram_gb_seconds)
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        ProcessTreeUsage {
+            cpu,
+            peak_memory_bytes: phys_footprint_bytes.clone(),
+            ram_gb_seconds,
+            memory_samples: self.memory_samples,
+            memory_sample: MemorySample {
+                sum_pss_bytes: Metric::Unsupported,
+                sum_uss_bytes: Metric::Unsupported,
+                rss_anon_bytes: Metric::Unsupported,
+                cgroup_working_set_bytes: Metric::Unsupported,
+                cgroup_peak_bytes: Metric::Unsupported,
+                phys_footprint_bytes,
+                private_working_set_bytes: Metric::Unsupported,
+                max_rss_bytes: Metric::NotApplicable,
+            },
+            processes_observed: self.max_processes.max(1),
+            wall_seconds,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[expect(
     clippy::disallowed_methods,
@@ -517,7 +636,7 @@ mod native {
         deprecated,
         reason = "uses libc::mach_timebase_info directly rather than adding a separate mach2 workspace dependency"
     )]
-    fn read_timebase() -> (u32, u32) {
+    pub(crate) fn read_timebase() -> (u32, u32) {
         // SAFETY: an all-zero `mach_timebase_info_data_t` is valid and populated below.
         let mut info: libc::mach_timebase_info_data_t = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is a valid writable `libc::mach_timebase_info_data_t`.
@@ -528,7 +647,11 @@ mod native {
         }
     }
 
-    fn read_pid_rusage(pid: u32, numerator: u32, denominator: u32) -> Option<MacOsRusageSample> {
+    pub(crate) fn read_pid_rusage(
+        pid: u32,
+        numerator: u32,
+        denominator: u32,
+    ) -> Option<MacOsRusageSample> {
         let raw_pid = c_int::try_from(pid).ok()?;
         let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
         // SAFETY: `info` is a writable `rusage_info_v4` matching `RUSAGE_INFO_V4`.
@@ -551,10 +674,31 @@ mod native {
         })
     }
 
-    fn collect_descendants(root: u32) -> Vec<u32> {
+    pub(crate) fn collect_descendants(root: u32) -> Vec<u32> {
         collect_tree_descendants(root, |pid| {
             c_int::try_from(pid).map_or_else(|_| Vec::new(), direct_children)
         })
+    }
+
+    pub(crate) fn is_pid_alive(pid: u32) -> bool {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 1 {
+            return false;
+        }
+        // SAFETY: signal 0 queries process liveness without delivering a signal.
+        unsafe { libc::kill(raw_pid, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    pub(crate) fn send_sigkill(pid: u32) {
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+            && raw_pid > 1
+        {
+            // SAFETY: `raw_pid` is a validated positive PID in the warm process tree.
+            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+        }
     }
 
     // `goodfetch-bench` is a standalone metrology harness independent of `goodfetch-engine` (ADRs 0025 and 0087).
@@ -659,3 +803,64 @@ mod native {
 
 #[cfg(target_os = "macos")]
 pub use native::MacOsHostBackend;
+#[cfg(target_os = "macos")]
+pub(crate) use native::{
+    collect_descendants, is_pid_alive, read_pid_rusage, read_timebase, send_sigkill,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Metric;
+
+    #[test]
+    fn macos_warm_trial_tracker_computes_per_trial_cpu_delta_and_simultaneous_footprint() {
+        const MIB: u64 = 1024 * 1024;
+        // Root process already consumed 1.0s CPU in a prior trial.
+        let mut tracker = MacOsWarmTrialTracker::with_baseline(
+            &[100],
+            &[(
+                100,
+                MacOsRusageSample {
+                    user_ns: 1_000_000_000,
+                    system_ns: 200_000_000,
+                    phys_footprint_bytes: 12 * MIB,
+                },
+            )],
+        );
+        // Trial spawns child 200 in its own process group with 24 MiB footprint.
+        tracker.record_sample(
+            &[100, 200],
+            &[
+                (
+                    100,
+                    MacOsRusageSample {
+                        user_ns: 1_100_000_000,
+                        system_ns: 250_000_000,
+                        phys_footprint_bytes: 12 * MIB,
+                    },
+                ),
+                (
+                    200,
+                    MacOsRusageSample {
+                        user_ns: 300_000_000,
+                        system_ns: 50_000_000,
+                        phys_footprint_bytes: 24 * MIB,
+                    },
+                ),
+            ],
+            0.05,
+        );
+        let usage = tracker.into_usage(0.05);
+        assert_eq!(usage.processes_observed, 2);
+        assert_eq!(usage.peak_memory_bytes, Metric::Measured(36 * MIB));
+        assert_eq!(
+            usage.memory_sample.phys_footprint_bytes,
+            Metric::Measured(36 * MIB)
+        );
+        let cpu = usage.cpu.copied_value().expect("measured delta cpu");
+        // Root delta (0.10u, 0.05s) + child (0.30u, 0.05s) = (0.40u, 0.10s).
+        assert!((cpu.user_seconds - 0.40).abs() < 1e-9);
+        assert!((cpu.system_seconds - 0.10).abs() < 1e-9);
+    }
+}

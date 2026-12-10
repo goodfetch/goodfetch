@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::MicroError;
 
-/// Minimum sample count required before reporting `p95` (statistical modesty).
-pub const MIN_SAMPLES_FOR_P95: u64 = 20;
+/// Minimum sample count required before reporting `p95` (NIST floor: `ceil(ln(0.05)/ln(0.95)) = 59`).
+pub const MIN_SAMPLES_FOR_P95: u64 = 59;
 
-/// Minimum sample count required before reporting `p99` (statistical modesty).
-pub const MIN_SAMPLES_FOR_P99: u64 = 100;
+/// Minimum sample count required before reporting `p99` (NIST floor: `ceil(ln(0.05)/ln(0.99)) = 299`).
+pub const MIN_SAMPLES_FOR_P99: u64 = 299;
 
-/// Minimum sample count required before reporting `p99.9` (statistical modesty).
-pub const MIN_SAMPLES_FOR_P999: u64 = 1_000;
+/// Minimum sample count required before reporting `p99.9` (NIST floor: `ceil(ln(0.05)/ln(0.999)) = 2,995`).
+pub const MIN_SAMPLES_FOR_P999: u64 = 2_995;
 
 /// Default lowest discernible value (1 nanosecond).
 pub const DEFAULT_LOWEST_NS: u64 = 1;
@@ -440,12 +440,64 @@ pub struct HdrHistogramSnapshot {
     pub nonzero_buckets: Vec<(usize, u64)>,
 }
 
+/// Typed reason why a quantile metric could not be reported (#4692).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum QuantileMissingReason {
+    /// Zero completed samples were recorded.
+    NoSamplesCollected,
+    /// Completed sample count fell below the required NIST floor for this quantile.
+    BelowFloor {
+        /// Completed sample count observed in the histogram.
+        observed: u64,
+        /// Minimum NIST sample count required for this quantile.
+        required: u64,
+    },
+}
+
+/// Typed quantile measurement distinguishing a measured value from a typed
+/// missing state (never fabricating or silently coercing below-floor tails).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum QuantileMetric {
+    /// Quantile met its NIST sample floor and was measured from the histogram.
+    Measured(u64),
+    /// Quantile could not be reported (for example `BelowFloor` or `NoSamplesCollected`).
+    Missing(QuantileMissingReason),
+}
+
+impl QuantileMetric {
+    /// Returns `true` when this quantile was measured.
+    #[must_use]
+    pub const fn is_measured(self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+
+    /// Returns the measured nanosecond value when present.
+    #[must_use]
+    pub const fn measured_value(self) -> Option<u64> {
+        match self {
+            Self::Measured(ns) => Some(ns),
+            Self::Missing(_) => None,
+        }
+    }
+
+    /// Returns `true` when this quantile is missing because the sample count fell below floor.
+    #[must_use]
+    pub const fn is_below_floor(self) -> bool {
+        matches!(
+            self,
+            Self::Missing(QuantileMissingReason::BelowFloor { .. })
+        )
+    }
+}
+
 /// Statistically modest quantile summary extracted from a merged [`HdrHistogram`].
 ///
-/// Enforces sample-size modesty rules:
-/// - `p95` is suppressed (`None`) whenever `sample_count < 20`
-/// - `p99` is suppressed (`None`) whenever `sample_count < 100`
-/// - `p99.9` is suppressed (`None`) whenever `sample_count < 1,000`
+/// Enforces NIST sample-size floors (#4692):
+/// - `p95` emits [`QuantileMetric::Missing`] (`BelowFloor`) whenever `sample_count < 59`
+/// - `p99` emits [`QuantileMetric::Missing`] (`BelowFloor`) whenever `sample_count < 299`
+/// - `p99.9` emits [`QuantileMetric::Missing`] (`BelowFloor`) whenever `sample_count < 2,995`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuantileSummary {
     /// Total sample count `N` from the merged `HdrHistogram`.
@@ -459,15 +511,23 @@ pub struct QuantileSummary {
     /// Median (`p50`) in nanoseconds (`N >= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p50_ns: Option<u64>,
-    /// 95th percentile in nanoseconds (strictly `None` when `N < 20`).
+    /// 95th percentile in nanoseconds (strictly `None` when `N < 59`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p95_ns: Option<u64>,
-    /// 99th percentile in nanoseconds (strictly `None` when `N < 100`).
+    /// 99th percentile in nanoseconds (strictly `None` when `N < 299`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p99_ns: Option<u64>,
-    /// 99.9th percentile in nanoseconds (strictly `None` when `N < 1,000`).
+    /// 99.9th percentile in nanoseconds (strictly `None` when `N < 2,995`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p999_ns: Option<u64>,
+    /// Typed `p50` metric (`Measured(ns)` or `Missing(NoSamplesCollected)`).
+    pub p50_metric: QuantileMetric,
+    /// Typed `p95` metric (`Measured(ns)` when `N >= 59`, `Missing(BelowFloor)` otherwise).
+    pub p95_metric: QuantileMetric,
+    /// Typed `p99` metric (`Measured(ns)` when `N >= 299`, `Missing(BelowFloor)` otherwise).
+    pub p99_metric: QuantileMetric,
+    /// Typed `p99.9` metric (`Measured(ns)` when `N >= 2,995`, `Missing(BelowFloor)` otherwise).
+    pub p999_metric: QuantileMetric,
     /// Maximum observed value in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ns: Option<u64>,
@@ -482,39 +542,44 @@ pub struct QuantileSummary {
     pub p999_suppressed: Option<String>,
 }
 
+fn evaluate_floored_quantile(
+    histogram: &HdrHistogram,
+    percentile: f64,
+    floor: u64,
+) -> (Option<u64>, QuantileMetric, Option<String>) {
+    let n = histogram.len();
+    if n >= floor
+        && let Some(ns) = histogram.value_at_percentile(percentile)
+    {
+        return (Some(ns), QuantileMetric::Measured(ns), None);
+    }
+    (
+        None,
+        QuantileMetric::Missing(QuantileMissingReason::BelowFloor {
+            observed: n,
+            required: floor,
+        }),
+        Some(format!("suppressed: below_floor (N={n} < {floor})")),
+    )
+}
+
 impl QuantileSummary {
-    /// Derives a statistically modest [`QuantileSummary`] from `histogram`.
+    /// Derives a NIST-floor-enforced [`QuantileSummary`] from `histogram`.
     #[must_use]
     pub fn from_histogram(histogram: &HdrHistogram) -> Self {
         let n = histogram.len();
         let p50_ns = histogram.value_at_percentile(50.0);
+        let p50_metric = p50_ns.map_or(
+            QuantileMetric::Missing(QuantileMissingReason::NoSamplesCollected),
+            QuantileMetric::Measured,
+        );
 
-        let (p95_ns, p95_suppressed) = if n >= MIN_SAMPLES_FOR_P95 {
-            (histogram.value_at_percentile(95.0), None)
-        } else {
-            (
-                None,
-                Some(format!("suppressed (N={n} < {MIN_SAMPLES_FOR_P95})")),
-            )
-        };
-
-        let (p99_ns, p99_suppressed) = if n >= MIN_SAMPLES_FOR_P99 {
-            (histogram.value_at_percentile(99.0), None)
-        } else {
-            (
-                None,
-                Some(format!("suppressed (N={n} < {MIN_SAMPLES_FOR_P99})")),
-            )
-        };
-
-        let (tail_999_ns, tail_999_suppressed) = if n >= MIN_SAMPLES_FOR_P999 {
-            (histogram.value_at_percentile(99.9), None)
-        } else {
-            (
-                None,
-                Some(format!("suppressed (N={n} < {MIN_SAMPLES_FOR_P999})")),
-            )
-        };
+        let (p95_ns, p95_metric, p95_suppressed) =
+            evaluate_floored_quantile(histogram, 95.0, MIN_SAMPLES_FOR_P95);
+        let (p99_ns, p99_metric, p99_suppressed) =
+            evaluate_floored_quantile(histogram, 99.0, MIN_SAMPLES_FOR_P99);
+        let (tail_999_ns, tail_999_metric, tail_999_suppressed) =
+            evaluate_floored_quantile(histogram, 99.9, MIN_SAMPLES_FOR_P999);
 
         Self {
             sample_count: n,
@@ -524,6 +589,10 @@ impl QuantileSummary {
             p95_ns,
             p99_ns,
             p999_ns: tail_999_ns,
+            p50_metric,
+            p95_metric,
+            p99_metric,
+            p999_metric: tail_999_metric,
             max_ns: histogram.max(),
             p95_suppressed,
             p99_suppressed,

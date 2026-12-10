@@ -1,21 +1,89 @@
 //! Integration tests for Layer 2 coordinated-omission-free open-loop arrival
-//! generator and merged `HdrHistogram` service benchmarks (#4169).
+//! generator, NIST quantile floors, JSON-RPC error rejection, Generator Health
+//! Tuple, and parameterized Live view acknowledgement window (#4169, #4692).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use goodfetch_bench::bricks::build_runtime;
-use goodfetch_bench::open_loop::histogram::{HdrHistogram, QuantileSummary, merge_histograms};
+use goodfetch_bench::open_loop::histogram::{
+    HdrHistogram, QuantileMetric, QuantileMissingReason, QuantileSummary, merge_histograms,
+};
 use goodfetch_bench::open_loop::{
-    ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport, OpenLoopTarget,
-    drive_open_loop, generate_arrival_offsets_ns,
+    ArrivalOutcome, ArrivalSchedule, GeneratorHealthTuple, IsolatedGeneratorConfig,
+    OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopCorePlan, OpenLoopReport, OpenLoopTarget,
+    build_pinned_runtime, drive_isolated_open_loop, drive_json_rpc_io_open_loop, drive_open_loop,
+    generate_arrival_offsets_ns, run_live_view_trial_with_ack_window,
 };
 use goodfetch_bench::schema::MicroError;
 use goodfetch_bench::types::ExecutionClass;
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::task::JoinSet;
 
 use crate::run_cli;
+
+fn assert_target_open_loop_report(target: &goodfetch_bench::open_loop::TargetOpenLoopReport) {
+    assert_eq!(target.trials_merged, 2);
+    assert_eq!(target.trials.len(), 2);
+    assert!(target.core_plan.is_disjoint());
+    assert_eq!(target.errored_requests, 0);
+    assert_eq!(target.dropped_arrivals, 0);
+
+    let coalesced_total: u64 = target.trials.iter().map(|t| t.coalesced_frames).sum();
+    assert_eq!(target.merged_response.sample_count + coalesced_total, 70);
+
+    // Single trial had N <= 35 < 59, so per-trial p95 is BelowFloor.
+    assert_eq!(target.trials[0].response_summary.p95_ns, None);
+    assert!(
+        target.trials[0]
+            .response_summary
+            .p95_metric
+            .is_below_floor()
+    );
+    assert_eq!(target.trials[0].generator_health.scheduled_arrivals, 35);
+    assert!(target.trials[0].schedule_lag_histogram.is_some());
+
+    // Merged p99 is always BelowFloor at N <= 70 < 299.
+    assert_eq!(target.merged_response.p99_ns, None);
+    assert!(target.merged_response.p99_metric.is_below_floor());
+    if target.merged_response.sample_count >= 59 {
+        assert!(target.merged_response.p95_ns.is_some());
+        assert!(target.merged_response.p95_metric.is_measured());
+    }
+
+    // Verify exact HdrHistogram merge equivalence against per-trial snapshots.
+    let per_trial: Vec<HdrHistogram> = target
+        .trials
+        .iter()
+        .map(|t| HdrHistogram::from_snapshot(&t.response_histogram).expect("restore trial hist"))
+        .collect();
+    let recomputed = merge_histograms(&per_trial).expect("merge trial hists");
+    let reported =
+        HdrHistogram::from_snapshot(&target.merged_response_histogram).expect("restore merged");
+    assert_eq!(recomputed, reported);
+
+    if target.target == "live-view" {
+        assert_eq!(target.live_view_ack_window, Some(2));
+    }
+
+    if target.target == "politeness-jitter" {
+        let jitter = target
+            .merged_jitter
+            .as_ref()
+            .expect("politeness-jitter must report delay jitter histogram");
+        assert_eq!(jitter.sample_count, 70);
+        assert!(jitter.p50_ns.is_some());
+        assert!(jitter.p95_ns.is_some());
+        assert!(jitter.p95_metric.is_measured());
+        let max_ns = target.merged_response.max_ns.unwrap_or(0);
+        assert!(
+            max_ns >= 10_000_000,
+            "politeness-jitter must observe real Hold::Delay waits (>= 10ms), got max={max_ns}ns"
+        );
+    }
+}
 
 #[test]
 fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() {
@@ -23,8 +91,10 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
     let json_path = dir.path().join("open-loop.json");
     let lock_path = dir.path().join("open-loop.lock");
 
-    // 2 trials x 15 requests = 30 merged samples (N=30 >= 20 unlocks p95,
-    // N=30 < 100 suppresses p99, exercising merged HdrHistogram + modesty live).
+    // 2 trials x 35 requests = 70 merged samples:
+    // - Per-trial N=35 < 59 emits Missing(BelowFloor) for p95.
+    // - Merged N=70 >= 59 unlocks p95 as Measured while N=70 < 299 emits
+    //   Missing(BelowFloor) for p99.
     let out = run_cli(&[
         "open-loop",
         "--schedule",
@@ -32,7 +102,7 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
         "--rate",
         "500",
         "--requests",
-        "15",
+        "35",
         "--trials",
         "2",
         "--concurrency",
@@ -52,12 +122,12 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("N=30"),
+        stdout.contains("N=70"),
         "summary must print sample counts beside quantiles: {stdout}"
     );
     assert!(
         stdout.contains("suppressed"),
-        "N=30 must suppress p99 with explicit modesty label: {stdout}"
+        "N=70 must suppress p99 with explicit modesty label: {stdout}"
     );
 
     let raw = std::fs::read_to_string(&json_path).expect("read open-loop.json");
@@ -81,42 +151,7 @@ fn cli_open_loop_instruments_all_five_real_services_and_merges_hdr_histograms() 
     );
 
     for target in &report.targets {
-        assert_eq!(target.trials_merged, 2);
-        assert_eq!(target.trials.len(), 2);
-        assert_eq!(target.merged_response.sample_count, 30);
-        // Single trial had N=15 < 20, so per-trial p95 was suppressed while merged N=30 unlocks p95!
-        assert_eq!(target.trials[0].response_summary.p95_ns, None);
-        assert!(target.merged_response.p95_ns.is_some());
-        assert_eq!(target.merged_response.p99_ns, None);
-
-        // Verify exact HdrHistogram merge equivalence against per-trial snapshots.
-        let per_trial: Vec<HdrHistogram> = target
-            .trials
-            .iter()
-            .map(|t| {
-                HdrHistogram::from_snapshot(&t.response_histogram).expect("restore trial hist")
-            })
-            .collect();
-        let recomputed = merge_histograms(&per_trial).expect("merge trial hists");
-        let reported =
-            HdrHistogram::from_snapshot(&target.merged_response_histogram).expect("restore merged");
-        assert_eq!(recomputed, reported);
-
-        if target.target == "politeness-jitter" {
-            let jitter = target
-                .merged_jitter
-                .as_ref()
-                .expect("politeness-jitter must report delay jitter histogram");
-            assert_eq!(jitter.sample_count, 30);
-            assert!(jitter.p50_ns.is_some());
-            assert!(jitter.p95_ns.is_some());
-            // 15 requests across 2 domains with 12 ms per-domain delay in MemoryTables must trigger real Hold::Delay pacing.
-            let max_ns = target.merged_response.max_ns.unwrap_or(0);
-            assert!(
-                max_ns >= 10_000_000,
-                "politeness-jitter must observe real Hold::Delay waits (>= 10ms), got max={max_ns}ns"
-            );
-        }
+        assert_target_open_loop_report(target);
     }
 }
 
@@ -138,7 +173,8 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
 
         let stall_duration = Duration::from_millis(180);
         let stall_request_idx = 10_u64;
-        let total_requests = 40_u64;
+        // 60 arrivals unlocks NIST p95 (>= 59 samples).
+        let total_requests = 60_u64;
 
         // Single-server FIFO loopback target that injects a real 180 ms stall on request #10.
         let mut server_tasks = JoinSet::new();
@@ -210,8 +246,14 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
         assert_eq!(resp_summary.sample_count, total_requests);
 
         let max_ns = resp_summary.max_ns.expect("max_ns present");
-        let p95_ns = resp_summary.p95_ns.expect("p95_ns unlocked at N=40");
-        let svc_p95_ns = svc_summary.p95_ns.expect("service p95_ns unlocked at N=40");
+        let p95_ns = resp_summary
+            .p95_ns
+            .expect("p95_ns unlocked at N=60 (>= NIST floor 59)");
+        let svc_p95_ns = svc_summary
+            .p95_ns
+            .expect("service p95_ns unlocked at N=60");
+        assert_eq!(resp_summary.p95_metric, QuantileMetric::Measured(p95_ns));
+        assert!(resp_summary.p99_metric.is_below_floor());
 
         // Open-loop response time (from scheduled_at) MUST expose the full >=150 ms stall
         // AND the queueing tail across arrivals that landed during the stall.
@@ -227,7 +269,7 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
             max_queue_depth >= 5,
             "arrivals during 180ms stall at 100 req/s must build queue depth >= 5, got {max_queue_depth}"
         );
-        // Contrast against service time (what a closed-loop harness sees): only 1 of 40 requests
+        // Contrast against service time (what a closed-loop harness sees): only 1 of 60 requests
         // stalled, so open-loop p95 must clearly exceed service p95 while service p95 stays bounded.
         assert!(
             p95_ns >= svc_p95_ns.saturating_mul(2),
@@ -235,7 +277,248 @@ fn open_loop_poisson_captures_full_queueing_delay_across_loopback_server_stall()
         );
         assert!(
             svc_p95_ns < 120_000_000,
-            "pure service p95_ns should stay below 120ms ceiling (only 1/40 stalled), got {svc_p95_ns}ns"
+            "pure service p95_ns should stay below 120ms ceiling (only 1/60 stalled), got {svc_p95_ns}ns"
         );
     });
+}
+
+#[test]
+fn open_loop_json_rpc_driver_rejects_error_payloads_and_excludes_them_from_histograms() {
+    let sut_rt = build_pinned_runtime("it/rpc-err-sut", "it-sut", 2, 1, &[]).expect("sut rt");
+    let gen_rt = build_pinned_runtime("it/rpc-err-gen", "it-gen", 2, 1, &[]).expect("gen rt");
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (mut srv_rx, mut srv_tx) = tokio::io::split(server_io);
+    let (cli_rx, cli_tx) = tokio::io::split(client_io);
+
+    // Real JSON-RPC 2.0 server running on the separate SUT runtime: every 3rd
+    // request returns a JSON-RPC `"error"` payload immediately while valid
+    // requests return `"result"`.
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let mut lines = BufReader::new(&mut srv_rx).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).expect("valid request JSON");
+                let id = req["id"].as_u64().expect("numeric id");
+                let reply = if id.is_multiple_of(3) {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": format!("injected error {id}") }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true, "id": id }
+                    })
+                };
+                let mut out = reply.to_string();
+                out.push('\n');
+                if srv_tx.write_all(out.as_bytes()).await.is_err() || srv_tx.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        },
+        sut_rt.handle(),
+    );
+
+    let offsets: Vec<u64> = (0..18_u64).map(|i| i * 1_000_000).collect();
+    let cfg = IsolatedGeneratorConfig::for_run(Vec::new(), offsets.len());
+    let outcome = gen_rt
+        .block_on(drive_json_rpc_io_open_loop(
+            cli_rx,
+            cli_tx,
+            &offsets,
+            2,
+            "it/json-rpc-errors",
+            "engine.info",
+            &cfg,
+        ))
+        .expect("drive_json_rpc_io_open_loop");
+
+    sut_set.abort_all();
+    sut_rt.block_on(async { while sut_set.join_next().await.is_some() {} });
+
+    // Request IDs are 1..=18; multiples of 3 are 6 errored replies (3, 6, 9, 12, 15, 18).
+    assert_eq!(outcome.scheduled_arrivals, 18);
+    assert_eq!(outcome.errored_requests, 6);
+    assert_eq!(outcome.samples.len(), 12);
+    assert!(
+        outcome
+            .samples
+            .iter()
+            .all(|s| !(s.request_index + 1).is_multiple_of(3)),
+        "errored JSON-RPC replies must never appear in success samples"
+    );
+    assert!(
+        outcome
+            .error_samples
+            .iter()
+            .any(|msg| msg.contains("injected error")),
+        "error diagnostics must capture JSON-RPC error payload: {:?}",
+        outcome.error_samples
+    );
+}
+
+#[test]
+fn isolated_generator_runs_on_separate_thread_and_invalidates_breached_health_tuple() {
+    let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let core_plan = OpenLoopCorePlan::resolve(None, logical_cpus);
+    assert!(core_plan.is_disjoint());
+
+    let sut_rt = build_pinned_runtime("it/iso-sut", "it-iso-sut", 2, 1, &core_plan.sut_cores)
+        .expect("sut runtime");
+    let gen_rt = build_pinned_runtime("it/iso-gen", "it-iso-gen", 2, 1, &core_plan.harness_cores)
+        .expect("gen runtime");
+
+    let (tid_tx, mut tid_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (req_tx, mut req_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            while let Some(reply) = req_rx.recv().await {
+                let _ = tid_tx.send(format!("{:?}", std::thread::current().id()));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let _ = reply.send(());
+            }
+        },
+        sut_rt.handle(),
+    );
+
+    // Inject 10 ms lag into the isolated pacer thread against a 2 ms SUT so
+    // schedule_lag p99 clearly exceeds 5% of SUT p99 and marks the trial invalid.
+    let offsets: Vec<u64> = (0..10_u64).map(|i| i * 3_000_000).collect();
+    let lag_cfg = IsolatedGeneratorConfig {
+        harness_cores: core_plan.harness_cores.clone(),
+        queue_capacity: 64,
+        injected_lag_ns: 10_000_000,
+    };
+    let outcome = gen_rt
+        .block_on(drive_isolated_open_loop(
+            &offsets,
+            2,
+            "it/isolated-lag",
+            &lag_cfg,
+            |_idx| {
+                let tx = req_tx.clone();
+                async move {
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    tx.send(reply_tx).map_err(|_| MicroError::WorkerFailed {
+                        brick: "it/isolated-lag".to_owned(),
+                        detail: "SUT closed".to_owned(),
+                    })?;
+                    reply_rx.await.map_err(|_| MicroError::WorkerFailed {
+                        brick: "it/isolated-lag".to_owned(),
+                        detail: "SUT dropped reply".to_owned(),
+                    })?;
+                    Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
+                }
+            },
+        ))
+        .expect("drive isolated open loop");
+
+    drop(req_tx);
+    sut_set.abort_all();
+    sut_rt.block_on(async { while sut_set.join_next().await.is_some() {} });
+
+    let mut observed_sut_threads = BTreeSet::new();
+    while let Ok(tid) = tid_rx.try_recv() {
+        observed_sut_threads.insert(tid);
+    }
+    assert!(
+        !observed_sut_threads.contains(&outcome.pacer_thread_id),
+        "pacer thread {} must be strictly disjoint from SUT runtime threads {:?}",
+        outcome.pacer_thread_id,
+        observed_sut_threads
+    );
+    assert!(!outcome.generator_health.healthy);
+    assert!(
+        outcome
+            .generator_health
+            .invalidation_reasons
+            .iter()
+            .any(|r| r.contains("schedule_lag p99"))
+    );
+
+    // Deterministic drop-rate & lag-ratio boundary checks on GeneratorHealthTuple.
+    assert!(GeneratorHealthTuple::evaluate(1_000, 1, Some(50_000), Some(1_000_000)).healthy);
+    assert!(!GeneratorHealthTuple::evaluate(1_000, 2, Some(50_000), Some(1_000_000)).healthy);
+    assert!(!GeneratorHealthTuple::evaluate(1_000, 0, Some(50_001), Some(1_000_000)).healthy);
+}
+
+#[test]
+fn nist_quantile_floor_boundaries_serialize_typed_below_floor_metrics() {
+    let mut hist = HdrHistogram::default_nanos();
+    for i in 1..=58_u64 {
+        hist.record(i * 1_000_000);
+    }
+    let s58 = QuantileSummary::from_histogram(&hist);
+    assert_eq!(
+        s58.p95_metric,
+        QuantileMetric::Missing(QuantileMissingReason::BelowFloor {
+            observed: 58,
+            required: 59,
+        })
+    );
+    hist.record(59_000_000);
+    let s59 = QuantileSummary::from_histogram(&hist);
+    assert!(s59.p95_metric.is_measured());
+
+    for i in 60..=298_u64 {
+        hist.record(i * 1_000_000);
+    }
+    let s298 = QuantileSummary::from_histogram(&hist);
+    assert_eq!(
+        s298.p99_metric,
+        QuantileMetric::Missing(QuantileMissingReason::BelowFloor {
+            observed: 298,
+            required: 299,
+        })
+    );
+    hist.record(299_000_000);
+    let s299 = QuantileSummary::from_histogram(&hist);
+    assert!(s299.p99_metric.is_measured());
+
+    for i in 300..=2_994_u64 {
+        hist.record(i * 100_000);
+    }
+    let s2994 = QuantileSummary::from_histogram(&hist);
+    assert_eq!(
+        s2994.p999_metric,
+        QuantileMetric::Missing(QuantileMissingReason::BelowFloor {
+            observed: 2_994,
+            required: 2_995,
+        })
+    );
+    hist.record(2_995 * 100_000);
+    let s2995 = QuantileSummary::from_histogram(&hist);
+    assert!(s2995.p999_metric.is_measured());
+}
+
+#[test]
+fn live_view_ack_window_parameterization_handles_single_and_concurrent_windows() {
+    let offsets: Vec<u64> = (0..10_u64).map(|i| i * 500_000).collect();
+    let plan = OpenLoopCorePlan::default();
+
+    let single = run_live_view_trial_with_ack_window(&offsets, 1, &plan)
+        .expect("ack_window=1 live-view trial");
+    assert_eq!(single.samples.len(), 10);
+    assert_eq!(single.coalesced_frames, 0);
+
+    let windowed = run_live_view_trial_with_ack_window(&offsets, 4, &plan)
+        .expect("ack_window=4 live-view trial");
+    assert_eq!(
+        windowed.samples.len() as u64 + windowed.coalesced_frames,
+        10
+    );
+    assert!(
+        windowed
+            .samples
+            .last()
+            .is_some_and(|s| s.request_index == 9)
+    );
 }

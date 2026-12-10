@@ -25,6 +25,7 @@ use super::log_file::{LogFile, Rotation};
 use super::logs::Masked;
 use super::{
     COLOR, Command, CommandLine, OwnCommands, Skills, attached_engine, command, command_line,
+    is_build_info_request,
 };
 
 /// Foxhound's catalog's generated commands, none written by hand: Foxhound's
@@ -162,6 +163,28 @@ fn an_attached_engine_is_recognised_before_the_command_line_is_built(
             }
         });
     assert_eq!((recognised, expected.and(parsed)), (expected, expected));
+}
+
+/// `--build-info-json` is recognised strictly as a single-flag early-exit
+/// fast path before clap builds the command line (spec #4660, ticket #4716).
+#[rstest]
+#[case::exact(&["--build-info-json"], true)]
+#[case::no_args(&[], false)]
+#[case::version(&["--version"], false)]
+#[case::help(&["--help"], false)]
+#[case::extra_flag(&["--build-info-json", "--help"], false)]
+#[case::after_subcommand(&["engine", "--build-info-json"], false)]
+#[case::plugin_shim(&["plugin-shim"], false)]
+fn build_info_json_is_recognised_strictly_as_single_flag(
+    #[case] arguments: &[&str],
+    #[case] expected: bool,
+) {
+    let arguments: Vec<std::ffi::OsString> = std::iter::once("goodfetch")
+        .chain(arguments.iter().copied())
+        .map(std::ffi::OsString::from)
+        .collect();
+
+    assert_eq!(is_build_info_request(&arguments), expected);
 }
 
 /// `daemon launched`'s arguments as `product`'s command line reads them:

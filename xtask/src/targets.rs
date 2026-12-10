@@ -26,6 +26,10 @@ use crate::output;
 /// The optimization pass's write-ups of the targets it missed (#1577).
 const GAPS_FILE: &str = "ci/performance-target-gaps.toml";
 
+/// Default path of the unified `goodfetch-bench compare` JSON report shared
+/// between `xtask targets report` and `just targets` (#4446).
+pub(crate) const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Times each Product's Attached engine from its start to its answer to
@@ -46,6 +50,14 @@ pub(crate) struct StartupArguments {
     /// The folder the measurements are written to.
     #[arg(long)]
     out: PathBuf,
+    /// Explicit non-publishable dev override: still acquires the exclusive
+    /// host lock, but warns instead of aborting if the host calm probe reports
+    /// ambient load.
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Optional explicit quiet-share host lock path override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -55,7 +67,7 @@ pub(crate) struct ReportArguments {
     #[arg(long)]
     measured: PathBuf,
     /// The latest `goodfetch-bench compare` report JSON.
-    #[arg(long, default_value = "target/bench/compare-report.json")]
+    #[arg(long, default_value = DEFAULT_COMPARE_REPORT)]
     spider: PathBuf,
     /// The optimization pass's write-ups, keyed by target and Product.
     #[arg(long, default_value = GAPS_FILE)]
@@ -65,10 +77,19 @@ pub(crate) struct ReportArguments {
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     match command {
         Command::Startup(arguments) => {
+            let quiet_host = crate::rss::platform::QuietHostOptions {
+                allow_dev_slot: arguments.allow_dev_slot,
+                lock_path: arguments
+                    .lock_path
+                    .as_deref()
+                    .map(|path| environment.path(path)),
+            };
             startup::measure(
+                &environment.root,
                 &environment.path(&arguments.tools),
                 &environment.path(&arguments.out),
                 &environment.goodfetch_variables,
+                &quiet_host,
             )?;
         }
         Command::Report(arguments) => {

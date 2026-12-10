@@ -12,6 +12,7 @@ use clap::Args;
 use super::training::{self, Executables, Workload};
 use crate::environment::Environment;
 use crate::output;
+use crate::rss::platform::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
 #[derive(Args)]
@@ -28,12 +29,28 @@ pub(crate) struct Arguments {
     /// Trials of each workload on each build.
     #[arg(long, default_value_t = 9)]
     trials: u32,
+    /// Explicit non-publishable dev override: still acquires the exclusive
+    /// host lock, but warns instead of aborting if the host calm probe reports
+    /// ambient load.
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Optional explicit quiet-share host lock path override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
 }
 
 pub(crate) fn validate(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     if arguments.trials == 0 {
         bail!("--trials is at least 1");
     }
+    let quiet_host = QuietHostOptions {
+        allow_dev_slot: arguments.allow_dev_slot,
+        lock_path: arguments
+            .lock_path
+            .as_deref()
+            .map(|path| environment.path(path)),
+    };
+    let _host_lock = acquire_quiet_host(&environment.root, "xtask-pgo-validate", &quiet_host)?;
     let plain = ToolManifest::read(&environment.path(&arguments.plain))?;
     let guided = ToolManifest::read(&environment.path(&arguments.guided))?;
     let proving_ground = ToolManifest::read(&environment.path(&arguments.proving_ground))?;

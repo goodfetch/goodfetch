@@ -58,6 +58,10 @@ pub const COMPETITIVE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.repo
 /// Default Layer 3 Proving ground seed (strictly disjoint from Layer 1 and held-out PGO).
 pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 
+/// Default path of the unified `goodfetch-bench compare` JSON report, aligned
+/// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
+pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
 /// Campaign tier selector (`core` < 20 min on quiet CCX53, `full` all registered).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]

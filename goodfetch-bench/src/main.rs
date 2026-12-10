@@ -30,7 +30,8 @@ use goodfetch_bench::calibrate::{
 };
 use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
-    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign,
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_REPORT, DEFAULT_COMPARE_SEED,
+    run_competitive_campaign,
 };
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
@@ -523,9 +524,9 @@ struct CompareArgs {
     /// Optional path to write raw NDJSON trial records.
     #[arg(long)]
     ndjson: Option<PathBuf>,
-    /// Optional path to write unified competitive report JSON.
-    #[arg(long)]
-    json: Option<PathBuf>,
+    /// Path to write unified competitive report JSON (aligned with `xtask targets report` and `just targets`).
+    #[arg(long, default_value = DEFAULT_COMPARE_REPORT)]
+    json: PathBuf,
     /// Optional explicit `goodfetch-proving-ground` binary path.
     #[arg(long, hide = true)]
     proving_ground_bin: Option<PathBuf>,
@@ -819,16 +820,12 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         proving_ground_bin: args.proving_ground_bin,
         lock_path: args.lock_path,
         ndjson_out: args.ndjson,
-        json_out: args.json,
+        json_out: Some(args.json),
         reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
     };
     match run_competitive_campaign(&req) {
         Ok(report) => {
-            if req.json_out.is_none() {
-                if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    println!("{json}");
-                }
-            } else if let Some(md) = report.format_collie_markdown() {
+            if let Some(md) = report.format_collie_markdown() {
                 print!("{md}");
             }
             ExitCode::SUCCESS
@@ -1378,5 +1375,29 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_json_defaults_to_targets_compare_report_path() {
+        let cli = Cli::try_parse_from(["goodfetch-bench", "compare"])
+            .expect("default compare args parse");
+        let Command::Compare(args) = cli.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(args.json, PathBuf::from(DEFAULT_COMPARE_REPORT));
+        assert_eq!(args.json, PathBuf::from("target/bench/compare-report.json"));
+
+        let custom =
+            Cli::try_parse_from(["goodfetch-bench", "compare", "--json", "custom/report.json"])
+                .expect("explicit --json compare args parse");
+        let Command::Compare(custom_args) = custom.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(custom_args.json, PathBuf::from("custom/report.json"));
     }
 }

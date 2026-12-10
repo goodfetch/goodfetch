@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_blocks_alternate_ab_and_ba_per_block() {
+    fn interleaved_blocks_alternate_plain_and_guided_order_per_block() {
         let mut trace = Vec::new();
         let recorded = run_interleaved_blocks(&training::HELD_OUT, 4, |workload, build| {
             trace.push((workload, build));

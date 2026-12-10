@@ -20,7 +20,7 @@ pub mod collie;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
@@ -36,6 +36,9 @@ use crate::competitor::{
     CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor,
     default_registry_dir, default_workspace_root, discover_competitors,
 };
+use crate::gate::{
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, evaluate_mid_block_breach,
+};
 use crate::identity::HostIdentity;
 use crate::pgo::disclose_profile_pgo;
 use crate::proving_ground::ProvingGroundHandle;
@@ -49,7 +52,10 @@ use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
     RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
-use crate::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode, RunTermination};
+use crate::types::{
+    ExecutionClass, HostError, HostFailureStatus, HostProbe, NetworkLatencyProfile,
+    NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
+};
 use crate::validate::{build_smoke_spec, matches_scenario_host};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
@@ -501,6 +507,8 @@ pub struct CompareRequest {
     pub include_base_default: bool,
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     pub allow_dev_slot: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    pub quiet_cores: Vec<u32>,
     /// Allow invalidated artifact emission instead of aborting on dev host noise.
     pub allow_invalidated_artifact: bool,
     /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
@@ -710,7 +718,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             lock_already_held,
             page_cache: PageCacheMode::Unchanged,
             network_shaper,
-            quiet_cores: &[],
+            quiet_cores: &req.quiet_cores,
             lock_path: req.lock_path.as_deref(),
             build_profile: "auto",
             reproduction_command: &req.reproduction_command,
@@ -718,19 +726,68 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         backend,
     )?;
 
+    let mut host_identity = session.host_identity;
+    let session_core_assignment = session.core_assignment.clone();
+    let session_tool_cores: Vec<u32> = session_core_assignment
+        .as_ref()
+        .map_or_else(Vec::new, |c| c.tool_cores.clone());
+    let caps = backend.capabilities();
+    let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let block_gate_req = GateRequest {
+        execution_class,
+        workload_kind: WorkloadKind::TimedWall,
+        page_cache: PageCacheMode::Unchanged,
+        network_shaper,
+        logical_cpus,
+        reserved_quiet_cores: req.quiet_cores.clone(),
+        allow_invalidated_artifact: req.allow_invalidated_artifact,
+    };
+    let mut block_thresholds = QuietThresholds::default();
+    if execution_class == ExecutionClass::DevIsolated {
+        block_thresholds.max_wait_seconds = 0;
+    }
+
     let pg = ProvingGroundHandle::start_with_network(
         req.seed,
         req.proving_ground_bin.as_deref(),
         req.network_profile,
         network_shaper,
     )?;
+    let network_invalidation = evaluate_network_shaper_invalidation(
+        req.network_profile,
+        network_shaper,
+        pg.serve_line().map(|line| &line.network),
+    );
+    if let Some(reason) = &network_invalidation {
+        if !req.allow_invalidated_artifact {
+            return Err(MicroError::Host(HostError::ExecutionFailed {
+                detail: format!("invalidated_network: {reason}"),
+            }));
+        }
+        host_identity
+            .soft
+            .transient_notes
+            .insert("network_shaper_invalidation".to_owned(), reason.clone());
+    }
     let mut new_records = Vec::new();
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
-    let host_invalidation = (!session.host_warnings.is_empty()
-        && !session.host_identity.is_publishable())
-    .then(|| session.host_warnings.join("; "));
+    let mut session_invalidation =
+        if !session.host_warnings.is_empty() && !host_identity.is_publishable() {
+            InvalidationState::InvalidatedHost {
+                reason: session.host_warnings.join("; "),
+            }
+        } else {
+            InvalidationState::Valid
+        };
+    if let Some(reason) = &network_invalidation {
+        session_invalidation =
+            session_invalidation.combine(&InvalidationState::InvalidatedNetwork {
+                reason: reason.clone(),
+            });
+    }
+    let mut any_invalidation = !session_invalidation.is_valid();
 
     let scenarios = if req.scenarios.is_empty() {
         vec![
@@ -774,7 +831,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         backend,
                         comp,
                         profile,
-                        &[],
+                        &session_tool_cores,
                         PageCacheMode::Unchanged,
                         Duration::from_secs(30),
                         execution_class,
@@ -817,14 +874,56 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
 
             let cell_records_start = new_records.len();
             for block in 0..req.blocks.max(1) {
+                let block_wait_started = Instant::now();
+                let block_decision = match evaluate_block_start(
+                    &caps,
+                    &block_gate_req,
+                    &block_thresholds,
+                    || probe_for_class(backend, execution_class, &req.quiet_cores),
+                    sleep_seconds,
+                    || block_wait_started.elapsed().as_secs(),
+                ) {
+                    Ok(decision) => decision,
+                    Err(err) => {
+                        close_warm_sessions(warm_sessions);
+                        return Err(MicroError::Host(err));
+                    }
+                };
+                let (block_cores, mut block_invalidation) = match block_decision {
+                    GateDecision::Proceed {
+                        core_assignment, ..
+                    } => {
+                        let cores = core_assignment
+                            .as_ref()
+                            .or(session_core_assignment.as_ref())
+                            .map_or_else(Vec::new, |c| c.tool_cores.clone());
+                        (cores, session_invalidation.clone())
+                    }
+                    GateDecision::Invalidated { reasons, .. } => {
+                        any_invalidation = true;
+                        host_identity =
+                            host_identity.invalidated(HostFailureStatus::InvalidatedHost);
+                        let inv =
+                            session_invalidation.combine(&InvalidationState::InvalidatedHost {
+                                reason: reasons.join("; "),
+                            });
+                        (session_tool_cores.clone(), inv)
+                    }
+                };
+
+                let block_records_start = new_records.len();
                 let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
                 shuffle_indices(&mut order, &mut rng);
-                for idx in order {
+                let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
+                for (pos, idx) in order.iter().copied().enumerate() {
                     let (comp, ref arm_name, guard_mode) = scheduled_rows[idx];
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
-                    pg.reset_observations()?;
+                    if let Err(err) = pg.reset_observations() {
+                        close_warm_sessions(warm_sessions);
+                        return Err(err);
+                    }
                     let mut spec = build_smoke_spec(
                         scenario,
                         &pg,
@@ -855,6 +954,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         comp,
                         profile,
                         req.lifecycle,
+                        &block_cores,
                         &mut warm_sessions,
                         &warm_start_errors,
                         &attempt_id,
@@ -864,7 +964,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let record = build_trial_record(
                         req,
                         &commit_sha,
-                        &session.host_identity,
+                        &host_identity,
                         comp,
                         arm_name,
                         scenario,
@@ -876,9 +976,44 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &exec,
                         obs.as_ref(),
                         extraction_answers.as_ref(),
-                        host_invalidation.as_deref(),
+                        &block_invalidation,
                     );
                     new_records.push(record);
+
+                    let done_in_block = pos + 1;
+                    let is_mid_or_post =
+                        mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
+                    if is_mid_or_post {
+                        let probe =
+                            match probe_for_class(backend, execution_class, &req.quiet_cores) {
+                                Ok(probe) => probe,
+                                Err(err) => {
+                                    close_warm_sessions(warm_sessions);
+                                    return Err(MicroError::Host(err));
+                                }
+                            };
+                        if let Err(boxed) = evaluate_mid_block_breach(
+                            &probe,
+                            &block_gate_req,
+                            &block_thresholds,
+                            &host_identity,
+                        ) {
+                            let (invalidated_identity, host_err) = *boxed;
+                            if !req.allow_invalidated_artifact {
+                                close_warm_sessions(warm_sessions);
+                                return Err(MicroError::Host(host_err));
+                            }
+                            any_invalidation = true;
+                            host_identity = invalidated_identity;
+                            let breach = InvalidationState::InvalidatedHost {
+                                reason: host_err.to_string(),
+                            };
+                            block_invalidation = block_invalidation.combine(&breach);
+                            for rec in &mut new_records[block_records_start..] {
+                                rec.invalidation = rec.invalidation.combine(&breach);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -934,7 +1069,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
-    let mut host_identity = session.host_identity;
     shipped_binaries.record_into_host(&mut host_identity)?;
 
     let report = CompetitiveReport {
@@ -942,7 +1076,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         commit: commit_sha,
         campaign: req.campaign.clone(),
         execution_class,
-        publishable: execution_class.publishable() && host_invalidation.is_none(),
+        publishable: execution_class.publishable()
+            && host_identity.is_publishable()
+            && !any_invalidation,
         host: host_identity,
         axes,
         rate_card,
@@ -957,6 +1093,119 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     write_pretty_json(req.json_out.as_deref(), &report, "CompetitiveReport")?;
 
     Ok(report)
+}
+
+/// Evaluates the Proving ground `ServeLine.network` calibration payload against
+/// the requested [`NetworkLatencyProfile`] and [`NetworkShaperMode`], returning
+/// an invalidation reason when calibration is out of tolerance, time metrics
+/// are unavailable, or the active profile/shaper disagrees (#4447).
+#[must_use]
+pub fn evaluate_network_shaper_invalidation(
+    network_profile: NetworkLatencyProfile,
+    shaper_mode: NetworkShaperMode,
+    network_report: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(report) = network_report {
+        let time_metrics = report
+            .get("time_metrics")
+            .and_then(serde_json::Value::as_str);
+        let calibration = report.get("calibration");
+        let within_tolerance = calibration
+            .and_then(|c| c.get("within_tolerance"))
+            .and_then(serde_json::Value::as_bool);
+        if time_metrics == Some("unavailable") || within_tolerance == Some(false) {
+            let profile = report
+                .get("profile")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| network_profile.proving_ground_arg());
+            let shaper = report
+                .get("shaper")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let target_us = calibration
+                .and_then(|c| c.get("round_trip_microseconds"))
+                .and_then(serde_json::Value::as_u64);
+            let added_us = calibration
+                .and_then(|c| c.get("added_median_microseconds"))
+                .and_then(serde_json::Value::as_i64);
+            return Some(format!(
+                "network shaper calibration out of tolerance for profile `{profile}` (shaper=`{shaper}`, time_metrics=`{}`, target_rtt_us={target_us:?}, added_median_us={added_us:?})",
+                time_metrics.unwrap_or("missing")
+            ));
+        }
+    }
+
+    if !network_profile.is_shaped() {
+        return None;
+    }
+
+    let expected_profile = network_profile.proving_ground_arg();
+    let Some(report) = network_report else {
+        return Some(format!(
+            "shaped network profile `{expected_profile}` missing Proving ground network shaper calibration report"
+        ));
+    };
+
+    let reported_profile = report
+        .get("profile")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("missing");
+    if reported_profile != expected_profile {
+        return Some(format!(
+            "network shaper profile mismatch: expected `{expected_profile}`, Proving ground reported `{reported_profile}`"
+        ));
+    }
+
+    let expected_shaper = match shaper_mode {
+        NetworkShaperMode::KernelTcNetem => "netem",
+        NetworkShaperMode::None | NetworkShaperMode::ProvingGroundUserSpace => "proxy",
+    };
+    let reported_shaper = report
+        .get("shaper")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("missing");
+    if reported_shaper != expected_shaper {
+        return Some(format!(
+            "network shaper mode mismatch for `{expected_profile}`: expected `{expected_shaper}`, Proving ground reported `{reported_shaper}`"
+        ));
+    }
+
+    let within_tolerance = report
+        .get("calibration")
+        .and_then(|c| c.get("within_tolerance"))
+        .and_then(serde_json::Value::as_bool);
+    let time_metrics = report
+        .get("time_metrics")
+        .and_then(serde_json::Value::as_str);
+    if within_tolerance != Some(true) || time_metrics != Some("available") {
+        return Some(format!(
+            "network shaper calibration incomplete for `{expected_profile}` (within_tolerance={within_tolerance:?}, time_metrics={time_metrics:?})"
+        ));
+    }
+
+    None
+}
+
+fn probe_for_class(
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Result<HostProbe, HostError> {
+    if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_reserved_cores(quiet_cores)
+    } else {
+        backend.probe()
+    }
+}
+
+fn sleep_seconds(secs: u64) {
+    std::thread::sleep(Duration::from_secs(secs));
+}
+
+fn close_warm_sessions(warm_sessions: BTreeMap<String, WarmAdapterSession>) {
+    for (_, warm) in warm_sessions {
+        let _ = warm.close();
+    }
 }
 
 fn filter_competitors(
@@ -987,6 +1236,7 @@ fn execute_trial_symmetric(
     comp: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
     preferred: LifecycleKind,
+    pinned_cores: &[u32],
     warm_sessions: &mut BTreeMap<String, WarmAdapterSession>,
     warm_start_errors: &BTreeMap<String, String>,
     attempt_id: &str,
@@ -1002,10 +1252,15 @@ fn execute_trial_symmetric(
             .unwrap_or(LifecycleKind::Cold)
     };
     match lifecycle {
-        LifecycleKind::Cold => {
-            run_cold_trial(backend, comp, profile, spec, PageCacheMode::Unchanged, &[])
-                .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
-        }
+        LifecycleKind::Cold => run_cold_trial(
+            backend,
+            comp,
+            profile,
+            spec,
+            PageCacheMode::Unchanged,
+            pinned_cores,
+        )
+        .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string())),
         LifecycleKind::Warm => {
             if let Some(session) = warm_sessions.get_mut(&comp.manifest.name) {
                 session
@@ -1063,7 +1318,6 @@ pub(crate) fn propagate_warm_close_orphans(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
 )]
 pub(crate) fn build_trial_record(
@@ -1081,7 +1335,7 @@ pub(crate) fn build_trial_record(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
-    host_invalidation: Option<&str>,
+    invalidation: &InvalidationState,
 ) -> Layer3TrialRecord {
     let observed_200 = observations
         .and_then(|obs| ReceivedRequests::read(obs).ok())
@@ -1130,12 +1384,7 @@ pub(crate) fn build_trial_record(
     let (extraction_f1, extraction_rouge_lsum) =
         compute_extraction_scores(scenario, exec, extraction_answers);
     let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
-    let invalidation = match host_invalidation {
-        Some(reason) => InvalidationState::InvalidatedHost {
-            reason: reason.to_owned(),
-        },
-        None => InvalidationState::Valid,
-    };
+    let invalidation = invalidation.clone();
 
     let workload_digest = compute_workload_digest(
         scenario,
@@ -1400,6 +1649,10 @@ fn shuffle_indices(indices: &mut [usize], rng: &mut ChaCha20Rng) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit-test mock HostBackend and loopback stub Proving ground use synchronous atomics, mutexes, and TcpListener"
+)]
 mod tests {
     use super::*;
     use crate::adapter::AdapterTrialOutput;
@@ -1425,6 +1678,7 @@ mod tests {
             lifecycle: LifecycleKind::Cold,
             include_base_default: false,
             allow_dev_slot: true,
+            quiet_cores: Vec::new(),
             allow_invalidated_artifact: true,
             network_profile: NetworkLatencyProfile::None,
             netem: false,
@@ -1524,7 +1778,7 @@ mod tests {
             &exec,
             Some(&obs),
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert_eq!(rec.verified_results, 0);
         assert!(!rec.same_work_ok);
@@ -1605,7 +1859,7 @@ mod tests {
             &make_exec(Some(1)),
             None,
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert!(!missing.same_work_ok);
         assert!(
@@ -1633,7 +1887,7 @@ mod tests {
             &make_exec(Some(2)),
             None,
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert!(valid.same_work_ok);
         assert!(valid.oracle_ok);
@@ -1695,7 +1949,7 @@ mod tests {
             &exec,
             None,
             None,
-            None,
+            &InvalidationState::Valid,
         );
         rec.verified_results = 5;
         rec.same_work_ok = true;
@@ -1763,5 +2017,773 @@ mod tests {
         assert!((fx_view.completion_rate - 0.0).abs() < 1e-12);
         assert_eq!(sp_view.blocks_completed, 1);
         assert!((sp_view.completion_rate - 1.0).abs() < 1e-12);
+    }
+
+    struct MockCompareBackend {
+        probes: Vec<crate::types::HostProbe>,
+        probe_calls: std::sync::atomic::AtomicUsize,
+        recorded_pinned_cores: tokio::sync::Mutex<Vec<Vec<u32>>>,
+        cgroup_v2_available: bool,
+    }
+
+    impl MockCompareBackend {
+        fn new(probes: Vec<crate::types::HostProbe>) -> Self {
+            Self {
+                probes,
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                recorded_pinned_cores: tokio::sync::Mutex::new(Vec::new()),
+                cgroup_v2_available: false,
+            }
+        }
+
+        fn quiet_probe() -> crate::types::HostProbe {
+            crate::types::HostProbe {
+                cpu_idle_percent: Some(98.5),
+                cpu_psi_some_avg10: Some(0.1),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(75.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.1),
+                disk_busy_percent: Some(1.0),
+                thermal_state: crate::types::ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.5),
+                thp_state: crate::types::TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            }
+        }
+
+        fn next_probe(&self) -> crate::types::HostProbe {
+            let idx = self
+                .probe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.probes
+                .get(idx)
+                .or_else(|| self.probes.last())
+                .cloned()
+                .unwrap_or_else(Self::quiet_probe)
+        }
+
+        fn recorded_cores(&self) -> Vec<Vec<u32>> {
+            self.recorded_pinned_cores.blocking_lock().clone()
+        }
+    }
+
+    impl HostBackend for MockCompareBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            crate::types::HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: crate::types::CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: true,
+                supports_uncached_data_reads: true,
+                optional: crate::types::OptionalCapabilities {
+                    perf_event_paranoid: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    cgroup_v2: if self.cgroup_v2_available {
+                        crate::types::OptionalCapabilityState::Available {
+                            detail: "delegated".to_owned(),
+                        }
+                    } else {
+                        crate::types::OptionalCapabilityState::Unavailable {
+                            reason: "test".to_owned(),
+                        }
+                    },
+                    tc_netem: crate::types::OptionalCapabilityState::Available {
+                        detail: "test".to_owned(),
+                    },
+                    valgrind: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            Ok(self.next_probe())
+        }
+
+        fn probe_reserved_cores(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            Ok(self.next_probe())
+        }
+
+        fn build_identity(
+            &self,
+            ctx: &IdentityContext,
+        ) -> Result<HostIdentity, crate::types::HostError> {
+            Ok(HostIdentity::from_parts(
+                crate::identity::HostSystemMetadata {
+                    hardware: "Mock CCX53".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "6.8.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(32 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(true),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("mock-ccx53".to_owned()),
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                crate::types::TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), crate::types::HostError> {
+            Ok(())
+        }
+
+        fn run_workload(
+            &self,
+            spec: &crate::types::CommandSpec,
+        ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+            self.recorded_pinned_cores
+                .blocking_lock()
+                .push(spec.pinned_cores.clone());
+            if let Some(pos) = spec.args.iter().position(|a| a == "--out")
+                && let Some(out_path) = spec.args.get(pos + 1)
+            {
+                let payload = AdapterTrialOutput {
+                    ok: true,
+                    error: None,
+                    pages_fetched: 1,
+                    items: Vec::new(),
+                    browser_launched: false,
+                    elapsed_ms: 10.0,
+                    collie_actions: None,
+                };
+                let encoded = serde_json::to_vec(&payload).expect("encode mock output");
+                std::fs::write(out_path, encoded).expect("write mock out.json");
+            }
+            Ok(crate::types::WorkloadRun {
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: crate::types::ProcessTreeUsage {
+                    wall_seconds: 0.01,
+                    cpu: crate::types::Metric::Measured(crate::types::CpuUsage {
+                        user_seconds: 0.005,
+                        system_seconds: 0.001,
+                    }),
+                    peak_memory_bytes: crate::types::Metric::Measured(1024 * 1024),
+                    ram_gb_seconds: crate::types::Metric::Measured(0.000_01),
+                    memory_samples: 1,
+                    memory_sample: crate::types::MemorySample::not_applicable(),
+                    processes_observed: 1,
+                },
+                surviving_children: 0,
+            })
+        }
+    }
+
+    fn write_mock_competitor(
+        registry_dir: &Path,
+        name: &str,
+        lifecycles: &[&str],
+        run_cmd: &[String],
+    ) {
+        let comp_dir = registry_dir.join(name);
+        std::fs::create_dir_all(&comp_dir).expect("create mock competitor dir");
+        let lifecycles_toml = lifecycles
+            .iter()
+            .map(|l| format!("\"{l}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let run_cmd_toml = run_cmd
+            .iter()
+            .map(|arg| serde_json::to_string(arg).expect("quote arg"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest = format!(
+            r#"name = "{name}"
+display_name = "Mock {name}"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = [{lifecycles_toml}]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{run_cmd_toml}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = []
+"#
+        );
+        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+    }
+
+    #[test]
+    fn compare_forwards_assigned_tool_cores_to_cold_adapter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare.lock"));
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("strict compare succeeds");
+        let assigned = report
+            .host
+            .core_assignment
+            .as_ref()
+            .expect("strict-exclusive plans disjoint core assignment");
+        assert!(
+            !assigned.tool_cores.is_empty(),
+            "tool_cores must be non-empty"
+        );
+        let recorded = backend.recorded_cores();
+        assert!(!recorded.is_empty(), "cold workload must run");
+        for cores in &recorded {
+            assert_eq!(
+                cores, &assigned.tool_cores,
+                "cold adapter must receive session.core_assignment.tool_cores"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compare_forwards_assigned_tool_cores_to_warm_adapter() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let affinity_file = dir.path().join("warm-affinity.txt");
+        let script = dir.path().join("warm-adapter.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+echo '{{\"type\":\"ready\",\"protocol\":1}}'\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"type\":\"quit\"'*) exit 0 ;;\n\
+    *'\"type\":\"run\"'*)\n\
+      grep '^Cpus_allowed_list:' /proc/self/status > \"{}\" || true\n\
+      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+      printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\"\n\
+      ;;\n\
+  esac\n\
+done\n",
+            affinity_file.display()
+        );
+        std::fs::write(&script, body).expect("write warm script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        write_mock_competitor(
+            &registry,
+            "mock-warm",
+            &["warm"],
+            &[script.to_string_lossy().into_owned()],
+        );
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-warm", "raw", 1, 4447);
+        req.allow_dev_slot = true;
+        req.quiet_cores = vec![0, 1];
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Warm;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-warm.lock"));
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("warm compare succeeds");
+        let assigned = report
+            .host
+            .core_assignment
+            .as_ref()
+            .expect("dev-isolated with quiet_cores plans disjoint core assignment");
+        assert_eq!(assigned.tool_cores, vec![1]);
+        let affinity = std::fs::read_to_string(&affinity_file).expect("read warm affinity");
+        let allowed = affinity
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .unwrap_or_default();
+        assert_eq!(
+            allowed, "1",
+            "warm adapter process must be pinned to assigned tool core 1, got `{affinity}`"
+        );
+    }
+
+    #[test]
+    fn compare_invokes_evaluate_block_start_at_each_block_boundary_and_fails_closed_on_breach() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.reserved_cores_idle_percent = Some(30.0);
+        // Probe 0: open_host_session (quiet)
+        // Probe 1: block 0 start (quiet)
+        // Probe 2: block 0 post-block (quiet)
+        // Probe 3: block 1 start (noisy -> QuietWindowExpired)
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+        ]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.blocks = 2;
+        req.allow_dev_slot = true;
+        req.quiet_cores = vec![0, 1];
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-block-start.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("noisy block-1 boundary must fail closed");
+        assert!(
+            matches!(
+                err,
+                MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
+            ),
+            "expected QuietWindowExpired on noisy block 1 start, got {err:?}"
+        );
+        assert_eq!(
+            backend.recorded_cores().len(),
+            1,
+            "block 1 must not execute after block-start quiet breach"
+        );
+    }
+
+    #[test]
+    fn compare_detects_mid_block_breach_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.cpu_idle_percent = Some(25.0);
+        noisy.disk_busy_percent = Some(55.0);
+        // Probe 0: open_host_session (quiet)
+        // Probe 1: block 0 start (quiet)
+        // Probe 2: mid-block after arm 0 (noisy -> InvalidatedHost)
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+        ]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4447);
+        req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+        req.blocks = 2;
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-mid-block-fail.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("mid-block host breach must fail closed");
+        assert!(
+            matches!(
+                err,
+                MicroError::Host(crate::types::HostError::InvalidatedHost { .. })
+            ),
+            "expected InvalidatedHost on mid-block breach, got {err:?}"
+        );
+        assert_eq!(
+            backend.recorded_cores().len(),
+            1,
+            "second arm and subsequent blocks must not execute after fail-closed mid-block breach"
+        );
+    }
+
+    #[test]
+    fn compare_stamps_invalidated_host_and_non_publishable_on_mid_block_breach_when_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.cpu_idle_percent = Some(25.0);
+        // Probe 0: session open (quiet)
+        // Probe 1: cell 0 block 0 start (quiet)
+        // Probe 2: cell 0 block 0 mid-block (noisy!)
+        // Probe 3+: quiet
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+            MockCompareBackend::quiet_probe(),
+        ]);
+        let ndjson_path = dir.path().join("trials.ndjson");
+        let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4447);
+        req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+        req.blocks = 2;
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = true;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-mid-block-allowed.lock"));
+        req.ndjson_out = Some(ndjson_path.clone());
+
+        let report = run_competitive_campaign_with_backend(&req, &backend)
+            .expect("allowed invalidated artifact must emit non-publishable report");
+        assert!(
+            !report.publishable,
+            "breached report must not be publishable"
+        );
+        assert_eq!(
+            report.host.host_status,
+            Some(crate::types::HostFailureStatus::InvalidatedHost)
+        );
+        assert!(!report.host.is_publishable());
+
+        let raw = std::fs::read_to_string(&ndjson_path).expect("read ndjson");
+        let records = parse_ndjson(&raw).expect("parse ndjson");
+        let first_cell_b0: Vec<&Layer3TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.key.compile_axis == CompileAxis::Base
+                    && r.key.guarantee_axis == GuaranteeAxis::Matched
+                    && r.key.block == 0
+            })
+            .collect();
+        assert_eq!(first_cell_b0.len(), 2);
+        for rec in &first_cell_b0 {
+            assert!(
+                matches!(rec.invalidation, InvalidationState::InvalidatedHost { .. }),
+                "both arms of breached block 0 must be stamped InvalidatedHost, got {:?}",
+                rec.invalidation
+            );
+        }
+        let first_cell_b1: Vec<&Layer3TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.key.compile_axis == CompileAxis::Base
+                    && r.key.guarantee_axis == GuaranteeAxis::Matched
+                    && r.key.block == 1
+            })
+            .collect();
+        assert_eq!(first_cell_b1.len(), 2);
+        for rec in &first_cell_b1 {
+            assert_eq!(rec.invalidation, InvalidationState::Valid);
+        }
+        assert!(
+            report
+                .views
+                .iter()
+                .any(|v| matches!(v.invalidation, InvalidationState::InvalidatedHost { .. })),
+            "derived views must carry InvalidatedHost from breached block"
+        );
+    }
+
+    #[test]
+    fn evaluate_network_shaper_invalidation_detects_out_of_tolerance_and_mismatches() {
+        let unshaped = serde_json::json!({ "profile": "none" });
+        assert_eq!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::None,
+                NetworkShaperMode::None,
+                Some(&unshaped),
+            ),
+            None
+        );
+
+        let calibrated_ok = serde_json::json!({
+            "profile": "rtt-20",
+            "round_trip_microseconds": 20_000,
+            "loss_percent": 0,
+            "shaper": "proxy",
+            "calibration": {
+                "round_trip_microseconds": 20_000,
+                "samples": 50,
+                "shaped_median_microseconds": 20_200,
+                "shaped_p95_microseconds": 20_800,
+                "direct_median_microseconds": 100,
+                "added_median_microseconds": 20_100,
+                "within_tolerance": true
+            },
+            "time_metrics": "available"
+        });
+        assert_eq!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::Rtt20,
+                NetworkShaperMode::ProvingGroundUserSpace,
+                Some(&calibrated_ok),
+            ),
+            None
+        );
+
+        let out_of_tolerance = serde_json::json!({
+            "profile": "rtt-20",
+            "round_trip_microseconds": 20_000,
+            "loss_percent": 0,
+            "shaper": "proxy",
+            "calibration": {
+                "round_trip_microseconds": 20_000,
+                "samples": 50,
+                "shaped_median_microseconds": 35_000,
+                "shaped_p95_microseconds": 38_000,
+                "direct_median_microseconds": 100,
+                "added_median_microseconds": 34_900,
+                "within_tolerance": false
+            },
+            "time_metrics": "unavailable"
+        });
+        let reason = evaluate_network_shaper_invalidation(
+            NetworkLatencyProfile::Rtt20,
+            NetworkShaperMode::ProvingGroundUserSpace,
+            Some(&out_of_tolerance),
+        )
+        .expect("out-of-tolerance shaper calibration must invalidate");
+        assert!(
+            reason.contains("rtt-20") && reason.contains("unavailable"),
+            "unexpected reason: {reason}"
+        );
+
+        let shaper_mismatch = evaluate_network_shaper_invalidation(
+            NetworkLatencyProfile::Rtt20,
+            NetworkShaperMode::KernelTcNetem,
+            Some(&calibrated_ok),
+        )
+        .expect("netem vs proxy mismatch must invalidate");
+        assert!(
+            shaper_mismatch.contains("netem") && shaper_mismatch.contains("proxy"),
+            "unexpected mismatch reason: {shaper_mismatch}"
+        );
+
+        assert!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::Rtt20,
+                NetworkShaperMode::ProvingGroundUserSpace,
+                None,
+            )
+            .is_some(),
+            "missing network report on shaped profile must invalidate"
+        );
+    }
+
+    #[cfg(unix)]
+    fn spawn_stub_proving_ground(
+        dir: &Path,
+        network_payload: &serde_json::Value,
+    ) -> (
+        PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub pg");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let server_thread = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_head = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req_head.starts_with("POST /observations/reset") {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        } else {
+                            let body = r#"{"requests":[]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let serve_line = serde_json::json!({
+            "address": addr.to_string(),
+            "version": "0.0.0+test",
+            "seed": 4447,
+            "hosts": ["realistic.localhost"],
+            "certificate_authority": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            "proxies": {},
+            "proxy_credentials": { "username": "u", "password": "p" },
+            "dns": "127.0.0.1:0",
+            "target": "127.0.0.1:0",
+            "udp": "127.0.0.1:0",
+            "chain": "127.0.0.1:0",
+            "facilitator": "127.0.0.1:0",
+            "chain_accounts": {
+                "chain_id": 31337,
+                "network": "eip155:31337",
+                "token": "0x0",
+                "permit2": "0x0",
+                "payer_address": "0x0",
+                "payer_key": "0x0",
+                "payee_address": "0x0"
+            },
+            "network": network_payload
+        });
+        let fake_pg = dir.join("fake-proving-ground.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\nsleep 30\n",
+            serde_json::to_string(&serve_line).expect("serialize serve line")
+        );
+        std::fs::write(&fake_pg, script).expect("write fake pg");
+        let mut perms = std::fs::metadata(&fake_pg).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_pg, perms).expect("chmod");
+        (fake_pg, stop, server_thread)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_propagates_network_shaper_invalidation_to_trial_records_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let (fake_pg, stop, server_thread) = spawn_stub_proving_ground(
+            dir.path(),
+            &serde_json::json!({
+                "profile": "rtt-20",
+                "round_trip_microseconds": 20_000,
+                "loss_percent": 0,
+                "shaper": "proxy",
+                "calibration": {
+                    "round_trip_microseconds": 20_000,
+                    "samples": 50,
+                    "shaped_median_microseconds": 35_000,
+                    "shaped_p95_microseconds": 38_000,
+                    "direct_median_microseconds": 100,
+                    "added_median_microseconds": 34_900,
+                    "within_tolerance": false
+                },
+                "time_metrics": "unavailable"
+            }),
+        );
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.network_profile = NetworkLatencyProfile::Rtt20;
+        req.netem = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.proving_ground_bin = Some(fake_pg);
+        req.lock_path = Some(dir.path().join("compare-net-fail.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("out-of-tolerance network shaper must fail closed");
+        assert!(
+            err.to_string().contains("invalidated_network"),
+            "expected invalidated_network error, got {err}"
+        );
+
+        let ndjson_path = dir.path().join("net-invalidated.ndjson");
+        req.allow_invalidated_artifact = true;
+        req.ndjson_out = Some(ndjson_path.clone());
+        req.lock_path = Some(dir.path().join("compare-net-allow.lock"));
+
+        let report = run_competitive_campaign_with_backend(&req, &backend)
+            .expect("allowed invalidated artifact records InvalidatedNetwork");
+        assert!(
+            !report.publishable,
+            "network-invalidated report must not be publishable"
+        );
+        let raw = std::fs::read_to_string(&ndjson_path).expect("read ndjson");
+        let records = parse_ndjson(&raw).expect("parse ndjson");
+        assert_ne!(records.len(), 0);
+        for rec in &records {
+            assert!(
+                matches!(
+                    rec.invalidation,
+                    InvalidationState::InvalidatedNetwork { .. }
+                ),
+                "every trial record must carry InvalidatedNetwork, got {:?}",
+                rec.invalidation
+            );
+        }
+        assert!(
+            report
+                .views
+                .iter()
+                .all(|v| matches!(v.invalidation, InvalidationState::InvalidatedNetwork { .. })),
+            "every derived view must propagate InvalidatedNetwork"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = server_thread.join();
     }
 }

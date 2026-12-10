@@ -501,6 +501,9 @@ struct CompareArgs {
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     #[arg(long)]
     allow_dev_slot: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
     /// Allow invalidated artifact emission on dev host noise.
     #[arg(long)]
     allow_invalidated_artifact: bool,
@@ -822,6 +825,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         lifecycle,
         include_base_default: args.include_base_default,
         allow_dev_slot: args.allow_dev_slot,
+        quiet_cores: args.quiet_cores,
         allow_invalidated_artifact: args.allow_invalidated_artifact,
         network_profile: args.network_profile,
         netem: args.netem,

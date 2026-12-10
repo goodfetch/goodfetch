@@ -446,6 +446,7 @@ pub struct WarmAdapterSession {
     lines_rx: Receiver<Result<String, String>>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
     root_pid: u32,
+    pinned_cores: Vec<u32>,
     containment: WarmContainment,
     closed: bool,
 }
@@ -536,6 +537,7 @@ impl WarmAdapterSession {
             lines_rx: rx,
             reader_thread: Some(reader_thread),
             root_pid,
+            pinned_cores: pinned_cores.to_vec(),
             containment,
             closed: false,
         };
@@ -565,6 +567,12 @@ impl WarmAdapterSession {
                 Err(err)
             }
         }
+    }
+
+    /// Returns the CPU core indices pinned onto this warm adapter session (empty when unpinned).
+    #[must_use]
+    pub fn pinned_cores(&self) -> &[u32] {
+        &self.pinned_cores
     }
 
     /// Sends one `run` trial to the warm session and waits for the matching `done`

@@ -1,49 +1,106 @@
 // Layer 3 Playwright (`playwright 1.64.1`) competitor adapter speaking symmetric
 // `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON) protocols
-// (spec #4144, ticket #4175).
+// (spec #4144, ticket #4175; fairness & Chrome parity fixes in #4728).
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import readline from "node:readline";
 import { chromium } from "playwright";
 
-function findChromiumExecutable() {
-  const envBin = process.env.CHROME_BIN || process.env.GOODFETCH_CHROME_BIN;
-  if (envBin && fs.existsSync(envBin)) {
-    return envBin;
+const CHROME_VERSION_CACHE = new Map();
+
+function extractChromeNumericVersion(versionText) {
+  const match = String(versionText || "").match(/\b(\d+\.\d+\.\d+\.\d+)\b/);
+  return match ? match[1] : null;
+}
+
+function probeChromeVersion(executablePath) {
+  if (CHROME_VERSION_CACHE.has(executablePath)) {
+    return CHROME_VERSION_CACHE.get(executablePath);
   }
-  const home = os.homedir();
-  const roots = [
-    path.join(home, ".cache", "goodfetch", "chrome-for-testing"),
-    path.join(home, ".cache", "puppeteer", "chrome-headless-shell"),
-    path.join(home, ".cache", "puppeteer", "chrome"),
-  ];
-  const candidateNames =
-    process.platform === "win32"
-      ? ["chrome.exe", "chrome-headless-shell.exe"]
-      : ["chrome", "chrome-headless-shell", "Chromium"];
-  for (const root of roots) {
-    if (!fs.existsSync(root)) continue;
-    const queue = [root];
-    while (queue.length > 0) {
-      const current = queue.shift();
-      let entries;
-      try {
-        entries = fs.readdirSync(current, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        const full = path.join(current, entry.name);
-        if (entry.isDirectory()) {
-          queue.push(full);
-        } else if (candidateNames.includes(entry.name)) {
-          return full;
-        }
-      }
+  let stdout;
+  try {
+    stdout = execFileSync(executablePath, ["--version"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    throw new Error(
+      `failed to probe Chrome version via \`${executablePath} --version\`: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  const versionString = stdout.trim();
+  if (!versionString) {
+    throw new Error(`\`${executablePath} --version\` returned an empty version string`);
+  }
+  const info = {
+    executablePath,
+    versionString,
+    numericVersion: extractChromeNumericVersion(versionString),
+  };
+  CHROME_VERSION_CACHE.set(executablePath, info);
+  return info;
+}
+
+function assertChromeVersionMatches(actualInfo, expectedRaw) {
+  const expected = typeof expectedRaw === "string" ? expectedRaw.trim() : "";
+  if (!expected) {
+    return;
+  }
+  const expectedNumeric = extractChromeNumericVersion(expected);
+  const matchesFull = actualInfo.versionString === expected;
+  const matchesNumeric =
+    expectedNumeric !== null &&
+    actualInfo.numericVersion !== null &&
+    expected === expectedNumeric &&
+    actualInfo.numericVersion === expectedNumeric;
+  if (!matchesFull && !matchesNumeric) {
+    throw new Error(
+      `CHROME_BIN version mismatch for \`${actualInfo.executablePath}\`: expected \`${expected}\`, got \`${actualInfo.versionString}\``,
+    );
+  }
+}
+
+function resolveCanonicalChrome(spec) {
+  const envBin = (process.env.CHROME_BIN || "").trim();
+  let executablePath;
+  if (envBin) {
+    if (!fs.existsSync(envBin)) {
+      throw new Error(`injected CHROME_BIN does not exist: ${envBin}`);
     }
+    executablePath = envBin;
+  } else {
+    const pinned = chromium.executablePath();
+    if (!pinned || !fs.existsSync(pinned)) {
+      throw new Error(
+        `no canonical Chromium binary available (set CHROME_BIN or install Playwright's pinned Chromium; expected ${pinned || "<unset>"})`,
+      );
+    }
+    executablePath = pinned;
   }
-  return undefined;
+  const info = probeChromeVersion(executablePath);
+  const expectedVersion =
+    spec?.extra?.expected_chrome_version ||
+    process.env.GOODFETCH_EXPECTED_CHROME_VERSION ||
+    process.env.EXPECTED_CHROME_VERSION ||
+    "";
+  assertChromeVersionMatches(info, expectedVersion);
+  return info;
+}
+
+function assertLaunchedBrowserParity(browser, chromeInfo) {
+  const launchedVersion = String(browser.version() || "").trim();
+  const launchedNumeric = extractChromeNumericVersion(launchedVersion);
+  if (
+    chromeInfo.numericVersion &&
+    launchedNumeric &&
+    launchedNumeric !== chromeInfo.numericVersion
+  ) {
+    throw new Error(
+      `launched Playwright browser version \`${launchedVersion}\` does not match CHROME_BIN \`${chromeInfo.versionString}\``,
+    );
+  }
 }
 
 const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
@@ -125,7 +182,7 @@ function waitForEffectsAndDone(timeoutMs) {
 // keep the adapter process warm across `--warm` trials, but launch and close a
 // fresh Chromium instance per trial so no adapter skips browser launch cost.
 async function runCollieActionabilityTrial(spec, started) {
-  const executablePath = findChromiumExecutable();
+  const chromeInfo = resolveCanonicalChrome(spec);
   const pgAddr = spec.proving_ground_addr;
   const hostIp = pgAddr.slice(0, pgAddr.lastIndexOf(":"));
   const force = Boolean(spec.extra?.force);
@@ -147,7 +204,7 @@ async function runCollieActionabilityTrial(spec, started) {
 
   const browser = await chromium.launch({
     headless: true,
-    executablePath,
+    executablePath: chromeInfo.executablePath,
     args: [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`],
   });
 
@@ -157,6 +214,7 @@ async function runCollieActionabilityTrial(spec, started) {
   let totalSucceeded = 0;
 
   try {
+    assertLaunchedBrowserParity(browser, chromeInfo);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
     for (const entry of plan) {
@@ -243,48 +301,113 @@ async function runCollieActionabilityTrial(spec, started) {
   };
 }
 
+async function crawlRenderedPool(context, seedUrl, targetPages, concurrency, timeoutMs) {
+  const poolSize = Math.min(Math.max(1, concurrency), targetPages);
+  const items = [];
+  const visited = new Set([seedUrl]);
+  const queue = [seedUrl];
+  const waiters = [];
+  let inFlight = 0;
+
+  const wakeAll = () => {
+    while (waiters.length > 0) {
+      const resolve = waiters.shift();
+      resolve();
+    }
+  };
+
+  const worker = async () => {
+    const page = await context.newPage();
+    try {
+      while (items.length < targetPages) {
+        const url = queue.shift();
+        if (!url) {
+          if (inFlight === 0) {
+            wakeAll();
+            break;
+          }
+          await new Promise((resolve) => {
+            waiters.push(resolve);
+          });
+          continue;
+        }
+        inFlight += 1;
+        try {
+          const resp = await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
+          const status = resp?.status() ?? 0;
+          if (status === 200 && items.length < targetPages) {
+            const html = await page.content();
+            if (items.length < targetPages) {
+              items.push({ url, status, bytes: Buffer.byteLength(html) });
+            }
+            if (items.length < targetPages) {
+              const hrefs = await page.evaluate(() =>
+                Array.from(document.querySelectorAll("a[href]")).map((a) => a.href),
+              );
+              let enqueued = false;
+              for (const href of hrefs) {
+                try {
+                  const parsed = new URL(href);
+                  parsed.hash = "";
+                  if (
+                    (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+                    !visited.has(parsed.href)
+                  ) {
+                    visited.add(parsed.href);
+                    queue.push(parsed.href);
+                    enqueued = true;
+                  }
+                } catch {
+                  // ignore malformed hrefs
+                }
+              }
+              if (enqueued) {
+                wakeAll();
+              }
+            }
+          }
+        } finally {
+          inFlight -= 1;
+          if (items.length >= targetPages || (queue.length === 0 && inFlight === 0)) {
+            wakeAll();
+          }
+        }
+      }
+    } finally {
+      await page.close();
+    }
+  };
+
+  await Promise.all(Array.from({ length: poolSize }, () => worker()));
+  return items;
+}
+
 async function runTrial(spec) {
   const started = performance.now();
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
   }
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
-  const executablePath = findChromiumExecutable();
+  const concurrency = Math.max(1, Number(spec.concurrency || 4));
+  const timeoutMs = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const chromeInfo = resolveCanonicalChrome(spec);
   const pgAddr = spec.proving_ground_addr;
   const hostIp = pgAddr.slice(0, pgAddr.lastIndexOf(":"));
   const browser = await chromium.launch({
     headless: true,
-    executablePath,
+    executablePath: chromeInfo.executablePath,
     args: [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`],
   });
 
-  const items = [];
-  const seen = new Set();
-  const queue = [spec.seed_url];
-
+  let items = [];
   try {
+    assertLaunchedBrowserParity(browser, chromeInfo);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    const page = await context.newPage();
-    while (queue.length > 0 && items.length < targetPages) {
-      const url = queue.shift();
-      if (seen.has(url)) continue;
-      seen.add(url);
-      const resp = await page.goto(url, { waitUntil: "load", timeout: spec.timeout_ms || 30000 });
-      const status = resp?.status() ?? 0;
-      if (status === 200) {
-        const html = await page.content();
-        items.push({ url, status, bytes: Buffer.byteLength(html) });
-        if (items.length < targetPages) {
-          const hrefs = await page.evaluate(() =>
-            Array.from(document.querySelectorAll("a[href]")).map((a) => a.href),
-          );
-          for (const href of hrefs) {
-            if (!seen.has(href)) queue.push(href);
-          }
-        }
-      }
+    try {
+      items = await crawlRenderedPool(context, spec.seed_url, targetPages, concurrency, timeoutMs);
+    } finally {
+      await context.close();
     }
-    await context.close();
   } finally {
     await browser.close();
   }
@@ -303,6 +426,8 @@ async function runTrial(spec) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("--warm")) {
+    // Verify canonical CHROME_BIN and version parity at browser-arm startup (fail closed).
+    resolveCanonicalChrome(null);
     process.stdout.write(`${JSON.stringify({ type: "ready", protocol: 1, pid: process.pid })}\n`);
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of rl) {

@@ -15,25 +15,25 @@ default = ["pnpm", "--dir", "{dir}", "install", "--frozen-lockfile"]
 default = ["node", "{dir}/adapter.mjs"]
 
 [profiles.base_matched]
-allocator = "system"
+allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm on matched guarantees."
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm on canonical CHROME_BIN (see separated `puppeteer` and `stagehand` arms)."
 
 [profiles.peak_default]
-allocator = "system"
+allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm with native defaults."
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm with native defaults on canonical CHROME_BIN."
 
 [profiles.peak_matched]
-allocator = "system"
+allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm tuned for matched guarantees."
+notes = "Puppeteer Core 25.17.0 / Stagehand 4.4.0 headless Chromium arm tuned for matched guarantees on canonical CHROME_BIN."
 
 [scenarios.rendered]
 supported = true

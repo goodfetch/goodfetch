@@ -1205,6 +1205,7 @@ pub fn build_baseline_0_layer3_compare_request(
         lifecycle: LifecycleKind::Warm,
         include_base_default: false,
         allow_dev_slot: req.allow_dev_slot,
+        quiet_cores: Vec::new(),
         allow_invalidated_artifact: false,
         network_profile: profile,
         netem: !req.allow_userspace_shaper,

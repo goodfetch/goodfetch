@@ -40,7 +40,7 @@ use crate::release_gate::{
     ReleaseGateDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
     evaluate_release_gate_input,
 };
-use crate::runner::{MicroRunRequest, run_micro_with_backend_locked};
+use crate::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro_with_backend_locked};
 use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
 use crate::session::{
     HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
@@ -992,6 +992,7 @@ fn execute_live_baseline_0_layers(
             quiet_cores: Vec::new(),
             lock_path: req.lock_path.clone(),
             counted_worker_bin: None,
+            worker_rebuild_policy: WorkerRebuildPolicy::AutoRebuild,
             wall_worker_bin: None,
             valgrind_bin: None,
             valgrind_container_image: None,

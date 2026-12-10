@@ -111,6 +111,7 @@ runner = [
     "telemetry",
     "types",
     "valgrind",
+    "worker_freshness",
     "workloads",
 ]
 schema = ["identity", "types"]
@@ -131,4 +132,5 @@ validate = [
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
+worker_freshness = ["schema"]
 workloads = ["schema"]

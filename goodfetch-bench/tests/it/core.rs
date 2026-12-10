@@ -419,3 +419,68 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         measured_counted.counted_work
     );
 }
+
+#[test]
+fn micro_cli_accepts_no_worker_rebuild_flag_and_public_freshness_api_rejects_stale_worker() {
+    use goodfetch_bench::runner::{
+        COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, WorkerFreshnessStatus,
+        WorkerRebuildPolicy, WorkerStaleReason, ensure_fresh_counted_worker_with,
+        sha256_file_prefixed, verify_counted_worker_freshness,
+    };
+
+    let artifact = run_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--no-worker-rebuild",
+        "--scale",
+        "1000",
+    ]);
+    assert_eq!(artifact.trials.len(), 1);
+    assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
+
+    let dir = TempDir::new().expect("temp dir");
+    let current_exe = dir.path().join("goodfetch-bench");
+    let bench_exe = dir
+        .path()
+        .join("bench-worker")
+        .join("release")
+        .join("goodfetch-bench");
+    std::fs::create_dir_all(bench_exe.parent().expect("parent")).expect("mkdir bench-worker");
+    std::fs::write(&current_exe, b"parent-release-binary").expect("write current exe");
+    std::fs::write(&bench_exe, b"preexisting-unstamped-worker").expect("write unstamped worker");
+
+    let expected = CountedWorkerFreshnessInputs {
+        git_head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        worktree_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_owned(),
+        current_exe_sha256: sha256_file_prefixed(&current_exe).expect("hash current exe"),
+        profile: COUNTED_WORKER_PROFILE.to_owned(),
+    };
+
+    assert_eq!(
+        verify_counted_worker_freshness(&bench_exe, &expected).expect("verify unstamped"),
+        WorkerFreshnessStatus::Stale(WorkerStaleReason::MissingStamp)
+    );
+
+    let mut rebuilds = 0usize;
+    let err = ensure_fresh_counted_worker_with(
+        &bench_exe,
+        &expected,
+        WorkerRebuildPolicy::FailClosed,
+        "synthetic/cpu-bound",
+        || {
+            rebuilds += 1;
+            Ok(())
+        },
+    )
+    .expect_err("unstamped worker must fail closed when rebuilds are disabled");
+    assert_eq!(rebuilds, 0);
+    assert!(
+        err.to_string().contains("--no-worker-rebuild"),
+        "expected fail-closed diagnostic mentioning --no-worker-rebuild, got: {err}"
+    );
+}

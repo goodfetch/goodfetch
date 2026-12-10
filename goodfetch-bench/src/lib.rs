@@ -38,6 +38,7 @@ pub mod types;
 pub mod valgrind;
 pub mod validate;
 pub mod views;
+pub mod worker_freshness;
 pub mod workloads;
 
 pub use ablation::{
@@ -88,4 +89,8 @@ pub use types::{
     NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
     OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination,
     ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+};
+pub use worker_freshness::{
+    COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,
+    WORKER_FRESHNESS_SCHEMA_VERSION, WorkerFreshnessStatus, WorkerRebuildPolicy, WorkerStaleReason,
 };

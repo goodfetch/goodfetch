@@ -42,7 +42,7 @@ use goodfetch_bench::first_party::{
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
-use goodfetch_bench::runner::{MicroRunRequest, run_micro};
+use goodfetch_bench::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::trial_schema::RedoInvalidationReason;
 use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
@@ -190,6 +190,10 @@ struct MicroArgs {
     /// Override worker executable path for `counted` mode.
     #[arg(long, hide = true)]
     counted_worker_bin: Option<PathBuf>,
+    /// Fail closed instead of automatically rebuilding a missing or stale
+    /// isolated `[profile.bench]` counted worker binary.
+    #[arg(long)]
+    no_worker_rebuild: bool,
     /// Override worker executable path for `wall` mode.
     #[arg(long, hide = true)]
     wall_worker_bin: Option<PathBuf>,
@@ -1210,6 +1214,11 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         (false, false) => ValgrindPolicy::Auto,
     };
 
+    let worker_rebuild_policy = if args.no_worker_rebuild {
+        WorkerRebuildPolicy::FailClosed
+    } else {
+        WorkerRebuildPolicy::AutoRebuild
+    };
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = MicroRunRequest {
         target,
@@ -1224,6 +1233,7 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,
         counted_worker_bin: args.counted_worker_bin,
+        worker_rebuild_policy,
         wall_worker_bin: args.wall_worker_bin,
         valgrind_bin: args.valgrind_bin,
         valgrind_container_image: args.valgrind_container_image,

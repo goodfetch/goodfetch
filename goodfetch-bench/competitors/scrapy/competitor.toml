@@ -19,21 +19,21 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapy 2.19.0 CrawlerProcess with matched concurrency and robots policy."
+notes = "Scrapy 2.19.0 CrawlerRunner on persistent AsyncioSelectorReactor with matched concurrency and robots policy."
 
 [profiles.peak_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapy 2.19.0 CrawlerProcess with native defaults."
+notes = "Scrapy 2.19.0 CrawlerRunner on persistent AsyncioSelectorReactor with native defaults."
 
 [profiles.peak_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapy 2.19.0 CrawlerProcess tuned with matched guarantees."
+notes = "Scrapy 2.19.0 CrawlerRunner on persistent AsyncioSelectorReactor tuned with matched guarantees."
 
 [scenarios.raw]
 supported = true

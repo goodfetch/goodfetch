@@ -1,40 +1,229 @@
 """Layer 3 Scrapy (`scrapy==2.19.0`) competitor adapter.
 
 Speaks symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
-`ready` -> `run` -> `done` -> `quit`) protocols (spec #4144, ticket #4175).
-Because Twisted's reactor cannot be restarted inside one Python process, the
-`--warm` host dispatches each trial to a short-lived worker subprocess and
-reaps it completely before emitting `done` so zero children survive.
+`ready` -> `run` -> `done` -> `quit`) protocols (spec #4144, ticket #4175;
+fairness fixes in #4730: persistent Twisted `AsyncioSelectorReactor` +
+`CrawlerRunner` warm worker and canonical `CHROME_BIN` version parity).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
-import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import urlparse
 
 import scrapy
-from scrapy.crawler import CrawlerProcess
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
 
 
-def run_scrapy_in_process(spec: dict[str, Any]) -> dict[str, Any]:
-    """Execute one Scrapy crawl inside the current process."""
+_CHROME_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class ChromeBinaryInfo:
+    """Verified canonical Chromium executable and probed `--version` metadata."""
+
+    executable_path: str
+    version_string: str
+    numeric_version: str | None
+
+
+_CHROME_VERSION_CACHE: dict[str, ChromeBinaryInfo] = {}
+_REACTOR_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _extract_chrome_numeric_version(version_text: str) -> str | None:
+    match = _CHROME_VERSION_RE.search(version_text or "")
+    return match.group(1) if match else None
+
+
+def _probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
+    cached = _CHROME_VERSION_CACHE.get(executable_path)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [executable_path, "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = f"failed to probe Chrome version via `{executable_path} --version`: {exc}"
+        raise RuntimeError(msg) from exc
+
+    version_string = proc.stdout.strip()
+    if not version_string:
+        msg = f"`{executable_path} --version` returned an empty version string"
+        raise RuntimeError(msg)
+
+    info = ChromeBinaryInfo(
+        executable_path=executable_path,
+        version_string=version_string,
+        numeric_version=_extract_chrome_numeric_version(version_string),
+    )
+    _CHROME_VERSION_CACHE[executable_path] = info
+    return info
+
+
+def _assert_chrome_version_matches(actual: ChromeBinaryInfo, expected_raw: str) -> None:
+    expected = expected_raw.strip()
+    if not expected:
+        return
+    expected_numeric = _extract_chrome_numeric_version(expected)
+    matches_full = actual.version_string == expected
+    matches_numeric = (
+        expected_numeric is not None
+        and actual.numeric_version is not None
+        and expected == expected_numeric
+        and actual.numeric_version == expected_numeric
+    )
+    if not matches_full and not matches_numeric:
+        msg = (
+            f"CHROME_BIN version mismatch for `{actual.executable_path}`: "
+            f"expected `{expected}`, got `{actual.version_string}`"
+        )
+        raise RuntimeError(msg)
+
+
+def resolve_canonical_chrome(
+    spec: dict[str, Any] | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    fallback_executable_path: str | None = None,
+) -> ChromeBinaryInfo:
+    """Resolve and verify the canonical Chromium executable and its `--version`."""
+    source_env = os.environ if env is None else env
+    env_bin = source_env.get("CHROME_BIN", "").strip()
+    if env_bin:
+        if not Path(env_bin).is_file():
+            msg = f"injected CHROME_BIN does not exist: {env_bin}"
+            raise RuntimeError(msg)
+        executable_path = env_bin
+    elif fallback_executable_path and Path(fallback_executable_path).is_file():
+        executable_path = fallback_executable_path
+    else:
+        msg = (
+            "no canonical Chromium binary available for Scrapy browser mode "
+            f"(set CHROME_BIN or install Playwright Chromium; "
+            f"fallback={fallback_executable_path or '<unset>'})"
+        )
+        raise RuntimeError(msg)
+
+    info = _probe_chrome_version(executable_path)
+    extra = spec.get("extra") if isinstance(spec, dict) else None
+    spec_expected = (
+        str(extra.get("expected_chrome_version", ""))
+        if isinstance(extra, dict) and extra.get("expected_chrome_version")
+        else ""
+    )
+    expected_version = (
+        spec_expected
+        or source_env.get("GOODFETCH_EXPECTED_CHROME_VERSION", "")
+        or source_env.get("EXPECTED_CHROME_VERSION", "")
+    )
+    _assert_chrome_version_matches(info, expected_version)
+    return info
+
+
+async def _resolve_playwright_chromium_path() -> str | None:
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        return pw.chromium.executable_path
+
+
+def build_scrapy_settings(
+    spec: dict[str, Any],
+    *,
+    chrome_info: ChromeBinaryInfo | None,
+) -> dict[str, Any]:
+    """Build Scrapy settings for one HTTP or Playwright-rendered trial."""
+    concurrency = max(1, int(spec.get("concurrency", 4)))
+    respect_robots = bool(spec.get("respect_robots", False))
+    render_js = bool(spec.get("render_js", False))
+
+    settings: dict[str, Any] = {
+        "LOG_ENABLED": False,
+        "TELNETCONSOLE_ENABLED": False,
+        "ROBOTSTXT_OBEY": respect_robots,
+        "CONCURRENT_REQUESTS": concurrency,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": concurrency,
+        "RETRY_ENABLED": False,
+        "DOWNLOAD_TIMEOUT": 15,
+        "COOKIES_ENABLED": False,
+        "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
+    }
+    if render_js:
+        if chrome_info is None:
+            msg = "chrome_info is required when render_js is enabled"
+            raise RuntimeError(msg)
+        launch_options: dict[str, Any] = {
+            "headless": True,
+            "executable_path": chrome_info.executable_path,
+        }
+        pg_addr = str(spec.get("proving_ground_addr", ""))
+        if ":" in pg_addr:
+            host_ip = pg_addr.rsplit(":", 1)[0]
+            launch_options["args"] = [
+                f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}",
+            ]
+        settings["DOWNLOAD_HANDLERS"] = {
+            "http": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
+            "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
+        }
+        settings["PLAYWRIGHT_BROWSER_TYPE"] = "chromium"
+        settings["PLAYWRIGHT_LAUNCH_OPTIONS"] = launch_options
+        settings["PLAYWRIGHT_CONTEXTS"] = {
+            "default": {"ignore_https_errors": True},
+        }
+    return settings
+
+
+def _ensure_asyncio_reactor() -> asyncio.AbstractEventLoop:
+    global _REACTOR_LOOP
+    if _REACTOR_LOOP is not None:
+        return _REACTOR_LOOP
+    from twisted.internet import asyncioreactor
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    asyncioreactor.install(eventloop=loop)
+    _REACTOR_LOOP = loop
+    return loop
+
+
+async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
+    """Execute one Scrapy crawl on the persistent `AsyncioSelectorReactor`."""
+    from scrapy.crawler import CrawlerRunner
+
     started = time.perf_counter()
     seed_url = str(spec["seed_url"])
     scenario = str(spec.get("scenario", "raw"))
     target = max(1, int(spec.get("expected_pages", 1)))
-    concurrency = max(1, int(spec.get("concurrency", 4)))
-    respect_robots = bool(spec.get("respect_robots", False))
     render_js = bool(spec.get("render_js", False))
+
+    chrome_info: ChromeBinaryInfo | None = None
+    if render_js:
+        fallback_path: str | None = None
+        if not os.environ.get("CHROME_BIN", "").strip():
+            fallback_path = await _resolve_playwright_chromium_path()
+        chrome_info = resolve_canonical_chrome(
+            spec,
+            fallback_executable_path=fallback_path,
+        )
 
     parsed = urlparse(seed_url)
     allowed_domain = parsed.hostname or "127.0.0.1"
@@ -84,35 +273,18 @@ def run_scrapy_in_process(spec: dict[str, Any]) -> dict[str, Any]:
                     },
                 )
             if len(items) >= target:
+                if self.crawler.engine is not None:
+                    self.crawler.engine.close_spider(self, "target_reached")
                 return
             for href in response.css("a::attr(href)").getall():
                 resolved = response.urljoin(href).split("#", 1)[0]
                 if resolved not in seen and _same_scope(resolved):
                     yield _make_request(resolved, self.parse)
 
-    settings: dict[str, Any] = {
-        "LOG_ENABLED": False,
-        "TELNETCONSOLE_ENABLED": False,
-        "ROBOTSTXT_OBEY": respect_robots,
-        "CONCURRENT_REQUESTS": concurrency,
-        "CONCURRENT_REQUESTS_PER_DOMAIN": concurrency,
-        "RETRY_ENABLED": False,
-        "CLOSESPIDER_PAGECOUNT": target,
-        "DOWNLOAD_TIMEOUT": 15,
-        "COOKIES_ENABLED": False,
-    }
-    if render_js:
-        settings["DOWNLOAD_HANDLERS"] = {
-            "http": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
-            "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
-        }
-        settings["TWISTED_REACTOR"] = (
-            "twisted.internet.asyncioreactor.AsyncioSelectorReactor"
-        )
-
-    process = CrawlerProcess(settings=settings)
-    process.crawl(BenchSpider)
-    process.start()
+    settings = build_scrapy_settings(spec, chrome_info=chrome_info)
+    runner = CrawlerRunner(settings=settings)
+    loop = asyncio.get_running_loop()
+    await runner.crawl(BenchSpider).asFuture(loop)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
@@ -125,37 +297,6 @@ def run_scrapy_in_process(spec: dict[str, Any]) -> dict[str, Any]:
         "browser_launched": render_js,
         "elapsed_ms": elapsed_ms,
     }
-
-
-def _run_warm_trial(spec: dict[str, Any]) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="gf-scrapy-warm-") as tmp:
-        spec_file = Path(tmp) / "spec.json"
-        out_file = Path(tmp) / "out.json"
-        spec_file.write_text(json.dumps(spec), encoding="utf-8")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--spec",
-                str(spec_file),
-                "--out",
-                str(out_file),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0 or not out_file.exists():
-            stderr_msg = proc.stderr.strip()
-            return {
-                "ok": False,
-                "error": f"scrapy worker exited {proc.returncode}: {stderr_msg}",
-                "pages_fetched": 0,
-                "items": [],
-                "browser_launched": False,
-                "elapsed_ms": 0.0,
-            }
-        return json.loads(out_file.read_text(encoding="utf-8"))
 
 
 def _arg_value(args: list[str], flag: str) -> str | None:
@@ -173,26 +314,61 @@ def _emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+async def _run_warm_loop() -> int:
+    loop = asyncio.get_running_loop()
+    _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
+    while True:
+        raw = await loop.run_in_executor(None, sys.stdin.readline)
+        if not raw:
+            break
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        try:
+            msg = json.loads(trimmed)
+        except json.JSONDecodeError:
+            continue
+        kind = msg.get("type")
+        if kind == "quit":
+            break
+        if kind == "run":
+            try:
+                result = await run_scrapy_trial(msg["spec"])
+                _emit({"type": "done", "id": msg["id"], "result": result})
+            except Exception as exc:
+                _emit({"type": "error", "id": msg["id"], "message": str(exc)})
+    return 0
+
+
+def _run_on_reactor(coro: Coroutine[Any, Any, _T]) -> _T:
+    loop = _ensure_asyncio_reactor()
+    from twisted.internet import reactor
+
+    result_box: list[_T] = []
+    captured_error: BaseException | None = None
+
+    async def _driver() -> None:
+        nonlocal captured_error
+        try:
+            result_box.append(await coro)
+        except BaseException as exc:
+            captured_error = exc
+        finally:
+            if reactor.running:
+                reactor.stop()
+
+    loop.call_soon(lambda: loop.create_task(_driver()))
+    reactor.run()
+    if captured_error is not None:
+        raise captured_error
+    return result_box[0]
+
+
 def main() -> int:
     """CLI entry point for the Scrapy Layer 3 adapter."""
     args = sys.argv[1:]
     if "--warm" in args:
-        _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
-        for raw in sys.stdin:
-            trimmed = raw.strip()
-            if not trimmed:
-                continue
-            try:
-                msg = json.loads(trimmed)
-            except json.JSONDecodeError:
-                continue
-            kind = msg.get("type")
-            if kind == "quit":
-                break
-            if kind == "run":
-                result = _run_warm_trial(msg["spec"])
-                _emit({"type": "done", "id": msg["id"], "result": result})
-        return 0
+        return int(_run_on_reactor(_run_warm_loop()))
 
     spec_path = _arg_value(args, "--spec")
     out_path = _arg_value(args, "--out")
@@ -202,7 +378,7 @@ def main() -> int:
         )
         return 2
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    result = run_scrapy_in_process(spec)
+    result = _run_on_reactor(run_scrapy_trial(spec))
     Path(out_path).write_text(json.dumps(result, indent=2), encoding="utf-8")
     return 0
 

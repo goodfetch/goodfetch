@@ -18,7 +18,7 @@ use crate::bricks::{BrickSpec, resolve_target};
 use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
 };
-use crate::identity::HostIdentity;
+use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::HostLockManager;
 use crate::profiler::capture_profile;
 use crate::schema::{
@@ -28,7 +28,7 @@ use crate::schema::{
 use crate::telemetry::build_wall_metrics;
 use crate::types::{
     CommandSpec, CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode,
-    OptimizationFlag, PageCacheMode, PgoDisclosure, RunTermination, WorkloadKind,
+    PageCacheMode, RunTermination, WorkloadKind,
 };
 use crate::valgrind::{ValgrindConfig, ValgrindPolicy, run_callgrind_and_dhat};
 
@@ -364,16 +364,17 @@ fn build_run_identity(
     page_cache_mode: PageCacheMode,
     reproduction_command: &str,
 ) -> Result<HostIdentity, MicroError> {
+    let build_metadata = BuildMetadata::current_with_profile_override(Some(build_profile));
     let mut pinned_versions = BTreeMap::new();
     pinned_versions.insert(
         "goodfetch-bench".to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     let ctx = IdentityContext {
-        allocator: "system".to_owned(),
-        build_profile: build_profile.to_owned(),
-        pgo: PgoDisclosure::Disabled,
-        symbol_ordering: OptimizationFlag::Disabled,
+        allocator: build_metadata.allocator,
+        build_profile: build_metadata.build_profile,
+        pgo: build_metadata.pgo,
+        symbol_ordering: build_metadata.symbol_ordering,
         pinned_versions,
         execution_class,
         core_assignment,

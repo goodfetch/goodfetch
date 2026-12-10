@@ -2746,7 +2746,10 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
     let _ = writeln!(
         md,
         "- **Machine:** {} ({}, {}, {} logical CPUs)",
-        report.host.hardware, report.host.cpu_model, report.host.os, report.host.logical_cpus
+        report.host.soft.hardware,
+        report.host.hard.cpu_model,
+        report.host.hard.os,
+        report.host.hard.logical_cpus
     );
     let _ = writeln!(
         md,
@@ -2962,7 +2965,7 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
             } else {
                 item.products.join(", ")
             };
-            let machine = format!("{} ({})", item.host.hardware, item.host.os);
+            let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
             let report_url = format!(
                 "https://github.com/goodfetch/goodfetch/blob/main/{}",
                 item.compare_report_path

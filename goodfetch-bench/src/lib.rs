@@ -59,7 +59,10 @@ pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
 };
-pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+pub use identity::{
+    BuildMetadata, HostIdentity, HostIdentityBuildParams, HostIdentityHard, HostIdentitySoft,
+    HostSystemMetadata,
+};
 pub use lock::{HostLockGuard, HostLockManager};
 pub use open_loop::{
     ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,

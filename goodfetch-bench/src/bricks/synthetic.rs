@@ -29,7 +29,7 @@ pub const BRICKS: [BrickSpec; 2] = [
     BrickSpec {
         family: "synthetic",
         case: "async-wait",
-        description: "Pure asynchronous Tokio timer/channel wait (expected off_cpu_ns > 0.8 * wall_ns and worker_park_count > 0)",
+        description: "Pure asynchronous Tokio timer/channel wait (expected low on_cpu_share and worker_park_count > 0)",
         unit_label: "waits",
         default_scale: 12,
         adblock_seeded: false,

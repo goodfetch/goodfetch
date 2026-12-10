@@ -742,7 +742,7 @@ pub(crate) fn build_trial_record(
             product_version: comp.manifest.version.clone(),
             commit: commit.to_owned(),
             run_id: format!("run-{}", req.seed),
-            host_id: host.hardware.clone(),
+            host_id: host.host_hard_hash.clone(),
             compile_axis: compile,
             guarantee_axis: guarantee,
             concurrency: spec.concurrency,

@@ -10,7 +10,7 @@ use goodfetch_bench::schema::{
     BenchmarkLayer, MeasurementMode, ProfileArtifact, ProfileStatus, TRIAL_SCHEMA_VERSION,
     TrialArtifact, TrialMode, ValgrindStatus,
 };
-use goodfetch_bench::types::ExecutionClass;
+use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
 use goodfetch_bench::workloads::{
     DEV_HOST_SUFFIX, DEV_PAGE_MARKER, DEV_PATH_PREFIX, DEV_SEED_BASE, DEV_WORKLOAD_NAMESPACE,
     LAYER3_RESERVED_HOSTS, LAYER3_RESERVED_PAGE_MARKERS, LAYER3_RESERVED_PATHS, dev_url,
@@ -45,7 +45,8 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(artifact.mode, MeasurementMode::Wall);
     assert_eq!(artifact.execution_class, ExecutionClass::DevIsolated);
     assert!(!artifact.publishable);
-    assert_eq!(artifact.host_identity.allocator, "system");
+    assert_eq!(artifact.host_identity.hard.allocator, "system");
+    assert!(artifact.host_identity.host_hard_hash.starts_with("sha256:"));
     assert_eq!(artifact.workload.namespace, DEV_WORKLOAD_NAMESPACE);
     assert_eq!(artifact.trials.len(), 1);
 
@@ -95,14 +96,20 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
         .wall
         .as_ref()
         .expect("wall metrics present");
-    let min_off_cpu = (wall.wall_ns * 8) / 10;
-    let off_cpu = wall.off_cpu_ns.copied_value().expect("measured off_cpu_ns");
+    let on_cpu = wall
+        .on_cpu_share
+        .copied_value()
+        .expect("measured on_cpu_share");
     assert!(
-        off_cpu > min_off_cpu,
-        "expected off_cpu_ns ({}) > 0.8 * wall_ns ({}), on_cpu_share={:?}",
-        off_cpu,
-        min_off_cpu,
-        wall.on_cpu_share
+        on_cpu < 0.25,
+        "expected low on_cpu_share (< 0.25) on async-wait fixture, got {on_cpu:.3} (wall_ns={}, cpu_total_ns={:?})",
+        wall.wall_ns,
+        wall.cpu_total_ns
+    );
+    assert_eq!(
+        wall.off_cpu_ns,
+        Metric::Missing(MissingReason::NotInstrumented),
+        "off_cpu_ns must never be fabricated by saturating wall_ns - cpu_total_ns"
     );
     let tokio_metrics = wall
         .tokio_runtime

@@ -51,8 +51,8 @@ use crate::trial_schema::{
     serialize_ndjson,
 };
 use crate::types::{
-    CpuUsage, ExecutionClass, MemorySample, Metric, NetworkLatencyProfile, NetworkShaperMode,
-    PageCacheMode, ProcessTreeUsage,
+    CpuUsage, ExecutionClass, MemorySample, Metric, MissingReason, NetworkLatencyProfile,
+    NetworkShaperMode, PageCacheMode, ProcessTreeUsage,
 };
 use crate::valgrind::ValgrindPolicy;
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -213,10 +213,10 @@ pub struct InnovationBottleneckRow {
     pub ram_gb_seconds: f64,
     /// Normalized compute-density cost (`$/1,000 verified results`).
     pub compute_density_usd_per_1k: f64,
-    /// Fraction of wall time spent on-CPU (`0.0..=1.0`).
+    /// Ratio of aggregate CPU time to wall time (`cpu_total / wall`, unclamped on multi-core workloads).
     pub on_cpu_share: f64,
-    /// Fraction of wall time spent off-CPU (`1.0 - on_cpu_share`).
-    pub off_cpu_share: f64,
+    /// Off-CPU waiting share (explicitly tagged `Missing(NotInstrumented)` unless kernel scheduler probes exist).
+    pub off_cpu_share: Metric<f64>,
     /// Composite ROI priority score (higher = larger opportunity).
     pub roi_score: f64,
 }
@@ -733,12 +733,12 @@ pub fn detect_edivisive_fingerprint(
     host: &HostIdentity,
     workspace_root: &Path,
 ) -> EDivisiveHostFingerprint {
-    let kernel = command_stdout("uname", &["-sr"]).unwrap_or_else(|| host.kernel.clone());
+    let kernel = command_stdout("uname", &["-sr"]).unwrap_or_else(|| host.hard.kernel.clone());
     let rustc_version =
         command_stdout("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
     let ci_image_digest = detect_ci_image_digest(workspace_root);
     EDivisiveHostFingerprint {
-        cpu_model: host.cpu_model.clone(),
+        cpu_model: host.hard.cpu_model.clone(),
         kernel,
         rustc_version,
         ci_image_digest,
@@ -898,11 +898,11 @@ pub fn render_innovation_brief(
             .as_usd()
             .unwrap_or(0.0);
         let on_cpu_share = if mean_wall > 1e-9 {
-            (mean_cpu / mean_wall).clamp(0.0_f64, 1.0_f64)
+            (mean_cpu / mean_wall).max(0.0_f64)
         } else {
             0.0_f64
         };
-        let off_cpu_share = (1.0_f64 - on_cpu_share).clamp(0.0_f64, 1.0_f64);
+        let off_cpu_share = Metric::Missing(MissingReason::NotInstrumented);
         let roi_score = cost * 100.0 + mean_cpu + mean_ram_gb_s;
         rows.push(InnovationBottleneckRow {
             rank: 0,
@@ -933,9 +933,13 @@ pub fn render_innovation_brief(
     );
     md.push_str("|---:|---|---|---:|---:|---:|---:|---:|\n");
     for row in &rows {
+        let off_cpu_display = row.off_cpu_share.copied_value().map_or_else(
+            || row.off_cpu_share.status_label().to_owned(),
+            |v| format!("{:.1}%", v * 100.0),
+        );
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {:.4} | {:.4} | ${:.6} | {:.1}% | {:.1}% |",
+            "| {} | {} | {} | {:.4} | {:.4} | ${:.6} | {:.1}% | {} |",
             row.rank,
             row.product,
             row.family,
@@ -943,7 +947,7 @@ pub fn render_innovation_brief(
             row.ram_gb_seconds,
             row.compute_density_usd_per_1k,
             row.on_cpu_share * 100.0,
-            row.off_cpu_share * 100.0,
+            off_cpu_display,
         );
     }
 
@@ -1198,7 +1202,7 @@ fn synthesize_baseline_0_layer3_trials(
                         product_version: env!("CARGO_PKG_VERSION").to_owned(),
                         commit: commit.to_owned(),
                         run_id: "baseline-0-dry-run".to_owned(),
-                        host_id: host.hardware.clone(),
+                        host_id: host.host_hard_hash.clone(),
                         compile_axis: CompileAxis::Base,
                         guarantee_axis: GuaranteeAxis::Matched,
                         concurrency: 4,

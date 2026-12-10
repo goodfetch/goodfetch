@@ -52,7 +52,7 @@ mod native {
     };
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::{HostIdentity, HostSystemMetadata};
+    use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
     use crate::platform::windows::parse::{
         SystemTimesTicks, build_affinity_mask, build_windows_command_line,
         compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
@@ -142,6 +142,10 @@ mod native {
             let (cpu_model, os_version, hardware) =
                 parse_windows_host_metadata(combined.as_deref());
 
+            let hostname = std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+
             Ok(HostIdentity::from_parts(
                 HostSystemMetadata {
                     hardware,
@@ -149,11 +153,18 @@ mod native {
                     kernel: os_version,
                     arch: std::env::consts::ARCH.to_owned(),
                     cpu_model,
+                    cpu_stepping: None,
+                    cpu_microcode: None,
                     logical_cpus: std::thread::available_parallelism()
                         .map_or(1, std::num::NonZero::get),
                     physical_memory_bytes,
                     smt_enabled: None,
+                    numa_nodes: None,
+                    cpu_governor: None,
                     turbo_enabled: None,
+                    hostname,
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
                 },
                 caps,
                 probe.thp_state,

@@ -132,7 +132,36 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         .expect("build Linux HostIdentity");
     assert_eq!(identity.capabilities.os, "linux");
     assert!(identity.capabilities.can_evict_executable_page_cache);
-    assert!(identity.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.hard.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.host_hard_hash.starts_with("sha256:"));
+    assert_eq!(identity.host_hard_hash, identity.hard.host_hard_hash());
+}
+
+#[test]
+fn linux_cold_wall_clock_is_decoupled_from_memory_sampler_interval() {
+    let backend = LinuxHostBackend::new();
+    // Run a very fast sub-25ms executable with a large 200ms memory sampler interval.
+    // Because exit detection uses blocking waitid(WNOWAIT) on a dedicated waiter thread,
+    // wall_seconds must reflect actual execution time rather than quantizing to 200ms.
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        page_cache: PageCacheMode::Cold,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(200),
+    };
+
+    let run = backend.run_workload(&spec).expect("run fast cold command");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+    assert!(
+        run.usage.wall_seconds < 0.15,
+        "sub-25ms cold workload wall_seconds ({:.4}s) must not be quantized to 200ms sample_interval",
+        run.usage.wall_seconds
+    );
 }
 
 #[test]

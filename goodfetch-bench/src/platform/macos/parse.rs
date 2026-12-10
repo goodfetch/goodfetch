@@ -4,25 +4,24 @@
 //! Compiled and unit-tested on every OS so macOS capability gating and probe
 //! parsing are always verified even on Linux and Windows CI hosts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::platform::accumulate_ram_gb_seconds;
 use crate::types::{
-    CoreIsolationMode, CpuUsage, HostCapabilities, HostError, OptionalCapabilities,
-    OptionalCapabilityState, PageCacheMode, ThermalState,
+    CoreIsolationMode, CpuUsage, HostCapabilities, HostError, MemorySample, Metric, MissingReason,
+    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, ThermalState,
 };
 
-/// One process's `proc_pid_rusage` (`rusage_info_v2`) counters converted to
-/// nanoseconds and bytes.
+/// One process's `proc_pid_rusage` (`rusage_info_v4`) counters converted to
+/// nanoseconds and simultaneous physical footprint bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MacOsRusageSample {
     /// Cumulative user CPU time in nanoseconds.
     pub user_ns: u64,
     /// Cumulative system CPU time in nanoseconds.
     pub system_ns: u64,
-    /// Current physical memory footprint (`ri_phys_footprint`) in bytes.
+    /// Current simultaneous physical memory footprint (`ri_phys_footprint`) in bytes.
     pub phys_footprint_bytes: u64,
-    /// Lifetime maximum physical footprint (`ri_lifetime_max_phys_footprint`) in bytes.
-    pub lifetime_max_phys_footprint_bytes: u64,
 }
 
 /// Converts Mach absolute time ticks to nanoseconds using `(numerator, denominator)`
@@ -38,10 +37,29 @@ pub fn mach_ticks_to_ns(ticks: u64, numerator: u32, denominator: u32) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-/// Aggregates monotonic per-PID `rusage_info_v4` records across an entire
-/// process tree (including descendants that exited mid-run).
+/// Walks recursive descendants starting at `root` using a caller-supplied
+/// direct-child resolver (such as `proc_listchildpids`), preventing cycles.
+pub fn collect_tree_descendants<F>(root: u32, mut direct_children: F) -> Vec<u32>
+where
+    F: FnMut(u32) -> Vec<u32>,
+{
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut out = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if visited.insert(pid) {
+            out.push(pid);
+            stack.extend(direct_children(pid));
+        }
+    }
+    out
+}
+
+/// Aggregates monotonic per-PID `rusage_info_v4` CPU counters across the
+/// process tree and sums simultaneous `ri_phys_footprint` across `live_pids`
+/// (never summing per-child lifetime maxima).
 ///
-/// Returns `(total_cpu, current_tree_phys_footprint_bytes, summed_lifetime_max_bytes)`.
+/// Returns `(total_cpu, simultaneous_live_phys_footprint_bytes)`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "nanosecond CPU totals stay well below 2^52 precision threshold"
@@ -49,17 +67,14 @@ pub fn mach_ticks_to_ns(ticks: u64, numerator: u32, denominator: u32) -> u64 {
 pub fn aggregate_tree_rusage(
     per_pid: &BTreeMap<u32, MacOsRusageSample>,
     live_pids: &[u32],
-) -> (CpuUsage, u64, u64) {
+) -> (CpuUsage, u64) {
     let mut total_user_ns = 0u64;
     let mut total_system_ns = 0u64;
-    let mut lifetime_peak_sum = 0u64;
     for sample in per_pid.values() {
         total_user_ns = total_user_ns.saturating_add(sample.user_ns);
         total_system_ns = total_system_ns.saturating_add(sample.system_ns);
-        lifetime_peak_sum =
-            lifetime_peak_sum.saturating_add(sample.lifetime_max_phys_footprint_bytes);
     }
-    let current_live_footprint: u64 = live_pids
+    let simultaneous_live_footprint: u64 = live_pids
         .iter()
         .filter_map(|pid| per_pid.get(pid))
         .map(|s| s.phys_footprint_bytes)
@@ -69,7 +84,90 @@ pub fn aggregate_tree_rusage(
         user_seconds: total_user_ns as f64 / 1_000_000_000.0,
         system_seconds: total_system_ns as f64 / 1_000_000_000.0,
     };
-    (cpu, current_live_footprint, lifetime_peak_sum)
+    (cpu, simultaneous_live_footprint)
+}
+
+/// Cross-platform accumulator for macOS whole-tree CPU and simultaneous
+/// `ri_phys_footprint` memory sampling.
+#[derive(Clone, Debug, Default)]
+pub struct MacOsTreeAccumulator {
+    per_pid: BTreeMap<u32, MacOsRusageSample>,
+    peak_footprint_bytes: u64,
+    ram_gb_seconds: f64,
+    memory_samples: u64,
+    max_processes: u32,
+}
+
+impl MacOsTreeAccumulator {
+    /// Records one simultaneous sample across `live_pids`.
+    pub fn record_sample(
+        &mut self,
+        live_pids: &[u32],
+        samples: &[(u32, MacOsRusageSample)],
+        dt: f64,
+    ) {
+        for &(pid, sample) in samples {
+            self.per_pid
+                .entry(pid)
+                .and_modify(|prev| {
+                    prev.user_ns = prev.user_ns.max(sample.user_ns);
+                    prev.system_ns = prev.system_ns.max(sample.system_ns);
+                    prev.phys_footprint_bytes = sample.phys_footprint_bytes;
+                })
+                .or_insert(sample);
+        }
+        self.max_processes = self
+            .max_processes
+            .max(u32::try_from(live_pids.len()).unwrap_or(u32::MAX));
+
+        let (_, simultaneous_fp) = aggregate_tree_rusage(&self.per_pid, live_pids);
+        if simultaneous_fp > 0 {
+            self.peak_footprint_bytes = self.peak_footprint_bytes.max(simultaneous_fp);
+            self.ram_gb_seconds += accumulate_ram_gb_seconds(simultaneous_fp, dt);
+            self.memory_samples = self.memory_samples.saturating_add(1);
+        }
+    }
+
+    /// Finalizes tagged [`ProcessTreeUsage`] using peak simultaneous
+    /// `ri_phys_footprint` (never summed lifetime maxima).
+    #[must_use]
+    pub fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
+        let (cpu_raw, _) = aggregate_tree_rusage(&self.per_pid, &[]);
+        let cpu = if self.per_pid.is_empty() {
+            Metric::Missing(MissingReason::ProcessExitedBeforeSample)
+        } else {
+            Metric::Measured(cpu_raw)
+        };
+        let phys_footprint_bytes = if self.memory_samples > 0 {
+            Metric::Measured(self.peak_footprint_bytes)
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        let peak_memory_bytes = phys_footprint_bytes.clone();
+        let ram_gb_seconds = if self.memory_samples > 0 {
+            Metric::Measured(self.ram_gb_seconds)
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        ProcessTreeUsage {
+            cpu,
+            peak_memory_bytes,
+            ram_gb_seconds,
+            memory_samples: self.memory_samples,
+            memory_sample: MemorySample {
+                sum_pss_bytes: Metric::Unsupported,
+                sum_uss_bytes: Metric::Unsupported,
+                rss_anon_bytes: Metric::Unsupported,
+                cgroup_working_set_bytes: Metric::Unsupported,
+                cgroup_peak_bytes: Metric::Unsupported,
+                phys_footprint_bytes,
+                private_working_set_bytes: Metric::Unsupported,
+                max_rss_bytes: Metric::NotApplicable,
+            },
+            processes_observed: self.max_processes.max(1),
+            wall_seconds,
+        }
+    }
 }
 
 /// Maps XNU `kern.memorystatus_vm_pressure_level` (`1` = normal, `2` = warn,
@@ -199,12 +297,13 @@ mod tests {
 
     use crate::gate::validate_capabilities;
     use crate::platform::macos::parse::{
-        MacOsRusageSample, aggregate_tree_rusage, classify_xcpm_thermal_level, mach_ticks_to_ns,
+        MacOsRusageSample, MacOsTreeAccumulator, aggregate_tree_rusage,
+        classify_xcpm_thermal_level, collect_tree_descendants, mach_ticks_to_ns,
         macos_capabilities, parse_iostat_sample, parse_pmset_therm, parse_vm_pressure_level,
         validate_macos_page_cache,
     };
     use crate::types::{
-        CoreIsolationMode, HostFailureStatus, NetworkShaperMode, OptionalCapabilityState,
+        CoreIsolationMode, HostFailureStatus, Metric, NetworkShaperMode, OptionalCapabilityState,
         PageCacheMode, ThermalState,
     };
 
@@ -259,7 +358,6 @@ mod tests {
                     user_ns: 400_000_000,
                     system_ns: 100_000_000,
                     phys_footprint_bytes: 8 * 1024 * 1024,
-                    lifetime_max_phys_footprint_bytes: 10 * 1024 * 1024,
                 },
             ),
             (
@@ -268,15 +366,13 @@ mod tests {
                     user_ns: 600_000_000,
                     system_ns: 200_000_000,
                     phys_footprint_bytes: 16 * 1024 * 1024,
-                    lifetime_max_phys_footprint_bytes: 20 * 1024 * 1024,
                 },
             ),
         ]);
-        let (cpu, current_fp, lifetime_peak) = aggregate_tree_rusage(&per_pid, &[100, 101]);
+        let (cpu, current_fp) = aggregate_tree_rusage(&per_pid, &[100, 101]);
         assert!((cpu.user_seconds - 1.0).abs() < 1e-9);
         assert!((cpu.system_seconds - 0.3).abs() < 1e-9);
         assert_eq!(current_fp, 24 * 1024 * 1024);
-        assert_eq!(lifetime_peak, 30 * 1024 * 1024);
 
         assert_eq!(parse_vm_pressure_level(Some(1)), (Some(60.0), false));
         assert_eq!(parse_vm_pressure_level(Some(4)), (Some(5.0), true));
@@ -298,5 +394,92 @@ mod tests {
         let (idle, disk_busy) = parse_iostat_sample(iostat);
         assert_eq!(idle, Some(97.0));
         assert!((disk_busy.expect("disk busy") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn macos_tree_accumulator_sums_simultaneous_descendants_not_sequential_lifetime_maxima() {
+        const MIB: u64 = 1024 * 1024;
+        // Recursive parent (100) -> child (101) -> grandchild (102) live simultaneously.
+        let t1_pids = collect_tree_descendants(100, |pid| match pid {
+            100 => vec![101],
+            101 => vec![102],
+            _ => Vec::new(),
+        });
+        assert_eq!(t1_pids, vec![100, 101, 102]);
+
+        let mut acc = MacOsTreeAccumulator::default();
+        acc.record_sample(
+            &t1_pids,
+            &[
+                (
+                    100,
+                    MacOsRusageSample {
+                        user_ns: 100_000_000,
+                        system_ns: 10_000_000,
+                        phys_footprint_bytes: 10 * MIB,
+                    },
+                ),
+                (
+                    101,
+                    MacOsRusageSample {
+                        user_ns: 200_000_000,
+                        system_ns: 20_000_000,
+                        phys_footprint_bytes: 20 * MIB,
+                    },
+                ),
+                (
+                    102,
+                    MacOsRusageSample {
+                        user_ns: 300_000_000,
+                        system_ns: 30_000_000,
+                        phys_footprint_bytes: 30 * MIB,
+                    },
+                ),
+            ],
+            0.025,
+        );
+
+        // Next sample: 101 & 102 exited; new child 103 runs with 25 MiB alongside parent 100 (10 MiB).
+        let t2_pids = collect_tree_descendants(100, |pid| match pid {
+            100 => vec![103],
+            _ => Vec::new(),
+        });
+        assert_eq!(t2_pids, vec![100, 103]);
+        acc.record_sample(
+            &t2_pids,
+            &[
+                (
+                    100,
+                    MacOsRusageSample {
+                        user_ns: 150_000_000,
+                        system_ns: 15_000_000,
+                        phys_footprint_bytes: 10 * MIB,
+                    },
+                ),
+                (
+                    103,
+                    MacOsRusageSample {
+                        user_ns: 250_000_000,
+                        system_ns: 25_000_000,
+                        phys_footprint_bytes: 25 * MIB,
+                    },
+                ),
+            ],
+            0.025,
+        );
+
+        let usage = acc.into_usage(0.05);
+        // Peak simultaneous footprint is 10 + 20 + 30 = 60 MiB (never 10 + 20 + 30 + 25 = 85 MiB).
+        assert_eq!(usage.peak_memory_bytes, Metric::Measured(60 * MIB));
+        assert_eq!(
+            usage.memory_sample.phys_footprint_bytes,
+            Metric::Measured(60 * MIB)
+        );
+        assert_eq!(usage.memory_sample.max_rss_bytes, Metric::NotApplicable);
+        assert_eq!(usage.memory_sample.sum_pss_bytes, Metric::Unsupported);
+        assert_eq!(usage.processes_observed, 3);
+        let cpu = usage.cpu.copied_value().expect("measured cpu");
+        assert!((cpu.user_seconds - 0.90).abs() < 1e-9);
+        assert!((cpu.system_seconds - 0.09).abs() < 1e-9);
     }
 }

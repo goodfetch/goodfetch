@@ -107,12 +107,13 @@ pub fn build_wall_metrics(
     let cpu_total_ns = usage.cpu.clone().map(|cpu| {
         seconds_to_ns(cpu.user_seconds).saturating_add(seconds_to_ns(cpu.system_seconds))
     });
-    let off_cpu_ns = cpu_total_ns
-        .clone()
-        .map(|total| wall_ns.saturating_sub(total));
+    // Aggregate process-tree CPU time across multiple threads cannot be
+    // subtracted from wall time to derive off-CPU blocking time without
+    // per-thread kernel scheduler instrumentation (#4697).
+    let off_cpu_ns = Metric::Missing(MissingReason::NotInstrumented);
     let on_cpu_share = cpu_total_ns
         .clone()
-        .map(|total| (total as f64 / wall_ns as f64).clamp(0.0, 1.0));
+        .map(|total| (total as f64 / wall_ns as f64).max(0.0));
 
     WallMetrics {
         wall_ns,
@@ -226,7 +227,10 @@ mod tests {
             None,
         );
         assert!(cpu_bound.on_cpu_share.copied_value().expect("measured") > 0.95);
-        assert!(cpu_bound.off_cpu_ns.copied_value().expect("measured") < 10_000_000);
+        assert_eq!(
+            cpu_bound.off_cpu_ns,
+            Metric::Missing(MissingReason::NotInstrumented)
+        );
 
         let async_wait = build_wall_metrics(
             ProcessTreeUsage {
@@ -244,8 +248,38 @@ mod tests {
             None,
         );
         assert!(async_wait.on_cpu_share.copied_value().expect("measured") < 0.05);
+        assert_eq!(
+            async_wait.off_cpu_ns,
+            Metric::Missing(MissingReason::NotInstrumented)
+        );
+    }
+
+    #[test]
+    fn multicore_cpu_accounting_preserves_unclamped_share_and_never_fabricates_off_cpu() {
+        let multicore = build_wall_metrics(
+            ProcessTreeUsage {
+                cpu: Metric::Measured(CpuUsage {
+                    user_seconds: 0.72,
+                    system_seconds: 0.08,
+                }),
+                peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.006),
+                memory_samples: 8,
+                memory_sample: MemorySample::not_applicable(),
+                processes_observed: 1,
+                wall_seconds: 0.20,
+            },
+            None,
+        );
+        let share = multicore.on_cpu_share.copied_value().expect("measured");
         assert!(
-            async_wait.off_cpu_ns.copied_value().expect("measured") > (async_wait.wall_ns * 8) / 10
+            (share - 4.0).abs() < 1e-6,
+            "4 cores of CPU over 0.20s wall must report on_cpu_share == 4.0, got {share}"
+        );
+        assert_eq!(
+            multicore.off_cpu_ns,
+            Metric::Missing(MissingReason::NotInstrumented),
+            "off_cpu_ns must never be fabricated by saturating wall - cpu subtraction"
         );
     }
 

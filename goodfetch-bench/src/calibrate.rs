@@ -359,7 +359,7 @@ pub fn run_calibrate_aa_with_backend(
         source: if req.dry_run {
             "calibrate-aa-dry-run".to_owned()
         } else {
-            format!("calibrate-aa:{}", precheck.host_identity.hardware)
+            format!("calibrate-aa:{}", precheck.host_identity.soft.hardware)
         },
         blocks: derived_blocks,
         rope_delta: derived_rope_delta,

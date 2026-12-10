@@ -482,6 +482,8 @@ pub fn run_baseline_0_with_backend(
         declared_views_valid: Some(true),
         calibration: Some(gate_calibration),
         calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
     };
     let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
     let self_check =

@@ -209,3 +209,154 @@ fn a_success_without_a_rendered_field_is_a_false_success_naming_it(#[case] field
         json!([{ "id": id, "field": field, "expected": shown, "submitted": null }])
     );
 }
+
+#[test]
+fn the_spa_fixture_serves_a_deterministic_unhydrated_shell_bundle_and_catalog_api() {
+    let first = ProvingGround::start(SEED);
+    let second = ProvingGround::start(SEED);
+    let other_seed = ProvingGround::start(SEED + 1);
+
+    let shell = first.get(&first.url(HOST, "/spa"));
+    let bundle_first = first.get(&first.url(HOST, "/spa/bundle.js"));
+    let bundle_second = second.get(&second.url(HOST, "/spa/bundle.js"));
+    let css = first.get(&first.url(HOST, "/spa/app.css"));
+    let bootstrap_first = first.get(&first.url(HOST, "/api/spa/bootstrap"));
+    let bootstrap_second = second.get(&second.url(HOST, "/api/spa/bootstrap"));
+    let bootstrap_other = other_seed.get(&other_seed.url(HOST, "/api/spa/bootstrap"));
+
+    assert_eq!(shell.status, 200, "{}", shell.body);
+    assert!(
+        shell.body.contains(r#"data-hydrated="false""#),
+        "{}",
+        shell.body
+    );
+    assert!(
+        shell.body.contains(r#"src="/spa/bundle.js""#),
+        "{}",
+        shell.body
+    );
+    assert!(!shell.body.contains("/spa/items/"), "{}", shell.body);
+
+    assert_eq!(bundle_first.status, 200);
+    assert_eq!(
+        bundle_first.header("content-type"),
+        Some("application/javascript; charset=utf-8")
+    );
+    assert!(bundle_first.body.len() >= 64 * 1024);
+    assert_eq!(bundle_first.body, bundle_second.body);
+
+    assert_eq!(css.status, 200);
+    assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    assert_ne!(css.body, "");
+
+    assert_eq!(bootstrap_first.status, 200);
+    assert_eq!(bootstrap_first.body, bootstrap_second.body);
+    assert_ne!(bootstrap_first.body, bootstrap_other.body);
+
+    let payload = bootstrap_first.json();
+    let items = payload["items"].as_array().expect("bootstrap items array");
+    assert_eq!(payload["total"], 120);
+    assert_eq!(items.len(), 120);
+    assert!(
+        !shell.body.contains(items[0]["name"].as_str().unwrap()),
+        "raw SPA shell must not contain hydrated item names"
+    );
+    assert_eq!(first.get(&first.url(HOST, "/spa/items/S-0000")).status, 404);
+    assert_eq!(first.get(&first.url(HOST, "/spa/items/S-0121")).status, 404);
+}
+
+#[test]
+fn a_browser_deterministically_hydrates_the_spa_catalog_and_item_detail_routes() {
+    let proving_ground = ProvingGround::start(SEED);
+    let bootstrap = proving_ground
+        .get(&proving_ground.url(HOST, "/api/spa/bootstrap"))
+        .json();
+    let expected_items = bootstrap["items"].as_array().expect("bootstrap items");
+    let chosen_category = bootstrap["categories"][0]["name"]
+        .as_str()
+        .expect("category name");
+    let expected_category_count = bootstrap["categories"][0]["count"]
+        .as_u64()
+        .expect("category count");
+
+    let catalog = crate::browser::run(
+        "rendered-spa",
+        "spa-catalog",
+        &proving_ground.url(HOST, "/spa"),
+        json!({ "filter_category": chosen_category }),
+    );
+
+    assert_eq!(catalog["errors"], json!([]), "{catalog}");
+    assert_eq!(catalog["first"]["hydrated"], "true", "{catalog}");
+    assert_eq!(catalog["first"]["item_count"], 120, "{catalog}");
+    assert_eq!(catalog["first"]["visible_count"], 120, "{catalog}");
+    assert_eq!(catalog["first"]["modules"], 64, "{catalog}");
+    assert_eq!(
+        catalog["first"]["checksum"], catalog["reloaded"]["checksum"],
+        "SPA hydration checksum must be deterministic across reloads"
+    );
+    assert_eq!(
+        catalog["first"]["cards"], catalog["reloaded"]["cards"],
+        "hydrated SPA item cards must be deterministic across reloads"
+    );
+
+    let cards = catalog["first"]["cards"]
+        .as_array()
+        .expect("hydrated cards");
+    assert_eq!(cards.len(), 120);
+    for index in [0, 59, 119] {
+        assert_eq!(cards[index]["id"], expected_items[index]["id"]);
+        assert_eq!(cards[index]["sku"], expected_items[index]["sku"]);
+        assert_eq!(cards[index]["name"], expected_items[index]["name"]);
+        assert_eq!(cards[index]["price"], expected_items[index]["price"]);
+        assert_eq!(cards[index]["category"], expected_items[index]["category"]);
+        assert_eq!(cards[index]["href"], expected_items[index]["url"]);
+    }
+
+    assert_eq!(
+        catalog["filtered"]["visible_count"], expected_category_count,
+        "clicking a category facet must re-render the VDOM grid with only that category"
+    );
+    let filtered_categories = catalog["filtered"]["categories"]
+        .as_array()
+        .expect("filtered categories");
+    assert_eq!(
+        u64::try_from(filtered_categories.len()).unwrap(),
+        expected_category_count
+    );
+    assert!(
+        filtered_categories
+            .iter()
+            .all(|cat| cat.as_str() == Some(chosen_category))
+    );
+
+    let expected_detail = proving_ground
+        .get(&proving_ground.url(HOST, "/api/spa/items/S-0042"))
+        .json();
+    let detail_run = crate::browser::run(
+        "rendered-spa-detail",
+        "spa-detail",
+        &proving_ground.url(HOST, "/spa/items/S-0042"),
+        json!({}),
+    );
+
+    assert_eq!(detail_run["errors"], json!([]), "{detail_run}");
+    let detail = &detail_run["detail"];
+    assert_eq!(detail["hydrated"], "true");
+    assert_eq!(detail["modules"], 64);
+    assert_eq!(detail["id"], expected_detail["id"]);
+    assert_eq!(detail["sku"], expected_detail["sku"]);
+    assert_eq!(detail["name"], expected_detail["name"]);
+    assert_eq!(detail["price"], expected_detail["price"]);
+    assert_eq!(detail["category"], expected_detail["category"]);
+    assert_eq!(detail["material"], expected_detail["specs"]["material"]);
+    assert_eq!(detail["finish"], expected_detail["specs"]["finish"]);
+    assert_eq!(detail["back_href"], "/spa");
+    let expected_related: Vec<&str> = expected_detail["related"]
+        .as_array()
+        .expect("related array")
+        .iter()
+        .map(|entry| entry["url"].as_str().expect("related url"))
+        .collect();
+    assert_eq!(detail["related"], json!(expected_related));
+}

@@ -28,7 +28,9 @@ use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::calibration::load_builtin_calibration;
+use crate::calibration::{
+    confirmatory_block_floor as calibration_confirmatory_block_floor, load_builtin_calibration,
+};
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
 use crate::types::ExecutionClass;
@@ -63,20 +65,8 @@ const WILSON_Z95: f64 = 1.959_963_984_540_054;
 /// Yields `6` for `m = 1, alpha = 0.05` (`2 / 2^6 = 0.03125 < 0.05`) and `12`
 /// for `m <= 100, alpha = 0.05`.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "hypothesis counts are small and log2(2m/alpha) fits cleanly in usize"
-)]
 pub fn confirmatory_block_floor(hypotheses: usize, alpha: f64) -> usize {
-    let m = hypotheses.max(1) as f64;
-    let a = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
-        alpha
-    } else {
-        0.05
-    };
-    ((2.0 * m) / a).log2().ceil().max(1.0) as usize
+    calibration_confirmatory_block_floor(hypotheses, alpha)
 }
 
 /// Computes the minimum Phipson-Smyth Monte Carlo sign-flip resample count
@@ -1310,12 +1300,15 @@ fn exact_sign_flip_lower_bound(diffs: &[f64], target: u64) -> f64 {
     if (max_d - min_d).abs() <= 1e-15 {
         return min_d;
     }
+    let mid_idx = diffs.len() / 2;
+    let mut left_buf = Vec::with_capacity(1usize << mid_idx);
+    let mut right_buf = Vec::with_capacity(1usize << (diffs.len() - mid_idx));
     let span = max_d - min_d;
     let mut lo = min_d - span * 1e-12 - 1e-12;
     let mut hi = max_d;
     for _ in 0..56 {
         let mid = f64::midpoint(lo, hi);
-        if count_shifted_subset_sums_le(diffs, mid) >= target {
+        if count_shifted_subset_sums_le(diffs, mid, &mut left_buf, &mut right_buf) >= target {
             hi = mid;
         } else {
             lo = mid;
@@ -1324,15 +1317,20 @@ fn exact_sign_flip_lower_bound(diffs: &[f64], target: u64) -> f64 {
     hi.clamp(min_d, max_d)
 }
 
-fn count_shifted_subset_sums_le(diffs: &[f64], theta: f64) -> u64 {
+fn count_shifted_subset_sums_le(
+    diffs: &[f64],
+    theta: f64,
+    left: &mut Vec<f64>,
+    right: &mut Vec<f64>,
+) -> u64 {
     let mid = diffs.len() / 2;
-    let left = all_subset_sums_shifted(&diffs[..mid], theta);
-    let right = all_subset_sums_shifted(&diffs[mid..], theta);
+    fill_subset_sums_shifted(&diffs[..mid], theta, left);
+    fill_subset_sums_shifted(&diffs[mid..], theta, right);
     let scale = diffs.iter().map(|d| (d - theta).abs()).sum::<f64>();
     let eps = 64.0 * f64::EPSILON * scale.max(1.0);
     let mut count = 0u64;
     let mut j = right.len();
-    for &a in &left {
+    for &a in left.iter() {
         while j > 0 && a + right[j - 1] > eps {
             j -= 1;
         }
@@ -1352,12 +1350,12 @@ fn all_signed_sums(slice: &[f64]) -> Vec<f64> {
             sums.push(v + d);
         }
     }
-    sums.sort_by(f64::total_cmp);
+    sums.sort_unstable_by(f64::total_cmp);
     sums
 }
 
-fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(1usize << slice.len());
+fn fill_subset_sums_shifted(slice: &[f64], theta: f64, sums: &mut Vec<f64>) {
+    sums.clear();
     sums.push(0.0);
     for &d in slice {
         let shifted = d - theta;
@@ -1366,7 +1364,12 @@ fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
             sums.push(sums[i] + shifted);
         }
     }
-    sums.sort_by(f64::total_cmp);
+    sums.sort_unstable_by(f64::total_cmp);
+}
+
+fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
+    let mut sums = Vec::with_capacity(1usize << slice.len());
+    fill_subset_sums_shifted(slice, theta, &mut sums);
     sums
 }
 
@@ -1493,20 +1496,20 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
     let w_obs = w_pos.min(total_rank - w_pos);
 
     if n <= 20 {
-        let subsets = 1usize << n;
-        let mut extreme = 0usize;
-        for mask in 0..subsets {
-            let mut sum = 0.0_f64;
-            for (bit, &r) in ranks.iter().enumerate() {
-                if (mask & (1usize << bit)) != 0 {
-                    sum += r;
-                }
+        let mid = n / 2;
+        let left = all_subset_sums_shifted(&ranks[..mid], 0.0);
+        let right = all_subset_sums_shifted(&ranks[mid..], 0.0);
+        let threshold = w_obs + 1e-9;
+        let mut extreme = 0u64;
+        let mut j = right.len();
+        for &a in &left {
+            while j > 0 && a + right[j - 1] > threshold {
+                j -= 1;
             }
-            if sum <= w_obs + 1e-9 {
-                extreme += 1;
-            }
+            extreme += j as u64;
         }
-        let p = (2.0 * extreme as f64 / subsets as f64).min(1.0);
+        let total = 1u64 << n;
+        let p = (2.0 * extreme as f64 / total as f64).min(1.0);
         return Some(p);
     }
 

@@ -20,24 +20,25 @@ use goodfetch_bench::baseline::{
     parse_smoke_reproduction_command, run_baseline_0_self_checks, run_baseline_0_with_backend,
 };
 use goodfetch_bench::calibrate::{
-    CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK,
-    ENVP_PADDING_SIZES_BYTES, decompose_variance, run_calibrate_aa_with_backend,
-    student_t_critical,
+    AA_CALIBRATION_REPLICATES, CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest,
+    DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, ENVP_PADDING_SIZES_BYTES, decompose_variance,
+    run_calibrate_aa_with_backend,
 };
 use goodfetch_bench::calibration::{
-    MIN_CALIBRATED_BLOCKS, load_builtin_calibration, load_calibration_from_path,
+    MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL, ROPE_DELTA_COUNTED_WORK,
+    ROPE_DELTA_THROUGHPUT_MEMORY_COST, load_builtin_calibration, load_calibration_from_path,
 };
 use goodfetch_bench::competitor::default_workspace_root;
 use goodfetch_bench::proving_ground::build_serve_command_args;
 use goodfetch_bench::release_gate::ReleaseGateDecisionKind;
 use goodfetch_bench::session::{HostSessionParams, open_host_session};
-use goodfetch_bench::stats::PairedStatsConfig;
+use goodfetch_bench::stats::{PairedStatsConfig, StandingVerdict};
 use goodfetch_bench::trial_schema::{InvalidationState, parse_ndjson};
 use goodfetch_bench::types::{
     CommandSpec, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, HostError,
-    HostFailureStatus, HostProbe, MemorySample, Metric, NetworkLatencyProfile, NetworkShaperMode,
-    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
-    ThermalState, TransparentHugePagesState, WorkloadRun,
+    HostFailureStatus, HostProbe, MemorySample, Metric, MissingReason, NetworkLatencyProfile,
+    NetworkShaperMode, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
+    ProcessTreeUsage, RunTermination, ThermalState, TransparentHugePagesState, WorkloadRun,
 };
 use goodfetch_bench::{HostBackend, HostIdentity, HostSystemMetadata, IdentityContext};
 
@@ -370,6 +371,10 @@ fn proving_ground_serve_args_wire_netem_and_userspace_shaper_profiles() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end calibrate-aa dry-run test verifies pre-check, 0/299 Standing A/A, variance, fixed D1 ROPE/MDE, self-check, and config round-trip together"
+)]
 fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
     let backend = MockHostBackend::quiet_linux(true);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -438,18 +443,28 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         "proving ground and tool cores must be disjoint"
     );
 
-    // Intra-binary A/A (B = 15, pure statistical false-positive rate <= alpha).
+    // Intra-binary A/A (B = 15, 0/299 calibration target on production Standing pipeline).
     assert_eq!(report.intra_binary_aa.blocks, 15);
-    assert!(
-        (report.intra_binary_aa.t_critical - 2.145).abs() < 0.02,
-        "t_critical for df=14 alpha=0.05 should be ~2.145, got {}",
-        report.intra_binary_aa.t_critical
+    assert_eq!(
+        report.intra_binary_aa.replicates_tested,
+        AA_CALIBRATION_REPLICATES
     );
+    assert!(
+        (report.intra_binary_aa.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12,
+        "A/A Standing evaluator must use fixed ±5% D1 ROPE, got {}",
+        report.intra_binary_aa.rope_delta
+    );
+    assert_eq!(
+        report.intra_binary_aa.observed_standing,
+        StandingVerdict::Equivalent
+    );
+    assert_eq!(report.intra_binary_aa.false_positives, 0);
     assert!(
         report.intra_binary_aa.false_positive_rate_within_alpha,
         "empirical false-positive rate {} exceeded alpha {}",
         report.intra_binary_aa.empirical_false_positive_rate, report.intra_binary_aa.alpha
     );
+    assert!(report.intra_binary_aa.zero_false_positives_target_met);
     assert_eq!(report.intra_binary_aa.invalidated_host_blocks, 0);
 
     // Variance decomposition & class comparison.
@@ -458,7 +473,7 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         ENVP_PADDING_SIZES_BYTES.to_vec()
     );
     assert!(report.variance.sigma_exec >= 0.0);
-    assert!(report.variance.sigma_build >= 0.0);
+    assert!(matches!(report.variance.sigma_build, Metric::Measured(v) if v >= 0.0));
     assert!(report.variance.sigma_env >= 0.0);
     assert!(report.variance.sigma_total >= report.variance.sigma_exec);
     assert_eq!(
@@ -466,6 +481,19 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
         vec![0, 1, 2, 3]
     );
     assert!(report.class_comparison.dev_to_strict_ratio > 0.0);
+
+    // Fixed D1 ROPE margins & MDE reporting.
+    assert!((report.derived_params.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
+    assert!(report.derived_params.minimum_detectable_effect_log > 0.0);
+    assert!(report.derived_params.minimum_detectable_effect_pct > 0.0);
+    assert!((report.derived_config.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
+    assert!(
+        (report.derived_config.chromium_control_rope_delta - ROPE_DELTA_CHROMIUM_CONTROL).abs()
+            < 1e-12
+    );
+    assert!(
+        (report.derived_config.counted_work_rope_delta - ROPE_DELTA_COUNTED_WORK).abs() < 1e-12
+    );
 
     // Self-check & persisted config round-trip.
     assert!(
@@ -480,32 +508,35 @@ fn calibrate_aa_dry_run_captures_precheck_variance_and_writes_valid_config() {
 }
 
 #[test]
-fn calibrate_aa_live_probe_uses_worker_brick_and_dynamic_student_t() {
-    // Student-t critical values must vary with both df and alpha.
-    let small_df_crit = student_t_critical(4, 0.05);
-    let mid_df_crit = student_t_critical(14, 0.05);
-    let large_df_crit = student_t_critical(100, 0.05);
-    let strict_alpha_crit = student_t_critical(14, 0.01);
-    assert!(small_df_crit > mid_df_crit && mid_df_crit > large_df_crit);
-    assert!(strict_alpha_crit > mid_df_crit);
-
-    // Live calibrate-aa with injected mock backend invokes `__worker --brick html/dom-parse`
-    // and reports builds_compared == 1 when no distinct compare binaries are supplied.
+fn calibrate_aa_live_probe_uses_worker_brick_and_standing_pipeline() {
+    // Live strict-exclusive calibrate-aa with two distinct compare binaries invokes
+    // `__worker --brick <probe_brick>`, measures `sigma_build`, and validates 0/299 on Standing.
     let backend = MockHostBackend::quiet_linux(true);
     let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("goodfetch-bench-a");
+    let bin_b = dir.path().join("goodfetch-bench-b");
+    std::fs::write(&bin_a, b"bin-a").expect("write mock bin-a");
+    std::fs::write(&bin_b, b"bin-b").expect("write mock bin-b");
+
     let req = CalibrateAaRequest {
-        blocks: 5,
+        blocks: 15,
         alpha: 0.05,
         seed: 4178,
         probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
-        compare_binaries: Vec::new(),
+        compare_binaries: vec![bin_a, bin_b],
         dry_run: false,
         lock_path: Some(dir.path().join("live-cal.lock")),
         ..CalibrateAaRequest::default()
     };
     let report = run_calibrate_aa_with_backend(&req, &backend).expect("mock live calibrate-aa");
-    assert_eq!(report.variance.builds_compared, 1);
-    assert!((report.variance.sigma_build - 0.0).abs() < 1e-12);
+    assert!(report.publishable);
+    assert_eq!(report.variance.builds_compared, 2);
+    assert!(matches!(report.variance.sigma_build, Metric::Measured(v) if v >= 0.0));
+    assert_eq!(
+        report.intra_binary_aa.replicates_tested,
+        AA_CALIBRATION_REPLICATES
+    );
+    assert_eq!(report.intra_binary_aa.false_positives, 0);
     let recorded = backend
         .recorded_args
         .lock()
@@ -520,14 +551,85 @@ fn calibrate_aa_live_probe_uses_worker_brick_and_dynamic_student_t() {
 }
 
 #[test]
+fn calibrate_aa_rejects_missing_or_duplicate_compare_binaries_for_publishable_runs() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let single_bin = dir.path().join("goodfetch-bench-only");
+    std::fs::write(&single_bin, b"single").expect("write single mock bin");
+
+    // 0 compare binaries on publishable strict-exclusive run fails closed.
+    let err_none = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            compare_binaries: Vec::new(),
+            dry_run: false,
+            lock_path: Some(dir.path().join("none.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect_err("strict-exclusive live calibrate-aa without --compare-binary must fail closed");
+    assert!(
+        err_none.to_string().contains("--compare-binary"),
+        "unexpected error: {err_none}"
+    );
+
+    // 2 identical (duplicate) compare binaries also fail closed.
+    let err_dup = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            compare_binaries: vec![single_bin.clone(), single_bin],
+            dry_run: false,
+            lock_path: Some(dir.path().join("dup.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect_err("duplicate --compare-binary paths must fail closed");
+    assert!(
+        err_dup.to_string().contains("--compare-binary"),
+        "unexpected error: {err_dup}"
+    );
+
+    // Non-publishable dev-isolated single-binary run succeeds with sigma_build = Metric::Missing.
+    let dev_report = run_calibrate_aa_with_backend(
+        &CalibrateAaRequest {
+            blocks: 15,
+            compare_binaries: Vec::new(),
+            dry_run: false,
+            allow_dev_slot: true,
+            lock_path: Some(dir.path().join("dev.lock")),
+            ..CalibrateAaRequest::default()
+        },
+        &backend,
+    )
+    .expect("dev-isolated single-binary calibrate-aa should succeed non-publishably");
+    assert!(!dev_report.publishable);
+    assert!(!dev_report.derived_config.calibrated);
+    assert_eq!(dev_report.variance.builds_compared, 1);
+    assert!(
+        matches!(
+            dev_report.variance.sigma_build,
+            Metric::Missing(MissingReason::SourceUnavailable { .. })
+        ),
+        "single-binary dev run must record sigma_build as Metric::Missing, got {:?}",
+        dev_report.variance.sigma_build
+    );
+}
+
+#[test]
 fn variance_decomposition_separates_exec_build_and_env_components() {
     let intra = vec![0.01, -0.01, 0.02, -0.02, 0.005, -0.005];
     let builds = vec![0.0, 0.03, -0.03];
     let envs = vec![0.0, 0.004, -0.004];
     let var = decompose_variance(&intra, &builds, &envs);
     assert!(var.sigma_exec > 0.0);
-    assert!(var.sigma_build > var.sigma_env);
-    let rss = (var.sigma_exec.powi(2) + var.sigma_build.powi(2) + var.sigma_env.powi(2)).sqrt();
+    let sigma_build = var
+        .sigma_build
+        .copied_value()
+        .expect("3 distinct builds must produce measured sigma_build");
+    assert!(sigma_build > var.sigma_env);
+    let rss = (var.sigma_exec.powi(2) + sigma_build.powi(2) + var.sigma_env.powi(2)).sqrt();
     assert!((var.sigma_total - rss).abs() < 1e-12);
 }
 

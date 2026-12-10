@@ -35,7 +35,17 @@ baseline = [
     "views",
 ]
 bricks = ["schema", "telemetry", "types", "workloads"]
-calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
+calibrate = [
+    "backend",
+    "calibration",
+    "competitor",
+    "identity",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+]
 calibration = []
 collie_actions = []
 compare = [

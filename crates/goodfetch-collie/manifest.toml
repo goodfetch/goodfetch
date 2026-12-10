@@ -452,6 +452,33 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "executable"
+member = "BuildInfo"
+entry = "none"
+reason = "Compile-time build metadata emitted by a Product crate's build script and printed by the hidden `--build-info-json` startup fast path (spec #4660)."
+words = ["build", "info"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::BuildInfo"
+member = "from_json"
+entry = "none"
+reason = "Wraps the compile-time `BuildInfo` JSON payload emitted by a Product crate's build script."
+words = ["from", "json"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::BuildInfo"
+member = "as_json"
+entry = "none"
+reason = "Returns the compile-time `BuildInfo` JSON payload written by the hidden `--build-info-json` startup fast path."
+words = ["as", "json"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
 member = "Confirmation"
 entry = "none"
 reason = "What a person confirms before an answer of `needs-you answer` is given: the question, its warning and the params its operation is called with."

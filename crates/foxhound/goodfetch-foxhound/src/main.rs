@@ -4,13 +4,17 @@
 
 use std::process::ExitCode;
 
-use goodfetch_collie::executable::{Start, main as start};
+use goodfetch_collie::executable::{BuildInfo, Start, main as start};
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::catalog::Product;
 
 // mimalloc, counted, so that `daemon.status` answers the live heap (#1734).
 #[global_allocator]
 static ALLOCATOR: Counting<mimalloc::MiMalloc> = Counting::new(mimalloc::MiMalloc);
+
+/// Compile-time `BuildInfo` JSON payload emitted by `build.rs` (spec #4660).
+const BUILD_INFO: BuildInfo =
+    BuildInfo::from_json(include_str!(concat!(env!("OUT_DIR"), "/build_info.json")));
 
 #[expect(
     clippy::disallowed_methods,
@@ -23,6 +27,7 @@ fn main() -> ExitCode {
         // A release build records its release date; any other build has
         // none, and never prints the age notice (ADR 0030).
         release_date: option_env!("GOODFETCH_RELEASE_DATE"),
+        build_info: BUILD_INFO,
         composition: goodfetch_foxhound::composition,
         commands: goodfetch_foxhound::executable::COMMANDS,
         skills: goodfetch_foxhound::executable::SKILLS,

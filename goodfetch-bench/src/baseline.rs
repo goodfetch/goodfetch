@@ -6,6 +6,7 @@
 //! private archival bundle writer, E-Divisive checkpoint emitter, and Innovation Brief renderer.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -210,6 +211,17 @@ pub struct EDivisiveHostFingerprint {
     pub ci_image_digest: String,
 }
 
+/// Closed checkpoint kind matching `xtask/src/perf/checkpoint_series.rs::CheckpointKind`.
+///
+/// Only publishable Baseline 0 runs may emit `milestone` checkpoints; dry-run
+/// and non-publishable executions fail closed instead of polluting the series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EDivisiveCheckpointKind {
+    /// Publishable Baseline 0 milestone checkpoint (`"milestone"`).
+    Milestone,
+}
+
 /// One append-only checkpoint JSONL line compatible with
 /// `xtask/src/perf/checkpoint_series.rs::Checkpoint` (`#[serde(deny_unknown_fields)]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -221,11 +233,11 @@ pub struct EDivisiveCheckpoint {
     pub commit: String,
     /// RFC 3339 UTC timestamp.
     pub recorded_at: String,
-    /// Checkpoint kind (`"milestone"` for Baseline 0).
-    pub kind: String,
+    /// Closed checkpoint kind (`"milestone"` for publishable Baseline 0 runs).
+    pub kind: EDivisiveCheckpointKind,
     /// Strictly host-local fingerprint.
     pub fingerprint: EDivisiveHostFingerprint,
-    /// Named Baseline 0 summary metrics.
+    /// Named Baseline 0 summary metrics keyed by full experimental coordinates.
     pub metrics: BTreeMap<String, f64>,
 }
 
@@ -450,6 +462,23 @@ pub fn run_baseline_0_with_backend(
         ExecutionClass::StrictExclusive
     };
 
+    // Fail closed upfront: never emit milestone checkpoints from dry-run or non-publishable runs (#4448).
+    if let Some(checkpoint_path) = req.checkpoint_out.as_deref() {
+        if req.dry_run {
+            return Err(MicroError::InvalidArgument(format!(
+                "refusing to emit milestone checkpoint to `{}` during --dry-run (dry-run fixtures must never pollute longitudinal Performance series)",
+                checkpoint_path.display()
+            )));
+        }
+        if !execution_class.publishable() {
+            return Err(MicroError::InvalidArgument(format!(
+                "refusing to emit milestone checkpoint to `{}` under non-publishable execution class `{}`",
+                checkpoint_path.display(),
+                execution_class.label()
+            )));
+        }
+    }
+
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "baseline-0",
@@ -538,14 +567,25 @@ pub fn run_baseline_0_with_backend(
         write_text_file(brief_path, &innovation_brief.markdown, "innovation-brief")?;
     }
 
+    let publishable = !req.dry_run && execution_class.publishable() && self_check.passed;
     let checkpoint = if let Some(checkpoint_path) = req.checkpoint_out.as_deref() {
-        let metrics = extract_checkpoint_metrics(&views);
+        if !publishable {
+            return Err(MicroError::InvalidArgument(format!(
+                "refusing to emit milestone checkpoint to `{}` because Baseline 0 run is not publishable (dry_run={}, execution_class={}, self_check_passed={})",
+                checkpoint_path.display(),
+                req.dry_run,
+                execution_class.label(),
+                self_check.passed
+            )));
+        }
+        let metrics = extract_checkpoint_metrics(&views)?;
         Some(emit_edivisive_checkpoint(
             checkpoint_path,
             &commit,
             &session.host_identity,
             &workspace_root,
             metrics,
+            publishable,
         )?)
     } else {
         None
@@ -557,7 +597,7 @@ pub fn run_baseline_0_with_backend(
         dry_run: req.dry_run,
         commit,
         execution_class,
-        publishable: !req.dry_run && execution_class.publishable() && self_check.passed,
+        publishable,
         calibration: calibration.clone(),
         plan,
         captured_layers,
@@ -809,12 +849,16 @@ pub fn detect_ci_image_digest(workspace_root: &Path) -> String {
     format!("goodfetch-ci:{hex}")
 }
 
-/// Appends one schema-v1 E-Divisive checkpoint JSONL line to `path` matching
-/// `xtask/src/perf/checkpoint_series.rs::Checkpoint`.
+/// Appends one schema-v1 E-Divisive `milestone` checkpoint JSONL line to `path`
+/// matching `xtask/src/perf/checkpoint_series.rs::Checkpoint`.
+///
+/// Fails closed with [`MicroError::InvalidArgument`] whenever `publishable` is
+/// `false` so non-publishable or `--dry-run` executions never write a milestone
+/// record into a longitudinal `Performance series` store (`#4448`).
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on I/O or serialization failure.
+/// Returns [`MicroError`] when `publishable` is `false`, or on I/O or serialization failure.
 #[expect(
     clippy::disallowed_methods,
     reason = "appends E-Divisive checkpoint JSONL line synchronously to host-local file"
@@ -825,12 +869,19 @@ pub fn emit_edivisive_checkpoint(
     host: &HostIdentity,
     workspace_root: &Path,
     metrics: BTreeMap<String, f64>,
+    publishable: bool,
 ) -> Result<EDivisiveCheckpoint, MicroError> {
+    if !publishable {
+        return Err(MicroError::InvalidArgument(format!(
+            "refusing to emit milestone checkpoint to `{}` for a non-publishable run",
+            path.display()
+        )));
+    }
     let checkpoint = EDivisiveCheckpoint {
         schema_version: EDIVISIVE_CHECKPOINT_SCHEMA_VERSION,
         commit: commit.to_owned(),
         recorded_at: format_utc_now(),
-        kind: "milestone".to_owned(),
+        kind: EDivisiveCheckpointKind::Milestone,
         fingerprint: detect_edivisive_fingerprint(host, workspace_root),
         metrics,
     };
@@ -1281,6 +1332,7 @@ fn synthesize_baseline_0_layer3_trials(
                     family: family.to_owned(),
                     product: product.to_owned(),
                     lifecycle: LifecycleKind::Warm,
+                    network_profile: profile,
                     window_ms: wall_ms,
                     wall_ms,
                     verified_results: 10,
@@ -1327,16 +1379,53 @@ fn synthesize_baseline_0_layer3_trials(
     records
 }
 
-fn extract_checkpoint_metrics(views: &[CellThreePlusOneViews]) -> BTreeMap<String, f64> {
+/// Extracts E-Divisive checkpoint metrics keyed by every experimental coordinate
+/// `(campaign, host_hard_hash, compile_axis, guarantee_axis, concurrency,
+/// network_profile, product, family, arm)` so RTT profiles, hosts, axes, and
+/// concurrencies never overwrite one another (`#4448`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if a view has an empty `host_hard_hash`
+/// or if two views map to the same checkpoint metric key (invariant error instead
+/// of silent overwrite).
+pub fn extract_checkpoint_metrics(
+    views: &[CellThreePlusOneViews],
+) -> Result<BTreeMap<String, f64>, MicroError> {
     let mut metrics = BTreeMap::new();
     for view in views {
+        if view.host_hard_hash.trim().is_empty() {
+            return Err(MicroError::InvalidArgument(format!(
+                "cannot extract checkpoint metric for `{}/{}/{}` with empty host_hard_hash",
+                view.campaign, view.family, view.arm
+            )));
+        }
         let key = format!(
-            "baseline0.{}.{}.{}.verified_per_sec",
-            view.product, view.family, view.arm
+            "baseline0.{}.{}.{}.{}.c{}.{}.{}.{}.{}.verified_per_sec",
+            view.campaign,
+            view.host_hard_hash,
+            view.compile_axis.label(),
+            view.guarantee_axis.label(),
+            view.concurrency,
+            view.network_profile.proving_ground_arg(),
+            view.product,
+            view.family,
+            view.arm,
         );
-        metrics.insert(key, view.view1_raw.throughput_verified_per_sec);
+        match metrics.entry(key) {
+            Entry::Occupied(existing) => {
+                return Err(MicroError::InvalidArgument(format!(
+                    "duplicate checkpoint metric key `{}` (refusing to overwrite existing value {})",
+                    existing.key(),
+                    existing.get()
+                )));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(view.view1_raw.throughput_verified_per_sec);
+            }
+        }
     }
-    metrics
+    Ok(metrics)
 }
 
 fn render_baseline_0_markdown(

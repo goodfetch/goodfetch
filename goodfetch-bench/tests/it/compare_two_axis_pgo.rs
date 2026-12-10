@@ -568,6 +568,7 @@ fn synthetic_collie_trial_with_axes(
         family: COLLIE_SCENARIO_NAME.to_owned(),
         product: product.to_owned(),
         lifecycle: LifecycleKind::Warm,
+        network_profile: goodfetch_bench::types::NetworkLatencyProfile::None,
         window_ms: wall_ms,
         wall_ms,
         verified_results: pages_right,

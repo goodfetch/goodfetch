@@ -65,6 +65,7 @@ fn make_trial(
         family: family.to_owned(),
         product: product.to_owned(),
         lifecycle: LifecycleKind::Warm,
+        network_profile: goodfetch_bench::types::NetworkLatencyProfile::None,
         window_ms,
         wall_ms,
         verified_results: verified,

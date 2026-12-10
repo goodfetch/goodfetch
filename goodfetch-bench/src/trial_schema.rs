@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::collie_actions::CollieActionSummary;
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
-use crate::types::ProcessTreeUsage;
+use crate::types::{NetworkLatencyProfile, ProcessTreeUsage};
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
 pub const LAYER3_TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.trial.v1";
@@ -224,6 +224,9 @@ pub struct Layer3TrialRecord {
     pub product: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
+    /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[serde(default)]
+    pub network_profile: NetworkLatencyProfile,
     /// True wall-clock cell window duration in milliseconds for the block/arm
     /// (fixes legacy bug B: never replaced with summed task wall durations).
     pub window_ms: f64,

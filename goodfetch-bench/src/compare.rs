@@ -782,6 +782,7 @@ pub(crate) fn build_trial_record(
         family: scenario.to_owned(),
         product: comp.manifest.name.clone(),
         lifecycle: exec.lifecycle,
+        network_profile: req.network_profile,
         window_ms: wall_ms,
         wall_ms,
         verified_results: verified,

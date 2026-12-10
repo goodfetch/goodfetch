@@ -1734,6 +1734,7 @@ mod tests {
             family: family.to_owned(),
             product: arm.to_owned(),
             lifecycle: LifecycleKind::Warm,
+            network_profile: crate::types::NetworkLatencyProfile::None,
             window_ms,
             wall_ms: window_ms,
             verified_results: verified,

@@ -714,6 +714,7 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
         family: "calibrate-aa".to_owned(),
         product: "goodfetch-bench".to_owned(),
         lifecycle: LifecycleKind::Warm,
+        network_profile: crate::types::NetworkLatencyProfile::None,
         window_ms,
         wall_ms: window_ms,
         verified_results: 100,

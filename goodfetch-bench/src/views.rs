@@ -19,7 +19,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
-use crate::types::{Metric, MissingReason};
+use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 
 /// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
 ///
@@ -183,11 +183,14 @@ pub struct ComputeDensityView {
     pub usd_per_1k_verified: CostValue,
 }
 
-/// Complete ADR 0025 3+1 view bundle for one `(campaign, family, compile, guarantee, concurrency, arm)` cell.
+/// Complete ADR 0025 3+1 view bundle for one `(campaign, host_hard_hash, family,
+/// compile, guarantee, concurrency, network_profile, arm)` cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CellThreePlusOneViews {
     /// Campaign identifier.
     pub campaign: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint (`key.host_id`).
+    pub host_hard_hash: String,
     /// ADR 0025 family / scenario name.
     pub family: String,
     /// Product identifier.
@@ -198,6 +201,9 @@ pub struct CellThreePlusOneViews {
     pub guarantee_axis: GuaranteeAxis,
     /// Active worker concurrency.
     pub concurrency: u32,
+    /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[serde(default)]
+    pub network_profile: NetworkLatencyProfile,
     /// Arm identifier.
     pub arm: String,
     /// Total active blocks observed in this cell.
@@ -303,10 +309,20 @@ pub fn merge_histograms(
     Ok(Some(QuantileSummary::from_histogram(&merged)))
 }
 
-type CellGroupKey = (String, String, CompileAxis, GuaranteeAxis, u32, String);
+type CellGroupKey = (
+    String,
+    String,
+    String,
+    CompileAxis,
+    GuaranteeAxis,
+    u32,
+    NetworkLatencyProfile,
+    String,
+);
 
-/// Builds deterministic ADR 0025 3+1 views for every active `(campaign, family,
-/// compile_axis, guarantee_axis, concurrency, arm)` cell in `records`.
+/// Builds deterministic ADR 0025 3+1 views for every active `(campaign,
+/// host_hard_hash, family, compile_axis, guarantee_axis, concurrency,
+/// network_profile, arm)` cell in `records`.
 ///
 /// Row-permutation invariant: sorting occurs before aggregation. Archived
 /// `--redo` originals are excluded from active totals while remaining in the
@@ -326,24 +342,40 @@ pub fn build_views(
     for rec in active {
         let key = (
             rec.key.campaign.clone(),
+            rec.key.host_id.clone(),
             rec.family.clone(),
             rec.key.compile_axis,
             rec.key.guarantee_axis,
             rec.key.concurrency,
+            rec.network_profile,
             rec.key.arm.clone(),
         );
         groups.entry(key).or_default().push(rec);
     }
 
     let mut views = Vec::with_capacity(groups.len());
-    for ((campaign, family, compile_axis, guarantee_axis, concurrency, arm), cell_records) in groups
-    {
-        views.push(aggregate_cell_view(
+    for (
+        (
             campaign,
+            host_hard_hash,
             family,
             compile_axis,
             guarantee_axis,
             concurrency,
+            network_profile,
+            arm,
+        ),
+        cell_records,
+    ) in groups
+    {
+        views.push(aggregate_cell_view(
+            campaign,
+            host_hard_hash,
+            family,
+            compile_axis,
+            guarantee_axis,
+            concurrency,
+            network_profile,
             arm,
             &cell_records,
             rate_card,
@@ -363,10 +395,12 @@ pub fn build_views(
 )]
 fn aggregate_cell_view(
     campaign: String,
+    host_hard_hash: String,
     family: String,
     compile_axis: CompileAxis,
     guarantee_axis: GuaranteeAxis,
     concurrency: u32,
+    network_profile: NetworkLatencyProfile,
     arm: String,
     cell_records: &[&Layer3TrialRecord],
     rate_card: &ComputeRateCard,
@@ -516,11 +550,13 @@ fn aggregate_cell_view(
 
     Ok(CellThreePlusOneViews {
         campaign,
+        host_hard_hash,
         family,
         product,
         compile_axis,
         guarantee_axis,
         concurrency,
+        network_profile,
         arm,
         blocks_total,
         blocks_completed,

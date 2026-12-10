@@ -16,10 +16,11 @@ use goodfetch_bench::baseline::{
     BASELINE_0_COLLIE_ABLATION_CONTROLS, BASELINE_0_EXTRACTION_TEMPLATES,
     BASELINE_0_FOXHOUND_ABLATION_FEATURES, BASELINE_0_LAYER3_SCENARIOS,
     BASELINE_0_REPORT_SCHEMA_VERSION, BASELINE_0_SMOKE_REPRODUCTION_COMMAND, Baseline0Request,
-    EDIVISIVE_CHECKPOINT_SCHEMA_VERSION, EDivisiveCheckpoint, baseline_0_layer1_families,
-    baseline_0_required_families, build_baseline_0_layer3_compare_request, detect_ci_image_digest,
-    extract_reproduction_command, parse_smoke_reproduction_command, run_baseline_0_self_checks,
-    run_baseline_0_with_backend,
+    EDIVISIVE_CHECKPOINT_SCHEMA_VERSION, EDivisiveCheckpoint, EDivisiveCheckpointKind,
+    baseline_0_layer1_families, baseline_0_required_families,
+    build_baseline_0_layer3_compare_request, detect_ci_image_digest, emit_edivisive_checkpoint,
+    extract_checkpoint_metrics, extract_reproduction_command, parse_smoke_reproduction_command,
+    run_baseline_0_self_checks, run_baseline_0_with_backend,
 };
 use goodfetch_bench::bricks::{all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{
@@ -31,7 +32,7 @@ use goodfetch_bench::calibration::{
     MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL, ROPE_DELTA_COUNTED_WORK,
     ROPE_DELTA_THROUGHPUT_MEMORY_COST, load_builtin_calibration, load_calibration_from_path,
 };
-use goodfetch_bench::competitor::default_workspace_root;
+use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, default_workspace_root};
 use goodfetch_bench::proving_ground::build_serve_command_args;
 use goodfetch_bench::release_gate::ReleaseGateDecisionKind;
 use goodfetch_bench::session::{HostSessionParams, open_host_session};
@@ -43,6 +44,7 @@ use goodfetch_bench::types::{
     NetworkShaperMode, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
     ProcessTreeUsage, RunTermination, ThermalState, TransparentHugePagesState, WorkloadRun,
 };
+use goodfetch_bench::views::{ComputeRateCard, build_views};
 use goodfetch_bench::{HostBackend, HostIdentity, HostSystemMetadata, IdentityContext};
 
 struct MockHostBackend {
@@ -714,7 +716,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         allow_userspace_shaper: false,
         lock_path: Some(lock_path),
         archive_dir: Some(archive_dir.clone()),
-        checkpoint_out: Some(checkpoint_path.clone()),
+        checkpoint_out: None,
         brief_out: Some(brief_path.clone()),
         json_out: Some(json_path.clone()),
         reproduction_command: "just bench baseline-0 --dry-run".to_owned(),
@@ -794,7 +796,27 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     assert!(archive.innovation_brief_md.is_file());
     assert!(archive.manifest_json.is_file());
 
-    // #4180 E-Divisive checkpoint JSONL compatibility with xtask HostFingerprint::detect.
+    // #4180 / #4448: dry-run never emits a milestone checkpoint; test the
+    // publishable checkpoint writer & xtask HostFingerprint::detect parity directly.
+    assert!(report.checkpoint.is_none());
+    let archived_trials_raw =
+        std::fs::read_to_string(&archive.trials_ndjson).expect("read archived trials.ndjson");
+    let archived_trials = parse_ndjson(&archived_trials_raw).expect("parse archived trials");
+    let archived_views =
+        build_views(&archived_trials, &ComputeRateCard::default_public()).expect("build views");
+    let extracted_metrics =
+        extract_checkpoint_metrics(&archived_views).expect("extract scoped checkpoint metrics");
+    // 2 products (foxhound, collie) x 4 RTT profiles = 8 distinct metric keys (zero overwrites).
+    assert_eq!(extracted_metrics.len(), 8);
+    let _ = emit_edivisive_checkpoint(
+        &checkpoint_path,
+        &report.commit,
+        &report.host,
+        &default_workspace_root(),
+        extracted_metrics,
+        true,
+    )
+    .expect("publishable checkpoint write");
     let ckpt_raw = std::fs::read_to_string(&checkpoint_path).expect("read checkpoint jsonl");
     let lines: Vec<&str> = ckpt_raw.lines().collect();
     assert_eq!(lines.len(), 1);
@@ -805,8 +827,8 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         EDIVISIVE_CHECKPOINT_SCHEMA_VERSION
     );
     assert_eq!(parsed_ckpt.commit, report.commit);
-    assert_eq!(parsed_ckpt.kind, "milestone");
-    assert!(!parsed_ckpt.metrics.is_empty());
+    assert_eq!(parsed_ckpt.kind, EDivisiveCheckpointKind::Milestone);
+    assert_eq!(parsed_ckpt.metrics.len(), 8);
     assert!(
         parsed_ckpt.fingerprint.rustc_version.starts_with("rustc "),
         "fingerprint rustc_version should match `rustc --version`, got `{}`",
@@ -1204,4 +1226,190 @@ fn baseline_0_layer1_families_smoke_command_and_innovation_brief_contract() {
     let resolved = resolve_target(&tokens[3]).expect("smoke brick must resolve");
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].id(), "parse-extract/dom-query-tree");
+}
+
+#[test]
+fn baseline_0_refuses_milestone_checkpoint_on_dry_run_and_non_publishable_runs() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Dry-run + --checkpoint-out must fail closed and never create a milestone checkpoint.
+    let dry_ckpt = dir.path().join("dry-run-checkpoint.jsonl");
+    let err_dry = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            allow_dev_slot: false,
+            lock_path: Some(dir.path().join("b0-dry-ckpt.lock")),
+            checkpoint_out: Some(dry_ckpt.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect_err("dry-run must refuse emitting a milestone checkpoint");
+    assert!(
+        err_dry.to_string().contains("checkpoint"),
+        "expected checkpoint refusal error, got: {err_dry}"
+    );
+    assert!(
+        !dry_ckpt.exists(),
+        "dry-run must never write a milestone checkpoint file"
+    );
+
+    // Dev-isolated (non-publishable) + --checkpoint-out must also fail closed.
+    let dev_ckpt = dir.path().join("dev-slot-checkpoint.jsonl");
+    let err_dev = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: false,
+            allow_dev_slot: true,
+            lock_path: Some(dir.path().join("b0-dev-ckpt.lock")),
+            checkpoint_out: Some(dev_ckpt.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect_err("dev-isolated must refuse emitting a milestone checkpoint");
+    assert!(
+        err_dev.to_string().contains("checkpoint"),
+        "expected checkpoint refusal error, got: {err_dev}"
+    );
+    assert!(
+        !dev_ckpt.exists(),
+        "dev-isolated must never write a milestone checkpoint file"
+    );
+
+    // Direct checkpoint writer must also fail closed when publishable == false.
+    let dry_report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0-host-sample.lock")),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("dry-run without checkpoint_out succeeds");
+    let non_pub_ckpt = dir.path().join("non-publishable.jsonl");
+    let err_non_pub = emit_edivisive_checkpoint(
+        &non_pub_ckpt,
+        &dry_report.commit,
+        &dry_report.host,
+        &default_workspace_root(),
+        std::collections::BTreeMap::new(),
+        false,
+    )
+    .expect_err("emit_edivisive_checkpoint must reject publishable=false");
+    assert!(err_non_pub.to_string().contains("non-publishable"));
+    assert!(!non_pub_ckpt.exists());
+}
+
+fn build_coordinate_variant_views(
+    base_view: &goodfetch_bench::views::CellThreePlusOneViews,
+) -> Vec<goodfetch_bench::views::CellThreePlusOneViews> {
+    let variant =
+        |throughput: f64, mutate: fn(&mut goodfetch_bench::views::CellThreePlusOneViews)| {
+            let mut view = base_view.clone();
+            mutate(&mut view);
+            view.view1_raw.throughput_verified_per_sec = throughput;
+            view
+        };
+    vec![
+        base_view.clone(),
+        variant(101.0, |v| {
+            "baseline-0-alt-campaign".clone_into(&mut v.campaign);
+        }),
+        variant(102.0, |v| {
+            "host-hash-distinct-2".clone_into(&mut v.host_hard_hash);
+        }),
+        variant(103.0, |v| {
+            v.compile_axis = if v.compile_axis == CompileAxis::Base {
+                CompileAxis::Peak
+            } else {
+                CompileAxis::Base
+            };
+        }),
+        variant(104.0, |v| {
+            v.guarantee_axis = if v.guarantee_axis == GuaranteeAxis::Matched {
+                GuaranteeAxis::Default
+            } else {
+                GuaranteeAxis::Matched
+            };
+        }),
+        variant(105.0, |v| v.concurrency += 4),
+        variant(106.0, |v| {
+            v.network_profile = if v.network_profile == NetworkLatencyProfile::Rtt0 {
+                NetworkLatencyProfile::Rtt100
+            } else {
+                NetworkLatencyProfile::Rtt0
+            };
+        }),
+        variant(107.0, |v| "alt-product".clone_into(&mut v.product)),
+        variant(108.0, |v| "alt-family".clone_into(&mut v.family)),
+        variant(109.0, |v| "alt-arm".clone_into(&mut v.arm)),
+    ]
+}
+
+#[test]
+fn checkpoint_metric_extraction_scopes_all_coordinates_and_rejects_duplicates() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive_dir = dir.path().join("archive");
+    let _report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0-views.lock")),
+            archive_dir: Some(archive_dir.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("dry-run produces template trials");
+    let trials = parse_ndjson(
+        &std::fs::read_to_string(archive_dir.join("trials.ndjson")).expect("read trials.ndjson"),
+    )
+    .expect("parse trials");
+    let base_view = build_views(&trials, &ComputeRateCard::default_public())
+        .expect("build views")
+        .into_iter()
+        .next()
+        .expect("at least one view");
+
+    let distinct_views = build_coordinate_variant_views(&base_view);
+    let extracted =
+        extract_checkpoint_metrics(&distinct_views).expect("all 10 distinct coordinate cells");
+    assert_eq!(
+        extracted.len(),
+        distinct_views.len(),
+        "every coordinate difference must produce a distinct checkpoint key without overwrite"
+    );
+    for key in extracted.keys() {
+        assert!(key.starts_with("baseline0."), "unexpected key: {key}");
+        assert!(key.ends_with(".verified_per_sec"), "unexpected key: {key}");
+    }
+    let expected_fragments = [
+        "baseline-0-alt-campaign".to_owned(),
+        "host-hash-distinct-2".to_owned(),
+        ".peak.".to_owned(),
+        ".default.".to_owned(),
+        format!(".c{}.", base_view.concurrency + 4),
+        ".rtt-100.".to_owned(),
+    ];
+    for fragment in &expected_fragments {
+        assert!(
+            extracted.keys().any(|k| k.contains(fragment)),
+            "expected coordinate fragment `{fragment}` in checkpoint keys"
+        );
+    }
+
+    // Duplicate checkpoint key must fail closed as an invariant error rather than overwriting.
+    let mut dup_view = base_view.clone();
+    dup_view.view1_raw.throughput_verified_per_sec = 999.0;
+    let err_dup = extract_checkpoint_metrics(&[base_view.clone(), dup_view])
+        .expect_err("duplicate checkpoint key must return an error");
+    assert!(err_dup.to_string().contains("duplicate checkpoint metric"));
+
+    // Empty host_hard_hash must fail closed.
+    let mut empty_host = base_view;
+    empty_host.host_hard_hash.clear();
+    let err_empty_host = extract_checkpoint_metrics(&[empty_host])
+        .expect_err("empty host_hard_hash must fail closed");
+    assert!(err_empty_host.to_string().contains("host_hard_hash"));
 }

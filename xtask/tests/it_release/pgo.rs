@@ -1379,3 +1379,53 @@ fn rustc_print(what: &str) -> String {
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
+
+#[test]
+fn validate_fails_closed_when_unified_host_lock_is_held() {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = b"{\"collie\":\"/nonexistent/collie\",\"foxhound\":\"/nonexistent/foxhound\",\"proving_ground\":\"/nonexistent/pg\"}\n";
+    workspace.write("target/pgo/plain.json", manifest);
+    workspace.write("target/pgo/guided.json", manifest);
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    std::fs::write(
+        workspace.path().join("quiet-share.lock.holder"),
+        b"pid=6262 owner=competing-pgo\n",
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "pgo",
+            "validate",
+            "--plain",
+            "target/pgo/plain.json",
+            "--guided",
+            "target/pgo/guided.json",
+            "--proving-ground",
+            "target/pgo/guided.json",
+            "--trials",
+            "1",
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+
+    assert_eq!(
+        outcome.code, 2,
+        "stdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("exclusive host lock") && outcome.stderr.contains("competing-pgo"),
+        "expected host-lock refusal with holder label, got: {}",
+        outcome.stderr
+    );
+}

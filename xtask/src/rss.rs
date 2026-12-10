@@ -77,6 +77,14 @@ pub(crate) struct MeasureArguments {
     /// soon after another.
     #[arg(long, value_enum, default_value_t)]
     page_cache: page_cache::PageCache,
+    /// Explicit non-publishable dev override: still acquires the exclusive
+    /// host lock, but warns instead of aborting if the host calm probe reports
+    /// ambient load.
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Optional explicit quiet-share host lock path override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -132,12 +140,21 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             } else {
                 arguments.scenarios
             };
+            let quiet_host = platform::QuietHostOptions {
+                allow_dev_slot: arguments.allow_dev_slot,
+                lock_path: arguments
+                    .lock_path
+                    .as_deref()
+                    .map(|path| environment.path(path)),
+            };
             measure::measure(
+                &environment.root,
                 &scenarios,
                 &environment.path(&arguments.tools),
                 &environment.path(&arguments.out),
                 arguments.runs,
                 arguments.page_cache,
+                &quiet_host,
             )?;
             Ok(ExitCode::SUCCESS)
         }

@@ -30,7 +30,10 @@ use crate::types::{
     CommandSpec, CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode,
     PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::valgrind::{ValgrindConfig, ValgrindPolicy, run_callgrind_and_dhat};
+use crate::valgrind::{
+    DHAT_WORKER_BIN_NAME, ValgrindConfig, ValgrindPolicy, resolve_dhat_worker_sibling,
+    run_callgrind_and_dhat_with_dhat_worker,
+};
 pub use crate::worker_freshness::{
     COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,
     WORKER_FRESHNESS_SCHEMA_VERSION, WorkerFreshnessStatus, WorkerRebuildPolicy, WorkerStaleReason,
@@ -67,6 +70,9 @@ pub struct MicroRunRequest {
     pub lock_path: Option<PathBuf>,
     /// Optional override for the worker executable used in `counted` mode (defaults to isolated `bench` profile build).
     pub counted_worker_bin: Option<PathBuf>,
+    /// Optional override for the dedicated `System`-allocated DHAT worker executable
+    /// (defaults to the sibling `goodfetch-bench-dhat-worker` binary, #4717).
+    pub dhat_worker_bin: Option<PathBuf>,
     /// Policy governing automatic rebuilding of the isolated `[profile.bench]`
     /// counted worker binary when missing, corrupt, or stale (`--no-worker-rebuild`).
     pub worker_rebuild_policy: WorkerRebuildPolicy,
@@ -232,6 +238,10 @@ fn execute_brick_trials(
     } else {
         (current_exe.clone(), build_profile.to_owned())
     };
+    let dhat_bin = request
+        .dhat_worker_bin
+        .clone()
+        .unwrap_or_else(|| resolve_dhat_worker_sibling(&counted_bin));
     let wall_bin = request.wall_worker_bin.clone().unwrap_or(current_exe);
     let pinned_cores = core_assignment
         .map(|a| a.tool_cores.clone())
@@ -243,6 +253,7 @@ fn execute_brick_trials(
             trials.push(run_counted_brick(
                 spec,
                 &counted_bin,
+                &dhat_bin,
                 request,
                 &counted_profile,
             )?);
@@ -433,6 +444,7 @@ fn worker_cli_args(
 fn run_counted_brick(
     spec: &BrickSpec,
     worker_bin: &Path,
+    dhat_worker_bin: &Path,
     request: &MicroRunRequest,
     build_profile: &str,
 ) -> Result<BrickTrialRecord, MicroError> {
@@ -478,9 +490,10 @@ fn run_counted_brick(
         adblock_seeded: spec.adblock_seeded,
         trace_children: false,
     };
-    let valgrind_outcome = run_callgrind_and_dhat(
+    let valgrind_outcome = run_callgrind_and_dhat_with_dhat_worker(
         &brick_id,
         worker_bin,
+        dhat_worker_bin,
         &valgrind_worker_args,
         worker.units_completed,
         &valgrind_config,
@@ -746,6 +759,8 @@ fn build_counted_worker(
             "goodfetch-bench",
             "--bin",
             "goodfetch-bench",
+            "--bin",
+            DHAT_WORKER_BIN_NAME,
             "--target-dir",
         ])
         .arg(bench_target_dir)
@@ -786,6 +801,55 @@ fn read_worker_output(brick_id: &str, path: &Path) -> Result<WorkerOutput, Micro
     })
 }
 
+/// Executes a single `<family>/<case>` brick worker invocation, stamps
+/// `worker_allocator` (`"mimalloc"` or `"system"`), and writes the serialized
+/// [`WorkerOutput`] JSON payload to `out_path` (shared by `goodfetch-bench`
+/// and `goodfetch-bench-dhat-worker`, #4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on unknown/ambiguous brick target, brick execution
+/// error, serialization error, or I/O error.
+pub fn execute_worker_to_file(
+    brick_id: &str,
+    mode: TrialMode,
+    scale_override: Option<u64>,
+    out_path: &Path,
+    worker_allocator: &str,
+) -> Result<(), MicroError> {
+    let bricks = resolve_target(brick_id)?;
+    if bricks.len() != 1 {
+        return Err(MicroError::InvalidArgument(format!(
+            "worker `--brick` must name a single `<family>/<case>`, got `{brick_id}`"
+        )));
+    }
+    let browsers_path = std::env::var_os(goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let options = crate::bricks::BrickRunOptions {
+        mode,
+        scale_override,
+        browsers_path,
+        goodfetch_home,
+    };
+    let mut output = (bricks[0].run)(&options)?;
+    output.extra.insert(
+        "worker_allocator".to_owned(),
+        serde_json::Value::String(worker_allocator.to_owned()),
+    );
+    let json = serde_json::to_string(&output).map_err(|source| MicroError::Json {
+        context: "serializing worker output".to_owned(),
+        source,
+    })?;
+    std::fs::write(out_path, json).map_err(|source| MicroError::Io {
+        context: format!("writing worker output `{}`", out_path.display()),
+        source,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +868,7 @@ mod tests {
             quiet_cores: Vec::new(),
             lock_path: None,
             counted_worker_bin: None,
+            dhat_worker_bin: None,
             worker_rebuild_policy: policy,
             wall_worker_bin: None,
             valgrind_bin: None,

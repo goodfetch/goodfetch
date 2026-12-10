@@ -31,22 +31,23 @@
 //! `--toggle-collect`, which also starts every thread with counting off, and
 //! gungraun passes its toggles after every other option, so
 //! `--collect-atstart=yes` cannot turn it back on. Counting is turned on in
-//! `__libc_start_main*` on the main thread and `start_thread` on each other
-//! thread, where `__nptl_deallocate_tsd` turns it off again. The spread fell
-//! to 0.02% across 20 runs of one build.
+//! the functions that hold all of a thread's work instead: the loader's
+//! `_dl_start` and `_dl_init`, then `__libc_start_main*` on the main thread,
+//! and `start_thread` on each other thread, where `__nptl_deallocate_tsd`
+//! turns it off again. Only the loader's entry, about 40 instructions, goes
+//! uncounted. The spread fell to 0.02% across 20 runs of one build.
 //!
-//! Per ADR 0140's note of 2026-12-09, all startup Callgrind benchmarks omit
-//! glibc ELF PIE dynamic-loader relocation (`_dl_start` / `_dl_init` /
-//! `_dl_relocate_object`): `attached_engine_answers_hello` and
-//! `engine_info_on_auto` start collecting at `__libc_start_main*`, and
-//! `version` collects inside `main` (`--toggle-collect=main`). Dynamic-loader
-//! PIE relocation cost on glibc bench binaries is covered instead by the
-//! shipped musl `DT_RELR` 10 ms hyperfine startup SLO (`just targets`) and
-//! ADR 0057 binary size budgets, keeping Callgrind `Ir` focused on Foxhound's
-//! own startup code path. Because this changes the Callgrind counting window,
-//! the gungraun group is named `startup_code` (ADR 0071) so `xtask perf`
-//! admits it fresh and does not compare it against untoggled `startup`
-//! reference figures.
+//! Per ADR 0140's note of 2026-12-09, `version` collects inside `main`
+//! (`--toggle-collect=main`) in its own `startup_code` gungraun group so
+//! glibc ELF PIE dynamic-loader relocation (`_dl_relocate_object`) is
+//! excluded from its Callgrind `Ir` and `xtask perf` admits it fresh without
+//! comparing it against `5d900125ec`'s untoggled `startup::version` figure.
+//! Dynamic-loader PIE relocation cost on glibc bench binaries is covered
+//! instead by the shipped musl `DT_RELR` 10 ms hyperfine startup SLO
+//! (`just targets`) and ADR 0057 binary size budgets. The multi-threaded
+//! engine benchmarks (`attached_engine_answers_hello`, `engine_info_on_auto`)
+//! stay in `startup` with `_dl_start` and `_dl_init` enabled so their
+//! existing Callgrind counting window and low spread are preserved.
 //! In the other, the probe forked early: the forked child's count starts
 //! from Callgrind's counts of every thread at the fork, so an early fork
 //! counts fewer instructions. No Callgrind option leaves those inherited
@@ -113,15 +114,16 @@ fn pinned_home() {
 
 /// Shared Callgrind options for engine-starting startup benchmarks.
 ///
-/// Omits `_dl_start` and `_dl_init` so glibc ELF PIE relocation
-/// (`_dl_relocate_object`) is excluded from `Ir` (ADR 0140, note of
-/// 2026-12-09), while measuring C runtime startup, `main()`, and worker
-/// threads without racy `__nptl_deallocate_tsd` teardown.
+/// Counts from `_dl_start` / `_dl_init` through `__libc_start_main*` and
+/// worker `start_thread` while leaving racy `__nptl_deallocate_tsd` teardown
+/// uncounted (#2752).
 fn engine_bench_config() -> BinaryBenchmarkConfig {
     let mut config = BinaryBenchmarkConfig::default();
     config
         .sandbox(Sandbox::new(true))
         .tool(Callgrind::with_args([
+            "--toggle-collect=_dl_start",
+            "--toggle-collect=_dl_init",
             "--toggle-collect=__libc_start_main*",
             "--toggle-collect=start_thread",
             "--toggle-collect=__nptl_deallocate_tsd",
@@ -170,8 +172,10 @@ fn version() -> gungraun::Command {
 }
 
 binary_benchmark_group!(
-    name = startup_code,
-    benchmarks = [attached_engine_answers_hello, engine_info_on_auto, version]
+    name = startup,
+    benchmarks = [attached_engine_answers_hello, engine_info_on_auto]
 );
 
-main!(binary_benchmark_groups = startup_code);
+binary_benchmark_group!(name = startup_code, benchmarks = [version]);
+
+main!(binary_benchmark_groups = [startup, startup_code]);

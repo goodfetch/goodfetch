@@ -67,8 +67,8 @@ use goodfetch_protocol::page::{
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
-    bodiless, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes, redirects,
-    short_of_declared,
+    bodiless, coded, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes,
+    redirects, short_of_declared,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
@@ -153,49 +153,110 @@ async fn read_finished_body(
     response: &PageResponse,
     limits: &Limits,
     received_decoded: u64,
+    encoded: f64,
 ) -> Result<Vec<u8>, CallError> {
     if bodiless(method, response.status) {
         return Ok(Vec::new());
     }
     match page.response_body(network_id, None).await {
         Ok(Some(bytes)) => Ok(bytes),
-        Ok(None) => {
-            if received_decoded == 0 {
-                return Ok(Vec::new());
-            }
-            let durable_cap =
-                u64::try_from(durable_body_cap(limits.max_body_size)).unwrap_or(u64::MAX);
-            if received_decoded > limits.max_body_size || received_decoded > durable_cap {
-                return Err(limits.past_the_size(&response.url).error());
-            }
-            tracing::warn!(
-                url.origin = goodfetch_engine::log::origin(&response.url),
-                status = response.status,
-                received_decoded,
-                "Network.getResponseBody returned no body after LoadingFinished"
-            );
-            Err(network_error(
-                &response.url,
-                "the browser held no body for the finished response",
-            ))
-        }
+        Ok(None) => classify_missing_finished_body(response, limits, received_decoded, encoded),
         Err(_) => Err(limits.past_the_size(&response.url).error()),
     }
+}
+
+/// Classifies `Network.getResponseBody` returning `Ok(None)` after
+/// `Network.loadingFinished` for a response that is neither bodiless nor cut.
+///
+/// Chromium 156 does not emit `Network.dataReceived` on hidden document loads
+/// (`received_decoded == 0`) and returns `-32000 No resource with given
+/// identifier found` (`Ok(None)`) both for genuinely empty bodies and for
+/// bodies evicted from the bounded durable buffer
+/// (`Network.configureDurableMessages`).
+fn classify_missing_finished_body(
+    response: &PageResponse,
+    limits: &Limits,
+    received_decoded: u64,
+    encoded: f64,
+) -> Result<Vec<u8>, CallError> {
+    let declared = declared_length(&response.headers);
+    if received_decoded == 0 && declared == Some(0) {
+        return Ok(Vec::new());
+    }
+    let durable_cap = u64::try_from(durable_body_cap(limits.max_body_size)).unwrap_or(u64::MAX);
+    let exceeded = |bytes: u64| bytes > limits.max_body_size || bytes > durable_cap;
+    if exceeded(received_decoded)
+        || declared.is_some_and(exceeded)
+        || encoded_bytes(encoded).is_some_and(exceeded)
+        || coded(&response.headers)
+    {
+        return Err(limits.past_the_size(&response.url).error());
+    }
+    if received_decoded == 0 && declared.is_none() {
+        return Ok(Vec::new());
+    }
+    tracing::warn!(
+        url.origin = goodfetch_engine::log::origin(&response.url),
+        status = response.status,
+        received_decoded,
+        encoded,
+        "Network.getResponseBody returned no body after LoadingFinished"
+    );
+    Err(network_error(
+        &response.url,
+        "the browser held no body for the finished response",
+    ))
 }
 
 /// Best-effort read of any partial decoded body Chromium buffered for a cut
 /// response (`network_id`), falling back to `received_decoded` when no body is
 /// available (#4467).
-async fn read_cut_body(page: &CdpPage, network_id: &str, received_decoded: u64) -> (Vec<u8>, u64) {
+///
+/// Raises `response_limit_exceeded` when the buffered body or declared size on
+/// a browser-aborted navigation (`aborted == true`, e.g. Chromium aborting a
+/// NUL-containing `text/plain` response whose coded body exceeds
+/// `network.max_body_size`) proves the body passed the Run's size limit rather
+/// than a network truncation.
+async fn read_cut_body(
+    page: &CdpPage,
+    network_id: &str,
+    response: &PageResponse,
+    limits: &Limits,
+    received_decoded: u64,
+    aborted: bool,
+) -> Result<(Vec<u8>, u64), CallError> {
     match page.response_body(network_id, None).await {
         Ok(Some(bytes)) => {
             let received = u64::try_from(bytes.len())
                 .unwrap_or(u64::MAX)
                 .max(received_decoded);
-            (bytes, received)
+            if received > limits.max_body_size {
+                return Err(limits.past_the_size(&response.url).error());
+            }
+            Ok((bytes, received))
         }
-        Ok(None) | Err(_) => (Vec::new(), received_decoded),
+        Ok(None) => classify_missing_cut_body(response, limits, received_decoded, aborted)
+            .map(|received| (Vec::new(), received)),
+        Err(_) => Err(limits.past_the_size(&response.url).error()),
     }
+}
+
+/// Classifies `Network.getResponseBody` returning `Ok(None)` for a cut or
+/// browser-aborted response.
+fn classify_missing_cut_body(
+    response: &PageResponse,
+    limits: &Limits,
+    received_decoded: u64,
+    aborted: bool,
+) -> Result<u64, CallError> {
+    let durable_cap = u64::try_from(durable_body_cap(limits.max_body_size)).unwrap_or(u64::MAX);
+    let exceeded = |bytes: u64| bytes > limits.max_body_size || bytes > durable_cap;
+    if exceeded(received_decoded)
+        || (aborted && declared_length(&response.headers).is_some_and(exceeded))
+    {
+        return Err(limits.past_the_size(&response.url).error());
+    }
+    Ok(received_decoded)
 }
 
 /// Whether `bytes`, the body of `response` to a request of `method`, are
@@ -477,7 +538,15 @@ impl PendingBody {
             encoded,
         );
         if is_cut {
-            let (partial, received) = read_cut_body(page, network_id, self.received_decoded).await;
+            let (partial, received) = read_cut_body(
+                page,
+                network_id,
+                &self.response,
+                &self.limits,
+                self.received_decoded,
+                false,
+            )
+            .await?;
             record_hop(
                 self.caching.as_ref(),
                 None,
@@ -497,6 +566,7 @@ impl PendingBody {
             &self.response,
             &self.limits,
             self.received_decoded,
+            encoded,
         )
         .await?;
         record_hop(
@@ -535,7 +605,15 @@ impl PendingBody {
             return Ok(Body::Whole(Vec::new()));
         }
         if cut_after_sent_on(error) {
-            let (partial, received) = read_cut_body(page, network_id, self.received_decoded).await;
+            let (partial, received) = read_cut_body(
+                page,
+                network_id,
+                &self.response,
+                &self.limits,
+                self.received_decoded,
+                *error == NetError::Aborted,
+            )
+            .await?;
             record_hop(
                 self.caching.as_ref(),
                 None,
@@ -903,8 +981,15 @@ impl<'a> Load<'a> {
             encoded,
         );
         if is_cut {
-            let (partial, received) =
-                read_cut_body(self.page, network_id, self.received_decoded).await;
+            let (partial, received) = read_cut_body(
+                self.page,
+                network_id,
+                &response,
+                &self.request.limits,
+                self.received_decoded,
+                false,
+            )
+            .await?;
             self.record_hop(response.status, raw_headers, &partial, true)
                 .await;
             return Ok(FollowOutcome::Ready(cut_count(response, received)));
@@ -916,6 +1001,7 @@ impl<'a> Load<'a> {
             &response,
             &self.request.limits,
             self.received_decoded,
+            encoded,
         )
         .await?;
         self.record_hop(response.status, raw_headers, &bytes, false)
@@ -1460,8 +1546,15 @@ impl<'a> Load<'a> {
                 })
             }
             Some(response) if cut_after_sent_on(error) => {
-                let (partial, received) =
-                    read_cut_body(self.page, network_id, self.received_decoded).await;
+                let (partial, received) = read_cut_body(
+                    self.page,
+                    network_id,
+                    &response,
+                    &self.request.limits,
+                    self.received_decoded,
+                    *error == NetError::Aborted,
+                )
+                .await?;
                 self.record_hop(response.status, raw_headers, &partial, true)
                     .await;
                 Ok(cut_count(response, received))
@@ -1696,5 +1789,144 @@ async fn record_hop(
 fn went(taken: Result<(), NotTaken>) {
     if let Err(failure) = taken {
         tracing::debug!(%failure, "a paused request went before the command reached it");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_protocol::page::PageResponse;
+    use goodfetch_protocol::response_limits::RESPONSE_LIMIT_EXCEEDED;
+
+    use super::{classify_missing_cut_body, classify_missing_finished_body};
+
+    fn response(headers: &[(&str, &str)]) -> PageResponse {
+        PageResponse {
+            url: "http://6.body-limits.test/".to_owned(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+            encoding: None,
+            request_id: "req-1".to_owned(),
+            from_service_worker: false,
+            redirect_chain: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn evicted_coded_body_with_zero_data_received_fails_with_response_limit_exceeded() {
+        let limits = Limits {
+            max_body_size: 1024 * 1024,
+            ..Limits::default()
+        };
+        // Large gzip body evicted from durable buffer on Chromium 156 (received_decoded == 0).
+        let err = classify_missing_finished_body(
+            &response(&[("content-encoding", "gzip"), ("content-length", "8388608")]),
+            &limits,
+            0,
+            8_388_800.0,
+        )
+        .expect_err("evicted large coded body must fail");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+
+        // Smaller compressed payload whose decoded body exceeded durable_cap and was evicted.
+        let err = classify_missing_finished_body(
+            &response(&[("content-encoding", "gzip")]),
+            &limits,
+            0,
+            65_536.0,
+        )
+        .expect_err("evicted chunked coded body must fail");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    #[test]
+    fn evicted_uncoded_chunked_body_past_limit_fails_with_response_limit_exceeded() {
+        let limits = Limits {
+            max_body_size: 1024 * 1024,
+            ..Limits::default()
+        };
+        let err = classify_missing_finished_body(&response(&[]), &limits, 0, 2_097_152.0)
+            .expect_err("evicted chunked uncoded body past limit must fail");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    #[test]
+    fn genuinely_empty_uncoded_responses_return_empty_body() {
+        let limits = Limits {
+            max_body_size: 64,
+            ..Limits::default()
+        };
+        // Explicit Content-Length: 0 stays empty even when wire headers exceed max_body_size.
+        assert_eq!(
+            classify_missing_finished_body(
+                &response(&[("content-length", "0")]),
+                &limits,
+                0,
+                200.0
+            )
+            .expect("Content-Length: 0 must succeed"),
+            Vec::<u8>::new()
+        );
+        // Empty chunked response within limits returns empty body.
+        let limits = Limits {
+            max_body_size: 1024 * 1024,
+            ..Limits::default()
+        };
+        assert_eq!(
+            classify_missing_finished_body(&response(&[]), &limits, 0, 128.0)
+                .expect("empty chunked 200 must succeed"),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn missing_small_uncoded_body_with_nonzero_content_length_fails_instead_of_returning_empty() {
+        let limits = Limits {
+            max_body_size: 1024 * 1024,
+            ..Limits::default()
+        };
+        let err = classify_missing_finished_body(
+            &response(&[("content-length", "512")]),
+            &limits,
+            0,
+            640.0,
+        )
+        .expect_err("missing non-empty uncoded body must not silently return empty");
+        assert_ne!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    #[test]
+    fn aborted_oversized_coded_response_with_missing_body_fails_with_response_limit_exceeded() {
+        let limits = Limits {
+            max_body_size: 1024 * 1024,
+            ..Limits::default()
+        };
+        // Non-committable NUL-containing gzip body (6.body-limits.test/) aborted by Chromium.
+        let err = classify_missing_cut_body(
+            &response(&[("content-encoding", "gzip"), ("content-length", "7971252")]),
+            &limits,
+            0,
+            true,
+        )
+        .expect_err("aborted oversized coded body must fail with response_limit_exceeded");
+        assert_eq!(err.code(), RESPONSE_LIMIT_EXCEEDED.name);
+
+        // Network truncation (not browser abort) stays a cut body.
+        assert_eq!(
+            classify_missing_cut_body(
+                &response(&[("content-encoding", "gzip"), ("content-length", "7971252")]),
+                &limits,
+                0,
+                false,
+            )
+            .expect("non-aborted truncation must stay cut"),
+            0
+        );
     }
 }

@@ -865,8 +865,12 @@ One thing the Proving ground asks a tool to do on one page family, with its star
 _Avoid_: fixture, test case
 
 **Standing**:
-What a benchmark report says of a Product's figure against a comparator on one metric, computed by paired-block statistical inference with a practical equivalence band (ROPE/TOST calibrated by A/A runs) and worst-rank completion for failed or timed-out trials: `ahead`, `behind`, `equivalent`, `inconclusive`, or `unreliable`.
+What a benchmark report says of a Product's figure against a comparator on one metric, computed by exact paired-block sign-flip permutation against a fixed product equivalence margin (`ROPE`/`TOST`) decoupled from host noise, with ordinal worst-rank completion for failed or timed-out trials (never injected into effect ratios): `ahead`, `behind`, `equivalent`, `inconclusive`, or `unreliable`.
 _Avoid_: verdict, winner
+
+**Execution class**:
+The host-isolation contract under which a timed benchmark runs: `strict-exclusive` for publishable single-tenant measurements, or `dev-isolated` for non-publishable quiet-share iteration.
+_Avoid_: bench mode, run mode, isolation mode
 
 **Result document**:
 The one JSON document a conformance suite or a Journey variant writes each time it is run, of kind `conformance` or `journey`, whose outcomes are derived from what it records and recomputed by every reader, never set by the test.
@@ -953,7 +957,7 @@ An absolute figure of time or resident memory that Goodfetch's engine is meant t
 _Avoid_: SLO, goal, budget (for a target)
 
 **Performance series**:
-The timed measurements of Goodfetch's latest code taken every night on one controlled machine, read for lasting shifts and never used to fail a single change.
+The timed and counted measurements of Goodfetch's latest code persisted on demand per machine identity (`HostIdentityHard`) and checked for lasting shifts by Apache Otava change-point detection, never used to fail a single change.
 _Avoid_: nightly benchmark, perf dashboard
 
 **Shared path**:

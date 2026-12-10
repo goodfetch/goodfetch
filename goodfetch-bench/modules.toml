@@ -93,7 +93,7 @@ open_loop = [
     "telemetry",
     "types",
 ]
-pgo = ["competitor", "types"]
+pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema", "types"]

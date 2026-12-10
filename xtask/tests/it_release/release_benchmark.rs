@@ -22,6 +22,38 @@ fn bash_in(workspace: &Workspace, script: &Path) -> std::process::Command {
 }
 
 #[cfg(unix)]
+fn real_bench_cli_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let candidates = || {
+            let sibling = Path::new(env!("CARGO_BIN_EXE_xtask"))
+                .parent()
+                .expect("xtask bin dir")
+                .join("goodfetch-bench");
+            [
+                repo_root().join("target/release/goodfetch-bench"),
+                sibling,
+                repo_root().join("target/debug/goodfetch-bench"),
+            ]
+        };
+        if let Some(existing) = candidates().into_iter().find(|path| path.is_file()) {
+            return existing;
+        }
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--quiet", "--manifest-path"])
+            .arg(repo_root().join("Cargo.toml"))
+            .args(["-p", "goodfetch-bench", "--bin", "goodfetch-bench"])
+            .status()
+            .expect("build goodfetch-bench binary for rc-benchmark integration test");
+        assert!(status.success(), "cargo build -p goodfetch-bench failed");
+        candidates()
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("goodfetch-bench binary must exist after cargo build")
+    })
+}
+
+#[cfg(unix)]
 fn benchmark_row(
     family: &str,
     product: &str,
@@ -128,6 +160,7 @@ fn rc_benchmark_writes_local_controlled_summary_digests_and_competitor_gaps_from
         .env("HOST_CLASS", "local-controlled")
         .env("HOST_LABEL", "owner-workstation")
         .env("BENCH_GATE_INPUT", &input)
+        .env("BENCH_CLI_BIN", real_bench_cli_bin())
         .env("RESULTS_ROOT", &results_root)
         .env("RAW_DIR", &raw_dir)
         .output()
@@ -185,6 +218,7 @@ fn rc_benchmark_blocks_and_renders_blocking_reasons_from_real_cli() {
         .env("CANDIDATE_VERSION", "v0.1.0-rc.3")
         .env("BENCH_MODE", "release")
         .env("BENCH_GATE_INPUT", &input)
+        .env("BENCH_CLI_BIN", real_bench_cli_bin())
         .env("RESULTS_ROOT", &results_root)
         .output()
         .expect("run rc-benchmark block against real bench CLI");
@@ -264,4 +298,169 @@ fn rc_benchmark_workflow_never_runs_on_pull_requests_uses_live_tier_junit_and_sa
     assert!(non_comment_lines.contains("local-controlled"));
     assert!(non_comment_lines.contains("junit-benchmark-live-linux-x64-1"));
     assert!(non_comment_lines.contains("steps.artifact-name.outputs.suffix"));
+}
+
+#[cfg(unix)]
+fn write_executable_stub(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create stub parent dir");
+    }
+    std::fs::write(path, body).expect("write stub script");
+    let mut perms = std::fs::metadata(path).expect("stat stub").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).expect("chmod +x stub");
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_fails_closed_when_gate_exits_zero_with_empty_stdout() {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/rc-benchmark.sh");
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    std::fs::write(&input, sample_gate_input(0, 100)).expect("write gate input");
+
+    let stub = workspace.path().join("stub-empty-exit-0.sh");
+    write_executable_stub(&stub, "#!/usr/bin/env bash\nexit 0\n");
+
+    let out = bash_in(&workspace, &script)
+        .env("CANDIDATE_VERSION", "v0.1.0-rc.empty")
+        .env("BENCH_MODE", "release")
+        .env("BENCH_GATE_INPUT", &input)
+        .env("RESULTS_ROOT", &results_root)
+        .env("BENCH_CLI_BIN", &stub)
+        .output()
+        .expect("run rc-benchmark with empty-stdout stub");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "empty gate output with exit 0 must fail closed (exit 1), got {:?}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !results_root.join("v0.1.0-rc.empty/summary.json").exists(),
+        "empty gate output must not write summary.json"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_fails_closed_when_gate_exits_zero_with_invalid_json() {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/rc-benchmark.sh");
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    std::fs::write(&input, sample_gate_input(0, 100)).expect("write gate input");
+
+    for (label, body) in [
+        (
+            "malformed",
+            "#!/usr/bin/env bash\necho 'not valid json'\nexit 0\n",
+        ),
+        (
+            "missing-decision",
+            "#!/usr/bin/env bash\necho '{}'\nexit 0\n",
+        ),
+    ] {
+        let stub = workspace.path().join(format!("stub-{label}.sh"));
+        write_executable_stub(&stub, body);
+
+        let out = bash_in(&workspace, &script)
+            .env("CANDIDATE_VERSION", format!("v0.1.0-rc.{label}"))
+            .env("BENCH_MODE", "release")
+            .env("BENCH_GATE_INPUT", &input)
+            .env("RESULTS_ROOT", &results_root)
+            .env("BENCH_CLI_BIN", &stub)
+            .output()
+            .expect("run rc-benchmark with invalid-json stub");
+
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "case `{label}` with exit 0 must fail closed (exit 1), got {:?}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_preserves_nonzero_exit_code_on_empty_stdout() {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/rc-benchmark.sh");
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    std::fs::write(&input, sample_gate_input(0, 100)).expect("write gate input");
+
+    let stub = workspace.path().join("stub-exit-75.sh");
+    write_executable_stub(&stub, "#!/usr/bin/env bash\nexit 75\n");
+
+    let out = bash_in(&workspace, &script)
+        .env("CANDIDATE_VERSION", "v0.1.0-rc.inconclusive")
+        .env("BENCH_MODE", "release")
+        .env("BENCH_GATE_INPUT", &input)
+        .env("RESULTS_ROOT", &results_root)
+        .env("BENCH_CLI_BIN", &stub)
+        .output()
+        .expect("run rc-benchmark with exit-75 stub");
+
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "non-zero exit code 75 from release-gate must be preserved:\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_refuses_debug_only_environment_without_release_binary() {
+    let workspace = Workspace::from_fixture("empty");
+    let copied_script = workspace.path().join("ci/release/rc-benchmark.sh");
+    std::fs::create_dir_all(copied_script.parent().expect("script parent"))
+        .expect("create ci/release dir");
+    std::fs::copy(
+        repo_root().join("ci/release/rc-benchmark.sh"),
+        &copied_script,
+    )
+    .expect("copy rc-benchmark.sh into isolated workspace");
+
+    let marker = workspace.path().join("debug-binary-was-executed");
+    let debug_bin = workspace.path().join("target/debug/goodfetch-bench");
+    write_executable_stub(
+        &debug_bin,
+        &format!(
+            "#!/usr/bin/env bash\ntouch '{}'\necho '{{\"decision\":\"pass\",\"blocking_reasons\":[],\"behind_competitors\":[]}}'\nexit 0\n",
+            marker.display()
+        ),
+    );
+
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    std::fs::write(&input, sample_gate_input(0, 100)).expect("write gate input");
+
+    let out = bash_in(&workspace, &copied_script)
+        .env_remove("BENCH_CLI_BIN")
+        .env("CANDIDATE_VERSION", "v0.1.0-rc.debug-only")
+        .env("BENCH_MODE", "release")
+        .env("BENCH_GATE_INPUT", &input)
+        .env("RESULTS_ROOT", &results_root)
+        .output()
+        .expect("run rc-benchmark in debug-only workspace");
+
+    assert!(
+        !out.status.success(),
+        "rc-benchmark.sh must fail closed when only a debug binary exists\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "rc-benchmark.sh must never execute target/debug/goodfetch-bench"
+    );
 }

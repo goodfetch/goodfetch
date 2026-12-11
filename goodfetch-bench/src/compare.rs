@@ -323,13 +323,20 @@ pub fn verify_shipped_binary(
     expected_head: &str,
     publishable: bool,
 ) -> Result<VerifiedShippedBinary, MicroError> {
-    let build_info = probe_shipped_binary_build_info(bin)?;
+    let canonical_bin = std::fs::canonicalize(bin).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "failed to canonicalize `{}` shipped binary `{}`: {err}",
+            axis.label(),
+            bin.display()
+        ))
+    })?;
+    let build_info = probe_shipped_binary_build_info(&canonical_bin)?;
     if publishable {
         if build_info.tree_dirty {
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses dirty `{}` shipped binary `{}` (`tree_dirty == true`)",
                 axis.label(),
-                bin.display()
+                canonical_bin.display()
             )));
         }
         let head = expected_head.trim();
@@ -337,7 +344,7 @@ pub fn verify_shipped_binary(
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses `{}` shipped binary `{}`: commit_sha `{}` != HEAD `{head}`",
                 axis.label(),
-                bin.display(),
+                canonical_bin.display(),
                 build_info.commit_sha
             )));
         }
@@ -347,7 +354,7 @@ pub fn verify_shipped_binary(
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses `{}` shipped binary `{}` built with non-release profile `{}`",
                 axis.label(),
-                bin.display(),
+                canonical_bin.display(),
                 build_info.profile
             )));
         }
@@ -356,13 +363,13 @@ pub fn verify_shipped_binary(
                 if build_info.pgo_corpus_sha256.is_some() {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `base` shipped binary `{}` with PGO enabled (`pgo_corpus_sha256` present)",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
                 if build_info.symbol_ordering {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `base` shipped binary `{}` with `symbol_ordering == true`",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
             }
@@ -374,13 +381,13 @@ pub fn verify_shipped_binary(
                 if !has_pgo {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `peak` shipped binary `{}` without `pgo_corpus_sha256`",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
                 if !build_info.allocator.eq_ignore_ascii_case("mimalloc") {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `peak` shipped binary `{}` using allocator `{}` (expected `mimalloc`)",
-                        bin.display(),
+                        canonical_bin.display(),
                         build_info.allocator
                     )));
                 }
@@ -389,7 +396,7 @@ pub fn verify_shipped_binary(
     }
     Ok(VerifiedShippedBinary {
         axis,
-        path: bin.to_path_buf(),
+        path: canonical_bin,
         build_info,
     })
 }
@@ -776,6 +783,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     if selected.is_empty() {
         return Err(MicroError::InvalidArgument(
             "no competitors matched the requested tier/filter".to_owned(),
+        ));
+    }
+    if (req.base_bin.is_some() || req.peak_bin.is_some())
+        && selected.iter().any(|comp| comp.manifest.name == "foxhound")
+        && selected.iter().any(|comp| comp.manifest.name == "collie")
+    {
+        return Err(MicroError::InvalidArgument(
+            "`--base-bin`/`--peak-bin` specify a single product binary and cannot be combined with a selection containing both `foxhound` and `collie` (run `foxhound` and `collie` separately)".to_owned(),
         ));
     }
 
@@ -3908,5 +3923,109 @@ done\n",
             .expect("cold compare succeeds");
         assert_eq!(cold_report.warmup_iterations_configured, 2);
         assert_eq!(cold_report.warmup_iterations_discarded, 0);
+    }
+
+    #[cfg(unix)]
+    fn write_stub_shipped_bin(dir: &Path, name: &str, commit_sha: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        let payload = serde_json::json!({
+            "allocator": "mimalloc",
+            "profile": "release",
+            "pgo_corpus_sha256": null,
+            "symbol_ordering": false,
+            "target_triple": "x86_64-unknown-linux-musl",
+            "commit_sha": commit_sha,
+            "tree_dirty": false,
+        });
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"{BUILD_INFO_JSON_FLAG}\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            serde_json::to_string(&payload).expect("serialize build info")
+        );
+        std::fs::write(&path, script).expect("write stub shipped bin");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_shipped_binary_canonicalizes_relative_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_bin = write_stub_shipped_bin(dir.path(), "stub-foxhound-base", "deadbeef");
+        let canonical_expected = std::fs::canonicalize(&stub_bin).expect("canonical stub");
+
+        // Construct a genuine relative path from current_dir to stub_bin without mutating process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative_bin = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative_bin.push("..");
+            }
+        }
+        for component in canonical_expected.components() {
+            if let std::path::Component::Normal(part) = component {
+                relative_bin.push(part);
+            }
+        }
+        assert!(
+            !relative_bin.is_absolute(),
+            "test input must be a relative path: {}",
+            relative_bin.display()
+        );
+
+        let verified = verify_shipped_binary(&relative_bin, CompileAxis::Base, "deadbeef", false)
+            .expect("relative shipped binary verifies");
+        assert!(
+            verified.path.is_absolute(),
+            "verified shipped binary path must be canonicalized to an absolute path, got {}",
+            verified.path.display()
+        );
+        assert_eq!(verified.path, canonical_expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_fails_closed_when_shipped_bin_targets_both_foxhound_and_collie() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "foxhound", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "collie", &["cold"], &[exe]);
+
+        let stub_bin = write_stub_shipped_bin(dir.path(), "stub-single-product", "deadbeef");
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+
+        for (label, base_bin, peak_bin) in [
+            ("--base-bin", Some(stub_bin.clone()), None),
+            ("--peak-bin", None, Some(stub_bin)),
+        ] {
+            let mut req =
+                test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+            req.competitors = vec!["foxhound".to_owned(), "collie".to_owned()];
+            req.allow_dev_slot = true;
+            req.registry_dir = Some(registry.clone());
+            req.lock_path = Some(dir.path().join("compare-multi-product.lock"));
+            req.base_bin = base_bin;
+            req.peak_bin = peak_bin;
+
+            let err = run_competitive_campaign_with_backend(&req, &backend).expect_err(&format!(
+                "{label} with both foxhound and collie selected must fail closed"
+            ));
+            assert!(
+                matches!(err, MicroError::InvalidArgument(_)),
+                "expected MicroError::InvalidArgument for {label}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("foxhound") && msg.contains("collie"),
+                "error for {label} must explain multi-product ambiguity: {msg}"
+            );
+        }
     }
 }

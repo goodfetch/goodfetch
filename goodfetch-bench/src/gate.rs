@@ -600,6 +600,16 @@ pub fn evaluate_block_start_with_topology(
 /// Evaluates a mid-block or post-block [`HostProbe`] snapshot and propagates
 /// `invalidated_host` onto `identity` if the quiet contract broke mid-block.
 ///
+/// Clears `cpu_psi_some_avg10` on a local clone of `probe` before delegating to
+/// [`evaluate_probe`]: Linux `/proc/pressure/cpu` `some avg10` is a 10-second
+/// host-wide EMA that stays elevated after the benchmark's own `tool_cores`
+/// trial finishes, whereas `cpu_idle_percent >= 90%`, `memory_psi_some_avg10`,
+/// `memory_available_percent`, `io_psi_some_avg10`, `disk_busy_percent`,
+/// `thermal_state`, `active_conflicting_processes`, and
+/// `reserved_cores_idle_percent` remain strictly enforced mid-block. Block-start
+/// evaluation (`evaluate_block_start*`) continues to enforce
+/// `cpu_psi_some_avg10 <= 2.00%` unchanged.
+///
 /// # Errors
 ///
 /// Returns `(HostIdentity, HostError::InvalidatedHost)` with the identity card
@@ -611,7 +621,9 @@ pub fn evaluate_mid_block_breach(
     thresholds: &QuietThresholds,
     identity: &HostIdentity,
 ) -> Result<(), Box<(HostIdentity, HostError)>> {
-    let breaches = evaluate_probe(probe, request, thresholds);
+    let mut mid_block_probe = probe.clone();
+    mid_block_probe.cpu_psi_some_avg10 = None;
+    let breaches = evaluate_probe(&mid_block_probe, request, thresholds);
     if breaches.is_empty() {
         return Ok(());
     }
@@ -986,45 +998,7 @@ mod tests {
 
     #[test]
     fn mid_block_breach_propagates_invalidated_host_to_every_derived_view() {
-        let identity = HostIdentity::from_parts(
-            HostSystemMetadata {
-                hardware: "Test Host".to_owned(),
-                os: "Linux".to_owned(),
-                kernel: "6.8.0".to_owned(),
-                arch: "x86_64".to_owned(),
-                cpu_model: "EPYC".to_owned(),
-                cpu_stepping: None,
-                cpu_microcode: None,
-                logical_cpus: 16,
-                physical_memory_bytes: None,
-                smt_enabled: Some(true),
-                numa_nodes: None,
-                cpu_governor: None,
-                turbo_enabled: Some(false),
-                hostname: None,
-                captured_at: None,
-                transient_notes: BTreeMap::new(),
-            },
-            linux_caps(),
-            TransparentHugePagesState::Madvise,
-            HostIdentityBuildParams {
-                allocator: "mimalloc".to_owned(),
-                build_profile: "release".to_owned(),
-                pgo: PgoDisclosure::Disabled,
-                symbol_ordering: OptimizationFlag::Disabled,
-                pinned_versions: BTreeMap::new(),
-                execution_class: ExecutionClass::StrictExclusive,
-                core_assignment: plan_disjoint_cores(
-                    16,
-                    CoreIsolationMode::LinuxCgroupCpuset,
-                    ExecutionClass::StrictExclusive,
-                    &[],
-                ),
-                page_cache_mode: PageCacheMode::Cold,
-                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
-                reproduction_command: "goodfetch-bench run".to_owned(),
-            },
-        );
+        let identity = test_strict_identity();
 
         let mut mid_breach = quiet_probe();
         mid_breach.thermal_state = ThermalState::Critical;
@@ -1184,5 +1158,123 @@ mod tests {
         assert_eq!(assigned.harness_cores, vec![14]);
         topo.verify_three_way_disjoint(&assigned)
             .expect("NUMA assignment has zero overlap");
+    }
+
+    fn test_strict_identity() -> HostIdentity {
+        HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Test Host".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.12.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "EPYC".to_owned(),
+                cpu_stepping: None,
+                cpu_microcode: None,
+                logical_cpus: 16,
+                physical_memory_bytes: None,
+                smt_enabled: Some(true),
+                numa_nodes: None,
+                cpu_governor: None,
+                turbo_enabled: Some(false),
+                hostname: None,
+                captured_at: None,
+                transient_notes: BTreeMap::new(),
+            },
+            linux_caps(),
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: BTreeMap::new(),
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: plan_disjoint_cores(
+                    16,
+                    CoreIsolationMode::LinuxCgroupCpuset,
+                    ExecutionClass::StrictExclusive,
+                    &[],
+                ),
+                page_cache_mode: PageCacheMode::Cold,
+                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                reproduction_command: "goodfetch-bench compare".to_owned(),
+            },
+        )
+    }
+
+    #[test]
+    fn mid_block_ignores_self_induced_cpu_psi_ema_while_enforcing_all_other_checks_and_block_start()
+    {
+        let thresholds = QuietThresholds::default();
+        let request = strict_request();
+        let identity = test_strict_identity();
+
+        // (a) Mid-block passes when ONLY cpu_psi_some_avg10 exceeds 2.0%.
+        let mut cpu_psi_only = quiet_probe();
+        cpu_psi_only.cpu_psi_some_avg10 = Some(2.5);
+        evaluate_mid_block_breach(&cpu_psi_only, &request, &thresholds, &identity)
+            .expect("mid-block check must ignore self-induced cpu_psi_some_avg10 EMA");
+
+        // (b) Mid-block still fails closed on every other quiet-host signal.
+        let mut low_idle = quiet_probe();
+        low_idle.cpu_idle_percent = Some(82.0);
+        assert!(
+            evaluate_mid_block_breach(&low_idle, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on cpu_idle_percent"
+        );
+
+        let mut high_disk = quiet_probe();
+        high_disk.disk_busy_percent = Some(25.0);
+        assert!(
+            evaluate_mid_block_breach(&high_disk, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on disk_busy_percent"
+        );
+
+        let mut high_mem_psi = quiet_probe();
+        high_mem_psi.memory_psi_some_avg10 = Some(2.5);
+        assert!(
+            evaluate_mid_block_breach(&high_mem_psi, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on memory_psi_some_avg10"
+        );
+
+        let mut high_io_psi = quiet_probe();
+        high_io_psi.io_psi_some_avg10 = Some(3.0);
+        assert!(
+            evaluate_mid_block_breach(&high_io_psi, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on io_psi_some_avg10"
+        );
+
+        let mut throttled = quiet_probe();
+        throttled.thermal_state = ThermalState::Serious;
+        assert!(
+            evaluate_mid_block_breach(&throttled, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on thermal_state"
+        );
+
+        let mut conflicting = quiet_probe();
+        conflicting.active_conflicting_processes = vec!["cargo".to_owned()];
+        assert!(
+            evaluate_mid_block_breach(&conflicting, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on active_conflicting_processes"
+        );
+
+        // (c) evaluate_block_start STILL strictly rejects cpu_psi_some_avg10 > 2.0%.
+        let block_start_thresholds = QuietThresholds {
+            max_wait_seconds: 0,
+            ..QuietThresholds::default()
+        };
+        let err = evaluate_block_start(
+            &linux_caps(),
+            &request,
+            &block_start_thresholds,
+            || Ok(cpu_psi_only.clone()),
+            |_| {},
+            || 0,
+        )
+        .expect_err("evaluate_block_start must still enforce cpu_psi_some_avg10 <= 2.0%");
+        assert!(
+            err.to_string().contains("CPU PSI some avg10"),
+            "block-start refusal must name CPU PSI breach: {err}"
+        );
     }
 }

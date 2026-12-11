@@ -274,6 +274,18 @@ struct UnifiedBenchReport {
         reason = "validated as present by deny_unknown_fields against CompetitiveReport"
     )]
     total_trial_records: usize,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "optional #4693 warmup field on CompetitiveReport accepted by deny_unknown_fields"
+    )]
+    warmup_iterations_configured: u32,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "optional #4693 warmup field on CompetitiveReport accepted by deny_unknown_fields"
+    )]
+    warmup_iterations_discarded: u64,
 }
 
 #[derive(Deserialize)]
@@ -665,6 +677,49 @@ mod tests {
         assert!(
             parsed_bad.into_spider_report().is_err(),
             "unsupported schema_version must fail closed"
+        );
+    }
+
+    #[test]
+    fn unified_bench_report_accepts_warmup_iteration_fields() {
+        let mut with_warmup = valid_unified_report(100, 16, &json!([]));
+        with_warmup["warmup_iterations_configured"] = json!(2);
+        with_warmup["warmup_iterations_discarded"] = json!(6);
+
+        let parsed: UnifiedBenchReport = serde_json::from_value(with_warmup)
+            .expect("CompetitiveReport JSON with #4693 warmup fields must parse");
+        let report = parsed
+            .into_spider_report()
+            .expect("report with warmup fields validates")
+            .expect("spider report present");
+        assert!(
+            (report.tools.foxhound.pages_per_second - 120.5).abs() < f64::EPSILON,
+            "expected foxhound throughput 120.5, got {}",
+            report.tools.foxhound.pages_per_second
+        );
+        assert!(
+            (report.tools.spider.pages_per_second - 95.0).abs() < f64::EPSILON,
+            "expected spider throughput 95.0, got {}",
+            report.tools.spider.pages_per_second
+        );
+
+        // Wrong field types for warmup fields must still fail closed.
+        let mut bad_warmup = valid_unified_report(100, 16, &json!([]));
+        bad_warmup["warmup_iterations_configured"] = json!("two");
+        assert!(
+            serde_json::from_value::<UnifiedBenchReport>(bad_warmup).is_err(),
+            "non-numeric warmup_iterations_configured must be rejected"
+        );
+
+        // Omitting optional warmup fields remains accepted via serde(default).
+        let without_warmup = valid_unified_report(100, 16, &json!([]));
+        let parsed_default: UnifiedBenchReport = serde_json::from_value(without_warmup)
+            .expect("legacy report without warmup fields still parses");
+        assert!(
+            parsed_default
+                .into_spider_report()
+                .expect("default report validates")
+                .is_some()
         );
     }
 }

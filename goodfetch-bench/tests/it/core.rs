@@ -45,7 +45,7 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(artifact.mode, MeasurementMode::Wall);
     assert_eq!(artifact.execution_class, ExecutionClass::DevIsolated);
     assert!(!artifact.publishable);
-    assert_eq!(artifact.host_identity.hard.allocator, "system");
+    assert_eq!(artifact.host_identity.hard.allocator, "mimalloc");
     assert!(artifact.host_identity.host_hard_hash.starts_with("sha256:"));
     assert_eq!(artifact.workload.namespace, DEV_WORKLOAD_NAMESPACE);
     assert_eq!(artifact.trials.len(), 1);
@@ -500,5 +500,164 @@ fn micro_cli_accepts_no_worker_rebuild_flag_and_public_freshness_api_rejects_sta
     assert!(
         err.to_string().contains("--no-worker-rebuild"),
         "expected fail-closed diagnostic mentioning --no-worker-rebuild, got: {err}"
+    );
+}
+
+#[test]
+fn wall_worker_uses_mimalloc_and_dedicated_dhat_worker_uses_system_allocator() {
+    use goodfetch_bench::schema::WorkerOutput;
+    use goodfetch_bench::valgrind::resolve_dhat_worker_sibling;
+
+    let dir = TempDir::new().expect("temp dir");
+
+    // 1. Main `goodfetch-bench` wall-time worker allocates through shipped `MiMalloc`.
+    let mimalloc_out = dir.path().join("wall-worker.json");
+    let mimalloc_status = run_cli(&[
+        "__worker",
+        "--brick",
+        "synthetic/cpu-bound",
+        "--mode",
+        "wall",
+        "--scale",
+        "1000",
+        "--out",
+        mimalloc_out.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        mimalloc_status.status.success(),
+        "goodfetch-bench __worker failed: {}",
+        String::from_utf8_lossy(&mimalloc_status.stderr)
+    );
+    let mimalloc_payload: WorkerOutput =
+        serde_json::from_str(&std::fs::read_to_string(&mimalloc_out).expect("read wall output"))
+            .expect("parse wall worker output");
+    assert_eq!(
+        mimalloc_payload
+            .extra
+            .get("worker_allocator")
+            .and_then(serde_json::Value::as_str),
+        Some("mimalloc")
+    );
+
+    // 2. Dedicated `goodfetch-bench-dhat-worker` allocates through `std::alloc::System`.
+    let dhat_bin = Path::new(env!("CARGO_BIN_EXE_goodfetch-bench-dhat-worker"));
+    let dhat_out = dir.path().join("dhat-worker.json");
+    let dhat_status = std::process::Command::new(dhat_bin)
+        .args([
+            "__worker",
+            "--brick",
+            "synthetic/cpu-bound",
+            "--mode",
+            "counted",
+            "--scale",
+            "1000",
+            "--out",
+            dhat_out.to_str().expect("utf-8"),
+        ])
+        .output()
+        .expect("run goodfetch-bench-dhat-worker");
+    assert!(
+        dhat_status.status.success(),
+        "goodfetch-bench-dhat-worker failed: {}",
+        String::from_utf8_lossy(&dhat_status.stderr)
+    );
+    let dhat_payload: WorkerOutput =
+        serde_json::from_str(&std::fs::read_to_string(&dhat_out).expect("read dhat output"))
+            .expect("parse dhat worker output");
+    assert_eq!(
+        dhat_payload
+            .extra
+            .get("worker_allocator")
+            .and_then(serde_json::Value::as_str),
+        Some("system")
+    );
+
+    // 3. Sibling discovery locates `goodfetch-bench-dhat-worker` next to `goodfetch-bench`.
+    let bench_bin = Path::new(env!("CARGO_BIN_EXE_goodfetch-bench"));
+    assert_eq!(
+        resolve_dhat_worker_sibling(bench_bin),
+        Some(dhat_bin.to_path_buf())
+    );
+
+    #[cfg(target_os = "linux")]
+    assert_valgrind_routes_callgrind_and_dhat_to_distinct_workers(dir.path(), bench_bin, dhat_bin);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_valgrind_routes_callgrind_and_dhat_to_distinct_workers(
+    dir: &Path,
+    bench_bin: &Path,
+    dhat_bin: &Path,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_bench::valgrind::{
+        ValgrindConfig, ValgrindPolicy, run_callgrind_and_dhat_with_dhat_worker,
+    };
+
+    let log_file = dir.join("valgrind-invocations.log");
+    let stub_valgrind = dir.join("stub-valgrind.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'valgrind-3.23.0'; exit 0; fi\n\
+echo \"$*\" >> '{}'\n\
+for arg in \"$@\"; do\n\
+  case \"$arg\" in\n\
+    --callgrind-out-file=*) printf 'events: Ir\\nsummary: 123456\\n' > \"${{arg#*=}}\" ;;\n\
+    --dhat-out-file=*) printf '{{\"dhatFileVersion\":2,\"mode\":\"heap\",\"pps\":[{{\"tb\":4096,\"tbk\":4,\"mb\":2048,\"gb\":1024}}]}}\\n' > \"${{arg#*=}}\" ;;\n\
+  esac\n\
+done\n\
+exit 0\n",
+        log_file.display()
+    );
+    std::fs::write(&stub_valgrind, script).expect("write stub valgrind");
+    std::fs::set_permissions(&stub_valgrind, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub valgrind");
+
+    let cfg = ValgrindConfig {
+        policy: ValgrindPolicy::Require,
+        valgrind_bin: Some(stub_valgrind),
+        container_image: None,
+        build_profile: "bench".to_owned(),
+        adblock_seeded: false,
+        trace_children: false,
+    };
+    let outcome = run_callgrind_and_dhat_with_dhat_worker(
+        "synthetic/cpu-bound",
+        bench_bin,
+        dhat_bin,
+        &[
+            "__worker".to_owned(),
+            "--brick".to_owned(),
+            "synthetic/cpu-bound".to_owned(),
+            "--mode".to_owned(),
+            "counted".to_owned(),
+        ],
+        1,
+        &cfg,
+    )
+    .expect("stub valgrind run succeeds");
+    assert_eq!(outcome.callgrind.expect("callgrind").ir, 123_456);
+    assert_eq!(outcome.dhat.expect("dhat").total_bytes, 4_096);
+
+    let log = std::fs::read_to_string(&log_file).expect("read valgrind invocation log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected 1 callgrind + 1 dhat invocation: {lines:?}"
+    );
+    assert!(lines[0].contains("--tool=callgrind"));
+    assert!(
+        lines[0].contains(bench_bin.to_str().expect("utf-8"))
+            && !lines[0].contains("goodfetch-bench-dhat-worker"),
+        "Callgrind must invoke main MiMalloc worker, got: {}",
+        lines[0]
+    );
+    assert!(lines[1].contains("--tool=dhat"));
+    assert!(
+        lines[1].contains("goodfetch-bench-dhat-worker"),
+        "DHAT must invoke dedicated System worker, got: {}",
+        lines[1]
     );
 }

@@ -23,7 +23,7 @@ use goodfetch_bench::ablation::{
     AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
 };
 use goodfetch_bench::baseline::{Baseline0Request, run_baseline_0};
-use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::bricks::all_bricks;
 use goodfetch_bench::calibrate::{
     CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, DEFAULT_DEV_QUIET_CORES,
     run_calibrate_aa,
@@ -43,7 +43,9 @@ use goodfetch_bench::first_party::{
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
-use goodfetch_bench::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro};
+use goodfetch_bench::runner::{
+    MicroRunRequest, WorkerRebuildPolicy, execute_worker_to_file, run_micro,
+};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::trial_schema::RedoInvalidationReason;
 use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
@@ -52,11 +54,15 @@ use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 
-/// Wraps the OS system allocator so `goodfetch_engine::heap::live()` measures
-/// exact live heap bytes in `memory/engine-heap` and `memory/daemon-soak`
-/// while preserving standard `malloc`/`free` calls for Valgrind DHAT.
+/// Uses Goodfetch's shipped `MiMalloc` allocator wrapped in `Counting` so
+/// wall-time benchmark workers allocate through the production allocator while
+/// preserving exact `goodfetch_engine::heap::live()` tracking. Valgrind DHAT
+/// heap runs invoke the dedicated `System`-allocated `goodfetch-bench-dhat-worker`
+/// binary (#4717).
 #[global_allocator]
-static ALLOCATOR: Counting<std::alloc::System> = Counting::new(std::alloc::System);
+static ALLOCATOR: Counting<mimalloc::MiMalloc> = Counting::new(mimalloc::MiMalloc);
+
+const WORKER_ALLOCATOR: &str = "mimalloc";
 
 #[derive(Parser)]
 #[command(
@@ -191,6 +197,9 @@ struct MicroArgs {
     /// Override worker executable path for `counted` mode.
     #[arg(long, hide = true)]
     counted_worker_bin: Option<PathBuf>,
+    /// Override dedicated `System`-allocated worker executable path for Valgrind DHAT runs.
+    #[arg(long, hide = true)]
+    dhat_worker_bin: Option<PathBuf>,
     /// Fail closed instead of automatically rebuilding a missing or stale
     /// isolated `[profile.bench]` counted worker binary.
     #[arg(long)]
@@ -471,7 +480,7 @@ struct CompareArgs {
     /// Optional explicit competitor slugs (repeatable).
     #[arg(long = "competitor")]
     competitors: Vec<String>,
-    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction).
+    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction, browser).
     #[arg(long = "scenario")]
     scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).
@@ -492,6 +501,9 @@ struct CompareArgs {
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     #[arg(long)]
     allow_dev_slot: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
     /// Allow invalidated artifact emission on dev host noise.
     #[arg(long)]
     allow_invalidated_artifact: bool,
@@ -518,6 +530,12 @@ struct CompareArgs {
     /// Interception and Egress relay rows in the Collie price table (`#2440`).
     #[arg(long)]
     collie_ablation: Option<PathBuf>,
+    /// Explicit shipped `Base` executable verified via `--build-info-json` (#4717).
+    #[arg(long)]
+    base_bin: Option<PathBuf>,
+    /// Explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
+    #[arg(long)]
+    peak_bin: Option<PathBuf>,
     /// Optional competitor registry directory override.
     #[arg(long)]
     registry: Option<PathBuf>,
@@ -807,6 +825,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         lifecycle,
         include_base_default: args.include_base_default,
         allow_dev_slot: args.allow_dev_slot,
+        quiet_cores: args.quiet_cores,
         allow_invalidated_artifact: args.allow_invalidated_artifact,
         network_profile: args.network_profile,
         netem: args.netem,
@@ -815,6 +834,8 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         redo_ledger: args.redo,
         redo_reason: args.redo_reason,
         collie_ablation: args.collie_ablation,
+        base_bin: args.base_bin,
+        peak_bin: args.peak_bin,
         registry_dir: args.registry,
         workspace_root: None,
         proving_ground_bin: args.proving_ground_bin,
@@ -1230,6 +1251,7 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,
         counted_worker_bin: args.counted_worker_bin,
+        dhat_worker_bin: args.dhat_worker_bin,
         worker_rebuild_policy,
         wall_worker_bin: args.wall_worker_bin,
         valgrind_bin: args.valgrind_bin,
@@ -1271,56 +1293,25 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
 }
 
 fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
-    let bricks = match resolve_target(&args.brick) {
-        Ok(list) if list.len() == 1 => list,
-        Ok(_) => {
-            eprintln!(
-                "error: worker `--brick` must name a single `<family>/<case>`, got `{}`",
-                args.brick
-            );
-            return ExitCode::from(2);
-        }
+    match execute_worker_to_file(
+        &args.brick,
+        args.mode.into(),
+        args.scale,
+        &args.out,
+        WORKER_ALLOCATOR,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    let options = BrickRunOptions {
-        mode: args.mode.into(),
-        scale_override: args.scale,
-        browsers_path,
-        goodfetch_home,
-    };
-    let output = match (bricks[0].run)(&options) {
-        Ok(out) => out,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match serde_json::to_string(&output) {
-        Ok(json) => {
-            if let Err(err) = std::fs::write(&args.out, json) {
-                eprintln!(
-                    "error: writing worker output `{}`: {err}",
-                    args.out.display()
-                );
-                return ExitCode::FAILURE;
+            if matches!(
+                err,
+                goodfetch_bench::schema::MicroError::InvalidArgument(_)
+                    | goodfetch_bench::schema::MicroError::UnknownTarget { .. }
+            ) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
             }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: serializing worker output: {err}");
-            ExitCode::FAILURE
         }
     }
 }
@@ -1399,5 +1390,23 @@ mod tests {
             panic!("expected Compare subcommand");
         };
         assert_eq!(custom_args.json, PathBuf::from("custom/report.json"));
+    }
+
+    #[test]
+    fn compare_cli_parses_explicit_base_bin_and_peak_bin() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "compare",
+            "--base-bin",
+            "/tmp/goodfetch-base",
+            "--peak-bin",
+            "/tmp/goodfetch-peak",
+        ])
+        .expect("compare --base-bin/--peak-bin must parse");
+        let Command::Compare(args) = cli.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(args.base_bin, Some(PathBuf::from("/tmp/goodfetch-base")));
+        assert_eq!(args.peak_bin, Some(PathBuf::from("/tmp/goodfetch-peak")));
     }
 }

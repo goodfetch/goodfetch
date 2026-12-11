@@ -64,7 +64,7 @@ guarantees = ["no-browser-on-http"]
 
 [scenarios.auto]
 supported = true
-guarantees = ["no-browser-on-http"]
+guarantees = []
 
 [scenarios.extraction]
 supported = true

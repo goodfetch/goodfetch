@@ -449,6 +449,54 @@ enum BrowserCommand {
     },
 }
 
+/// The hidden early-exit flag that prints the executable's compile-time
+/// [`BuildInfo`] JSON payload before command-line construction (spec #4660).
+const BUILD_INFO_FLAG: &str = "--build-info-json";
+
+/// Compile-time metadata describing how a Product executable was built
+/// (spec #4660, ticket #4716), emitted by the executable's build script and
+/// printed verbatim by the hidden `--build-info-json` startup fast path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildInfo {
+    /// Single-line JSON object containing `allocator`, `profile`,
+    /// `pgo_corpus_sha256`, `symbol_ordering`, `target_triple`, `commit_sha`,
+    /// and `tree_dirty`.
+    json: &'static str,
+}
+
+impl BuildInfo {
+    /// Wraps a compile-time `BuildInfo` JSON payload emitted by a Product
+    /// crate's build script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use goodfetch_collie::executable::BuildInfo;
+    ///
+    /// let info = BuildInfo::from_json(r#"{"allocator":"mimalloc"}"#);
+    /// assert_eq!(info.as_json(), r#"{"allocator":"mimalloc"}"#);
+    /// ```
+    #[must_use]
+    pub const fn from_json(json: &'static str) -> Self {
+        Self { json }
+    }
+
+    /// Returns the compile-time `BuildInfo` JSON payload.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use goodfetch_collie::executable::BuildInfo;
+    ///
+    /// let info = BuildInfo::from_json(r#"{"profile":"release"}"#);
+    /// assert_eq!(info.as_json(), r#"{"profile":"release"}"#);
+    /// ```
+    #[must_use]
+    pub const fn as_json(self) -> &'static str {
+        self.json
+    }
+}
+
 /// What a Product's `main` passes to [`main`].
 pub struct Start {
     /// The Product the executable is.
@@ -459,6 +507,9 @@ pub struct Start {
     /// `GOODFETCH_RELEASE_DATE`; none for any other build, which then never
     /// prints the age notice (ADR 0030).
     pub release_date: Option<&'static str>,
+    /// Compile-time build metadata printed by the hidden `--build-info-json`
+    /// early-exit fast path (spec #4660).
+    pub build_info: BuildInfo,
     /// Builds its composition, which [`main`] calls only once a command
     /// starts the engine, so `--version` and the help never build it.
     pub composition: fn() -> Composition,
@@ -492,7 +543,7 @@ pub struct Start {
 ///
 /// ```no_run
 /// use goodfetch_collie::executable::{
-///     DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main,
+///     BuildInfo, DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main,
 /// };
 /// use goodfetch_protocol::catalog::Product;
 ///
@@ -500,6 +551,9 @@ pub struct Start {
 ///     product: Product::Collie,
 ///     version: env!("CARGO_PKG_VERSION"),
 ///     release_date: None,
+///     build_info: BuildInfo::from_json(
+///         r#"{"allocator":"mimalloc","profile":"release","pgo_corpus_sha256":null,"symbol_ordering":false,"target_triple":"x86_64-unknown-linux-musl","commit_sha":"0000000000000000000000000000000000000000","tree_dirty":false}"#,
+///     ),
 ///     composition: goodfetch_collie::composition,
 ///     commands: OwnCommands::COLLIE,
 ///     skills: Skills::COLLIE,
@@ -515,7 +569,7 @@ pub struct Start {
 ///
 /// If Tokio cannot build its runtime.
 pub fn main(start: &Start) -> ExitCode {
-    if let Some(exit) = plugin_shim(start) {
+    if let Some(exit) = early_exit(start) {
         return exit;
     }
     allocator::purge_at_once();
@@ -693,6 +747,13 @@ fn attach_daemon_and_age_notice(
     engine
 }
 
+/// Early-exit fast paths (`plugin-shim` and `--build-info-json`) that run
+/// before allocator tuning, command-line construction, settings validation, or
+/// engine set-up.
+fn early_exit(start: &Start) -> Option<ExitCode> {
+    plugin_shim(start).or_else(|| build_info(start))
+}
+
 /// The hidden `plugin-shim` mode, a Plugin's launcher (ADR 0033), which
 /// runs before anything else: it reads one variable, confines its one
 /// thread and becomes the Plugin, or ends with a status the engine reads.
@@ -709,6 +770,23 @@ fn plugin_shim(start: &Start) -> Option<ExitCode> {
     Some(ExitCode::from(
         launch::shim(request.map(OsString::as_os_str)).status(),
     ))
+}
+
+/// The hidden `--build-info-json` early-exit fast path (spec #4660, ticket
+/// #4716): writes the compile-time [`BuildInfo`] JSON payload through the CLI
+/// output writer and exits `0` before command-line construction, settings
+/// validation, or engine initialization. None for any other invocation.
+fn build_info(start: &Start) -> Option<ExitCode> {
+    if !is_build_info_request(&start.arguments) {
+        return None;
+    }
+    output::line(start.build_info.as_json().trim_end());
+    Some(ExitCode::SUCCESS)
+}
+
+/// Whether `arguments` is an exact single-flag `--build-info-json` request.
+fn is_build_info_request(arguments: &[OsString]) -> bool {
+    matches!(arguments, [_, flag] if flag == BUILD_INFO_FLAG)
 }
 
 /// The machine's settings, the Operator policy and user configuration of

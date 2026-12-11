@@ -7,6 +7,9 @@
 
 pub mod parse;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
 pub use parse::{
     CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
     compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
@@ -14,6 +17,133 @@ pub use parse::{
     parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
     parse_psi_some_avg10, parse_smaps_rollup,
 };
+
+/// Parses `inactive_file <bytes>` from Linux `cgroup v2` `memory.stat`.
+#[must_use]
+pub fn parse_cgroup_memory_stat_inactive_file(raw: &str) -> Option<u64> {
+    raw.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        (key == "inactive_file")
+            .then(|| val.parse::<u64>().ok())
+            .flatten()
+    })
+}
+
+/// Computes `cgroup v2` working set bytes (`memory.current - inactive_file`).
+#[must_use]
+pub const fn compute_cgroup_working_set_bytes(
+    memory_current: u64,
+    inactive_file: Option<u64>,
+) -> u64 {
+    match inactive_file {
+        Some(inactive) => memory_current.saturating_sub(inactive),
+        None => memory_current,
+    }
+}
+
+/// Parses whitespace-separated child PIDs from `/proc/<pid>/task/<tid>/children`.
+#[must_use]
+pub fn parse_proc_children_line(raw: &str) -> Vec<u32> {
+    raw.split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect()
+}
+
+/// Parses PPID from a `/proc/<pid>/stat` line, safely skipping parenthesized `comm`.
+#[must_use]
+pub fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Walks recursive child processes starting at `root_pid` inside `proc_root`
+/// (typically `/proc`), preferring `/proc/<pid>/task/*/children` and falling
+/// back to PPID links from `/proc/*/stat` when the kernel omits `task/*/children`.
+/// Never filters by `pgid`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous /proc filesystem tree traversal for process-tree metrology (STYLE.md)"
+)]
+#[must_use]
+pub fn collect_proc_children_in_root(proc_root: &Path, root_pid: u32) -> Vec<u32> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_pid];
+    let mut out = Vec::new();
+    let mut saw_task_children_file = false;
+
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        let task_dir = proc_root.join(pid.to_string()).join("task");
+        if let Ok(entries) = std::fs::read_dir(task_dir) {
+            for entry in entries.flatten() {
+                let children_path = entry.path().join("children");
+                if let Ok(raw) = std::fs::read_to_string(children_path) {
+                    saw_task_children_file = true;
+                    stack.extend(parse_proc_children_line(&raw));
+                }
+            }
+        }
+    }
+
+    if saw_task_children_file {
+        return out;
+    }
+
+    // Kernel built without CONFIG_CHECKPOINT_RESTORE omits `/proc/<pid>/task/*/children`:
+    // traverse recursive parent->child PPID links across `/proc/*/stat` (still never pgid-filtered).
+    let mut children_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            if let Ok(stat) = std::fs::read_to_string(stat_path)
+                && let Some(ppid) = parse_ppid_from_stat(&stat)
+            {
+                children_map.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+
+    let mut fallback_visited = BTreeSet::new();
+    let mut fallback_stack = vec![root_pid];
+    let mut fallback_out = Vec::new();
+    while let Some(pid) = fallback_stack.pop() {
+        if fallback_visited.insert(pid) {
+            fallback_out.push(pid);
+            if let Some(kids) = children_map.get(&pid) {
+                fallback_stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    fallback_out
+}
+
+/// Aggregated `/proc/<pid>/smaps_rollup` reading across a live process tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxSmapsAggregate {
+    /// Sum of proportional set size (`Pss`) across all readable PIDs in bytes.
+    pub total_pss_bytes: u64,
+    /// Sum of unique set size (`Private_Clean + Private_Dirty`) across all readable PIDs in bytes.
+    pub total_uss_bytes: u64,
+    /// Sum of anonymous RSS (`Anonymous`) across all readable PIDs in bytes.
+    pub total_anon_bytes: u64,
+    /// Whether at least one process produced a readable `Pss` value.
+    pub saw_any: bool,
+    /// Count of PIDs that returned `PermissionDenied` on `smaps_rollup`.
+    pub denied_count: usize,
+}
 
 #[cfg(target_os = "linux")]
 #[expect(
@@ -36,6 +166,10 @@ mod native {
         parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo,
         parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
         parse_psi_some_avg10, parse_smaps_rollup,
+    };
+    use crate::platform::linux::{
+        LinuxSmapsAggregate, collect_proc_children_in_root, compute_cgroup_working_set_bytes,
+        parse_cgroup_memory_stat_inactive_file,
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
@@ -936,7 +1070,118 @@ mod native {
         })
     }
 
-    fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
+    pub(crate) fn read_cgroup_cpu_stat(cg: &Path) -> Option<CgroupCpuStat> {
+        std::fs::read_to_string(cg.join("cpu.stat"))
+            .ok()
+            .map(|raw| parse_cpu_stat(&raw))
+    }
+
+    pub(crate) fn read_cgroup_working_set_bytes(cg: &Path) -> Option<u64> {
+        let current = std::fs::read_to_string(cg.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let inactive_file = std::fs::read_to_string(cg.join("memory.stat"))
+            .ok()
+            .and_then(|raw| parse_cgroup_memory_stat_inactive_file(&raw));
+        Some(compute_cgroup_working_set_bytes(current, inactive_file))
+    }
+
+    pub(crate) fn read_cgroup_memory_peak_bytes(cg: &Path) -> Option<u64> {
+        std::fs::read_to_string(cg.join("memory.peak"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    pub(crate) fn kill_cgroup_unit(cg: &Path) {
+        let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+        for pid in read_cgroup_pids(cg) {
+            send_sigkill(pid);
+        }
+    }
+
+    pub(crate) fn sample_pids_smaps(pids: &[u32]) -> LinuxSmapsAggregate {
+        let mut agg = LinuxSmapsAggregate::default();
+        for &pid in pids {
+            match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+                Ok(raw) => {
+                    let sample = parse_smaps_rollup(&raw);
+                    if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                        agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
+                        agg.saw_any = true;
+                    }
+                    if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                        agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
+                    }
+                    if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                        agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
+                    }
+                }
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        agg.denied_count += 1;
+                    }
+                }
+            }
+        }
+        agg
+    }
+
+    pub(crate) fn sample_pids_cpu_ticks(pids: &[u32]) -> BTreeMap<u32, ProcPidCpuTicks> {
+        let mut out = BTreeMap::new();
+        for &pid in pids {
+            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+            {
+                out.insert(pid, ticks);
+            }
+        }
+        out
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "converting /proc/<pid>/stat tick deltas to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "clock tick deltas convert cleanly to CPU seconds as f64"
+    )]
+    pub(crate) fn proc_ticks_delta_to_cpu_usage(
+        before: &BTreeMap<u32, ProcPidCpuTicks>,
+        after: &BTreeMap<u32, ProcPidCpuTicks>,
+        root_pid: u32,
+    ) -> CpuUsage {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks_per_sec = if hz > 0 { hz as f64 } else { 100.0 };
+        let mut sum_user = 0u64;
+        let mut sum_sys = 0u64;
+        for (&pid, &aft) in after {
+            let bef = before.get(&pid).copied().unwrap_or_default();
+            sum_user = sum_user.saturating_add(aft.utime.saturating_sub(bef.utime));
+            sum_sys = sum_sys.saturating_add(aft.stime.saturating_sub(bef.stime));
+        }
+        let bef_root = before.get(&root_pid).copied().unwrap_or_default();
+        let aft_root = after.get(&root_pid).copied().unwrap_or_default();
+        let root_user = aft_root
+            .utime
+            .saturating_add(aft_root.cutime)
+            .saturating_sub(bef_root.utime.saturating_add(bef_root.cutime));
+        let root_sys = aft_root
+            .stime
+            .saturating_add(aft_root.cstime)
+            .saturating_sub(bef_root.stime.saturating_add(bef_root.cstime));
+        CpuUsage {
+            user_seconds: sum_user.max(root_user) as f64 / ticks_per_sec,
+            system_seconds: sum_sys.max(root_sys) as f64 / ticks_per_sec,
+        }
+    }
+
+    pub(crate) fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
         if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
             && let Some(rel) = parse_cgroup_v2_path(&raw)
             && rel.ends_with(unit_name)
@@ -949,7 +1194,7 @@ mod native {
         None
     }
 
-    fn read_cgroup_pids(cg: &Path) -> Vec<u32> {
+    pub(crate) fn read_cgroup_pids(cg: &Path) -> Vec<u32> {
         std::fs::read_to_string(cg.join("cgroup.procs"))
             .ok()
             .map(|raw| {
@@ -960,48 +1205,18 @@ mod native {
             .unwrap_or_default()
     }
 
-    fn collect_proc_descendants(root: u32) -> Vec<u32> {
-        let mut children_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    && let Some(ppid) = parse_ppid_from_stat(&stat)
-                {
-                    children_map.entry(ppid).or_default().push(pid);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![root];
-        let mut visited = BTreeSet::new();
-        while let Some(pid) = stack.pop() {
-            if visited.insert(pid) {
-                out.push(pid);
-                if let Some(kids) = children_map.get(&pid) {
-                    stack.extend(kids.iter().copied());
-                }
-            }
-        }
-        out
-    }
-
-    fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
-        let after_comm = stat.rsplit_once(')')?.1;
-        after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+    pub(crate) fn collect_proc_descendants(root: u32) -> Vec<u32> {
+        collect_proc_children_in_root(Path::new("/proc"), root)
+            .into_iter()
+            .filter(|&pid| is_pid_alive_not_zombie(pid))
+            .collect()
     }
 
     #[expect(
         unsafe_code,
         reason = "sending SIGKILL to isolated workload PIDs requires libc::kill (STYLE.md)"
     )]
-    fn send_sigkill(pid: u32) {
+    pub(crate) fn send_sigkill(pid: u32) {
         if let Ok(raw_pid) = libc::pid_t::try_from(pid)
             && raw_pid > 1
         {
@@ -1014,7 +1229,7 @@ mod native {
         unsafe_code,
         reason = "killing a dedicated process group requires libc::killpg (STYLE.md)"
     )]
-    fn send_sigkill_pgroup(pgid: u32) {
+    pub(crate) fn send_sigkill_pgroup(pgid: u32) {
         if let Ok(raw_pgid) = libc::pid_t::try_from(pgid)
             && raw_pgid > 1
         {
@@ -1027,7 +1242,7 @@ mod native {
         unsafe_code,
         reason = "liveness probe for zero-orphan verification uses libc::kill(pid, 0) (STYLE.md)"
     )]
-    fn is_pid_alive_not_zombie(pid: u32) -> bool {
+    pub(crate) fn is_pid_alive_not_zombie(pid: u32) -> bool {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
@@ -1245,3 +1460,71 @@ mod native {
 
 #[cfg(target_os = "linux")]
 pub use native::LinuxHostBackend;
+#[cfg(target_os = "linux")]
+pub(crate) use native::{
+    collect_proc_descendants, discover_scope_cgroup, is_pid_alive_not_zombie, kill_cgroup_unit,
+    proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
+    read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
+    send_sigkill, send_sigkill_pgroup,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inactive_file_and_computes_cgroup_working_set() {
+        let stat = "anon 12582912\nfile 8388608\ninactive_file 4194304\nactive_file 4194304\n";
+        assert_eq!(
+            parse_cgroup_memory_stat_inactive_file(stat),
+            Some(4_194_304)
+        );
+        assert_eq!(
+            compute_cgroup_working_set_bytes(20_971_520, Some(4_194_304)),
+            16_777_216
+        );
+        assert_eq!(compute_cgroup_working_set_bytes(1_000, Some(5_000)), 0);
+        assert_eq!(compute_cgroup_working_set_bytes(10_000, None), 10_000);
+    }
+
+    #[test]
+    fn collects_recursive_proc_task_children_without_pgid_filtering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Root 100 -> child 200 (in its own pgrp 200) -> grandchild 300 (in pgrp 300)
+        std::fs::create_dir_all(dir.path().join("100/task/100")).expect("mkdir 100");
+        std::fs::write(dir.path().join("100/task/100/children"), "200 201\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("200/task/200")).expect("mkdir 200");
+        std::fs::write(dir.path().join("200/task/200/children"), "300\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("201/task/201")).expect("mkdir 201");
+        std::fs::write(dir.path().join("201/task/201/children"), "").expect("write");
+        std::fs::create_dir_all(dir.path().join("300/task/300")).expect("mkdir 300");
+        std::fs::write(dir.path().join("300/task/300/children"), "").expect("write");
+
+        let mut pids = collect_proc_children_in_root(dir.path(), 100);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![100, 200, 201, 300]);
+    }
+
+    #[test]
+    fn collects_recursive_ppid_tree_when_task_children_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Kernel without CONFIG_CHECKPOINT_RESTORE: no task/*/children files;
+        // child 200 has pgid 200 != 100, grandchild 300 has pgid 300 != 100.
+        for (pid, ppid, pgid) in [
+            (100, 1, 100),
+            (200, 100, 200),
+            (300, 200, 300),
+            (999, 1, 999),
+        ] {
+            std::fs::create_dir_all(dir.path().join(pid.to_string())).expect("mkdir");
+            std::fs::write(
+                dir.path().join(format!("{pid}/stat")),
+                format!("{pid} (proc) S {ppid} {pgid} 100 0 -1 0\n"),
+            )
+            .expect("write stat");
+        }
+        let mut pids = collect_proc_children_in_root(dir.path(), 100);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![100, 200, 300]);
+    }
+}

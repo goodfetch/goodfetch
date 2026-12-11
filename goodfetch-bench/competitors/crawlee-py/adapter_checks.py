@@ -1,0 +1,193 @@
+"""Unit and integration tests for the Crawlee Python Layer 3 competitor adapter."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import importlib.util
+import socketserver
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+
+def _load_adapter() -> ModuleType:
+    """Load the sibling `adapter.py` regardless of working directory."""
+    adapter_path = Path(__file__).resolve().parent / "adapter.py"
+    spec = importlib.util.spec_from_file_location("adapter", adapter_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load adapter module from {adapter_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["adapter"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+adapter = _load_adapter()
+
+
+class _FixtureHandler(http.server.BaseHTTPRequestHandler):
+    """Serve a deterministic linked site with `/robots.txt` and `/private`."""
+
+    requests_log: ClassVar[list[str]] = []
+
+    def do_GET(self) -> None:
+        """Serve linked pages, `/robots.txt`, and disallowed `/private`."""
+        self.requests_log.append(self.path)
+        if self.path == "/robots.txt":
+            body = b"User-agent: *\nDisallow: /sites/*/private\n"
+            self._send(200, "text/plain", body)
+            return
+        if self.path == "/sites/5/private":
+            self._send(200, "text/html", b"<html><body>Private</body></html>")
+            return
+        if self.path.startswith("/sites/5/"):
+            page_str = self.path.removeprefix("/sites/5/")
+            if page_str.isdigit():
+                page_num = int(page_str)
+                if 1 <= page_num <= 5:
+                    links = []
+                    if page_num < 5:
+                        links.append(f'<a href="/sites/5/{page_num + 1}">next</a>')
+                    links.append('<a href="/sites/5/private">private</a>')
+                    joined = "".join(links)
+                    html = f"<html><body><h1>Page {page_num}</h1>{joined}</body></html>"
+                    self._send(200, "text/html", html.encode("utf-8"))
+                    return
+        self._send(404, "text/plain", b"not found")
+
+    def _send(self, code: int, content_type: str, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Silence HTTP server request logging during tests."""
+        del format, args
+
+
+class _ReuseThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class CrawleePyAdapterTests(unittest.TestCase):
+    """Verify crawlee-py fairness: in-memory storage, HTTP parity, Chrome parity."""
+
+    def test_http_trials_create_no_temp_dirs_and_isolate_warm_runs(self) -> None:
+        """Run two consecutive HTTP trials with read-only tempdir to forbid churn."""
+        _FixtureHandler.requests_log.clear()
+        server = _ReuseThreadingServer(("127.0.0.1", 0), _FixtureHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        orig_tempdir = tempfile.tempdir
+        try:
+            with tempfile.TemporaryDirectory(prefix="gf-ro-tmpdir-") as ro_tmp:
+                ro_path = Path(ro_tmp)
+                ro_path.chmod(0o500)
+                tempfile.tempdir = ro_tmp
+                try:
+                    spec1 = {
+                        "scenario": "raw",
+                        "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "expected_pages": 5,
+                        "concurrency": 4,
+                        "respect_robots": False,
+                        "render_js": False,
+                    }
+                    result1 = asyncio.run(adapter.run_trial(spec1))
+                    self.assertTrue(result1["ok"], result1)
+                    self.assertEqual(result1["pages_fetched"], 5)
+                    self.assertFalse(result1["browser_launched"])
+
+                    _FixtureHandler.requests_log.clear()
+                    spec2 = {
+                        "scenario": "raw",
+                        "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "expected_pages": 5,
+                        "concurrency": 4,
+                        "respect_robots": True,
+                        "render_js": False,
+                    }
+                    result2 = asyncio.run(adapter.run_trial(spec2))
+                    self.assertTrue(result2["ok"], result2)
+                    self.assertEqual(result2["pages_fetched"], 5)
+                    self.assertFalse(result2["browser_launched"])
+                    self.assertEqual(
+                        _FixtureHandler.requests_log.count("/robots.txt"),
+                        1,
+                        "robots.txt should be fetched exactly once per origin",
+                    )
+                    self.assertNotIn(
+                        "/sites/5/private",
+                        _FixtureHandler.requests_log,
+                        "disallowed /private URL must not be fetched",
+                    )
+                finally:
+                    tempfile.tempdir = orig_tempdir
+                    ro_path.chmod(0o700)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_chrome_bin_version_parity_enforced(self) -> None:
+        """Fail closed when CHROME_BIN is missing or version mismatches expected."""
+        with tempfile.TemporaryDirectory(prefix="gf-fake-chrome-") as tmp:
+            fake_bin = Path(tmp) / "chrome"
+            fake_bin.write_text(
+                "#!/bin/sh\necho 'Google Chrome for Testing 156.0.8078.4'\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+            full_ver = "Google Chrome for Testing 156.0.8078.4"
+            info = adapter.resolve_canonical_chrome(
+                {},
+                env={
+                    "CHROME_BIN": str(fake_bin),
+                    "GOODFETCH_EXPECTED_CHROME_VERSION": full_ver,
+                },
+            )
+            self.assertEqual(info.executable_path, str(fake_bin))
+            self.assertEqual(info.numeric_version, "156.0.8078.4")
+
+            info_num = adapter.resolve_canonical_chrome(
+                {},
+                env={
+                    "CHROME_BIN": str(fake_bin),
+                    "GOODFETCH_EXPECTED_CHROME_VERSION": "156.0.8078.4",
+                },
+            )
+            self.assertEqual(info_num.numeric_version, "156.0.8078.4")
+
+            with self.assertRaisesRegex(RuntimeError, "CHROME_BIN version mismatch"):
+                adapter.resolve_canonical_chrome(
+                    {},
+                    env={
+                        "CHROME_BIN": str(fake_bin),
+                        "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                            "Google Chrome for Testing 155.0.0.1"
+                        ),
+                    },
+                )
+
+            missing = str(Path(tmp) / "does-not-exist")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected CHROME_BIN does not exist",
+            ):
+                adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
+
+
+if __name__ == "__main__":
+    unittest.main()

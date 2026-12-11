@@ -59,7 +59,9 @@ async function runTrial(spec) {
   const config = new Configuration({ persistStorage: false });
   const crawler = new CheerioCrawler(
     {
+      minConcurrency: concurrency,
       maxConcurrency: concurrency,
+      autoscaledPoolOptions: { desiredConcurrency: concurrency },
       maxRequestsPerCrawl: targetPages * 3,
       useSessionPool: false,
       retryOnBlocked: false,

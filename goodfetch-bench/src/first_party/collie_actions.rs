@@ -21,14 +21,14 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{CountingVfs, OracleSubmission, ROUTES, ToolStatus};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use url::Url;
 
 use crate::ablation::collie::{CollieRow, run_in_memory_engine};
@@ -131,12 +131,7 @@ pub(super) fn execute_collie_actions_trial(
     ablation_row: CollieRow,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/actions";
-    let browsers_root = super::resolve_host_foxhound_browsers_path().map_err(|detail| {
-        MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail,
-        }
-    })?;
+    let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
 
     let guard_mode = parse_guard_mode(spec);
     let action_timeout_ms = spec
@@ -174,81 +169,105 @@ pub(super) fn execute_collie_actions_trial(
         source,
     })?;
     let product_version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
-    let identity = goodfetch_engine::Identity {
-        product: Product::Collie,
-        product_version: product_version.clone(),
-        channel: goodfetch_engine::Channel::CratesIo,
-    };
-    let composition = goodfetch_collie::composition();
-    let metrics = Metrics::default();
-    let work = metrics.counted_work().clone();
-    let vfs = CountingVfs::register();
-    let engine = goodfetch_engine::Engine::new(identity, &composition)
-        .map(|e| e.with_metrics(metrics))
-        .map_err(|err| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("Collie Engine::new failed: {err}"),
-        })?;
-
-    let mut env = BTreeMap::new();
-    env.insert(
-        OsString::from(BROWSERS_PATH_VARIABLE),
-        browsers_root.as_os_str().to_os_string(),
-    );
-    let home = Home::new(home_dir.path().to_owned()).with_browsers_path(Some(browsers_root));
-    let provenance_path = home
+    let provenance_path = Home::new(home_dir.path().to_owned())
         .runs(&product_version)
         .join(COLLIE_ACTIONS_RUN_ID)
         .join(RUN_TRACE_PROVENANCE);
 
-    let deps = goodfetch_engine::Dependencies {
-        environment: env,
-        keychain: goodfetch_engine::secrets::Keychain::absent(),
-        home,
-        clock: Clock::system(),
-        entropy: Entropy::seeded(2440),
-        blocking: BlockingPolicy::Threads,
-        run_state_location: RunStateLocation::PerMajor,
-        run_state: RunStateOptions {
-            vfs: Some(vfs.name().to_owned()),
-            work: work.clone(),
-            ..RunStateOptions::default()
-        },
-        politeness: PolitenessOptions {
-            vfs: Some(vfs.name().to_owned()),
-            work: work.clone(),
-            ..PolitenessOptions::default()
-        },
+    let (page_outcomes, cdp_commands) = if let Some(shipped_bin) =
+        super::spec_shipped_bin(spec, label)?
+    {
+        let outcomes = super::run_attached_engine(
+            &shipped_bin,
+            home_dir.path(),
+            Some(&browsers_root),
+            label,
+            |stdout, stdin| {
+                drive_collie_actions_jsonrpc(
+                    stdout,
+                    stdin,
+                    &resolved_plan,
+                    guard_mode,
+                    &settings,
+                    &pg,
+                    label,
+                )
+            },
+        )?;
+        (outcomes, None)
+    } else {
+        let identity = goodfetch_engine::Identity {
+            product: Product::Collie,
+            product_version: product_version.clone(),
+            channel: goodfetch_engine::Channel::CratesIo,
+        };
+        let composition = goodfetch_collie::composition();
+        let metrics = Metrics::default();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let engine = goodfetch_engine::Engine::new(identity, &composition)
+            .map(|e| e.with_metrics(metrics))
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Collie Engine::new failed: {err}"),
+            })?;
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            OsString::from(BROWSERS_PATH_VARIABLE),
+            browsers_root.as_os_str().to_os_string(),
+        );
+        let home = Home::new(home_dir.path().to_owned()).with_browsers_path(Some(browsers_root));
+
+        let deps = goodfetch_engine::Dependencies {
+            environment: env,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home,
+            clock: Clock::system(),
+            entropy: Entropy::seeded(2440),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions {
+                vfs: Some(vfs.name().to_owned()),
+                work: work.clone(),
+                ..RunStateOptions::default()
+            },
+            politeness: PolitenessOptions {
+                vfs: Some(vfs.name().to_owned()),
+                work: work.clone(),
+                ..PolitenessOptions::default()
+            },
+        };
+
+        let outcomes = run_in_memory_engine(
+            engine,
+            deps,
+            label,
+            "dialing linked Collie engine failed",
+            |reader, writer| {
+                drive_collie_actions_jsonrpc(
+                    reader,
+                    writer,
+                    &resolved_plan,
+                    guard_mode,
+                    &settings,
+                    &pg,
+                    label,
+                )
+            },
+        )?;
+        let cdp_count = work.read(Row::CdpEncodes);
+        (outcomes, (cdp_count > 0).then_some(cdp_count))
     };
 
-    let page_outcomes = run_in_memory_engine(
-        engine,
-        deps,
-        label,
-        "dialing linked Collie engine failed",
-        |reader, writer| {
-            drive_collie_actions_jsonrpc(
-                reader,
-                writer,
-                &resolved_plan,
-                guard_mode,
-                &settings,
-                &pg,
-                label,
-            )
-        },
-    )?;
-
-    let provenance_entries = read_provenance_jsonl(&provenance_path);
+    let resolved_provenance = find_provenance_path(&provenance_path, home_dir.path());
+    let provenance_entries = read_provenance_jsonl(&resolved_provenance);
     let prov_audit = audit_provenance_unguarded(&provenance_entries);
 
     let actions_attempted: u64 = page_outcomes.iter().map(|p| p.actions_attempted).sum();
     let actions_succeeded: u64 = page_outcomes.iter().map(|p| p.actions_succeeded).sum();
     let pages_ran = page_outcomes.len() as u64;
     let pages_right = page_outcomes.iter().filter(|p| p.verified).count() as u64;
-
-    let cdp_count = work.read(Row::CdpEncodes);
-    let cdp_commands = (cdp_count > 0).then_some(cdp_count);
 
     let items: Vec<AdapterItem> = resolved_plan
         .iter()
@@ -372,62 +391,9 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    let mut next_id = 1_u64;
-
-    let hello = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "hello",
-        &json!({
-            "protocol_version": PROTOCOL_VERSION.to_string(),
-            "surface": "rust",
-            "needs": "collie",
-            "product_version": "0.0.0",
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&hello, "hello", label)?;
-
-    let started = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.start",
-        &json!({
-            "run_id": COLLIE_ACTIONS_RUN_ID,
-            "settings": settings,
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&started, "run.start", label)?;
-
-    let opened = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.new_page",
-        &json!({
-            "run_id": COLLIE_ACTIONS_RUN_ID,
-            "settings": {},
-        }),
-        label,
-    )
-    .await?;
-    next_id += 1;
-    check_rpc_ok(&opened, "run.new_page", label)?;
-    let page_id = opened["result"]["page_id"]
-        .as_str()
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("run.new_page returned no page_id: {opened}"),
-        })?
-        .to_owned();
+    let (mut lines, mut next_id, page_id) =
+        super::open_collie_run_page(reader, &mut writer, COLLIE_ACTIONS_RUN_ID, settings, label)
+            .await?;
 
     let force = guard_mode.force();
     let mut results = Vec::with_capacity(plan.len());
@@ -613,6 +579,32 @@ fn step_to_jsonrpc(page_id: &str, step: &CollieStep, force: bool) -> (&'static s
             ("locator.press", params)
         }
     }
+}
+
+fn find_provenance_path(primary: &Path, home_root: &Path) -> std::path::PathBuf {
+    if primary.is_file() {
+        return primary.to_path_buf();
+    }
+    // Shipped binaries with a non-0.0.0 major version store runs under `<home>/v<N>/runs/...`.
+    let mut stack = vec![home_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some(COLLIE_ACTIONS_RUN_ID) {
+                    let candidate = path.join(RUN_TRACE_PROVENANCE);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+                stack.push(path);
+            }
+        }
+    }
+    primary.to_path_buf()
 }
 
 fn read_provenance_jsonl(path: &Path) -> Vec<Value> {

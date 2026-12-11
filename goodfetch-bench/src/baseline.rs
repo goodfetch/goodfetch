@@ -65,8 +65,9 @@ pub const BASELINE_0_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.baseline-0.v
 pub const EDIVISIVE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 
 /// Default Layer 3 scenarios scheduled by Baseline 0, aligned with
-/// [`baseline_0_required_families`] (including Collie's required `"browser"` scenario).
-pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = ["raw", "polite", "extraction", "browser"];
+/// [`crate::compare::DEFAULT_COMPARE_SCENARIOS`] and [`baseline_0_required_families`]
+/// (including Collie's required `"browser"` scenario).
+pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = crate::compare::DEFAULT_COMPARE_SCENARIOS;
 
 /// Default Layer 1 smoke reproduction command embedded in Baseline 0 reports,
 /// targeting a registered non-opt-in brick (`parse-extract/dom-query-tree`).
@@ -1077,6 +1078,7 @@ fn execute_live_baseline_0_layers(
             quiet_cores: Vec::new(),
             lock_path: req.lock_path.clone(),
             counted_worker_bin: None,
+            dhat_worker_bin: None,
             worker_rebuild_policy: WorkerRebuildPolicy::AutoRebuild,
             wall_worker_bin: None,
             valgrind_bin: None,
@@ -1204,6 +1206,7 @@ pub fn build_baseline_0_layer3_compare_request(
         lifecycle: LifecycleKind::Warm,
         include_base_default: false,
         allow_dev_slot: req.allow_dev_slot,
+        quiet_cores: Vec::new(),
         allow_invalidated_artifact: false,
         network_profile: profile,
         netem: !req.allow_userspace_shaper,
@@ -1212,6 +1215,8 @@ pub fn build_baseline_0_layer3_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        base_bin: None,
+        peak_bin: None,
         registry_dir: None,
         workspace_root: None,
         proving_ground_bin: None,

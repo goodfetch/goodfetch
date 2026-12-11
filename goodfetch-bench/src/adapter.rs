@@ -36,10 +36,8 @@ use crate::competitor::{
     CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping, TargetOs,
     resolve_executable_on_path,
 };
-use crate::platform::accumulate_ram_gb_seconds;
 use crate::types::{
-    CommandSpec, CpuUsage, HostError, MemorySample, Metric, MissingReason, PageCacheMode,
-    ProcessTreeUsage, RunTermination,
+    CommandSpec, ExecutionClass, HostError, PageCacheMode, ProcessTreeUsage, RunTermination,
 };
 
 /// Wire protocol version for symmetric `warm` NDJSON sessions.
@@ -438,7 +436,9 @@ pub fn run_cold_trial(
 }
 
 /// Persistent symmetric `warm` NDJSON session (`run_cmd --warm`) with OS-native
-/// process-group / Job Object isolation and atomic tree-kill fallback.
+/// process-tree containment (Linux rootless `cgroup v2` scopes, macOS recursive
+/// `proc_listchildpids` + `proc_pid_rusage`, Windows Job Objects) and atomic
+/// whole-tree teardown (#4719).
 pub struct WarmAdapterSession {
     competitor_name: String,
     child: Child,
@@ -446,14 +446,18 @@ pub struct WarmAdapterSession {
     lines_rx: Receiver<Result<String, String>>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
     root_pid: u32,
-    #[cfg(windows)]
-    job_handle: isize,
+    pinned_cores: Vec<u32>,
+    containment: WarmContainment,
     closed: bool,
 }
 
 impl WarmAdapterSession {
     /// Starts a `warm` adapter process conditioned via `backend` (page cache
-    /// and CPU affinity) and waits for the `ready` NDJSON handshake.
+    /// and CPU affinity) under [`ExecutionClass::DevIsolated`] fallback rules
+    /// and waits for the `ready` NDJSON handshake.
+    ///
+    /// Prefer [`Self::start_with_class`] whenever the caller has an explicit
+    /// [`ExecutionClass`] (`strict-exclusive` vs `dev-isolated`).
     ///
     /// # Errors
     ///
@@ -468,19 +472,57 @@ impl WarmAdapterSession {
         page_cache: PageCacheMode,
         startup_timeout: Duration,
     ) -> Result<Self, AdapterError> {
-        let mut child = spawn_warm_child(backend, competitor, profile, page_cache)?;
+        Self::start_with_class(
+            backend,
+            competitor,
+            profile,
+            pinned_cores,
+            page_cache,
+            startup_timeout,
+            ExecutionClass::DevIsolated,
+        )
+    }
+
+    /// Starts a `warm` adapter process inside persistent OS process-tree
+    /// containment enforcing `execution_class`:
+    ///
+    /// - On Linux: rootless `systemd-run --user --scope` `cgroup v2` unit; if
+    ///   unavailable, fails closed with [`HostError::UnsupportedOnOs`] under
+    ///   [`ExecutionClass::StrictExclusive`] and falls back to recursive
+    ///   `/proc/<pid>/task/*/children` traversal (`Metric::Partial`, never
+    ///   `pgid`-filtered) under [`ExecutionClass::DevIsolated`].
+    /// - On macOS: recursive `proc_listchildpids` + simultaneous
+    ///   `proc_pid_rusage` (`ri_phys_footprint`).
+    /// - On Windows: Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+    ///   optional hard affinity, and descendant working-set walks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError`] if containment is unsupported for
+    /// `execution_class`, spawning fails, or the `ready` handshake fails.
+    pub fn start_with_class(
+        backend: &dyn HostBackend,
+        competitor: &LoadedCompetitor,
+        profile: &ProfileMapping,
+        pinned_cores: &[u32],
+        page_cache: PageCacheMode,
+        startup_timeout: Duration,
+        execution_class: ExecutionClass,
+    ) -> Result<Self, AdapterError> {
+        let (mut child, containment) = spawn_warm_contained(
+            backend,
+            competitor,
+            profile,
+            pinned_cores,
+            page_cache,
+            execution_class,
+        )?;
         let root_pid = child.id();
-
-        if !pinned_cores.is_empty() {
-            apply_warm_cpu_affinity(root_pid, &child, pinned_cores);
-        }
-
-        #[cfg(windows)]
-        let job_handle = attach_windows_kill_on_close_job(&child)?;
 
         let stdin = child.stdin.take();
         let Some(stdout) = child.stdout.take() else {
-            terminate_process_tree(root_pid, &mut child);
+            let mut containment = containment;
+            containment.terminate_all(root_pid, &mut child);
             return Err(AdapterError::Protocol {
                 competitor: competitor.manifest.name.clone(),
                 detail: "warm adapter stdout pipe unavailable".to_owned(),
@@ -495,13 +537,20 @@ impl WarmAdapterSession {
             lines_rx: rx,
             reader_thread: Some(reader_thread),
             root_pid,
-            #[cfg(windows)]
-            job_handle,
+            pinned_cores: pinned_cores.to_vec(),
+            containment,
             closed: false,
         };
 
         match session.recv_message(startup_timeout) {
             Ok(WarmMessageOut::Ready { protocol, .. }) if protocol == WARM_PROTOCOL_VERSION => {
+                if let Err(err) = session
+                    .containment
+                    .finalize_after_ready(root_pid, execution_class)
+                {
+                    let _ = session.force_kill();
+                    return Err(err);
+                }
                 Ok(session)
             }
             Ok(other) => {
@@ -520,6 +569,12 @@ impl WarmAdapterSession {
         }
     }
 
+    /// Returns the CPU core indices pinned onto this warm adapter session (empty when unpinned).
+    #[must_use]
+    pub fn pinned_cores(&self) -> &[u32] {
+        &self.pinned_cores
+    }
+
     /// Sends one `run` trial to the warm session and waits for the matching `done`
     /// message, collecting whole-tree resource deltas and atomically killing the
     /// process tree on timeout.
@@ -532,6 +587,8 @@ impl WarmAdapterSession {
         attempt_id: &str,
         spec: &AdapterTrialSpec,
     ) -> Result<AdapterTrialExecution, AdapterError> {
+        let mut sampler = self.containment.begin_trial(self.root_pid);
+
         let msg = WarmMessageIn::Run {
             id: attempt_id.to_owned(),
             spec: spec.clone(),
@@ -540,55 +597,39 @@ impl WarmAdapterSession {
 
         let started = Instant::now();
         let deadline = started + Duration::from_millis(spec.timeout_ms.max(1_000));
-        let cpu_before = sample_tree_cpu_seconds(self.root_pid);
-        let mut peak_bytes = sample_tree_rss_bytes(self.root_pid);
-        let mut ram_gb_seconds = 0.0_f64;
-        let mut memory_samples = u64::from(peak_bytes > 0);
         let mut last_tick = started;
 
         loop {
             let now = Instant::now();
             if now >= deadline {
                 let survivors = self.force_kill();
+                let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                 return Ok(warm_timeout_execution(
                     attempt_id,
                     spec.timeout_ms,
-                    started.elapsed().as_secs_f64(),
-                    peak_bytes,
-                    ram_gb_seconds,
-                    memory_samples,
+                    usage,
                     survivors,
                 ));
             }
-            let slice = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+            let slice = Duration::from_millis(15).min(deadline.saturating_duration_since(now));
             match self.lines_rx.recv_timeout(slice) {
                 Ok(Ok(raw_line)) => {
                     let wall_seconds = started.elapsed().as_secs_f64();
                     let dt = Instant::now()
                         .saturating_duration_since(last_tick)
                         .as_secs_f64();
-                    let rss_now = sample_tree_rss_bytes(self.root_pid);
-                    peak_bytes = peak_bytes.max(rss_now);
-                    ram_gb_seconds += accumulate_ram_gb_seconds(rss_now, dt);
-                    memory_samples += 1;
-                    let cpu_after = sample_tree_cpu_seconds(self.root_pid);
-                    let usage = build_warm_usage(
-                        cpu_before,
-                        cpu_after,
-                        peak_bytes,
-                        ram_gb_seconds,
-                        memory_samples,
-                        wall_seconds,
-                    );
+                    self.containment
+                        .sample_tick(self.root_pid, &mut sampler, dt);
+                    let usage = self
+                        .containment
+                        .finish_trial(self.root_pid, sampler, wall_seconds);
                     return Ok(decode_warm_done_line(attempt_id, &raw_line, usage));
                 }
                 Ok(Err(io_err)) => {
                     let survivors = self.force_kill();
+                    let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                     return Ok(warm_pipe_failure(
-                        started.elapsed().as_secs_f64(),
-                        peak_bytes,
-                        ram_gb_seconds,
-                        memory_samples,
+                        usage,
                         survivors,
                         format!("warm stdout read error: {io_err}"),
                     ));
@@ -597,18 +638,14 @@ impl WarmAdapterSession {
                     let tick = Instant::now();
                     let dt = tick.saturating_duration_since(last_tick).as_secs_f64();
                     last_tick = tick;
-                    let rss_now = sample_tree_rss_bytes(self.root_pid);
-                    peak_bytes = peak_bytes.max(rss_now);
-                    ram_gb_seconds += accumulate_ram_gb_seconds(rss_now, dt);
-                    memory_samples += 1;
+                    self.containment
+                        .sample_tick(self.root_pid, &mut sampler, dt);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     let survivors = self.force_kill();
+                    let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                     return Ok(warm_pipe_failure(
-                        started.elapsed().as_secs_f64(),
-                        peak_bytes,
-                        ram_gb_seconds,
-                        memory_samples,
+                        usage,
                         survivors,
                         "warm adapter closed stdout before replying with `done`".to_owned(),
                     ));
@@ -617,13 +654,19 @@ impl WarmAdapterSession {
         }
     }
 
-    /// Gracefully closes the warm session (`quit` message) with an atomic
-    /// process-tree kill fallback and returns the surviving-child count (`0` expected).
+    /// Gracefully closes the warm session (`quit` message), detects any leaked
+    /// descendants surviving graceful shutdown, terminates all residual
+    /// processes cleanly via `cgroup.kill` (or OS-equivalent), and returns the
+    /// leaked/surviving-child count (`0` expected on clean shutdown).
     #[must_use]
     pub fn close(mut self) -> u32 {
         if self.closed {
             return 0;
         }
+        // Snapshot live members before quit so reparented leaks remain visible
+        // even on non-cgroup platforms.
+        self.containment.record_live_pids(self.root_pid);
+
         let _ = self.send_message(&WarmMessageIn::Quit);
         self.stdin.take();
 
@@ -632,27 +675,36 @@ impl WarmAdapterSession {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.closed = true;
                 self.join_reader();
-                return self.surviving_members();
+                // Allow concurrently exiting well-behaved children a brief settle window
+                // before flagging leaked descendants.
+                let settle = Instant::now() + Duration::from_millis(80);
+                let mut leaked = self.containment.count_surviving_descendants(self.root_pid);
+                while leaked > 0 && Instant::now() < settle {
+                    std::thread::sleep(Duration::from_millis(10));
+                    leaked = self.containment.count_surviving_descendants(self.root_pid);
+                }
+                if leaked > 0 {
+                    let post_kill = self.containment.terminate_residuals(self.root_pid);
+                    return leaked.max(post_kill);
+                }
+                return 0;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        self.force_kill()
+
+        // Root ignored graceful `quit` past the grace deadline: count live members,
+        // kill the whole containment scope, and report non-zero survivors.
+        let pre_kill = self
+            .containment
+            .count_all_live_members(self.root_pid)
+            .max(1);
+        let post_kill = self.force_kill();
+        pre_kill.max(post_kill)
     }
 
     fn join_reader(&mut self) {
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
-        }
-    }
-
-    fn surviving_members(&self) -> u32 {
-        #[cfg(windows)]
-        {
-            count_surviving_windows_job_members(self.job_handle)
-        }
-        #[cfg(not(windows))]
-        {
-            count_surviving_pgroup_members(self.root_pid)
         }
     }
 
@@ -706,12 +758,13 @@ impl WarmAdapterSession {
             return 0;
         }
         self.stdin.take();
-        #[cfg(windows)]
-        terminate_windows_job(self.job_handle);
-        terminate_process_tree(self.root_pid, &mut self.child);
+        self.containment.record_live_pids(self.root_pid);
+        let survivors = self
+            .containment
+            .terminate_all(self.root_pid, &mut self.child);
         self.closed = true;
         self.join_reader();
-        self.surviving_members()
+        survivors
     }
 }
 
@@ -721,8 +774,6 @@ impl Drop for WarmAdapterSession {
             let _ = self.force_kill();
         }
         self.join_reader();
-        #[cfg(windows)]
-        close_windows_job(self.job_handle);
     }
 }
 
@@ -755,12 +806,19 @@ fn resolve_competitor_run_command(
     Ok((os, program, cli_flags))
 }
 
-fn spawn_warm_child(
+struct ResolvedWarmCommand {
+    program: PathBuf,
+    cli_flags: Vec<String>,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+fn prepare_warm_command(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
     profile: &ProfileMapping,
     page_cache: PageCacheMode,
-) -> Result<Child, AdapterError> {
+) -> Result<ResolvedWarmCommand, AdapterError> {
     let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
     backend.prepare_page_cache(&program, page_cache)?;
     cli_flags.extend(profile.run_args.iter().cloned());
@@ -778,39 +836,11 @@ fn spawn_warm_child(
             .resolve_env(os, &competitor.dir, &competitor.workspace_root);
     env.extend(profile.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let mut cmd = Command::new(&program);
-    cmd.args(&cli_flags)
-        .current_dir(&cwd)
-        .envs(&env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        #[expect(
-            unsafe_code,
-            reason = "places the warm adapter and every descendant into a dedicated process group for atomic teardown"
-        )]
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
-    cmd.spawn().map_err(|source| AdapterError::Io {
-        context: format!(
-            "spawning warm adapter `{}` for `{}`",
-            program.display(),
-            competitor.manifest.name
-        ),
-        source,
+    Ok(ResolvedWarmCommand {
+        program,
+        cli_flags,
+        cwd,
+        env,
     })
 }
 
@@ -854,38 +884,6 @@ fn spawn_stdout_reader(
             source,
         })?;
     Ok((rx, reader_thread))
-}
-
-fn build_warm_usage(
-    cpu_before: CpuUsage,
-    cpu_after: CpuUsage,
-    peak_memory_bytes: u64,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
-    wall_seconds: f64,
-) -> ProcessTreeUsage {
-    let peak_metric = if memory_samples > 0 || peak_memory_bytes > 0 {
-        Metric::Measured(peak_memory_bytes)
-    } else {
-        Metric::Missing(MissingReason::NoSamplesCollected)
-    };
-    let ram_metric = if memory_samples > 0 {
-        Metric::Measured(ram_gb_seconds)
-    } else {
-        Metric::Missing(MissingReason::NoSamplesCollected)
-    };
-    ProcessTreeUsage {
-        cpu: Metric::Measured(CpuUsage {
-            user_seconds: (cpu_after.user_seconds - cpu_before.user_seconds).max(0.0),
-            system_seconds: (cpu_after.system_seconds - cpu_before.system_seconds).max(0.0),
-        }),
-        peak_memory_bytes: peak_metric,
-        ram_gb_seconds: ram_metric,
-        memory_samples,
-        memory_sample: MemorySample::not_applicable(),
-        processes_observed: 1,
-        wall_seconds,
-    }
 }
 
 fn decode_warm_done_line(
@@ -944,32 +942,13 @@ fn decode_warm_done_line(
 fn warm_timeout_execution(
     attempt_id: &str,
     timeout_ms: u64,
-    wall_seconds: f64,
-    peak_memory_bytes: u64,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+    usage: ProcessTreeUsage,
     surviving_children: u32,
 ) -> AdapterTrialExecution {
     AdapterTrialExecution {
         lifecycle: LifecycleKind::Warm,
         termination: RunTermination::TimedOut,
-        usage: ProcessTreeUsage {
-            cpu: Metric::Missing(MissingReason::NoSamplesCollected),
-            peak_memory_bytes: if memory_samples > 0 || peak_memory_bytes > 0 {
-                Metric::Measured(peak_memory_bytes)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
-            },
-            ram_gb_seconds: if memory_samples > 0 {
-                Metric::Measured(ram_gb_seconds)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
-            },
-            memory_samples,
-            memory_sample: MemorySample::not_applicable(),
-            processes_observed: 1,
-            wall_seconds,
-        },
+        usage,
         surviving_children,
         output: None,
         diagnostic: Some(format!(
@@ -979,499 +958,1016 @@ fn warm_timeout_execution(
 }
 
 fn warm_pipe_failure(
-    wall_seconds: f64,
-    peak_memory_bytes: u64,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+    usage: ProcessTreeUsage,
     surviving_children: u32,
     diagnostic: String,
 ) -> AdapterTrialExecution {
     AdapterTrialExecution {
         lifecycle: LifecycleKind::Warm,
         termination: RunTermination::Exited { code: None },
-        usage: ProcessTreeUsage {
-            peak_memory_bytes: if memory_samples > 0 || peak_memory_bytes > 0 {
-                Metric::Measured(peak_memory_bytes)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
-            },
-            ram_gb_seconds: if memory_samples > 0 {
-                Metric::Measured(ram_gb_seconds)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
-            },
-            memory_samples,
-            wall_seconds,
-            ..ProcessTreeUsage::default()
-        },
+        usage,
         surviving_children,
         output: None,
         diagnostic: Some(diagnostic),
     }
 }
 
-fn terminate_process_tree(root_pid: u32, child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pgid) = i32::try_from(root_pid) {
-            #[expect(
-                unsafe_code,
-                reason = "sends SIGKILL to the dedicated process group on teardown/timeout"
-            )]
-            // SAFETY: negative pid targets the process group owned by `child`.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn poll_until_settled<T>(
+    state: &mut T,
+    mut kill_pass: impl FnMut(&mut T),
+    count_alive: impl Fn(&T) -> u32,
+) -> u32 {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let alive = count_alive(state);
+        if alive == 0 || Instant::now() >= deadline {
+            return alive;
+        }
+        kill_pass(state);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl WarmContainment {
+    fn terminate_residuals(&mut self, root_pid: u32) -> u32 {
+        self.send_kills(root_pid);
+        poll_until_settled(
+            self,
+            |this| this.send_kills(root_pid),
+            |this| this.count_surviving_descendants(root_pid),
+        )
+    }
+
+    fn terminate_all(&mut self, root_pid: u32, child: &mut Child) -> u32 {
+        self.send_kills(root_pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        poll_until_settled(
+            self,
+            |this| this.send_kills(root_pid),
+            |this| this.count_all_live_members(root_pid),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os_warm {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use super::{AdapterError, ResolvedWarmCommand, prepare_warm_command};
+    use crate::backend::HostBackend;
+    use crate::competitor::{LoadedCompetitor, ProfileMapping};
+    use crate::platform::accumulate_ram_gb_seconds;
+    use crate::platform::linux::{
+        CgroupCpuStat, ProcPidCpuTicks, collect_proc_descendants, discover_scope_cgroup,
+        format_allowed_cpus, is_pid_alive_not_zombie, kill_cgroup_unit,
+        proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
+        read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
+        send_sigkill, send_sigkill_pgroup,
+    };
+    use crate::types::{
+        CpuUsage, ExecutionClass, HostError, MemorySample, Metric, MissingReason,
+        OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
+    };
+
+    thread_local! {
+        static WARM_UNIT_SEQ: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn next_warm_unit_seq() -> u64 {
+        WARM_UNIT_SEQ.with(|seq| {
+            let next = seq.get().wrapping_add(1);
+            seq.set(next);
+            next
+        })
+    }
+
+    pub(super) enum WarmContainment {
+        CgroupV2 {
+            unit_name: String,
+            cgroup_dir: Option<PathBuf>,
+            seen_pids: BTreeSet<u32>,
+        },
+        ProcFallback {
+            partial_reason: String,
+            seen_pids: BTreeSet<u32>,
+        },
+    }
+
+    #[derive(Default)]
+    pub(super) struct WarmTrialSampler {
+        partial_reason: Option<String>,
+        has_cgroup: bool,
+        cpu_before: Option<CgroupCpuStat>,
+        proc_cpu_before: BTreeMap<u32, ProcPidCpuTicks>,
+        proc_cpu_latest: BTreeMap<u32, ProcPidCpuTicks>,
+        peak_working_set_bytes: Option<u64>,
+        cgroup_peak_bytes: Option<u64>,
+        peak_pss_bytes: Option<u64>,
+        peak_uss_bytes: Option<u64>,
+        peak_anon_bytes: Option<u64>,
+        smaps_denied: bool,
+        smaps_partial_reason: Option<String>,
+        ram_gb_seconds: f64,
+        memory_samples: u64,
+        max_processes: u32,
+    }
+
+    impl WarmTrialSampler {
+        pub(super) fn finish_without_cpu(self, wall_seconds: f64) -> ProcessTreeUsage {
+            self.into_usage(
+                Metric::Missing(MissingReason::NoSamplesCollected),
+                wall_seconds,
+            )
+        }
+
+        fn into_usage(self, cpu: Metric<CpuUsage>, wall_seconds: f64) -> ProcessTreeUsage {
+            let tag_u64 = |v: u64| -> Metric<u64> {
+                match &self.partial_reason {
+                    Some(reason) => Metric::Partial {
+                        value: v,
+                        reason: reason.clone(),
+                    },
+                    None => Metric::Measured(v),
+                }
+            };
+            let wrap_smaps =
+                |val: Option<u64>| match (val, &self.partial_reason, &self.smaps_partial_reason) {
+                    (Some(v), Some(reason), _) | (Some(v), None, Some(reason)) => Metric::Partial {
+                        value: v,
+                        reason: reason.clone(),
+                    },
+                    (Some(v), None, None) => Metric::Measured(v),
+                    (None, _, _) if self.smaps_denied => Metric::Denied,
+                    (None, _, _) => Metric::Missing(MissingReason::NoSamplesCollected),
+                };
+            let cgroup_metric = |val: Option<u64>| {
+                if self.has_cgroup {
+                    val.map_or(
+                        Metric::Missing(MissingReason::NoSamplesCollected),
+                        Metric::Measured,
+                    )
+                } else {
+                    Metric::Unsupported
+                }
+            };
+
+            let peak_opt = match (self.peak_working_set_bytes, self.peak_pss_bytes) {
+                (Some(ws), Some(pss)) => Some(ws.max(pss)),
+                (Some(v), None) | (None, Some(v)) => Some(v),
+                (None, None) => self.cgroup_peak_bytes,
+            };
+            let peak_memory_bytes = peak_opt.map_or(
+                if self.smaps_denied && !self.has_cgroup {
+                    Metric::Denied
+                } else {
+                    Metric::Missing(MissingReason::NoSamplesCollected)
+                },
+                tag_u64,
+            );
+            let ram_gb_seconds = if self.memory_samples > 0 {
+                match &self.partial_reason {
+                    Some(reason) => Metric::Partial {
+                        value: self.ram_gb_seconds,
+                        reason: reason.clone(),
+                    },
+                    None => Metric::Measured(self.ram_gb_seconds),
+                }
+            } else if self.smaps_denied && !self.has_cgroup {
+                Metric::Denied
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+
+            ProcessTreeUsage {
+                cpu,
+                peak_memory_bytes,
+                ram_gb_seconds,
+                memory_samples: self.memory_samples,
+                memory_sample: MemorySample {
+                    sum_pss_bytes: wrap_smaps(self.peak_pss_bytes),
+                    sum_uss_bytes: wrap_smaps(self.peak_uss_bytes),
+                    rss_anon_bytes: wrap_smaps(self.peak_anon_bytes),
+                    cgroup_working_set_bytes: cgroup_metric(self.peak_working_set_bytes),
+                    cgroup_peak_bytes: cgroup_metric(self.cgroup_peak_bytes),
+                    phys_footprint_bytes: Metric::Unsupported,
+                    private_working_set_bytes: Metric::Unsupported,
+                    max_rss_bytes: Metric::NotApplicable,
+                },
+                processes_observed: self.max_processes.max(1),
+                wall_seconds,
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    #[cfg(not(unix))]
-    let _ = root_pid;
-}
 
-#[cfg(target_os = "linux")]
-fn count_surviving_pgroup_members(pgid: u32) -> u32 {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
-    };
-    let mut survivors = 0_u32;
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let stat_path = entry.path().join("stat");
-        let Ok(stat) = std::fs::read_to_string(&stat_path) else {
-            continue;
-        };
-        if let Some((state, proc_pgid)) = parse_linux_stat_state_and_pgid(&stat)
-            && proc_pgid == pgid
-            && state != 'Z'
-        {
-            survivors = survivors.saturating_add(1);
+    pub(super) fn spawn_warm_contained(
+        backend: &dyn HostBackend,
+        competitor: &LoadedCompetitor,
+        profile: &ProfileMapping,
+        pinned_cores: &[u32],
+        page_cache: PageCacheMode,
+        execution_class: ExecutionClass,
+    ) -> Result<(Child, WarmContainment), AdapterError> {
+        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
+        let caps = backend.capabilities();
+        match caps.optional.cgroup_v2 {
+            OptionalCapabilityState::Available { .. } => {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let seq = next_warm_unit_seq();
+                let unit_name =
+                    format!("goodfetch-warm-{}-{seq}-{stamp}.scope", std::process::id());
+                match spawn_in_systemd_user_scope(&resolved, pinned_cores, &unit_name) {
+                    Ok(child) => {
+                        let root_pid = child.id();
+                        Ok((
+                            child,
+                            WarmContainment::CgroupV2 {
+                                unit_name,
+                                cgroup_dir: None,
+                                seen_pids: BTreeSet::from([root_pid]),
+                            },
+                        ))
+                    }
+                    Err(spawn_err) => {
+                        if execution_class == ExecutionClass::StrictExclusive {
+                            return Err(AdapterError::Host(HostError::UnsupportedOnOs {
+                                capability:
+                                    "warm process-tree containment (rootless cgroup v2 / systemd-run --user)"
+                                        .to_owned(),
+                                os: "linux".to_owned(),
+                                detail: format!(
+                                    "failed to start systemd-run --user --scope for `{}`: {spawn_err}",
+                                    competitor.manifest.name
+                                ),
+                            }));
+                        }
+                        let reason = format!(
+                            "systemd-run --user --scope unavailable ({spawn_err}); dev-isolated recursive /proc children traversal"
+                        );
+                        spawn_dev_proc_fallback(
+                            &resolved,
+                            &competitor.manifest.name,
+                            pinned_cores,
+                            reason,
+                        )
+                    }
+                }
+            }
+            OptionalCapabilityState::Unavailable { reason } => {
+                if execution_class == ExecutionClass::StrictExclusive {
+                    return Err(AdapterError::Host(HostError::UnsupportedOnOs {
+                        capability:
+                            "warm process-tree containment (rootless cgroup v2 / systemd-run --user)"
+                                .to_owned(),
+                        os: "linux".to_owned(),
+                        detail: format!(
+                            "rootless cgroup v2 warm containment is unavailable ({reason}); strict-exclusive fails closed — enable user cgroup v2 delegation or run under dev-isolated"
+                        ),
+                    }));
+                }
+                let partial_reason = format!(
+                    "cgroup v2 unavailable ({reason}); dev-isolated recursive /proc children traversal"
+                );
+                spawn_dev_proc_fallback(
+                    &resolved,
+                    &competitor.manifest.name,
+                    pinned_cores,
+                    partial_reason,
+                )
+            }
         }
     }
-    survivors
-}
 
-#[cfg(target_os = "linux")]
-fn parse_linux_stat_state_and_pgid(stat: &str) -> Option<(char, u32)> {
-    let close = stat.rfind(')')?;
-    let rest = stat.get(close + 2..)?;
-    let mut parts = rest.split_whitespace();
-    let state = parts.next()?.chars().next()?;
-    let _ppid = parts.next()?;
-    let pgid = parts.next()?.parse::<u32>().ok()?;
-    Some((state, pgid))
-}
-
-#[cfg(target_os = "linux")]
-fn sample_tree_rss_bytes(pgid: u32) -> u64 {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
-    };
-    let mut total = 0_u64;
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+    fn spawn_in_systemd_user_scope(
+        resolved: &ResolvedWarmCommand,
+        pinned_cores: &[u32],
+        unit_name: &str,
+    ) -> Result<Child, std::io::Error> {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--unit={unit_name}"),
+            "-p",
+            "MemoryAccounting=yes",
+        ]);
+        if !pinned_cores.is_empty() {
+            cmd.args([
+                "-p",
+                &format!("AllowedCPUs={}", format_allowed_cpus(pinned_cores)),
+            ]);
         }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        if let Some((state, proc_pgid)) = parse_linux_stat_state_and_pgid(&stat)
-            && proc_pgid == pgid
-            && state != 'Z'
-            && let Ok(status) = std::fs::read_to_string(entry.path().join("status"))
-        {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:")
-                    && let Some(kb_str) = rest.split_whitespace().next()
-                    && let Ok(kb) = kb_str.parse::<u64>()
+        cmd.arg("--")
+            .arg(&resolved.program)
+            .args(&resolved.cli_flags)
+            .current_dir(&resolved.cwd)
+            .envs(&resolved.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.spawn()
+    }
+
+    fn spawn_dev_proc_fallback(
+        resolved: &ResolvedWarmCommand,
+        competitor_name: &str,
+        pinned_cores: &[u32],
+        partial_reason: String,
+    ) -> Result<(Child, WarmContainment), AdapterError> {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut cmd = Command::new(&resolved.program);
+        cmd.args(&resolved.cli_flags)
+            .current_dir(&resolved.cwd)
+            .envs(&resolved.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[expect(
+            unsafe_code,
+            reason = "places dev-isolated fallback warm child into its own process group before exec"
+        )]
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|source| AdapterError::Io {
+            context: format!(
+                "spawning warm adapter `{}` for `{competitor_name}`",
+                resolved.program.display()
+            ),
+            source,
+        })?;
+        let root_pid = child.id();
+        if !pinned_cores.is_empty() {
+            apply_linux_affinity(root_pid, pinned_cores);
+        }
+        Ok((
+            child,
+            WarmContainment::ProcFallback {
+                partial_reason,
+                seen_pids: BTreeSet::from([root_pid]),
+            },
+        ))
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "best-effort core affinity for dev-isolated Linux warm fallback via libc::sched_setaffinity"
+    )]
+    fn apply_linux_affinity(pid: u32, pinned_cores: &[u32]) {
+        // SAFETY: `cpu_set_t` is a POD C bitset initialized via `CPU_ZERO`/`CPU_SET`.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            for &core in pinned_cores {
+                if let Ok(idx) = usize::try_from(core)
+                    && idx < libc::CPU_SETSIZE as usize
                 {
-                    total = total.saturating_add(kb.saturating_mul(1024));
+                    libc::CPU_SET(idx, &mut set);
+                }
+            }
+            let _ = libc::sched_setaffinity(
+                libc::pid_t::try_from(pid).unwrap_or(0),
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &raw const set,
+            );
+        }
+    }
+
+    impl WarmContainment {
+        pub(super) fn finalize_after_ready(
+            &mut self,
+            root_pid: u32,
+            execution_class: ExecutionClass,
+        ) -> Result<(), AdapterError> {
+            let Self::CgroupV2 {
+                unit_name,
+                cgroup_dir,
+                seen_pids,
+            } = self
+            else {
+                return Ok(());
+            };
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while cgroup_dir.is_none() {
+                *cgroup_dir = discover_scope_cgroup(root_pid, unit_name);
+                if cgroup_dir.is_some() || Instant::now() >= deadline {
                     break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if cgroup_dir.is_some() {
+                return Ok(());
+            }
+            if execution_class == ExecutionClass::StrictExclusive {
+                return Err(AdapterError::Host(HostError::UnsupportedOnOs {
+                    capability:
+                        "warm process-tree containment (rootless cgroup v2 / systemd-run --user)"
+                            .to_owned(),
+                    os: "linux".to_owned(),
+                    detail: format!(
+                        "systemd-run scope `{unit_name}` cgroup directory did not appear for PID {root_pid}"
+                    ),
+                }));
+            }
+            let carried = std::mem::take(seen_pids);
+            *self = Self::ProcFallback {
+                partial_reason: format!(
+                    "systemd-run scope `{unit_name}` cgroup directory unreadable; dev-isolated recursive /proc children traversal"
+                ),
+                seen_pids: carried,
+            };
+            Ok(())
+        }
+
+        pub(super) fn begin_trial(&mut self, root_pid: u32) -> WarmTrialSampler {
+            let mut sampler = match self {
+                Self::CgroupV2 { cgroup_dir, .. } => WarmTrialSampler {
+                    partial_reason: None,
+                    has_cgroup: cgroup_dir.is_some(),
+                    cpu_before: cgroup_dir.as_deref().and_then(read_cgroup_cpu_stat),
+                    ..WarmTrialSampler::default()
+                },
+                Self::ProcFallback { partial_reason, .. } => {
+                    let pids = collect_proc_descendants(root_pid);
+                    let ticks = sample_pids_cpu_ticks(&pids);
+                    WarmTrialSampler {
+                        partial_reason: Some(partial_reason.clone()),
+                        has_cgroup: false,
+                        proc_cpu_before: ticks.clone(),
+                        proc_cpu_latest: ticks,
+                        ..WarmTrialSampler::default()
+                    }
+                }
+            };
+            self.sample_tick(root_pid, &mut sampler, 0.0);
+            sampler
+        }
+
+        pub(super) fn sample_tick(
+            &mut self,
+            root_pid: u32,
+            sampler: &mut WarmTrialSampler,
+            dt: f64,
+        ) {
+            let pids = match self {
+                Self::CgroupV2 {
+                    cgroup_dir,
+                    seen_pids,
+                    ..
+                } => {
+                    if let Some(cg) = cgroup_dir.as_deref() {
+                        sampler.has_cgroup = true;
+                        if let Some(ws) = read_cgroup_working_set_bytes(cg) {
+                            sampler.peak_working_set_bytes = Some(
+                                sampler
+                                    .peak_working_set_bytes
+                                    .map_or(ws, |prev| prev.max(ws)),
+                            );
+                            sampler.ram_gb_seconds += accumulate_ram_gb_seconds(ws, dt);
+                            sampler.memory_samples = sampler.memory_samples.saturating_add(1);
+                        }
+                        if let Some(peak) = read_cgroup_memory_peak_bytes(cg) {
+                            sampler.cgroup_peak_bytes = Some(
+                                sampler
+                                    .cgroup_peak_bytes
+                                    .map_or(peak, |prev| prev.max(peak)),
+                            );
+                        }
+                        let cg_pids = read_cgroup_pids(cg);
+                        for &pid in &cg_pids {
+                            seen_pids.insert(pid);
+                        }
+                        cg_pids
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Self::ProcFallback { seen_pids, .. } => {
+                    let tree = collect_proc_descendants(root_pid);
+                    for &pid in &tree {
+                        seen_pids.insert(pid);
+                    }
+                    let ticks = sample_pids_cpu_ticks(&tree);
+                    for (pid, cur) in ticks {
+                        sampler
+                            .proc_cpu_latest
+                            .entry(pid)
+                            .and_modify(|prev| {
+                                prev.utime = prev.utime.max(cur.utime);
+                                prev.stime = prev.stime.max(cur.stime);
+                                prev.cutime = prev.cutime.max(cur.cutime);
+                                prev.cstime = prev.cstime.max(cur.cstime);
+                            })
+                            .or_insert(cur);
+                    }
+                    tree
+                }
+            };
+
+            let count = u32::try_from(pids.len()).unwrap_or(u32::MAX);
+            sampler.max_processes = sampler.max_processes.max(count);
+
+            let smaps = sample_pids_smaps(&pids);
+            if smaps.denied_count > 0 {
+                sampler.smaps_denied = true;
+            }
+            if smaps.saw_any {
+                if !sampler.has_cgroup {
+                    sampler.ram_gb_seconds += accumulate_ram_gb_seconds(smaps.total_pss_bytes, dt);
+                    sampler.memory_samples = sampler.memory_samples.saturating_add(1);
+                }
+                if smaps.total_pss_bytes >= sampler.peak_pss_bytes.unwrap_or(0) {
+                    sampler.peak_pss_bytes = Some(smaps.total_pss_bytes);
+                    sampler.peak_uss_bytes = Some(smaps.total_uss_bytes);
+                    sampler.peak_anon_bytes = Some(smaps.total_anon_bytes);
+                    sampler.smaps_partial_reason = (smaps.denied_count > 0).then(|| {
+                        format!(
+                            "{} child process(es) denied smaps_rollup read",
+                            smaps.denied_count
+                        )
+                    });
+                }
+            }
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "cgroup cpu.stat microsecond deltas stay well within f64 precision"
+        )]
+        pub(super) fn finish_trial(
+            &self,
+            root_pid: u32,
+            sampler: WarmTrialSampler,
+            wall_seconds: f64,
+        ) -> ProcessTreeUsage {
+            let cpu = match self {
+                Self::CgroupV2 { cgroup_dir, .. } => {
+                    match (
+                        sampler.cpu_before,
+                        cgroup_dir.as_deref().and_then(read_cgroup_cpu_stat),
+                    ) {
+                        (Some(before), Some(after)) => {
+                            let user_usec = after.user_usec.saturating_sub(before.user_usec);
+                            let sys_usec = after.system_usec.saturating_sub(before.system_usec);
+                            Metric::Measured(CpuUsage {
+                                user_seconds: user_usec as f64 / 1_000_000.0,
+                                system_seconds: sys_usec as f64 / 1_000_000.0,
+                            })
+                        }
+                        _ => Metric::Missing(MissingReason::NoSamplesCollected),
+                    }
+                }
+                Self::ProcFallback { partial_reason, .. } => {
+                    let usage = proc_ticks_delta_to_cpu_usage(
+                        &sampler.proc_cpu_before,
+                        &sampler.proc_cpu_latest,
+                        root_pid,
+                    );
+                    Metric::Partial {
+                        value: usage,
+                        reason: partial_reason.clone(),
+                    }
+                }
+            };
+            sampler.into_usage(cpu, wall_seconds)
+        }
+
+        pub(super) fn record_live_pids(&mut self, root_pid: u32) {
+            match self {
+                Self::CgroupV2 {
+                    cgroup_dir,
+                    seen_pids,
+                    ..
+                } => {
+                    if let Some(cg) = cgroup_dir.as_deref() {
+                        for pid in read_cgroup_pids(cg) {
+                            seen_pids.insert(pid);
+                        }
+                    }
+                }
+                Self::ProcFallback { seen_pids, .. } => {
+                    for pid in collect_proc_descendants(root_pid) {
+                        seen_pids.insert(pid);
+                    }
+                }
+            }
+        }
+
+        fn live_member_pids(&self, root_pid: u32, exclude_root: bool) -> BTreeSet<u32> {
+            let mut alive = BTreeSet::new();
+            match self {
+                Self::CgroupV2 {
+                    cgroup_dir,
+                    seen_pids,
+                    ..
+                } => {
+                    if let Some(cg) = cgroup_dir.as_deref() {
+                        for pid in read_cgroup_pids(cg) {
+                            if (!exclude_root || pid != root_pid) && is_pid_alive_not_zombie(pid) {
+                                alive.insert(pid);
+                            }
+                        }
+                    }
+                    for &pid in seen_pids {
+                        if (!exclude_root || pid != root_pid) && is_pid_alive_not_zombie(pid) {
+                            alive.insert(pid);
+                        }
+                    }
+                }
+                Self::ProcFallback { seen_pids, .. } => {
+                    for pid in collect_proc_descendants(root_pid) {
+                        if (!exclude_root || pid != root_pid) && is_pid_alive_not_zombie(pid) {
+                            alive.insert(pid);
+                        }
+                    }
+                    for &pid in seen_pids {
+                        if (!exclude_root || pid != root_pid) && is_pid_alive_not_zombie(pid) {
+                            alive.insert(pid);
+                        }
+                    }
+                }
+            }
+            alive
+        }
+
+        pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {
+            u32::try_from(self.live_member_pids(root_pid, true).len()).unwrap_or(u32::MAX)
+        }
+
+        pub(super) fn count_all_live_members(&self, root_pid: u32) -> u32 {
+            u32::try_from(self.live_member_pids(root_pid, false).len()).unwrap_or(u32::MAX)
+        }
+
+        pub(super) fn send_kills(&mut self, root_pid: u32) {
+            match self {
+                Self::CgroupV2 {
+                    cgroup_dir,
+                    seen_pids,
+                    ..
+                } => {
+                    if let Some(cg) = cgroup_dir.as_deref() {
+                        for pid in read_cgroup_pids(cg) {
+                            seen_pids.insert(pid);
+                        }
+                        kill_cgroup_unit(cg);
+                    }
+                    for &pid in seen_pids.iter() {
+                        send_sigkill(pid);
+                    }
+                }
+                Self::ProcFallback { seen_pids, .. } => {
+                    for pid in collect_proc_descendants(root_pid) {
+                        seen_pids.insert(pid);
+                    }
+                    send_sigkill_pgroup(root_pid);
+                    for &pid in seen_pids.iter() {
+                        send_sigkill(pid);
+                    }
                 }
             }
         }
     }
-    total
-}
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "CPU ticks converted to seconds stay well within f64 precision"
-)]
-fn sample_tree_cpu_seconds(pgid: u32) -> CpuUsage {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return CpuUsage::default();
-    };
-    #[expect(
-        unsafe_code,
-        reason = "reads POSIX clock ticks per second via libc::sysconf(_SC_CLK_TCK)"
-    )]
-    // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query taking an integer constant.
-    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let hz = if ticks_per_sec > 0 {
-        ticks_per_sec as f64
-    } else {
-        100.0
-    };
-    let mut user_ticks = 0_u64;
-    let mut sys_ticks = 0_u64;
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some(close) = stat.rfind(')') else {
-            continue;
-        };
-        let Some(rest) = stat.get(close + 2..) else {
-            continue;
-        };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 14 {
-            continue;
-        }
-        if let Ok(proc_pgid) = fields[2].parse::<u32>()
-            && proc_pgid == pgid
-        {
-            user_ticks = user_ticks.saturating_add(fields[11].parse::<u64>().unwrap_or(0));
-            sys_ticks = sys_ticks.saturating_add(fields[12].parse::<u64>().unwrap_or(0));
-        }
-    }
-    CpuUsage {
-        user_seconds: user_ticks as f64 / hz,
-        system_seconds: sys_ticks as f64 / hz,
-    }
 }
 
 #[cfg(target_os = "macos")]
-fn count_surviving_pgroup_members(pgid: u32) -> u32 {
-    let Ok(out) = Command::new("ps")
-        .args(["-g", &pgid.to_string(), "-o", "pid="])
-        .output()
-    else {
-        return 0;
-    };
-    if !out.status.success() {
-        return 0;
-    }
-    u32::try_from(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
-}
+mod os_warm {
+    use std::collections::BTreeSet;
+    use std::process::{Child, Command, Stdio};
 
-#[cfg(target_os = "macos")]
-fn sample_tree_rss_bytes(pgid: u32) -> u64 {
-    let Ok(out) = Command::new("ps")
-        .args(["-g", &pgid.to_string(), "-o", "rss="])
-        .output()
-    else {
-        return 0;
+    use super::{AdapterError, prepare_warm_command};
+    use crate::backend::HostBackend;
+    use crate::competitor::{LoadedCompetitor, ProfileMapping};
+    use crate::platform::macos::{
+        MacOsWarmTrialTracker, collect_descendants, is_pid_alive, read_pid_rusage, read_timebase,
+        send_sigkill,
     };
-    if !out.status.success() {
-        return 0;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<u64>().ok())
-        .fold(0_u64, |acc, kb| acc.saturating_add(kb.saturating_mul(1024)))
-}
+    use crate::types::{ExecutionClass, PageCacheMode, ProcessTreeUsage};
 
-#[cfg(target_os = "macos")]
-fn sample_tree_cpu_seconds(pgid: u32) -> CpuUsage {
-    let Ok(out) = Command::new("ps")
-        .args(["-g", &pgid.to_string(), "-o", "time="])
-        .output()
-    else {
-        return CpuUsage::default();
-    };
-    if !out.status.success() {
-        return CpuUsage::default();
+    pub(super) struct WarmContainment {
+        timebase: (u32, u32),
+        seen_pids: BTreeSet<u32>,
     }
-    let mut total_secs = 0.0_f64;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+
+    pub(super) struct WarmTrialSampler {
+        tracker: MacOsWarmTrialTracker,
+    }
+
+    impl WarmTrialSampler {
+        pub(super) fn finish_without_cpu(self, wall_seconds: f64) -> ProcessTreeUsage {
+            self.tracker.into_usage(wall_seconds)
         }
-        let parts: Vec<&str> = trimmed.split(':').collect();
-        let secs = match parts.as_slice() {
-            [m, s] => m.parse::<f64>().unwrap_or(0.0) * 60.0 + s.parse::<f64>().unwrap_or(0.0),
-            [h, m, s] => {
-                h.parse::<f64>().unwrap_or(0.0) * 3600.0
-                    + m.parse::<f64>().unwrap_or(0.0) * 60.0
-                    + s.parse::<f64>().unwrap_or(0.0)
+    }
+
+    pub(super) fn spawn_warm_contained(
+        backend: &dyn HostBackend,
+        competitor: &LoadedCompetitor,
+        profile: &ProfileMapping,
+        _pinned_cores: &[u32],
+        page_cache: PageCacheMode,
+        _execution_class: ExecutionClass,
+    ) -> Result<(Child, WarmContainment), AdapterError> {
+        use std::os::unix::process::CommandExt as _;
+
+        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
+        let mut cmd = Command::new(&resolved.program);
+        cmd.args(&resolved.cli_flags)
+            .current_dir(&resolved.cwd)
+            .envs(&resolved.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[expect(
+            unsafe_code,
+            reason = "places macOS warm adapter into a dedicated process group before exec"
+        )]
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|source| AdapterError::Io {
+            context: format!(
+                "spawning warm adapter `{}` for `{}`",
+                resolved.program.display(),
+                competitor.manifest.name
+            ),
+            source,
+        })?;
+        let root_pid = child.id();
+        Ok((
+            child,
+            WarmContainment {
+                timebase: read_timebase(),
+                seen_pids: BTreeSet::from([root_pid]),
+            },
+        ))
+    }
+
+    impl WarmContainment {
+        pub(super) fn finalize_after_ready(
+            &mut self,
+            _root_pid: u32,
+            _execution_class: ExecutionClass,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn sample_current(
+            &mut self,
+            root_pid: u32,
+        ) -> (
+            Vec<u32>,
+            Vec<(u32, crate::platform::macos::MacOsRusageSample)>,
+        ) {
+            let live_pids = collect_descendants(root_pid);
+            let mut samples = Vec::with_capacity(live_pids.len());
+            let (num, den) = self.timebase;
+            for &pid in &live_pids {
+                self.seen_pids.insert(pid);
+                if let Some(sample) = read_pid_rusage(pid, num, den) {
+                    samples.push((pid, sample));
+                }
             }
-            _ => 0.0,
-        };
-        total_secs += secs;
-    }
-    CpuUsage {
-        user_seconds: total_secs,
-        system_seconds: 0.0,
-    }
-}
+            (live_pids, samples)
+        }
 
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "queries Win32 Job Object active process count for surviving-member check"
-)]
-fn count_surviving_windows_job_members(job_handle: isize) -> u32 {
-    use windows_sys::Win32::System::JobObjects::{
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-        QueryInformationJobObject,
-    };
-    if job_handle == 0 {
-        return 0;
-    }
-    // SAFETY: `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` is a plain C POD struct where all-zero is valid.
-    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `job_handle` is a valid Win32 Job Object handle owned by `WarmAdapterSession`, and
-    // `&raw mut info` points to a properly sized output buffer.
-    let ok = unsafe {
-        QueryInformationJobObject(
-            job_handle as *mut std::ffi::c_void,
-            JobObjectBasicAccountingInformation,
-            (&raw mut info).cast(),
-            u32::try_from(std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>())
-                .unwrap_or(u32::MAX),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 { 0 } else { info.ActiveProcesses }
-}
+        pub(super) fn begin_trial(&mut self, root_pid: u32) -> WarmTrialSampler {
+            let (live_pids, samples) = self.sample_current(root_pid);
+            WarmTrialSampler {
+                tracker: MacOsWarmTrialTracker::with_baseline(&live_pids, &samples),
+            }
+        }
 
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "queries Win32 process working set via OpenProcess + K32GetProcessMemoryInfo"
-)]
-fn sample_tree_rss_bytes(pid: u32) -> u64 {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    };
-    // SAFETY: `OpenProcess` is a standard Win32 FFI call returning a handle or null on failure.
-    let handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
-    if handle.is_null() {
-        return 0;
-    }
-    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C POD struct where all-zero is valid.
-    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-    let cb = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
-    counters.cb = cb;
-    // SAFETY: `handle` is non-null from `OpenProcess` and `counters` is a valid output buffer of size `cb`.
-    let ok = unsafe { K32GetProcessMemoryInfo(handle, &raw mut counters, cb) };
-    // SAFETY: `handle` was successfully opened above and is closed exactly once here.
-    unsafe { CloseHandle(handle) };
-    if ok == 0 {
-        0
-    } else {
-        counters.WorkingSetSize as u64
-    }
-}
+        pub(super) fn sample_tick(
+            &mut self,
+            root_pid: u32,
+            sampler: &mut WarmTrialSampler,
+            dt: f64,
+        ) {
+            let (live_pids, samples) = self.sample_current(root_pid);
+            sampler.tracker.record_sample(&live_pids, &samples, dt);
+        }
 
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "queries Win32 process CPU times via OpenProcess + GetProcessTimes"
-)]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "100ns FILETIME ticks converted to seconds fit cleanly in f64"
-)]
-fn sample_tree_cpu_seconds(pid: u32) -> CpuUsage {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    // SAFETY: `OpenProcess` is a standard Win32 FFI call returning a handle or null on failure.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return CpuUsage::default();
-    }
-    // SAFETY: `FILETIME` is a plain C POD struct where all-zero is valid.
-    let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
-        unsafe { std::mem::zeroed() };
-    // SAFETY: `handle` is non-null and all four `FILETIME` output pointers are valid stack locals.
-    let ok = unsafe {
-        GetProcessTimes(
-            handle,
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    };
-    // SAFETY: `handle` was opened above and is closed exactly once here.
-    unsafe { CloseHandle(handle) };
-    if ok == 0 {
-        return CpuUsage::default();
-    }
-    let to_secs = |ft: FILETIME| -> f64 {
-        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
-        ticks as f64 / 10_000_000.0
-    };
-    CpuUsage {
-        user_seconds: to_secs(user),
-        system_seconds: to_secs(kernel),
-    }
-}
+        pub(super) fn finish_trial(
+            &self,
+            _root_pid: u32,
+            sampler: WarmTrialSampler,
+            wall_seconds: f64,
+        ) -> ProcessTreeUsage {
+            sampler.tracker.into_usage(wall_seconds)
+        }
 
-#[cfg(target_os = "linux")]
-#[expect(
-    unsafe_code,
-    reason = "pins warm adapter child to requested CPU cores via libc::sched_setaffinity"
-)]
-fn apply_warm_cpu_affinity(pid: u32, _child: &Child, pinned_cores: &[u32]) {
-    // SAFETY: `cpu_set_t` is a POD C bitset; `CPU_ZERO`/`CPU_SET` initialize it before `sched_setaffinity`.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &core in pinned_cores {
-            if let Ok(idx) = usize::try_from(core)
-                && idx < libc::CPU_SETSIZE as usize
+        pub(super) fn record_live_pids(&mut self, root_pid: u32) {
+            for pid in collect_descendants(root_pid) {
+                self.seen_pids.insert(pid);
+            }
+        }
+
+        fn live_member_pids(&self, root_pid: u32, exclude_root: bool) -> BTreeSet<u32> {
+            let mut alive = BTreeSet::new();
+            for pid in collect_descendants(root_pid) {
+                if (!exclude_root || pid != root_pid) && is_pid_alive(pid) {
+                    alive.insert(pid);
+                }
+            }
+            for &pid in &self.seen_pids {
+                if (!exclude_root || pid != root_pid) && is_pid_alive(pid) {
+                    alive.insert(pid);
+                }
+            }
+            alive
+        }
+
+        pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {
+            u32::try_from(self.live_member_pids(root_pid, true).len()).unwrap_or(u32::MAX)
+        }
+
+        pub(super) fn count_all_live_members(&self, root_pid: u32) -> u32 {
+            u32::try_from(self.live_member_pids(root_pid, false).len()).unwrap_or(u32::MAX)
+        }
+
+        pub(super) fn send_kills(&mut self, root_pid: u32) {
+            self.record_live_pids(root_pid);
+            if let Ok(pgid) = libc::pid_t::try_from(root_pid)
+                && pgid > 1
             {
-                libc::CPU_SET(idx, &mut set);
+                #[expect(
+                    unsafe_code,
+                    reason = "sends SIGKILL to the dedicated process group on macOS teardown"
+                )]
+                // SAFETY: `pgid` is the child's dedicated process group ID.
+                unsafe {
+                    let _ = libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+            for &pid in &self.seen_pids {
+                send_sigkill(pid);
             }
         }
-        let _ = libc::sched_setaffinity(
-            libc::pid_t::try_from(pid).unwrap_or(0),
-            std::mem::size_of::<libc::cpu_set_t>(),
-            &raw const set,
-        );
     }
 }
 
 #[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "pins warm adapter child to requested CPU cores via SetProcessAffinityMask"
-)]
-fn apply_warm_cpu_affinity(_pid: u32, child: &Child, pinned_cores: &[u32]) {
+mod os_warm {
     use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
-    let mut mask = 0usize;
-    for &core in pinned_cores {
-        if (core as usize) < usize::BITS as usize {
-            mask |= 1usize << core;
-        }
-    }
-    if mask != 0 {
-        // SAFETY: `child.as_raw_handle()` is a live Win32 process handle owned by `Child`.
-        unsafe {
-            let _ = SetProcessAffinityMask(child.as_raw_handle().cast(), mask);
-        }
-    }
-}
+    use std::process::{Child, Command, Stdio};
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn apply_warm_cpu_affinity(_pid: u32, _child: &Child, _pinned_cores: &[u32]) {}
-
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "attaches warm adapter child to a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"
-)]
-fn attach_windows_kill_on_close_job(child: &Child) -> Result<isize, AdapterError> {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+    use super::{AdapterError, prepare_warm_command};
+    use crate::backend::HostBackend;
+    use crate::competitor::{LoadedCompetitor, ProfileMapping};
+    use crate::platform::windows::{
+        WindowsWarmTrialTracker, assign_process_to_job, close_job_handle, create_warm_job,
+        sample_job_snapshot, terminate_and_drain_job,
     };
+    use crate::types::{ExecutionClass, PageCacheMode, ProcessTreeUsage};
 
-    // SAFETY: Passing null security attributes and null name creates an unnamed Win32 Job Object.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(AdapterError::Io {
-            context: "CreateJobObjectW for warm adapter".to_owned(),
-            source: std::io::Error::last_os_error(),
-        });
+    pub(super) struct WarmContainment {
+        job_handle: isize,
     }
-    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain C POD struct where all-zero is valid.
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `job` is a valid non-null handle from `CreateJobObjectW` and `&raw const info` has exact size.
-    let set_ok = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast(),
-            u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                .unwrap_or(u32::MAX),
-        )
-    };
-    if set_ok == 0 {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: `job` is a valid handle owned exclusively by this function and closed once on error.
-        unsafe { CloseHandle(job) };
-        return Err(AdapterError::Io {
-            context: "SetInformationJobObject for warm adapter".to_owned(),
-            source: err,
-        });
-    }
-    // SAFETY: `job` is a valid Job Object handle and `child.as_raw_handle()` is a live process handle.
-    let assign_ok = unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) };
-    if assign_ok == 0 {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: `job` is a valid handle owned exclusively by this function and closed once on error.
-        unsafe { CloseHandle(job) };
-        return Err(AdapterError::Io {
-            context: "AssignProcessToJobObject for warm adapter".to_owned(),
-            source: err,
-        });
-    }
-    Ok(job as isize)
-}
 
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "terminates Win32 Job Object on warm adapter timeout or teardown"
-)]
-fn terminate_windows_job(job_handle: isize) {
-    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-    if job_handle != 0 {
-        // SAFETY: `job_handle` is a valid Win32 Job Object handle created by `attach_windows_kill_on_close_job`.
-        unsafe {
-            let _ = TerminateJobObject(job_handle as *mut std::ffi::c_void, 1);
+    pub(super) struct WarmTrialSampler {
+        tracker: WindowsWarmTrialTracker,
+    }
+
+    impl WarmTrialSampler {
+        pub(super) fn finish_without_cpu(self, wall_seconds: f64) -> ProcessTreeUsage {
+            self.tracker.into_usage(wall_seconds)
+        }
+    }
+
+    pub(super) fn spawn_warm_contained(
+        backend: &dyn HostBackend,
+        competitor: &LoadedCompetitor,
+        profile: &ProfileMapping,
+        pinned_cores: &[u32],
+        page_cache: PageCacheMode,
+        _execution_class: ExecutionClass,
+    ) -> Result<(Child, WarmContainment), AdapterError> {
+        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
+        let job_handle = create_warm_job(pinned_cores)?;
+        let mut cmd = Command::new(&resolved.program);
+        cmd.args(&resolved.cli_flags)
+            .current_dir(&resolved.cwd)
+            .envs(&resolved.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(source) => {
+                close_job_handle(job_handle);
+                return Err(AdapterError::Io {
+                    context: format!(
+                        "spawning warm adapter `{}` for `{}`",
+                        resolved.program.display(),
+                        competitor.manifest.name
+                    ),
+                    source,
+                });
+            }
+        };
+        if let Err(err) = assign_process_to_job(job_handle, child.as_raw_handle().cast()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            close_job_handle(job_handle);
+            return Err(AdapterError::Host(err));
+        }
+        Ok((child, WarmContainment { job_handle }))
+    }
+
+    impl WarmContainment {
+        pub(super) fn finalize_after_ready(
+            &mut self,
+            _root_pid: u32,
+            _execution_class: ExecutionClass,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        pub(super) fn begin_trial(&mut self, _root_pid: u32) -> WarmTrialSampler {
+            let snap = sample_job_snapshot(self.job_handle);
+            WarmTrialSampler {
+                tracker: WindowsWarmTrialTracker::with_baseline(&snap),
+            }
+        }
+
+        pub(super) fn sample_tick(
+            &mut self,
+            _root_pid: u32,
+            sampler: &mut WarmTrialSampler,
+            dt: f64,
+        ) {
+            let snap = sample_job_snapshot(self.job_handle);
+            sampler.tracker.record_snapshot(&snap, dt);
+        }
+
+        pub(super) fn finish_trial(
+            &self,
+            _root_pid: u32,
+            sampler: WarmTrialSampler,
+            wall_seconds: f64,
+        ) -> ProcessTreeUsage {
+            sampler.tracker.into_usage(wall_seconds)
+        }
+
+        pub(super) fn record_live_pids(&mut self, _root_pid: u32) {}
+
+        pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {
+            let snap = sample_job_snapshot(self.job_handle);
+            let non_root = snap
+                .live_pids
+                .iter()
+                .filter(|&&pid| pid != root_pid)
+                .count();
+            u32::try_from(non_root)
+                .unwrap_or(u32::MAX)
+                .max(snap.active_processes)
+        }
+
+        pub(super) fn count_all_live_members(&self, _root_pid: u32) -> u32 {
+            let snap = sample_job_snapshot(self.job_handle);
+            let listed = u32::try_from(snap.live_pids.len()).unwrap_or(u32::MAX);
+            snap.active_processes.max(listed)
+        }
+
+        pub(super) fn terminate_residuals(&mut self, _root_pid: u32) -> u32 {
+            terminate_and_drain_job(self.job_handle)
+        }
+
+        pub(super) fn terminate_all(&mut self, _root_pid: u32, child: &mut Child) -> u32 {
+            let survivors = terminate_and_drain_job(self.job_handle);
+            let _ = child.kill();
+            let _ = child.wait();
+            survivors
+        }
+    }
+
+    impl Drop for WarmContainment {
+        fn drop(&mut self) {
+            let handle = std::mem::replace(&mut self.job_handle, 0);
+            close_job_handle(handle);
         }
     }
 }
 
-#[cfg(windows)]
-#[expect(unsafe_code, reason = "closes Win32 Job Object handle on Drop")]
-fn close_windows_job(job_handle: isize) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    if job_handle != 0 {
-        // SAFETY: `job_handle` is closed exactly once during `WarmAdapterSession::drop`.
-        unsafe {
-            let _ = CloseHandle(job_handle as *mut std::ffi::c_void);
-        }
-    }
-}
+use os_warm::{WarmContainment, spawn_warm_contained};

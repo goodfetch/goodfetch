@@ -12,6 +12,167 @@ pub use parse::{
     ticks_100ns_to_seconds, validate_windows_page_cache, windows_capabilities,
 };
 
+/// Point-in-time Job Object sample used by Windows warm adapter containment (#4719).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsJobSnapshot {
+    /// Cumulative whole-job user CPU time (100 ns ticks).
+    pub total_user_ticks: i64,
+    /// Cumulative whole-job kernel CPU time (100 ns ticks).
+    pub total_kernel_ticks: i64,
+    /// Whether `JobObjectBasicAccountingInformation` succeeded.
+    pub saw_accounting: bool,
+    /// Active processes currently in the Job Object.
+    pub active_processes: u32,
+    /// Live PIDs listed by `JobObjectBasicProcessIdList`.
+    pub live_pids: Vec<u32>,
+    /// Sum of per-PID `PrivateWorkingSetSize` across all live Job Object descendants.
+    pub sum_private_working_set_bytes: u64,
+    /// Peak job commit memory (`PeakJobMemoryUsed`).
+    pub peak_job_memory_bytes: Option<u64>,
+}
+
+/// Cross-platform per-trial delta tracker for Windows warm adapter sessions
+/// backed by Win32 Job Objects and descendant working-set walks (#4719).
+#[derive(Clone, Debug, Default)]
+pub struct WindowsWarmTrialTracker {
+    baseline_user_ticks: i64,
+    baseline_kernel_ticks: i64,
+    latest_user_ticks: i64,
+    latest_kernel_ticks: i64,
+    saw_cpu: bool,
+    peak_private_working_set_bytes: u64,
+    peak_job_memory_bytes: Option<u64>,
+    ram_gb_seconds: f64,
+    memory_samples: u64,
+    max_processes: u32,
+}
+
+struct WindowsUsageParts {
+    cpu: crate::types::Metric<crate::types::CpuUsage>,
+    peak_memory_bytes: crate::types::Metric<u64>,
+    private_working_set_bytes: crate::types::Metric<u64>,
+    max_rss_bytes: crate::types::Metric<u64>,
+    ram_gb_seconds: f64,
+    memory_samples: u64,
+    processes_observed: u32,
+    wall_seconds: f64,
+}
+
+fn build_windows_process_tree_usage(parts: WindowsUsageParts) -> crate::types::ProcessTreeUsage {
+    use crate::types::{MemorySample, Metric, MissingReason, ProcessTreeUsage};
+
+    let ram_metric = if parts.memory_samples > 0 {
+        Metric::Measured(parts.ram_gb_seconds)
+    } else {
+        Metric::Missing(MissingReason::NoSamplesCollected)
+    };
+    ProcessTreeUsage {
+        cpu: parts.cpu,
+        peak_memory_bytes: parts.peak_memory_bytes,
+        ram_gb_seconds: ram_metric,
+        memory_samples: parts.memory_samples,
+        memory_sample: MemorySample {
+            sum_pss_bytes: Metric::Unsupported,
+            sum_uss_bytes: Metric::Unsupported,
+            rss_anon_bytes: Metric::Unsupported,
+            cgroup_working_set_bytes: Metric::Unsupported,
+            cgroup_peak_bytes: Metric::Unsupported,
+            phys_footprint_bytes: Metric::Unsupported,
+            private_working_set_bytes: parts.private_working_set_bytes,
+            max_rss_bytes: parts.max_rss_bytes,
+        },
+        processes_observed: parts.processes_observed.max(1),
+        wall_seconds: parts.wall_seconds,
+    }
+}
+
+impl WindowsWarmTrialTracker {
+    /// Anchors a warm trial tracker to the Job Object snapshot captured right
+    /// before the trial begins.
+    #[must_use]
+    pub fn with_baseline(baseline: &WindowsJobSnapshot) -> Self {
+        let mut tracker = Self {
+            baseline_user_ticks: baseline.total_user_ticks,
+            baseline_kernel_ticks: baseline.total_kernel_ticks,
+            latest_user_ticks: baseline.total_user_ticks,
+            latest_kernel_ticks: baseline.total_kernel_ticks,
+            saw_cpu: baseline.saw_accounting,
+            ..Self::default()
+        };
+        tracker.record_snapshot(baseline, 0.0);
+        tracker
+    }
+
+    /// Incorporates one periodic Job Object + descendant working-set snapshot.
+    pub fn record_snapshot(&mut self, snap: &WindowsJobSnapshot, dt: f64) {
+        if snap.saw_accounting {
+            self.saw_cpu = true;
+            self.latest_user_ticks = self.latest_user_ticks.max(snap.total_user_ticks);
+            self.latest_kernel_ticks = self.latest_kernel_ticks.max(snap.total_kernel_ticks);
+        }
+        let pid_count = u32::try_from(snap.live_pids.len()).unwrap_or(u32::MAX);
+        self.max_processes = self.max_processes.max(snap.active_processes.max(pid_count));
+        if let Some(peak) = snap.peak_job_memory_bytes {
+            self.peak_job_memory_bytes = Some(
+                self.peak_job_memory_bytes
+                    .map_or(peak, |prev| prev.max(peak)),
+            );
+        }
+        if snap.sum_private_working_set_bytes > 0 {
+            self.peak_private_working_set_bytes = self
+                .peak_private_working_set_bytes
+                .max(snap.sum_private_working_set_bytes);
+            self.ram_gb_seconds +=
+                crate::platform::accumulate_ram_gb_seconds(snap.sum_private_working_set_bytes, dt);
+            self.memory_samples = self.memory_samples.saturating_add(1);
+        }
+    }
+
+    /// Finalizes tagged [`crate::types::ProcessTreeUsage`] for this warm trial.
+    #[must_use]
+    pub fn into_usage(self, wall_seconds: f64) -> crate::types::ProcessTreeUsage {
+        use crate::types::{Metric, MissingReason};
+
+        let cpu = if self.saw_cpu {
+            let delta_user = self
+                .latest_user_ticks
+                .saturating_sub(self.baseline_user_ticks)
+                .max(0);
+            let delta_kernel = self
+                .latest_kernel_ticks
+                .saturating_sub(self.baseline_kernel_ticks)
+                .max(0);
+            Metric::Measured(job_cpu_usage(delta_user, delta_kernel))
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        let private_working_set_bytes = if self.memory_samples > 0 {
+            Metric::Measured(self.peak_private_working_set_bytes)
+        } else {
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        };
+        let max_rss_bytes = self.peak_job_memory_bytes.map_or(
+            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Measured,
+        );
+        let peak_memory_bytes = if self.memory_samples > 0 {
+            Metric::Measured(self.peak_private_working_set_bytes)
+        } else {
+            max_rss_bytes.clone()
+        };
+        build_windows_process_tree_usage(WindowsUsageParts {
+            cpu,
+            peak_memory_bytes,
+            private_working_set_bytes,
+            max_rss_bytes,
+            ram_gb_seconds: self.ram_gb_seconds,
+            memory_samples: self.memory_samples,
+            processes_observed: self.max_processes,
+            wall_seconds,
+        })
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[expect(
     clippy::disallowed_methods,
@@ -329,29 +490,16 @@ mod native {
                 Metric::Missing(MissingReason::NoSamplesCollected),
                 Metric::Measured,
             );
-            let ram_gb_seconds = if self.memory_samples > 0 {
-                Metric::Measured(self.ram_gb_seconds)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
-            };
-            ProcessTreeUsage {
+            super::build_windows_process_tree_usage(super::WindowsUsageParts {
                 cpu,
                 peak_memory_bytes,
-                ram_gb_seconds,
+                private_working_set_bytes,
+                max_rss_bytes,
+                ram_gb_seconds: self.ram_gb_seconds,
                 memory_samples: self.memory_samples,
-                memory_sample: MemorySample {
-                    sum_pss_bytes: Metric::Unsupported,
-                    sum_uss_bytes: Metric::Unsupported,
-                    rss_anon_bytes: Metric::Unsupported,
-                    cgroup_working_set_bytes: Metric::Unsupported,
-                    cgroup_peak_bytes: Metric::Unsupported,
-                    phys_footprint_bytes: Metric::Unsupported,
-                    private_working_set_bytes,
-                    max_rss_bytes,
-                },
                 processes_observed: observed,
                 wall_seconds,
-            }
+            })
         }
     }
 
@@ -719,6 +867,74 @@ mod native {
             .map(str::to_owned)
     }
 
+    pub(crate) fn create_warm_job(pinned_cores: &[u32]) -> Result<isize, HostError> {
+        create_configured_job(pinned_cores).map(|job| job as isize)
+    }
+
+    pub(crate) fn assign_process_to_job(
+        job_handle: isize,
+        process_handle: *mut std::ffi::c_void,
+    ) -> Result<(), HostError> {
+        let job = job_handle as HANDLE;
+        // SAFETY: `job` is a valid Job Object handle and `process_handle` is a live process handle.
+        if unsafe { AssignProcessToJobObject(job, process_handle) } == FALSE {
+            return Err(HostError::Io {
+                context: "AssignProcessToJobObject for warm adapter".to_owned(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_job_snapshot(job_handle: isize) -> super::WindowsJobSnapshot {
+        if job_handle == 0 {
+            return super::WindowsJobSnapshot::default();
+        }
+        let job = job_handle as HANDLE;
+        let mut snap = super::WindowsJobSnapshot::default();
+        if let Some(acct) = query_job_accounting(job) {
+            snap.saw_accounting = true;
+            snap.total_user_ticks = acct.TotalUserTime;
+            snap.total_kernel_ticks = acct.TotalKernelTime;
+            snap.active_processes = acct.ActiveProcesses;
+        }
+        snap.peak_job_memory_bytes = query_job_peak_memory(job);
+        let pids = query_job_pids(job);
+        let mut sum_ws = 0u64;
+        for &pid in &pids {
+            sum_ws = sum_ws.saturating_add(read_pid_private_working_set(pid));
+        }
+        snap.live_pids = pids;
+        snap.sum_private_working_set_bytes = sum_ws;
+        snap
+    }
+
+    pub(crate) fn terminate_and_drain_job(job_handle: isize) -> u32 {
+        if job_handle == 0 {
+            return 0;
+        }
+        let job = job_handle as HANDLE;
+        // SAFETY: `job` is a valid Job Object handle owned by the warm session.
+        let _ = unsafe { TerminateJobObject(job, 1) };
+        let settle_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let active = query_job_accounting(job).map_or(0, |a| a.ActiveProcesses);
+            if active == 0 || Instant::now() >= settle_deadline {
+                return active;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(crate) fn close_job_handle(job_handle: isize) {
+        if job_handle != 0 {
+            // SAFETY: `job_handle` is closed exactly once on Drop, triggering kill-on-job-close.
+            unsafe {
+                let _ = CloseHandle(job_handle as HANDLE);
+            }
+        }
+    }
+
     fn probe_samply() -> OptionalCapabilityState {
         read_cmd_first_line("samply", &["--version"]).map_or_else(
             || OptionalCapabilityState::Unavailable {
@@ -731,3 +947,55 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::WindowsHostBackend;
+#[cfg(target_os = "windows")]
+pub(crate) use native::{
+    assign_process_to_job, close_job_handle, create_warm_job, sample_job_snapshot,
+    terminate_and_drain_job,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Metric;
+
+    #[test]
+    fn windows_warm_trial_tracker_computes_job_cpu_delta_and_descendant_working_set() {
+        const MIB: u64 = 1024 * 1024;
+        let baseline = WindowsJobSnapshot {
+            total_user_ticks: 10_000_000,  // 1.0s
+            total_kernel_ticks: 2_000_000, // 0.2s
+            saw_accounting: true,
+            active_processes: 1,
+            live_pids: vec![100],
+            sum_private_working_set_bytes: 10 * MIB,
+            peak_job_memory_bytes: Some(12 * MIB),
+        };
+        let mut tracker = WindowsWarmTrialTracker::with_baseline(&baseline);
+        tracker.record_snapshot(
+            &WindowsJobSnapshot {
+                total_user_ticks: 14_000_000,  // +0.4s
+                total_kernel_ticks: 3_000_000, // +0.1s
+                saw_accounting: true,
+                active_processes: 3,
+                live_pids: vec![100, 200, 300],
+                sum_private_working_set_bytes: 42 * MIB,
+                peak_job_memory_bytes: Some(48 * MIB),
+            },
+            0.05,
+        );
+        let usage = tracker.into_usage(0.05);
+        assert_eq!(usage.processes_observed, 3);
+        assert_eq!(usage.peak_memory_bytes, Metric::Measured(42 * MIB));
+        assert_eq!(
+            usage.memory_sample.private_working_set_bytes,
+            Metric::Measured(42 * MIB)
+        );
+        assert_eq!(
+            usage.memory_sample.max_rss_bytes,
+            Metric::Measured(48 * MIB)
+        );
+        let cpu = usage.cpu.copied_value().expect("measured job cpu delta");
+        assert!((cpu.user_seconds - 0.4).abs() < 1e-9);
+        assert!((cpu.system_seconds - 0.1).abs() < 1e-9);
+    }
+}

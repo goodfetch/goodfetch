@@ -2886,6 +2886,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "mimalloc",
  "proptest",
  "rcgen",
  "rstest",

@@ -18,8 +18,9 @@
 pub mod collie;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
@@ -31,9 +32,16 @@ use crate::adapter::{
     AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
+use crate::chrome::{
+    CanonicalChrome, inject_canonical_chrome_env, inject_expected_chrome_version_spec,
+    resolve_canonical_chrome, scenario_requires_canonical_chrome,
+};
 use crate::competitor::{
     CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor,
     default_registry_dir, default_workspace_root, discover_competitors,
+};
+use crate::gate::{
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, evaluate_mid_block_breach,
 };
 use crate::identity::HostIdentity;
 use crate::pgo::disclose_profile_pgo;
@@ -48,7 +56,10 @@ use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
     RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
-use crate::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode, RunTermination};
+use crate::types::{
+    ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
+    NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
+};
 use crate::validate::{build_smoke_spec, matches_scenario_host};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
@@ -61,6 +72,338 @@ pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 /// Default path of the unified `goodfetch-bench compare` JSON report, aligned
 /// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
 pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
+/// Default Layer 3 scenarios scheduled when [`CompareRequest::scenarios`] is empty,
+/// aligned with Baseline 0 requirements (`foxhound -> raw`, `collie -> browser`,
+/// plus `"polite"` and `"extraction"`).
+pub const DEFAULT_COMPARE_SCENARIOS: [&str; 4] = ["raw", "polite", "extraction", "browser"];
+
+/// Resolves the effective Layer 3 scenario list for a comparison run, falling back
+/// to [`DEFAULT_COMPARE_SCENARIOS`] whenever `requested` is empty.
+#[must_use]
+pub fn resolve_compare_scenarios(requested: &[String]) -> Vec<String> {
+    if requested.is_empty() {
+        DEFAULT_COMPARE_SCENARIOS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        requested.to_vec()
+    }
+}
+
+/// Early-exit CLI flag invoked on shipped Collie/Foxhound executables to read
+/// compile-time [`ShippedBinaryBuildInfo`] JSON (spec #4660, tickets #4716 and #4717).
+pub const BUILD_INFO_JSON_FLAG: &str = "--build-info-json";
+
+/// Compile-time metadata emitted by a shipped Product executable on
+/// `--build-info-json` (spec #4660, tickets #4716 and #4717).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShippedBinaryBuildInfo {
+    /// Compiled global allocator (`mimalloc`, `system`, etc.).
+    pub allocator: String,
+    /// Cargo build profile (`release`, `debug`, etc.).
+    pub profile: String,
+    /// Lowercase SHA-256 hex digest of the active PGO profile, or `None` when PGO is off.
+    pub pgo_corpus_sha256: Option<String>,
+    /// Whether linker symbol ordering was enabled at link time.
+    pub symbol_ordering: bool,
+    /// Rust compilation target triple.
+    pub target_triple: String,
+    /// Git commit SHA baked into the binary at build time.
+    pub commit_sha: String,
+    /// Whether the source tree had uncommitted changes when built.
+    pub tree_dirty: bool,
+}
+
+/// Verified shipped executable path and its parsed `--build-info-json` metadata (#4717).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedShippedBinary {
+    /// Requested compile axis (`base` or `peak`).
+    pub axis: CompileAxis,
+    /// Path to the verified executable.
+    pub path: PathBuf,
+    /// Parsed compile-time build metadata reported by `--build-info-json`.
+    pub build_info: ShippedBinaryBuildInfo,
+}
+
+/// Shipped `Base` and `Peak` executable metadata recorded on a Layer 3 campaign report (#4717).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShippedBinariesMetadata {
+    /// Verified shipped `Base` executable (`--base-bin`), when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<VerifiedShippedBinary>,
+    /// Verified shipped `Peak` executable (`--peak-bin`), when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<VerifiedShippedBinary>,
+}
+
+/// Host-identity `soft.transient_notes` key storing the verified `--base-bin`
+/// [`VerifiedShippedBinary`] JSON payload (#4717).
+pub const SHIPPED_BASE_BUILD_INFO_NOTE: &str = "shipped_base_build_info";
+
+/// Host-identity `soft.transient_notes` key storing the verified `--peak-bin`
+/// [`VerifiedShippedBinary`] JSON payload (#4717).
+pub const SHIPPED_PEAK_BUILD_INFO_NOTE: &str = "shipped_peak_build_info";
+
+impl ShippedBinariesMetadata {
+    /// Returns `true` when neither `--base-bin` nor `--peak-bin` was recorded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.base.is_none() && self.peak.is_none()
+    }
+
+    /// Returns the verified shipped binary matching `axis`, if one was supplied.
+    #[must_use]
+    pub fn for_axis(&self, axis: CompileAxis) -> Option<&VerifiedShippedBinary> {
+        match axis {
+            CompileAxis::Base => self.base.as_ref(),
+            CompileAxis::Peak => self.peak.as_ref(),
+        }
+    }
+
+    /// Records verified shipped binary metadata into the campaign [`HostIdentity`]
+    /// card so every serialized [`CompetitiveReport`] carries the verified
+    /// `--build-info-json` payloads (#4717).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if serialization fails.
+    pub fn record_into_host(&self, host: &mut HostIdentity) -> Result<(), MicroError> {
+        for (note_key, version_key, entry) in [
+            (
+                SHIPPED_BASE_BUILD_INFO_NOTE,
+                "shipped-base-bin",
+                self.base.as_ref(),
+            ),
+            (
+                SHIPPED_PEAK_BUILD_INFO_NOTE,
+                "shipped-peak-bin",
+                self.peak.as_ref(),
+            ),
+        ] {
+            if let Some(verified) = entry {
+                let encoded =
+                    serde_json::to_string(verified).map_err(|source| MicroError::Json {
+                        context: format!("serializing `{note_key}` shipped binary metadata"),
+                        source,
+                    })?;
+                host.soft
+                    .transient_notes
+                    .insert(note_key.to_owned(), encoded);
+                let pgo_label = verified
+                    .build_info
+                    .pgo_corpus_sha256
+                    .as_deref()
+                    .unwrap_or("none");
+                host.soft.pinned_versions.insert(
+                    version_key.to_owned(),
+                    format!(
+                        "{} (profile={}, allocator={}, pgo={pgo_label}, dirty={})",
+                        verified.build_info.commit_sha,
+                        verified.build_info.profile,
+                        verified.build_info.allocator,
+                        verified.build_info.tree_dirty
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Extracts verified shipped binary metadata recorded on a campaign [`HostIdentity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if a recorded entry cannot be parsed.
+    pub fn from_host(host: &HostIdentity) -> Result<Self, MicroError> {
+        let parse = |key: &str| -> Result<Option<VerifiedShippedBinary>, MicroError> {
+            host.soft
+                .transient_notes
+                .get(key)
+                .map(|raw| {
+                    serde_json::from_str::<VerifiedShippedBinary>(raw).map_err(|source| {
+                        MicroError::Json {
+                            context: format!("parsing `{key}` shipped binary metadata"),
+                            source,
+                        }
+                    })
+                })
+                .transpose()
+        };
+        Ok(Self {
+            base: parse(SHIPPED_BASE_BUILD_INFO_NOTE)?,
+            peak: parse(SHIPPED_PEAK_BUILD_INFO_NOTE)?,
+        })
+    }
+}
+
+/// Invokes `<bin> --build-info-json` and parses its compile-time
+/// [`ShippedBinaryBuildInfo`] JSON payload (#4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if the executable cannot be spawned,
+/// exits non-zero, emits non-UTF-8 or malformed JSON, or leaves mandatory
+/// metadata fields empty.
+pub fn probe_shipped_binary_build_info(bin: &Path) -> Result<ShippedBinaryBuildInfo, MicroError> {
+    let output = Command::new(bin)
+        .arg(BUILD_INFO_JSON_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| {
+            MicroError::InvalidArgument(format!(
+                "failed to invoke `{}` {BUILD_INFO_JSON_FLAG}: {err}",
+                bin.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(MicroError::InvalidArgument(format!(
+            "shipped binary `{}` {BUILD_INFO_JSON_FLAG} exited with {}: {}",
+            bin.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "shipped binary `{}` {BUILD_INFO_JSON_FLAG} emitted non-UTF-8 output: {err}",
+            bin.display()
+        ))
+    })?;
+    let info: ShippedBinaryBuildInfo = serde_json::from_str(stdout.trim()).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "parsing `{}` {BUILD_INFO_JSON_FLAG} payload: {err}",
+            bin.display()
+        ))
+    })?;
+    for (field, value) in [
+        ("allocator", info.allocator.as_str()),
+        ("profile", info.profile.as_str()),
+        ("target_triple", info.target_triple.as_str()),
+        ("commit_sha", info.commit_sha.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(MicroError::InvalidArgument(format!(
+                "shipped binary `{}` reported empty `{field}` in {BUILD_INFO_JSON_FLAG}",
+                bin.display()
+            )));
+        }
+    }
+    Ok(info)
+}
+
+/// Probes `bin` via `--build-info-json` and, on publishable runs, enforces a
+/// clean working tree (`tree_dirty == false`), `commit_sha == expected_head`,
+/// release optimization profile, and compile-axis build metadata parity
+/// (`Base` without PGO/symbol ordering; `Peak` with held-out PGO and `mimalloc`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if probing fails or any publishable
+/// verification gate is violated.
+pub fn verify_shipped_binary(
+    bin: &Path,
+    axis: CompileAxis,
+    expected_head: &str,
+    publishable: bool,
+) -> Result<VerifiedShippedBinary, MicroError> {
+    let build_info = probe_shipped_binary_build_info(bin)?;
+    if publishable {
+        if build_info.tree_dirty {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses dirty `{}` shipped binary `{}` (`tree_dirty == true`)",
+                axis.label(),
+                bin.display()
+            )));
+        }
+        let head = expected_head.trim();
+        if head.is_empty() || head == "unknown" || build_info.commit_sha != head {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}`: commit_sha `{}` != HEAD `{head}`",
+                axis.label(),
+                bin.display(),
+                build_info.commit_sha
+            )));
+        }
+        if build_info.profile.eq_ignore_ascii_case("debug")
+            || build_info.profile.eq_ignore_ascii_case("dev")
+        {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}` built with non-release profile `{}`",
+                axis.label(),
+                bin.display(),
+                build_info.profile
+            )));
+        }
+        match axis {
+            CompileAxis::Base => {
+                if build_info.pgo_corpus_sha256.is_some() {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `base` shipped binary `{}` with PGO enabled (`pgo_corpus_sha256` present)",
+                        bin.display()
+                    )));
+                }
+                if build_info.symbol_ordering {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `base` shipped binary `{}` with `symbol_ordering == true`",
+                        bin.display()
+                    )));
+                }
+            }
+            CompileAxis::Peak => {
+                let has_pgo = build_info
+                    .pgo_corpus_sha256
+                    .as_deref()
+                    .is_some_and(|sha| !sha.trim().is_empty());
+                if !has_pgo {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `peak` shipped binary `{}` without `pgo_corpus_sha256`",
+                        bin.display()
+                    )));
+                }
+                if !build_info.allocator.eq_ignore_ascii_case("mimalloc") {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable compare refuses `peak` shipped binary `{}` using allocator `{}` (expected `mimalloc`)",
+                        bin.display(),
+                        build_info.allocator
+                    )));
+                }
+            }
+        }
+    }
+    Ok(VerifiedShippedBinary {
+        axis,
+        path: bin.to_path_buf(),
+        build_info,
+    })
+}
+
+/// Verifies any explicitly supplied `--base-bin` and `--peak-bin` executables
+/// before executing Layer 3 trials (#4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if either supplied binary fails
+/// `--build-info-json` probing or publishable verification.
+pub fn verify_requested_shipped_binaries(
+    base_bin: Option<&Path>,
+    peak_bin: Option<&Path>,
+    expected_head: &str,
+    publishable: bool,
+) -> Result<ShippedBinariesMetadata, MicroError> {
+    let base = base_bin
+        .map(|path| verify_shipped_binary(path, CompileAxis::Base, expected_head, publishable))
+        .transpose()?;
+    let peak = peak_bin
+        .map(|path| verify_shipped_binary(path, CompileAxis::Peak, expected_head, publishable))
+        .transpose()?;
+    Ok(ShippedBinariesMetadata { base, peak })
+}
 
 /// Campaign tier selector (`core` < 20 min on quiet CCX53, `full` all registered).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -140,24 +483,80 @@ pub fn selected_axis_pairs(include_base_default: bool) -> Vec<(CompileAxis, Guar
     pairs
 }
 
-/// Summary figures consumed by `xtask::targets` (ADR 0134).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Explicit named cell binding [`TargetsSummary`] throughput, peak memory,
+/// `site_pages`, and `concurrency` to one measured cell (#4449).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetsCell {
+    /// Scenario / family name (for example `"raw"`).
+    pub family: String,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
+    /// Site page count measured in this cell.
+    pub site_pages: u64,
+    /// Worker concurrency measured in this cell.
+    pub concurrency: u32,
+}
+
+impl Default for TargetsCell {
+    fn default() -> Self {
+        Self {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 0,
+            concurrency: 0,
+        }
+    }
+}
+
+/// One Spider size-cell measurement binding `site_pages`, `concurrency`, and
+/// tagged peak resident memory to a single measured cell (#4449).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetsSizePoint {
+    /// Site page count measured at this point.
+    pub site_pages: u64,
+    /// Worker concurrency measured at this point.
+    pub concurrency: u32,
+    /// Tagged Spider peak resident memory in bytes (`memory.peak`).
+    pub spider_peak_memory_bytes: Metric<u64>,
+}
+
+/// Summary figures consumed by `xtask::targets` (ADR 0134, #4449).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetsSummary {
-    /// Foxhound peak verified pages/sec across raw/handled crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foxhound_pages_per_sec: Option<f64>,
-    /// Spider peak verified pages/sec across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spider_pages_per_sec: Option<f64>,
-    /// Spider peak resident memory in bytes (`memory.peak`) across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spider_peak_memory_bytes: Option<u64>,
-    /// Spider peak resident memory in bytes keyed by site page count (`100`, `1000`, `10000`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub spider_peak_bytes_by_pages: BTreeMap<u64, u64>,
-    /// Foxhound peak resident memory in bytes (`memory.peak`) across matched crawl cells.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foxhound_peak_memory_bytes: Option<u64>,
+    /// Explicit named cell to which all throughput and peak-memory figures are bound.
+    pub cell: TargetsCell,
+    /// Foxhound verified pages/sec measured in `cell`.
+    pub foxhound_pages_per_sec: Metric<f64>,
+    /// Spider verified pages/sec measured in `cell`.
+    pub spider_pages_per_sec: Metric<f64>,
+    /// Spider peak resident memory in bytes (`memory.peak`) measured in `cell`.
+    pub spider_peak_memory_bytes: Metric<u64>,
+    /// Foxhound peak resident memory in bytes (`memory.peak`) measured in `cell`.
+    pub foxhound_peak_memory_bytes: Metric<u64>,
+    /// Spider peak resident memory points with explicit `(site_pages, concurrency)` binding.
+    pub spider_size_points: Vec<TargetsSizePoint>,
+}
+
+impl Default for TargetsSummary {
+    fn default() -> Self {
+        Self {
+            cell: TargetsCell::default(),
+            foxhound_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
+            foxhound_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
+            spider_size_points: Vec::new(),
+        }
+    }
 }
 
 /// Request parameters for [`run_competitive_campaign`].
@@ -173,7 +572,7 @@ pub struct CompareRequest {
     pub tier: CampaignTier,
     /// Optional explicit competitor subset.
     pub competitors: Vec<String>,
-    /// Scenarios to run (default: `["raw", "polite", "extraction"]`).
+    /// Scenarios to run (default: [`DEFAULT_COMPARE_SCENARIOS`]).
     pub scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (default: `5`).
     pub blocks: u32,
@@ -187,6 +586,8 @@ pub struct CompareRequest {
     pub include_base_default: bool,
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     pub allow_dev_slot: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    pub quiet_cores: Vec<u32>,
     /// Allow invalidated artifact emission instead of aborting on dev host noise.
     pub allow_invalidated_artifact: bool,
     /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
@@ -204,6 +605,10 @@ pub struct CompareRequest {
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
     /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
     pub collie_ablation: Option<PathBuf>,
+    /// Optional explicit shipped `Base` executable verified via `--build-info-json` (#4717).
+    pub base_bin: Option<PathBuf>,
+    /// Optional explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
+    pub peak_bin: Option<PathBuf>,
     /// Optional registry directory override.
     pub registry_dir: Option<PathBuf>,
     /// Optional workspace root override.
@@ -265,6 +670,16 @@ impl CompetitiveReport {
             .as_ref()
             .map(collie::CollieScenarioReport::format_markdown)
     }
+
+    /// Returns the verified shipped `Base` and `Peak` executable `BuildInfo`
+    /// metadata recorded into this campaign report (#4717).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Json`] if recorded shipped-binary metadata is malformed.
+    pub fn shipped_binaries(&self) -> Result<ShippedBinariesMetadata, MicroError> {
+        ShippedBinariesMetadata::from_host(&self.host)
+    }
 }
 
 /// Runs a Layer 3 orthogonal 2-axis competitive campaign on the native [`HostBackend`].
@@ -320,6 +735,18 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         .workspace_root
         .clone()
         .unwrap_or_else(default_workspace_root);
+    let commit_sha = resolve_git_head_sha(&workspace_root);
+    let execution_class = if req.allow_dev_slot {
+        ExecutionClass::DevIsolated
+    } else {
+        ExecutionClass::StrictExclusive
+    };
+    let shipped_binaries = verify_requested_shipped_binaries(
+        req.base_bin.as_deref(),
+        req.peak_bin.as_deref(),
+        &commit_sha,
+        execution_class.publishable(),
+    )?;
     let registry_dir = req
         .registry_dir
         .clone()
@@ -335,6 +762,34 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     }
 
     let axes = selected_axis_pairs(req.include_base_default);
+    let scenarios = resolve_compare_scenarios(&req.scenarios);
+    let needs_canonical_chrome = axes.iter().any(|&(compile, guarantee)| {
+        scenarios.iter().any(|scenario| {
+            selected.iter().any(|comp| {
+                comp.manifest.profiles.get(compile, guarantee).is_some()
+                    && comp
+                        .manifest
+                        .scenarios
+                        .get(scenario.as_str())
+                        .is_some_and(|cap| {
+                            cap.supported
+                                && (scenario_requires_canonical_chrome(scenario)
+                                    || (scenario == "extraction" && comp.manifest.name == "collie"))
+                        })
+            })
+        })
+    });
+    let canonical_chrome: Option<CanonicalChrome> = if needs_canonical_chrome {
+        Some(
+            resolve_canonical_chrome(None, None).map_err(|detail| MicroError::WorkerFailed {
+                brick: "compare".to_owned(),
+                detail,
+            })?,
+        )
+    } else {
+        None
+    };
+
     for comp in &selected {
         for &(compile, guarantee) in &axes {
             if let Some(profile) = comp.manifest.profiles.get(compile, guarantee) {
@@ -357,11 +812,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
-    let execution_class = if req.allow_dev_slot {
-        ExecutionClass::DevIsolated
-    } else {
-        ExecutionClass::StrictExclusive
-    };
     let network_shaper = req
         .network_profile
         .resolve_shaper_mode(req.netem)
@@ -375,7 +825,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             lock_already_held,
             page_cache: PageCacheMode::Unchanged,
             network_shaper,
-            quiet_cores: &[],
+            quiet_cores: &req.quiet_cores,
             lock_path: req.lock_path.as_deref(),
             build_profile: "auto",
             reproduction_command: &req.reproduction_command,
@@ -383,31 +833,68 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         backend,
     )?;
 
+    let mut host_identity = session.host_identity;
+    let session_core_assignment = session.core_assignment.clone();
+    let session_tool_cores: Vec<u32> = session_core_assignment
+        .as_ref()
+        .map_or_else(Vec::new, |c| c.tool_cores.clone());
+    let caps = backend.capabilities();
+    let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let block_gate_req = GateRequest {
+        execution_class,
+        workload_kind: WorkloadKind::TimedWall,
+        page_cache: PageCacheMode::Unchanged,
+        network_shaper,
+        logical_cpus,
+        reserved_quiet_cores: req.quiet_cores.clone(),
+        allow_invalidated_artifact: req.allow_invalidated_artifact,
+    };
+    let mut block_thresholds = QuietThresholds::default();
+    if execution_class == ExecutionClass::DevIsolated {
+        block_thresholds.max_wait_seconds = 0;
+    }
+
     let pg = ProvingGroundHandle::start_with_network(
         req.seed,
         req.proving_ground_bin.as_deref(),
         req.network_profile,
         network_shaper,
     )?;
+    let network_invalidation = evaluate_network_shaper_invalidation(
+        req.network_profile,
+        network_shaper,
+        pg.serve_line().map(|line| &line.network),
+    );
+    if let Some(reason) = &network_invalidation {
+        if !req.allow_invalidated_artifact {
+            return Err(MicroError::Host(HostError::ExecutionFailed {
+                detail: format!("invalidated_network: {reason}"),
+            }));
+        }
+        host_identity
+            .soft
+            .transient_notes
+            .insert("network_shaper_invalidation".to_owned(), reason.clone());
+    }
     let mut new_records = Vec::new();
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
-    let host_invalidation = (!session.host_warnings.is_empty()
-        && !session.host_identity.is_publishable())
-    .then(|| session.host_warnings.join("; "));
-
-    let scenarios = if req.scenarios.is_empty() {
-        vec![
-            "raw".to_owned(),
-            "polite".to_owned(),
-            "extraction".to_owned(),
-        ]
-    } else {
-        req.scenarios.clone()
-    };
-
-    let commit_sha = resolve_git_head_sha(&workspace_root);
+    let mut session_invalidation =
+        if !session.host_warnings.is_empty() && !host_identity.is_publishable() {
+            InvalidationState::InvalidatedHost {
+                reason: session.host_warnings.join("; "),
+            }
+        } else {
+            InvalidationState::Valid
+        };
+    if let Some(reason) = &network_invalidation {
+        session_invalidation =
+            session_invalidation.combine(&InvalidationState::InvalidatedNetwork {
+                reason: reason.clone(),
+            });
+    }
+    let mut any_invalidation = !session_invalidation.is_valid();
 
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
@@ -424,6 +911,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             if eligible.is_empty() {
                 continue;
             }
+            let scenario_uses_chrome = |comp: &LoadedCompetitor| -> bool {
+                scenario_requires_canonical_chrome(scenario)
+                    || (scenario == "extraction" && comp.manifest.name == "collie")
+            };
             // Maintain one persistent warm session per eligible competitor across
             // all blocks of this (axis, scenario) cell so warm trials reuse the
             // process instead of restarting on every trial (F5).
@@ -437,13 +928,20 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
-                    match WarmAdapterSession::start(
+                    let mut effective_profile = profile.clone();
+                    if scenario_uses_chrome(comp)
+                        && let Some(chrome) = &canonical_chrome
+                    {
+                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
+                    }
+                    match WarmAdapterSession::start_with_class(
                         backend,
                         comp,
-                        profile,
-                        &[],
+                        &effective_profile,
+                        &session_tool_cores,
                         PageCacheMode::Unchanged,
                         Duration::from_secs(30),
+                        execution_class,
                     ) {
                         Ok(warm) => {
                             warm_sessions.insert(comp.manifest.name.clone(), warm);
@@ -481,15 +979,58 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 }
             }
 
+            let cell_records_start = new_records.len();
             for block in 0..req.blocks.max(1) {
+                let block_wait_started = Instant::now();
+                let block_decision = match evaluate_block_start(
+                    &caps,
+                    &block_gate_req,
+                    &block_thresholds,
+                    || probe_for_class(backend, execution_class, &req.quiet_cores),
+                    sleep_seconds,
+                    || block_wait_started.elapsed().as_secs(),
+                ) {
+                    Ok(decision) => decision,
+                    Err(err) => {
+                        close_warm_sessions(warm_sessions);
+                        return Err(MicroError::Host(err));
+                    }
+                };
+                let (block_cores, mut block_invalidation) = match block_decision {
+                    GateDecision::Proceed {
+                        core_assignment, ..
+                    } => {
+                        let cores = core_assignment
+                            .as_ref()
+                            .or(session_core_assignment.as_ref())
+                            .map_or_else(Vec::new, |c| c.tool_cores.clone());
+                        (cores, session_invalidation.clone())
+                    }
+                    GateDecision::Invalidated { reasons, .. } => {
+                        any_invalidation = true;
+                        host_identity =
+                            host_identity.invalidated(HostFailureStatus::InvalidatedHost);
+                        let inv =
+                            session_invalidation.combine(&InvalidationState::InvalidatedHost {
+                                reason: reasons.join("; "),
+                            });
+                        (session_tool_cores.clone(), inv)
+                    }
+                };
+
+                let block_records_start = new_records.len();
                 let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
                 shuffle_indices(&mut order, &mut rng);
-                for idx in order {
+                let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
+                for (pos, idx) in order.iter().copied().enumerate() {
                     let (comp, ref arm_name, guard_mode) = scheduled_rows[idx];
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
-                    pg.reset_observations()?;
+                    if let Err(err) = pg.reset_observations() {
+                        close_warm_sessions(warm_sessions);
+                        return Err(err);
+                    }
                     let mut spec = build_smoke_spec(
                         scenario,
                         &pg,
@@ -499,6 +1040,21 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         req.trial_timeout,
                     );
                     spec.concurrency = req.concurrency.max(1);
+                    if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
+                        && let Some(verified) = shipped_binaries.for_axis(compile)
+                    {
+                        spec.extra.insert(
+                            "shipped_bin".to_owned(),
+                            serde_json::Value::String(verified.path.display().to_string()),
+                        );
+                    }
+                    let mut effective_profile = profile.clone();
+                    if scenario_uses_chrome(comp)
+                        && let Some(chrome) = &canonical_chrome
+                    {
+                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
+                        inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+                    }
                     if let Some(mode) = guard_mode {
                         apply_collie_scenario_spec(&mut spec, mode);
                     }
@@ -510,8 +1066,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let exec = execute_trial_symmetric(
                         backend,
                         comp,
-                        profile,
+                        &effective_profile,
                         req.lifecycle,
+                        &block_cores,
                         &mut warm_sessions,
                         &warm_start_errors,
                         &attempt_id,
@@ -521,7 +1078,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let record = build_trial_record(
                         req,
                         &commit_sha,
-                        &session.host_identity,
+                        &host_identity,
                         comp,
                         arm_name,
                         scenario,
@@ -533,14 +1090,56 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &exec,
                         obs.as_ref(),
                         extraction_answers.as_ref(),
-                        host_invalidation.as_deref(),
+                        &block_invalidation,
                     );
                     new_records.push(record);
+
+                    let done_in_block = pos + 1;
+                    let is_mid_or_post =
+                        mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
+                    if is_mid_or_post {
+                        let probe =
+                            match probe_for_class(backend, execution_class, &req.quiet_cores) {
+                                Ok(probe) => probe,
+                                Err(err) => {
+                                    close_warm_sessions(warm_sessions);
+                                    return Err(MicroError::Host(err));
+                                }
+                            };
+                        if let Err(boxed) = evaluate_mid_block_breach(
+                            &probe,
+                            &block_gate_req,
+                            &block_thresholds,
+                            &host_identity,
+                        ) {
+                            let (invalidated_identity, host_err) = *boxed;
+                            if !req.allow_invalidated_artifact {
+                                close_warm_sessions(warm_sessions);
+                                return Err(MicroError::Host(host_err));
+                            }
+                            any_invalidation = true;
+                            host_identity = invalidated_identity;
+                            let breach = InvalidationState::InvalidatedHost {
+                                reason: host_err.to_string(),
+                            };
+                            block_invalidation = block_invalidation.combine(&breach);
+                            for rec in &mut new_records[block_records_start..] {
+                                rec.invalidation = rec.invalidation.combine(&breach);
+                            }
+                        }
+                    }
                 }
             }
 
-            for (_, warm) in warm_sessions {
-                let _ = warm.close();
+            for (comp_name, warm) in warm_sessions {
+                let survivors = warm.close();
+                if survivors > 0 {
+                    propagate_warm_close_orphans(
+                        &mut new_records[cell_records_start..],
+                        &comp_name,
+                        survivors,
+                    );
+                }
             }
         }
     }
@@ -580,17 +1179,29 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         &["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM],
         &stats_cfg,
     );
-    let targets_summary = compute_targets_summary(&views, req.pages.max(1));
+    let targets_cell = TargetsCell {
+        family: "raw".to_owned(),
+        compile_axis: CompileAxis::Peak,
+        guarantee_axis: GuaranteeAxis::Matched,
+        network_profile: req.network_profile,
+        site_pages: req.pages.max(1),
+        concurrency: req.concurrency.max(1),
+    };
+    let targets_summary = compute_targets_summary(&views, &targets_cell);
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
+
+    shipped_binaries.record_into_host(&mut host_identity)?;
 
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
         commit: commit_sha,
         campaign: req.campaign.clone(),
         execution_class,
-        publishable: execution_class.publishable() && host_invalidation.is_none(),
-        host: session.host_identity,
+        publishable: execution_class.publishable()
+            && host_identity.is_publishable()
+            && !any_invalidation,
+        host: host_identity,
         axes,
         rate_card,
         views,
@@ -604,6 +1215,119 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     write_pretty_json(req.json_out.as_deref(), &report, "CompetitiveReport")?;
 
     Ok(report)
+}
+
+/// Evaluates the Proving ground `ServeLine.network` calibration payload against
+/// the requested [`NetworkLatencyProfile`] and [`NetworkShaperMode`], returning
+/// an invalidation reason when calibration is out of tolerance, time metrics
+/// are unavailable, or the active profile/shaper disagrees (#4447).
+#[must_use]
+pub fn evaluate_network_shaper_invalidation(
+    network_profile: NetworkLatencyProfile,
+    shaper_mode: NetworkShaperMode,
+    network_report: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(report) = network_report {
+        let time_metrics = report
+            .get("time_metrics")
+            .and_then(serde_json::Value::as_str);
+        let calibration = report.get("calibration");
+        let within_tolerance = calibration
+            .and_then(|c| c.get("within_tolerance"))
+            .and_then(serde_json::Value::as_bool);
+        if time_metrics == Some("unavailable") || within_tolerance == Some(false) {
+            let profile = report
+                .get("profile")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| network_profile.proving_ground_arg());
+            let shaper = report
+                .get("shaper")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let target_us = calibration
+                .and_then(|c| c.get("round_trip_microseconds"))
+                .and_then(serde_json::Value::as_u64);
+            let added_us = calibration
+                .and_then(|c| c.get("added_median_microseconds"))
+                .and_then(serde_json::Value::as_i64);
+            return Some(format!(
+                "network shaper calibration out of tolerance for profile `{profile}` (shaper=`{shaper}`, time_metrics=`{}`, target_rtt_us={target_us:?}, added_median_us={added_us:?})",
+                time_metrics.unwrap_or("missing")
+            ));
+        }
+    }
+
+    if !network_profile.is_shaped() {
+        return None;
+    }
+
+    let expected_profile = network_profile.proving_ground_arg();
+    let Some(report) = network_report else {
+        return Some(format!(
+            "shaped network profile `{expected_profile}` missing Proving ground network shaper calibration report"
+        ));
+    };
+
+    let reported_profile = report
+        .get("profile")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("missing");
+    if reported_profile != expected_profile {
+        return Some(format!(
+            "network shaper profile mismatch: expected `{expected_profile}`, Proving ground reported `{reported_profile}`"
+        ));
+    }
+
+    let expected_shaper = match shaper_mode {
+        NetworkShaperMode::KernelTcNetem => "netem",
+        NetworkShaperMode::None | NetworkShaperMode::ProvingGroundUserSpace => "proxy",
+    };
+    let reported_shaper = report
+        .get("shaper")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("missing");
+    if reported_shaper != expected_shaper {
+        return Some(format!(
+            "network shaper mode mismatch for `{expected_profile}`: expected `{expected_shaper}`, Proving ground reported `{reported_shaper}`"
+        ));
+    }
+
+    let within_tolerance = report
+        .get("calibration")
+        .and_then(|c| c.get("within_tolerance"))
+        .and_then(serde_json::Value::as_bool);
+    let time_metrics = report
+        .get("time_metrics")
+        .and_then(serde_json::Value::as_str);
+    if within_tolerance != Some(true) || time_metrics != Some("available") {
+        return Some(format!(
+            "network shaper calibration incomplete for `{expected_profile}` (within_tolerance={within_tolerance:?}, time_metrics={time_metrics:?})"
+        ));
+    }
+
+    None
+}
+
+fn probe_for_class(
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Result<HostProbe, HostError> {
+    if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_reserved_cores(quiet_cores)
+    } else {
+        backend.probe()
+    }
+}
+
+fn sleep_seconds(secs: u64) {
+    std::thread::sleep(Duration::from_secs(secs));
+}
+
+fn close_warm_sessions(warm_sessions: BTreeMap<String, WarmAdapterSession>) {
+    for (_, warm) in warm_sessions {
+        let _ = warm.close();
+    }
 }
 
 fn filter_competitors(
@@ -634,6 +1358,7 @@ fn execute_trial_symmetric(
     comp: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
     preferred: LifecycleKind,
+    pinned_cores: &[u32],
     warm_sessions: &mut BTreeMap<String, WarmAdapterSession>,
     warm_start_errors: &BTreeMap<String, String>,
     attempt_id: &str,
@@ -649,10 +1374,15 @@ fn execute_trial_symmetric(
             .unwrap_or(LifecycleKind::Cold)
     };
     match lifecycle {
-        LifecycleKind::Cold => {
-            run_cold_trial(backend, comp, profile, spec, PageCacheMode::Unchanged, &[])
-                .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
-        }
+        LifecycleKind::Cold => run_cold_trial(
+            backend,
+            comp,
+            profile,
+            spec,
+            PageCacheMode::Unchanged,
+            pinned_cores,
+        )
+        .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string())),
         LifecycleKind::Warm => {
             if let Some(session) = warm_sessions.get_mut(&comp.manifest.name) {
                 session
@@ -680,9 +1410,36 @@ fn failed_exec(lifecycle: LifecycleKind, detail: String) -> AdapterTrialExecutio
     }
 }
 
+/// Propagates any non-zero surviving-child count returned by
+/// [`WarmAdapterSession::close`] into every warm trial recorded for `product`
+/// in the current cell, failing those blocks and the cell (#4719).
+pub(crate) fn propagate_warm_close_orphans(
+    cell_records: &mut [Layer3TrialRecord],
+    product: &str,
+    surviving_children: u32,
+) {
+    if surviving_children == 0 {
+        return;
+    }
+    let reason = format!(
+        "warm session for `{product}` left {surviving_children} surviving child process(es) after quit"
+    );
+    for rec in cell_records {
+        if rec.product == product && rec.lifecycle == LifecycleKind::Warm {
+            rec.surviving_children = rec.surviving_children.saturating_add(surviving_children);
+            match &mut rec.failed_reason {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&reason);
+                }
+                None => rec.failed_reason = Some(reason.clone()),
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
 )]
 pub(crate) fn build_trial_record(
@@ -700,7 +1457,7 @@ pub(crate) fn build_trial_record(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
-    host_invalidation: Option<&str>,
+    invalidation: &InvalidationState,
 ) -> Layer3TrialRecord {
     let observed_200 = observations
         .and_then(|obs| ReceivedRequests::read(obs).ok())
@@ -718,7 +1475,9 @@ pub(crate) fn build_trial_record(
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
     let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
-    let (verified, false_success, same_work_ok, oracle_ok, collie_same_work_err) =
+    let extraction_verdict = (scenario == "extraction")
+        .then(|| evaluate_extraction_oracle(exec, extraction_answers, spec.expected_pages));
+    let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
             arm_name,
             scenario,
@@ -727,34 +1486,26 @@ pub(crate) fn build_trial_record(
             adapter_reported,
             observed_200,
             collie_actions.as_ref(),
+            extraction_verdict.as_ref(),
         );
     let timed_out = matches!(exec.termination, RunTermination::TimedOut);
-    let failed_reason = exec
-        .diagnostic
-        .clone()
-        .or(collie_same_work_err)
-        .or_else(|| {
-            exec.output.as_ref().and_then(|o| {
-                if o.ok {
-                    None
-                } else {
-                    Some(
-                        o.error
-                            .clone()
-                            .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
-                    )
-                }
-            })
-        });
+    let failed_reason = exec.diagnostic.clone().or(verification_err).or_else(|| {
+        exec.output.as_ref().and_then(|o| {
+            if o.ok {
+                None
+            } else {
+                Some(
+                    o.error
+                        .clone()
+                        .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
+                )
+            }
+        })
+    });
     let (extraction_f1, extraction_rouge_lsum) =
-        compute_extraction_scores(scenario, exec, extraction_answers);
+        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
     let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
-    let invalidation = match host_invalidation {
-        Some(reason) => InvalidationState::InvalidatedHost {
-            reason: reason.to_owned(),
-        },
-        None => InvalidationState::Valid,
-    };
+    let invalidation = invalidation.clone();
 
     let workload_digest = compute_workload_digest(
         scenario,
@@ -843,6 +1594,10 @@ fn compute_workload_digest(
     hex
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trial verification combines HTTP oracle counts with Collie and extraction verdicts"
+)]
 fn evaluate_trial_verification(
     arm_name: &str,
     scenario: &str,
@@ -851,7 +1606,33 @@ fn evaluate_trial_verification(
     adapter_reported: u64,
     observed_200: u64,
     collie_actions: Option<&collie::CollieActionSummary>,
+    extraction_verdict: Option<&ExtractionOracleVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
+    if let Some(verdict) = extraction_verdict {
+        let verified = if adapter_ok {
+            observed_200
+                .min(adapter_reported)
+                .min(verdict.verified_pages)
+        } else {
+            0
+        };
+        let false_success = if adapter_ok {
+            adapter_reported.saturating_sub(verified)
+        } else {
+            0
+        };
+        let same_work_ok = adapter_ok && verified >= spec.expected_pages;
+        let oracle_ok = adapter_ok
+            && observed_200 >= spec.expected_pages
+            && verdict.verified_pages >= spec.expected_pages
+            && false_success == 0;
+        let err = if adapter_ok {
+            verdict.failure_reason.clone()
+        } else {
+            None
+        };
+        return (verified, false_success, same_work_ok, oracle_ok, err);
+    }
     if scenario != collie::COLLIE_SCENARIO_NAME {
         let verified = if adapter_ok {
             observed_200.min(adapter_reported)
@@ -936,76 +1717,169 @@ fn expected_guard_mode_for_spec(
     }
 }
 
-fn compute_extraction_scores(
-    scenario: &str,
-    exec: &AdapterTrialExecution,
-    answers: Option<&goodfetch_test_support::ArticleAnswers>,
-) -> (Option<f64>, Option<f64>) {
-    if scenario != "extraction" {
-        return (None, None);
-    }
-    let (Some(output), Some(answers)) = (&exec.output, answers) else {
-        return (None, None);
-    };
-    if answers.pages.is_empty() {
-        return (None, None);
-    }
-    let mut f1_sum = 0.0_f64;
-    let mut rouge_sum = 0.0_f64;
-    let mut scored = 0_u64;
-    for answer in &answers.pages {
-        if let Some(item) = output
-            .items
-            .iter()
-            .find(|item| item.url.ends_with(&answer.path))
-        {
-            let pred = item.main_text.as_deref().unwrap_or("");
-            let gold = [goodfetch_test_support::CorpusBlock {
-                kind: goodfetch_test_support::CorpusBlockKind::Paragraph,
-                text: answer.title.clone(),
-            }];
-            let page_score = crate::extraction::score_page(pred, &gold);
-            f1_sum += page_score.f1;
-            rouge_sum += page_score.rouge_lsum;
-            scored += 1;
-        }
-    }
-    if scored == 0 {
-        return (None, None);
-    }
-    #[expect(clippy::cast_precision_loss, reason = "scored page count fits in f64")]
-    let denom = scored as f64;
-    (Some(f1_sum / denom), Some(rouge_sum / denom))
+struct ExtractionOracleVerdict {
+    verified_pages: u64,
+    mean_f1: Option<f64>,
+    mean_rouge_lsum: Option<f64>,
+    failure_reason: Option<String>,
 }
 
-/// Extracts Foxhound throughput and Spider peak memory bars for `xtask::targets`.
-#[must_use]
-pub fn compute_targets_summary(views: &[CellThreePlusOneViews], site_pages: u64) -> TargetsSummary {
-    let mut summary = TargetsSummary::default();
-    let mut best_by_arm: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
-    for view in views {
-        if !view.invalidation.is_valid() || view.view1_raw.verified_results == 0 {
-            continue;
-        }
-        let entry = best_by_arm.entry(view.arm.as_str()).or_insert((0.0, 0));
-        if view.view1_raw.throughput_verified_per_sec > entry.0 {
-            entry.0 = view.view1_raw.throughput_verified_per_sec;
-        }
-        if let Some(peak) = view.view2_per_verified.peak_memory_bytes.copied_value()
-            && peak > entry.1
+fn evaluate_extraction_oracle(
+    exec: &AdapterTrialExecution,
+    answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    expected_pages: u64,
+) -> ExtractionOracleVerdict {
+    let Some(answers) = answers.filter(|a| !a.pages.is_empty()) else {
+        return ExtractionOracleVerdict {
+            verified_pages: 0,
+            mean_f1: None,
+            mean_rouge_lsum: None,
+            failure_reason: Some(
+                "extraction oracle missing Proving ground `/article-answers` reference".to_owned(),
+            ),
+        };
+    };
+    let Some(output) = &exec.output else {
+        return ExtractionOracleVerdict {
+            verified_pages: 0,
+            mean_f1: None,
+            mean_rouge_lsum: None,
+            failure_reason: None,
+        };
+    };
+
+    let mut f1_sum = 0.0_f64;
+    let mut rouge_sum = 0.0_f64;
+    let mut matched_items = 0_u64;
+    let mut verified_pages = 0_u64;
+    let mut page_failures = Vec::new();
+
+    for answer in &answers.pages {
+        let mut best_score: Option<crate::extraction::PageQualityScore> = None;
+        for item in output
+            .items
+            .iter()
+            .filter(|item| item.url.ends_with(&answer.path))
         {
-            entry.1 = peak;
+            let candidate_text = item.main_text.as_deref().unwrap_or("");
+            let score = crate::extraction::score_article_page(candidate_text, answer);
+            let replace = match best_score {
+                None => true,
+                Some(best) => {
+                    let cur_ok = score.meets_article_oracle();
+                    let best_ok = best.meets_article_oracle();
+                    (cur_ok && !best_ok)
+                        || (cur_ok == best_ok
+                            && (score.f1 > best.f1
+                                || ((score.f1 - best.f1).abs() < 1e-12
+                                    && score.rouge_lsum > best.rouge_lsum)))
+                }
+            };
+            if replace {
+                best_score = Some(score);
+            }
+        }
+        match best_score {
+            Some(score) => {
+                matched_items += 1;
+                f1_sum += score.f1;
+                rouge_sum += score.rouge_lsum;
+                if score.meets_article_oracle() {
+                    verified_pages += 1;
+                } else if page_failures.len() < 3 {
+                    page_failures.push(format!(
+                        "{}: recall={:.2} f1={:.2} (min {:.2}/{:.2})",
+                        answer.path,
+                        score.recall,
+                        score.f1,
+                        crate::extraction::MIN_ARTICLE_EXTRACTION_RECALL,
+                        crate::extraction::MIN_ARTICLE_EXTRACTION_F1
+                    ));
+                }
+            }
+            None => {
+                if page_failures.len() < 3 {
+                    page_failures.push(format!("{}: missing item", answer.path));
+                }
+            }
         }
     }
-    if let Some(&(rate, mem)) = best_by_arm.get("foxhound") {
-        summary.foxhound_pages_per_sec = (rate > 0.0).then_some(rate);
-        summary.foxhound_peak_memory_bytes = (mem > 0).then_some(mem);
+
+    let (mean_f1, mean_rouge_lsum) = if matched_items == 0 && !output.ok {
+        (None, None)
+    } else {
+        #[expect(clippy::cast_precision_loss, reason = "answer page count fits in f64")]
+        let denom = answers.pages.len() as f64;
+        (Some(f1_sum / denom), Some(rouge_sum / denom))
+    };
+
+    let failure_reason = if verified_pages < expected_pages {
+        let detail = if page_failures.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", page_failures.join("; "))
+        };
+        Some(format!(
+            "extraction oracle verified only {verified_pages}/{expected_pages} article page(s) against full reference body{detail}"
+        ))
+    } else {
+        None
+    };
+
+    ExtractionOracleVerdict {
+        verified_pages,
+        mean_f1,
+        mean_rouge_lsum,
+        failure_reason,
     }
-    if let Some(&(rate, mem)) = best_by_arm.get("spider") {
-        summary.spider_pages_per_sec = (rate > 0.0).then_some(rate);
-        summary.spider_peak_memory_bytes = (mem > 0).then_some(mem);
-        if mem > 0 && site_pages > 0 {
-            summary.spider_peak_bytes_by_pages.insert(site_pages, mem);
+}
+
+/// Extracts Foxhound and Spider throughput and peak memory bars for `xtask::targets`,
+/// strictly bound to the single explicit named [`TargetsCell`] (#4449).
+#[must_use]
+pub fn compute_targets_summary(
+    views: &[CellThreePlusOneViews],
+    cell: &TargetsCell,
+) -> TargetsSummary {
+    let mut summary = TargetsSummary {
+        cell: cell.clone(),
+        ..TargetsSummary::default()
+    };
+    let matching_view = |arm: &str| {
+        views.iter().find(|view| {
+            view.invalidation.is_valid()
+                && view.view1_raw.verified_results > 0
+                && view.arm == arm
+                && view.family == cell.family
+                && view.compile_axis == cell.compile_axis
+                && view.guarantee_axis == cell.guarantee_axis
+                && view.concurrency == cell.concurrency
+                && view.network_profile == cell.network_profile
+        })
+    };
+
+    if let Some(view) = matching_view("foxhound") {
+        let rate = view.view1_raw.throughput_verified_per_sec;
+        if rate.is_finite() && rate > 0.0 {
+            summary.foxhound_pages_per_sec = Metric::Measured(rate);
+        }
+        summary.foxhound_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();
+    }
+    if let Some(view) = matching_view("spider") {
+        let rate = view.view1_raw.throughput_verified_per_sec;
+        if rate.is_finite() && rate > 0.0 {
+            summary.spider_pages_per_sec = Metric::Measured(rate);
+        }
+        summary.spider_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();
+        if summary.spider_peak_memory_bytes.is_present()
+            && cell.site_pages > 0
+            && cell.concurrency > 0
+        {
+            summary.spider_size_points.push(TargetsSizePoint {
+                site_pages: cell.site_pages,
+                concurrency: cell.concurrency,
+                spider_peak_memory_bytes: summary.spider_peak_memory_bytes.clone(),
+            });
         }
     }
     summary
@@ -1019,6 +1893,10 @@ fn shuffle_indices(indices: &mut [usize], rng: &mut ChaCha20Rng) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit-test mock HostBackend and loopback stub Proving ground use synchronous atomics, mutexes, and TcpListener"
+)]
 mod tests {
     use super::*;
     use crate::adapter::AdapterTrialOutput;
@@ -1044,12 +1922,15 @@ mod tests {
             lifecycle: LifecycleKind::Cold,
             include_base_default: false,
             allow_dev_slot: true,
+            quiet_cores: Vec::new(),
             allow_invalidated_artifact: true,
             network_profile: NetworkLatencyProfile::None,
             netem: false,
             seed,
             trial_timeout: Duration::from_secs(10),
             workspace_root: Some(ws),
+            base_bin: None,
+            peak_bin: None,
             registry_dir: None,
             lock_path: None,
             proving_ground_bin: None,
@@ -1141,7 +2022,7 @@ mod tests {
             &exec,
             Some(&obs),
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert_eq!(rec.verified_results, 0);
         assert!(!rec.same_work_ok);
@@ -1222,7 +2103,7 @@ mod tests {
             &make_exec(Some(1)),
             None,
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert!(!missing.same_work_ok);
         assert!(
@@ -1250,7 +2131,7 @@ mod tests {
             &make_exec(Some(2)),
             None,
             None,
-            None,
+            &InvalidationState::Valid,
         );
         assert!(valid.same_work_ok);
         assert!(valid.oracle_ok);
@@ -1268,6 +2149,1422 @@ mod tests {
         assert!(
             err.to_string().contains("--redo-reason"),
             "unexpected error: {err}"
+        );
+    }
+
+    fn make_passing_warm_trial(
+        req: &CompareRequest,
+        host: &HostIdentity,
+        comp: &LoadedCompetitor,
+        spec: &AdapterTrialSpec,
+        attempt_id: &str,
+    ) -> Layer3TrialRecord {
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.2,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 5,
+                items: Vec::new(),
+                browser_launched: false,
+                elapsed_ms: 200.0,
+                collie_actions: None,
+            }),
+            diagnostic: None,
+        };
+        let mut rec = build_trial_record(
+            req,
+            "abc123",
+            host,
+            comp,
+            &comp.manifest.name,
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            attempt_id,
+            spec,
+            &exec,
+            None,
+            None,
+            &InvalidationState::Valid,
+        );
+        rec.verified_results = 5;
+        rec.same_work_ok = true;
+        rec.oracle_ok = true;
+        rec
+    }
+
+    #[test]
+    fn propagate_warm_close_orphans_fails_cell_and_preserves_other_products() {
+        let ws = default_workspace_root();
+        let foxhound = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let spider = load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws)
+            .expect("load spider");
+        let req = test_compare_request(ws, "foxhound", "raw", 5, 42);
+        let host = test_host_identity();
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://realistic.localhost:8080/sites/5/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 5,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+
+        let mut records = vec![
+            make_passing_warm_trial(&req, &host, &foxhound, &spec, "fx-b0"),
+            make_passing_warm_trial(&req, &host, &spider, &spec, "sp-b0"),
+        ];
+        assert!(!records[0].is_failed_or_disqualified());
+        assert!(!records[1].is_failed_or_disqualified());
+
+        propagate_warm_close_orphans(&mut records, "foxhound", 2);
+
+        assert_eq!(records[0].surviving_children, 2);
+        assert!(records[0].is_failed_or_disqualified());
+        assert!(
+            records[0]
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("2 surviving child")),
+            "expected surviving child diagnostic, got {:?}",
+            records[0].failed_reason
+        );
+        assert_eq!(records[1].surviving_children, 0);
+        assert!(!records[1].is_failed_or_disqualified());
+
+        let views = build_views(&records, &ComputeRateCard::default_public()).expect("views");
+        let fx_view = views
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("foxhound view");
+        let sp_view = views
+            .iter()
+            .find(|v| v.arm == "spider")
+            .expect("spider view");
+        assert_eq!(fx_view.blocks_completed, 0);
+        assert!((fx_view.completion_rate - 0.0).abs() < 1e-12);
+        assert_eq!(sp_view.blocks_completed, 1);
+        assert!((sp_view.completion_rate - 1.0).abs() < 1e-12);
+    }
+
+    struct MockCompareBackend {
+        probes: Vec<crate::types::HostProbe>,
+        probe_calls: std::sync::atomic::AtomicUsize,
+        recorded_pinned_cores: tokio::sync::Mutex<Vec<Vec<u32>>>,
+        cgroup_v2_available: bool,
+    }
+
+    impl MockCompareBackend {
+        fn new(probes: Vec<crate::types::HostProbe>) -> Self {
+            Self {
+                probes,
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                recorded_pinned_cores: tokio::sync::Mutex::new(Vec::new()),
+                cgroup_v2_available: false,
+            }
+        }
+
+        fn quiet_probe() -> crate::types::HostProbe {
+            crate::types::HostProbe {
+                cpu_idle_percent: Some(98.5),
+                cpu_psi_some_avg10: Some(0.1),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(75.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.1),
+                disk_busy_percent: Some(1.0),
+                thermal_state: crate::types::ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.5),
+                thp_state: crate::types::TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            }
+        }
+
+        fn next_probe(&self) -> crate::types::HostProbe {
+            let idx = self
+                .probe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.probes
+                .get(idx)
+                .or_else(|| self.probes.last())
+                .cloned()
+                .unwrap_or_else(Self::quiet_probe)
+        }
+
+        fn recorded_cores(&self) -> Vec<Vec<u32>> {
+            self.recorded_pinned_cores.blocking_lock().clone()
+        }
+    }
+
+    impl HostBackend for MockCompareBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            crate::types::HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: crate::types::CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: true,
+                supports_uncached_data_reads: true,
+                optional: crate::types::OptionalCapabilities {
+                    perf_event_paranoid: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    cgroup_v2: if self.cgroup_v2_available {
+                        crate::types::OptionalCapabilityState::Available {
+                            detail: "delegated".to_owned(),
+                        }
+                    } else {
+                        crate::types::OptionalCapabilityState::Unavailable {
+                            reason: "test".to_owned(),
+                        }
+                    },
+                    tc_netem: crate::types::OptionalCapabilityState::Available {
+                        detail: "test".to_owned(),
+                    },
+                    valgrind: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: crate::types::OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            Ok(self.next_probe())
+        }
+
+        fn probe_reserved_cores(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            Ok(self.next_probe())
+        }
+
+        fn build_identity(
+            &self,
+            ctx: &IdentityContext,
+        ) -> Result<HostIdentity, crate::types::HostError> {
+            Ok(HostIdentity::from_parts(
+                crate::identity::HostSystemMetadata {
+                    hardware: "Mock CCX53".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "6.8.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(32 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(true),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("mock-ccx53".to_owned()),
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                crate::types::TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), crate::types::HostError> {
+            Ok(())
+        }
+
+        fn run_workload(
+            &self,
+            spec: &crate::types::CommandSpec,
+        ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+            self.recorded_pinned_cores
+                .blocking_lock()
+                .push(spec.pinned_cores.clone());
+            if let Some(pos) = spec.args.iter().position(|a| a == "--out")
+                && let Some(out_path) = spec.args.get(pos + 1)
+            {
+                let payload = AdapterTrialOutput {
+                    ok: true,
+                    error: None,
+                    pages_fetched: 1,
+                    items: Vec::new(),
+                    browser_launched: false,
+                    elapsed_ms: 10.0,
+                    collie_actions: None,
+                };
+                let encoded = serde_json::to_vec(&payload).expect("encode mock output");
+                std::fs::write(out_path, encoded).expect("write mock out.json");
+            }
+            Ok(crate::types::WorkloadRun {
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: crate::types::ProcessTreeUsage {
+                    wall_seconds: 0.01,
+                    cpu: crate::types::Metric::Measured(crate::types::CpuUsage {
+                        user_seconds: 0.005,
+                        system_seconds: 0.001,
+                    }),
+                    peak_memory_bytes: crate::types::Metric::Measured(1024 * 1024),
+                    ram_gb_seconds: crate::types::Metric::Measured(0.000_01),
+                    memory_samples: 1,
+                    memory_sample: crate::types::MemorySample::not_applicable(),
+                    processes_observed: 1,
+                },
+                surviving_children: 0,
+            })
+        }
+    }
+
+    fn write_mock_competitor(
+        registry_dir: &Path,
+        name: &str,
+        lifecycles: &[&str],
+        run_cmd: &[String],
+    ) {
+        let comp_dir = registry_dir.join(name);
+        std::fs::create_dir_all(&comp_dir).expect("create mock competitor dir");
+        let lifecycles_toml = lifecycles
+            .iter()
+            .map(|l| format!("\"{l}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let run_cmd_toml = run_cmd
+            .iter()
+            .map(|arg| serde_json::to_string(arg).expect("quote arg"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest = format!(
+            r#"name = "{name}"
+display_name = "Mock {name}"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = [{lifecycles_toml}]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{run_cmd_toml}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = []
+"#
+        );
+        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+    }
+
+    #[test]
+    fn compare_forwards_assigned_tool_cores_to_cold_adapter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare.lock"));
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("strict compare succeeds");
+        let assigned = report
+            .host
+            .core_assignment
+            .as_ref()
+            .expect("strict-exclusive plans disjoint core assignment");
+        assert!(
+            !assigned.tool_cores.is_empty(),
+            "tool_cores must be non-empty"
+        );
+        let recorded = backend.recorded_cores();
+        assert!(!recorded.is_empty(), "cold workload must run");
+        for cores in &recorded {
+            assert_eq!(
+                cores, &assigned.tool_cores,
+                "cold adapter must receive session.core_assignment.tool_cores"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compare_forwards_assigned_tool_cores_to_warm_adapter() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let affinity_file = dir.path().join("warm-affinity.txt");
+        let script = dir.path().join("warm-adapter.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+echo '{{\"type\":\"ready\",\"protocol\":1}}'\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"type\":\"quit\"'*) exit 0 ;;\n\
+    *'\"type\":\"run\"'*)\n\
+      grep '^Cpus_allowed_list:' /proc/self/status > \"{}\" || true\n\
+      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+      printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\"\n\
+      ;;\n\
+  esac\n\
+done\n",
+            affinity_file.display()
+        );
+        std::fs::write(&script, body).expect("write warm script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        write_mock_competitor(
+            &registry,
+            "mock-warm",
+            &["warm"],
+            &[script.to_string_lossy().into_owned()],
+        );
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-warm", "raw", 1, 4447);
+        req.allow_dev_slot = true;
+        req.quiet_cores = vec![0, 1];
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Warm;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-warm.lock"));
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("warm compare succeeds");
+        let assigned = report
+            .host
+            .core_assignment
+            .as_ref()
+            .expect("dev-isolated with quiet_cores plans disjoint core assignment");
+        assert_eq!(assigned.tool_cores, vec![1]);
+        let affinity = std::fs::read_to_string(&affinity_file).expect("read warm affinity");
+        let allowed = affinity
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .unwrap_or_default();
+        assert_eq!(
+            allowed, "1",
+            "warm adapter process must be pinned to assigned tool core 1, got `{affinity}`"
+        );
+    }
+
+    #[test]
+    fn compare_invokes_evaluate_block_start_at_each_block_boundary_and_fails_closed_on_breach() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.reserved_cores_idle_percent = Some(30.0);
+        // Probe 0: open_host_session (quiet)
+        // Probe 1: block 0 start (quiet)
+        // Probe 2: block 0 post-block (quiet)
+        // Probe 3: block 1 start (noisy -> QuietWindowExpired)
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+        ]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.blocks = 2;
+        req.allow_dev_slot = true;
+        req.quiet_cores = vec![0, 1];
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-block-start.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("noisy block-1 boundary must fail closed");
+        assert!(
+            matches!(
+                err,
+                MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
+            ),
+            "expected QuietWindowExpired on noisy block 1 start, got {err:?}"
+        );
+        assert_eq!(
+            backend.recorded_cores().len(),
+            1,
+            "block 1 must not execute after block-start quiet breach"
+        );
+    }
+
+    #[test]
+    fn compare_detects_mid_block_breach_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.cpu_idle_percent = Some(25.0);
+        noisy.disk_busy_percent = Some(55.0);
+        // Probe 0: open_host_session (quiet)
+        // Probe 1: block 0 start (quiet)
+        // Probe 2: mid-block after arm 0 (noisy -> InvalidatedHost)
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+        ]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4447);
+        req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+        req.blocks = 2;
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-mid-block-fail.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("mid-block host breach must fail closed");
+        assert!(
+            matches!(
+                err,
+                MicroError::Host(crate::types::HostError::InvalidatedHost { .. })
+            ),
+            "expected InvalidatedHost on mid-block breach, got {err:?}"
+        );
+        assert_eq!(
+            backend.recorded_cores().len(),
+            1,
+            "second arm and subsequent blocks must not execute after fail-closed mid-block breach"
+        );
+    }
+
+    #[test]
+    fn compare_stamps_invalidated_host_and_non_publishable_on_mid_block_breach_when_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let mut noisy = MockCompareBackend::quiet_probe();
+        noisy.cpu_idle_percent = Some(25.0);
+        // Probe 0: session open (quiet)
+        // Probe 1: cell 0 block 0 start (quiet)
+        // Probe 2: cell 0 block 0 mid-block (noisy!)
+        // Probe 3+: quiet
+        let backend = MockCompareBackend::new(vec![
+            MockCompareBackend::quiet_probe(),
+            MockCompareBackend::quiet_probe(),
+            noisy,
+            MockCompareBackend::quiet_probe(),
+        ]);
+        let ndjson_path = dir.path().join("trials.ndjson");
+        let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4447);
+        req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+        req.blocks = 2;
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = true;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-mid-block-allowed.lock"));
+        req.ndjson_out = Some(ndjson_path.clone());
+
+        let report = run_competitive_campaign_with_backend(&req, &backend)
+            .expect("allowed invalidated artifact must emit non-publishable report");
+        assert!(
+            !report.publishable,
+            "breached report must not be publishable"
+        );
+        assert_eq!(
+            report.host.host_status,
+            Some(crate::types::HostFailureStatus::InvalidatedHost)
+        );
+        assert!(!report.host.is_publishable());
+
+        let raw = std::fs::read_to_string(&ndjson_path).expect("read ndjson");
+        let records = parse_ndjson(&raw).expect("parse ndjson");
+        let first_cell_b0: Vec<&Layer3TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.key.compile_axis == CompileAxis::Base
+                    && r.key.guarantee_axis == GuaranteeAxis::Matched
+                    && r.key.block == 0
+            })
+            .collect();
+        assert_eq!(first_cell_b0.len(), 2);
+        for rec in &first_cell_b0 {
+            assert!(
+                matches!(rec.invalidation, InvalidationState::InvalidatedHost { .. }),
+                "both arms of breached block 0 must be stamped InvalidatedHost, got {:?}",
+                rec.invalidation
+            );
+        }
+        let first_cell_b1: Vec<&Layer3TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.key.compile_axis == CompileAxis::Base
+                    && r.key.guarantee_axis == GuaranteeAxis::Matched
+                    && r.key.block == 1
+            })
+            .collect();
+        assert_eq!(first_cell_b1.len(), 2);
+        for rec in &first_cell_b1 {
+            assert_eq!(rec.invalidation, InvalidationState::Valid);
+        }
+        assert!(
+            report
+                .views
+                .iter()
+                .any(|v| matches!(v.invalidation, InvalidationState::InvalidatedHost { .. })),
+            "derived views must carry InvalidatedHost from breached block"
+        );
+    }
+
+    #[test]
+    fn evaluate_network_shaper_invalidation_detects_out_of_tolerance_and_mismatches() {
+        let unshaped = serde_json::json!({ "profile": "none" });
+        assert_eq!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::None,
+                NetworkShaperMode::None,
+                Some(&unshaped),
+            ),
+            None
+        );
+
+        let calibrated_ok = serde_json::json!({
+            "profile": "rtt-20",
+            "round_trip_microseconds": 20_000,
+            "loss_percent": 0,
+            "shaper": "proxy",
+            "calibration": {
+                "round_trip_microseconds": 20_000,
+                "samples": 50,
+                "shaped_median_microseconds": 20_200,
+                "shaped_p95_microseconds": 20_800,
+                "direct_median_microseconds": 100,
+                "added_median_microseconds": 20_100,
+                "within_tolerance": true
+            },
+            "time_metrics": "available"
+        });
+        assert_eq!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::Rtt20,
+                NetworkShaperMode::ProvingGroundUserSpace,
+                Some(&calibrated_ok),
+            ),
+            None
+        );
+
+        let out_of_tolerance = serde_json::json!({
+            "profile": "rtt-20",
+            "round_trip_microseconds": 20_000,
+            "loss_percent": 0,
+            "shaper": "proxy",
+            "calibration": {
+                "round_trip_microseconds": 20_000,
+                "samples": 50,
+                "shaped_median_microseconds": 35_000,
+                "shaped_p95_microseconds": 38_000,
+                "direct_median_microseconds": 100,
+                "added_median_microseconds": 34_900,
+                "within_tolerance": false
+            },
+            "time_metrics": "unavailable"
+        });
+        let reason = evaluate_network_shaper_invalidation(
+            NetworkLatencyProfile::Rtt20,
+            NetworkShaperMode::ProvingGroundUserSpace,
+            Some(&out_of_tolerance),
+        )
+        .expect("out-of-tolerance shaper calibration must invalidate");
+        assert!(
+            reason.contains("rtt-20") && reason.contains("unavailable"),
+            "unexpected reason: {reason}"
+        );
+
+        let shaper_mismatch = evaluate_network_shaper_invalidation(
+            NetworkLatencyProfile::Rtt20,
+            NetworkShaperMode::KernelTcNetem,
+            Some(&calibrated_ok),
+        )
+        .expect("netem vs proxy mismatch must invalidate");
+        assert!(
+            shaper_mismatch.contains("netem") && shaper_mismatch.contains("proxy"),
+            "unexpected mismatch reason: {shaper_mismatch}"
+        );
+
+        assert!(
+            evaluate_network_shaper_invalidation(
+                NetworkLatencyProfile::Rtt20,
+                NetworkShaperMode::ProvingGroundUserSpace,
+                None,
+            )
+            .is_some(),
+            "missing network report on shaped profile must invalidate"
+        );
+    }
+
+    #[cfg(unix)]
+    fn spawn_stub_proving_ground(
+        dir: &Path,
+        network_payload: &serde_json::Value,
+    ) -> (
+        PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub pg");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let server_thread = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_head = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req_head.starts_with("POST /observations/reset") {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        } else {
+                            let body = r#"{"requests":[]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let serve_line = serde_json::json!({
+            "address": addr.to_string(),
+            "version": "0.0.0+test",
+            "seed": 4447,
+            "hosts": ["realistic.localhost"],
+            "certificate_authority": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            "proxies": {},
+            "proxy_credentials": { "username": "u", "password": "p" },
+            "dns": "127.0.0.1:0",
+            "target": "127.0.0.1:0",
+            "udp": "127.0.0.1:0",
+            "chain": "127.0.0.1:0",
+            "facilitator": "127.0.0.1:0",
+            "chain_accounts": {
+                "chain_id": 31337,
+                "network": "eip155:31337",
+                "token": "0x0",
+                "permit2": "0x0",
+                "payer_address": "0x0",
+                "payer_key": "0x0",
+                "payee_address": "0x0"
+            },
+            "network": network_payload
+        });
+        let fake_pg = dir.join("fake-proving-ground.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\nsleep 30\n",
+            serde_json::to_string(&serve_line).expect("serialize serve line")
+        );
+        std::fs::write(&fake_pg, script).expect("write fake pg");
+        let mut perms = std::fs::metadata(&fake_pg).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_pg, perms).expect("chmod");
+        (fake_pg, stop, server_thread)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_propagates_network_shaper_invalidation_to_trial_records_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold", &["cold"], &[exe]);
+
+        let (fake_pg, stop, server_thread) = spawn_stub_proving_ground(
+            dir.path(),
+            &serde_json::json!({
+                "profile": "rtt-20",
+                "round_trip_microseconds": 20_000,
+                "loss_percent": 0,
+                "shaper": "proxy",
+                "calibration": {
+                    "round_trip_microseconds": 20_000,
+                    "samples": 50,
+                    "shaped_median_microseconds": 35_000,
+                    "shaped_p95_microseconds": 38_000,
+                    "direct_median_microseconds": 100,
+                    "added_median_microseconds": 34_900,
+                    "within_tolerance": false
+                },
+                "time_metrics": "unavailable"
+            }),
+        );
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.network_profile = NetworkLatencyProfile::Rtt20;
+        req.netem = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.proving_ground_bin = Some(fake_pg);
+        req.lock_path = Some(dir.path().join("compare-net-fail.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("out-of-tolerance network shaper must fail closed");
+        assert!(
+            err.to_string().contains("invalidated_network"),
+            "expected invalidated_network error, got {err}"
+        );
+
+        let ndjson_path = dir.path().join("net-invalidated.ndjson");
+        req.allow_invalidated_artifact = true;
+        req.ndjson_out = Some(ndjson_path.clone());
+        req.lock_path = Some(dir.path().join("compare-net-allow.lock"));
+
+        let report = run_competitive_campaign_with_backend(&req, &backend)
+            .expect("allowed invalidated artifact records InvalidatedNetwork");
+        assert!(
+            !report.publishable,
+            "network-invalidated report must not be publishable"
+        );
+        let raw = std::fs::read_to_string(&ndjson_path).expect("read ndjson");
+        let records = parse_ndjson(&raw).expect("parse ndjson");
+        assert_ne!(records.len(), 0);
+        for rec in &records {
+            assert!(
+                matches!(
+                    rec.invalidation,
+                    InvalidationState::InvalidatedNetwork { .. }
+                ),
+                "every trial record must carry InvalidatedNetwork, got {:?}",
+                rec.invalidation
+            );
+        }
+        assert!(
+            report
+                .views
+                .iter()
+                .all(|v| matches!(v.invalidation, InvalidationState::InvalidatedNetwork { .. })),
+            "every derived view must propagate InvalidatedNetwork"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = server_thread.join();
+    }
+
+    fn synthetic_view(
+        cell: &TargetsCell,
+        arm: &str,
+        throughput: f64,
+        peak_memory: Metric<u64>,
+        invalidation: InvalidationState,
+    ) -> CellThreePlusOneViews {
+        CellThreePlusOneViews {
+            campaign: "targets-test".to_owned(),
+            host_hard_hash: "sha256:test".to_owned(),
+            family: cell.family.clone(),
+            product: arm.to_owned(),
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            concurrency: cell.concurrency,
+            network_profile: cell.network_profile,
+            arm: arm.to_owned(),
+            blocks_total: 1,
+            blocks_completed: 1,
+            completion_rate: 1.0,
+            invalidation,
+            rate_card_version: "goodfetch-rate-card.v1".to_owned(),
+            view1_raw: crate::views::RawView {
+                throughput_verified_per_sec: throughput,
+                harmonic_mean_rate_per_sec: Some(throughput),
+                true_window_seconds: 1.0,
+                verified_results: 10,
+                false_success_count: 0,
+                latency_quantiles: None,
+            },
+            view2_per_verified: crate::views::PerVerifiedView {
+                wall_ms_per_verified: Some(100.0),
+                cpu_seconds_per_verified: Some(0.01),
+                ram_gb_seconds_per_verified: Some(0.001),
+                peak_memory_bytes: peak_memory,
+            },
+            view3_dedicated_host: crate::views::DedicatedHostView {
+                dedicated_host_seconds: 1.0,
+                usd_per_1k_verified: crate::views::CostValue::unknown(),
+            },
+            view4_compute_density: crate::views::ComputeDensityView {
+                cpu_seconds_per_1k_verified: Some(10.0),
+                ram_gb_seconds_per_1k_verified: Some(1.0),
+                usd_per_1k_verified: crate::views::CostValue::unknown(),
+            },
+            mean_extraction_f1: None,
+            mean_extraction_rouge_lsum: None,
+        }
+    }
+
+    #[test]
+    fn compute_targets_summary_binds_throughput_and_peak_memory_to_one_named_cell() {
+        let mib = 1024 * 1024;
+        let cell = TargetsCell {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 10,
+            concurrency: 4,
+        };
+        let other_axis = TargetsCell {
+            compile_axis: CompileAxis::Base,
+            concurrency: 16,
+            ..cell.clone()
+        };
+        let other_family = TargetsCell {
+            family: "polite".to_owned(),
+            ..cell.clone()
+        };
+        let views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Measured(25 * mib),
+                InvalidationState::Valid,
+            ),
+            // Distractor cells with higher throughput & peak memory that MUST be ignored.
+            synthetic_view(
+                &other_axis,
+                "foxhound",
+                999.0,
+                Metric::Measured(80 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &other_family,
+                "spider",
+                888.0,
+                Metric::Measured(90 * mib),
+                InvalidationState::Valid,
+            ),
+        ];
+
+        let summary = compute_targets_summary(&views, &cell);
+        assert_eq!(summary.cell, cell);
+        assert_eq!(summary.foxhound_pages_per_sec, Metric::Measured(120.0));
+        assert_eq!(
+            summary.foxhound_peak_memory_bytes,
+            Metric::Measured(30 * mib)
+        );
+        assert_eq!(summary.spider_pages_per_sec, Metric::Measured(100.0));
+        assert_eq!(summary.spider_peak_memory_bytes, Metric::Measured(25 * mib));
+        assert_eq!(
+            summary.spider_size_points,
+            vec![TargetsSizePoint {
+                site_pages: 10,
+                concurrency: 4,
+                spider_peak_memory_bytes: Metric::Measured(25 * mib),
+            }]
+        );
+
+        // Invalidated target cell must not leak figures from another cell.
+        let invalidated_views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::InvalidatedHost {
+                    reason: "cpu busy".to_owned(),
+                },
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Denied,
+                InvalidationState::Valid,
+            ),
+        ];
+        let inv_summary = compute_targets_summary(&invalidated_views, &cell);
+        assert_eq!(
+            inv_summary.foxhound_pages_per_sec,
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        );
+        assert_eq!(inv_summary.spider_peak_memory_bytes, Metric::Denied);
+        assert_eq!(inv_summary.spider_size_points, Vec::new());
+    }
+
+    #[test]
+    fn targets_summary_round_trips_tagged_metrics_and_cell_parameters() {
+        let mib = 1024 * 1024;
+        let cell = TargetsCell {
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            network_profile: NetworkLatencyProfile::None,
+            site_pages: 10,
+            concurrency: 4,
+        };
+        let views = vec![
+            synthetic_view(
+                &cell,
+                "foxhound",
+                120.0,
+                Metric::Measured(30 * mib),
+                InvalidationState::Valid,
+            ),
+            synthetic_view(
+                &cell,
+                "spider",
+                100.0,
+                Metric::Measured(25 * mib),
+                InvalidationState::Valid,
+            ),
+        ];
+        let summary = compute_targets_summary(&views, &cell);
+        let report = CompetitiveReport {
+            schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            campaign: "targets-roundtrip".to_owned(),
+            execution_class: ExecutionClass::StrictExclusive,
+            publishable: true,
+            host: test_host_identity(),
+            axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            rate_card: ComputeRateCard::default_public(),
+            views,
+            standings: Vec::new(),
+            marginal_callgrind: Vec::new(),
+            targets_summary: summary,
+            collie_scenario: None,
+            total_trial_records: 2,
+        };
+        let encoded = serde_json::to_value(&report).expect("serialize CompetitiveReport");
+        assert_eq!(encoded["schema_version"], COMPETITIVE_REPORT_SCHEMA_VERSION);
+        assert_eq!(encoded["targets_summary"]["cell"]["site_pages"], 10);
+        assert_eq!(encoded["targets_summary"]["cell"]["concurrency"], 4);
+        assert_eq!(
+            encoded["targets_summary"]["foxhound_pages_per_sec"],
+            serde_json::json!({ "status": "measured", "data": 120.0 })
+        );
+        assert_eq!(
+            encoded["targets_summary"]["spider_size_points"][0],
+            serde_json::json!({
+                "site_pages": 10,
+                "concurrency": 4,
+                "spider_peak_memory_bytes": { "status": "measured", "data": 25 * mib }
+            })
+        );
+        let decoded: CompetitiveReport =
+            serde_json::from_value(encoded).expect("round-trip CompetitiveReport");
+        assert_eq!(decoded.targets_summary.cell, cell);
+    }
+
+    fn sample_extraction_answers_and_obs()
+    -> (goodfetch_test_support::ArticleAnswers, serde_json::Value) {
+        let answers = goodfetch_test_support::ArticleAnswers {
+            pages: vec![
+                goodfetch_test_support::ArticleAnswer {
+                    path: "/sites/2/1".to_owned(),
+                    title: "Oak Bench & Co.".to_owned(),
+                    paragraphs: vec![
+                        "Oak Bench is piece number 1 of the catalogue. Brass hinges hold the lid square across every season. Cedar rails resist damp along the boathouse wall. Each plank is planned flat before oiling.".to_owned(),
+                        "Harbour crews stack spare oars beside the dry loft. Fresh hemp line dries faster on slatted racks. Painted markers show the draft at every slipway. Morning fog clears quickly once the wind turns.".to_owned(),
+                        "Toolboxes remain latched while the launch crosses the chop. Iron cleats bolt cleanly through oak gunwales. Spare lanterns hang dry beneath the forward thwart. Canvas covers shed rain before it pools.".to_owned(),
+                    ],
+                    id: "S-0000001".to_owned(),
+                    name: "Oak Bench".to_owned(),
+                    children: Vec::new(),
+                },
+                goodfetch_test_support::ArticleAnswer {
+                    path: "/sites/2/2".to_owned(),
+                    title: "Pine Crate".to_owned(),
+                    paragraphs: vec![
+                        "Pine Crate is piece number 2 of the catalogue. Galvanized corners brace the sides against heavy cargo. Rope handles knot cleanly through beveled slots. Stenciled numbers remain legible in salt spray.".to_owned(),
+                        "Dockside carts roll smoothly over dressed granite flags. Iron rings secure the mooring lines at low water. Weather vanes swing east ahead of clear afternoons. Tallow coats the sheaves before autumn gales.".to_owned(),
+                        "Tide tables stay pinned inside the harbour master office. Copper nails resist corrosion in damp timber joints. Wooden wedges lock the hatch boards tight overnight. Clean ballast stones sit level along the bilge.".to_owned(),
+                    ],
+                    id: "S-0000002".to_owned(),
+                    name: "Pine Crate".to_owned(),
+                    children: Vec::new(),
+                },
+            ],
+            home: goodfetch_test_support::ArticleLink {
+                path: "/sites/2/1".to_owned(),
+                name: "Home".to_owned(),
+            },
+            boilerplate: vec!["Tidewater Supply masthead".to_owned()],
+            ad: "Sponsored offer from Harbourline Freight".to_owned(),
+        };
+        let make_obs_req = |seq: u64, host: &str, target: &str, status: u16| {
+            serde_json::json!({
+                "sequence": seq,
+                "connection": 0,
+                "task": null,
+                "host": host,
+                "protocol": "http/1.1",
+                "kind": "request",
+                "method": "GET",
+                "target": target,
+                "pseudo_header_order": null,
+                "headers": [],
+                "cookies": [],
+                "message_signature": null,
+                "tls": null,
+                "http2": null,
+                "status": status,
+                "timing": {
+                    "arrived_microseconds": seq * 100,
+                    "answered_microseconds": seq * 100 + 10
+                },
+                "bytes": {},
+                "body": {}
+            })
+        };
+        let obs = serde_json::json!({
+            "requests": [
+                make_obs_req(0, "article.localhost", "/sites/2/1", 200),
+                make_obs_req(1, "article.localhost", "/sites/2/2", 200)
+            ]
+        });
+        (answers, obs)
+    }
+
+    fn make_extraction_exec(items: Vec<crate::adapter::AdapterItem>) -> AdapterTrialExecution {
+        AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.25,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 2,
+                items,
+                browser_launched: false,
+                elapsed_ms: 250.0,
+                collie_actions: None,
+            }),
+            diagnostic: None,
+        }
+    }
+
+    fn build_extraction_test_record(
+        items: Vec<crate::adapter::AdapterItem>,
+        answers: Option<&goodfetch_test_support::ArticleAnswers>,
+        obs: &serde_json::Value,
+        attempt_id: &str,
+    ) -> Layer3TrialRecord {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let req = test_compare_request(ws, "foxhound", "extraction", 2, 4725);
+        let host = test_host_identity();
+        let spec = AdapterTrialSpec {
+            scenario: "extraction".to_owned(),
+            seed_url: "http://article.localhost:8080/sites/2/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 2,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: true,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "extraction",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            attempt_id,
+            &spec,
+            &make_extraction_exec(items),
+            Some(obs),
+            answers,
+            &InvalidationState::Valid,
+        )
+    }
+
+    #[test]
+    fn build_trial_record_extraction_oracle_rejects_title_only_and_accepts_full_body() {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+
+        let title_only_items: Vec<crate::adapter::AdapterItem> = answers
+            .pages
+            .iter()
+            .map(|ans| crate::adapter::AdapterItem {
+                url: format!("http://article.localhost:8080{}", ans.path),
+                status: 200,
+                title: Some(ans.title.clone()),
+                main_text: Some(ans.title.clone()),
+                bytes: ans.title.len() as u64,
+            })
+            .collect();
+        let title_rec =
+            build_extraction_test_record(title_only_items, Some(&answers), &obs, "att-title-only");
+        assert!(!title_rec.oracle_ok);
+        assert!(!title_rec.same_work_ok);
+        assert_eq!(title_rec.verified_results, 0);
+        assert_eq!(title_rec.false_success_count, 2);
+        assert!(title_rec.is_failed_or_disqualified());
+        assert!(
+            title_rec
+                .extraction_f1
+                .is_some_and(|f1| f1 < crate::extraction::MIN_ARTICLE_EXTRACTION_F1)
+        );
+        assert!(
+            title_rec
+                .extraction_rouge_lsum
+                .is_some_and(|r| r < crate::extraction::MIN_ARTICLE_EXTRACTION_F1)
+        );
+        assert!(
+            title_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("extraction oracle") && r.contains("0/2"))
+        );
+
+        let full_body_items: Vec<crate::adapter::AdapterItem> = answers
+            .pages
+            .iter()
+            .map(|ans| {
+                let body = ans.paragraphs.join("\n\n");
+                let bytes = body.len() as u64;
+                crate::adapter::AdapterItem {
+                    url: format!("http://article.localhost:8080{}", ans.path),
+                    status: 200,
+                    title: Some(ans.title.clone()),
+                    main_text: Some(body),
+                    bytes,
+                }
+            })
+            .collect();
+        let full_rec = build_extraction_test_record(
+            full_body_items.clone(),
+            Some(&answers),
+            &obs,
+            "att-full-body",
+        );
+        assert!(full_rec.oracle_ok);
+        assert!(full_rec.same_work_ok);
+        assert_eq!(full_rec.verified_results, 2);
+        assert_eq!(full_rec.false_success_count, 0);
+        assert!(!full_rec.is_failed_or_disqualified());
+        assert_eq!(full_rec.failed_reason, None);
+        assert!(
+            full_rec
+                .extraction_f1
+                .is_some_and(|f1| (f1 - 1.0).abs() < 1e-9)
+        );
+        assert!(
+            full_rec
+                .extraction_rouge_lsum
+                .is_some_and(|r| (r - 1.0).abs() < 1e-9)
+        );
+
+        let missing_answers =
+            build_extraction_test_record(full_body_items, None, &obs, "att-missing-answers");
+        assert!(!missing_answers.oracle_ok);
+        assert!(!missing_answers.same_work_ok);
+        assert_eq!(missing_answers.verified_results, 0);
+        assert!(
+            missing_answers
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("/article-answers"))
+        );
+    }
+
+    #[test]
+    fn compare_empty_scenarios_defaults_include_baseline_0_browser_scenario() {
+        assert_eq!(
+            DEFAULT_COMPARE_SCENARIOS,
+            ["raw", "polite", "extraction", "browser"]
+        );
+        assert_eq!(
+            resolve_compare_scenarios(&[]),
+            vec!["raw", "polite", "extraction", "browser"]
+        );
+        assert_eq!(
+            resolve_compare_scenarios(&["raw".to_owned()]),
+            vec!["raw".to_owned()]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        let comp_dir = registry.join("mock-browser-and-raw");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir mock competitor");
+        let manifest = format!(
+            r#"name = "mock-browser-and-raw"
+display_name = "Mock Browser and Raw"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = []
+
+[scenarios.browser]
+supported = true
+guarantees = []
+"#,
+            serde_json::to_string(&exe).expect("quote exe")
+        );
+        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+
+        let ndjson_path = dir.path().join("default-scenarios.ndjson");
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(
+            default_workspace_root(),
+            "mock-browser-and-raw",
+            "raw",
+            1,
+            4725,
+        );
+        req.scenarios = Vec::new();
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-default-scenarios.lock"));
+        req.ndjson_out = Some(ndjson_path.clone());
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("compare succeeds");
+        let families: std::collections::BTreeSet<&str> =
+            report.views.iter().map(|v| v.family.as_str()).collect();
+        assert!(
+            families.contains("raw") && families.contains("browser"),
+            "empty scenarios default must schedule both `raw` and `browser`, got {families:?}"
         );
     }
 }

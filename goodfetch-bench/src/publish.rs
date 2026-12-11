@@ -28,14 +28,22 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::calibration::{
-    CalibrationConfigError, load_builtin_calibrated, load_calibrated_from_path,
+    CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_calibrated_from_path,
 };
 use crate::compare::CompetitiveReport;
-use crate::competitor::{CompileAxis, GuaranteeAxis};
+use crate::competitor::{
+    COMPETITOR_LICENSES_FILE, COMPETITOR_MANIFEST_FILE, CompileAxis, GuaranteeAxis, LifecycleKind,
+    competitor_dir_candidates,
+};
 use crate::identity::HostIdentity;
-use crate::stats::{MIN_EXPLORATORY_BLOCKS, PrimaryMetric, StandingComparison, StandingVerdict};
-use crate::trial_schema::{Layer3TrialRecord, parse_ndjson, serialize_ndjson};
-use crate::views::CellThreePlusOneViews;
+use crate::stats::{
+    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison, StandingVerdict,
+    WilsonInterval, compare_campaign_arms, wilson_ci95,
+};
+use crate::trial_schema::{
+    Layer3TrialRecord, RedoInvalidationReason, parse_ndjson, serialize_ndjson,
+};
+use crate::views::{CellThreePlusOneViews, build_views};
 
 /// Schema version for `bench/results/<id>/summary.json`.
 pub const PUBLISHED_SUMMARY_SCHEMA_VERSION: &str = "goodfetch-bench.published.summary.v1";
@@ -186,6 +194,16 @@ pub enum PublishError {
     GitError {
         /// Diagnostic detail.
         detail: String,
+    },
+
+    /// Repository working tree has uncommitted or untracked changes.
+    #[error(
+        "refusing to publish on a dirty git working tree; commit or stash changes first: {}",
+        dirty_files.join(", ")
+    )]
+    DirtyWorkingTree {
+        /// Workspace-relative paths reported dirty by `git status --porcelain`.
+        dirty_files: Vec<String>,
     },
 
     /// Filesystem I/O failure.
@@ -547,6 +565,15 @@ pub trait GitInspector {
         commit: &str,
         rel_dir: &str,
     ) -> Result<Vec<String>, PublishError>;
+
+    /// Lists workspace-relative paths with uncommitted or untracked changes.
+    ///
+    /// An empty vector indicates a clean working tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PublishError::GitError`] on git execution errors.
+    fn dirty_files(&self, repo_root: &Path) -> Result<Vec<String>, PublishError>;
 }
 
 /// Production [`GitInspector`] backed by local `git` commands (zero network calls).
@@ -688,6 +715,30 @@ impl GitInspector for SystemGitInspector {
         files.sort();
         Ok(files)
     }
+
+    fn dirty_files(&self, repo_root: &Path) -> Result<Vec<String>, PublishError> {
+        let out = Self::run_git(repo_root, &["status", "--porcelain"])?;
+        if !out.status.success() {
+            return Err(PublishError::GitError {
+                detail: format!(
+                    "git status --porcelain failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let path = if line.len() > 3 && line.is_char_boundary(3) {
+                    line[3..].trim()
+                } else {
+                    line.trim()
+                };
+                path.to_owned()
+            })
+            .collect())
+    }
 }
 
 /// Returns `true` if `path` belongs to the benchmark/comparison harness alone.
@@ -699,12 +750,18 @@ pub fn is_harness_only_path(path: &str) -> bool {
         || normalized.starts_with("xtask/src/compare/")
 }
 
-/// Returns `true` if `arm` is a first-party Goodfetch Product (`foxhound` or `collie`).
+/// Returns `true` if `arm` is a first-party Goodfetch Product (`foxhound`, `collie`,
+/// or a first-party variant such as `collie-guard-off`).
 #[must_use]
 pub fn is_first_party_arm(arm: &str) -> bool {
     matches!(
         arm.trim().to_ascii_lowercase().as_str(),
-        "foxhound" | "collie" | "goodfetch-foxhound" | "goodfetch-collie"
+        "foxhound"
+            | "collie"
+            | "collie-guard-off"
+            | "goodfetch-foxhound"
+            | "goodfetch-collie"
+            | "goodfetch-collie-guard-off"
     )
 }
 
@@ -712,7 +769,9 @@ pub fn is_first_party_arm(arm: &str) -> bool {
 #[must_use]
 pub fn product_display_name(product_or_arm: &str) -> Option<&'static str> {
     match product_or_arm.trim().to_ascii_lowercase().as_str() {
-        "collie" | "goodfetch-collie" => Some("Goodfetch Collie"),
+        "collie" | "collie-guard-off" | "goodfetch-collie" | "goodfetch-collie-guard-off" => {
+            Some("Goodfetch Collie")
+        }
         "foxhound" | "goodfetch-foxhound" => Some("Goodfetch Foxhound"),
         _ => None,
     }
@@ -814,10 +873,17 @@ impl ReviewWindowsRegistry {
         if is_first_party_arm(competitor) {
             return HoldStatus::Published;
         }
+        let candidates = competitor_dir_candidates(competitor);
         let Some(entry) = self
             .competitors
             .iter()
             .find(|e| e.name == competitor && e.config_digest == config_digest)
+            .or_else(|| {
+                self.competitors.iter().find(|e| {
+                    e.config_digest == config_digest
+                        && candidates.iter().any(|slug| slug == &e.name)
+                })
+            })
         else {
             return HoldStatus::HeldNotAnnounced;
         };
@@ -1360,7 +1426,9 @@ impl ArmProductKind {
     #[must_use]
     pub fn from_arm(arm: &str) -> Self {
         match arm.trim().to_ascii_lowercase().as_str() {
-            "collie" | "goodfetch-collie" => Self::Collie,
+            "collie" | "collie-guard-off" | "goodfetch-collie" | "goodfetch-collie-guard-off" => {
+                Self::Collie
+            }
             "foxhound" | "goodfetch-foxhound" => Self::Foxhound,
             _ => Self::Competitor,
         }
@@ -1434,7 +1502,7 @@ pub struct ReleaseAssetManifest {
 /// Configuration record for one arm in `configurations.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedArmConfiguration {
-    /// Arm identifier (`foxhound`, `collie`, `spider`, etc.).
+    /// Arm identifier (`foxhound`, `collie`, `collie-guard-off`, `spider`, etc.).
     pub arm: String,
     /// Typed Product classification (`collie`, `foxhound`, or `competitor`).
     pub product: ArmProductKind,
@@ -1442,6 +1510,12 @@ pub struct PublishedArmConfiguration {
     pub version: String,
     /// Canonical SHA-256 digest of crawl program + settings (excluding version bumps).
     pub config_digest: String,
+    /// Resolved workspace-relative `competitor.toml` manifest path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+    /// Resolved workspace-relative `licenses.toml` path when present for this competitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licenses_path: Option<String>,
     /// Hold-back evaluation status on the publication date.
     pub hold_status: HoldStatus,
     /// Human-readable hold label (`"published"`, `"held until <date>: maintainers' review"`, or `"held: not announced"`).
@@ -1487,6 +1561,9 @@ pub struct PublishedCellRow {
     /// Full ADR 0025 3+1 views (`None` while the competitor row is held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub views: Option<CellThreePlusOneViews>,
+    /// Wilson 95% score confidence interval for unconditional completion rate (`None` while held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_ci95: Option<WilsonInterval>,
 }
 
 /// Published standing row: every verdict (including losses and inconclusive),
@@ -1514,6 +1591,10 @@ pub struct PublishedStandingRow {
     /// Full statistical Standing (`None` while `rival_arm` is held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<StandingComparison>,
+    /// `Some(true)` when any paired block failed `same_work_ok` / qualification and
+    /// Lachin ordinal worst-rank / reliability accounting applied (`None` while held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal_worst_rank_applied: Option<bool>,
 }
 
 /// Standalone `verdicts.json` written to `bench/results/<id>/`.
@@ -1531,6 +1612,22 @@ pub struct PublishedVerdicts {
     pub standings: Vec<PublishedStandingRow>,
     /// Declared claims linked to published verdicts (`story:2-22`).
     pub claims: Vec<PublishedClaim>,
+}
+
+/// Summary of non-destructive interleaved `--redo` retries recorded in raw `trials.ndjson`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedoDisclosure {
+    /// Total number of interleaved block re-executions (`redo_generation > 0`).
+    pub total_redo_blocks: usize,
+    /// Total number of trial records produced with `redo_generation > 0`.
+    pub total_redo_trials: usize,
+    /// Total number of superseded original trial records archived by `--redo`.
+    pub archived_trials: usize,
+    /// Maximum `redo_generation` observed across the ledger (`0` when no redos occurred).
+    pub max_redo_generation: u32,
+    /// Count of redone blocks grouped by mandatory typed [`RedoInvalidationReason`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasons: BTreeMap<RedoInvalidationReason, usize>,
 }
 
 /// Top-level `summary.json` written to `bench/results/<id>/`.
@@ -1554,6 +1651,8 @@ pub struct PublishedSummary {
     /// Optional harness-only correction annotation (`#2452`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_correction: Option<HarnessCorrection>,
+    /// Summary of non-destructive interleaved `--redo` retries and typed invalidation reasons.
+    pub redo_disclosure: RedoDisclosure,
     /// Proving ground seed recorded for standalone reproduction (`story:2-26`).
     pub proving_ground_seed: u64,
     /// Whole-run published cells (every cell, held rows named).
@@ -1587,6 +1686,8 @@ pub struct PublishedCompareReport {
     /// Optional harness-only correction annotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_correction: Option<HarnessCorrection>,
+    /// Summary of non-destructive interleaved `--redo` retries and typed invalidation reasons.
+    pub redo_disclosure: RedoDisclosure,
     /// Whole-run cells (every cell; held rows named with figures suppressed).
     pub cells: Vec<PublishedCellRow>,
     /// Whole-run Standings (every verdict; held rivals named with figures suppressed).
@@ -1714,19 +1815,46 @@ pub fn publish_run_with_git(
     let target = PublishTarget::from_options(req.version.as_deref(), req.commit.as_deref())?;
     let publish_date = req.publish_date.unwrap_or_else(IsoDate::today_utc);
 
-    // 2. Load report.json and trials file from run_dir (missing report => failed same-work / incomplete).
+    // 1b. Fail closed on a dirty git working tree before loading or writing anything.
+    let dirty_files = git.dirty_files(&req.repo_root)?;
+    if !dirty_files.is_empty() {
+        return Err(PublishError::DirtyWorkingTree { dirty_files });
+    }
+
+    // 2. Load report.json (host/commit/rate_card metadata) and raw trials.ndjson.
     let (report, trials) = load_run_artifacts(&req.run_dir)?;
 
-    // 3. Validate publishable flag, named machine, same-work, minimum blocks/trials,
-    //    and fail-closed calibrated calibration.toml (#4456).
-    validate_report_and_trials(&report, &trials, req.min_blocks)?;
-    require_publish_calibration(req)?;
+    // 3. Enforce calibrated configuration validity fail-closed (#4456), recompute
+    //    every derived view directly from raw trials.ndjson (ignoring pre-baked
+    //    report.views/report.standings), and validate publishability + block floor.
+    let calibration = require_publish_calibration(req)?;
+    let effective_min_blocks = req
+        .min_blocks
+        .max(usize::try_from(calibration.blocks).unwrap_or(MIN_EXPLORATORY_BLOCKS));
+    let recomputed_views =
+        build_views(&trials, &report.rate_card).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("recomputing derived views from raw trials: {err}"),
+        })?;
+    let redo_disclosure = summarize_redo_disclosure(&trials)?;
+    validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
 
-    // 4. Validate commit and harness-only diff rule.
+    // 4. Validate commit, active trial commit consistency, and harness-only diff rule.
+    let run_commit_sha = CommitSha::parse(&report.commit)?;
+    for trial in trials.iter().filter(|t| t.is_active()) {
+        if !run_commit_sha.matches(&trial.key.commit) {
+            return Err(PublishError::InvalidCommit {
+                commit: trial.key.commit.clone(),
+                reason: format!(
+                    "trial `{}` recorded commit `{}`, which does not match report commit `{}`",
+                    trial.key.attempt_id, trial.key.commit, report.commit
+                ),
+            });
+        }
+    }
     let (version_str, folder_name, release_tag, harness_correction) = match &target {
         PublishTarget::Version(version) => {
             let version_commit = git.version_commit(&req.repo_root, version)?;
-            let run_commit = CommitSha::parse(&report.commit)?;
+            let run_commit = run_commit_sha;
             let correction = if run_commit.matches(&version_commit) {
                 None
             } else {
@@ -1795,9 +1923,28 @@ pub fn publish_run_with_git(
         }
     };
 
+    // 4b. Recompute every Standing exclusively from raw trials.ndjson using the
+    //     validated CalibrationConfig (ignoring any pre-baked report.standings).
+    let mut stats_cfg = PairedStatsConfig::confirmatory("foxhound")
+        .with_execution_class(report.execution_class)
+        .with_rate_card(report.rate_card.clone())
+        .with_rope_delta(calibration.rope_delta);
+    stats_cfg.alpha = calibration.alpha;
+    let candidate_arms = collect_candidate_arms(&trials);
+    let candidate_refs: Vec<&str> = candidate_arms.iter().map(String::as_str).collect();
+    let recomputed_standings = compare_campaign_arms(&trials, &candidate_refs, &stats_cfg);
+
     // 5. Verify competitor versions match committed manifests and lockfiles at the run's commit,
     //    and compute each arm's canonical config digest (excluding version bumps).
-    let arm_configs = verify_competitor_locks_and_digests(&req.repo_root, &report, &trials, git)?;
+    let arm_configs = verify_competitor_locks_and_digests(
+        &req.repo_root,
+        &report.commit,
+        &report.host,
+        &recomputed_views,
+        &recomputed_standings,
+        &trials,
+        git,
+    )?;
 
     // 6. Load 14-day maintainer review hold-back registry and evaluate every arm.
     let review_registry = ReviewWindowsRegistry::load(&req.repo_root)?;
@@ -1811,18 +1958,20 @@ pub fn publish_run_with_git(
             product: ArmProductKind::from_arm(arm),
             version: info.version.clone(),
             config_digest: info.config_digest.clone(),
+            manifest_path: info.manifest_path.clone(),
+            licenses_path: info.licenses_path.clone(),
             hold_status,
             hold_label: hold_status.display_label(),
         });
     }
 
-    // 7. Determine Products reached (ADR 0094 / ADR 0097).
-    let products = collect_products_reached(&report);
+    // 7. Determine Products reached (ADR 0094 / ADR 0097) from recomputed views/standings.
+    let products = collect_products_reached(&recomputed_views, &recomputed_standings);
 
     // 8. Build whole-run cells, standings, and claims (applying hold-back to held competitors).
-    let cells = build_published_cells(&report, &arm_holds);
-    let standings = build_published_standings(&report, &arm_holds);
-    let claims = build_published_claims(&req.run_dir, &report, &arm_holds)?;
+    let cells = build_published_cells(&recomputed_views, &arm_holds);
+    let standings = build_published_standings(&recomputed_standings, &arm_holds);
+    let claims = build_published_claims(&req.run_dir, &recomputed_standings, &arm_holds)?;
 
     // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
     //    and compute SHA-256 digests.
@@ -1865,6 +2014,7 @@ pub fn publish_run_with_git(
         products: products.clone(),
         host: report.host.clone(),
         harness_correction: harness_correction.clone(),
+        redo_disclosure: redo_disclosure.clone(),
         proving_ground_seed: req.proving_ground_seed,
         cells: cells.clone(),
         standings: standings.clone(),
@@ -1898,6 +2048,7 @@ pub fn publish_run_with_git(
         products,
         host: report.host.clone(),
         harness_correction,
+        redo_disclosure,
         cells,
         standings,
         release_assets: release_assets.assets.clone(),
@@ -1987,28 +2138,129 @@ fn load_run_artifacts(
     Ok((report, trials))
 }
 
-fn require_publish_calibration(req: &PublishRequest) -> Result<(), PublishError> {
+fn require_publish_calibration(req: &PublishRequest) -> Result<CalibrationConfig, PublishError> {
     if let Some(path) = req.calibration_config.as_deref() {
-        load_calibrated_from_path(path)?;
-        return Ok(());
+        return Ok(load_calibrated_from_path(path)?);
     }
     let run_cal = req.run_dir.join("calibration.toml");
     if run_cal.is_file() {
-        load_calibrated_from_path(&run_cal)?;
-        return Ok(());
+        return Ok(load_calibrated_from_path(&run_cal)?);
     }
     let repo_cal = req.repo_root.join("goodfetch-bench/calibration.toml");
     if repo_cal.is_file() {
-        load_calibrated_from_path(&repo_cal)?;
-        return Ok(());
+        return Ok(load_calibrated_from_path(&repo_cal)?);
     }
-    load_builtin_calibrated()?;
-    Ok(())
+    Ok(load_builtin_calibrated()?)
+}
+
+fn collect_candidate_arms(trials: &[Layer3TrialRecord]) -> Vec<String> {
+    let present: BTreeSet<&str> = trials
+        .iter()
+        .filter(|t| t.is_active())
+        .map(|t| t.key.arm.as_str())
+        .filter(|arm| is_first_party_arm(arm))
+        .collect();
+    let mut ordered = Vec::with_capacity(present.len());
+    for preferred in ["foxhound", "collie", "collie-guard-off"] {
+        if present.contains(preferred) {
+            ordered.push(preferred.to_owned());
+        }
+    }
+    for arm in present {
+        if !ordered.iter().any(|existing| existing == arm) {
+            ordered.push(arm.to_owned());
+        }
+    }
+    ordered
+}
+
+type RedoBlockScope<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    LifecycleKind,
+    &'a str,
+    CompileAxis,
+    GuaranteeAxis,
+    u32,
+    u32,
+);
+
+fn redo_scope(rec: &Layer3TrialRecord) -> RedoBlockScope<'_> {
+    (
+        rec.key.campaign.as_str(),
+        rec.family.as_str(),
+        rec.key.host_id.as_str(),
+        rec.lifecycle,
+        rec.key.workload_digest.as_str(),
+        rec.key.compile_axis,
+        rec.key.guarantee_axis,
+        rec.key.concurrency,
+        rec.key.block,
+    )
+}
+
+fn summarize_redo_disclosure(trials: &[Layer3TrialRecord]) -> Result<RedoDisclosure, PublishError> {
+    let mut archived_reasons: BTreeMap<(RedoBlockScope<'_>, u32), RedoInvalidationReason> =
+        BTreeMap::new();
+    let mut redo_events: BTreeMap<(RedoBlockScope<'_>, u32), RedoInvalidationReason> =
+        BTreeMap::new();
+    let mut archived_trials = 0usize;
+    let mut total_redo_trials = 0usize;
+    let mut max_redo_generation = 0u32;
+
+    for rec in trials {
+        if rec.redo_generation > 0 && rec.redo_reason.is_none() {
+            return Err(PublishError::InvalidRunData {
+                reason: format!(
+                    "trial `{}` has redo_generation={} without a typed redo_reason",
+                    rec.key.attempt_id, rec.redo_generation
+                ),
+            });
+        }
+        if rec.archived {
+            archived_trials += 1;
+            if let Some(reason) = rec.redo_reason {
+                archived_reasons.insert((redo_scope(rec), rec.redo_generation), reason);
+            }
+        }
+        if rec.redo_generation > 0 {
+            total_redo_trials += 1;
+            max_redo_generation = max_redo_generation.max(rec.redo_generation);
+            if let Some(reason) = rec.redo_reason {
+                redo_events
+                    .entry((redo_scope(rec), rec.redo_generation))
+                    .or_insert(reason);
+            }
+        }
+    }
+
+    let mut reasons: BTreeMap<RedoInvalidationReason, usize> = BTreeMap::new();
+    for (&(scope, gen_num), &fallback_reason) in &redo_events {
+        // When a block is redone multiple times, `apply_interleaved_redo` records
+        // each transition `g -> g+1` on the archived generation `g` block; prefer
+        // that archived transition reason when present so chained redos preserve
+        // every distinct invalidation reason accurately.
+        let reason = gen_num
+            .checked_sub(1)
+            .and_then(|prev_gen| archived_reasons.get(&(scope, prev_gen)).copied())
+            .unwrap_or(fallback_reason);
+        *reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    Ok(RedoDisclosure {
+        total_redo_blocks: redo_events.len(),
+        total_redo_trials,
+        archived_trials,
+        max_redo_generation,
+        reasons,
+    })
 }
 
 fn validate_report_and_trials(
     report: &CompetitiveReport,
     trials: &[Layer3TrialRecord],
+    recomputed_views: &[CellThreePlusOneViews],
     min_blocks: usize,
 ) -> Result<(), PublishError> {
     if !report.publishable || !report.host.is_publishable() {
@@ -2024,12 +2276,6 @@ fn validate_report_and_trials(
 
     validate_named_machine(&report.host)?;
 
-    if report.views.is_empty() {
-        return Err(PublishError::FailedSameWork {
-            reason: "report contains zero view cells".to_owned(),
-        });
-    }
-
     let active_trials: Vec<&Layer3TrialRecord> = trials.iter().filter(|t| t.is_active()).collect();
     if active_trials.is_empty() {
         return Err(PublishError::InsufficientTrials {
@@ -2039,8 +2285,14 @@ fn validate_report_and_trials(
         });
     }
 
+    if recomputed_views.is_empty() {
+        return Err(PublishError::FailedSameWork {
+            reason: "recomputed views contain zero cells".to_owned(),
+        });
+    }
+
     let trial_blocks_by_cell = validate_active_trials(&active_trials)?;
-    validate_view_cells(report, &trial_blocks_by_cell, min_blocks)
+    validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)
 }
 
 type CellBlockKey<'a> = (&'a str, CompileAxis, GuaranteeAxis, u32, &'a str);
@@ -2061,14 +2313,9 @@ fn validate_active_trials<'a>(
                 ),
             });
         }
-        if !trial.same_work_ok {
-            return Err(PublishError::FailedSameWork {
-                reason: format!(
-                    "trial `{}` ({}/{}) failed same-work equivalence check",
-                    trial.key.attempt_id, trial.family, trial.key.arm
-                ),
-            });
-        }
+        // Trials with `!trial.same_work_ok` (while host/network/oracle invalidation is
+        // still `Valid`) are NOT aborted here: they flow into unconditional completion-rate
+        // (with Wilson 95% CI) and Lachin ordinal worst-rank Standing views (#4731).
         trial_blocks_by_cell
             .entry((
                 trial.family.as_str(),
@@ -2084,11 +2331,11 @@ fn validate_active_trials<'a>(
 }
 
 fn validate_view_cells(
-    report: &CompetitiveReport,
+    views: &[CellThreePlusOneViews],
     trial_blocks_by_cell: &BTreeMap<CellBlockKey<'_>, BTreeSet<u32>>,
     min_blocks: usize,
 ) -> Result<(), PublishError> {
-    for cell in &report.views {
+    for cell in views {
         if !cell.invalidation.is_valid() {
             return Err(PublishError::FailedSameWork {
                 reason: format!(
@@ -2147,6 +2394,15 @@ fn validate_named_machine(host: &HostIdentity) -> Result<(), PublishError> {
 struct VerifiedArmInfo {
     version: String,
     config_digest: String,
+    manifest_path: Option<String>,
+    licenses_path: Option<String>,
+}
+
+struct ResolvedCommitArm {
+    competitor_dir: String,
+    manifest_rel: String,
+    manifest_text: String,
+    licenses_rel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2156,17 +2412,89 @@ struct MinimalCompetitorManifest {
     lockfile: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinimalLicensesFile {
+    #[serde(default)]
+    package: Vec<MinimalLicenseException>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinimalLicenseException {
+    ecosystem: String,
+    name: String,
+    version: String,
+    license: String,
+    reason: String,
+}
+
+fn validate_licenses_toml(rel_path: &str, raw: &str) -> Result<(), PublishError> {
+    let parsed: MinimalLicensesFile =
+        toml::from_str(raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{rel_path}`: {err}"),
+        })?;
+    for (idx, pkg) in parsed.package.iter().enumerate() {
+        if pkg.ecosystem.trim().is_empty()
+            || pkg.name.trim().is_empty()
+            || pkg.version.trim().is_empty()
+            || pkg.license.trim().is_empty()
+            || pkg.reason.trim().is_empty()
+        {
+            return Err(PublishError::InvalidRunData {
+                reason: format!(
+                    "`{rel_path}` package entry #{idx} has an empty required field (ecosystem/name/version/license/reason)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resolve_arm_at_commit(
+    repo_root: &Path,
+    commit: &str,
+    arm: &str,
+    git: &dyn GitInspector,
+) -> Result<Option<ResolvedCommitArm>, PublishError> {
+    for slug in competitor_dir_candidates(arm) {
+        let manifest_rel = format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_MANIFEST_FILE}");
+        if let Some(manifest_text) = git.file_at_commit(repo_root, commit, &manifest_rel)? {
+            let licenses_rel_candidate =
+                format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_LICENSES_FILE}");
+            let licenses_rel = if let Some(licenses_text) =
+                git.file_at_commit(repo_root, commit, &licenses_rel_candidate)?
+            {
+                validate_licenses_toml(&licenses_rel_candidate, &licenses_text)?;
+                Some(licenses_rel_candidate)
+            } else {
+                None
+            };
+            return Ok(Some(ResolvedCommitArm {
+                competitor_dir: slug,
+                manifest_rel,
+                manifest_text,
+                licenses_rel,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn verify_competitor_locks_and_digests(
     repo_root: &Path,
-    report: &CompetitiveReport,
+    commit: &str,
+    host: &HostIdentity,
+    views: &[CellThreePlusOneViews],
+    standings: &[StandingComparison],
     trials: &[Layer3TrialRecord],
     git: &dyn GitInspector,
 ) -> Result<BTreeMap<String, VerifiedArmInfo>, PublishError> {
     let mut arms: BTreeSet<String> = BTreeSet::new();
-    for cell in &report.views {
+    for cell in views {
         arms.insert(cell.arm.clone());
     }
-    for standing in &report.standings {
+    for standing in standings {
         arms.insert(standing.candidate_arm.clone());
         arms.insert(standing.rival_arm.clone());
     }
@@ -2181,7 +2509,7 @@ fn verify_competitor_locks_and_digests(
 
     let mut result = BTreeMap::new();
     for arm in arms {
-        let host_version = report.host.pinned_version(&arm);
+        let host_version = host.pinned_version(&arm);
         let trial_versions = trial_versions_by_arm.get(&arm);
 
         let info = if is_first_party_arm(&arm) {
@@ -2189,16 +2517,9 @@ fn verify_competitor_locks_and_digests(
                 .map(str::to_owned)
                 .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
                 .unwrap_or_else(|| "0.0.0".to_owned());
-            verify_first_party_arm(repo_root, &report.commit, &arm, version, git)?
+            verify_first_party_arm(repo_root, commit, &arm, version, git)?
         } else {
-            verify_external_competitor_arm(
-                repo_root,
-                &report.commit,
-                &arm,
-                host_version,
-                trial_versions,
-                git,
-            )?
+            verify_external_competitor_arm(repo_root, commit, &arm, host, trial_versions, git)?
         };
         result.insert(arm, info);
     }
@@ -2213,12 +2534,18 @@ fn verify_first_party_arm(
     run_version: String,
     git: &dyn GitInspector,
 ) -> Result<VerifiedArmInfo, PublishError> {
-    let manifest_rel = format!("goodfetch-bench/competitors/{arm}/competitor.toml");
-    let config_digest =
-        if let Some(manifest_text) = git.file_at_commit(repo_root, commit, &manifest_rel)? {
-            compute_commit_config_digest(repo_root, commit, arm, &manifest_text, git)?
+    let (config_digest, manifest_path, licenses_path) =
+        if let Some(resolved) = resolve_arm_at_commit(repo_root, commit, arm, git)? {
+            let digest = compute_commit_config_digest(
+                repo_root,
+                commit,
+                &resolved.competitor_dir,
+                &resolved.manifest_text,
+                git,
+            )?;
+            (digest, Some(resolved.manifest_rel), resolved.licenses_rel)
         } else {
-            sha256_prefixed(arm.as_bytes())
+            (sha256_prefixed(arm.as_bytes()), None, None)
         };
     Ok(VerifiedArmInfo {
         version: if run_version.is_empty() {
@@ -2227,75 +2554,112 @@ fn verify_first_party_arm(
             run_version
         },
         config_digest,
+        manifest_path,
+        licenses_path,
     })
 }
 
+/// Lexically normalizes a repository-relative Git path (collapsing `.` and
+/// `..` segments), failing closed on absolute paths, backslashes, empty
+/// results, or `..` traversals that escape above the repository root.
+///
+/// # Errors
+///
+/// Returns [`PublishError::InvalidRunData`] when `raw` is empty, starts with a
+/// path separator, contains backslashes, or escapes above the repository root.
+pub fn normalize_git_rel_path(raw: &str) -> Result<String, PublishError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PublishError::InvalidRunData {
+            reason: "repository-relative git path must not be empty".to_owned(),
+        });
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(PublishError::InvalidRunData {
+            reason: format!(
+                "repository-relative git path `{raw}` must be relative and use `/` separators"
+            ),
+        });
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(PublishError::InvalidRunData {
+                        reason: format!(
+                            "repository-relative git path `{raw}` escapes above repository root"
+                        ),
+                    });
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return Err(PublishError::InvalidRunData {
+            reason: format!("repository-relative git path `{raw}` resolves to repository root"),
+        });
+    }
+    Ok(parts.join("/"))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "external competitor arm verification checks manifest, host/trial version pins, lockfile pin, licenses.toml, and config digest cohesively"
+)]
 fn verify_external_competitor_arm(
     repo_root: &Path,
     commit: &str,
     arm: &str,
-    host_version: Option<&str>,
+    host: &HostIdentity,
     trial_versions: Option<&BTreeSet<String>>,
     git: &dyn GitInspector,
 ) -> Result<VerifiedArmInfo, PublishError> {
-    let manifest_rel = format!("goodfetch-bench/competitors/{arm}/competitor.toml");
-    let display_run_ver = host_version
+    let primary_candidate = competitor_dir_candidates(arm)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| arm.to_owned());
+    let fallback_manifest_rel =
+        format!("goodfetch-bench/competitors/{primary_candidate}/{COMPETITOR_MANIFEST_FILE}");
+    let display_run_ver = host
+        .pinned_version(arm)
         .map(str::to_owned)
         .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
         .unwrap_or_default();
-    let manifest_text = git
-        .file_at_commit(repo_root, commit, &manifest_rel)?
-        .ok_or_else(|| PublishError::LockfileVersionMismatch {
+
+    let resolved = resolve_arm_at_commit(repo_root, commit, arm, git)?.ok_or_else(|| {
+        PublishError::LockfileVersionMismatch {
             competitor: arm.to_owned(),
             run_version: display_run_ver.clone(),
             locked_version: "<missing manifest>".to_owned(),
-            lockfile: manifest_rel.clone(),
-        })?;
+            lockfile: fallback_manifest_rel,
+        }
+    })?;
     let manifest: MinimalCompetitorManifest =
-        toml::from_str(&manifest_text).map_err(|err| PublishError::InvalidRunData {
-            reason: format!("parsing `{manifest_rel}`: {err}"),
+        toml::from_str(&resolved.manifest_text).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", resolved.manifest_rel),
         })?;
 
-    // Validate host pinned_versions (if recorded) AND every active trial's product_version.
-    let mut saw_any_version = false;
-    if let Some(ver) = host_version {
-        saw_any_version = true;
-        if ver != manifest.version {
-            return Err(PublishError::LockfileVersionMismatch {
-                competitor: arm.to_owned(),
-                run_version: ver.to_owned(),
-                locked_version: manifest.version,
-                lockfile: manifest_rel,
-            });
-        }
-    }
-    if let Some(versions) = trial_versions {
-        for ver in versions {
-            saw_any_version = true;
-            if ver != &manifest.version {
-                return Err(PublishError::LockfileVersionMismatch {
-                    competitor: arm.to_owned(),
-                    run_version: ver.clone(),
-                    locked_version: manifest.version,
-                    lockfile: manifest_rel,
-                });
-            }
-        }
-    }
-    if !saw_any_version {
-        return Err(PublishError::LockfileVersionMismatch {
-            competitor: arm.to_owned(),
-            run_version: "<missing>".to_owned(),
-            locked_version: manifest.version,
-            lockfile: manifest_rel,
-        });
-    }
+    let host_version = host
+        .pinned_version(arm)
+        .or_else(|| host.pinned_version(&resolved.competitor_dir));
 
-    if let Some(lockfile_name) = manifest.lockfile.as_deref()
+    // Read lockfile upfront when declared so separated shared-manifest arms
+    // (such as `stagehand` under `puppeteer-stagehand`) can verify their exact
+    // package version directly against the committed lockfile.
+    let lock_info: Option<(String, String, String)> = if let Some(lockfile_name) =
+        manifest.lockfile.as_deref()
         && !lockfile_name.trim().is_empty()
+        && lockfile_name != "stdlib"
         && !lockfile_name.contains("{workspace}")
     {
-        let lock_rel = format!("goodfetch-bench/competitors/{arm}/{lockfile_name}");
+        let raw_lock_rel = format!(
+            "goodfetch-bench/competitors/{}/{lockfile_name}",
+            resolved.competitor_dir
+        );
+        let lock_rel = normalize_git_rel_path(&raw_lock_rel)?;
         let lock_text = git
             .file_at_commit(repo_root, commit, &lock_rel)?
             .ok_or_else(|| PublishError::LockfileVersionMismatch {
@@ -2304,35 +2668,104 @@ fn verify_external_competitor_arm(
                 locked_version: "<missing lockfile>".to_owned(),
                 lockfile: lock_rel.clone(),
             })?;
-        if !lockfile_pins_version(arm, lockfile_name, &lock_text, &manifest.version) {
+        Some((lockfile_name.to_owned(), lock_rel, lock_text))
+    } else {
+        None
+    };
+
+    let arm_norm = arm.trim().to_ascii_lowercase();
+    let is_shared_stagehand =
+        arm_norm == "stagehand" && resolved.competitor_dir == "puppeteer-stagehand";
+
+    // Validate host pinned_versions (if recorded) AND every active trial's product_version.
+    let mut verified_versions: BTreeSet<String> = BTreeSet::new();
+    let mut check_version = |ver: &str| -> Result<(), PublishError> {
+        if ver == manifest.version {
+            verified_versions.insert(ver.to_owned());
+            return Ok(());
+        }
+        if is_shared_stagehand
+            && let Some((lockfile_name, _, lock_text)) = lock_info.as_ref()
+            && lockfile_pins_packages(
+                &["@browserbasehq/stagehand", "stagehand"],
+                lockfile_name,
+                lock_text,
+                ver,
+            )
+        {
+            verified_versions.insert(ver.to_owned());
+            return Ok(());
+        }
+        Err(PublishError::LockfileVersionMismatch {
+            competitor: arm.to_owned(),
+            run_version: ver.to_owned(),
+            locked_version: manifest.version.clone(),
+            lockfile: resolved.manifest_rel.clone(),
+        })
+    };
+
+    if let Some(ver) = host_version {
+        check_version(ver)?;
+    }
+    if let Some(versions) = trial_versions {
+        for ver in versions {
+            check_version(ver)?;
+        }
+    }
+    if verified_versions.is_empty() {
+        return Err(PublishError::LockfileVersionMismatch {
+            competitor: arm.to_owned(),
+            run_version: "<missing>".to_owned(),
+            locked_version: manifest.version,
+            lockfile: resolved.manifest_rel,
+        });
+    }
+
+    let resolved_version = verified_versions
+        .iter()
+        .find(|v| *v != &manifest.version)
+        .or_else(|| verified_versions.iter().next())
+        .cloned()
+        .unwrap_or_else(|| manifest.version.clone());
+
+    if let Some((lockfile_name, lock_rel, lock_text)) = lock_info.as_ref() {
+        let packages = competitor_lock_packages(arm, &resolved.competitor_dir);
+        if !lockfile_pins_packages(&packages, lockfile_name, lock_text, &resolved_version) {
             return Err(PublishError::LockfileVersionMismatch {
                 competitor: arm.to_owned(),
-                run_version: manifest.version.clone(),
+                run_version: resolved_version.clone(),
                 locked_version: format!(
-                    "<package `{arm}` at version `{}` absent in lockfile>",
-                    manifest.version
+                    "<package `{arm}` at version `{resolved_version}` absent in lockfile>"
                 ),
-                lockfile: lock_rel,
+                lockfile: lock_rel.clone(),
             });
         }
     }
 
-    let config_digest = compute_commit_config_digest(repo_root, commit, arm, &manifest_text, git)?;
+    let config_digest = compute_commit_config_digest(
+        repo_root,
+        commit,
+        &resolved.competitor_dir,
+        &resolved.manifest_text,
+        git,
+    )?;
 
     Ok(VerifiedArmInfo {
-        version: manifest.version,
+        version: resolved_version,
         config_digest,
+        manifest_path: Some(resolved.manifest_rel),
+        licenses_path: resolved.licenses_rel,
     })
 }
 
 fn compute_commit_config_digest(
     repo_root: &Path,
     commit: &str,
-    arm: &str,
+    competitor_dir: &str,
     manifest_text: &str,
     git: &dyn GitInspector,
 ) -> Result<String, PublishError> {
-    let prefix = format!("goodfetch-bench/competitors/{arm}");
+    let prefix = format!("goodfetch-bench/competitors/{competitor_dir}");
     let prefix_slash = format!("{prefix}/");
     let paths = git.list_dir_at_commit(repo_root, commit, &prefix)?;
     let mut files = BTreeMap::new();
@@ -2350,36 +2783,51 @@ fn compute_commit_config_digest(
     compute_config_digest_from_parts(manifest_text, &files)
 }
 
-fn competitor_lock_packages(arm: &str) -> Vec<&str> {
+fn competitor_lock_packages<'a>(arm: &'a str, resolved_dir: &'a str) -> Vec<&'a str> {
     match arm {
-        "spider" => vec!["spider"],
-        "crawlee-js" => vec![
-            "@crawlee/cheerio",
-            "@crawlee/playwright",
-            "@crawlee/core",
-            "crawlee",
-        ],
-        "crawlee-py" => vec!["crawlee"],
-        "scrapy" => vec!["scrapy"],
-        "playwright" => vec!["playwright", "playwright-core"],
-        "puppeteer-stagehand" => vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"],
-        other => vec![other],
+        "playwright" | "playwright-guard-off" => vec!["playwright", "playwright-core"],
+        "puppeteer" | "puppeteer-guard-off" => vec!["puppeteer", "puppeteer-core"],
+        "stagehand" | "stagehand-guard-off" if resolved_dir == "puppeteer-stagehand" => {
+            vec![
+                "@browserbasehq/stagehand",
+                "stagehand",
+                "puppeteer",
+                "puppeteer-core",
+            ]
+        }
+        "stagehand" | "stagehand-guard-off" => vec!["@browserbasehq/stagehand", "stagehand"],
+        _ => match resolved_dir {
+            "spider" => vec!["spider"],
+            "crawlee-js" => vec![
+                "@crawlee/cheerio",
+                "@crawlee/playwright",
+                "@crawlee/core",
+                "crawlee",
+            ],
+            "crawlee-py" => vec!["crawlee"],
+            "scrapy" => vec!["scrapy"],
+            "playwright" => vec!["playwright", "playwright-core"],
+            "puppeteer-stagehand" => {
+                vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"]
+            }
+            other => vec![other],
+        },
     }
 }
 
-fn lockfile_pins_version(
-    arm: &str,
+fn lockfile_pins_packages(
+    packages: &[&str],
     lockfile_name: &str,
     lockfile_contents: &str,
     version: &str,
 ) -> bool {
-    let packages = competitor_lock_packages(arm);
-    match lockfile_name {
-        "Cargo.lock" | "uv.lock" => toml_lock_pins_package(&packages, lockfile_contents, version),
-        "pnpm-lock.yaml" => pnpm_lock_pins_package(&packages, lockfile_contents, version),
+    let basename = lockfile_name.rsplit('/').next().unwrap_or(lockfile_name);
+    match basename {
+        "Cargo.lock" | "uv.lock" => toml_lock_pins_package(packages, lockfile_contents, version),
+        "pnpm-lock.yaml" => pnpm_lock_pins_package(packages, lockfile_contents, version),
         _ => {
-            toml_lock_pins_package(&packages, lockfile_contents, version)
-                || pnpm_lock_pins_package(&packages, lockfile_contents, version)
+            toml_lock_pins_package(packages, lockfile_contents, version)
+                || pnpm_lock_pins_package(packages, lockfile_contents, version)
         }
     }
 }
@@ -2438,16 +2886,19 @@ fn pnpm_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &
     false
 }
 
-fn collect_products_reached(report: &CompetitiveReport) -> Vec<String> {
+fn collect_products_reached(
+    views: &[CellThreePlusOneViews],
+    standings: &[StandingComparison],
+) -> Vec<String> {
     let mut products = BTreeSet::new();
-    for cell in &report.views {
+    for cell in views {
         if let Some(name) =
             product_display_name(&cell.product).or_else(|| product_display_name(&cell.arm))
         {
             products.insert(name.to_owned());
         }
     }
-    for standing in &report.standings {
+    for standing in standings {
         if let Some(name) = product_display_name(&standing.candidate_arm) {
             products.insert(name.to_owned());
         }
@@ -2456,11 +2907,10 @@ fn collect_products_reached(report: &CompetitiveReport) -> Vec<String> {
 }
 
 fn build_published_cells(
-    report: &CompetitiveReport,
+    views: &[CellThreePlusOneViews],
     arm_holds: &BTreeMap<String, HoldStatus>,
 ) -> Vec<PublishedCellRow> {
-    report
-        .views
+    views
         .iter()
         .map(|cell| {
             let hold_status = arm_holds
@@ -2481,17 +2931,19 @@ fn build_published_cells(
                 hold_status,
                 hold_label: hold_status.display_label(),
                 views: (!hold_status.is_held()).then(|| cell.clone()),
+                completion_ci95: (!hold_status.is_held())
+                    .then(|| wilson_ci95(cell.blocks_completed, cell.blocks_total))
+                    .flatten(),
             }
         })
         .collect()
 }
 
 fn build_published_standings(
-    report: &CompetitiveReport,
+    standings: &[StandingComparison],
     arm_holds: &BTreeMap<String, HoldStatus>,
 ) -> Vec<PublishedStandingRow> {
-    report
-        .standings
+    standings
         .iter()
         .map(|st| {
             let hold_status = arm_holds
@@ -2512,6 +2964,10 @@ fn build_published_standings(
                 hold_status,
                 hold_label: hold_status.display_label(),
                 standing: (!hold_status.is_held()).then(|| st.clone()),
+                ordinal_worst_rank_applied: (!hold_status.is_held()).then_some(
+                    st.candidate_blocks_ok < st.blocks_total
+                        || st.rival_blocks_ok < st.blocks_total,
+                ),
             }
         })
         .collect()
@@ -2519,7 +2975,7 @@ fn build_published_standings(
 
 fn build_published_claims(
     run_dir: &Path,
-    report: &CompetitiveReport,
+    standings: &[StandingComparison],
     arm_holds: &BTreeMap<String, HoldStatus>,
 ) -> Result<Vec<PublishedClaim>, PublishError> {
     let claims_path = run_dir.join("claims.json");
@@ -2540,13 +2996,24 @@ fn build_published_claims(
             claim.hold_status = hold;
             if hold.is_held() {
                 claim.verdict = None;
+            } else {
+                let recomputed_verdict = standings
+                    .iter()
+                    .find(|st| {
+                        st.family == claim.family
+                            && st.rival_arm == claim.comparator
+                            && st.primary_metric == claim.metric
+                            && product_display_name(&st.candidate_arm).unwrap_or(&st.candidate_arm)
+                                == claim.product
+                    })
+                    .map(|st| st.verdict);
+                claim.verdict = recomputed_verdict;
             }
         }
         return Ok(loaded);
     }
 
-    Ok(report
-        .standings
+    Ok(standings
         .iter()
         .map(|st| {
             let hold_status = arm_holds
@@ -2786,9 +3253,28 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
     );
     let _ = writeln!(
         md,
-        "- **Rerun command:** `{}`\n",
+        "- **Rerun command:** `{}`",
         report.host.reproduction_command()
     );
+    if report.redo_disclosure.total_redo_blocks == 0 {
+        let _ = writeln!(md, "- **Interleaved --redo retries:** 0\n");
+    } else {
+        let _ = writeln!(
+            md,
+            "- **Interleaved --redo retries:** {} block(s) ({} redo trial(s), {} archived, max generation {})\n",
+            report.redo_disclosure.total_redo_blocks,
+            report.redo_disclosure.total_redo_trials,
+            report.redo_disclosure.archived_trials,
+            report.redo_disclosure.max_redo_generation
+        );
+        let _ = writeln!(md, "## Interleaved --redo disclosure\n");
+        let _ = writeln!(md, "| Invalidation reason | Redone blocks |");
+        let _ = writeln!(md, "|---|---:|");
+        for (reason, count) in &report.redo_disclosure.reasons {
+            let _ = writeln!(md, "| `{}` | {count} |", reason.label());
+        }
+        let _ = writeln!(md);
+    }
 
     if let Some(correction) = &report.harness_correction {
         let _ = writeln!(md, "## Harness correction\n");
@@ -2806,13 +3292,33 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
     }
 }
 
+fn format_completion_with_ci(
+    completed: usize,
+    total: usize,
+    rate: f64,
+    ci95: Option<WilsonInterval>,
+) -> String {
+    let pct = rate * 100.0;
+    match ci95 {
+        Some(ci) => format!(
+            "{pct:.1}% [{:.1}%, {:.1}%] ({completed}/{total})",
+            ci.low * 100.0,
+            ci.high * 100.0
+        ),
+        None => format!("{pct:.1}% ({completed}/{total})"),
+    }
+}
+
 fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     let _ = writeln!(md, "## Results (whole run — ADR 0025 3+1 views)\n");
     let _ = writeln!(
         md,
-        "| Family | Product / Arm | Axes | Concurrency | Raw verified/s | Verified | False successes | Wall ms/verified | Dedicated $/1k | Compute $/1k | Status |"
+        "| Family | Product / Arm | Axes | Concurrency | Completion (Wilson 95% CI) | Raw verified/s | Verified | False successes | Wall ms/verified | Dedicated $/1k | Compute $/1k | Status |"
     );
-    let _ = writeln!(md, "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(
+        md,
+        "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
+    );
     for cell in cells {
         let axes = format!(
             "{} x {}",
@@ -2825,6 +3331,12 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
             format!("{} (`{}`)", cell.product, cell.arm)
         };
         if let Some(views) = &cell.views {
+            let completion = format_completion_with_ci(
+                views.blocks_completed,
+                views.blocks_total,
+                views.completion_rate,
+                cell.completion_ci95,
+            );
             let rate = format!("{:.2}", views.view1_raw.throughput_verified_per_sec);
             let wall_ms = views
                 .view2_per_verified
@@ -2840,11 +3352,12 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 .format_markdown();
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
                 label,
                 axes,
                 cell.concurrency,
+                completion,
                 rate,
                 views.view1_raw.verified_results,
                 views.view1_raw.false_success_count,
@@ -2856,7 +3369,7 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | — | — | — | — | — | — | {} |",
+                "| {} | {} | {} | {} | — | — | — | — | — | — | — | {} |",
                 cell.family, label, axes, cell.concurrency, cell.hold_label
             );
         }
@@ -2867,9 +3380,9 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
     let _ = writeln!(md, "\n## Standings and verdicts\n");
     let _ = writeln!(
         md,
-        "| Product | Family | Rival | Axes | Metric | Verdict / Review Status |"
+        "| Product | Family | Rival | Axes | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|");
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
     for st in standings {
         let axes = format!(
             "{} x {}",
@@ -2877,21 +3390,40 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
             st.guarantee_axis.label()
         );
         if let Some(comp) = &st.standing {
-            let verdict_str = format!("{:?}", comp.verdict).to_ascii_lowercase();
+            let cand_completion = format_completion_with_ci(
+                comp.candidate_blocks_ok,
+                comp.blocks_total,
+                comp.candidate_completion_rate,
+                comp.candidate_completion_ci95,
+            );
+            let rival_completion = format_completion_with_ci(
+                comp.rival_blocks_ok,
+                comp.blocks_total,
+                comp.rival_completion_rate,
+                comp.rival_completion_ci95,
+            );
+            let completion_cell = format!("cand: {cand_completion}; rival: {rival_completion}");
+            let base_verdict = format!("{:?}", comp.verdict).to_ascii_lowercase();
+            let verdict_str = if st.ordinal_worst_rank_applied == Some(true) {
+                format!("{base_verdict} (ordinal worst-rank)")
+            } else {
+                base_verdict
+            };
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | `{}` | {} |",
+                "| {} | {} | `{}` | {} | `{}` | {} | {} |",
                 st.product,
                 st.family,
                 st.rival_arm,
                 axes,
                 comp.primary_metric.label(),
+                completion_cell,
                 verdict_str
             );
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | — | {} |",
+                "| {} | {} | `{}` | {} | — | — | {} |",
                 st.product, st.family, st.rival_arm, axes, st.hold_label
             );
         }
@@ -3051,4 +3583,37 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), PublishError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_git_rel_path_collapses_parent_segments_and_fails_closed_on_escape() {
+        assert_eq!(
+            normalize_git_rel_path(
+                "goodfetch-bench/competitors/puppeteer/../puppeteer-stagehand/pnpm-lock.yaml"
+            )
+            .expect("valid relative path"),
+            "goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml"
+        );
+        assert_eq!(
+            normalize_git_rel_path("a/./b//c/../d.toml").expect("collapse dot and parent"),
+            "a/b/d.toml"
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "a/../../outside",
+            "../escape",
+            "a\\b\\c",
+            "./.",
+        ] {
+            assert!(
+                normalize_git_rel_path(bad).is_err(),
+                "expected `{bad}` to fail closed"
+            );
+        }
+    }
 }

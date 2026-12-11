@@ -19,21 +19,21 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler on matched concurrency and robots policy."
+notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient on matched concurrency and robots policy."
 
 [profiles.peak_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler with native defaults."
+notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient with native defaults."
 
 [profiles.peak_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 BeautifulSoupCrawler tuned for matched guarantees."
+notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient tuned for matched guarantees."
 
 [scenarios.raw]
 supported = true

@@ -1,0 +1,9 @@
+# The license exceptions of the Puppeteer / Stagehand competitor adapter
+# (`goodfetch-bench/competitors/puppeteer-stagehand`), which
+# `xtask notices --competitors-dir` reads: every package of this side's
+# `pnpm-lock.yaml` is held to ADR 0018's allowlist. Currently all locked
+# packages (including `puppeteer-core@25.17.0` Apache-2.0 and
+# `@browserbasehq/stagehand@4.4.0` MIT) satisfy ADR 0018's allowlist without
+# requiring any per-package exception.
+
+package = []

@@ -13,6 +13,7 @@ pub mod baseline;
 pub mod bricks;
 pub mod calibrate;
 pub mod calibration;
+pub mod chrome;
 pub mod collie_actions;
 pub mod compare;
 pub mod competitor;

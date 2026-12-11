@@ -3,10 +3,15 @@
 use goodfetch_bench::ablation::{
     ABLATION_REPORT_SCHEMA_VERSION, AblationProduct, AblationReport, AblationRowKind,
 };
-use goodfetch_bench::types::ExecutionClass;
+use goodfetch_bench::profiler::{
+    RawPerfCounterReading, RawVpmuTrialReadings, VpmuCounterError, build_vpmu_metrics,
+};
+use goodfetch_bench::schema::VpmuCapabilityMask;
+use goodfetch_bench::types::{ExecutionClass, Metric};
+use goodfetch_bench::valgrind::FOXHOUND_ABLATION_TOGGLE_COLLECT;
 use tempfile::TempDir;
 
-use crate::run_cli;
+use crate::{run_and_parse, run_cli};
 
 #[test]
 fn foxhound_ablation_dry_run_verifies_minimal_core_and_single_setting_flips() {
@@ -321,4 +326,220 @@ fn collie_ablation_executes_representative_rows_across_plain_and_ads_when_chrome
             "an ablation report with zero measured rows must never be marked publishable"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_stub_ablation_valgrind(
+    dir: &std::path::Path,
+    log_file: &std::path::Path,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stub_vg = dir.join("stub-valgrind.sh");
+    // Emits distinct Callgrind Ir for N1 (--pages 2) vs N2 (--pages 4) and distinct
+    // single-PID vs multi-PID DHAT outputs with disjoint process peak timestamps.
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'valgrind-3.23.0'; exit 0; fi\n\
+echo \"$*\" >> '{}'\n\
+cg_out=''\n\
+dhat_out=''\n\
+pages='2'\n\
+prev=''\n\
+for arg in \"$@\"; do\n\
+  case \"$arg\" in\n\
+    --callgrind-out-file=*) cg_out=\"${{arg#*=}}\" ;;\n\
+    --dhat-out-file=*) dhat_out=\"${{arg#*=}}\" ;;\n\
+  esac\n\
+  if [ \"$prev\" = \"--pages\" ]; then pages=\"$arg\"; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+if [ -n \"$cg_out\" ]; then\n\
+  case \"$cg_out\" in\n\
+    *%p*)\n\
+      p1=$(echo \"$cg_out\" | sed 's/%p/1001/')\n\
+      p2=$(echo \"$cg_out\" | sed 's/%p/1002/')\n\
+      if [ \"$pages\" = \"2\" ]; then\n\
+        printf 'events: Ir\\nsummary: 300000\\n' > \"$p1\"\n\
+        printf 'events: Ir\\nsummary: 200000\\n' > \"$p2\"\n\
+      else\n\
+        printf 'events: Ir\\nsummary: 450000\\n' > \"$p1\"\n\
+        printf 'events: Ir\\nsummary: 320000\\n' > \"$p2\"\n\
+      fi\n\
+      ;;\n\
+    *)\n\
+      if [ \"$pages\" = \"2\" ]; then\n\
+        printf 'events: Ir\\nsummary: 100000\\n' > \"$cg_out\"\n\
+      else\n\
+        printf 'events: Ir\\nsummary: 160000\\n' > \"$cg_out\"\n\
+      fi\n\
+      ;;\n\
+  esac\n\
+fi\n\
+if [ -n \"$dhat_out\" ]; then\n\
+  case \"$dhat_out\" in\n\
+    *%p*)\n\
+      p1=$(echo \"$dhat_out\" | sed 's/%p/1001/')\n\
+      p2=$(echo \"$dhat_out\" | sed 's/%p/1002/')\n\
+      printf '{{\"dhatFileVersion\":2,\"mode\":\"heap\",\"pid\":1001,\"t_start\":0,\"tg\":100,\"te\":200,\"pps\":[{{\"tb\":20000,\"tbk\":10,\"mb\":10000,\"gb\":10000,\"fb\":0}}]}}\\n' > \"$p1\"\n\
+      printf '{{\"dhatFileVersion\":2,\"mode\":\"heap\",\"pid\":1002,\"t_start\":300,\"tg\":500,\"te\":600,\"pps\":[{{\"tb\":16000,\"tbk\":8,\"mb\":8000,\"gb\":8000,\"fb\":0}}]}}\\n' > \"$p2\"\n\
+      ;;\n\
+    *)\n\
+      printf '{{\"dhatFileVersion\":2,\"mode\":\"heap\",\"pid\":1000,\"t_start\":0,\"tg\":100,\"te\":200,\"pps\":[{{\"tb\":4096,\"tbk\":4,\"mb\":2048,\"gb\":2048,\"fb\":0}}]}}\\n' > \"$dhat_out\"\n\
+      ;;\n\
+  esac\n\
+fi\n\
+exit 0\n",
+        log_file.display()
+    );
+    std::fs::write(&stub_vg, script).expect("write stub valgrind");
+    std::fs::set_permissions(&stub_vg, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub valgrind");
+    stub_vg
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn foxhound_ablation_valgrind_scopes_toggle_collect_computes_simultaneous_dhat_and_splits_ir() {
+    let dir = TempDir::new().expect("temp dir");
+    let log_file = dir.path().join("valgrind-args.log");
+    let stub_vg = write_stub_ablation_valgrind(dir.path(), &log_file);
+
+    let json_path = dir.path().join("ablation-valgrind.json");
+    let out = run_cli(&[
+        "ablation",
+        "--product",
+        "foxhound",
+        "--feature",
+        "+attached_ipc",
+        "--mode",
+        "counted",
+        "--require-valgrind",
+        "--allow-dev-slot",
+        "--pages",
+        "2",
+        "--valgrind-bin",
+        stub_vg.to_str().expect("utf-8"),
+        "--json",
+        json_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        out.status.success(),
+        "ablation with stub valgrind failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: AblationReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read ablation json"))
+            .expect("parse AblationReport");
+    assert_eq!(report.rows.len(), 2);
+
+    let core = report.rows[0].metrics.as_ref().expect("core metrics");
+    let attached = report.rows[1].metrics.as_ref().expect("attached metrics");
+    let delta = report.rows[1].marginal.as_ref().expect("attached delta");
+
+    // Distinct total_ir vs 2-point marginal_ir:
+    // core: N1 = 100_000, N2 = 160_000 -> total_ir = 100_000, marginal_ir = 60_000.
+    assert_eq!(core.total_ir, Some(100_000));
+    assert_eq!(core.marginal_ir, Some(60_000));
+    // +attached_ipc: N1 = 300k + 200k = 500_000, N2 = 450k + 320k = 770_000 -> marginal_ir = 270_000.
+    assert_eq!(attached.total_ir, Some(500_000));
+    assert_eq!(attached.marginal_ir, Some(270_000));
+    assert_eq!(delta.delta_total_ir, Some(400_000));
+    assert_eq!(delta.delta_marginal_ir, Some(210_000));
+
+    // Multi-PID DHAT peak must be simultaneous peak (10_000), NOT disjoint sum (18_000).
+    let dhat = attached.dhat.as_ref().expect("attached dhat");
+    assert_eq!(dhat.allocs, 18);
+    assert_eq!(dhat.total_bytes, 36_000);
+    assert_eq!(
+        dhat.peak_bytes, 10_000,
+        "multi-PID DHAT must report simultaneous peak 10_000 rather than disjoint sum 18_000"
+    );
+
+    // Every Callgrind invocation must pass --collect-atstart=no and entrypoint --toggle-collect.
+    let log = std::fs::read_to_string(&log_file).expect("read valgrind log");
+    let cg_lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("--tool=callgrind"))
+        .collect();
+    assert_eq!(
+        cg_lines.len(),
+        4,
+        "expected N1+N2 for core and +attached_ipc"
+    );
+    let expected_toggle = format!("--toggle-collect={FOXHOUND_ABLATION_TOGGLE_COLLECT}");
+    for line in cg_lines {
+        assert!(
+            line.contains("--collect-atstart=no"),
+            "missing --collect-atstart=no in Callgrind invocation: {line}"
+        );
+        assert!(
+            line.contains(&expected_toggle),
+            "missing {expected_toggle} in Callgrind invocation: {line}"
+        );
+    }
+
+    let markdown = report.format_markdown_table();
+    assert!(markdown.contains("Δtotal_Ir"));
+    assert!(markdown.contains("Δmarginal_Ir"));
+}
+
+#[test]
+fn micro_wall_trial_records_vpmu_capability_mask_and_zero_running_time_reports_unsupported() {
+    let artifact = run_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "wall",
+        "--allow-dev-slot",
+        "--allow-invalidated-artifact",
+    ]);
+    assert_eq!(artifact.trials.len(), 1);
+    let wall = artifact.trials[0].wall.as_ref().expect("wall metrics");
+    let vpmu = wall
+        .vpmu
+        .as_ref()
+        .expect("wall trial must record per-trial vPMU metrics and capability mask");
+    assert_eq!(vpmu.capability_mask.cycles, vpmu.cycles.value().is_some());
+    assert_eq!(
+        vpmu.capability_mask.instructions,
+        vpmu.instructions.value().is_some()
+    );
+    assert_eq!(
+        vpmu.capability_mask.cache_misses,
+        vpmu.cache_misses.value().is_some()
+    );
+    assert_eq!(
+        vpmu.capability_mask.branch_misses,
+        vpmu.branch_misses.value().is_some()
+    );
+
+    // Explicit zero running-time check across the public library seam.
+    let zero_run = build_vpmu_metrics(RawVpmuTrialReadings {
+        cycles: Ok(RawPerfCounterReading {
+            value: 0,
+            time_enabled: 2_000_000,
+            time_running: 0,
+        }),
+        instructions: Ok(RawPerfCounterReading {
+            value: 900_000,
+            time_enabled: 2_000_000,
+            time_running: 2_000_000,
+        }),
+        cache_misses: Ok(RawPerfCounterReading {
+            value: 42,
+            time_enabled: 2_000_000,
+            time_running: 0,
+        }),
+        branch_misses: Err(VpmuCounterError::Unsupported),
+    });
+    assert_eq!(zero_run.cycles, Metric::Unsupported);
+    assert_eq!(zero_run.instructions, Metric::Measured(900_000));
+    assert_eq!(zero_run.cache_misses, Metric::Unsupported);
+    assert_eq!(zero_run.branch_misses, Metric::Unsupported);
+    assert_eq!(
+        zero_run.capability_mask,
+        VpmuCapabilityMask::from_bits(VpmuCapabilityMask::INSTRUCTIONS_BIT)
+    );
 }

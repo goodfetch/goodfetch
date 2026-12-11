@@ -1010,6 +1010,7 @@ fn page_load_control_readings_extract_interception_and_egress_relay_from_collie_
             delta_ram_gb_s: 0.0,
             delta_memory_peak_bytes: 0,
             delta_bytes_transferred: 0,
+            delta_total_ir: None,
             delta_marginal_ir: None,
             delta_allocs: None,
             delta_fsyncs: 0,

@@ -190,7 +190,10 @@ pub struct AblationMetrics {
     /// Network bytes transferred (used for Collie `/ads` savings).
     #[serde(default)]
     pub bytes_transferred: u64,
-    /// 2-point marginal instruction count `I(N2) - I(N1)` under Callgrind (when available).
+    /// Single-point / `N1` total instruction count `I(N1)` under Callgrind (when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ir: Option<u64>,
+    /// 2-point marginal instruction count `I(N2) - I(N1)` under Callgrind (only populated for 2-point runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marginal_ir: Option<i64>,
     /// Total heap allocations under DHAT (when available).
@@ -230,7 +233,10 @@ pub struct MarginalDelta {
     /// `Δbytes` transferred (negative on `/ads` means ad-blocking byte savings!).
     #[serde(default)]
     pub delta_bytes_transferred: i64,
-    /// 2-point marginal `ΔIr` relative to core (when Callgrind ran on both).
+    /// Single-point / `N1` `Δtotal_Ir` relative to core (when Callgrind ran on both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_total_ir: Option<i64>,
+    /// 2-point marginal `Δmarginal_Ir` relative to core (when 2-point Callgrind ran on both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_marginal_ir: Option<i64>,
     /// `Δallocs` relative to core (when DHAT ran on both).
@@ -258,6 +264,10 @@ impl MarginalDelta {
                 row.bytes_transferred,
                 baseline.bytes_transferred,
             ),
+            delta_total_ir: match (row.total_ir, baseline.total_ir) {
+                (Some(r), Some(b)) => Some(signed_diff_u64(r, b)),
+                _ => None,
+            },
             delta_marginal_ir: match (row.marginal_ir, baseline.marginal_ir) {
                 (Some(r), Some(b)) => Some(r.saturating_sub(b)),
                 _ => None,
@@ -285,7 +295,10 @@ pub struct InteractionOverhead {
     pub ram_gb_s: f64,
     /// `Default - (Core + sum(Δmemory.peak))`.
     pub memory_peak_bytes: i64,
-    /// `Default - (Core + sum(ΔIr))`.
+    /// `Default - (Core + sum(Δtotal_Ir))`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ir: Option<i64>,
+    /// `Default - (Core + sum(Δmarginal_Ir))`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marginal_ir: Option<i64>,
     /// `Default - (Core + sum(Δallocs))`.
@@ -374,73 +387,17 @@ impl AblationReport {
             self.dry_run
         );
         out.push_str(
-            "| Row | Page | Status | Δwall_ms | ΔCPU·s | ΔRAM·GB·s | Δpeak_KB | Δbytes | ΔIr | Δallocs | Δfsync | Δ$/1k |\n",
+            "| Row | Page | Status | Δwall_ms | ΔCPU·s | ΔRAM·GB·s | Δpeak_KB | Δbytes | Δtotal_Ir | Δmarginal_Ir | Δallocs | Δfsync | Δ$/1k |\n",
         );
-        out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for row in &self.rows {
-            let page = row.plan.page.as_deref().unwrap_or("-");
-            let status = match &row.plan.status {
-                AblationRowStatus::Active => "active".to_owned(),
-                AblationRowStatus::Pending { ticket, .. } => format!("Pending({ticket})"),
-                AblationRowStatus::Unavailable { .. } => "unavailable".to_owned(),
-                AblationRowStatus::MeasuredSeparately { scenario, .. } => {
-                    format!("measured via `{scenario}`")
-                }
-            };
-            if let Some(d) = &row.marginal {
-                let ir = d
-                    .delta_marginal_ir
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
-                let allocs = d
-                    .delta_allocs
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
-                let _ = writeln!(
-                    out,
-                    "| `{}` | {} | {} | {:+.2} | {:+.5} | {:+.6} | {:+} | {:+} | {} | {} | {:+} | {:+.6} |",
-                    row.plan.name,
-                    page,
-                    status,
-                    d.delta_wall_ms,
-                    d.delta_cpu_s,
-                    d.delta_ram_gb_s,
-                    d.delta_memory_peak_bytes / 1024,
-                    d.delta_bytes_transferred,
-                    ir,
-                    allocs,
-                    d.delta_fsyncs,
-                    d.delta_usd_per_1k_verified,
-                );
-            } else if let Some(m) = &row.metrics {
-                let ir = m
-                    .marginal_ir
-                    .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
-                let allocs = m.allocs.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
-                let _ = writeln!(
-                    out,
-                    "| `{}` | {} | {} (base) | {:.2} | {:.5} | {:.6} | {} | {} | {} | {} | {} | {:.6} |",
-                    row.plan.name,
-                    page,
-                    status,
-                    m.wall_ms,
-                    m.cpu_s,
-                    m.ram_gb_s,
-                    m.memory_peak_bytes / 1024,
-                    m.bytes_transferred,
-                    ir,
-                    allocs,
-                    m.fsyncs,
-                    m.usd_per_1k_verified,
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "| `{}` | {} | {} | - | - | - | - | - | - | - | - | - |",
-                    row.plan.name, page, status
-                );
-            }
+            format_ablation_markdown_row(&mut out, row);
         }
         if let Some(io) = &self.interaction_overhead {
-            let ir = io
+            let total_ir = io
+                .total_ir
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
+            let marginal_ir = io
                 .marginal_ir
                 .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
             let allocs = io
@@ -448,18 +405,90 @@ impl AblationReport {
                 .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
             let _ = writeln!(
                 out,
-                "| **interaction (`Default - (Core + sum)`)** | - | active | {:+.2} | {:+.5} | {:+.6} | {:+} | - | {} | {} | {:+} | {:+.6} |",
+                "| **interaction (`Default - (Core + sum)`)** | - | active | {:+.2} | {:+.5} | {:+.6} | {:+} | - | {} | {} | {} | {:+} | {:+.6} |",
                 io.wall_ms,
                 io.cpu_s,
                 io.ram_gb_s,
                 io.memory_peak_bytes / 1024,
-                ir,
+                total_ir,
+                marginal_ir,
                 allocs,
                 io.fsyncs,
                 io.usd_per_1k_verified,
             );
         }
         out
+    }
+}
+
+fn format_ablation_markdown_row(out: &mut String, row: &AblationRowResult) {
+    let page = row.plan.page.as_deref().unwrap_or("-");
+    let status = match &row.plan.status {
+        AblationRowStatus::Active => "active".to_owned(),
+        AblationRowStatus::Pending { ticket, .. } => format!("Pending({ticket})"),
+        AblationRowStatus::Unavailable { .. } => "unavailable".to_owned(),
+        AblationRowStatus::MeasuredSeparately { scenario, .. } => {
+            format!("measured via `{scenario}`")
+        }
+    };
+    if let Some(d) = &row.marginal {
+        let total_ir = d
+            .delta_total_ir
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
+        let marginal_ir = d
+            .delta_marginal_ir
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
+        let allocs = d
+            .delta_allocs
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+}"));
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {:+.2} | {:+.5} | {:+.6} | {:+} | {:+} | {} | {} | {} | {:+} | {:+.6} |",
+            row.plan.name,
+            page,
+            status,
+            d.delta_wall_ms,
+            d.delta_cpu_s,
+            d.delta_ram_gb_s,
+            d.delta_memory_peak_bytes / 1024,
+            d.delta_bytes_transferred,
+            total_ir,
+            marginal_ir,
+            allocs,
+            d.delta_fsyncs,
+            d.delta_usd_per_1k_verified,
+        );
+    } else if let Some(m) = &row.metrics {
+        let total_ir = m
+            .total_ir
+            .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+        let marginal_ir = m
+            .marginal_ir
+            .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+        let allocs = m.allocs.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} (base) | {:.2} | {:.5} | {:.6} | {} | {} | {} | {} | {} | {} | {:.6} |",
+            row.plan.name,
+            page,
+            status,
+            m.wall_ms,
+            m.cpu_s,
+            m.ram_gb_s,
+            m.memory_peak_bytes / 1024,
+            m.bytes_transferred,
+            total_ir,
+            marginal_ir,
+            allocs,
+            m.fsyncs,
+            m.usd_per_1k_verified,
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | - | - | - | - | - | - | - | - | - | - |",
+            row.plan.name, page, status
+        );
     }
 }
 
@@ -866,17 +895,7 @@ fn measure_collie_row(
             trace_children: true,
         };
         let outcome = run_callgrind_and_dhat(&brick, worker_bin, &args_without_out, 1, &vg_config)?;
-        TwoPointValgrind {
-            marginal_ir: outcome
-                .callgrind
-                .as_ref()
-                .map(|cg| i64::try_from(cg.ir).unwrap_or(i64::MAX)),
-            allocs: outcome.dhat.as_ref().map(|d| d.allocs),
-            callgrind_n1: outcome.callgrind,
-            callgrind_n2: None,
-            dhat: outcome.dhat,
-            valgrind_status: Some(outcome.status),
-        }
+        TwoPointValgrind::from_single_point(outcome)
     } else {
         TwoPointValgrind::default()
     };
@@ -1060,12 +1079,47 @@ fn run_foxhound_ablation(
 
 #[derive(Default)]
 struct TwoPointValgrind {
+    total_ir: Option<u64>,
     marginal_ir: Option<i64>,
     allocs: Option<u64>,
     callgrind_n1: Option<CallgrindMetrics>,
     callgrind_n2: Option<CallgrindMetrics>,
     dhat: Option<DhatMetrics>,
     valgrind_status: Option<ValgrindStatus>,
+}
+
+impl TwoPointValgrind {
+    fn from_single_point(outcome: crate::valgrind::ValgrindOutcome) -> Self {
+        Self {
+            total_ir: outcome.callgrind.as_ref().map(|cg| cg.ir),
+            marginal_ir: None,
+            allocs: outcome.dhat.as_ref().map(|d| d.allocs),
+            callgrind_n1: outcome.callgrind,
+            callgrind_n2: None,
+            dhat: outcome.dhat,
+            valgrind_status: Some(outcome.status),
+        }
+    }
+
+    fn from_two_point(
+        outcome_n1: crate::valgrind::ValgrindOutcome,
+        callgrind_n2: Option<CallgrindMetrics>,
+    ) -> Self {
+        let total_ir = outcome_n1.callgrind.as_ref().map(|cg| cg.ir);
+        let marginal_ir = match (&outcome_n1.callgrind, &callgrind_n2) {
+            (Some(c1), Some(c2)) => Some(signed_diff_u64(c2.ir, c1.ir)),
+            _ => None,
+        };
+        Self {
+            total_ir,
+            marginal_ir,
+            allocs: outcome_n1.dhat.as_ref().map(|d| d.allocs),
+            callgrind_n1: outcome_n1.callgrind,
+            callgrind_n2,
+            dhat: outcome_n1.dhat,
+            valgrind_status: Some(outcome_n1.status),
+        }
+    }
 }
 
 fn run_foxhound_two_point_valgrind(
@@ -1096,7 +1150,7 @@ fn run_foxhound_two_point_valgrind(
         n1,
         &vg_config,
     )?;
-    let (callgrind_n2, marginal_ir) = if let Some(ref cg1) = outcome_n1.callgrind {
+    let callgrind_n2 = if outcome_n1.callgrind.is_some() {
         let args_n2 = ablation_worker_args(row, pg_addr, n2, None);
         let outcome_n2 = run_callgrind_and_dhat(
             &format!("ablation/foxhound/{}/n2", row.name()),
@@ -1105,22 +1159,11 @@ fn run_foxhound_two_point_valgrind(
             n2,
             &vg_config,
         )?;
-        let delta = outcome_n2
-            .callgrind
-            .as_ref()
-            .map(|c2| signed_diff_u64(c2.ir, cg1.ir));
-        (outcome_n2.callgrind, delta)
+        outcome_n2.callgrind
     } else {
-        (None, None)
+        None
     };
-    Ok(TwoPointValgrind {
-        marginal_ir,
-        allocs: outcome_n1.dhat.as_ref().map(|d| d.allocs),
-        callgrind_n1: outcome_n1.callgrind,
-        callgrind_n2,
-        dhat: outcome_n1.dhat,
-        valgrind_status: Some(outcome_n1.status),
-    })
+    Ok(TwoPointValgrind::from_two_point(outcome_n1, callgrind_n2))
 }
 
 fn measure_foxhound_row(
@@ -1194,6 +1237,7 @@ fn assemble_ablation_metrics(
         ram_gb_s,
         memory_peak_bytes,
         bytes_transferred: worker.bytes_transferred,
+        total_ir: vg.total_ir,
         marginal_ir: vg.marginal_ir,
         allocs: vg.allocs,
         fsyncs: worker.counting_vfs.syncs,
@@ -1390,6 +1434,7 @@ pub fn compute_foxhound_interaction_overhead(
     let mut sum_peak: i64 = 0;
     let mut sum_fsyncs: i64 = 0;
     let mut sum_usd = 0.0f64;
+    let mut sum_total_ir: Option<i64> = core.total_ir.and(default_row.total_ir).map(|_| 0i64);
     let mut sum_ir: Option<i64> = core.marginal_ir.and(default_row.marginal_ir).map(|_| 0i64);
     let mut sum_allocs: Option<i64> = core.allocs.and(default_row.allocs).map(|_| 0i64);
     let mut names = Vec::with_capacity(active_toggles.len());
@@ -1404,6 +1449,10 @@ pub fn compute_foxhound_interaction_overhead(
         sum_peak = sum_peak.saturating_add(delta.delta_memory_peak_bytes);
         sum_fsyncs = sum_fsyncs.saturating_add(delta.delta_fsyncs);
         sum_usd += delta.delta_usd_per_1k_verified;
+        sum_total_ir = match (sum_total_ir, delta.delta_total_ir) {
+            (Some(acc), Some(v)) => Some(acc.saturating_add(v)),
+            _ => None,
+        };
         sum_ir = match (sum_ir, delta.delta_marginal_ir) {
             (Some(acc), Some(v)) => Some(acc.saturating_add(v)),
             _ => None,
@@ -1423,6 +1472,10 @@ pub fn compute_foxhound_interaction_overhead(
         memory_peak_bytes: default_delta
             .delta_memory_peak_bytes
             .saturating_sub(sum_peak),
+        total_ir: match (default_delta.delta_total_ir, sum_total_ir) {
+            (Some(def_ir), Some(s_ir)) => Some(def_ir.saturating_sub(s_ir)),
+            _ => None,
+        },
         marginal_ir: match (default_delta.delta_marginal_ir, sum_ir) {
             (Some(def_ir), Some(s_ir)) => Some(def_ir.saturating_sub(s_ir)),
             _ => None,
@@ -1604,7 +1657,14 @@ mod tests {
     #[test]
     fn interaction_overhead_equals_default_minus_core_plus_sum_of_marginals() {
         let cost = CostModel::default();
-        let make = |wall: f64, cpu: f64, ram: f64, peak: u64, ir: i64, allocs: u64, fsyncs: u64| {
+        let make = |wall: f64,
+                    cpu: f64,
+                    ram: f64,
+                    peak: u64,
+                    total_ir: u64,
+                    marginal_ir: i64,
+                    allocs: u64,
+                    fsyncs: u64| {
             AblationMetrics {
                 verified_results: 100,
                 wall_ms: wall,
@@ -1612,7 +1672,8 @@ mod tests {
                 ram_gb_s: ram,
                 memory_peak_bytes: peak,
                 bytes_transferred: 0,
-                marginal_ir: Some(ir),
+                total_ir: Some(total_ir),
+                marginal_ir: Some(marginal_ir),
                 allocs: Some(allocs),
                 fsyncs,
                 usd_per_1k_verified: normalized_usd_per_1k(cpu, ram, 100, &cost),
@@ -1627,20 +1688,26 @@ mod tests {
         let mut measured = BTreeMap::new();
         measured.insert(
             FoxhoundRow::Core,
-            make(100.0, 0.10, 0.01, 10_000_000, 1_000_000, 1_000, 0),
+            make(
+                100.0, 0.10, 0.01, 10_000_000, 2_000_000, 1_000_000, 1_000, 0,
+            ),
         );
-        // Each of the 8 default-active toggles adds +5ms, +0.01 CPU·s, +0.001 RAM·GB·s, +1MB peak, +100k Ir, +100 allocs, +2 fsyncs.
+        // Each of the 8 default-active toggles adds +5ms, +0.01 CPU·s, +0.001 RAM·GB·s, +1MB peak, +200k total_ir, +100k marginal_ir, +100 allocs, +2 fsyncs.
         for toggle in FoxhoundRow::default_active_toggles() {
             measured.insert(
                 toggle,
-                make(105.0, 0.11, 0.011, 11_000_000, 1_100_000, 1_100, 2),
+                make(
+                    105.0, 0.11, 0.011, 11_000_000, 2_200_000, 1_100_000, 1_100, 2,
+                ),
             );
         }
-        // Additive prediction for 8 toggles: wall=140, cpu=0.18, ram=0.018, peak=18MB, ir=1.8M, allocs=1800, fsyncs=16.
-        // Set Default slightly higher to verify exact interaction overhead delta (+12ms, +0.02 CPU·s, +3MB, +50k Ir, +250 allocs, +4 fsyncs).
+        // Additive prediction for 8 toggles: wall=140, cpu=0.18, ram=0.018, peak=18MB, total_ir=3.6M, marginal_ir=1.8M, allocs=1800, fsyncs=16.
+        // Set Default slightly higher to verify exact interaction overhead delta (+12ms, +0.02 CPU·s, +3MB, +75k total_ir, +50k marginal_ir, +250 allocs, +4 fsyncs).
         measured.insert(
             FoxhoundRow::Default,
-            make(152.0, 0.20, 0.020, 21_000_000, 1_850_000, 2_050, 20),
+            make(
+                152.0, 0.20, 0.020, 21_000_000, 3_675_000, 1_850_000, 2_050, 20,
+            ),
         );
 
         let overhead =
@@ -1650,9 +1717,97 @@ mod tests {
         assert!((overhead.cpu_s - 0.02).abs() < 1e-9);
         assert!((overhead.ram_gb_s - 0.002).abs() < 1e-9);
         assert_eq!(overhead.memory_peak_bytes, 3_000_000);
+        assert_eq!(overhead.total_ir, Some(75_000));
         assert_eq!(overhead.marginal_ir, Some(50_000));
         assert_eq!(overhead.allocs, Some(250));
         assert_eq!(overhead.fsyncs, 4);
+    }
+
+    #[test]
+    fn ablation_metrics_separate_total_ir_from_two_point_marginal_ir() {
+        use crate::schema::CallgrindAggregation;
+        use crate::valgrind::ValgrindOutcome;
+
+        let cg_n1 = CallgrindMetrics {
+            ir: 500_000,
+            runs: 1,
+            aggregation: CallgrindAggregation::Single,
+            raw_ir_samples: vec![500_000],
+            build_profile: "bench".to_owned(),
+            toggle_collect: vec!["*run_collie_worker*".to_owned()],
+        };
+        let single = TwoPointValgrind::from_single_point(ValgrindOutcome {
+            callgrind: Some(cg_n1.clone()),
+            dhat: None,
+            status: ValgrindStatus::NativeLinux {
+                version: "valgrind-3.23.0".to_owned(),
+            },
+        });
+        assert_eq!(single.total_ir, Some(500_000));
+        assert_eq!(
+            single.marginal_ir, None,
+            "single-point Collie runs must populate total_ir and leave marginal_ir None"
+        );
+
+        let cg_n2 = CallgrindMetrics {
+            ir: 820_000,
+            runs: 1,
+            aggregation: CallgrindAggregation::Single,
+            raw_ir_samples: vec![820_000],
+            build_profile: "bench".to_owned(),
+            toggle_collect: vec!["*run_foxhound_worker*".to_owned()],
+        };
+        let two_point = TwoPointValgrind::from_two_point(
+            ValgrindOutcome {
+                callgrind: Some(cg_n1),
+                dhat: None,
+                status: ValgrindStatus::NativeLinux {
+                    version: "valgrind-3.23.0".to_owned(),
+                },
+            },
+            Some(cg_n2),
+        );
+        assert_eq!(two_point.total_ir, Some(500_000));
+        assert_eq!(two_point.marginal_ir, Some(320_000));
+
+        let base = AblationMetrics {
+            verified_results: 10,
+            wall_ms: 10.0,
+            cpu_s: 0.01,
+            ram_gb_s: 0.001,
+            memory_peak_bytes: 1_000_000,
+            bytes_transferred: 0,
+            total_ir: two_point.total_ir,
+            marginal_ir: two_point.marginal_ir,
+            allocs: None,
+            fsyncs: 0,
+            usd_per_1k_verified: 0.0,
+            callgrind_n1: two_point.callgrind_n1,
+            callgrind_n2: two_point.callgrind_n2,
+            dhat: None,
+            valgrind_status: two_point.valgrind_status,
+            counted_work: Metric::Measured(BTreeMap::new()),
+        };
+        let encoded = serde_json::to_value(&base).expect("serialize AblationMetrics");
+        assert_eq!(encoded["total_ir"], serde_json::json!(500_000));
+        assert_eq!(encoded["marginal_ir"], serde_json::json!(320_000));
+
+        let mut single_metrics = base.clone();
+        single_metrics.total_ir = single.total_ir;
+        single_metrics.marginal_ir = single.marginal_ir;
+        let single_json = serde_json::to_value(&single_metrics).expect("serialize single-point");
+        assert_eq!(single_json["total_ir"], serde_json::json!(500_000));
+        assert!(
+            single_json.get("marginal_ir").is_none(),
+            "single-point JSON must not emit marginal_ir: {single_json}"
+        );
+
+        let mut feature = base.clone();
+        feature.total_ir = Some(610_000);
+        feature.marginal_ir = Some(390_000);
+        let delta = MarginalDelta::between(&feature, &base);
+        assert_eq!(delta.delta_total_ir, Some(110_000));
+        assert_eq!(delta.delta_marginal_ir, Some(70_000));
     }
 
     #[test]

@@ -31,6 +31,10 @@ use crate::adapter::{
     run_cold_trial,
 };
 use crate::backend::HostBackend;
+use crate::chrome::{
+    CanonicalChrome, inject_canonical_chrome_env, inject_expected_chrome_version_spec,
+    resolve_canonical_chrome, scenario_requires_canonical_chrome,
+};
 use crate::collie_actions::{
     COLLIE_ACTION_TIMEOUT_MS, CollieGuardMode, collie_smoke_actionability_tasks,
     verify_collie_same_work,
@@ -39,6 +43,9 @@ use crate::competitor::{
     CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ManifestError,
     ScenarioCapability, default_registry_dir, default_scaffolds_dir, default_workspace_root,
     load_competitor_dir, resolve_competitor,
+};
+use crate::extraction::{
+    MIN_ARTICLE_EXTRACTION_F1, MIN_ARTICLE_EXTRACTION_RECALL, PageQualityScore, score_article_page,
 };
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
@@ -85,92 +92,6 @@ pub const VALIDATE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.validate.v1";
 
 /// Deterministic Proving ground seed for `just bench validate` smoke trials.
 pub const VALIDATE_PROVING_GROUND_SEED: u64 = 4172;
-
-/// Minimum per-page token F1 required against Proving ground [`ArticleAnswer::paragraphs`].
-pub const MIN_EXTRACTION_TOKEN_F1: f64 = 0.50;
-
-/// Minimum per-page token recall required against Proving ground [`ArticleAnswer::paragraphs`].
-pub const MIN_EXTRACTION_TOKEN_RECALL: f64 = 0.50;
-
-/// Per-page token precision, recall, and F1 against Proving ground reference paragraphs.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExtractionBodyScore {
-    /// Token precision (`matched_tokens / pred_tokens`).
-    pub precision: f64,
-    /// Token recall (`matched_tokens / gold_tokens`).
-    pub recall: f64,
-    /// Harmonic mean of token precision and recall.
-    pub f1: f64,
-    /// Multiset token overlap count.
-    pub matched_tokens: u64,
-    /// Total tokens emitted in the candidate `main_text`.
-    pub pred_tokens: u64,
-    /// Total tokens across reference `ArticleAnswer::paragraphs`.
-    pub gold_tokens: u64,
-}
-
-impl ExtractionBodyScore {
-    /// Returns whether this score satisfies both minimum recall and F1 thresholds.
-    #[must_use]
-    pub fn meets_threshold(self) -> bool {
-        self.recall >= MIN_EXTRACTION_TOKEN_RECALL && self.f1 >= MIN_EXTRACTION_TOKEN_F1
-    }
-}
-
-/// Scores candidate extracted `main_text` against the Proving ground's full
-/// reference paragraphs using lowercased alphanumeric multiset token F1.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "per-page article token counts fit well within f64 mantissa"
-)]
-pub fn score_article_main_text(
-    predicted_text: &str,
-    reference_paragraphs: &[String],
-) -> ExtractionBodyScore {
-    let mut gold_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut gold_total = 0_u64;
-    for paragraph in reference_paragraphs {
-        for tok in tokenize_alnum(paragraph) {
-            *gold_counts.entry(tok).or_insert(0) += 1;
-            gold_total = gold_total.saturating_add(1);
-        }
-    }
-    let mut matched = 0_u64;
-    let mut pred_total = 0_u64;
-    for tok in tokenize_alnum(predicted_text) {
-        pred_total = pred_total.saturating_add(1);
-        if let Some(remaining) = gold_counts.get_mut(tok.as_str())
-            && *remaining > 0
-        {
-            *remaining -= 1;
-            matched = matched.saturating_add(1);
-        }
-    }
-    let (precision, recall, f1) = if pred_total == 0 && gold_total == 0 {
-        (1.0, 1.0, 1.0)
-    } else if matched == 0 || pred_total == 0 || gold_total == 0 {
-        (0.0, 0.0, 0.0)
-    } else {
-        let p = matched as f64 / pred_total as f64;
-        let r = matched as f64 / gold_total as f64;
-        (p, r, (2.0 * p * r) / (p + r))
-    };
-    ExtractionBodyScore {
-        precision,
-        recall,
-        f1,
-        matched_tokens: matched,
-        pred_tokens: pred_total,
-        gold_tokens: gold_total,
-    }
-}
-
-fn tokenize_alnum(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_lowercase)
-}
 
 /// Request parameters for [`validate_competitor`].
 #[derive(Clone, Debug)]
@@ -330,12 +251,18 @@ pub fn validate_competitor_with_backend(
         );
     }
 
+    let supported_scenarios =
+        collect_supported_scenarios(&competitor, req.scenario_filter.as_deref());
+    let canonical_chrome =
+        resolve_validation_canonical_chrome(req, &competitor, &supported_scenarios)?;
+    if let Some(chrome) = &canonical_chrome {
+        inject_canonical_chrome_env(&mut profile.env, chrome);
+    }
+
     let pg = ProvingGroundHandle::start(
         VALIDATE_PROVING_GROUND_SEED,
         req.proving_ground_bin.as_deref(),
     )?;
-    let supported_scenarios =
-        collect_supported_scenarios(&competitor, req.scenario_filter.as_deref());
     let mut violations = Vec::new();
     if supported_scenarios.is_empty() {
         violations.push("no supported scenarios matched for validation".to_owned());
@@ -352,6 +279,7 @@ pub fn validate_competitor_with_backend(
             backend,
             &competitor,
             &profile,
+            canonical_chrome.as_ref(),
             &pg,
             &supported_scenarios,
             &mut scenario_reports,
@@ -368,6 +296,7 @@ pub fn validate_competitor_with_backend(
             req,
             &competitor,
             &profile,
+            canonical_chrome.as_ref(),
             &pg,
             &supported_scenarios,
             &mut scenario_reports,
@@ -412,6 +341,26 @@ fn resolve_request_competitor(req: &ValidateRequest) -> Result<LoadedCompetitor,
     }
 }
 
+fn resolve_validation_canonical_chrome(
+    req: &ValidateRequest,
+    competitor: &LoadedCompetitor,
+    supported_scenarios: &[(String, ScenarioCapability)],
+) -> Result<Option<CanonicalChrome>, MicroError> {
+    let needs_chrome = supported_scenarios.iter().any(|(scenario, _)| {
+        scenario_requires_canonical_chrome(scenario)
+            || (scenario == "extraction" && competitor.manifest.name == "collie")
+    });
+    if !needs_chrome {
+        return Ok(None);
+    }
+    resolve_canonical_chrome(req.browsers_path.as_deref(), None)
+        .map(Some)
+        .map_err(|detail| MicroError::WorkerFailed {
+            brick: competitor.manifest.name.clone(),
+            detail,
+        })
+}
+
 fn collect_supported_scenarios(
     competitor: &LoadedCompetitor,
     filter: Option<&str>,
@@ -440,11 +389,16 @@ fn failed_stage_report(competitor: &LoadedCompetitor, violation: String) -> Vali
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold validation threads request, backend, competitor, profile, canonical Chrome, proving ground, and output accumulator"
+)]
 fn run_cold_validation(
     req: &ValidateRequest,
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
+    canonical_chrome: Option<&CanonicalChrome>,
     pg: &ProvingGroundHandle,
     supported_scenarios: &[(String, ScenarioCapability)],
     scenario_reports: &mut Vec<ValidateScenarioReport>,
@@ -455,7 +409,7 @@ fn run_cold_validation(
             continue;
         }
         pg.reset_observations()?;
-        let spec = build_smoke_spec(
+        let mut spec = build_smoke_spec(
             scenario_name,
             pg,
             req.smoke_pages,
@@ -463,6 +417,12 @@ fn run_cold_validation(
             req.guarantee_axis,
             req.trial_timeout,
         );
+        if let Some(chrome) = canonical_chrome
+            && (scenario_requires_canonical_chrome(scenario_name)
+                || (scenario_name == "extraction" && competitor.manifest.name == "collie"))
+        {
+            inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+        }
         let exec = match run_cold_trial(
             backend,
             competitor,
@@ -497,13 +457,14 @@ fn run_cold_validation(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "warm validation threads backend, request, competitor, profile, proving ground, and output accumulators"
+    reason = "warm validation threads backend, request, competitor, profile, canonical Chrome, proving ground, and output accumulators"
 )]
 fn run_warm_validation(
     backend: &dyn HostBackend,
     req: &ValidateRequest,
     competitor: &LoadedCompetitor,
     profile: &crate::competitor::ProfileMapping,
+    canonical_chrome: Option<&CanonicalChrome>,
     pg: &ProvingGroundHandle,
     supported_scenarios: &[(String, ScenarioCapability)],
     scenario_reports: &mut Vec<ValidateScenarioReport>,
@@ -525,7 +486,7 @@ fn run_warm_validation(
                     continue;
                 }
                 pg.reset_observations()?;
-                let spec = build_smoke_spec(
+                let mut spec = build_smoke_spec(
                     scenario_name,
                     pg,
                     req.smoke_pages,
@@ -533,6 +494,12 @@ fn run_warm_validation(
                     req.guarantee_axis,
                     req.trial_timeout,
                 );
+                if let Some(chrome) = canonical_chrome
+                    && (scenario_requires_canonical_chrome(scenario_name)
+                        || (scenario_name == "extraction" && competitor.manifest.name == "collie"))
+                {
+                    inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+                }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
                 match session.run_trial(&attempt_id, &spec) {
                     Ok(exec) => {
@@ -1157,7 +1124,7 @@ fn check_extraction_oracle(
     let mut matched_pages = 0_u64;
     let mut page_failures = Vec::new();
     for answer in &answers.pages {
-        let mut best_for_path: Option<(bool, ExtractionBodyScore)> = None;
+        let mut best_for_path: Option<(bool, PageQualityScore)> = None;
         let mut passed_page = false;
         for item in &output.items {
             if !item.url.ends_with(&answer.path) {
@@ -1167,11 +1134,8 @@ fn check_extraction_oracle(
                 .title
                 .as_deref()
                 .is_some_and(|t| t.contains(&answer.title));
-            let score = score_article_main_text(
-                item.main_text.as_deref().unwrap_or(""),
-                &answer.paragraphs,
-            );
-            if title_ok && score.meets_threshold() {
+            let score = score_article_page(item.main_text.as_deref().unwrap_or(""), answer);
+            if title_ok && score.meets_article_oracle() {
                 passed_page = true;
                 break;
             }
@@ -1199,9 +1163,9 @@ fn check_extraction_oracle(
                     "{}: main_text body below threshold (recall={:.2} < {:.2} or f1={:.2} < {:.2})",
                     answer.path,
                     score.recall,
-                    MIN_EXTRACTION_TOKEN_RECALL,
+                    MIN_ARTICLE_EXTRACTION_RECALL,
                     score.f1,
-                    MIN_EXTRACTION_TOKEN_F1
+                    MIN_ARTICLE_EXTRACTION_F1
                 )),
             }
         }

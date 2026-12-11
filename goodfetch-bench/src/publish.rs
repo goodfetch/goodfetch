@@ -1652,7 +1652,6 @@ pub struct PublishedSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_correction: Option<HarnessCorrection>,
     /// Summary of non-destructive interleaved `--redo` retries and typed invalidation reasons.
-    #[serde(default)]
     pub redo_disclosure: RedoDisclosure,
     /// Proving ground seed recorded for standalone reproduction (`story:2-26`).
     pub proving_ground_seed: u64,
@@ -1688,7 +1687,6 @@ pub struct PublishedCompareReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_correction: Option<HarnessCorrection>,
     /// Summary of non-destructive interleaved `--redo` retries and typed invalidation reasons.
-    #[serde(default)]
     pub redo_disclosure: RedoDisclosure,
     /// Whole-run cells (every cell; held rows named with figures suppressed).
     pub cells: Vec<PublishedCellRow>,
@@ -2561,6 +2559,52 @@ fn verify_first_party_arm(
     })
 }
 
+/// Lexically normalizes a repository-relative Git path (collapsing `.` and
+/// `..` segments), failing closed on absolute paths, backslashes, empty
+/// results, or `..` traversals that escape above the repository root.
+///
+/// # Errors
+///
+/// Returns [`PublishError::InvalidRunData`] when `raw` is empty, starts with a
+/// path separator, contains backslashes, or escapes above the repository root.
+pub fn normalize_git_rel_path(raw: &str) -> Result<String, PublishError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PublishError::InvalidRunData {
+            reason: "repository-relative git path must not be empty".to_owned(),
+        });
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(PublishError::InvalidRunData {
+            reason: format!(
+                "repository-relative git path `{raw}` must be relative and use `/` separators"
+            ),
+        });
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(PublishError::InvalidRunData {
+                        reason: format!(
+                            "repository-relative git path `{raw}` escapes above repository root"
+                        ),
+                    });
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return Err(PublishError::InvalidRunData {
+            reason: format!("repository-relative git path `{raw}` resolves to repository root"),
+        });
+    }
+    Ok(parts.join("/"))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "external competitor arm verification checks manifest, host/trial version pins, lockfile pin, licenses.toml, and config digest cohesively"
@@ -2611,10 +2655,11 @@ fn verify_external_competitor_arm(
         && lockfile_name != "stdlib"
         && !lockfile_name.contains("{workspace}")
     {
-        let lock_rel = format!(
+        let raw_lock_rel = format!(
             "goodfetch-bench/competitors/{}/{lockfile_name}",
             resolved.competitor_dir
         );
+        let lock_rel = normalize_git_rel_path(&raw_lock_rel)?;
         let lock_text = git
             .file_at_commit(repo_root, commit, &lock_rel)?
             .ok_or_else(|| PublishError::LockfileVersionMismatch {
@@ -2776,7 +2821,8 @@ fn lockfile_pins_packages(
     lockfile_contents: &str,
     version: &str,
 ) -> bool {
-    match lockfile_name {
+    let basename = lockfile_name.rsplit('/').next().unwrap_or(lockfile_name);
+    match basename {
         "Cargo.lock" | "uv.lock" => toml_lock_pins_package(packages, lockfile_contents, version),
         "pnpm-lock.yaml" => pnpm_lock_pins_package(packages, lockfile_contents, version),
         _ => {
@@ -3537,4 +3583,37 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), PublishError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_git_rel_path_collapses_parent_segments_and_fails_closed_on_escape() {
+        assert_eq!(
+            normalize_git_rel_path(
+                "goodfetch-bench/competitors/puppeteer/../puppeteer-stagehand/pnpm-lock.yaml"
+            )
+            .expect("valid relative path"),
+            "goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml"
+        );
+        assert_eq!(
+            normalize_git_rel_path("a/./b//c/../d.toml").expect("collapse dot and parent"),
+            "a/b/d.toml"
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "a/../../outside",
+            "../escape",
+            "a\\b\\c",
+            "./.",
+        ] {
+            assert!(
+                normalize_git_rel_path(bad).is_err(),
+                "expected `{bad}` to fail closed"
+            );
+        }
+    }
 }

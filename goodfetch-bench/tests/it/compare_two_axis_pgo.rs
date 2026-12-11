@@ -1830,3 +1830,448 @@ fn compare_default_scenarios_align_with_baseline_0_requirements() {
         "default compare campaign must schedule the exact Baseline-0 Layer 3 scenario set"
     );
 }
+
+#[cfg(unix)]
+fn stage_fake_adr0098_chrome_cache(
+    cache_root: &std::path::Path,
+    fake_version: &str,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
+
+    let rel_exe = Platform::current()
+        .build_platform()
+        .and_then(BuildPlatform::chrome_for_testing_executable)?;
+    let pinned_build = goodfetch_test_support::CHROME_FOR_TESTING_BUILD;
+    let entry_dir = cache_root
+        .join("browser")
+        .join("chrome-for-testing")
+        .join(pinned_build);
+    let stub_chrome = entry_dir.join("files").join(rel_exe);
+    std::fs::create_dir_all(stub_chrome.parent().expect("parent")).expect("mkdirs");
+    std::fs::write(&stub_chrome, format!("#!/bin/sh\necho '{fake_version}'\n"))
+        .expect("write stub chrome");
+    std::fs::set_permissions(&stub_chrome, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub chrome");
+    let entry_json = json!({
+        "format_version": "0.1",
+        "artifact": {
+            "kind": "browser",
+            "name": "chrome-for-testing",
+            "build": pinned_build,
+        },
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "installed_at": "2026-01-05T09:00:00Z",
+        "used_at": "2026-01-05T09:00:00Z",
+    });
+    std::fs::write(entry_dir.join("entry.json"), entry_json.to_string()).expect("write entry.json");
+    Some(stub_chrome)
+}
+
+#[cfg(unix)]
+fn write_chrome_echo_competitor(comp_dir: &std::path::Path, log_file: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_bench::chrome::{
+        CHROME_BIN_ENV, EXPECTED_CHROME_VERSION_ENV, EXPECTED_CHROME_VERSION_SPEC_KEY,
+    };
+
+    std::fs::create_dir_all(comp_dir).expect("mkdir comp");
+    let adapter_py = comp_dir.join("adapter.py");
+    let py_code = format!(
+        r#"#!/usr/bin/env python3
+import http.client, json, os, sys, urllib.parse
+LOG_PATH = {log_path:?}
+def run_trial(spec, mode):
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "mode": mode,
+            "chrome_bin": os.environ.get("{CHROME_BIN_ENV}", ""),
+            "expected_env": os.environ.get("{EXPECTED_CHROME_VERSION_ENV}", ""),
+            "browsers_env": os.environ.get("GOODFETCH_BROWSERS_PATH", ""),
+            "expected_spec": (spec.get("extra") or {{}}).get("{EXPECTED_CHROME_VERSION_SPEC_KEY}", ""),
+        }}) + "\n")
+    host_ip, port_str = spec["proving_ground_addr"].rsplit(":", 1)
+    port = int(port_str)
+    req_host = urllib.parse.urlparse(spec["seed_url"]).hostname or "rendered.localhost"
+    n = int(spec.get("expected_pages", 1))
+    items = []
+    for idx in range(1, n + 1):
+        conn = http.client.HTTPConnection(host_ip, port, timeout=10)
+        path = f"/sites/{{n}}/{{idx}}"
+        conn.request("GET", path, headers={{"Host": f"{{req_host}}:{{port}}"}})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        items.append({{"url": f"http://{{req_host}}:{{port}}{{path}}", "status": resp.status, "title": None, "main_text": None, "bytes": len(body)}})
+    return {{"ok": True, "error": None, "pages_fetched": len(items), "items": items, "browser_launched": True, "elapsed_ms": 1.0}}
+if "--warm" in sys.argv:
+    print(json.dumps({{"type": "ready", "protocol": 1}}), flush=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line: continue
+        msg = json.loads(line)
+        if msg.get("type") == "quit": break
+        if msg.get("type") == "run":
+            print(json.dumps({{"type": "done", "id": msg["id"], "result": run_trial(msg["spec"], "warm")}}), flush=True)
+else:
+    spec = json.load(open(sys.argv[sys.argv.index("--spec") + 1], encoding="utf-8"))
+    json.dump(run_trial(spec, "cold"), open(sys.argv[sys.argv.index("--out") + 1], "w", encoding="utf-8"))
+"#,
+        log_path = log_file.to_string_lossy().as_ref(),
+    );
+    std::fs::write(&adapter_py, py_code).expect("write adapter.py");
+    std::fs::set_permissions(&adapter_py, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod adapter.py");
+
+    let manifest = r#"name = "chrome-echo-adapter"
+display_name = "Chrome Echo Adapter"
+ecosystem = "python"
+tier = "core"
+version = "0.1.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.invalid"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+"#;
+    std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+}
+
+#[cfg(unix)]
+fn assert_first_party_chrome_mismatch_fails_closed(
+    tmp: &std::path::Path,
+    cache_root: &std::path::Path,
+) {
+    use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec};
+    use goodfetch_bench::chrome::{
+        CHROME_BIN_ENV, EXPECTED_CHROME_VERSION_ENV, EXPECTED_CHROME_VERSION_SPEC_KEY,
+    };
+
+    let bench_bin = std::path::Path::new(env!("CARGO_BIN_EXE_goodfetch-bench"));
+    for (subcmd, scenario, seed_url) in [
+        (
+            "__competitor-foxhound",
+            "rendered",
+            "http://rendered.localhost:18080/sites/1/1",
+        ),
+        (
+            "__competitor-collie",
+            "extraction",
+            "http://article.localhost:18080/sites/1/1",
+        ),
+        (
+            "__competitor-collie",
+            "browser",
+            "http://page-load.test:18080/plain",
+        ),
+    ] {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            EXPECTED_CHROME_VERSION_SPEC_KEY.to_owned(),
+            json!("Google Chrome for Testing 999.0.0.0"),
+        );
+        let spec = AdapterTrialSpec {
+            scenario: scenario.to_owned(),
+            seed_url: seed_url.to_owned(),
+            proving_ground_addr: "127.0.0.1:18080".to_owned(),
+            expected_pages: 1,
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: scenario == "extraction",
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            timeout_ms: 10_000,
+            extra,
+        };
+        let spec_file = tmp.join(format!("{subcmd}-{scenario}-spec.json"));
+        let out_file = tmp.join(format!("{subcmd}-{scenario}-out.json"));
+        std::fs::write(&spec_file, serde_json::to_string(&spec).expect("ser spec"))
+            .expect("write spec");
+        let status = std::process::Command::new(bench_bin)
+            .args([
+                subcmd,
+                "--spec",
+                spec_file.to_str().expect("utf8"),
+                "--out",
+                out_file.to_str().expect("utf8"),
+            ])
+            .env("GOODFETCH_BROWSERS_PATH", cache_root)
+            .env_remove(CHROME_BIN_ENV)
+            .env_remove(EXPECTED_CHROME_VERSION_ENV)
+            .output()
+            .expect("spawn first-party adapter");
+        assert!(
+            status.status.success(),
+            "first-party adapter should write error JSON cleanly: stderr={}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let out: AdapterTrialOutput =
+            serde_json::from_str(&std::fs::read_to_string(&out_file).expect("read adapter output"))
+                .expect("parse adapter output");
+        assert!(
+            !out.ok,
+            "{subcmd}/{scenario} must fail closed on mismatched expected_chrome_version"
+        );
+        assert!(
+            out.error
+                .as_deref()
+                .is_some_and(|e| e.contains("CHROME_BIN version mismatch")),
+            "{subcmd}/{scenario} expected CHROME_BIN version mismatch, got {:?}",
+            out.error
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_chrome_bin_injected_into_external_adapter_and_mismatched_first_party_fails_closed() {
+    let fake_version = "Google Chrome for Testing 136.0.7103.92";
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let cache_root = tmp.path().join("browsers");
+    let Some(stub_chrome) = stage_fake_adr0098_chrome_cache(&cache_root, fake_version) else {
+        return;
+    };
+
+    let comp_dir = tmp.path().join("chrome-echo-adapter");
+    let log_file = tmp.path().join("chrome-inject.log");
+    write_chrome_echo_competitor(&comp_dir, &log_file);
+
+    let mut req = ValidateRequest::for_target("chrome-echo-adapter");
+    req.explicit_dir = Some(comp_dir);
+    req.workspace_root = Some(default_workspace_root());
+    req.browsers_path = Some(cache_root.clone());
+    req.smoke_pages = 2;
+    let report = validate_competitor(&req).expect("validate chrome-echo-adapter");
+    assert!(
+        report.passed,
+        "external chrome injection validate failed: violations={:?} scenarios={:#?}",
+        report.violations, report.scenarios
+    );
+
+    let log_lines: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
+        .expect("read injection log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse log json"))
+        .collect();
+    assert_eq!(
+        log_lines.len(),
+        2,
+        "expected cold + warm log entries: {log_lines:?}"
+    );
+    let modes: std::collections::BTreeSet<&str> = log_lines
+        .iter()
+        .filter_map(|v| v["mode"].as_str())
+        .collect();
+    assert_eq!(modes, std::collections::BTreeSet::from(["cold", "warm"]));
+    for entry in &log_lines {
+        assert_eq!(
+            entry["chrome_bin"].as_str(),
+            Some(stub_chrome.to_string_lossy().as_ref())
+        );
+        assert_eq!(entry["expected_env"].as_str(), Some(fake_version));
+        assert_eq!(
+            entry["browsers_env"].as_str(),
+            Some(cache_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(entry["expected_spec"].as_str(), Some(fake_version));
+    }
+
+    assert_first_party_chrome_mismatch_fails_closed(tmp.path(), &cache_root);
+}
+
+#[cfg(unix)]
+fn write_stub_shipped_foxhound_bin(
+    path: &std::path::Path,
+    log_path: &std::path::Path,
+    build_info: &serde_json::Value,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import http.client, json, sys, urllib.parse
+BUILD_INFO = {build_info_str:?}
+LOG_PATH = {log_path:?}
+if len(sys.argv) >= 2 and sys.argv[1] == "--build-info-json":
+    print(BUILD_INFO); sys.exit(0)
+if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
+    with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write("attached-engine\n")
+    fetched = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if not line: continue
+        req = json.loads(line)
+        method = req.get("method")
+        if method == "hello":
+            result = {{}}
+        elif method == "crawl.start":
+            params = req.get("params") or {{}}
+            parsed = urllib.parse.urlparse(params["seeds"][0]["url"])
+            host = parsed.hostname or "realistic.localhost"
+            port = parsed.port or 80
+            resolve_map = ((params.get("settings") or {{}}).get("network") or {{}}).get("resolve") or {{}}
+            ip = (resolve_map.get(host) or ["127.0.0.1"])[0]
+            parts = [p for p in parsed.path.split("/") if p]
+            n = int(parts[1]) if len(parts) >= 2 and parts[0] == "sites" else 1
+            for idx in range(1, n + 1):
+                conn = http.client.HTTPConnection(ip, port, timeout=10)
+                conn.request("GET", f"/sites/{{n}}/{{idx}}", headers={{"Host": f"{{host}}:{{port}}"}})
+                resp = conn.getresponse(); resp.read(); conn.close()
+                if resp.status == 200: fetched += 1
+            result = {{"run_id": params.get("run_id", "compare-layer3")}}
+        elif method == "run.finish":
+            result = {{"lifecycle": "finished", "requests": {{"succeeded": fetched}}, "usage": {{"browser_time": 0}}}}
+        else:
+            result = {{}}
+        print(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": result}}), flush=True)
+    sys.exit(0)
+sys.exit(2)
+"#,
+        build_info_str = build_info.to_string(),
+        log_path = log_path.to_string_lossy().as_ref(),
+    );
+    std::fs::write(path, script).expect("write stub shipped bin");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub shipped bin");
+}
+
+#[cfg(unix)]
+fn stub_shipped_build_info(
+    allocator: &str,
+    pgo_sha: Option<&str>,
+    symbol_ordering: bool,
+) -> serde_json::Value {
+    json!({
+        "allocator": allocator,
+        "profile": "release",
+        "pgo_corpus_sha256": pgo_sha,
+        "symbol_ordering": symbol_ordering,
+        "target_triple": "x86_64-unknown-linux-gnu",
+        "commit_sha": "1111111111111111111111111111111111111111",
+        "tree_dirty": false,
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_base_bin_and_peak_bin_execute_verified_shipped_binaries_over_attached_engine() {
+    use goodfetch_bench::compare::CompetitiveReport;
+    use goodfetch_bench::trial_schema::parse_ndjson;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let base_log = tmp.path().join("base-invocations.log");
+    let peak_log = tmp.path().join("peak-invocations.log");
+    let base_bin = tmp.path().join("stub-foxhound-base");
+    let peak_bin = tmp.path().join("stub-foxhound-peak");
+
+    write_stub_shipped_foxhound_bin(
+        &base_bin,
+        &base_log,
+        &stub_shipped_build_info("system", None, false),
+    );
+    write_stub_shipped_foxhound_bin(
+        &peak_bin,
+        &peak_log,
+        &stub_shipped_build_info(
+            "mimalloc",
+            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            true,
+        ),
+    );
+
+    let ndjson_path = tmp.path().join("trials.ndjson");
+    let report_path = tmp.path().join("report.json");
+    let lock_path = tmp.path().join("compare.lock");
+    let bench_bin = std::path::Path::new(env!("CARGO_BIN_EXE_goodfetch-bench"));
+    let ws = default_workspace_root();
+    let registry = default_registry_dir(&ws);
+
+    let out = std::process::Command::new(bench_bin)
+        .current_dir(&ws)
+        .args([
+            "compare",
+            "--competitor",
+            "foxhound",
+            "--scenario",
+            "raw",
+            "--blocks",
+            "1",
+            "--pages",
+            "2",
+            "--allow-dev-slot",
+            "--allow-invalidated-artifact",
+            "--base-bin",
+            base_bin.to_str().expect("utf8"),
+            "--peak-bin",
+            peak_bin.to_str().expect("utf8"),
+            "--registry",
+            registry.to_str().expect("utf8"),
+            "--lock-path",
+            lock_path.to_str().expect("utf8"),
+            "--ndjson",
+            ndjson_path.to_str().expect("utf8"),
+            "--json",
+            report_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run goodfetch-bench compare");
+    assert!(
+        out.status.success(),
+        "goodfetch-bench compare failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let base_lines = std::fs::read_to_string(&base_log)
+        .expect("base_bin must be invoked")
+        .lines()
+        .count();
+    let peak_lines = std::fs::read_to_string(&peak_log)
+        .expect("peak_bin must be invoked")
+        .lines()
+        .count();
+    assert_eq!(base_lines, 1, "expected 1 Base x Matched invocation");
+    assert_eq!(peak_lines, 2, "expected 2 Peak invocations");
+
+    let records = parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read trials.ndjson"))
+        .expect("parse trials.ndjson");
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.same_work_ok && r.oracle_ok));
+
+    let report: CompetitiveReport =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).expect("read report.json"))
+            .expect("parse report.json");
+    let shipped = report.shipped_binaries().expect("shipped metadata");
+    assert!(shipped.base.is_some() && shipped.peak.is_some());
+}

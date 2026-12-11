@@ -467,12 +467,30 @@ pub struct BuildInfo {
 impl BuildInfo {
     /// Wraps a compile-time `BuildInfo` JSON payload emitted by a Product
     /// crate's build script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use goodfetch_collie::executable::BuildInfo;
+    ///
+    /// let info = BuildInfo::from_json(r#"{"allocator":"mimalloc"}"#);
+    /// assert_eq!(info.as_json(), r#"{"allocator":"mimalloc"}"#);
+    /// ```
     #[must_use]
     pub const fn from_json(json: &'static str) -> Self {
         Self { json }
     }
 
     /// Returns the compile-time `BuildInfo` JSON payload.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use goodfetch_collie::executable::BuildInfo;
+    ///
+    /// let info = BuildInfo::from_json(r#"{"profile":"release"}"#);
+    /// assert_eq!(info.as_json(), r#"{"profile":"release"}"#);
+    /// ```
     #[must_use]
     pub const fn as_json(self) -> &'static str {
         self.json

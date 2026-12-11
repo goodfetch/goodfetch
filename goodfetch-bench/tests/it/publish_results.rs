@@ -15,8 +15,8 @@ use goodfetch_bench::identity::{HostIdentity, HostIdentityBuildParams, HostSyste
 use goodfetch_bench::publish::{
     BENCHMARKS_DOC_REL_PATH, ClaimDirection, GitInspector, HoldStatus, IsoDate, PublishError,
     PublishRequest, PublishVersion, PublishedCompareReport, PublishedSummary, PublishedVerdicts,
-    REVIEW_WINDOWS_REL_PATH, ReleaseAssetManifest, compute_config_digest_from_parts,
-    publish_run_with_git, redact_trace_content, sha256_prefixed,
+    REVIEW_WINDOWS_REL_PATH, ReleaseAssetManifest, SystemGitInspector,
+    compute_config_digest_from_parts, publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
     MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms, wilson_ci95,
@@ -2084,4 +2084,228 @@ fn routes_failed_same_work_trials_into_ordinal_worst_rank_and_wilson_completion_
     assert!(report_md.contains("ordinal worst-rank"));
     assert!(report_md.contains("83.3%"));
     assert!(report_md.contains("unreliable"));
+}
+
+fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
+    let mut trials = Vec::new();
+    for b in 0..5u32 {
+        for (arm, ver, base_ms) in [
+            ("collie", "0.2.0", 280.0),
+            ("puppeteer", "25.17.0", 610.0),
+            ("stagehand", "4.4.0", 720.0),
+        ] {
+            trials.push(make_trial(
+                commit,
+                "browser",
+                arm,
+                ver,
+                b,
+                base_ms + f64::from(b),
+                50,
+                true,
+            ));
+        }
+    }
+    let mut host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+    host.soft
+        .pinned_versions
+        .insert("puppeteer".to_owned(), "25.17.0".to_owned());
+    host.soft
+        .pinned_versions
+        .insert("stagehand".to_owned(), "4.4.0".to_owned());
+    let rate_card = ComputeRateCard::default_public();
+    let views = build_views(&trials, &rate_card).expect("build views");
+    let standings = compare_campaign_arms(
+        &trials,
+        &["collie"],
+        &PairedStatsConfig::confirmatory("collie"),
+    );
+    let report = CompetitiveReport {
+        schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+        commit: commit.to_owned(),
+        campaign: "release-0.2.0".to_owned(),
+        execution_class: ExecutionClass::StrictExclusive,
+        publishable: true,
+        host,
+        axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+        rate_card,
+        views,
+        standings,
+        marginal_callgrind: Vec::new(),
+        targets_summary: TargetsSummary::default(),
+        collie_scenario: None,
+        total_trial_records: trials.len(),
+    };
+    std::fs::create_dir_all(run_dir).expect("mkdir run");
+    std::fs::write(
+        run_dir.join("report.json"),
+        serde_json::to_string_pretty(&report).expect("ser report"),
+    )
+    .expect("write report.json");
+    std::fs::write(
+        run_dir.join("trials.ndjson"),
+        serialize_ndjson(&trials).expect("ser trials"),
+    )
+    .expect("write trials.ndjson");
+    let mut cal = load_builtin_calibration();
+    cal.calibrated = true;
+    "synthetic-ccx53-calibrated".clone_into(&mut cal.source);
+    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
+        .expect("write calibration.toml");
+}
+
+fn dedicated_puppeteer_stagehand_files() -> Vec<(&'static str, &'static str)> {
+    let collie_toml = r#"name = "collie"
+display_name = "Goodfetch Collie"
+ecosystem = "rust"
+tier = "core"
+version = "0.2.0"
+lockfile = "stdlib"
+license = "Apache-2.0"
+lifecycles = ["cold", "warm"]
+"#;
+    let puppeteer_toml = r#"name = "puppeteer"
+display_name = "Puppeteer"
+ecosystem = "node"
+tier = "full"
+version = "25.17.0"
+lockfile = "../puppeteer-stagehand/pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://pptr.dev"
+lifecycles = ["cold", "warm"]
+"#;
+    let stagehand_toml = r#"name = "stagehand"
+display_name = "Stagehand"
+ecosystem = "node"
+tier = "full"
+version = "4.4.0"
+lockfile = "../puppeteer-stagehand/pnpm-lock.yaml"
+license = "MIT"
+homepage = "https://github.com/browserbase/stagehand"
+lifecycles = ["cold", "warm"]
+"#;
+    let shared_lock = "packages:\n  'puppeteer-core@25.17.0':\n    version: 25.17.0\n  '@browserbasehq/stagehand@4.4.0':\n    version: 4.4.0\n";
+    let licenses_toml = r#"[[package]]
+ecosystem = "npm"
+name = "sax"
+version = "1.6.1"
+license = "BlueOak-1.0.0"
+reason = "permissive license off the allowlist; side never ships"
+"#;
+    vec![
+        (
+            "goodfetch-bench/competitors/collie/competitor.toml",
+            collie_toml,
+        ),
+        (
+            "goodfetch-bench/competitors/puppeteer/competitor.toml",
+            puppeteer_toml,
+        ),
+        (
+            "goodfetch-bench/competitors/puppeteer/licenses.toml",
+            licenses_toml,
+        ),
+        (
+            "goodfetch-bench/competitors/stagehand/competitor.toml",
+            stagehand_toml,
+        ),
+        (
+            "goodfetch-bench/competitors/stagehand/licenses.toml",
+            licenses_toml,
+        ),
+        (
+            "goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml",
+            shared_lock,
+        ),
+    ]
+}
+
+#[test]
+fn publishes_dedicated_puppeteer_and_stagehand_manifests_with_relative_parent_lockfile() {
+    let files = dedicated_puppeteer_stagehand_files();
+
+    // 1. FakeGitInspector: normalized key lookup succeeds for both puppeteer and stagehand.
+    let tmp_fake = tempfile::tempdir().expect("tempdir fake");
+    let fake_repo = tmp_fake.path().join("repo");
+    let fake_run = tmp_fake.path().join("run");
+    std::fs::create_dir_all(&fake_repo).expect("mkdir fake repo");
+    write_dedicated_puppeteer_stagehand_run(&fake_run, VERSION_COMMIT);
+    let mut fake_git = FakeGitInspector::standard();
+    for &(rel, contents) in &files {
+        fake_git = fake_git.with_file(VERSION_COMMIT, rel, contents);
+    }
+    let mut fake_req = PublishRequest::new(fake_run, fake_repo);
+    fake_req.version = Some("0.2.0".to_owned());
+    fake_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    let fake_outcome = publish_run_with_git(&fake_req, &fake_git)
+        .expect("FakeGitInspector must resolve ../puppeteer-stagehand/pnpm-lock.yaml");
+    assert!(
+        fake_outcome
+            .summary
+            .standings
+            .iter()
+            .any(|s| s.rival_arm == "puppeteer")
+    );
+    assert!(
+        fake_outcome
+            .summary
+            .standings
+            .iter()
+            .any(|s| s.rival_arm == "stagehand")
+    );
+
+    // 2. Real git (`SystemGitInspector`): `git show <commit>:<rel>` rejects unnormalized `..`,
+    // so publishing against a real git repo proves lexical normalization works end-to-end.
+    let tmp_real = tempfile::tempdir().expect("tempdir real");
+    let real_repo = tmp_real.path().join("repo");
+    let real_run = tmp_real.path().join("run");
+    std::fs::create_dir_all(&real_repo).expect("mkdir real repo");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&real_repo)
+            .args(args)
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Goodfetch Bench Test"]);
+    run_git(&["config", "user.email", "bench-test@example.com"]);
+    for &(rel, contents) in &files {
+        let path = real_repo.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, contents).expect("write file");
+    }
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial competitor manifests"]);
+    let commit = run_git(&["rev-parse", "HEAD"]);
+    run_git(&["tag", "v0.2.0"]);
+
+    write_dedicated_puppeteer_stagehand_run(&real_run, &commit);
+    let mut real_req = PublishRequest::new(real_run, real_repo);
+    real_req.version = Some("0.2.0".to_owned());
+    real_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    let real_outcome = publish_run_with_git(&real_req, &SystemGitInspector)
+        .expect("SystemGitInspector must resolve ../puppeteer-stagehand/pnpm-lock.yaml");
+    assert!(
+        real_outcome
+            .summary
+            .standings
+            .iter()
+            .any(|s| s.rival_arm == "puppeteer")
+    );
+    assert!(
+        real_outcome
+            .summary
+            .standings
+            .iter()
+            .any(|s| s.rival_arm == "stagehand")
+    );
 }

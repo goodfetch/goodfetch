@@ -48,11 +48,13 @@ calibrate = [
     "types",
 ]
 calibration = []
+chrome = []
 collie_actions = []
 compare = [
     "ablation",
     "adapter",
     "backend",
+    "chrome",
     "collie_actions",
     "competitor",
     "extraction",
@@ -80,7 +82,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "collie_actions", "competitor", "proving_ground", "schema"]
+first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "proving_ground", "schema"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
@@ -124,8 +126,10 @@ types = []
 validate = [
     "adapter",
     "backend",
+    "chrome",
     "collie_actions",
     "competitor",
+    "extraction",
     "proving_ground",
     "schema",
     "session",

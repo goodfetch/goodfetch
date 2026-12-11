@@ -32,6 +32,10 @@ use crate::adapter::{
     AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
+use crate::chrome::{
+    CanonicalChrome, inject_canonical_chrome_env, inject_expected_chrome_version_spec,
+    resolve_canonical_chrome, scenario_requires_canonical_chrome,
+};
 use crate::competitor::{
     CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor,
     default_registry_dir, default_workspace_root, discover_competitors,
@@ -758,6 +762,34 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     }
 
     let axes = selected_axis_pairs(req.include_base_default);
+    let scenarios = resolve_compare_scenarios(&req.scenarios);
+    let needs_canonical_chrome = axes.iter().any(|&(compile, guarantee)| {
+        scenarios.iter().any(|scenario| {
+            selected.iter().any(|comp| {
+                comp.manifest.profiles.get(compile, guarantee).is_some()
+                    && comp
+                        .manifest
+                        .scenarios
+                        .get(scenario.as_str())
+                        .is_some_and(|cap| {
+                            cap.supported
+                                && (scenario_requires_canonical_chrome(scenario)
+                                    || (scenario == "extraction" && comp.manifest.name == "collie"))
+                        })
+            })
+        })
+    });
+    let canonical_chrome: Option<CanonicalChrome> = if needs_canonical_chrome {
+        Some(
+            resolve_canonical_chrome(None, None).map_err(|detail| MicroError::WorkerFailed {
+                brick: "compare".to_owned(),
+                detail,
+            })?,
+        )
+    } else {
+        None
+    };
+
     for comp in &selected {
         for &(compile, guarantee) in &axes {
             if let Some(profile) = comp.manifest.profiles.get(compile, guarantee) {
@@ -864,8 +896,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     }
     let mut any_invalidation = !session_invalidation.is_valid();
 
-    let scenarios = resolve_compare_scenarios(&req.scenarios);
-
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
             let eligible: Vec<&LoadedCompetitor> = selected
@@ -881,6 +911,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             if eligible.is_empty() {
                 continue;
             }
+            let scenario_uses_chrome = |comp: &LoadedCompetitor| -> bool {
+                scenario_requires_canonical_chrome(scenario)
+                    || (scenario == "extraction" && comp.manifest.name == "collie")
+            };
             // Maintain one persistent warm session per eligible competitor across
             // all blocks of this (axis, scenario) cell so warm trials reuse the
             // process instead of restarting on every trial (F5).
@@ -894,10 +928,16 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
                         continue;
                     };
+                    let mut effective_profile = profile.clone();
+                    if scenario_uses_chrome(comp)
+                        && let Some(chrome) = &canonical_chrome
+                    {
+                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
+                    }
                     match WarmAdapterSession::start_with_class(
                         backend,
                         comp,
-                        profile,
+                        &effective_profile,
                         &session_tool_cores,
                         PageCacheMode::Unchanged,
                         Duration::from_secs(30),
@@ -1008,6 +1048,13 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             serde_json::Value::String(verified.path.display().to_string()),
                         );
                     }
+                    let mut effective_profile = profile.clone();
+                    if scenario_uses_chrome(comp)
+                        && let Some(chrome) = &canonical_chrome
+                    {
+                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
+                        inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+                    }
                     if let Some(mode) = guard_mode {
                         apply_collie_scenario_spec(&mut spec, mode);
                     }
@@ -1019,7 +1066,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let exec = execute_trial_symmetric(
                         backend,
                         comp,
-                        profile,
+                        &effective_profile,
                         req.lifecycle,
                         &block_cores,
                         &mut warm_sessions,

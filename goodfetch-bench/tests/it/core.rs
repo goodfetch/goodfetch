@@ -574,7 +574,10 @@ fn wall_worker_uses_mimalloc_and_dedicated_dhat_worker_uses_system_allocator() {
 
     // 3. Sibling discovery locates `goodfetch-bench-dhat-worker` next to `goodfetch-bench`.
     let bench_bin = Path::new(env!("CARGO_BIN_EXE_goodfetch-bench"));
-    assert_eq!(resolve_dhat_worker_sibling(bench_bin), dhat_bin);
+    assert_eq!(
+        resolve_dhat_worker_sibling(bench_bin),
+        Some(dhat_bin.to_path_buf())
+    );
 
     #[cfg(target_os = "linux")]
     assert_valgrind_routes_callgrind_and_dhat_to_distinct_workers(dir.path(), bench_bin, dhat_bin);

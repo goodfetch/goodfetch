@@ -16,16 +16,13 @@
 mod collie_actions;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::browser_cache::{
-    BuildPlatform, CHROME_FOR_TESTING, CacheLocation, Platform, entry_present,
-};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -35,7 +32,6 @@ use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
-use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
@@ -48,7 +44,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::ablation::collie::{
-    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, locate_pinned_chrome_cache, run_collie_worker,
+    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, drive_collie_jsonrpc, run_collie_worker,
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
@@ -56,6 +52,10 @@ use crate::adapter::{
     WarmMessageOut,
 };
 use crate::bricks::build_runtime;
+use crate::chrome::{
+    EXPECTED_CHROME_VERSION_SPEC_KEY, default_cache_fallback_roots,
+    resolve_pinned_chrome_cache_and_executable, verify_first_party_chrome_version,
+};
 use crate::competitor::GuaranteeAxis;
 use crate::schema::MicroError;
 
@@ -569,17 +569,24 @@ fn execute_foxhound_inner(
     })?;
     let label = format!("compare/foxhound/{}", spec.scenario);
     let browsers_path = if foxhound_tier_needs_browser(cfg.fetch_tier) {
-        Some(
-            resolve_host_foxhound_browsers_path().map_err(|detail| MicroError::WorkerFailed {
-                brick: label.clone(),
-                detail,
-            })?,
-        )
+        Some(resolve_verified_first_party_browsers_path(spec, &label)?)
     } else {
         None
     };
-    let crawl_result = match cfg.transport {
-        EngineTransportMode::Linked => {
+    let shipped_bin = spec_shipped_bin(spec, &label)?;
+    let crawl_result = match (shipped_bin.as_deref(), cfg.transport) {
+        (Some(bin), _) => run_foxhound_attached_crawl(
+            Some(bin),
+            home.path(),
+            browsers_path.as_deref(),
+            cfg.fetch_tier,
+            &spec.seed_url,
+            &cfg.settings_json,
+            cfg.extraction_enabled,
+            spec.expected_pages,
+            &label,
+        )?,
+        (None, EngineTransportMode::Linked) => {
             let metrics = Metrics::default();
             let vfs = CountingVfs::register();
             run_foxhound_linked_crawl(
@@ -594,7 +601,8 @@ fn execute_foxhound_inner(
                 &label,
             )?
         }
-        EngineTransportMode::Attached => run_foxhound_attached_crawl(
+        (None, EngineTransportMode::Attached) => run_foxhound_attached_crawl(
+            None,
             home.path(),
             browsers_path.as_deref(),
             cfg.fetch_tier,
@@ -652,83 +660,30 @@ pub fn resolve_foxhound_browsers_path(
     goodfetch_home: Option<&Path>,
     fallback_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    let Some(build_platform) = Platform::current().build_platform() else {
-        return Err(format!(
-            "unsupported platform `{}` for pinned Chrome for Testing",
-            std::env::consts::OS
-        ));
-    };
-    let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
-        return Err("no pinned Chrome for Testing executable path for this platform".to_owned());
-    };
-    let Some(artifact_id) = pinned_chrome_for_testing_artifact(build_platform) else {
-        return Err("no pinned Chrome for Testing artifact metadata for this platform".to_owned());
-    };
-
-    let mut candidates = Vec::new();
-    let mut push_unique = |path: PathBuf| {
-        if !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    };
-    if let Some(explicit) = browsers_path {
-        push_unique(explicit.to_path_buf());
-    }
-    if let Some(home) = goodfetch_home {
-        push_unique(CacheLocation::new(home, None).root().to_path_buf());
-        push_unique(home.to_path_buf());
-    }
-    for root in fallback_roots {
-        push_unique(CacheLocation::new(root, None).root().to_path_buf());
-        push_unique(root.clone());
-    }
-
-    for root in &candidates {
-        if let Some(canonical) = canonical_cache_root(root, &artifact_id, rel_exe) {
-            return Ok(canonical);
-        }
-    }
-    Err(format!(
-        "pinned Chrome for Testing `{}` not found in {candidates:?}; run `foxhound browser install`",
-        artifact_id.build
-    ))
+    resolve_pinned_chrome_cache_and_executable(browsers_path, goodfetch_home, fallback_roots)
+        .map(|(root, _)| root)
 }
 
-fn pinned_chrome_for_testing_artifact(build_platform: BuildPlatform) -> Option<ArtifactId> {
-    goodfetch_collie::pinned_artifacts()
-        .into_iter()
-        .find(|pin| {
-            pin.id.kind == ArtifactKind::Browser
-                && pin.id.name == CHROME_FOR_TESTING
-                && pin.platform == Some(build_platform)
-        })
-        .map(|pin| pin.id)
-}
-
-fn has_pinned_chrome_entry(root: &Path, artifact_id: &ArtifactId, rel_exe: &str) -> bool {
-    entry_present(root, artifact_id)
-        && CacheLocation::new(root, Some(root.to_path_buf()))
-            .artifact_files(artifact_id)
-            .join(rel_exe)
-            .is_file()
-}
-
-fn canonical_cache_root(
-    candidate: &Path,
-    artifact_id: &ArtifactId,
-    rel_exe: &str,
-) -> Option<PathBuf> {
-    if has_pinned_chrome_entry(candidate, artifact_id, rel_exe) {
-        return Some(candidate.to_path_buf());
-    }
-    if candidate.file_name() == Some(OsStr::new(artifact_id.kind.as_str()))
-        && let Some(parent) = candidate.parent()
-        && !parent.as_os_str().is_empty()
-        && has_pinned_chrome_entry(parent, artifact_id, rel_exe)
-    {
-        return Some(parent.to_path_buf());
-    }
-    None
+pub(super) fn resolve_verified_first_party_browsers_path(
+    spec: &AdapterTrialSpec,
+    label: &str,
+) -> Result<PathBuf, MicroError> {
+    let root =
+        resolve_host_foxhound_browsers_path().map_err(|detail| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail,
+        })?;
+    verify_first_party_chrome_version(
+        &root,
+        spec.extra
+            .get(EXPECTED_CHROME_VERSION_SPEC_KEY)
+            .and_then(Value::as_str),
+    )
+    .map_err(|detail| MicroError::WorkerFailed {
+        brick: label.to_owned(),
+        detail,
+    })?;
+    Ok(root)
 }
 
 fn resolve_host_foxhound_browsers_path() -> Result<PathBuf, String> {
@@ -738,26 +693,7 @@ fn resolve_host_foxhound_browsers_path() -> Result<PathBuf, String> {
     let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let mut fallbacks = Vec::new();
-    for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
-        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            fallbacks.push(PathBuf::from(dir).join("goodfetch"));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        fallbacks.push(home.join(".cache").join("goodfetch"));
-        fallbacks.push(home.join(".local").join("share").join("goodfetch"));
-        #[cfg(target_os = "macos")]
-        {
-            fallbacks.push(home.join("Library").join("Caches").join("goodfetch"));
-            fallbacks.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("goodfetch"),
-            );
-        }
-    }
+    let fallbacks = default_cache_fallback_roots();
     resolve_foxhound_browsers_path(
         browsers_path.as_deref(),
         goodfetch_home.as_deref(),
@@ -864,42 +800,46 @@ fn run_foxhound_linked_crawl(
     finalize_linked_crawl_result(crawl_res, &work)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "attached Foxhound crawl threads temp home, browsers path, fetch tier, seed, settings, extraction flag, and label"
-)]
-fn run_foxhound_attached_crawl(
+pub(super) fn spec_shipped_bin(
+    spec: &AdapterTrialSpec,
+    label: &str,
+) -> Result<Option<PathBuf>, MicroError> {
+    let Some(raw) = spec.extra.get("shipped_bin").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MicroError::InvalidArgument(format!(
+            "{label}: `spec.extra.shipped_bin` must not be empty"
+        )));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!(
+                "verified shipped binary `{}` does not exist",
+                path.display()
+            ),
+        });
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn run_attached_engine<T, F, Fut>(
+    bin: &Path,
     home_dir: &Path,
     browsers_path: Option<&Path>,
-    fetch_tier: &str,
-    start_url: &str,
-    settings: &Value,
-    read_dataset: bool,
-    expected_pages: u64,
     label: &str,
-) -> Result<FoxhoundCrawlOutcome, MicroError> {
-    let bin_name = if cfg!(windows) {
-        "goodfetch-foxhound.exe"
-    } else {
-        "goodfetch-foxhound"
-    };
-    let foxhound_bin = std::env::var_os("GOODFETCH_FOXHOUND_BIN")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
-                .filter(|p| p.is_file())
-        })
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: "Attached transport requested (`A1`) but `goodfetch-foxhound` binary was not found (set GOODFETCH_FOXHOUND_BIN)".to_owned(),
-        })?;
-
+    drive: F,
+) -> Result<T, MicroError>
+where
+    F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MicroError>>,
+{
     let runtime = build_foxhound_runtime(label)?;
     runtime.block_on(async {
-        let mut cmd = tokio::process::Command::new(&foxhound_bin);
+        let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("attached-engine")
             .env("GOODFETCH_HOME", home_dir)
             .stdin(std::process::Stdio::piped())
@@ -914,37 +854,86 @@ fn run_foxhound_attached_crawl(
             }
         }
         let mut child = cmd.spawn().map_err(|source| MicroError::Io {
-            context: format!("spawning `{}` attached-engine", foxhound_bin.display()),
+            context: format!("spawning `{}` attached-engine", bin.display()),
             source,
         })?;
         let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
             brick: label.to_owned(),
-            detail: "attached goodfetch-foxhound stdin unavailable".to_owned(),
+            detail: format!("attached `{}` stdin unavailable", bin.display()),
         })?;
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| MicroError::WorkerFailed {
                 brick: label.to_owned(),
-                detail: "attached goodfetch-foxhound stdout unavailable".to_owned(),
+                detail: format!("attached `{}` stdout unavailable", bin.display()),
             })?;
-        let outcome = drive_foxhound_crawl(
-            stdout,
-            stdin,
-            start_url,
-            settings,
-            read_dataset,
-            expected_pages,
-            label,
-        )
-        .await;
+        let outcome = drive(stdout, stdin).await;
+        if outcome.is_err() {
+            let _ = child.kill().await;
+        }
         let _ = child.wait().await;
-        outcome.map(|mut out| {
-            out.browser_launched =
-                attached_browser_launched(fetch_tier, out.succeeded, out.report_browser_time_ms);
-            out
-        })
+        outcome
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, fetch tier, seed, settings, extraction flag, and label"
+)]
+fn run_foxhound_attached_crawl(
+    explicit_bin: Option<&Path>,
+    home_dir: &Path,
+    browsers_path: Option<&Path>,
+    fetch_tier: &str,
+    start_url: &str,
+    settings: &Value,
+    read_dataset: bool,
+    expected_pages: u64,
+    label: &str,
+) -> Result<FoxhoundCrawlOutcome, MicroError> {
+    let bin_name = if cfg!(windows) {
+        "goodfetch-foxhound.exe"
+    } else {
+        "goodfetch-foxhound"
+    };
+    let foxhound_bin = match explicit_bin {
+        Some(bin) => bin.to_path_buf(),
+        None => std::env::var_os("GOODFETCH_FOXHOUND_BIN")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
+                    .filter(|p| p.is_file())
+            })
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: "Attached transport requested (`A1`) but `goodfetch-foxhound` binary was not found (set GOODFETCH_FOXHOUND_BIN)".to_owned(),
+            })?,
+    };
+
+    let mut out = run_attached_engine(
+        &foxhound_bin,
+        home_dir,
+        browsers_path,
+        label,
+        |stdout, stdin| {
+            drive_foxhound_crawl(
+                stdout,
+                stdin,
+                start_url,
+                settings,
+                read_dataset,
+                expected_pages,
+                label,
+            )
+        },
+    )?;
+    out.browser_launched =
+        attached_browser_launched(fetch_tier, out.succeeded, out.report_browser_time_ms);
+    Ok(out)
 }
 
 async fn drive_foxhound_crawl<R, W>(
@@ -1119,39 +1108,47 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
     }
 
     if spec.scenario == "browser" {
-        let browsers_env = std::env::var_os("GOODFETCH_BROWSERS_PATH")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from);
-        let gf_home = std::env::var_os("GOODFETCH_HOME")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from);
-        let default_home = std::env::var_os("HOME").map(|h| {
-            let cache = std::path::PathBuf::from(&h)
-                .join(".cache")
-                .join("goodfetch");
-            if cache.join("chrome-for-testing").is_dir() {
-                cache
-            } else {
-                std::path::PathBuf::from(h)
-                    .join(".local")
-                    .join("share")
-                    .join("goodfetch")
-            }
-        });
-        let browsers_root = locate_pinned_chrome_cache(
-            browsers_env.as_deref(),
-            gf_home.as_deref(),
-            default_home.as_deref(),
-        )
-        .map_err(|msg| MicroError::WorkerFailed {
-            brick: "compare/collie/browser".to_owned(),
-            detail: msg,
-        })?;
+        let label = "compare/collie/browser";
+        let browsers_root = resolve_verified_first_party_browsers_path(spec, label)?;
         let page = if spec.seed_url.ends_with("/ads") {
             ColliePage::Ads
         } else {
             ColliePage::Plain
         };
+        if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
+            let home_dir = TempDir::new().map_err(|source| MicroError::Io {
+                context: "creating temp home for Collie shipped browser trial".to_owned(),
+                source,
+            })?;
+            let target_url = format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path());
+            let settings = cfg
+                .ablation_row
+                .run_settings_json(&pg_addr.ip().to_string());
+            let wall_start = Instant::now();
+            run_attached_engine(
+                &shipped_bin,
+                home_dir.path(),
+                Some(&browsers_root),
+                label,
+                |stdout, stdin| drive_collie_jsonrpc(stdout, stdin, &target_url, &settings, label),
+            )?;
+            let elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 1,
+                items: vec![AdapterItem {
+                    url: target_url,
+                    status: 200,
+                    title: None,
+                    main_text: None,
+                    bytes: 0,
+                }],
+                browser_launched: true,
+                elapsed_ms,
+                collie_actions: None,
+            });
+        }
         let worker = run_collie_worker(cfg.ablation_row, page, pg_addr, &browsers_root)?;
         return Ok(AdapterTrialOutput {
             ok: worker.verified_results >= 1,
@@ -1226,11 +1223,7 @@ fn execute_collie_extraction(
     ablation_row: CollieRow,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/extraction";
-    let browsers_root =
-        resolve_host_foxhound_browsers_path().map_err(|detail| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail,
-        })?;
+    let browsers_root = resolve_verified_first_party_browsers_path(spec, label)?;
     let (host, urls) = collie_extraction_urls(spec, pg_addr)?;
     let site_ip = pg_addr.ip().to_string();
     let settings = build_collie_extraction_settings(ablation_row, &site_ip, &host);
@@ -1239,33 +1232,49 @@ fn execute_collie_extraction(
         context: "creating temp home for Collie extraction trial".to_owned(),
         source,
     })?;
-    let identity = Identity {
-        product: Product::Collie,
-        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
-        channel: Channel::CratesIo,
+    let (items, browser_launched) = if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
+        let items = run_attached_engine(
+            &shipped_bin,
+            home_dir.path(),
+            Some(&browsers_root),
+            label,
+            |stdout, stdin| drive_collie_extraction_jsonrpc(stdout, stdin, &urls, &settings, label),
+        )?;
+        let launched = !items.is_empty();
+        (items, launched)
+    } else {
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+            channel: Channel::CratesIo,
+        };
+        let composition = goodfetch_collie::composition();
+        let metrics = Metrics::default();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let engine = Engine::new(identity, &composition)
+            .map(|e| e.with_metrics(metrics))
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Collie Engine::new failed: {err}"),
+            })?;
+
+        let deps =
+            build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);
+
+        let items = run_host_sized_in_memory_engine(
+            engine,
+            deps,
+            label,
+            "dialing linked Collie engine failed",
+            |reader, writer| {
+                drive_collie_extraction_jsonrpc(reader, writer, &urls, &settings, label)
+            },
+        )?;
+        let launched = linked_browser_launched(&work, 0);
+        (items, launched)
     };
-    let composition = goodfetch_collie::composition();
-    let metrics = Metrics::default();
-    let work = metrics.counted_work().clone();
-    let vfs = CountingVfs::register();
-    let engine = Engine::new(identity, &composition)
-        .map(|e| e.with_metrics(metrics))
-        .map_err(|err| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("Collie Engine::new failed: {err}"),
-        })?;
-
-    let deps = build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);
-
-    let items = run_host_sized_in_memory_engine(
-        engine,
-        deps,
-        label,
-        "dialing linked Collie engine failed",
-        |reader, writer| drive_collie_extraction_jsonrpc(reader, writer, &urls, &settings, label),
-    )?;
     let pages_fetched = items.len() as u64;
-    let browser_launched = linked_browser_launched(&work, 0);
 
     Ok(AdapterTrialOutput {
         ok: pages_fetched >= spec.expected_pages,
@@ -1549,6 +1558,8 @@ mod tests {
 
     #[test]
     fn resolve_foxhound_browsers_path_enforces_canonical_pinned_layout() {
+        use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
+
         let Some(rel_exe) = Platform::current()
             .build_platform()
             .and_then(BuildPlatform::chrome_for_testing_executable)

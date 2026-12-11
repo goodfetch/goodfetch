@@ -27,18 +27,14 @@ const WORKER_VALGRIND_OUT_FILE: &str = "worker-valgrind.json";
 pub const DHAT_WORKER_BIN_NAME: &str = "goodfetch-bench-dhat-worker";
 
 /// Resolves the dedicated `System`-allocated DHAT worker executable alongside
-/// `worker_program`, falling back to `worker_program` when no sibling binary
-/// is present (for example when tests pass an explicit stub script).
+/// `worker_program`, returning `None` when no sibling binary is present
+/// (never falling back to `MiMalloc` `worker_program`, #4717).
 #[must_use]
-pub fn resolve_dhat_worker_sibling(worker_program: &Path) -> PathBuf {
+pub fn resolve_dhat_worker_sibling(worker_program: &Path) -> Option<PathBuf> {
     let sibling_name = format!("{DHAT_WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
-    if let Some(parent) = worker_program.parent() {
-        let candidate = parent.join(sibling_name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    worker_program.to_path_buf()
+    let parent = worker_program.parent()?;
+    let candidate = parent.join(sibling_name);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Policy controlling Valgrind Callgrind/DHAT execution on counted runs.
@@ -184,9 +180,27 @@ pub fn run_callgrind_and_dhat(
     units_completed: u64,
     config: &ValgrindConfig,
 ) -> Result<ValgrindOutcome, MicroError> {
-    let dhat_worker = resolve_dhat_worker_sibling(worker_program);
-    run_callgrind_and_dhat_with_dhat_worker(
+    let transport = match resolve_transport(config)? {
+        Ok(transport) => transport,
+        Err(status) => {
+            return Ok(ValgrindOutcome {
+                callgrind: None,
+                dhat: None,
+                status,
+            });
+        }
+    };
+    let dhat_worker =
+        resolve_dhat_worker_sibling(worker_program).ok_or_else(|| MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "dedicated System-allocated DHAT worker `{DHAT_WORKER_BIN_NAME}` not found alongside `{}`; refusing to fall back to MiMalloc worker (build `--bin {DHAT_WORKER_BIN_NAME}` or pass `--dhat-worker-bin`)",
+                worker_program.display()
+            ),
+        })?;
+    run_callgrind_and_dhat_with_transport(
         brick_id,
+        transport,
         worker_program,
         &dhat_worker,
         worker_args_without_out,
@@ -203,8 +217,8 @@ pub fn run_callgrind_and_dhat(
 ///
 /// Returns [`MicroError::Host`] (`UnsupportedOnOs`) if `--require-valgrind` is
 /// set without an available transport or when container routing is given a
-/// non-ELF worker binary, or [`MicroError::WorkerFailed`] if Valgrind exits
-/// non-zero or produces unparsable output.
+/// non-ELF worker binary, or [`MicroError::WorkerFailed`] if `dhat_worker_program`
+/// is missing, Valgrind exits non-zero, or output is unparsable.
 pub fn run_callgrind_and_dhat_with_dhat_worker(
     brick_id: &str,
     callgrind_worker_program: &Path,
@@ -223,7 +237,35 @@ pub fn run_callgrind_and_dhat_with_dhat_worker(
             });
         }
     };
+    if !dhat_worker_program.is_file() {
+        return Err(MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "dedicated System-allocated DHAT worker `{}` does not exist; refusing to fall back to MiMalloc worker",
+                dhat_worker_program.display()
+            ),
+        });
+    }
+    run_callgrind_and_dhat_with_transport(
+        brick_id,
+        transport,
+        callgrind_worker_program,
+        dhat_worker_program,
+        worker_args_without_out,
+        units_completed,
+        config,
+    )
+}
 
+fn run_callgrind_and_dhat_with_transport(
+    brick_id: &str,
+    transport: ValgrindTransport,
+    callgrind_worker_program: &Path,
+    dhat_worker_program: &Path,
+    worker_args_without_out: &[String],
+    units_completed: u64,
+    config: &ValgrindConfig,
+) -> Result<ValgrindOutcome, MicroError> {
     if matches!(transport, ValgrindTransport::ContainerLinux { .. }) {
         for candidate in [callgrind_worker_program, dhat_worker_program] {
             if !is_linux_elf_binary(candidate) {
@@ -815,5 +857,78 @@ mod tests {
         let pe = dir.path().join("worker.exe");
         std::fs::write(&pe, b"MZ\x90\x00\x03\x00").expect("write pe");
         assert!(!is_linux_elf_binary(&pe));
+    }
+
+    #[test]
+    fn missing_dhat_worker_sibling_fails_closed_after_transport_resolution() {
+        let dir = TempDir::new().expect("temp dir");
+        let worker = dir.path().join("goodfetch-bench");
+        std::fs::write(&worker, b"fake-worker").expect("write fake worker");
+
+        assert_eq!(
+            resolve_dhat_worker_sibling(&worker),
+            None,
+            "missing sibling must return None without falling back to MiMalloc worker"
+        );
+
+        // Skip policy still resolves transport first and returns Skipped cleanly.
+        let skip_cfg = ValgrindConfig {
+            policy: ValgrindPolicy::Skip,
+            valgrind_bin: None,
+            container_image: None,
+            build_profile: "bench".to_owned(),
+            adblock_seeded: false,
+            trace_children: false,
+        };
+        let skipped = run_callgrind_and_dhat("synthetic/cpu-bound", &worker, &[], 1, &skip_cfg)
+            .expect("Skip policy must succeed even without dhat worker sibling");
+        assert!(matches!(skipped.status, ValgrindStatus::Skipped { .. }));
+
+        // When transport resolves (native Linux stub valgrind), missing dhat worker must fail closed.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let stub_vg = dir.path().join("stub-valgrind.sh");
+            std::fs::write(
+                &stub_vg,
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'valgrind-3.23.0'; exit 0; fi\nexit 1\n",
+            )
+            .expect("write stub valgrind");
+            std::fs::set_permissions(&stub_vg, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub valgrind");
+
+            let active_cfg = ValgrindConfig {
+                policy: ValgrindPolicy::Require,
+                valgrind_bin: Some(stub_vg),
+                container_image: None,
+                build_profile: "bench".to_owned(),
+                adblock_seeded: false,
+                trace_children: false,
+            };
+            let err = run_callgrind_and_dhat("synthetic/cpu-bound", &worker, &[], 1, &active_cfg)
+                .expect_err("missing sibling dhat worker must fail closed when valgrind runs");
+            match err {
+                MicroError::WorkerFailed { detail, .. } => {
+                    assert!(
+                        detail.contains(DHAT_WORKER_BIN_NAME),
+                        "expected detail naming {DHAT_WORKER_BIN_NAME}, got: {detail}"
+                    );
+                }
+                other => panic!("expected WorkerFailed, got {other:?}"),
+            }
+
+            let missing_explicit = dir.path().join("does-not-exist-dhat-worker");
+            let explicit_err = run_callgrind_and_dhat_with_dhat_worker(
+                "synthetic/cpu-bound",
+                &worker,
+                &missing_explicit,
+                &[],
+                1,
+                &active_cfg,
+            )
+            .expect_err("missing explicit dhat worker must fail closed");
+            assert!(matches!(explicit_err, MicroError::WorkerFailed { .. }));
+        }
     }
 }

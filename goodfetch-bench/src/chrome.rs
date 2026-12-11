@@ -1,0 +1,665 @@
+//! Canonical `CHROME_BIN` resolution, version probing, env/spec injection, and
+//! first-party version parity enforcement (ADR 0098; spec #4660, #4728, #4730).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench is a synchronous host harness probing Chrome --version and reading browser cache paths (STYLE.md)"
+)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use goodfetch_engine::browser_cache::{
+    BuildPlatform, CHROME_FOR_TESTING, CacheLocation, Platform, entry_present,
+};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
+use serde_json::Value;
+
+/// Environment variable naming the canonical Chromium/Chrome executable shared
+/// across all browser-backed arms in a competitive run.
+pub const CHROME_BIN_ENV: &str = "CHROME_BIN";
+
+/// Environment variable carrying the expected `<CHROME_BIN> --version` string
+/// asserted by every browser-backed adapter (external and first-party).
+pub const EXPECTED_CHROME_VERSION_ENV: &str = "GOODFETCH_EXPECTED_CHROME_VERSION";
+
+/// Legacy/fallback environment variable recognized by external adapters.
+const LEGACY_EXPECTED_CHROME_VERSION_ENV: &str = "EXPECTED_CHROME_VERSION";
+
+/// `AdapterTrialSpec::extra` key carrying the expected Chrome `--version` string.
+pub const EXPECTED_CHROME_VERSION_SPEC_KEY: &str = "expected_chrome_version";
+
+/// Resolved canonical Chrome executable, its probed `--version` line, and its
+/// ADR 0098 Browser cache root when resolved from a cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalChrome {
+    /// Path to the canonical Chromium/Chrome for Testing executable.
+    pub executable: PathBuf,
+    /// Trimmed first non-empty line printed by `<executable> --version`.
+    pub version_string: String,
+    /// Canonical ADR 0098 Browser cache root (`GOODFETCH_BROWSERS_PATH`), when known.
+    pub browsers_path: Option<PathBuf>,
+}
+
+/// Returns whether `scenario` is unconditionally browser-backed and therefore
+/// requires canonical `CHROME_BIN` resolution and version parity enforcement.
+#[must_use]
+pub fn scenario_requires_canonical_chrome(scenario: &str) -> bool {
+    matches!(scenario, "rendered" | "browser" | "collie" | "auto")
+}
+
+/// Resolves the canonical Chromium binary once upfront for a `compare` or
+/// `validate` run using ambient environment overrides when explicit arguments
+/// are omitted.
+///
+/// Precedence:
+/// 1. Explicit `chrome_bin_env` (or ambient `CHROME_BIN`): fails closed if
+///    missing or non-executable.
+/// 2. Pinned ADR 0098 Chrome for Testing executable under `browsers_path`,
+///    ambient `GOODFETCH_BROWSERS_PATH`, `$GOODFETCH_HOME/browsers`, or user
+///    cache roots.
+///
+/// Probes `<executable> --version` once and asserts parity against any ambient
+/// `GOODFETCH_EXPECTED_CHROME_VERSION` (or `EXPECTED_CHROME_VERSION`).
+///
+/// # Errors
+///
+/// Returns a diagnostic message if no canonical Chromium binary is available,
+/// if explicit `CHROME_BIN` is missing or non-executable, if `--version` fails,
+/// or if the probed version mismatches ambient `GOODFETCH_EXPECTED_CHROME_VERSION`.
+pub fn resolve_canonical_chrome(
+    browsers_path: Option<&Path>,
+    chrome_bin_env: Option<&Path>,
+) -> Result<CanonicalChrome, String> {
+    let env_browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let effective_browsers = browsers_path.or(env_browsers_path.as_deref());
+
+    let env_chrome_bin = std::env::var_os(CHROME_BIN_ENV)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from);
+    let effective_chrome_bin = chrome_bin_env.or(env_chrome_bin.as_deref());
+
+    let expected_version = ambient_expected_chrome_version();
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let fallbacks = default_cache_fallback_roots();
+
+    resolve_canonical_chrome_with(
+        effective_browsers,
+        effective_chrome_bin,
+        expected_version.as_deref(),
+        goodfetch_home.as_deref(),
+        &fallbacks,
+    )
+}
+
+/// Pure, hermetic variant of [`resolve_canonical_chrome`] with explicit inputs
+/// for deterministic unit testing.
+///
+/// # Errors
+///
+/// Fails closed if `chrome_bin_env` does not exist or is not executable, if no
+/// pinned ADR 0098 Chrome for Testing executable can be located, if `--version`
+/// fails, or if `expected_version_env` mismatches the probed version.
+pub fn resolve_canonical_chrome_with(
+    browsers_path: Option<&Path>,
+    chrome_bin_env: Option<&Path>,
+    expected_version_env: Option<&str>,
+    goodfetch_home: Option<&Path>,
+    fallback_roots: &[PathBuf],
+) -> Result<CanonicalChrome, String> {
+    let (executable, resolved_browsers_path) = if let Some(explicit) = chrome_bin_env
+        .filter(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
+    {
+        validate_chrome_executable(explicit)?;
+        let cache_root = browsers_path.map(Path::to_path_buf).or_else(|| {
+            resolve_pinned_chrome_cache_and_executable(None, goodfetch_home, fallback_roots)
+                .ok()
+                .map(|(root, _)| root)
+        });
+        (explicit.to_path_buf(), cache_root)
+    } else {
+        let (cache_root, exe_path) = resolve_pinned_chrome_cache_and_executable(
+            browsers_path,
+            goodfetch_home,
+            fallback_roots,
+        )?;
+        validate_chrome_executable(&exe_path)?;
+        (exe_path, Some(cache_root))
+    };
+
+    let version_string = probe_chrome_version(&executable)?;
+    if let Some(expected) = expected_version_env {
+        assert_chrome_version_matches(&executable, &version_string, expected)?;
+    }
+
+    Ok(CanonicalChrome {
+        executable,
+        version_string,
+        browsers_path: resolved_browsers_path,
+    })
+}
+
+/// Injects `CHROME_BIN`, `GOODFETCH_EXPECTED_CHROME_VERSION`, and (when known)
+/// `GOODFETCH_BROWSERS_PATH` into a profile environment map used for both warm
+/// and cold adapter spawns.
+pub fn inject_canonical_chrome_env(env: &mut BTreeMap<String, String>, chrome: &CanonicalChrome) {
+    env.insert(
+        CHROME_BIN_ENV.to_owned(),
+        chrome.executable.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        EXPECTED_CHROME_VERSION_ENV.to_owned(),
+        chrome.version_string.clone(),
+    );
+    if let Some(root) = &chrome.browsers_path {
+        env.insert(
+            BROWSERS_PATH_VARIABLE.to_owned(),
+            root.to_string_lossy().into_owned(),
+        );
+    }
+}
+
+/// Stamps `expected_chrome_version` onto `AdapterTrialSpec::extra`.
+pub fn inject_expected_chrome_version_spec(
+    extra: &mut BTreeMap<String, Value>,
+    chrome: &CanonicalChrome,
+) {
+    extra.insert(
+        EXPECTED_CHROME_VERSION_SPEC_KEY.to_owned(),
+        Value::String(chrome.version_string.clone()),
+    );
+}
+
+/// Probes the pinned ADR 0098 Chrome executable inside `browsers_root` and
+/// fails closed if its `--version` string mismatches `expected_from_spec` or
+/// ambient `GOODFETCH_EXPECTED_CHROME_VERSION` / `EXPECTED_CHROME_VERSION`.
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic if the pinned executable cannot be
+/// resolved, fails `--version`, or mismatches the expected version.
+pub fn verify_first_party_chrome_version(
+    browsers_root: &Path,
+    expected_from_spec: Option<&str>,
+) -> Result<String, String> {
+    let expected_env = ambient_expected_chrome_version();
+    verify_first_party_chrome_version_with(
+        browsers_root,
+        expected_from_spec,
+        expected_env.as_deref(),
+    )
+}
+
+/// Pure, hermetic variant of [`verify_first_party_chrome_version`].
+///
+/// # Errors
+///
+/// Returns a diagnostic if the pinned Chrome executable cannot be resolved,
+/// fails `--version`, or mismatches the expected version.
+pub fn verify_first_party_chrome_version_with(
+    browsers_root: &Path,
+    expected_from_spec: Option<&str>,
+    expected_from_env: Option<&str>,
+) -> Result<String, String> {
+    let (_, executable) =
+        resolve_pinned_chrome_cache_and_executable(Some(browsers_root), None, &[])?;
+    validate_chrome_executable(&executable)?;
+    let actual_version = probe_chrome_version(&executable)?;
+    let expected = expected_from_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| expected_from_env.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(expected_ver) = expected {
+        assert_chrome_version_matches(&executable, &actual_version, expected_ver)?;
+    }
+    Ok(actual_version)
+}
+
+/// Locates both the canonical ADR 0098 Browser cache root and the pinned Chrome
+/// for Testing executable inside it.
+///
+/// Matches ONLY `<root>/browser/chrome-for-testing/<PINNED_BUILD>/files/<exe>`
+/// with a readable `entry.json` (normalizing `<parent>/browser` back to
+/// `<parent>`).
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic if no pinned Chrome for Testing
+/// executable is found in any candidate root.
+pub fn resolve_pinned_chrome_cache_and_executable(
+    browsers_path: Option<&Path>,
+    goodfetch_home: Option<&Path>,
+    fallback_roots: &[PathBuf],
+) -> Result<(PathBuf, PathBuf), String> {
+    let Some(build_platform) = Platform::current().build_platform() else {
+        return Err(format!(
+            "unsupported platform `{}` for pinned Chrome for Testing",
+            std::env::consts::OS
+        ));
+    };
+    let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+        return Err("no pinned Chrome for Testing executable path for this platform".to_owned());
+    };
+    let Some(artifact_id) = pinned_chrome_for_testing_artifact(build_platform) else {
+        return Err("no pinned Chrome for Testing artifact metadata for this platform".to_owned());
+    };
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(explicit) = browsers_path {
+        push_unique(explicit.to_path_buf());
+    }
+    if let Some(home) = goodfetch_home {
+        push_unique(CacheLocation::new(home, None).root().to_path_buf());
+        push_unique(home.to_path_buf());
+    }
+    for root in fallback_roots {
+        push_unique(CacheLocation::new(root, None).root().to_path_buf());
+        push_unique(root.clone());
+    }
+
+    for root in &candidates {
+        if let Some(canonical) = canonical_cache_root(root, &artifact_id, rel_exe) {
+            let exe = CacheLocation::new(&canonical, Some(canonical.clone()))
+                .artifact_files(&artifact_id)
+                .join(rel_exe);
+            return Ok((canonical, exe));
+        }
+    }
+    Err(format!(
+        "pinned Chrome for Testing `{}` not found in {candidates:?}; set `{CHROME_BIN_ENV}` or run `foxhound browser install`",
+        artifact_id.build
+    ))
+}
+
+/// Returns standard user cache/data fallback roots for ADR 0098 browser discovery.
+#[must_use]
+pub fn default_cache_fallback_roots() -> Vec<PathBuf> {
+    let mut fallbacks = Vec::new();
+    for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            fallbacks.push(PathBuf::from(dir).join("goodfetch"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        fallbacks.push(home.join(".cache").join("goodfetch"));
+        fallbacks.push(home.join(".local").join("share").join("goodfetch"));
+        #[cfg(target_os = "macos")]
+        {
+            fallbacks.push(home.join("Library").join("Caches").join("goodfetch"));
+            fallbacks.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("goodfetch"),
+            );
+        }
+    }
+    fallbacks
+}
+
+/// Probes `<executable> --version` and returns its trimmed first non-empty line.
+///
+/// # Errors
+///
+/// Fails closed if spawning fails, exit status is non-zero, or output is empty.
+pub fn probe_chrome_version(executable: &Path) -> Result<String, String> {
+    let output = Command::new(executable)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute `{} --version`: {err}",
+                executable.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{} --version` exited with {}: {}",
+            executable.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first_line = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| format!("`{} --version` produced empty output", executable.display()))?;
+    Ok(first_line.to_owned())
+}
+
+/// Asserts that `actual_version` matches `expected_raw` (either exact full
+/// `--version` string parity, or exact `A.B.C.D` numeric parity when
+/// `expected_raw` is numeric-only).
+///
+/// # Errors
+///
+/// Fails closed with a `CHROME_BIN version mismatch` message on divergence.
+pub fn assert_chrome_version_matches(
+    executable: &Path,
+    actual_version: &str,
+    expected_raw: &str,
+) -> Result<(), String> {
+    let expected = expected_raw.trim();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let expected_numeric = extract_chrome_numeric_version(expected);
+    let actual_numeric = extract_chrome_numeric_version(actual_version);
+    let matches_full = actual_version == expected;
+    let matches_numeric = expected_numeric
+        .as_deref()
+        .zip(actual_numeric.as_deref())
+        .is_some_and(|(exp_num, act_num)| expected == exp_num && act_num == exp_num);
+    if !matches_full && !matches_numeric {
+        return Err(format!(
+            "CHROME_BIN version mismatch for `{}`: expected `{expected}`, got `{actual_version}`",
+            executable.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_chrome_executable(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!(
+            "canonical `{CHROME_BIN_ENV}` does not exist or is not a file: `{}`",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = std::fs::metadata(path)
+            .map_err(|err| {
+                format!(
+                    "failed to stat canonical `{CHROME_BIN_ENV}` `{}`: {err}",
+                    path.display()
+                )
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            return Err(format!(
+                "canonical `{CHROME_BIN_ENV}` is not executable: `{}`",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ambient_expected_chrome_version() -> Option<String> {
+    std::env::var(EXPECTED_CHROME_VERSION_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var(LEGACY_EXPECTED_CHROME_VERSION_ENV)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn extract_chrome_numeric_version(version: &str) -> Option<String> {
+    for token in version.split_whitespace() {
+        let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.');
+        let mut parts = trimmed.split('.');
+        let mut count = 0usize;
+        let mut all_digits = true;
+        for part in &mut parts {
+            count += 1;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                all_digits = false;
+                break;
+            }
+        }
+        if all_digits && count == 4 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn pinned_chrome_for_testing_artifact(build_platform: BuildPlatform) -> Option<ArtifactId> {
+    goodfetch_collie::pinned_artifacts()
+        .into_iter()
+        .find(|pin| {
+            pin.id.kind == ArtifactKind::Browser
+                && pin.id.name == CHROME_FOR_TESTING
+                && pin.platform == Some(build_platform)
+        })
+        .map(|pin| pin.id)
+}
+
+fn has_pinned_chrome_entry(root: &Path, artifact_id: &ArtifactId, rel_exe: &str) -> bool {
+    entry_present(root, artifact_id)
+        && CacheLocation::new(root, Some(root.to_path_buf()))
+            .artifact_files(artifact_id)
+            .join(rel_exe)
+            .is_file()
+}
+
+fn canonical_cache_root(
+    candidate: &Path,
+    artifact_id: &ArtifactId,
+    rel_exe: &str,
+) -> Option<PathBuf> {
+    if has_pinned_chrome_entry(candidate, artifact_id, rel_exe) {
+        return Some(candidate.to_path_buf());
+    }
+    if candidate.file_name() == Some(OsStr::new(artifact_id.kind.as_str()))
+        && let Some(parent) = candidate.parent()
+        && !parent.as_os_str().is_empty()
+        && has_pinned_chrome_entry(parent, artifact_id, rel_exe)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_stub_chrome(path: &Path, version_line: &str, executable: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create stub chrome parent");
+        }
+        std::fs::write(path, format!("#!/bin/sh\necho '{version_line}'\n"))
+            .expect("write stub chrome");
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("chmod stub chrome");
+    }
+
+    #[cfg(unix)]
+    fn stage_fake_adr0098_cache(root: &Path, version_line: &str) -> PathBuf {
+        let platform = Platform::current().build_platform().expect("platform");
+        let rel_exe = platform
+            .chrome_for_testing_executable()
+            .expect("chrome rel exe");
+        let artifact_id = pinned_chrome_for_testing_artifact(platform).expect("pinned artifact");
+        let loc = CacheLocation::new(root, Some(root.to_path_buf()));
+        let entry_dir = loc
+            .artifact_files(&artifact_id)
+            .parent()
+            .expect("entry dir")
+            .to_path_buf();
+        std::fs::create_dir_all(&entry_dir).expect("mkdir entry dir");
+        let entry = serde_json::json!({
+            "format_version": "0.1",
+            "artifact": {
+                "kind": "browser",
+                "name": "chrome-for-testing",
+                "build": artifact_id.build,
+            },
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "installed_at": "2026-01-05T09:00:00Z",
+            "used_at": "2026-01-05T09:00:00Z",
+        });
+        std::fs::write(entry_dir.join("entry.json"), entry.to_string()).expect("write entry.json");
+        let exe = loc.artifact_files(&artifact_id).join(rel_exe);
+        write_stub_chrome(&exe, version_line, true);
+        exe
+    }
+
+    #[test]
+    fn version_matching_supports_exact_and_numeric_and_fails_closed_on_mismatch() {
+        let exe = Path::new("/opt/chrome");
+        let actual = "Google Chrome for Testing 136.0.7103.92";
+        assert!(assert_chrome_version_matches(exe, actual, actual).is_ok());
+        assert!(assert_chrome_version_matches(exe, actual, "136.0.7103.92").is_ok());
+        assert!(assert_chrome_version_matches(exe, actual, "").is_ok());
+
+        let err = assert_chrome_version_matches(exe, actual, "137.0.0.1")
+            .expect_err("different numeric version must fail closed");
+        assert!(err.contains("CHROME_BIN version mismatch"), "got: {err}");
+
+        let err2 = assert_chrome_version_matches(exe, actual, "Chromium 136.0.7103.92")
+            .expect_err("different product prefix must fail closed");
+        assert!(err2.contains("CHROME_BIN version mismatch"), "got: {err2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_canonical_chrome_honors_explicit_chrome_bin_and_fails_closed() {
+        let dir = TempDir::new().expect("tempdir");
+        let stub = dir.path().join("chrome-stub");
+        write_stub_chrome(&stub, "Google Chrome for Testing 136.0.7103.92", true);
+
+        let resolved = resolve_canonical_chrome_with(
+            None,
+            Some(&stub),
+            Some("Google Chrome for Testing 136.0.7103.92"),
+            None,
+            &[],
+        )
+        .expect("explicit CHROME_BIN must resolve");
+        assert_eq!(resolved.executable, stub);
+        assert_eq!(
+            resolved.version_string,
+            "Google Chrome for Testing 136.0.7103.92"
+        );
+
+        // Missing CHROME_BIN fails closed.
+        let missing = dir.path().join("no-such-chrome");
+        let missing_err = resolve_canonical_chrome_with(None, Some(&missing), None, None, &[])
+            .expect_err("missing CHROME_BIN must fail closed");
+        assert!(missing_err.contains(CHROME_BIN_ENV), "got: {missing_err}");
+
+        // Non-executable CHROME_BIN fails closed.
+        let non_exec = dir.path().join("non-exec-chrome");
+        write_stub_chrome(&non_exec, "Google Chrome for Testing 136.0.7103.92", false);
+        let non_exec_err = resolve_canonical_chrome_with(None, Some(&non_exec), None, None, &[])
+            .expect_err("non-executable CHROME_BIN must fail closed");
+        assert!(
+            non_exec_err.contains("not executable"),
+            "got: {non_exec_err}"
+        );
+
+        // Ambient version mismatch fails closed.
+        let mismatch_err =
+            resolve_canonical_chrome_with(None, Some(&stub), Some("135.0.0.1"), None, &[])
+                .expect_err("mismatched expected version must fail closed");
+        assert!(
+            mismatch_err.contains("CHROME_BIN version mismatch"),
+            "got: {mismatch_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_from_adr0098_cache_injects_env_and_verifies_first_party_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let cache_root = dir.path().join("browsers");
+        let expected_exe =
+            stage_fake_adr0098_cache(&cache_root, "Google Chrome for Testing 136.0.7103.92");
+
+        let resolved = resolve_canonical_chrome_with(Some(&cache_root), None, None, None, &[])
+            .expect("must resolve ADR 0098 pinned chrome");
+        assert_eq!(resolved.executable, expected_exe);
+        assert_eq!(
+            resolved.browsers_path.as_deref(),
+            Some(cache_root.as_path())
+        );
+        assert_eq!(
+            resolved.version_string,
+            "Google Chrome for Testing 136.0.7103.92"
+        );
+
+        let mut env = BTreeMap::new();
+        inject_canonical_chrome_env(&mut env, &resolved);
+        assert_eq!(
+            env.get(CHROME_BIN_ENV).map(String::as_str),
+            Some(expected_exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get(EXPECTED_CHROME_VERSION_ENV).map(String::as_str),
+            Some("Google Chrome for Testing 136.0.7103.92")
+        );
+        assert_eq!(
+            env.get(BROWSERS_PATH_VARIABLE).map(String::as_str),
+            Some(cache_root.to_string_lossy().as_ref())
+        );
+
+        let mut extra = BTreeMap::new();
+        inject_expected_chrome_version_spec(&mut extra, &resolved);
+        assert_eq!(
+            extra
+                .get(EXPECTED_CHROME_VERSION_SPEC_KEY)
+                .and_then(Value::as_str),
+            Some("Google Chrome for Testing 136.0.7103.92")
+        );
+
+        // First-party parity passes on matching spec/env and fails closed on mismatch.
+        assert_eq!(
+            verify_first_party_chrome_version_with(
+                &cache_root,
+                Some("Google Chrome for Testing 136.0.7103.92"),
+                None,
+            )
+            .expect("matching version must pass"),
+            "Google Chrome for Testing 136.0.7103.92"
+        );
+        let err = verify_first_party_chrome_version_with(
+            &cache_root,
+            Some("Google Chrome for Testing 999.0.0.0"),
+            None,
+        )
+        .expect_err("mismatched spec expected version must fail closed");
+        assert!(err.contains("CHROME_BIN version mismatch"), "got: {err}");
+
+        let env_err = verify_first_party_chrome_version_with(&cache_root, None, Some("999.0.0.0"))
+            .expect_err("mismatched env expected version must fail closed");
+        assert!(
+            env_err.contains("CHROME_BIN version mismatch"),
+            "got: {env_err}"
+        );
+    }
+}

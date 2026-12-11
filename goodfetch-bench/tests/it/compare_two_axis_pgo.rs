@@ -1398,3 +1398,435 @@ exit /b 0\r\n";
         path
     }
 }
+
+struct ExtractionCompareMockBackend {
+    mode: &'static str,
+}
+
+impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
+    fn capabilities(&self) -> goodfetch_bench::types::HostCapabilities {
+        goodfetch_bench::types::HostCapabilities {
+            os: "linux".to_owned(),
+            core_isolation: goodfetch_bench::types::CoreIsolationMode::LinuxCgroupCpuset,
+            can_evict_executable_page_cache: true,
+            can_use_tc_netem: false,
+            supports_uncached_data_reads: true,
+            optional: goodfetch_bench::types::OptionalCapabilities {
+                perf_event_paranoid: goodfetch_bench::types::OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                },
+                cgroup_v2: goodfetch_bench::types::OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                },
+                tc_netem: goodfetch_bench::types::OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                },
+                valgrind: goodfetch_bench::types::OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                },
+                samply: goodfetch_bench::types::OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                },
+            },
+        }
+    }
+
+    fn probe(
+        &self,
+    ) -> Result<goodfetch_bench::types::HostProbe, goodfetch_bench::types::HostError> {
+        Ok(goodfetch_bench::types::HostProbe {
+            cpu_idle_percent: Some(98.0),
+            cpu_psi_some_avg10: Some(0.0),
+            memory_psi_some_avg10: Some(0.0),
+            memory_available_percent: Some(80.0),
+            memory_pressure_critical: false,
+            io_psi_some_avg10: Some(0.0),
+            disk_busy_percent: Some(0.5),
+            thermal_state: goodfetch_bench::types::ThermalState::Nominal,
+            reserved_cores_idle_percent: Some(98.0),
+            thp_state: goodfetch_bench::types::TransparentHugePagesState::Madvise,
+            active_conflicting_processes: Vec::new(),
+        })
+    }
+
+    fn probe_reserved_cores(
+        &self,
+        _reserved_cores: &[u32],
+    ) -> Result<goodfetch_bench::types::HostProbe, goodfetch_bench::types::HostError> {
+        self.probe()
+    }
+
+    fn build_identity(
+        &self,
+        ctx: &goodfetch_bench::IdentityContext,
+    ) -> Result<goodfetch_bench::HostIdentity, goodfetch_bench::types::HostError> {
+        Ok(goodfetch_bench::HostIdentity::from_parts(
+            goodfetch_bench::HostSystemMetadata {
+                hardware: "Test Host".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.8.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "Test CPU".to_owned(),
+                cpu_stepping: None,
+                cpu_microcode: None,
+                logical_cpus: 8,
+                physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                smt_enabled: Some(true),
+                numa_nodes: Some(1),
+                cpu_governor: Some("performance".to_owned()),
+                turbo_enabled: Some(false),
+                hostname: Some("test-host".to_owned()),
+                captured_at: Some("2026-12-10T00:00:00Z".to_owned()),
+                transient_notes: BTreeMap::new(),
+            },
+            self.capabilities(),
+            goodfetch_bench::types::TransparentHugePagesState::Madvise,
+            ctx.to_build_params(),
+        ))
+    }
+
+    fn prepare_page_cache(
+        &self,
+        _executable: &std::path::Path,
+        _mode: goodfetch_bench::types::PageCacheMode,
+    ) -> Result<(), goodfetch_bench::types::HostError> {
+        Ok(())
+    }
+
+    fn run_workload(
+        &self,
+        cmd: &goodfetch_bench::types::CommandSpec,
+    ) -> Result<goodfetch_bench::types::WorkloadRun, goodfetch_bench::types::HostError> {
+        let spec_path = cmd
+            .args
+            .iter()
+            .position(|a| a == "--spec")
+            .and_then(|idx| cmd.args.get(idx + 1))
+            .expect("--spec argument");
+        let out_path = cmd
+            .args
+            .iter()
+            .position(|a| a == "--out")
+            .and_then(|idx| cmd.args.get(idx + 1))
+            .expect("--out argument");
+
+        let spec: goodfetch_bench::adapter::AdapterTrialSpec =
+            serde_json::from_str(&std::fs::read_to_string(spec_path).expect("read spec"))
+                .expect("parse AdapterTrialSpec");
+        let pg_addr: std::net::SocketAddr = spec
+            .proving_ground_addr
+            .parse()
+            .expect("parse proving_ground_addr");
+        let pg = goodfetch_bench::proving_ground::ProvingGroundHandle::connect(pg_addr);
+
+        let mut items = Vec::new();
+        if spec.scenario == "extraction" {
+            for idx in 1..=spec.expected_pages.max(1) {
+                let path = format!("/sites/{}/{idx}", spec.expected_pages.max(1));
+                let (status, body) = pg
+                    .http_get(Some("article.localhost"), &path)
+                    .expect("fetch article page from live Proving ground");
+                assert_eq!(status, 200);
+                let html = String::from_utf8_lossy(&body);
+                let title = extract_between(&html, "<title>", "</title>")
+                    .unwrap_or_default()
+                    .replace("&amp;", "&")
+                    .replace("&nbsp;", " ")
+                    .replace("&mdash;", "\u{2014}")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let main_text = if self.mode == "title-only" {
+                    title.clone()
+                } else {
+                    goodfetch_bench::extraction::naive_main_selector_text(&html)
+                };
+                let bytes = main_text.len() as u64;
+                items.push(goodfetch_bench::adapter::AdapterItem {
+                    url: format!("http://article.localhost:{}{path}", pg_addr.port()),
+                    status: 200,
+                    title: Some(title),
+                    main_text: Some(main_text),
+                    bytes,
+                });
+            }
+        }
+
+        let payload = goodfetch_bench::adapter::AdapterTrialOutput {
+            ok: true,
+            error: None,
+            pages_fetched: spec.expected_pages,
+            items,
+            browser_launched: spec.render_js,
+            elapsed_ms: 10.0,
+            collie_actions: None,
+        };
+        std::fs::write(
+            out_path,
+            serde_json::to_vec(&payload).expect("encode output"),
+        )
+        .expect("write adapter output");
+
+        Ok(goodfetch_bench::types::WorkloadRun {
+            termination: goodfetch_bench::types::RunTermination::Exited { code: Some(0) },
+            usage: ProcessTreeUsage {
+                wall_seconds: 0.01,
+                cpu: Metric::Measured(CpuUsage {
+                    user_seconds: 0.004,
+                    system_seconds: 0.001,
+                }),
+                peak_memory_bytes: Metric::Measured(8 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.000_08),
+                memory_samples: 1,
+                memory_sample: MemorySample::not_applicable(),
+                processes_observed: 1,
+            },
+            surviving_children: 0,
+        })
+    }
+}
+
+fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let after = haystack.split_once(start)?.1;
+    Some(after.split_once(end)?.0)
+}
+
+fn write_scenario_stub_competitor(registry: &std::path::Path, name: &str, scenarios: &[&str]) {
+    let comp_dir = registry.join(name);
+    std::fs::create_dir_all(&comp_dir).expect("mkdir stub competitor");
+    let exe = std::env::current_exe()
+        .expect("current exe")
+        .to_string_lossy()
+        .into_owned();
+    let mut scenario_blocks = String::new();
+    for sc in scenarios {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            scenario_blocks,
+            "\n[scenarios.{sc}]\nsupported = true\nguarantees = []"
+        );
+    }
+    let manifest = format!(
+        r#"name = "{name}"
+display_name = "Stub {name}"
+ecosystem = "rust"
+tier = "core"
+version = "0.1.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.invalid"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+{scenario_blocks}
+"#,
+        serde_json::to_string(&exe).expect("quote exe")
+    );
+    std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+}
+
+fn make_stub_compare_request(
+    registry: &std::path::Path,
+    tmp: &std::path::Path,
+    competitors: Vec<String>,
+    scenarios: Vec<String>,
+    ndjson_name: Option<&str>,
+    lock_name: &str,
+) -> goodfetch_bench::compare::CompareRequest {
+    goodfetch_bench::compare::CompareRequest {
+        campaign: "it-4725".to_owned(),
+        tier: goodfetch_bench::compare::CampaignTier::Core,
+        competitors,
+        scenarios,
+        blocks: 1,
+        pages: 2,
+        concurrency: 1,
+        lifecycle: LifecycleKind::Cold,
+        include_base_default: false,
+        allow_dev_slot: true,
+        quiet_cores: vec![0, 1],
+        allow_invalidated_artifact: true,
+        network_profile: goodfetch_bench::types::NetworkLatencyProfile::None,
+        netem: false,
+        seed: 4725,
+        trial_timeout: std::time::Duration::from_secs(30),
+        redo_ledger: None,
+        redo_reason: None,
+        collie_ablation: None,
+        base_bin: None,
+        peak_bin: None,
+        registry_dir: Some(registry.to_path_buf()),
+        workspace_root: Some(default_workspace_root()),
+        proving_ground_bin: None,
+        lock_path: Some(tmp.join(lock_name)),
+        ndjson_out: ndjson_name.map(|name| tmp.join(name)),
+        json_out: None,
+        reproduction_command: "goodfetch-bench compare".to_owned(),
+    }
+}
+
+#[test]
+fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_proving_ground() {
+    use goodfetch_bench::compare::run_competitive_campaign_with_backend;
+    use goodfetch_bench::extraction::MIN_ARTICLE_EXTRACTION_F1;
+    use goodfetch_bench::trial_schema::parse_ndjson;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let registry = tmp.path().join("registry");
+    write_scenario_stub_competitor(&registry, "stub-extractor", &["extraction"]);
+
+    // 1. Title-only output against real Proving ground `article.localhost` MUST fail oracle checks.
+    let title_req = make_stub_compare_request(
+        &registry,
+        tmp.path(),
+        vec!["stub-extractor".to_owned()],
+        vec!["extraction".to_owned()],
+        Some("title-only.ndjson"),
+        "title-only.lock",
+    );
+    let title_report = run_competitive_campaign_with_backend(
+        &title_req,
+        &ExtractionCompareMockBackend { mode: "title-only" },
+    )
+    .expect("title-only compare campaign completes");
+    let title_records = parse_ndjson(
+        &std::fs::read_to_string(title_req.ndjson_out.as_ref().expect("ndjson path"))
+            .expect("read title-only ndjson"),
+    )
+    .expect("parse title-only ndjson");
+    assert_ne!(title_records.len(), 0);
+    for rec in &title_records {
+        assert!(!rec.oracle_ok, "title-only trial must fail oracle_ok");
+        assert!(!rec.same_work_ok, "title-only trial must fail same_work_ok");
+        assert_eq!(rec.verified_results, 0);
+        assert_eq!(rec.false_success_count, 2);
+        assert!(rec.is_failed_or_disqualified());
+        assert!(
+            rec.extraction_f1
+                .is_some_and(|f1| f1 < MIN_ARTICLE_EXTRACTION_F1)
+        );
+        assert!(
+            rec.failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("extraction oracle") && r.contains("0/2"))
+        );
+    }
+    assert!(
+        title_report
+            .views
+            .iter()
+            .all(|v| v.blocks_completed == 0 && (v.completion_rate - 0.0).abs() < 1e-12)
+    );
+
+    // 2. Full-body extraction against real Proving ground `article.localhost` MUST pass oracle checks.
+    let body_req = make_stub_compare_request(
+        &registry,
+        tmp.path(),
+        vec!["stub-extractor".to_owned()],
+        vec!["extraction".to_owned()],
+        Some("full-body.ndjson"),
+        "full-body.lock",
+    );
+    let body_report = run_competitive_campaign_with_backend(
+        &body_req,
+        &ExtractionCompareMockBackend { mode: "full-body" },
+    )
+    .expect("full-body compare campaign completes");
+    let body_records = parse_ndjson(
+        &std::fs::read_to_string(body_req.ndjson_out.as_ref().expect("ndjson path"))
+            .expect("read full-body ndjson"),
+    )
+    .expect("parse full-body ndjson");
+    assert_ne!(body_records.len(), 0);
+    for rec in &body_records {
+        assert!(
+            rec.oracle_ok,
+            "full-body trial must pass oracle_ok (failed_reason={:?}, f1={:?})",
+            rec.failed_reason, rec.extraction_f1
+        );
+        assert!(rec.same_work_ok);
+        assert_eq!(rec.verified_results, 2);
+        assert_eq!(rec.false_success_count, 0);
+        assert!(!rec.is_failed_or_disqualified());
+        assert_eq!(rec.failed_reason, None);
+        assert!(rec.extraction_f1.is_some_and(|f1| f1 >= 0.80));
+        assert!(rec.extraction_rouge_lsum.is_some_and(|r| r >= 0.80));
+    }
+    assert!(
+        body_report
+            .views
+            .iter()
+            .all(|v| v.blocks_completed == 1 && (v.completion_rate - 1.0).abs() < 1e-12)
+    );
+}
+
+#[test]
+fn compare_default_scenarios_align_with_baseline_0_requirements() {
+    use goodfetch_bench::baseline::{BASELINE_0_LAYER3_SCENARIOS, baseline_0_required_families};
+    use goodfetch_bench::compare::{
+        DEFAULT_COMPARE_SCENARIOS, resolve_compare_scenarios, run_competitive_campaign_with_backend,
+    };
+
+    assert_eq!(DEFAULT_COMPARE_SCENARIOS, BASELINE_0_LAYER3_SCENARIOS);
+    let defaults = resolve_compare_scenarios(&[]);
+    for (product, families) in baseline_0_required_families() {
+        for family in families {
+            assert!(
+                defaults.contains(&family),
+                "default compare scenarios {defaults:?} must cover Baseline-0 required family `{family}` for `{product}`"
+            );
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let registry = tmp.path().join("registry");
+    write_scenario_stub_competitor(&registry, "stub-foxhound", &["raw", "polite", "extraction"]);
+    write_scenario_stub_competitor(&registry, "stub-collie", &["extraction", "browser"]);
+
+    let req = make_stub_compare_request(
+        &registry,
+        tmp.path(),
+        vec!["stub-foxhound".to_owned(), "stub-collie".to_owned()],
+        Vec::new(),
+        None,
+        "defaults.lock",
+    );
+    let report = run_competitive_campaign_with_backend(
+        &req,
+        &ExtractionCompareMockBackend { mode: "full-body" },
+    )
+    .expect("default compare succeeds");
+
+    let scheduled: std::collections::BTreeSet<String> =
+        report.views.iter().map(|v| v.family.clone()).collect();
+    let expected: std::collections::BTreeSet<String> = BASELINE_0_LAYER3_SCENARIOS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        scheduled, expected,
+        "default compare campaign must schedule the exact Baseline-0 Layer 3 scenario set"
+    );
+}

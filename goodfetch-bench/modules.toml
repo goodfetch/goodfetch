@@ -23,7 +23,6 @@ baseline = [
     "compare",
     "competitor",
     "extraction",
-    "gate",
     "identity",
     "open_loop",
     "release_gate",

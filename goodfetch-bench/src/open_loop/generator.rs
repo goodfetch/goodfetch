@@ -73,6 +73,12 @@ impl OpenLoopCorePlan {
     #[must_use]
     pub fn resolve(core_assignment: Option<&CoreAssignment>, logical_cpus: usize) -> Self {
         if let Some(assign) = core_assignment {
+            if !assign.harness_cores.is_empty() && !assign.tool_cores.is_empty() {
+                return Self {
+                    harness_cores: assign.harness_cores.clone(),
+                    sut_cores: assign.tool_cores.clone(),
+                };
+            }
             if !assign.proving_ground_cores.is_empty() && !assign.tool_cores.is_empty() {
                 return Self {
                     harness_cores: assign.proving_ground_cores.clone(),
@@ -730,9 +736,21 @@ mod tests {
 
     #[test]
     fn core_plan_splits_harness_and_sut_disjointly() {
+        let assign_three_way = CoreAssignment {
+            proving_ground_cores: vec![0, 1],
+            tool_cores: vec![2, 3, 4, 5],
+            harness_cores: vec![6, 7],
+            mode: CoreIsolationMode::LinuxCgroupCpuset,
+        };
+        let three_way = OpenLoopCorePlan::resolve(Some(&assign_three_way), 8);
+        assert_eq!(three_way.harness_cores, vec![6, 7]);
+        assert_eq!(three_way.sut_cores, vec![2, 3, 4, 5]);
+        assert!(three_way.is_disjoint());
+
         let assign = CoreAssignment {
             proving_ground_cores: vec![0, 1],
             tool_cores: vec![2, 3, 4, 5],
+            harness_cores: Vec::new(),
             mode: CoreIsolationMode::LinuxCgroupCpuset,
         };
         let plan = OpenLoopCorePlan::resolve(Some(&assign), 8);

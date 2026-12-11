@@ -211,10 +211,11 @@ function resolverArgsForSpec(spec) {
 }
 
 const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
+const COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS = 5000;
 
 function installEffectsTracker() {
   if (window.gfEffectsTracker) return;
-  const state = { started: 0, pending: 0, waiters: [] };
+  const state = { started: 0, pending: 0, failed: 0, non2xx: 0, waiters: [] };
   const orig = window.fetch.bind(window);
   window.fetch = (...args) => {
     state.started += 1;
@@ -225,30 +226,47 @@ function installEffectsTracker() {
       if (state.pending === 0) {
         queueMicrotask(() => {
           if (state.pending === 0) {
-            const ws = state.waiters.splice(0);
-            for (const w of ws) w();
+            for (const w of [...state.waiters]) w();
           }
         });
       }
     };
-    p.then(settle, settle);
+    p.then(
+      (res) => {
+        if (!res || !res.ok) state.non2xx += 1;
+        settle();
+      },
+      () => {
+        state.failed += 1;
+        settle();
+      },
+    );
     return p;
   };
   window.gfEffectsTracker = state;
 }
 
-function waitForEffectsAndDone(timeoutMs) {
+function waitForEffectsAndDone({ timeoutMs, requireDone, expectedEffects }) {
   return new Promise((resolve) => {
+    const isDone = () => document.querySelector("#done")?.textContent === "done";
     const state = window.gfEffectsTracker;
-    if (
-      document.querySelector("#done")?.textContent === "done" &&
-      (!state || state.pending === 0)
-    ) {
-      resolve(true);
+    const allStarted = () => !state || state.started >= (expectedEffects || 0);
+    const ready = () => isDone() && (!state || state.pending === 0) && allStarted();
+    const snapshot = (ok) => ({
+      ok,
+      done: isDone(),
+      started: state ? state.started : 0,
+      pending: state ? state.pending : 0,
+      failed: state ? state.failed : 0,
+      non2xx: state ? state.non2xx : 0,
+      count: document.querySelector("#count")?.textContent ?? null,
+    });
+    if (ready()) {
+      resolve(snapshot(true));
       return;
     }
-    if (state && state.started === 0) {
-      resolve(false);
+    if (!requireDone && state && state.started === 0) {
+      resolve(snapshot(false));
       return;
     }
     let settled = false;
@@ -257,17 +275,18 @@ function waitForEffectsAndDone(timeoutMs) {
       settled = true;
       clearTimeout(timer);
       if (observer) observer.disconnect();
-      resolve(ok);
+      if (state) {
+        const idx = state.waiters.indexOf(check);
+        if (idx !== -1) state.waiters.splice(idx, 1);
+      }
+      resolve(snapshot(ok));
     };
     const check = () => {
-      const done = document.querySelector("#done")?.textContent === "done";
-      if (done && (!state || state.pending === 0)) {
+      if (ready()) {
         finish(true);
-      } else if (state && state.pending === 0) {
+      } else if (!requireDone && state && state.pending === 0) {
         queueMicrotask(() => {
-          if (!state || state.pending === 0) {
-            finish(document.querySelector("#done")?.textContent === "done");
-          }
+          if (!state || state.pending === 0) finish(ready());
         });
       }
     };
@@ -277,10 +296,7 @@ function waitForEffectsAndDone(timeoutMs) {
       observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
     }
     if (state) state.waiters.push(check);
-    const timer = setTimeout(
-      () => finish(document.querySelector("#done")?.textContent === "done"),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => finish(ready()), timeoutMs);
     check();
   });
 }
@@ -377,7 +393,12 @@ async function runCollieActionabilityTrial(spec, started) {
         }
 
         if (toolSucceeded) {
-          await page.evaluate(waitForEffectsAndDone, COLLIE_DONE_WAIT_TIMEOUT_MS);
+          const isClicks = entry.task === "actionability/26";
+          await page.evaluate(waitForEffectsAndDone, {
+            timeoutMs: isClicks ? COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS : COLLIE_DONE_WAIT_TIMEOUT_MS,
+            requireDone: isClicks,
+            expectedEffects: isClicks ? (entry.steps || []).length : 0,
+          });
         }
 
         const oracleRes = await fetch(`http://${pgAddr}/oracle`, {

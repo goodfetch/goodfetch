@@ -21,7 +21,9 @@ use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
-use goodfetch_test_support::{BrowserCacheError, TestEnv, browser_cache};
+use goodfetch_test_support::{
+    BrowserCacheError, OracleSubmission, ROUTES, TestEnv, ToolStatus, browser_cache,
+};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
@@ -481,11 +483,35 @@ fn verify_live_collie_actionability_26_default_proxy(
         .expect("actionability/26 result");
     assert_eq!(page26.actions_attempted, 50);
     assert_eq!(page26.actions_succeeded, 50);
-    assert!(
-        page26.verified,
-        "actionability/26 under Peak x Default egress proxy must verify cleanly (zero false_success), got outcome={}",
-        page26.oracle_outcome
-    );
+    if !page26.verified {
+        let oracle_diag = pg.post_json::<OracleSubmission, serde_json::Value>(
+            ROUTES.oracle,
+            &OracleSubmission {
+                task: "actionability/26".to_owned(),
+                status: ToolStatus::Success,
+                records: Vec::new(),
+                files: Vec::new(),
+            },
+        );
+        let (missing_effects, extra_effects, findings) = match oracle_diag {
+            Ok((_, ref body)) => (
+                body.get("missing_effects").cloned(),
+                body.get("extra_effects").cloned(),
+                body.get("findings").cloned(),
+            ),
+            Err(ref err) => (
+                Some(json!(format!("oracle diagnostic failed: {err}"))),
+                None,
+                None,
+            ),
+        };
+        assert!(
+            page26.verified,
+            "actionability/26 under Peak x Default egress proxy must verify cleanly (zero false_success), \
+             got outcome={}, missing_effects={missing_effects:?}, extra_effects={extra_effects:?}, findings={findings:?}",
+            page26.oracle_outcome
+        );
+    }
 }
 
 fn verify_live_warm_puppeteer_symmetry(pg: &ProvingGroundHandle, plan_json: serde_json::Value) {

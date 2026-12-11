@@ -43,6 +43,7 @@ use crate::schema::MicroError;
 
 const COLLIE_ACTIONS_RUN_ID: &str = "collie-actions";
 const COLLIE_DONE_WAIT_TIMEOUT_MS: u64 = 2_000;
+const COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS: u64 = 5_000;
 
 /// Installs a passive in-page `window.fetch` counter so after locator actions
 /// complete, [`WAIT_FOR_EFFECTS_DONE_JS`] waits until every triggered `/effects`
@@ -51,7 +52,7 @@ const COLLIE_DONE_WAIT_TIMEOUT_MS: u64 = 2_000;
 /// sleep overhead and Guard-off timeout inflation).
 const INSTALL_EFFECTS_TRACKER_JS: &str = r"() => {
   if (window.__gfEffects) return;
-  const state = { started: 0, pending: 0, waiters: [] };
+  const state = { started: 0, pending: 0, failed: 0, non2xx: 0, waiters: [] };
   const orig = window.fetch.bind(window);
   window.fetch = (...args) => {
     state.started += 1;
@@ -62,13 +63,21 @@ const INSTALL_EFFECTS_TRACKER_JS: &str = r"() => {
       if (state.pending === 0) {
         queueMicrotask(() => {
           if (state.pending === 0) {
-            const ws = state.waiters.splice(0);
-            for (const w of ws) w();
+            for (const w of [...state.waiters]) w();
           }
         });
       }
     };
-    p.then(settle, settle);
+    p.then(
+      (res) => {
+        if (!res || !res.ok) state.non2xx += 1;
+        settle();
+      },
+      () => {
+        state.failed += 1;
+        settle();
+      },
+    );
     return p;
   };
   window.__gfEffects = state;
@@ -76,15 +85,26 @@ const INSTALL_EFFECTS_TRACKER_JS: &str = r"() => {
 
 /// Bounded readiness wait for `#done` (`document.querySelector('#done')?.textContent === 'done'`)
 /// and any in-flight `/effects` POSTs triggered by the page's handlers.
-const WAIT_FOR_EFFECTS_DONE_JS: &str = r"(timeoutMs) => new Promise((resolve) => {
+const WAIT_FOR_EFFECTS_DONE_JS: &str = r"({ timeoutMs, requireDone, expectedEffects }) => new Promise((resolve) => {
   const isDone = () => document.querySelector('#done')?.textContent === 'done';
   const state = window.__gfEffects;
-  if (isDone() && (!state || state.pending === 0)) {
-    resolve(true);
+  const allStarted = () => !state || state.started >= (expectedEffects || 0);
+  const ready = () => isDone() && (!state || state.pending === 0) && allStarted();
+  const snapshot = (ok) => ({
+    ok,
+    done: isDone(),
+    started: state ? state.started : 0,
+    pending: state ? state.pending : 0,
+    failed: state ? state.failed : 0,
+    non2xx: state ? state.non2xx : 0,
+    count: document.querySelector('#count')?.textContent ?? null,
+  });
+  if (ready()) {
+    resolve(snapshot(true));
     return;
   }
-  if (state && state.started === 0) {
-    resolve(false);
+  if (!requireDone && state && state.started === 0) {
+    resolve(snapshot(false));
     return;
   }
   let settled = false;
@@ -93,14 +113,18 @@ const WAIT_FOR_EFFECTS_DONE_JS: &str = r"(timeoutMs) => new Promise((resolve) =>
     settled = true;
     clearTimeout(timer);
     if (observer) observer.disconnect();
-    resolve(ok);
+    if (state) {
+      const idx = state.waiters.indexOf(check);
+      if (idx !== -1) state.waiters.splice(idx, 1);
+    }
+    resolve(snapshot(ok));
   };
   const check = () => {
-    if (isDone() && (!state || state.pending === 0)) {
+    if (ready()) {
       finish(true);
-    } else if (state && state.pending === 0) {
+    } else if (!requireDone && state && state.pending === 0) {
       queueMicrotask(() => {
-        if (!state || state.pending === 0) finish(isDone());
+        if (!state || state.pending === 0) finish(ready());
       });
     }
   };
@@ -110,7 +134,7 @@ const WAIT_FOR_EFFECTS_DONE_JS: &str = r"(timeoutMs) => new Promise((resolve) =>
     observer.observe(doneEl, { childList: true, characterData: true, subtree: true });
   }
   if (state) state.waiters.push(check);
-  const timer = setTimeout(() => finish(isDone()), timeoutMs);
+  const timer = setTimeout(() => finish(ready()), timeoutMs);
   check();
 })";
 
@@ -502,23 +526,21 @@ where
     // Wait for `#done` and any in-flight `/effects` POSTs with a bounded timeout
     // when all actions succeeded, avoiding both fixed 40ms sleep overhead and
     // `actionability/26` `false_success` under the egress proxy.
-    if tool_succeeded {
-        let waited = rpc_call(
+    let is_clicks = task_plan.task == "actionability/26";
+    let effects_wait_diag = if tool_succeeded {
+        wait_for_page_effects_done(
             lines,
             writer,
-            *next_id,
-            "page.evaluate",
-            &json!({
-                "page_id": page_id,
-                "function": WAIT_FOR_EFFECTS_DONE_JS,
-                "arg": COLLIE_DONE_WAIT_TIMEOUT_MS,
-            }),
+            next_id,
+            page_id,
+            is_clicks,
+            task_plan.steps.len(),
             label,
         )
-        .await?;
-        *next_id += 1;
-        check_rpc_ok(&waited, "page.evaluate", label)?;
-    }
+        .await?
+    } else {
+        None
+    };
 
     let submission = OracleSubmission {
         task: task_plan.task.clone(),
@@ -540,6 +562,19 @@ where
         .to_owned();
     let verified = oracle_outcome == "verified";
 
+    if is_clicks
+        && !verified
+        && let Some(wait_diag) = effects_wait_diag
+    {
+        return Err(incomplete_clicks_verification_error(
+            label,
+            &task_plan.task,
+            &oracle_outcome,
+            &wait_diag,
+            &oracle_reply,
+        ));
+    }
+
     Ok(ActionabilityPageResult {
         task: task_plan.task.clone(),
         tool_succeeded,
@@ -548,6 +583,84 @@ where
         actions_attempted,
         actions_succeeded,
     })
+}
+
+async fn wait_for_page_effects_done<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    next_id: &mut u64,
+    page_id: &str,
+    require_done: bool,
+    step_count: usize,
+    label: &str,
+) -> Result<Option<String>, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let waited = rpc_call(
+        lines,
+        writer,
+        *next_id,
+        "page.evaluate",
+        &json!({
+            "page_id": page_id,
+            "function": WAIT_FOR_EFFECTS_DONE_JS,
+            "arg": {
+                "timeoutMs": if require_done {
+                    COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS
+                } else {
+                    COLLIE_DONE_WAIT_TIMEOUT_MS
+                },
+                "requireDone": require_done,
+                "expectedEffects": if require_done { step_count } else { 0 },
+            },
+        }),
+        label,
+    )
+    .await?;
+    *next_id += 1;
+    check_rpc_ok(&waited, "page.evaluate", label)?;
+    Ok(incomplete_effects_wait_diagnostic(&waited, require_done))
+}
+
+fn incomplete_clicks_verification_error(
+    label: &str,
+    task: &str,
+    oracle_outcome: &str,
+    wait_diag: &str,
+    oracle_reply: &Value,
+) -> MicroError {
+    MicroError::WorkerFailed {
+        brick: label.to_owned(),
+        detail: format!(
+            "{task} failed oracle verification (outcome={oracle_outcome}, {wait_diag}, missing_effects={:?}, extra_effects={:?}, findings={:?})",
+            oracle_reply.get("missing_effects"),
+            oracle_reply.get("extra_effects"),
+            oracle_reply.get("findings"),
+        ),
+    }
+}
+
+fn incomplete_effects_wait_diagnostic(waited: &Value, require_done: bool) -> Option<String> {
+    let stats = waited.pointer("/result/value")?;
+    let ok = stats.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let failed = stats.get("failed").and_then(Value::as_u64).unwrap_or(0);
+    let non2xx = stats.get("non2xx").and_then(Value::as_u64).unwrap_or(0);
+    if (require_done && !ok) || failed > 0 || non2xx > 0 {
+        let done = stats.get("done").and_then(Value::as_bool).unwrap_or(false);
+        let started = stats.get("started").and_then(Value::as_u64).unwrap_or(0);
+        let pending = stats.get("pending").and_then(Value::as_u64).unwrap_or(0);
+        let count = stats
+            .get("count")
+            .and_then(Value::as_str)
+            .unwrap_or("<none>");
+        Some(format!(
+            "effects_wait={{ok={ok}, done={done}, started={started}, pending={pending}, failed={failed}, non2xx={non2xx}, count={count}}}"
+        ))
+    } else {
+        None
+    }
 }
 
 fn step_to_jsonrpc(page_id: &str, step: &CollieStep, force: bool) -> (&'static str, Value) {

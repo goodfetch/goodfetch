@@ -324,6 +324,10 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         }
     }
 
+    if let Some(client) = build_local_redirect_client(&mut website, &spec.seed_url) {
+        website.set_http_client(client);
+    }
+
     let capacity = subscribe_capacity(spec.concurrency);
     let mut pages = website.subscribe(capacity);
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
@@ -493,6 +497,63 @@ fn expand_robots_disallows(
     urls
 }
 
+fn is_local_proving_ground_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Spider 2.53.9's built-in redirect policies unconditionally reject loopback
+/// and `*.localhost` redirect targets as SSRF even when the seed URL itself is
+/// on the local Proving ground. When crawling a local Proving ground host,
+/// allow redirects within the seed's local host/namespace up to 10 hops while
+/// keeping Spider's standard HTTP client builder settings.
+fn build_local_redirect_client(
+    website: &mut Website,
+    seed_url: &str,
+) -> Option<spider::reqwest::Client> {
+    let parsed = spider::url::Url::parse(seed_url).ok()?;
+    let seed_host = parsed.host_str()?.to_owned();
+    if !is_local_proving_ground_host(&seed_host) {
+        return None;
+    }
+    let allow_localhost_subdomains = seed_host == "localhost" || seed_host.ends_with(".localhost");
+    let policy = spider::reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let target_url = attempt.url();
+        let scheme = target_url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error("redirect to non-HTTP scheme");
+        }
+        let Some(target_host) = target_url.host_str() else {
+            return attempt.error("redirect missing host");
+        };
+        let host_allowed = target_host == seed_host
+            || (allow_localhost_subdomains
+                && (target_host == "localhost" || target_host.ends_with(".localhost")));
+        if host_allowed {
+            attempt.follow()
+        } else {
+            attempt.error("redirect left local Proving ground host")
+        }
+    });
+    website.configure_headers();
+    website
+        .configure_http_client_builder()
+        .redirect(policy)
+        .build()
+        .ok()
+}
+
 fn error_output(msg: &str, elapsed_ms: f64) -> Value {
     json!({
         "ok": false,
@@ -596,6 +657,23 @@ mod tests {
                                     "200 OK",
                                     "text/html",
                                     "<html><body>Done</body></html>".to_owned(),
+                                ),
+                                "/sites/3/redir-start" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body><a href=\"/sites/3/moved/2\">m</a></body></html>"
+                                        .to_owned(),
+                                ),
+                                "/sites/3/moved/2" => {
+                                    let response = "HTTP/1.1 301 Moved Permanently\r\nLocation: /sites/3/final-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(response.as_bytes());
+                                    let _ = stream.flush();
+                                    continue;
+                                }
+                                "/sites/3/final-2" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body>Redirected destination</body></html>".to_owned(),
                                 ),
                                 _ => ("404 Not Found", "text/plain", "not found".to_owned()),
                             };
@@ -748,5 +826,22 @@ Disallow: /corpus/private
             0,
             "Spider must not fetch disallowed paths",
         );
+    }
+
+    #[tokio::test]
+    async fn local_proving_ground_301_redirect_is_followed() {
+        let server = TestServer::start();
+        let spec = TrialSpec {
+            scenario: "realistic".to_owned(),
+            seed_url: format!("http://127.0.0.1:{}/sites/3/redir-start", server.port),
+            expected_pages: 2,
+            concurrency: 4,
+            respect_robots: false,
+            render_js: false,
+            expected_chrome_version: None,
+        };
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
+        assert_eq!(out["pages_fetched"], json!(2), "unexpected output: {out}");
     }
 }

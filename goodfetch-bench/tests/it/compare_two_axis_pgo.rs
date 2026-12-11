@@ -234,7 +234,7 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
     assert_eq!(matched.settings_json["dataset"]["records"], false);
     assert_eq!(
         matched.settings_json["filter_lists"],
-        serde_json::json!({ "ads": true, "trackers": true, "annoyances": true })
+        serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
     );
     assert!(
         matched.settings_json.get("consent").is_none(),

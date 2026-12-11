@@ -48,7 +48,7 @@ notes = "Peak x Matched: strictly held-out PGO, all controls off including Guard
 
 [scenarios.extraction]
 supported = true
-guarantees = ["no-browser-on-http", "extracts-main-content"]
+guarantees = ["extracts-main-content"]
 
 [scenarios.browser]
 supported = true

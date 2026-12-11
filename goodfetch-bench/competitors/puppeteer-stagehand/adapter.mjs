@@ -226,7 +226,7 @@ function installEffectsTracker() {
       if (state.pending === 0) {
         queueMicrotask(() => {
           if (state.pending === 0) {
-            for (const w of [...state.waiters]) w();
+            for (const w of state.waiters.slice()) w();
           }
         });
       }
@@ -235,6 +235,7 @@ function installEffectsTracker() {
       (res) => {
         if (!res || !res.ok) state.non2xx += 1;
         settle();
+        return res;
       },
       () => {
         state.failed += 1;
@@ -248,13 +249,15 @@ function installEffectsTracker() {
 
 function waitForEffectsAndDone({ timeoutMs, requireDone, expectedEffects }) {
   return new Promise((resolve) => {
-    const isDone = () => document.querySelector("#done")?.textContent === "done";
     const state = window.gfEffectsTracker;
     const allStarted = () => !state || state.started >= (expectedEffects || 0);
-    const ready = () => isDone() && (!state || state.pending === 0) && allStarted();
+    const ready = () =>
+      document.querySelector("#done")?.textContent === "done" &&
+      (!state || state.pending === 0) &&
+      allStarted();
     const snapshot = (ok) => ({
       ok,
-      done: isDone(),
+      done: document.querySelector("#done")?.textContent === "done",
       started: state ? state.started : 0,
       pending: state ? state.pending : 0,
       failed: state ? state.failed : 0,

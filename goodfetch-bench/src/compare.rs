@@ -323,13 +323,20 @@ pub fn verify_shipped_binary(
     expected_head: &str,
     publishable: bool,
 ) -> Result<VerifiedShippedBinary, MicroError> {
-    let build_info = probe_shipped_binary_build_info(bin)?;
+    let canonical_bin = std::fs::canonicalize(bin).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "failed to canonicalize `{}` shipped binary `{}`: {err}",
+            axis.label(),
+            bin.display()
+        ))
+    })?;
+    let build_info = probe_shipped_binary_build_info(&canonical_bin)?;
     if publishable {
         if build_info.tree_dirty {
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses dirty `{}` shipped binary `{}` (`tree_dirty == true`)",
                 axis.label(),
-                bin.display()
+                canonical_bin.display()
             )));
         }
         let head = expected_head.trim();
@@ -337,7 +344,7 @@ pub fn verify_shipped_binary(
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses `{}` shipped binary `{}`: commit_sha `{}` != HEAD `{head}`",
                 axis.label(),
-                bin.display(),
+                canonical_bin.display(),
                 build_info.commit_sha
             )));
         }
@@ -347,7 +354,7 @@ pub fn verify_shipped_binary(
             return Err(MicroError::InvalidArgument(format!(
                 "publishable compare refuses `{}` shipped binary `{}` built with non-release profile `{}`",
                 axis.label(),
-                bin.display(),
+                canonical_bin.display(),
                 build_info.profile
             )));
         }
@@ -356,13 +363,13 @@ pub fn verify_shipped_binary(
                 if build_info.pgo_corpus_sha256.is_some() {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `base` shipped binary `{}` with PGO enabled (`pgo_corpus_sha256` present)",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
                 if build_info.symbol_ordering {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `base` shipped binary `{}` with `symbol_ordering == true`",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
             }
@@ -374,13 +381,13 @@ pub fn verify_shipped_binary(
                 if !has_pgo {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `peak` shipped binary `{}` without `pgo_corpus_sha256`",
-                        bin.display()
+                        canonical_bin.display()
                     )));
                 }
                 if !build_info.allocator.eq_ignore_ascii_case("mimalloc") {
                     return Err(MicroError::InvalidArgument(format!(
                         "publishable compare refuses `peak` shipped binary `{}` using allocator `{}` (expected `mimalloc`)",
-                        bin.display(),
+                        canonical_bin.display(),
                         build_info.allocator
                     )));
                 }
@@ -389,7 +396,7 @@ pub fn verify_shipped_binary(
     }
     Ok(VerifiedShippedBinary {
         axis,
-        path: bin.to_path_buf(),
+        path: canonical_bin,
         build_info,
     })
 }
@@ -759,12 +766,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     } else {
         ExecutionClass::StrictExclusive
     };
-    let shipped_binaries = verify_requested_shipped_binaries(
-        req.base_bin.as_deref(),
-        req.peak_bin.as_deref(),
-        &commit_sha,
-        execution_class.publishable(),
-    )?;
     let registry_dir = req
         .registry_dir
         .clone()
@@ -781,6 +782,35 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
 
     let axes = selected_axis_pairs(req.include_base_default);
     let scenarios = resolve_compare_scenarios(&req.scenarios);
+    if req.base_bin.is_some() || req.peak_bin.is_some() {
+        let product_eligible = |product: &str| {
+            selected
+                .iter()
+                .filter(|comp| comp.manifest.name == product)
+                .any(|comp| {
+                    axes.iter().any(|&(compile, guarantee)| {
+                        comp.manifest.profiles.get(compile, guarantee).is_some()
+                            && scenarios.iter().any(|scenario| {
+                                comp.manifest
+                                    .scenarios
+                                    .get(scenario.as_str())
+                                    .is_some_and(|cap| cap.supported)
+                            })
+                    })
+                })
+        };
+        if product_eligible("foxhound") && product_eligible("collie") {
+            return Err(MicroError::InvalidArgument(
+                "`--base-bin`/`--peak-bin` specify a single product binary and cannot be combined with a run where both `foxhound` and `collie` are eligible across the selected axes and scenarios (run `foxhound` and `collie` separately)".to_owned(),
+            ));
+        }
+    }
+    let shipped_binaries = verify_requested_shipped_binaries(
+        req.base_bin.as_deref(),
+        req.peak_bin.as_deref(),
+        &commit_sha,
+        execution_class.publishable(),
+    )?;
     let needs_canonical_chrome = axes.iter().any(|&(compile, guarantee)| {
         scenarios.iter().any(|scenario| {
             selected.iter().any(|comp| {
@@ -2589,6 +2619,22 @@ mod tests {
         lifecycles: &[&str],
         run_cmd: &[String],
     ) {
+        write_mock_competitor_with_scenarios(
+            registry_dir,
+            name,
+            lifecycles,
+            run_cmd,
+            "[scenarios.raw]\nsupported = true\nguarantees = []",
+        );
+    }
+
+    fn write_mock_competitor_with_scenarios(
+        registry_dir: &Path,
+        name: &str,
+        lifecycles: &[&str],
+        run_cmd: &[String],
+        scenarios_toml: &str,
+    ) {
         let comp_dir = registry_dir.join(name);
         std::fs::create_dir_all(&comp_dir).expect("create mock competitor dir");
         let lifecycles_toml = lifecycles
@@ -2636,9 +2682,7 @@ row_class = "main"
 pgo = "none"
 symbol_ordering = false
 
-[scenarios.raw]
-supported = true
-guarantees = []
+{scenarios_toml}
 "#
         );
         std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
@@ -3908,5 +3952,190 @@ done\n",
             .expect("cold compare succeeds");
         assert_eq!(cold_report.warmup_iterations_configured, 2);
         assert_eq!(cold_report.warmup_iterations_discarded, 0);
+    }
+
+    #[cfg(unix)]
+    fn write_stub_shipped_bin(dir: &Path, name: &str, commit_sha: &str) -> PathBuf {
+        let path = dir.join(name);
+        let payload = serde_json::json!({
+            "allocator": "mimalloc",
+            "profile": "release",
+            "pgo_corpus_sha256": null,
+            "symbol_ordering": false,
+            "target_triple": "x86_64-unknown-linux-musl",
+            "commit_sha": commit_sha,
+            "tree_dirty": false,
+        });
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"{BUILD_INFO_JSON_FLAG}\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            serde_json::to_string(&payload).expect("serialize build info")
+        );
+        // Write via a short-lived child shell so the multi-threaded test runner
+        // never holds a writable fd to the executable inode across parallel forks (ETXTBSY).
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 0755 \"$1\"",
+                "--",
+                &path.to_string_lossy(),
+                &script,
+            ])
+            .status()
+            .expect("create stub shipped bin");
+        assert!(status.success(), "create stub shipped bin exited {status}");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_shipped_binary_canonicalizes_relative_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_bin = write_stub_shipped_bin(dir.path(), "stub-foxhound-base", "deadbeef");
+        let canonical_expected = std::fs::canonicalize(&stub_bin).expect("canonical stub");
+
+        // Construct a genuine relative path from current_dir to stub_bin without mutating process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative_bin = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative_bin.push("..");
+            }
+        }
+        for component in canonical_expected.components() {
+            if let std::path::Component::Normal(part) = component {
+                relative_bin.push(part);
+            }
+        }
+        assert!(
+            !relative_bin.is_absolute(),
+            "test input must be a relative path: {}",
+            relative_bin.display()
+        );
+
+        let verified = verify_shipped_binary(&relative_bin, CompileAxis::Base, "deadbeef", false)
+            .expect("relative shipped binary verifies");
+        assert!(
+            verified.path.is_absolute(),
+            "verified shipped binary path must be canonicalized to an absolute path, got {}",
+            verified.path.display()
+        );
+        assert_eq!(verified.path, canonical_expected);
+    }
+
+    #[cfg(unix)]
+    fn write_core_foxhound_collie_registry(registry: &Path) {
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        // Mirror core roster eligibility: foxhound supports raw + extraction (not browser);
+        // collie supports browser + extraction (not raw).
+        write_mock_competitor_with_scenarios(
+            registry,
+            "foxhound",
+            &["cold"],
+            std::slice::from_ref(&exe),
+            "[scenarios.raw]\nsupported = true\nguarantees = []\n\n\
+             [scenarios.browser]\nsupported = false\nnot_supported_reason = \"browser-only competitor scenario\"\nguarantees = []\n\n\
+             [scenarios.extraction]\nsupported = true\nguarantees = []",
+        );
+        write_mock_competitor_with_scenarios(
+            registry,
+            "collie",
+            &["cold"],
+            &[exe],
+            "[scenarios.raw]\nsupported = false\nnot_supported_reason = \"crawl-only scenario\"\nguarantees = []\n\n\
+             [scenarios.browser]\nsupported = true\nguarantees = []\n\n\
+             [scenarios.extraction]\nsupported = true\nguarantees = []",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_fails_closed_when_shipped_bin_targets_both_foxhound_and_collie() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_foxhound_collie_registry(&registry);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        // Non-existent path proves the multi-product guard fails fast BEFORE probing `--base-bin`/`--peak-bin`.
+        let missing_bin = dir.path().join("does-not-exist");
+
+        for (label, scenarios, base_bin, peak_bin) in [
+            (
+                "extraction with --base-bin",
+                vec!["extraction".to_owned()],
+                Some(missing_bin.clone()),
+                None,
+            ),
+            (
+                "extraction with --peak-bin",
+                vec!["extraction".to_owned()],
+                None,
+                Some(missing_bin.clone()),
+            ),
+            (
+                "raw+browser with --base-bin",
+                vec!["raw".to_owned(), "browser".to_owned()],
+                Some(missing_bin),
+                None,
+            ),
+        ] {
+            let mut req =
+                test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+            req.tier = CampaignTier::Core;
+            req.competitors = Vec::new();
+            req.scenarios = scenarios;
+            req.allow_dev_slot = true;
+            req.allow_invalidated_artifact = false;
+            req.registry_dir = Some(registry.clone());
+            req.lock_path = Some(dir.path().join("compare-multi-product.lock"));
+            req.base_bin = base_bin;
+            req.peak_bin = peak_bin;
+
+            let err = run_competitive_campaign_with_backend(&req, &backend)
+                .expect_err(&format!("{label} must fail closed before probing"));
+            assert!(
+                matches!(err, MicroError::InvalidArgument(_)),
+                "expected MicroError::InvalidArgument for {label}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("foxhound") && msg.contains("collie"),
+                "error for {label} must explain multi-product ambiguity: {msg}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_allows_tier_core_single_product_scenario_with_shipped_bin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_foxhound_collie_registry(&registry);
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        // `--tier core --scenario raw --base-bin <foxhound>` selects both manifests in `selected`,
+        // but ONLY `foxhound` is eligible on `raw`, so it must pass the guard and verify the binary.
+        let stub_bin = write_stub_shipped_bin(dir.path(), "stub-foxhound-only", "deadbeef");
+        let mut raw_only_req =
+            test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+        raw_only_req.tier = CampaignTier::Core;
+        raw_only_req.competitors = Vec::new();
+        raw_only_req.scenarios = vec!["raw".to_owned()];
+        raw_only_req.allow_dev_slot = true;
+        raw_only_req.allow_invalidated_artifact = false;
+        raw_only_req.quiet_cores = Vec::new();
+        raw_only_req.registry_dir = Some(registry);
+        raw_only_req.lock_path = Some(dir.path().join("compare-raw-only.lock"));
+        raw_only_req.base_bin = Some(stub_bin);
+
+        let err = run_competitive_campaign_with_backend(&raw_only_req, &backend).expect_err(
+            "dev-isolated without quiet_cores fails at host session after passing binary guard",
+        );
+        assert!(
+            matches!(err, MicroError::Host(_)),
+            "--tier core --scenario raw --base-bin must clear multi-product guard and binary verification (expected Host error at open_host_session, got {err:?})"
+        );
     }
 }

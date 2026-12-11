@@ -15,12 +15,12 @@
 
 mod collie_actions;
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -34,12 +34,14 @@ use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
+use goodfetch_protocol::settings::{BROWSERS_PATH_VARIABLE, DEPLOYMENT_PREFIX, HOME_VARIABLE};
 use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -852,6 +854,64 @@ pub(super) fn spec_shipped_bin(
     Ok(Some(path))
 }
 
+const MAX_ATTACHED_STDERR_BYTES: usize = 4 * 1024;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn is_goodfetch_env_key(key: &OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    let prefix = DEPLOYMENT_PREFIX.as_bytes();
+    let Some(head) = bytes.get(..prefix.len()) else {
+        return false;
+    };
+    if cfg!(windows) {
+        head.eq_ignore_ascii_case(prefix)
+    } else {
+        head == prefix
+    }
+}
+
+async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut tail = VecDeque::with_capacity(max_bytes);
+    let mut buf = [0u8; 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= max_bytes {
+                    tail.clear();
+                    tail.extend(&buf[n - max_bytes..n]);
+                } else {
+                    let overflow = (tail.len() + n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend(&buf[..n]);
+                }
+            }
+        }
+    }
+    Vec::from(tail)
+}
+
+fn append_attached_stderr(err: MicroError, label: &str, stderr_tail: &str) -> MicroError {
+    if stderr_tail.is_empty() {
+        return err;
+    }
+    match err {
+        MicroError::WorkerFailed { brick, detail } => MicroError::WorkerFailed {
+            brick,
+            detail: format!("{detail}; attached-engine stderr: {stderr_tail}"),
+        },
+        other => MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("{other}; attached-engine stderr: {stderr_tail}"),
+        },
+    }
+}
+
 pub(super) fn run_attached_engine<T, F, Fut>(
     bin: &Path,
     home_dir: &Path,
@@ -867,10 +927,19 @@ where
     runtime.block_on(async {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("attached-engine")
-            .env("GOODFETCH_HOME", home_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
+        // Mirror `xtask/src/rss/scenario.rs::as_shipped`: strip every inherited
+        // `GOODFETCH_*` variable so the attached engine never aborts with
+        // `setting_unknown` on harness/benchmark variables before applying the
+        // explicit runtime environment.
+        for (key, _) in std::env::vars_os() {
+            if is_goodfetch_env_key(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env(HOME_VARIABLE, home_dir);
         match browsers_path {
             Some(root) => {
                 cmd.env(BROWSERS_PATH_VARIABLE, root);
@@ -894,12 +963,38 @@ where
                 brick: label.to_owned(),
                 detail: format!("attached `{}` stdout unavailable", bin.display()),
             })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("attached `{}` stderr unavailable", bin.display()),
+            })?;
+        let mut stderr_tasks = JoinSet::new();
+        stderr_tasks.spawn(read_bounded_tail(stderr, MAX_ATTACHED_STDERR_BYTES));
         let outcome = drive(stdout, stdin).await;
         if outcome.is_err() {
             let _ = child.kill().await;
         }
         let _ = child.wait().await;
-        outcome
+        match outcome {
+            Ok(value) => {
+                stderr_tasks.shutdown().await;
+                Ok(value)
+            }
+            Err(err) => {
+                let stderr_bytes = if let Ok(Some(Ok(bytes))) =
+                    tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_tasks.join_next()).await
+                {
+                    bytes
+                } else {
+                    stderr_tasks.shutdown().await;
+                    Vec::new()
+                };
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                Err(append_attached_stderr(err, label, stderr_text.trim()))
+            }
+        }
     })
 }
 
@@ -1967,5 +2062,213 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        // Write via a short-lived child shell so the multi-threaded test runner
+        // never holds a writable fd to the executable inode across parallel forks (ETXTBSY).
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 0755 \"$1\"",
+                "--",
+                &path.to_string_lossy(),
+                body,
+            ])
+            .status()
+            .expect("create executable test script");
+        assert!(status.success(), "create test script exited {status}");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_attached_engine_strips_inherited_goodfetch_env() {
+        const CHILD_MARKER: &str = "GOODFETCH_TEST_ATTACHED_ENV_CHILD";
+        const TEST_NAME: &str =
+            "first_party::tests::run_attached_engine_strips_inherited_goodfetch_env";
+
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_MARKER, "1")
+                .env("GOODFETCH_BENCH_ALLOCATOR", "system")
+                .env("GOODFETCH_PGO", "off")
+                .env("GOODFETCH_EXPECTED_CHROME_VERSION", "146.0.7680.153")
+                .env("GOODFETCH_SLOT_ENV", "1")
+                .env("GOODFETCH_BROWSERS_PATH", "/stale/inherited/browsers")
+                .output()
+                .expect("spawn isolated env child test");
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "isolated env child test failed (status={}):\nstdout:\n{stdout_text}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout_text.contains("1 passed"),
+                "isolated env child test must execute exactly 1 test (prevents silent 0-test pass on rename):\n{stdout_text}"
+            );
+            return;
+        }
+
+        // Verify the parent process really carries the inherited GOODFETCH_* variables.
+        assert_eq!(
+            std::env::var("GOODFETCH_BENCH_ALLOCATOR").as_deref(),
+            Ok("system")
+        );
+        assert_eq!(std::env::var("GOODFETCH_PGO").as_deref(), Ok("off"));
+        assert_eq!(
+            std::env::var("GOODFETCH_EXPECTED_CHROME_VERSION").as_deref(),
+            Ok("146.0.7680.153")
+        );
+        assert_eq!(std::env::var("GOODFETCH_SLOT_ENV").as_deref(), Ok("1"));
+        assert_eq!(
+            std::env::var("GOODFETCH_BROWSERS_PATH").as_deref(),
+            Ok("/stale/inherited/browsers")
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("home");
+        let browsers_dir = dir.path().join("browsers");
+        std::fs::create_dir_all(&home_dir).expect("create home");
+        std::fs::create_dir_all(&browsers_dir).expect("create browsers");
+
+        let dump_script = write_executable_script(
+            dir.path(),
+            "dump-goodfetch-env.sh",
+            "#!/bin/sh\nenv | grep '^GOODFETCH_' | sort\n",
+        );
+
+        let read_stdout_lines =
+            |stdout: tokio::process::ChildStdout, _stdin: tokio::process::ChildStdin| async move {
+                let mut lines = BufReader::new(stdout).lines();
+                let mut out = Vec::new();
+                while let Some(line) = lines.next_line().await.map_err(|source| MicroError::Io {
+                    context: "reading test script stdout".to_owned(),
+                    source,
+                })? {
+                    out.push(line);
+                }
+                Ok(out)
+            };
+
+        // Explicit browsers_path -> ONLY GOODFETCH_HOME + GOODFETCH_BROWSERS_PATH.
+        let with_browsers = run_attached_engine(
+            &dump_script,
+            &home_dir,
+            Some(&browsers_dir),
+            "test-env-with-browsers",
+            read_stdout_lines,
+        )
+        .expect("run_attached_engine with browsers_path succeeds");
+        assert_eq!(
+            with_browsers,
+            vec![
+                format!("GOODFETCH_BROWSERS_PATH={}", browsers_dir.display()),
+                format!("GOODFETCH_HOME={}", home_dir.display()),
+            ],
+            "child must receive ONLY GOODFETCH_HOME and GOODFETCH_BROWSERS_PATH"
+        );
+
+        // browsers_path = None -> ONLY GOODFETCH_HOME (inherited GOODFETCH_BROWSERS_PATH stripped too).
+        let without_browsers = run_attached_engine(
+            &dump_script,
+            &home_dir,
+            None,
+            "test-env-without-browsers",
+            read_stdout_lines,
+        )
+        .expect("run_attached_engine without browsers_path succeeds");
+        assert_eq!(
+            without_browsers,
+            vec![format!("GOODFETCH_HOME={}", home_dir.display())],
+            "child must receive ONLY GOODFETCH_HOME when browsers_path is None"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_attached_engine_surfaces_bounded_stderr_on_early_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("create home");
+
+        // Early exit with stderr -> stderr text surfaces in the error message.
+        let fail_script = write_executable_script(
+            dir.path(),
+            "fail-stderr.sh",
+            "#!/bin/sh\nprintf 'error: setting_unknown: GOODFETCH_BENCH_ALLOCATOR\\n' >&2\nexit 1\n",
+        );
+        let early_exit_err = run_attached_engine(
+            &fail_script,
+            &home_dir,
+            None,
+            "test-stderr-early-exit",
+            |stdout, _stdin| async move {
+                let mut lines = BufReader::new(stdout).lines();
+                if lines
+                    .next_line()
+                    .await
+                    .map_err(|source| MicroError::Io {
+                        context: "reading stdout".to_owned(),
+                        source,
+                    })?
+                    .is_none()
+                {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "test-stderr-early-exit".to_owned(),
+                        detail: "engine closed before hello reply".to_owned(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .expect_err("early exit must return error");
+        let early_msg = early_exit_err.to_string();
+        assert!(
+            early_msg.contains("engine closed before hello reply"),
+            "error must preserve drive failure detail: {early_msg}"
+        );
+        assert!(
+            early_msg.contains("setting_unknown: GOODFETCH_BENCH_ALLOCATOR"),
+            "error must include child stderr on early exit: {early_msg}"
+        );
+
+        // Oversized stderr is bounded to a 4 KiB tail preserving the end marker.
+        let big_stderr_script = write_executable_script(
+            dir.path(),
+            "big-stderr.sh",
+            "#!/bin/sh\nhead -c 8192 /dev/zero | tr '\\0' 'A' >&2\nprintf '\\nTAIL_MARKER_BOUNDED_4096\\n' >&2\nexit 1\n",
+        );
+        let bounded_err = run_attached_engine(
+            &big_stderr_script,
+            &home_dir,
+            None,
+            "test-stderr-bounded",
+            |stdout, _stdin| async move {
+                let mut lines = BufReader::new(stdout).lines();
+                let _ = lines.next_line().await;
+                Err::<(), MicroError>(MicroError::WorkerFailed {
+                    brick: "test-stderr-bounded".to_owned(),
+                    detail: "engine closed before hello reply".to_owned(),
+                })
+            },
+        )
+        .expect_err("big stderr early exit must return error");
+        let bounded_msg = bounded_err.to_string();
+        assert!(
+            bounded_msg.contains("TAIL_MARKER_BOUNDED_4096"),
+            "bounded stderr tail must preserve trailing error text: {bounded_msg}"
+        );
+        assert!(
+            bounded_msg.len() <= 4608,
+            "bounded stderr error must cap stderr tail near 4 KiB, got {} bytes",
+            bounded_msg.len()
+        );
     }
 }

@@ -69,6 +69,25 @@ pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 /// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
 pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
 
+/// Default Layer 3 scenarios scheduled when [`CompareRequest::scenarios`] is empty,
+/// aligned with Baseline 0 requirements (`foxhound -> raw`, `collie -> browser`,
+/// plus `"polite"` and `"extraction"`).
+pub const DEFAULT_COMPARE_SCENARIOS: [&str; 4] = ["raw", "polite", "extraction", "browser"];
+
+/// Resolves the effective Layer 3 scenario list for a comparison run, falling back
+/// to [`DEFAULT_COMPARE_SCENARIOS`] whenever `requested` is empty.
+#[must_use]
+pub fn resolve_compare_scenarios(requested: &[String]) -> Vec<String> {
+    if requested.is_empty() {
+        DEFAULT_COMPARE_SCENARIOS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        requested.to_vec()
+    }
+}
+
 /// Early-exit CLI flag invoked on shipped Collie/Foxhound executables to read
 /// compile-time [`ShippedBinaryBuildInfo`] JSON (spec #4660, tickets #4716 and #4717).
 pub const BUILD_INFO_JSON_FLAG: &str = "--build-info-json";
@@ -549,7 +568,7 @@ pub struct CompareRequest {
     pub tier: CampaignTier,
     /// Optional explicit competitor subset.
     pub competitors: Vec<String>,
-    /// Scenarios to run (default: `["raw", "polite", "extraction"]`).
+    /// Scenarios to run (default: [`DEFAULT_COMPARE_SCENARIOS`]).
     pub scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (default: `5`).
     pub blocks: u32,
@@ -845,15 +864,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     }
     let mut any_invalidation = !session_invalidation.is_valid();
 
-    let scenarios = if req.scenarios.is_empty() {
-        vec![
-            "raw".to_owned(),
-            "polite".to_owned(),
-            "extraction".to_owned(),
-        ]
-    } else {
-        req.scenarios.clone()
-    };
+    let scenarios = resolve_compare_scenarios(&req.scenarios);
 
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
@@ -1417,7 +1428,9 @@ pub(crate) fn build_trial_record(
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
     let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
-    let (verified, false_success, same_work_ok, oracle_ok, collie_same_work_err) =
+    let extraction_verdict = (scenario == "extraction")
+        .then(|| evaluate_extraction_oracle(exec, extraction_answers, spec.expected_pages));
+    let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
             arm_name,
             scenario,
@@ -1426,27 +1439,24 @@ pub(crate) fn build_trial_record(
             adapter_reported,
             observed_200,
             collie_actions.as_ref(),
+            extraction_verdict.as_ref(),
         );
     let timed_out = matches!(exec.termination, RunTermination::TimedOut);
-    let failed_reason = exec
-        .diagnostic
-        .clone()
-        .or(collie_same_work_err)
-        .or_else(|| {
-            exec.output.as_ref().and_then(|o| {
-                if o.ok {
-                    None
-                } else {
-                    Some(
-                        o.error
-                            .clone()
-                            .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
-                    )
-                }
-            })
-        });
+    let failed_reason = exec.diagnostic.clone().or(verification_err).or_else(|| {
+        exec.output.as_ref().and_then(|o| {
+            if o.ok {
+                None
+            } else {
+                Some(
+                    o.error
+                        .clone()
+                        .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
+                )
+            }
+        })
+    });
     let (extraction_f1, extraction_rouge_lsum) =
-        compute_extraction_scores(scenario, exec, extraction_answers);
+        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
     let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
     let invalidation = invalidation.clone();
 
@@ -1537,6 +1547,10 @@ fn compute_workload_digest(
     hex
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trial verification combines HTTP oracle counts with Collie and extraction verdicts"
+)]
 fn evaluate_trial_verification(
     arm_name: &str,
     scenario: &str,
@@ -1545,7 +1559,33 @@ fn evaluate_trial_verification(
     adapter_reported: u64,
     observed_200: u64,
     collie_actions: Option<&collie::CollieActionSummary>,
+    extraction_verdict: Option<&ExtractionOracleVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
+    if let Some(verdict) = extraction_verdict {
+        let verified = if adapter_ok {
+            observed_200
+                .min(adapter_reported)
+                .min(verdict.verified_pages)
+        } else {
+            0
+        };
+        let false_success = if adapter_ok {
+            adapter_reported.saturating_sub(verified)
+        } else {
+            0
+        };
+        let same_work_ok = adapter_ok && verified >= spec.expected_pages;
+        let oracle_ok = adapter_ok
+            && observed_200 >= spec.expected_pages
+            && verdict.verified_pages >= spec.expected_pages
+            && false_success == 0;
+        let err = if adapter_ok {
+            verdict.failure_reason.clone()
+        } else {
+            None
+        };
+        return (verified, false_success, same_work_ok, oracle_ok, err);
+    }
     if scenario != collie::COLLIE_SCENARIO_NAME {
         let verified = if adapter_ok {
             observed_200.min(adapter_reported)
@@ -1630,46 +1670,121 @@ fn expected_guard_mode_for_spec(
     }
 }
 
-fn compute_extraction_scores(
-    scenario: &str,
+struct ExtractionOracleVerdict {
+    verified_pages: u64,
+    mean_f1: Option<f64>,
+    mean_rouge_lsum: Option<f64>,
+    failure_reason: Option<String>,
+}
+
+fn evaluate_extraction_oracle(
     exec: &AdapterTrialExecution,
     answers: Option<&goodfetch_test_support::ArticleAnswers>,
-) -> (Option<f64>, Option<f64>) {
-    if scenario != "extraction" {
-        return (None, None);
-    }
-    let (Some(output), Some(answers)) = (&exec.output, answers) else {
-        return (None, None);
+    expected_pages: u64,
+) -> ExtractionOracleVerdict {
+    let Some(answers) = answers.filter(|a| !a.pages.is_empty()) else {
+        return ExtractionOracleVerdict {
+            verified_pages: 0,
+            mean_f1: None,
+            mean_rouge_lsum: None,
+            failure_reason: Some(
+                "extraction oracle missing Proving ground `/article-answers` reference".to_owned(),
+            ),
+        };
     };
-    if answers.pages.is_empty() {
-        return (None, None);
-    }
+    let Some(output) = &exec.output else {
+        return ExtractionOracleVerdict {
+            verified_pages: 0,
+            mean_f1: None,
+            mean_rouge_lsum: None,
+            failure_reason: None,
+        };
+    };
+
     let mut f1_sum = 0.0_f64;
     let mut rouge_sum = 0.0_f64;
-    let mut scored = 0_u64;
+    let mut matched_items = 0_u64;
+    let mut verified_pages = 0_u64;
+    let mut page_failures = Vec::new();
+
     for answer in &answers.pages {
-        if let Some(item) = output
+        let mut best_score: Option<crate::extraction::PageQualityScore> = None;
+        for item in output
             .items
             .iter()
-            .find(|item| item.url.ends_with(&answer.path))
+            .filter(|item| item.url.ends_with(&answer.path))
         {
-            let pred = item.main_text.as_deref().unwrap_or("");
-            let gold = [goodfetch_test_support::CorpusBlock {
-                kind: goodfetch_test_support::CorpusBlockKind::Paragraph,
-                text: answer.title.clone(),
-            }];
-            let page_score = crate::extraction::score_page(pred, &gold);
-            f1_sum += page_score.f1;
-            rouge_sum += page_score.rouge_lsum;
-            scored += 1;
+            let candidate_text = item.main_text.as_deref().unwrap_or("");
+            let score = crate::extraction::score_article_page(candidate_text, answer);
+            let replace = match best_score {
+                None => true,
+                Some(best) => {
+                    let cur_ok = score.meets_article_oracle();
+                    let best_ok = best.meets_article_oracle();
+                    (cur_ok && !best_ok)
+                        || (cur_ok == best_ok
+                            && (score.f1 > best.f1
+                                || ((score.f1 - best.f1).abs() < 1e-12
+                                    && score.rouge_lsum > best.rouge_lsum)))
+                }
+            };
+            if replace {
+                best_score = Some(score);
+            }
+        }
+        match best_score {
+            Some(score) => {
+                matched_items += 1;
+                f1_sum += score.f1;
+                rouge_sum += score.rouge_lsum;
+                if score.meets_article_oracle() {
+                    verified_pages += 1;
+                } else if page_failures.len() < 3 {
+                    page_failures.push(format!(
+                        "{}: recall={:.2} f1={:.2} (min {:.2}/{:.2})",
+                        answer.path,
+                        score.recall,
+                        score.f1,
+                        crate::extraction::MIN_ARTICLE_EXTRACTION_RECALL,
+                        crate::extraction::MIN_ARTICLE_EXTRACTION_F1
+                    ));
+                }
+            }
+            None => {
+                if page_failures.len() < 3 {
+                    page_failures.push(format!("{}: missing item", answer.path));
+                }
+            }
         }
     }
-    if scored == 0 {
-        return (None, None);
+
+    let (mean_f1, mean_rouge_lsum) = if matched_items == 0 && !output.ok {
+        (None, None)
+    } else {
+        #[expect(clippy::cast_precision_loss, reason = "answer page count fits in f64")]
+        let denom = answers.pages.len() as f64;
+        (Some(f1_sum / denom), Some(rouge_sum / denom))
+    };
+
+    let failure_reason = if verified_pages < expected_pages {
+        let detail = if page_failures.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", page_failures.join("; "))
+        };
+        Some(format!(
+            "extraction oracle verified only {verified_pages}/{expected_pages} article page(s) against full reference body{detail}"
+        ))
+    } else {
+        None
+    };
+
+    ExtractionOracleVerdict {
+        verified_pages,
+        mean_f1,
+        mean_rouge_lsum,
+        failure_reason,
     }
-    #[expect(clippy::cast_precision_loss, reason = "scored page count fits in f64")]
-    let denom = scored as f64;
-    (Some(f1_sum / denom), Some(rouge_sum / denom))
 }
 
 /// Extracts Foxhound and Spider throughput and peak memory bars for `xtask::targets`,
@@ -3080,5 +3195,329 @@ done\n",
         let decoded: CompetitiveReport =
             serde_json::from_value(encoded).expect("round-trip CompetitiveReport");
         assert_eq!(decoded.targets_summary.cell, cell);
+    }
+
+    fn sample_extraction_answers_and_obs()
+    -> (goodfetch_test_support::ArticleAnswers, serde_json::Value) {
+        let answers = goodfetch_test_support::ArticleAnswers {
+            pages: vec![
+                goodfetch_test_support::ArticleAnswer {
+                    path: "/sites/2/1".to_owned(),
+                    title: "Oak Bench & Co.".to_owned(),
+                    paragraphs: vec![
+                        "Oak Bench is piece number 1 of the catalogue. Brass hinges hold the lid square across every season. Cedar rails resist damp along the boathouse wall. Each plank is planed flat before oiling.".to_owned(),
+                        "Harbour crews stack spare oars beside the dry loft. Fresh hemp line dries faster on slatted racks. Painted markers show the draft at every slipway. Morning fog clears quickly once the wind turns.".to_owned(),
+                        "Toolboxes remain latched while the launch crosses the chop. Iron cleats bolt cleanly through oak gunwales. Spare lanterns hang dry beneath the forward thwart. Canvas covers shed rain before it pools.".to_owned(),
+                    ],
+                    id: "S-0000001".to_owned(),
+                    name: "Oak Bench".to_owned(),
+                    children: Vec::new(),
+                },
+                goodfetch_test_support::ArticleAnswer {
+                    path: "/sites/2/2".to_owned(),
+                    title: "Pine Crate".to_owned(),
+                    paragraphs: vec![
+                        "Pine Crate is piece number 2 of the catalogue. Galvanized corners brace the sides against heavy cargo. Rope handles knot cleanly through beveled slots. Stenciled numbers remain legible in salt spray.".to_owned(),
+                        "Dockside carts roll smoothly over dressed granite flags. Iron rings secure the mooring lines at low water. Weather vanes swing east ahead of clear afternoons. Tallow coats the sheaves before autumn gales.".to_owned(),
+                        "Tide tables stay pinned inside the harbour master office. Copper nails resist corrosion in damp timber joints. Wooden wedges lock the hatch boards tight overnight. Clean ballast stones sit level along the bilge.".to_owned(),
+                    ],
+                    id: "S-0000002".to_owned(),
+                    name: "Pine Crate".to_owned(),
+                    children: Vec::new(),
+                },
+            ],
+            home: goodfetch_test_support::ArticleLink {
+                path: "/sites/2/1".to_owned(),
+                name: "Home".to_owned(),
+            },
+            boilerplate: vec!["Tidewater Supply masthead".to_owned()],
+            ad: "Sponsored offer from Harbourline Freight".to_owned(),
+        };
+        let make_obs_req = |seq: u64, host: &str, target: &str, status: u16| {
+            serde_json::json!({
+                "sequence": seq,
+                "connection": 0,
+                "task": null,
+                "host": host,
+                "protocol": "http/1.1",
+                "kind": "request",
+                "method": "GET",
+                "target": target,
+                "pseudo_header_order": null,
+                "headers": [],
+                "cookies": [],
+                "message_signature": null,
+                "tls": null,
+                "http2": null,
+                "status": status,
+                "timing": {
+                    "arrived_microseconds": seq * 100,
+                    "answered_microseconds": seq * 100 + 10
+                },
+                "bytes": {},
+                "body": {}
+            })
+        };
+        let obs = serde_json::json!({
+            "requests": [
+                make_obs_req(0, "article.localhost", "/sites/2/1", 200),
+                make_obs_req(1, "article.localhost", "/sites/2/2", 200)
+            ]
+        });
+        (answers, obs)
+    }
+
+    fn make_extraction_exec(items: Vec<crate::adapter::AdapterItem>) -> AdapterTrialExecution {
+        AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.25,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 2,
+                items,
+                browser_launched: false,
+                elapsed_ms: 250.0,
+                collie_actions: None,
+            }),
+            diagnostic: None,
+        }
+    }
+
+    fn build_extraction_test_record(
+        items: Vec<crate::adapter::AdapterItem>,
+        answers: Option<&goodfetch_test_support::ArticleAnswers>,
+        obs: &serde_json::Value,
+        attempt_id: &str,
+    ) -> Layer3TrialRecord {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let req = test_compare_request(ws, "foxhound", "extraction", 2, 4725);
+        let host = test_host_identity();
+        let spec = AdapterTrialSpec {
+            scenario: "extraction".to_owned(),
+            seed_url: "http://article.localhost:8080/sites/2/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 2,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: true,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "extraction",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            attempt_id,
+            &spec,
+            &make_extraction_exec(items),
+            Some(obs),
+            answers,
+            &InvalidationState::Valid,
+        )
+    }
+
+    #[test]
+    fn build_trial_record_extraction_oracle_rejects_title_only_and_accepts_full_body() {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+
+        let title_only_items: Vec<crate::adapter::AdapterItem> = answers
+            .pages
+            .iter()
+            .map(|ans| crate::adapter::AdapterItem {
+                url: format!("http://article.localhost:8080{}", ans.path),
+                status: 200,
+                title: Some(ans.title.clone()),
+                main_text: Some(ans.title.clone()),
+                bytes: ans.title.len() as u64,
+            })
+            .collect();
+        let title_rec =
+            build_extraction_test_record(title_only_items, Some(&answers), &obs, "att-title-only");
+        assert!(!title_rec.oracle_ok);
+        assert!(!title_rec.same_work_ok);
+        assert_eq!(title_rec.verified_results, 0);
+        assert_eq!(title_rec.false_success_count, 2);
+        assert!(title_rec.is_failed_or_disqualified());
+        assert!(
+            title_rec
+                .extraction_f1
+                .is_some_and(|f1| f1 < crate::extraction::MIN_ARTICLE_EXTRACTION_F1)
+        );
+        assert!(
+            title_rec
+                .extraction_rouge_lsum
+                .is_some_and(|r| r < crate::extraction::MIN_ARTICLE_EXTRACTION_F1)
+        );
+        assert!(
+            title_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("extraction oracle") && r.contains("0/2"))
+        );
+
+        let full_body_items: Vec<crate::adapter::AdapterItem> = answers
+            .pages
+            .iter()
+            .map(|ans| {
+                let body = ans.paragraphs.join("\n\n");
+                let bytes = body.len() as u64;
+                crate::adapter::AdapterItem {
+                    url: format!("http://article.localhost:8080{}", ans.path),
+                    status: 200,
+                    title: Some(ans.title.clone()),
+                    main_text: Some(body),
+                    bytes,
+                }
+            })
+            .collect();
+        let full_rec = build_extraction_test_record(
+            full_body_items.clone(),
+            Some(&answers),
+            &obs,
+            "att-full-body",
+        );
+        assert!(full_rec.oracle_ok);
+        assert!(full_rec.same_work_ok);
+        assert_eq!(full_rec.verified_results, 2);
+        assert_eq!(full_rec.false_success_count, 0);
+        assert!(!full_rec.is_failed_or_disqualified());
+        assert_eq!(full_rec.failed_reason, None);
+        assert!(
+            full_rec
+                .extraction_f1
+                .is_some_and(|f1| (f1 - 1.0).abs() < 1e-9)
+        );
+        assert!(
+            full_rec
+                .extraction_rouge_lsum
+                .is_some_and(|r| (r - 1.0).abs() < 1e-9)
+        );
+
+        let missing_answers =
+            build_extraction_test_record(full_body_items, None, &obs, "att-missing-answers");
+        assert!(!missing_answers.oracle_ok);
+        assert!(!missing_answers.same_work_ok);
+        assert_eq!(missing_answers.verified_results, 0);
+        assert!(
+            missing_answers
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("/article-answers"))
+        );
+    }
+
+    #[test]
+    fn compare_empty_scenarios_defaults_include_baseline_0_browser_scenario() {
+        assert_eq!(
+            DEFAULT_COMPARE_SCENARIOS,
+            ["raw", "polite", "extraction", "browser"]
+        );
+        assert_eq!(
+            resolve_compare_scenarios(&[]),
+            vec!["raw", "polite", "extraction", "browser"]
+        );
+        assert_eq!(
+            resolve_compare_scenarios(&["raw".to_owned()]),
+            vec!["raw".to_owned()]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        let comp_dir = registry.join("mock-browser-and-raw");
+        std::fs::create_dir_all(&comp_dir).expect("mkdir mock competitor");
+        let manifest = format!(
+            r#"name = "mock-browser-and-raw"
+display_name = "Mock Browser and Raw"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = []
+
+[scenarios.browser]
+supported = true
+guarantees = []
+"#,
+            serde_json::to_string(&exe).expect("quote exe")
+        );
+        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+
+        let ndjson_path = dir.path().join("default-scenarios.ndjson");
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(
+            default_workspace_root(),
+            "mock-browser-and-raw",
+            "raw",
+            1,
+            4725,
+        );
+        req.scenarios = Vec::new();
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-default-scenarios.lock"));
+        req.ndjson_out = Some(ndjson_path.clone());
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("compare succeeds");
+        let families: std::collections::BTreeSet<&str> =
+            report.views.iter().map(|v| v.family.as_str()).collect();
+        assert!(
+            families.contains("raw") && families.contains("browser"),
+            "empty scenarios default must schedule both `raw` and `browser`, got {families:?}"
+        );
     }
 }

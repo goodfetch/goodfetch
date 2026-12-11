@@ -480,7 +480,7 @@ struct CompareArgs {
     /// Optional explicit competitor slugs (repeatable).
     #[arg(long = "competitor")]
     competitors: Vec<String>,
-    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction).
+    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction, browser).
     #[arg(long = "scenario")]
     scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).

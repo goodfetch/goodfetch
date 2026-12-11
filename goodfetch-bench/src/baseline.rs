@@ -65,8 +65,9 @@ pub const BASELINE_0_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.baseline-0.v
 pub const EDIVISIVE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 
 /// Default Layer 3 scenarios scheduled by Baseline 0, aligned with
-/// [`baseline_0_required_families`] (including Collie's required `"browser"` scenario).
-pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = ["raw", "polite", "extraction", "browser"];
+/// [`crate::compare::DEFAULT_COMPARE_SCENARIOS`] and [`baseline_0_required_families`]
+/// (including Collie's required `"browser"` scenario).
+pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = crate::compare::DEFAULT_COMPARE_SCENARIOS;
 
 /// Default Layer 1 smoke reproduction command embedded in Baseline 0 reports,
 /// targeting a registered non-opt-in brick (`parse-extract/dom-query-tree`).

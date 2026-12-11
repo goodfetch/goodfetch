@@ -979,7 +979,7 @@ where
         let _ = child.wait().await;
         match outcome {
             Ok(value) => {
-                stderr_tasks.abort_all();
+                stderr_tasks.shutdown().await;
                 Ok(value)
             }
             Err(err) => {
@@ -988,7 +988,7 @@ where
                 {
                     bytes
                 } else {
-                    stderr_tasks.abort_all();
+                    stderr_tasks.shutdown().await;
                     Vec::new()
                 };
                 let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -2066,13 +2066,20 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write script");
-        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod +x");
+        // Write via a short-lived child shell so the multi-threaded test runner
+        // never holds a writable fd to the executable inode across parallel forks (ETXTBSY).
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 0755 \"$1\"",
+                "--",
+                &path.to_string_lossy(),
+                body,
+            ])
+            .status()
+            .expect("create executable test script");
+        assert!(status.success(), "create test script exited {status}");
         path
     }
 
@@ -2095,12 +2102,16 @@ mod tests {
                 .env("GOODFETCH_BROWSERS_PATH", "/stale/inherited/browsers")
                 .output()
                 .expect("spawn isolated env child test");
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),
-                "isolated env child test failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+                "isolated env child test failed (status={}):\nstdout:\n{stdout_text}\nstderr:\n{}",
                 output.status,
-                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout_text.contains("1 passed"),
+                "isolated env child test must execute exactly 1 test (prevents silent 0-test pass on rename):\n{stdout_text}"
             );
             return;
         }

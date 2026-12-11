@@ -41,15 +41,17 @@ use crate::competitor::{
     default_registry_dir, default_workspace_root, discover_competitors,
 };
 use crate::gate::{
-    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, evaluate_mid_block_breach,
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
+    evaluate_mid_block_breach,
 };
 use crate::identity::HostIdentity;
+use crate::network::resolve_and_validate_wan_shaping;
 use crate::pgo::disclose_profile_pgo;
-use crate::proving_ground::ProvingGroundHandle;
+use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
 use crate::session::{
-    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
-    write_pretty_json,
+    HostSessionParams, discover_host_topology, format_utc_now, native_backend, open_host_session,
+    resolve_git_head_sha, write_pretty_json,
 };
 use crate::stats::{PairedStatsConfig, StandingComparison, compare_campaign_arms};
 use crate::trial_schema::{
@@ -57,10 +59,10 @@ use crate::trial_schema::{
     RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use crate::types::{
-    ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
+    CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::validate::{build_smoke_spec, matches_scenario_host};
+use crate::validate::{build_smoke_spec, matches_scenario_host, matches_scenario_host_name};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
 /// Schema version stamped on every Layer 3 unified competitive report.
@@ -69,9 +71,18 @@ pub const COMPETITIVE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.repo
 /// Default Layer 3 Proving ground seed (strictly disjoint from Layer 1 and held-out PGO).
 pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 
+/// Default number of pre-Block-0 warmup iterations executed and discarded per
+/// warm arm before Block 0 to eliminate cold-start leakage (#4693).
+pub const DEFAULT_COMPARE_WARMUP_ITERATIONS: u32 = 1;
+
 /// Default path of the unified `goodfetch-bench compare` JSON report, aligned
 /// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
 pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
+/// Page-count threshold at which timed `compare` campaigns enable lock-free
+/// Proving ground `--benchmark-observations` mode (#4690). Validation
+/// (`validate.rs`) never enables this flag.
+pub const HIGH_RPS_BENCHMARK_OBSERVATIONS_PAGE_THRESHOLD: u64 = 1_000;
 
 /// Default Layer 3 scenarios scheduled when [`CompareRequest::scenarios`] is empty,
 /// aligned with Baseline 0 requirements (`foxhound -> raw`, `collie -> browser`,
@@ -576,6 +587,9 @@ pub struct CompareRequest {
     pub scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (default: `5`).
     pub blocks: u32,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per warm
+    /// arm before Block 0 (`0` disables warmup; ignored on `cold` lifecycle; `#4693`).
+    pub warmup_iterations: u32,
     /// Pages per crawl scenario trial.
     pub pages: u64,
     /// Worker concurrency per trial.
@@ -659,6 +673,10 @@ pub struct CompetitiveReport {
     pub collie_scenario: Option<collie::CollieScenarioReport>,
     /// Count of raw trial records (including archived `--redo` history).
     pub total_trial_records: usize,
+    /// Configured pre-Block-0 warmup iterations per warm arm (#4693).
+    pub warmup_iterations_configured: u32,
+    /// Total pre-Block-0 warmup iterations executed and discarded before Block 0 (#4693).
+    pub warmup_iterations_discarded: u64,
 }
 
 impl CompetitiveReport {
@@ -812,10 +830,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
-    let network_shaper = req
-        .network_profile
-        .resolve_shaper_mode(req.netem)
-        .map_err(MicroError::InvalidArgument)?;
+    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
+        execution_class,
+        req.network_profile,
+        req.netem,
+        &backend.capabilities(),
+    )?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -838,6 +858,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let session_tool_cores: Vec<u32> = session_core_assignment
         .as_ref()
         .map_or_else(Vec::new, |c| c.tool_cores.clone());
+    let host_topology = discover_host_topology();
     let caps = backend.capabilities();
     let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let block_gate_req = GateRequest {
@@ -854,21 +875,41 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         block_thresholds.max_wait_seconds = 0;
     }
 
-    let pg = ProvingGroundHandle::start_with_network(
+    let pg_options = ProvingGroundLaunchOptions {
+        network_profile: req.network_profile,
+        shaper_mode: network_shaper,
+        workers: session_core_assignment
+            .as_ref()
+            .and_then(CoreAssignment::proving_ground_workers),
+        benchmark_observations: req.pages >= HIGH_RPS_BENCHMARK_OBSERVATIONS_PAGE_THRESHOLD,
+        pinned_cores: session_core_assignment
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.proving_ground_cores.clone()),
+    };
+    let pg = ProvingGroundHandle::start_for_execution_class_with_options(
         req.seed,
         req.proving_ground_bin.as_deref(),
-        req.network_profile,
-        network_shaper,
+        execution_class,
+        &pg_options,
+        None,
+        &net_caps,
     )?;
-    let network_invalidation = evaluate_network_shaper_invalidation(
-        req.network_profile,
-        network_shaper,
-        pg.serve_line().map(|line| &line.network),
-    );
+    let uses_veth_ifb = pg.network_link().is_some_and(|link| {
+        link.topology.is_some() && link.shaper_mode == NetworkShaperMode::KernelTcNetem
+    });
+    let network_invalidation = if uses_veth_ifb {
+        None
+    } else {
+        evaluate_network_shaper_invalidation(
+            req.network_profile,
+            network_shaper,
+            pg.serve_line().map(|line| &line.network),
+        )
+    };
     if let Some(reason) = &network_invalidation {
         if !req.allow_invalidated_artifact {
-            return Err(MicroError::Host(HostError::ExecutionFailed {
-                detail: format!("invalidated_network: {reason}"),
+            return Err(MicroError::Host(HostError::InvalidatedNetwork {
+                reasons: vec![reason.clone()],
             }));
         }
         host_identity
@@ -877,6 +918,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             .insert("network_shaper_invalidation".to_owned(), reason.clone());
     }
     let mut new_records = Vec::new();
+    let mut warmup_iterations_discarded: u64 = 0;
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
@@ -980,11 +1022,58 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             }
 
             let cell_records_start = new_records.len();
+            if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
+                for warmup_idx in 0..req.warmup_iterations {
+                    for (comp, arm_name, guard_mode) in &scheduled_rows {
+                        if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
+                            continue;
+                        }
+                        let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
+                            continue;
+                        };
+                        if let Err(err) = pg.reset_observations() {
+                            close_warm_sessions(warm_sessions);
+                            return Err(err);
+                        }
+                        let (spec, effective_profile) = build_compare_trial_inputs(
+                            req,
+                            &pg,
+                            &shipped_binaries,
+                            canonical_chrome.as_ref(),
+                            scenario,
+                            compile,
+                            guarantee,
+                            comp,
+                            profile,
+                            *guard_mode,
+                            scenario_uses_chrome(comp),
+                        );
+                        let warmup_attempt_id = format!(
+                            "{arm_name}-{scenario}-{}-{}-warmup{warmup_idx}",
+                            compile.label(),
+                            guarantee.label()
+                        );
+                        let _discarded = execute_trial_symmetric(
+                            backend,
+                            comp,
+                            &effective_profile,
+                            req.lifecycle,
+                            &session_tool_cores,
+                            &mut warm_sessions,
+                            &warm_start_errors,
+                            &warmup_attempt_id,
+                            &spec,
+                        );
+                        warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(1);
+                    }
+                }
+            }
             for block in 0..req.blocks.max(1) {
                 let block_wait_started = Instant::now();
-                let block_decision = match evaluate_block_start(
+                let block_decision = match evaluate_block_start_with_topology(
                     &caps,
                     &block_gate_req,
+                    host_topology.as_ref(),
                     &block_thresholds,
                     || probe_for_class(backend, execution_class, &req.quiet_cores),
                     sleep_seconds,
@@ -1031,33 +1120,19 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         close_warm_sessions(warm_sessions);
                         return Err(err);
                     }
-                    let mut spec = build_smoke_spec(
-                        scenario,
+                    let (spec, effective_profile) = build_compare_trial_inputs(
+                        req,
                         &pg,
-                        req.pages.max(1),
+                        &shipped_binaries,
+                        canonical_chrome.as_ref(),
+                        scenario,
                         compile,
                         guarantee,
-                        req.trial_timeout,
+                        comp,
+                        profile,
+                        guard_mode,
+                        scenario_uses_chrome(comp),
                     );
-                    spec.concurrency = req.concurrency.max(1);
-                    if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
-                        && let Some(verified) = shipped_binaries.for_axis(compile)
-                    {
-                        spec.extra.insert(
-                            "shipped_bin".to_owned(),
-                            serde_json::Value::String(verified.path.display().to_string()),
-                        );
-                    }
-                    let mut effective_profile = profile.clone();
-                    if scenario_uses_chrome(comp)
-                        && let Some(chrome) = &canonical_chrome
-                    {
-                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
-                        inject_expected_chrome_version_spec(&mut spec.extra, chrome);
-                    }
-                    if let Some(mode) = guard_mode {
-                        apply_collie_scenario_spec(&mut spec, mode);
-                    }
                     let attempt_id = format!(
                         "{arm_name}-{scenario}-{}-{}-b{block}",
                         compile.label(),
@@ -1210,11 +1285,58 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         targets_summary,
         collie_scenario,
         total_trial_records: final_records.len(),
+        warmup_iterations_configured: req.warmup_iterations,
+        warmup_iterations_discarded,
     };
 
     write_pretty_json(req.json_out.as_deref(), &report, "CompetitiveReport")?;
 
     Ok(report)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "canonical compare trial spec builder shares exact inputs between pre-Block-0 warmup and measured block execution"
+)]
+fn build_compare_trial_inputs(
+    req: &CompareRequest,
+    pg: &ProvingGroundHandle,
+    shipped_binaries: &ShippedBinariesMetadata,
+    canonical_chrome: Option<&CanonicalChrome>,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    comp: &LoadedCompetitor,
+    profile: &crate::competitor::ProfileMapping,
+    guard_mode: Option<collie::CollieGuardMode>,
+    uses_chrome: bool,
+) -> (AdapterTrialSpec, crate::competitor::ProfileMapping) {
+    let mut spec = build_smoke_spec(
+        scenario,
+        pg,
+        req.pages.max(1),
+        compile,
+        guarantee,
+        req.trial_timeout,
+    );
+    spec.concurrency = req.concurrency.max(1);
+    if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
+        && let Some(verified) = shipped_binaries.for_axis(compile)
+    {
+        spec.extra.insert(
+            "shipped_bin".to_owned(),
+            serde_json::Value::String(verified.path.display().to_string()),
+        );
+    }
+    let mut effective_profile = profile.clone();
+    if uses_chrome && let Some(chrome) = canonical_chrome {
+        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
+        inject_expected_chrome_version_spec(&mut spec.extra, chrome);
+    }
+    if let Some(mode) = guard_mode {
+        apply_collie_scenario_spec(&mut spec, mode);
+    }
+    (spec, effective_profile)
 }
 
 /// Evaluates the Proving ground `ServeLine.network` calibration payload against
@@ -1438,6 +1560,43 @@ pub(crate) fn propagate_warm_close_orphans(
     }
 }
 
+fn count_observed_200_requests(scenario: &str, observations: Option<&serde_json::Value>) -> u64 {
+    let Some(obs) = observations else {
+        return 0;
+    };
+    if let Ok(received) = ReceivedRequests::read(obs) {
+        let distinct: std::collections::BTreeSet<(&str, &str)> = received
+            .of_the_case()
+            .filter(|req| {
+                req.status == Some(200) && matches_scenario_host(scenario, &req.host, &req.target)
+            })
+            .map(|req| (req.host.as_str(), req.target.as_str()))
+            .collect();
+        return distinct.len() as u64;
+    }
+    if obs.get("mode").and_then(serde_json::Value::as_str) == Some("benchmark_counters")
+        && let Some(hosts) = obs.get("hosts").and_then(serde_json::Value::as_object)
+    {
+        return hosts
+            .iter()
+            .filter(|(host, _)| matches_scenario_host_name(scenario, host))
+            .filter_map(|(_, snap)| {
+                let status_200 = snap
+                    .get("statuses")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|statuses| statuses.get("200"))
+                    .and_then(serde_json::Value::as_u64)?;
+                let count = snap
+                    .get("case_requests")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(status_200, |case_reqs| status_200.min(case_reqs));
+                Some(count)
+            })
+            .sum();
+    }
+    0
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
@@ -1459,19 +1618,7 @@ pub(crate) fn build_trial_record(
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
     invalidation: &InvalidationState,
 ) -> Layer3TrialRecord {
-    let observed_200 = observations
-        .and_then(|obs| ReceivedRequests::read(obs).ok())
-        .map_or(0, |r| {
-            let distinct: std::collections::BTreeSet<(&str, &str)> = r
-                .of_the_case()
-                .filter(|req| {
-                    req.status == Some(200)
-                        && matches_scenario_host(scenario, &req.host, &req.target)
-                })
-                .map(|req| (req.host.as_str(), req.target.as_str()))
-                .collect();
-            distinct.len() as u64
-        });
+    let observed_200 = count_observed_200_requests(scenario, observations);
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
     let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
@@ -1917,6 +2064,7 @@ mod tests {
             competitors: vec![competitor.to_owned()],
             scenarios: vec![scenario.to_owned()],
             blocks: 1,
+            warmup_iterations: 0,
             pages,
             concurrency: 1,
             lifecycle: LifecycleKind::Cold,
@@ -2574,7 +2722,17 @@ done\n",
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let mut req = test_compare_request(default_workspace_root(), "mock-warm", "raw", 1, 4447);
         req.allow_dev_slot = true;
-        req.quiet_cores = vec![0, 1];
+        // Pick two distinct physical cores so SMT sibling deduplication gives both
+        // Proving ground and tool distinct physical cores.
+        let (pg_core, tool_core) = discover_host_topology()
+            .filter(|topo| topo.physical_cores.len() >= 2)
+            .map_or((0, 1), |topo| {
+                (
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                )
+            });
+        req.quiet_cores = vec![pg_core, tool_core];
         req.allow_invalidated_artifact = false;
         req.lifecycle = LifecycleKind::Warm;
         req.registry_dir = Some(registry);
@@ -2587,15 +2745,17 @@ done\n",
             .core_assignment
             .as_ref()
             .expect("dev-isolated with quiet_cores plans disjoint core assignment");
-        assert_eq!(assigned.tool_cores, vec![1]);
+        assert_eq!(assigned.proving_ground_cores, vec![pg_core]);
+        assert_eq!(assigned.tool_cores, vec![tool_core]);
         let affinity = std::fs::read_to_string(&affinity_file).expect("read warm affinity");
         let allowed = affinity
             .split_once(':')
             .map(|(_, v)| v.trim())
             .unwrap_or_default();
         assert_eq!(
-            allowed, "1",
-            "warm adapter process must be pinned to assigned tool core 1, got `{affinity}`"
+            allowed,
+            tool_core.to_string(),
+            "warm adapter process must be pinned to assigned tool core {tool_core}, got `{affinity}`"
         );
     }
 
@@ -2979,7 +3139,17 @@ done\n",
 
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
-        req.allow_dev_slot = false;
+        // Proxy shaper runs in DevIsolated (StrictExclusive WAN requires kernel veth/IFB).
+        req.allow_dev_slot = true;
+        let (pg_core, tool_core) = discover_host_topology()
+            .filter(|topo| topo.physical_cores.len() >= 2)
+            .map_or((0, 1), |topo| {
+                (
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                )
+            });
+        req.quiet_cores = vec![pg_core, tool_core];
         req.allow_invalidated_artifact = false;
         req.network_profile = NetworkLatencyProfile::Rtt20;
         req.netem = false;
@@ -2990,9 +3160,10 @@ done\n",
 
         let err = run_competitive_campaign_with_backend(&req, &backend)
             .expect_err("out-of-tolerance network shaper must fail closed");
+        let err_text = err.to_string();
         assert!(
-            err.to_string().contains("invalidated_network"),
-            "expected invalidated_network error, got {err}"
+            err_text.contains("invalidated_network") && err_text.contains("tolerance"),
+            "expected invalidated_network tolerance error, got {err_text}"
         );
 
         let ndjson_path = dir.path().join("net-invalidated.ndjson");
@@ -3029,6 +3200,55 @@ done\n",
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn count_observed_200_requests_handles_benchmark_counters_for_all_scenarios() {
+        let obs = serde_json::json!({
+            "mode": "benchmark_counters",
+            "hosts": {
+                "realistic.localhost": {
+                    "requests": 1_005,
+                    "case_requests": 1_000,
+                    "statuses": { "200": 1_001, "404": 4 }
+                },
+                "rendered.localhost": {
+                    "requests": 1_000,
+                    "case_requests": 1_000,
+                    "statuses": { "200": 995, "500": 5 }
+                },
+                "polite-1.localhost": {
+                    "requests": 502,
+                    "case_requests": 500,
+                    "statuses": { "200": 501 }
+                },
+                "polite-2.localhost": {
+                    "requests": 500,
+                    "case_requests": 500,
+                    "statuses": { "200": 500 }
+                },
+                "page-load.test": {
+                    "requests": 10,
+                    "case_requests": 8,
+                    "statuses": { "200": 9 }
+                },
+                "click.actionability.test": {
+                    "requests": 4,
+                    "case_requests": 4,
+                    "statuses": { "200": 4 }
+                },
+                "unrelated.localhost": {
+                    "requests": 999,
+                    "case_requests": 999,
+                    "statuses": { "200": 999 }
+                }
+            }
+        });
+        assert_eq!(count_observed_200_requests("raw", Some(&obs)), 1_000);
+        assert_eq!(count_observed_200_requests("rendered", Some(&obs)), 995);
+        assert_eq!(count_observed_200_requests("polite", Some(&obs)), 1_000);
+        assert_eq!(count_observed_200_requests("browser", Some(&obs)), 8);
+        assert_eq!(count_observed_200_requests("collie", Some(&obs)), 4);
     }
 
     fn synthetic_view(
@@ -3222,6 +3442,8 @@ done\n",
             targets_summary: summary,
             collie_scenario: None,
             total_trial_records: 2,
+            warmup_iterations_configured: 0,
+            warmup_iterations_discarded: 0,
         };
         let encoded = serde_json::to_value(&report).expect("serialize CompetitiveReport");
         assert_eq!(encoded["schema_version"], COMPETITIVE_REPORT_SCHEMA_VERSION);
@@ -3566,5 +3788,125 @@ guarantees = []
             families.contains("raw") && families.contains("browser"),
             "empty scenarios default must schedule both `raw` and `browser`, got {families:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn write_warm_warmup_adapter_script(dir: &Path, log_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script = dir.join("warm-warmup-adapter.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+count=0\n\
+echo '{{\"type\":\"ready\",\"protocol\":1}}'\n\
+while IFS= read -r line; do\n\
+  case \"$line\" in\n\
+    *'\"type\":\"quit\"'*) exit 0 ;;\n\
+    *'\"type\":\"run\"'*)\n\
+      count=$((count + 1))\n\
+      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+      printf '%s\\n' \"$id\" >> \"{}\"\n\
+      if [ \"$count\" -le 2 ]; then\n\
+        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":false,\"error\":\"cold-start warmup\",\"pages_fetched\":0,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":250.0}}}}\\n' \"$id\"\n\
+      else\n\
+        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\"\n\
+      fi\n\
+      ;;\n\
+  esac\n\
+done\n",
+            log_file.display()
+        );
+        std::fs::write(&script, body).expect("write warm script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_warm_executes_and_discards_pre_block_0_warmup_iterations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let log_file = dir.path().join("warm-invocations.log");
+        let script = write_warm_warmup_adapter_script(dir.path(), &log_file);
+        write_mock_competitor(
+            &registry,
+            "mock-warm",
+            &["warm"],
+            &[script.to_string_lossy().into_owned()],
+        );
+
+        let ndjson_path = dir.path().join("warm-warmup.ndjson");
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let mut req = test_compare_request(default_workspace_root(), "mock-warm", "raw", 1, 4693);
+        req.blocks = 2;
+        req.warmup_iterations = 2;
+        req.allow_dev_slot = true;
+        req.allow_invalidated_artifact = true;
+        req.lifecycle = LifecycleKind::Warm;
+        req.registry_dir = Some(registry.clone());
+        req.lock_path = Some(dir.path().join("compare-warmup.lock"));
+        req.ndjson_out = Some(ndjson_path.clone());
+
+        let report =
+            run_competitive_campaign_with_backend(&req, &backend).expect("warm compare succeeds");
+        let cell_count = report.axes.len();
+        assert_eq!(cell_count, 3, "default 2-axis compare runs 3 cells");
+        assert_eq!(report.warmup_iterations_configured, 2);
+        assert_eq!(report.warmup_iterations_discarded, (cell_count * 2) as u64);
+        assert_eq!(report.total_trial_records, cell_count * 2);
+
+        let ids: Vec<String> = std::fs::read_to_string(&log_file)
+            .expect("read invocation log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(ids.len(), cell_count * 4);
+        for chunk in ids.as_chunks::<4>().0 {
+            assert!(chunk[0].contains("-warmup0"), "expected warmup0: {chunk:?}");
+            assert!(chunk[1].contains("-warmup1"), "expected warmup1: {chunk:?}");
+            assert!(chunk[2].contains("-b0"), "expected block 0: {chunk:?}");
+            assert!(chunk[3].contains("-b1"), "expected block 1: {chunk:?}");
+        }
+
+        let records = parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read ndjson"))
+            .expect("parse ndjson");
+        assert_eq!(records.len(), cell_count * 2);
+        for pair in records.as_chunks::<2>().0 {
+            assert_eq!(pair[0].key.block, 0);
+            assert_eq!(pair[1].key.block, 1);
+        }
+        for rec in &records {
+            assert!(!rec.key.attempt_id.contains("warmup"));
+            assert!(
+                rec.failed_reason.is_none(),
+                "cold-start warmup failure must not contaminate Block 0/1: {:?}",
+                rec.failed_reason
+            );
+        }
+
+        // Cold lifecycle must never execute warmup iterations even when warmup_iterations > 0.
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-cold-no-warmup", &["cold"], &[exe]);
+        let mut cold_req = test_compare_request(
+            default_workspace_root(),
+            "mock-cold-no-warmup",
+            "raw",
+            1,
+            4693,
+        );
+        cold_req.blocks = 1;
+        cold_req.warmup_iterations = 2;
+        cold_req.lifecycle = LifecycleKind::Cold;
+        cold_req.registry_dir = Some(registry);
+        cold_req.lock_path = Some(dir.path().join("compare-cold-warmup.lock"));
+        let cold_report = run_competitive_campaign_with_backend(&cold_req, &backend)
+            .expect("cold compare succeeds");
+        assert_eq!(cold_report.warmup_iterations_configured, 2);
+        assert_eq!(cold_report.warmup_iterations_discarded, 0);
     }
 }

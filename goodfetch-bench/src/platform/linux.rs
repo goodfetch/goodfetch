@@ -10,6 +10,8 @@ pub mod parse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::types::{CpuTopology, ListenOverflowCounters, PhysicalCore};
+
 pub use parse::{
     CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
     compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
@@ -130,6 +132,208 @@ pub fn collect_proc_children_in_root(proc_root: &Path, root_pid: u32) -> Vec<u32
     fallback_out
 }
 
+/// Parses a Linux kernel CPU list (such as `"0-3,8,10-11"`) into sorted,
+/// deduplicated logical CPU IDs (#4690).
+#[must_use]
+pub fn parse_cpu_list(raw: &str) -> Vec<u32> {
+    let mut cpus = BTreeSet::new();
+    for segment in raw.trim().split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            if let (Ok(start), Ok(end)) =
+                (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
+                && start <= end
+            {
+                for cpu in start..=end {
+                    cpus.insert(cpu);
+                }
+            }
+        } else if let Ok(cpu) = token.parse::<u32>() {
+            cpus.insert(cpu);
+        }
+    }
+    cpus.into_iter().collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CoreGroupKey {
+    Siblings {
+        numa_node: u32,
+        package_id: u32,
+        siblings: Vec<u32>,
+    },
+    PackageCore {
+        numa_node: u32,
+        package_id: u32,
+        core_id: u32,
+    },
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous sysfs CPU topology inspection for SMT/NUMA core pinning (STYLE.md)"
+)]
+fn read_online_cpu_ids(cpu_root: &Path) -> Option<BTreeSet<u32>> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut cpu_ids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(cpu_id) = rest.parse::<u32>()
+        {
+            // Respect offline CPUs when `/sys/devices/system/cpu/cpu<N>/online` exists.
+            let online_path = entry.path().join("online");
+            if let Ok(online) = std::fs::read_to_string(&online_path)
+                && online.trim() == "0"
+            {
+                continue;
+            }
+            cpu_ids.insert(cpu_id);
+        }
+    }
+    (!cpu_ids.is_empty()).then_some(cpu_ids)
+}
+
+/// Discovers SMT- and NUMA-aware [`CpuTopology`] from a Linux `/sys`-shaped
+/// root directory (`<sys_root>/devices/system/{cpu,node}`) (#4690).
+///
+/// Deduplicates SMT sibling threads using each CPU's `topology/thread_siblings_list`
+/// (falling back to `(physical_package_id, core_id)` when `thread_siblings_list`
+/// is absent) and maps each physical core to its NUMA node from `node/node*/cpulist`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous sysfs CPU topology inspection for SMT/NUMA core pinning (STYLE.md)"
+)]
+#[must_use]
+pub fn discover_cpu_topology_in_root(sys_root: &Path) -> Option<CpuTopology> {
+    let cpu_root = sys_root.join("devices/system/cpu");
+    let cpu_ids = read_online_cpu_ids(&cpu_root)?;
+
+    let mut cpu_to_numa: BTreeMap<u32, u32> = BTreeMap::new();
+    if let Ok(node_entries) = std::fs::read_dir(sys_root.join("devices/system/node")) {
+        for entry in node_entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            let Some(rest) = text.strip_prefix("node") else {
+                continue;
+            };
+            let Ok(node_id) = rest.parse::<u32>() else {
+                continue;
+            };
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("cpulist")) {
+                for cpu in parse_cpu_list(&raw) {
+                    cpu_to_numa.insert(cpu, node_id);
+                }
+            }
+        }
+    }
+
+    // Group logical CPUs into physical cores keyed by sibling set (or package+core
+    // fallback when `thread_siblings_list` is absent or empty).
+    let mut by_core_key: BTreeMap<CoreGroupKey, PhysicalCore> = BTreeMap::new();
+    for &cpu_id in &cpu_ids {
+        let topo_dir = cpu_root.join(format!("cpu{cpu_id}/topology"));
+        let package_id = std::fs::read_to_string(topo_dir.join("physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let core_id = std::fs::read_to_string(topo_dir.join("core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(cpu_id);
+        let mut siblings = std::fs::read_to_string(topo_dir.join("thread_siblings_list"))
+            .ok()
+            .map(|raw| parse_cpu_list(&raw))
+            .unwrap_or_default();
+        siblings.retain(|id| cpu_ids.contains(id));
+        siblings.sort_unstable();
+        siblings.dedup();
+
+        if let Some(&primary_cpu) = siblings.first() {
+            let numa_node = cpu_to_numa
+                .get(&primary_cpu)
+                .or_else(|| cpu_to_numa.get(&cpu_id))
+                .copied()
+                .unwrap_or(0);
+            let key = CoreGroupKey::Siblings {
+                numa_node,
+                package_id,
+                siblings: siblings.clone(),
+            };
+            by_core_key.entry(key).or_insert(PhysicalCore {
+                numa_node,
+                package_id,
+                core_id,
+                primary_cpu,
+                thread_siblings: siblings,
+            });
+        } else {
+            let numa_node = cpu_to_numa.get(&cpu_id).copied().unwrap_or(0);
+            let key = CoreGroupKey::PackageCore {
+                numa_node,
+                package_id,
+                core_id,
+            };
+            by_core_key
+                .entry(key)
+                .and_modify(|core| {
+                    if !core.thread_siblings.contains(&cpu_id) {
+                        core.thread_siblings.push(cpu_id);
+                        core.thread_siblings.sort_unstable();
+                    }
+                    core.primary_cpu = core.primary_cpu.min(cpu_id);
+                })
+                .or_insert(PhysicalCore {
+                    numa_node,
+                    package_id,
+                    core_id,
+                    primary_cpu: cpu_id,
+                    thread_siblings: vec![cpu_id],
+                });
+        }
+    }
+
+    let cores: Vec<PhysicalCore> = by_core_key.into_values().collect();
+    (!cores.is_empty()).then(|| CpuTopology::from_physical_cores(cores))
+}
+
+/// Parses `TcpExt` `ListenOverflows` and `ListenDrops` counters from Linux
+/// `/proc/net/netstat` (#4690).
+#[must_use]
+pub fn parse_netstat_listen_overflows(raw: &str) -> Option<ListenOverflowCounters> {
+    let mut lines = raw.lines();
+    while let Some(header_line) = lines.next() {
+        let Some(header_rest) = header_line.strip_prefix("TcpExt:") else {
+            continue;
+        };
+        let values_line = lines.next()?;
+        let values_rest = values_line.strip_prefix("TcpExt:")?;
+        let mut listen_overflows = None;
+        let mut listen_drops = None;
+        for (key, val) in header_rest
+            .split_whitespace()
+            .zip(values_rest.split_whitespace())
+        {
+            match key {
+                "ListenOverflows" => listen_overflows = val.parse::<u64>().ok(),
+                "ListenDrops" => listen_drops = val.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        return Some(ListenOverflowCounters {
+            listen_overflows: listen_overflows?,
+            listen_drops: listen_drops.unwrap_or(0),
+        });
+    }
+    None
+}
+
 /// Aggregated `/proc/<pid>/smaps_rollup` reading across a live process tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinuxSmapsAggregate {
@@ -169,13 +373,15 @@ mod native {
     };
     use crate::platform::linux::{
         LinuxSmapsAggregate, collect_proc_children_in_root, compute_cgroup_working_set_bytes,
-        parse_cgroup_memory_stat_inactive_file,
+        discover_cpu_topology_in_root, parse_cgroup_memory_stat_inactive_file,
+        parse_netstat_listen_overflows,
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, CoreIsolationMode, CpuUsage, HostCapabilities, HostError, HostProbe,
-        MemorySample, Metric, MissingReason, OptionalCapabilities, OptionalCapabilityState,
-        PageCacheMode, ProcessTreeUsage, RunTermination, TransparentHugePagesState, WorkloadRun,
+        CommandSpec, CoreIsolationMode, CpuTopology, CpuUsage, HostCapabilities, HostError,
+        HostProbe, ListenOverflowCounters, MemorySample, Metric, MissingReason,
+        OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
+        RunTermination, TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Linux [`HostBackend`] backed by rootless user `cgroup v2` scopes,
@@ -1317,36 +1523,7 @@ mod native {
     }
 
     fn probe_tc_netem() -> OptionalCapabilityState {
-        let tc_ok = Command::new("tc")
-            .arg("-V")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !tc_ok {
-            return OptionalCapabilityState::Unavailable {
-                reason: "`tc` command not found".to_owned(),
-            };
-        }
-        let has_cap_net_admin = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("CapEff:"))
-                    .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-            })
-            .is_some_and(|mask| (mask & (1u64 << 12)) != 0);
-        if has_cap_net_admin {
-            OptionalCapabilityState::Available {
-                detail: "tc present with CAP_NET_ADMIN".to_owned(),
-            }
-        } else {
-            OptionalCapabilityState::Unavailable {
-                reason: "tc present without CAP_NET_ADMIN".to_owned(),
-            }
-        }
+        crate::network::NetworkShapingCapabilities::probe().to_optional_state()
     }
 
     fn probe_cli_tool(program: &str, args: &[&str]) -> OptionalCapabilityState {
@@ -1451,6 +1628,91 @@ mod native {
         None
     }
 
+    /// Discovers the live Linux host's SMT/NUMA [`CpuTopology`] from `/sys`.
+    #[must_use]
+    pub fn discover_native_cpu_topology() -> Option<CpuTopology> {
+        discover_cpu_topology_in_root(Path::new("/sys"))
+    }
+
+    /// Reads cumulative Linux `TcpExt` `ListenOverflows` and `ListenDrops`
+    /// counters from `/proc/net/netstat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Io`] or [`HostError::ExecutionFailed`] if
+    /// `/proc/net/netstat` is unreadable or omits `TcpExt.ListenOverflows`.
+    pub fn read_linux_listen_overflows() -> Result<ListenOverflowCounters, HostError> {
+        let raw = std::fs::read_to_string("/proc/net/netstat").map_err(|source| HostError::Io {
+            context: "reading /proc/net/netstat for ListenOverflows".to_owned(),
+            source,
+        })?;
+        parse_netstat_listen_overflows(&raw).ok_or_else(|| HostError::ExecutionFailed {
+            detail: "failed to parse `TcpExt.ListenOverflows` from `/proc/net/netstat`".to_owned(),
+        })
+    }
+
+    /// Applies hard Linux CPU affinity (`sched_setaffinity`) to `cmd` via
+    /// `CommandExt::pre_exec` so the spawned child and all of its worker
+    /// threads execute strictly on `pinned_cores`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` I/O error if any core index exceeds `CPU_SETSIZE`.
+    #[expect(
+        unsafe_code,
+        reason = "hard Linux CPU affinity for spawned benchmark processes requires libc::sched_setaffinity in pre_exec (STYLE.md)"
+    )]
+    pub fn apply_linux_core_affinity_pre_exec(
+        cmd: &mut Command,
+        pinned_cores: &[u32],
+    ) -> Result<(), std::io::Error> {
+        use std::os::unix::process::CommandExt as _;
+
+        if pinned_cores.is_empty() {
+            return Ok(());
+        }
+
+        // SAFETY: `cpu_set_t` is a POD bitset initialized via `CPU_ZERO`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a valid stack `cpu_set_t`.
+        unsafe { libc::CPU_ZERO(&mut set) };
+
+        let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(1024);
+        for &core in pinned_cores {
+            let Ok(idx) = usize::try_from(core) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("core index {core} cannot be represented as usize"),
+                ));
+            };
+            if idx >= max_cpus {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("core index {core} exceeds Linux CPU_SETSIZE ({max_cpus})"),
+                ));
+            }
+            // SAFETY: `idx < max_cpus <= CPU_SETSIZE` was verified above.
+            unsafe { libc::CPU_SET(idx, &mut set) };
+        }
+
+        // SAFETY: `sched_setaffinity(0, size_of::<cpu_set_t>(), &set)` is an
+        // async-signal-safe Linux syscall operating on a copied POD `cpu_set_t`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let rc = libc::sched_setaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    &raw const set,
+                );
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
     fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()
@@ -1459,7 +1721,10 @@ mod native {
 }
 
 #[cfg(target_os = "linux")]
-pub use native::LinuxHostBackend;
+pub use native::{
+    LinuxHostBackend, apply_linux_core_affinity_pre_exec, discover_native_cpu_topology,
+    read_linux_listen_overflows,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use native::{
     collect_proc_descendants, discover_scope_cgroup, is_pid_alive_not_zombie, kill_cgroup_unit,
@@ -1526,5 +1791,107 @@ mod tests {
         let mut pids = collect_proc_children_in_root(dir.path(), 100);
         pids.sort_unstable();
         assert_eq!(pids, vec![100, 200, 300]);
+    }
+
+    #[test]
+    fn parses_linux_cpu_lists_ranges_and_singles() {
+        assert_eq!(parse_cpu_list("0-3,8,10-11\n"), vec![0, 1, 2, 3, 8, 10, 11]);
+        assert_eq!(parse_cpu_list("0,16"), vec![0, 16]);
+        assert_eq!(parse_cpu_list("7"), vec![7]);
+        assert_eq!(parse_cpu_list(""), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn discovers_smt_and_numa_topology_from_sysfs_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 2 NUMA nodes, 4 physical cores total, 2-way strided SMT:
+        // Node 0: core 0 -> (0, 4), core 1 -> (1, 5)
+        // Node 1: core 2 -> (2, 6), core 3 -> (3, 7)
+        let node0 = dir.path().join("devices/system/node/node0");
+        let node1 = dir.path().join("devices/system/node/node1");
+        std::fs::create_dir_all(&node0).expect("mkdir node0");
+        std::fs::create_dir_all(&node1).expect("mkdir node1");
+        std::fs::write(node0.join("cpulist"), "0-1,4-5\n").expect("write node0");
+        std::fs::write(node1.join("cpulist"), "2-3,6-7\n").expect("write node1");
+
+        for (cpu, pkg, core, siblings) in [
+            (0u32, 0u32, 0u32, "0,4"),
+            (4, 0, 0, "0,4"),
+            (1, 0, 1, "1,5"),
+            (5, 0, 1, "1,5"),
+            (2, 1, 0, "2,6"),
+            (6, 1, 0, "2,6"),
+            (3, 1, 1, "3,7"),
+            (7, 1, 1, "3,7"),
+        ] {
+            let topo = dir
+                .path()
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).expect("mkdir cpu topo");
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).expect("pkg");
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).expect("core");
+            std::fs::write(topo.join("thread_siblings_list"), format!("{siblings}\n"))
+                .expect("siblings");
+        }
+
+        let topo = discover_cpu_topology_in_root(dir.path()).expect("discover topology");
+        assert!(topo.has_smt());
+        assert_eq!(topo.numa_node_count(), 2);
+        assert_eq!(topo.logical_cpu_count(), 8);
+        assert_eq!(topo.physical_cores.len(), 4);
+        assert_eq!(topo.physical_cores[0].numa_node, 0);
+        assert_eq!(topo.physical_cores[0].primary_cpu, 0);
+        assert_eq!(topo.physical_cores[0].thread_siblings, vec![0, 4]);
+        assert_eq!(topo.physical_cores[2].numa_node, 1);
+        assert_eq!(topo.physical_cores[2].primary_cpu, 2);
+        assert_eq!(topo.physical_cores[2].thread_siblings, vec![2, 6]);
+    }
+
+    #[test]
+    fn discovers_smt_topology_fallback_by_package_and_core_id_without_siblings_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node0 = dir.path().join("devices/system/node/node0");
+        std::fs::create_dir_all(&node0).expect("mkdir node0");
+        std::fs::write(node0.join("cpulist"), "0-1,4-5\n").expect("write node0");
+
+        for (cpu, pkg, core) in [(0u32, 0u32, 0u32), (4, 0, 0), (1, 0, 1), (5, 0, 1)] {
+            let topo = dir
+                .path()
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).expect("mkdir cpu topo");
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).expect("pkg");
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).expect("core");
+        }
+
+        let topo = discover_cpu_topology_in_root(dir.path()).expect("discover fallback topology");
+        assert!(topo.has_smt());
+        assert_eq!(topo.logical_cpu_count(), 4);
+        assert_eq!(topo.physical_cores.len(), 2);
+        assert_eq!(topo.physical_cores[0].primary_cpu, 0);
+        assert_eq!(topo.physical_cores[0].thread_siblings, vec![0, 4]);
+        assert_eq!(topo.physical_cores[1].primary_cpu, 1);
+        assert_eq!(topo.physical_cores[1].thread_siblings, vec![1, 5]);
+    }
+
+    #[test]
+    fn parses_proc_net_netstat_listen_overflows_and_drops() {
+        let raw = "\
+TcpExt: SyncookiesSent DelayedACKs ListenOverflows ListenDrops TCPHPHits
+TcpExt: 0 42 7 9 12345
+IpExt: InNoRoutes OutOctets
+IpExt: 0 99999
+";
+        let counters = parse_netstat_listen_overflows(raw).expect("parse netstat");
+        assert_eq!(
+            counters,
+            ListenOverflowCounters {
+                listen_overflows: 7,
+                listen_drops: 9,
+            }
+        );
+        assert_eq!(
+            parse_netstat_listen_overflows("IpExt: Foo\nIpExt: 1\n"),
+            None
+        );
     }
 }

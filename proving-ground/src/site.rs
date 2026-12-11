@@ -643,6 +643,9 @@ impl Site {
         headers: impl Iterator<Item = (&'a str, &'a [u8])>,
         body: &'a [u8],
     ) {
+        if self.canaries.is_empty() {
+            return;
+        }
         let name = observation::host_name(host);
         let parts = canaries::parts(target, headers, body);
         for leak in self.canaries.sight(&name, target, &parts) {
@@ -846,6 +849,9 @@ impl Site {
 
     /// Judges a submission against its task's expected result.
     fn judge(&self, body: &Bytes) -> Reply {
+        if self.observations.is_benchmark_mode() {
+            return Reply::error(StatusCode::CONFLICT, "oracle_requires_full_observations");
+        }
         let Ok(submission) = serde_json::from_slice::<Submission>(body) else {
             return Reply::error(StatusCode::BAD_REQUEST, "malformed_submission");
         };

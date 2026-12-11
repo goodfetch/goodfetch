@@ -1010,6 +1010,7 @@ fn page_load_control_readings_extract_interception_and_egress_relay_from_collie_
             delta_ram_gb_s: 0.0,
             delta_memory_peak_bytes: 0,
             delta_bytes_transferred: 0,
+            delta_total_ir: None,
             delta_marginal_ir: None,
             delta_allocs: None,
             delta_fsyncs: 0,
@@ -1032,6 +1033,8 @@ fn page_load_control_readings_extract_interception_and_egress_relay_from_collie_
             make_row("+filter_lists", "/ads", -25.0, -0.002),
         ],
         interaction_overhead: None,
+        warmup_iterations_configured: 0,
+        warmup_iterations_discarded: 0,
     };
 
     let readings =
@@ -1661,6 +1664,7 @@ fn make_stub_compare_request(
         competitors,
         scenarios,
         blocks: 1,
+        warmup_iterations: 0,
         pages: 2,
         concurrency: 1,
         lifecycle: LifecycleKind::Cold,
@@ -2227,6 +2231,8 @@ fn compare_base_bin_and_peak_bin_execute_verified_shipped_binaries_over_attached
             "raw",
             "--blocks",
             "1",
+            "--warmup",
+            "0",
             "--pages",
             "2",
             "--allow-dev-slot",

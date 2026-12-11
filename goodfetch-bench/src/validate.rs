@@ -614,6 +614,7 @@ pub fn build_smoke_spec(
         };
 
     let mut extra = BTreeMap::new();
+    insert_smoke_network_metadata(&mut extra, pg);
     if scenario == "collie" {
         let tasks = collie_smoke_actionability_tasks();
         extra.insert(
@@ -644,6 +645,23 @@ pub fn build_smoke_spec(
         extract_main_content,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(30_000),
         extra,
+    }
+}
+
+fn insert_smoke_network_metadata(extra: &mut BTreeMap<String, Value>, pg: &ProvingGroundHandle) {
+    if let Some(dns_addr) = pg.dns_address() {
+        extra.insert("dns_server".to_owned(), Value::String(dns_addr.to_string()));
+    }
+    if let Some(link) = pg.network_link()
+        && link.profile.is_shaped()
+    {
+        extra.insert(
+            "network_profile".to_owned(),
+            Value::String(link.profile.proving_ground_arg().to_owned()),
+        );
+        if let Some(mtu) = link.mtu {
+            extra.insert("mtu".to_owned(), serde_json::json!(mtu));
+        }
     }
 }
 
@@ -1231,30 +1249,41 @@ fn check_js_execution_guarantee(
     ok
 }
 
-pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
+pub(crate) fn matches_scenario_host_name(scenario: &str, host: &str) -> bool {
     match KnownScenario::parse(scenario) {
         Some(
             KnownScenario::Raw
             | KnownScenario::Realistic
             | KnownScenario::Handled
             | KnownScenario::Auto,
-        ) => host == "realistic.localhost" && target.starts_with("/sites/"),
+        ) => host == "realistic.localhost",
+        Some(KnownScenario::Polite) => host.starts_with("polite-") && host.ends_with(".localhost"),
+        Some(KnownScenario::Rendered) => host == "rendered.localhost",
+        Some(KnownScenario::Extraction) => host == "article.localhost",
+        Some(KnownScenario::Browser) => host == "page-load.test",
+        Some(KnownScenario::Collie) => host.ends_with(".actionability.test"),
+        None => false,
+    }
+}
+
+pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
+    if !matches_scenario_host_name(scenario, host) {
+        return false;
+    }
+    match KnownScenario::parse(scenario) {
+        Some(
+            KnownScenario::Raw
+            | KnownScenario::Realistic
+            | KnownScenario::Handled
+            | KnownScenario::Auto
+            | KnownScenario::Rendered
+            | KnownScenario::Extraction,
+        ) => target.starts_with("/sites/"),
         Some(KnownScenario::Polite) => {
-            host.starts_with("polite-")
-                && host.ends_with(".localhost")
-                && target.starts_with("/sites/")
-                && !target.ends_with("/private")
+            target.starts_with("/sites/") && !target.ends_with("/private")
         }
-        Some(KnownScenario::Rendered) => {
-            host == "rendered.localhost" && target.starts_with("/sites/")
-        }
-        Some(KnownScenario::Extraction) => {
-            host == "article.localhost" && target.starts_with("/sites/")
-        }
-        Some(KnownScenario::Browser) => {
-            host == "page-load.test" && (target == "/plain" || target == "/ads")
-        }
-        Some(KnownScenario::Collie) => host.ends_with(".actionability.test") && target == "/",
+        Some(KnownScenario::Browser) => target == "/plain" || target == "/ads",
+        Some(KnownScenario::Collie) => target == "/",
         None => false,
     }
 }

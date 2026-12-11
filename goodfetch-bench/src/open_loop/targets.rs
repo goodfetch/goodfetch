@@ -1,21 +1,24 @@
-//! Real workspace service targets driven by the Layer 2 open-loop arrival
-//! generator (spec #4143, ticket #4169):
+//! Real workspace service targets driven by the isolated Layer 2 open-loop
+//! arrival generator (specs #4143 and #4661, tickets #4169 and #4692):
 //!
 //! 1. `daemon-rpc`: real `goodfetch-engine::Engine` JSON-RPC `engine.info` over
-//!    multiplexed in-memory connections.
+//!    multiplexed in-memory connections with every reply checked for JSON-RPC
+//!    `"error"` payloads.
 //! 2. `goodfetch-mcp`: real `goodfetch-mcp::server::McpServer` wired to a real
 //!    `goodfetch-engine::Engine` over `goodfetch_mcp::transports::serve_io`.
 //! 3. `live-view`: real `goodfetch-engine::Engine::run_daemon` with
-//!    `LiveViewAt::Address`, `WatchedSessions`, and a real `tokio_tungstenite`
-//!    WebSocket viewer receiving `LiveView` `frame` messages and sending
-//!    `acknowledge`.
+//!    `LiveViewAt::Address`, `WatchedSessions`, parameterized `ack_gate` window
+//!    concurrency, and a real `tokio_tungstenite` WebSocket viewer.
 //! 4. `collie-pool`: real `goodfetch-engine::Engine` composed with
 //!    `goodfetch_page::contribution_with` and `Launcher::cdp_endpoint` backed
-//!    by `CertifiedFakeCdp`, exercising Collie's real browser/session pool
-//!    (`run.new_session` / `session.new_page` / `page.close`).
+//!    by `CertifiedFakeCdp`, exercising Collie's real browser/session pool.
 //! 5. `politeness-jitter`: real multi-domain `goodfetch-engine::politeness`
 //!    scheduler with `MemoryTables`-persisted delay state measuring
 //!    `actual_send - earliest_allowed` delay jitter.
+//!
+//! Every target runs the system under test on a dedicated SUT Tokio runtime
+//! pinned to `sut_cores`, completely separate from the open-loop arrival pacer
+//! OS thread and Generator Tokio runtime pinned to `harness_cores`.
 //!
 //! Size: one concern, the five real workspace service drivers and lock-free
 //! JSON-RPC/actor transport helpers behind `goodfetch-bench open-loop`.
@@ -23,7 +26,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,7 +71,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http;
 
-use crate::bricks::build_runtime;
+use crate::open_loop::generator::{
+    ArrivalOutcome, GeneratorHealthTuple, InFlightCounter, IsolatedGeneratorConfig,
+    OpenLoopCorePlan, OpenLoopDriveOutcome, PacedArrival, PacerSummary, build_pinned_runtime,
+    drive_isolated_open_loop, duration_to_ns, inspect_json_rpc_reply, now_instant,
+    spawn_isolated_pacer,
+};
+use crate::open_loop::histogram::HdrHistogram;
 use crate::open_loop::{
     ArrivalSample, ArrivalSchedule, OpenLoopTarget, generate_arrival_offsets_ns,
 };
@@ -80,23 +88,8 @@ const LIVE_VIEW_TOKEN: &str = "open-loop-live-view-token";
 const LIVE_VIEW_SESSION: &str = "session-live-bench";
 const POLITENESS_DOMAIN_DELAY: Duration = Duration::from_millis(12);
 
-/// Lock-free atomic counter for tracking open-loop queue depth outside loom scope.
-#[expect(
-    clippy::disallowed_types,
-    reason = "tracks benchmark open-loop queue depth outside engine loom scope (ADR 0060)"
-)]
-#[derive(Default)]
-struct InFlightCounter(std::sync::atomic::AtomicU64);
-
-impl InFlightCounter {
-    fn enter(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    fn leave(&self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+/// Maximum supported Live view acknowledgement-gate window concurrency.
+pub const MAX_LIVE_VIEW_ACK_WINDOW: usize = 64;
 
 /// Creates an isolated temporary home directory for a benchmark engine instance.
 fn create_temp_home(context: &str) -> Result<TempDir, MicroError> {
@@ -104,14 +97,6 @@ fn create_temp_home(context: &str) -> Result<TempDir, MicroError> {
         context: context.to_owned(),
         source,
     })
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "open-loop latency benchmark reads real monotonic time via Instant::now (ADR 0059)"
-)]
-fn now_instant() -> Instant {
-    Instant::now()
 }
 
 #[expect(
@@ -131,7 +116,7 @@ fn paused_epoch_clock() -> Clock {
 }
 
 /// Runs one real open-loop trial for `target` under `schedule` for `requests`
-/// arrivals and returns all recorded [`ArrivalSample`]s.
+/// arrivals using disjoint SUT and Generator runtimes pinned per `core_plan`.
 ///
 /// # Errors
 ///
@@ -141,21 +126,84 @@ pub(crate) fn run_target_trial(
     schedule: ArrivalSchedule,
     requests: u64,
     concurrency: usize,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    core_plan: &OpenLoopCorePlan,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let offsets = generate_arrival_offsets_ns(schedule, requests)?;
-    let workers = concurrency.clamp(2, 8);
-    let runtime = build_runtime(target.label(), workers, 2)?;
+    let sut_workers = concurrency.clamp(2, 8);
+    let gen_workers = concurrency.clamp(2, 4);
+    let sut_runtime = build_pinned_runtime(
+        target.label(),
+        "open-loop-sut",
+        sut_workers,
+        2,
+        &core_plan.sut_cores,
+    )?;
+    let gen_runtime = build_pinned_runtime(
+        target.label(),
+        "open-loop-gen",
+        gen_workers,
+        2,
+        &core_plan.harness_cores,
+    )?;
+    let gen_cfg = IsolatedGeneratorConfig::for_run(core_plan.harness_cores.clone(), offsets.len());
+
     match target {
-        OpenLoopTarget::DaemonRpc => runtime.block_on(run_daemon_rpc_trial(&offsets, concurrency)),
-        OpenLoopTarget::GoodfetchMcp => runtime.block_on(run_mcp_trial(&offsets, concurrency)),
-        OpenLoopTarget::LiveView => runtime.block_on(run_live_view_trial(&offsets)),
+        OpenLoopTarget::DaemonRpc => {
+            run_daemon_rpc_trial(&sut_runtime, &gen_runtime, &offsets, concurrency, &gen_cfg)
+        }
+        OpenLoopTarget::GoodfetchMcp => {
+            run_mcp_trial(&sut_runtime, &gen_runtime, &offsets, concurrency, &gen_cfg)
+        }
+        OpenLoopTarget::LiveView => run_live_view_trial_isolated(
+            &sut_runtime,
+            &gen_runtime,
+            &offsets,
+            concurrency.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW),
+            &gen_cfg,
+        ),
         OpenLoopTarget::ColliePool => {
-            runtime.block_on(run_collie_pool_trial(&offsets, concurrency))
+            run_collie_pool_trial(&sut_runtime, &gen_runtime, &offsets, concurrency, &gen_cfg)
         }
         OpenLoopTarget::PolitenessJitter => {
-            runtime.block_on(run_politeness_jitter_trial(&offsets, concurrency))
+            run_politeness_jitter_trial(&sut_runtime, &gen_runtime, &offsets, concurrency, &gen_cfg)
         }
     }
+}
+
+/// Runs a standalone isolated Live view open-loop trial with an explicit
+/// `ack_window` semaphore size strictly inside the benchmark harness (#4692).
+///
+/// # Errors
+///
+/// Returns [`MicroError`] if the daemon, WebSocket handshake, or runtimes fail.
+pub fn run_live_view_trial_with_ack_window(
+    offsets_ns: &[u64],
+    ack_window: usize,
+    core_plan: &OpenLoopCorePlan,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
+    let sut_runtime = build_pinned_runtime(
+        "open-loop/live-view",
+        "open-loop-sut",
+        2,
+        2,
+        &core_plan.sut_cores,
+    )?;
+    let gen_runtime = build_pinned_runtime(
+        "open-loop/live-view",
+        "open-loop-gen",
+        2,
+        2,
+        &core_plan.harness_cores,
+    )?;
+    let gen_cfg =
+        IsolatedGeneratorConfig::for_run(core_plan.harness_cores.clone(), offsets_ns.len());
+    run_live_view_trial_isolated(
+        &sut_runtime,
+        &gen_runtime,
+        offsets_ns,
+        ack_window.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW),
+        &gen_cfg,
+    )
 }
 
 fn build_bench_engine(label: &str) -> Result<Engine, MicroError> {
@@ -309,6 +357,14 @@ impl JsonRpcClient {
         })
     }
 
+    async fn call_verified_raw(&self, id: u64, line: String) -> Result<Value, MicroError> {
+        let raw = self.call_raw(id, line).await?;
+        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
+            brick: self.brick.clone(),
+            detail: format!("JSON-RPC handshake/control call {id} failed: {err}"),
+        })
+    }
+
     async fn call_method(
         &self,
         id: u64,
@@ -323,17 +379,10 @@ impl JsonRpcClient {
         })
         .to_string();
         let raw = self.call_raw(id, line).await?;
-        let parsed: Value = serde_json::from_str(&raw).map_err(|source| MicroError::Json {
-            context: format!("{}: parsing reply to `{method}`", self.brick),
-            source,
-        })?;
-        if let Some(err) = parsed.get("error") {
-            return Err(MicroError::WorkerFailed {
-                brick: self.brick.clone(),
-                detail: format!("JSON-RPC `{method}` returned error: {err}"),
-            });
-        }
-        Ok(parsed)
+        inspect_json_rpc_reply(&raw).map_err(|err| MicroError::WorkerFailed {
+            brick: self.brick.clone(),
+            detail: format!("JSON-RPC `{method}` failed: {err}"),
+        })
     }
 
     fn notify(&self, line: String) -> Result<(), MicroError> {
@@ -347,14 +396,13 @@ impl JsonRpcClient {
 }
 
 /// Drives an asynchronous request closure along an independent open-loop
-/// arrival schedule (`offsets_ns`) bounded by `concurrency`, recording
-/// `(scheduled_at, started_at, finished_at, queue_depth)` without Coordinated
-/// Omission.
+/// arrival schedule (`offsets_ns`) bounded by `concurrency` using the isolated
+/// OS pacer thread, recording `(scheduled_at, started_at, finished_at, queue_depth)`
+/// without Coordinated Omission.
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] if the concurrency gate closes, a task panics or is
-/// cancelled, or `op` returns an error.
+/// Returns [`MicroError`] if the pacer thread, concurrency gate, or `op` fails.
 pub async fn drive_open_loop<F, Fut>(
     offsets_ns: &[u64],
     concurrency: usize,
@@ -365,49 +413,16 @@ where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<(), MicroError>> + Send + 'static,
 {
-    let concurrency_gate = Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
-    let origin = now_instant();
-    let in_flight = Arc::new(InFlightCounter::default());
-    let mut requests_set: JoinSet<Result<ArrivalSample, MicroError>> = JoinSet::new();
-
-    for (index, &scheduled_ns) in offsets_ns.iter().enumerate() {
-        let target_instant = origin + Duration::from_nanos(scheduled_ns);
-        tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
-
-        let depth = in_flight.enter();
-        let gate_ref = Arc::clone(&concurrency_gate);
-        let in_flight_ref = Arc::clone(&in_flight);
-        let req_index = u64::try_from(index).unwrap_or(0);
-        let fut = op(req_index);
-
-        requests_set.spawn(async move {
-            let _permit =
-                gate_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|err| MicroError::WorkerFailed {
-                        brick: brick.to_owned(),
-                        detail: format!("{brick} concurrency semaphore closed: {err}"),
-                    })?;
-            let started_ns = duration_to_ns(origin.elapsed());
-            let res = fut.await;
-            let finished_ns = duration_to_ns(origin.elapsed());
-            in_flight_ref.leave();
-            res?;
-            Ok(ArrivalSample::from_timestamps(
-                req_index,
-                scheduled_ns,
-                started_ns,
-                finished_ns,
-                depth,
-                None,
-            ))
-        });
-    }
-
-    let mut samples = collect_join_set(requests_set, brick).await?;
-    samples.sort_by_key(|s| s.request_index);
-    Ok(samples)
+    let cfg = IsolatedGeneratorConfig::for_run(Vec::new(), offsets_ns.len());
+    let outcome = drive_isolated_open_loop(offsets_ns, concurrency, brick, &cfg, |req_idx| {
+        let fut = op(req_idx);
+        async move {
+            fut.await?;
+            Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
+        }
+    })
+    .await?;
+    Ok(outcome.samples)
 }
 
 async fn drive_json_rpc_open_loop(
@@ -416,8 +431,9 @@ async fn drive_json_rpc_open_loop(
     concurrency: usize,
     brick: &'static str,
     method: &'static str,
-) -> Result<Vec<ArrivalSample>, MicroError> {
-    drive_open_loop(offsets_ns, concurrency, brick, |req_index| {
+    config: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
+    drive_isolated_open_loop(offsets_ns, concurrency, brick, config, |req_index| {
         let client_ref = client.clone();
         let req_id = req_index + 1;
         async move {
@@ -425,60 +441,130 @@ async fn drive_json_rpc_open_loop(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"{method}\",\"params\":{{}}}}"
             );
             let reply = client_ref.call_raw(req_id, line).await?;
-            std::hint::black_box(reply);
-            Ok(())
+            match inspect_json_rpc_reply(&reply) {
+                Ok(parsed) => {
+                    std::hint::black_box(parsed);
+                    Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
+                }
+                Err(err) => Ok(ArrivalOutcome::Failed {
+                    detail: format!("req_id={req_id} `{method}`: {err}"),
+                }),
+            }
         }
     })
     .await
 }
 
-/// Drives real `goodfetch-engine::Engine` JSON-RPC `engine.info` calls under an
-/// independent open-loop arrival schedule across a lock-free multiplexed connection.
-async fn run_daemon_rpc_trial(
+/// Drives open-loop JSON-RPC requests over any line-delimited `AsyncRead` /
+/// `AsyncWrite` transport using the isolated OS pacer thread, inspecting every
+/// reply for JSON-RPC `"error"` fields and excluding errored responses from
+/// success latency histograms (#4692).
+///
+/// # Cancel safety
+///
+/// Not cancel-safe. Dropping the returned future aborts the background JSON-RPC
+/// reader/writer tasks in its [`JoinSet`], drops the underlying I/O transport,
+/// and leaves the OS pacer thread to exit on its next tick after observing the
+/// closed arrival channel; partial arrival samples are discarded.
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on transport/runtime failure.
+pub async fn drive_json_rpc_io_open_loop<R, W>(
+    reader: R,
+    writer: W,
     offsets_ns: &[u64],
     concurrency: usize,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    brick: &'static str,
+    method: &'static str,
+    config: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut bg_set = JoinSet::new();
+    let client = JsonRpcClient::spawn(reader, writer, brick, &mut bg_set);
+    let outcome =
+        drive_json_rpc_open_loop(&client, offsets_ns, concurrency, brick, method, config).await;
+    drop(client);
+    bg_set.abort_all();
+    while bg_set.join_next().await.is_some() {}
+    outcome
+}
+
+fn abort_sut_tasks(sut_runtime: &tokio::runtime::Runtime, mut sut_set: JoinSet<()>) {
+    sut_set.abort_all();
+    sut_runtime.block_on(async { while sut_set.join_next().await.is_some() {} });
+}
+
+/// Drives real `goodfetch-engine::Engine` JSON-RPC `engine.info` calls on an
+/// isolated Generator runtime and pacer thread disjoint from the SUT runtime.
+fn run_daemon_rpc_trial(
+    sut_runtime: &tokio::runtime::Runtime,
+    gen_runtime: &tokio::runtime::Runtime,
+    offsets_ns: &[u64],
+    concurrency: usize,
+    gen_cfg: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let home = create_temp_home("creating temp home for daemon-rpc open-loop")?;
     let engine = build_bench_engine("open-loop/daemon-rpc")?;
     let (network, dialer) = transport::in_memory();
-    let deps = bench_engine_dependencies(home.path(), paused_epoch_clock());
+    let home_path = home.path().to_path_buf();
 
-    let mut bg_set = JoinSet::new();
-    bg_set.spawn(async move {
-        let _ = engine.run_attached(Network::InMemory(network), deps).await;
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let deps = bench_engine_dependencies(&home_path, paused_epoch_clock());
+            let _ = engine.run_attached(Network::InMemory(network), deps).await;
+        },
+        sut_runtime.handle(),
+    );
+
+    let result = gen_runtime.block_on(async {
+        let mut gen_bg = JoinSet::new();
+        let (reader, writer) = dialer
+            .connect()
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "open-loop/daemon-rpc".to_owned(),
+                detail: format!("dialing engine failed: {err}"),
+            })?
+            .split();
+        let client = JsonRpcClient::spawn(reader, writer, "open-loop/daemon-rpc", &mut gen_bg);
+        let _ = client.call_verified_raw(0, hello_json_line()).await?;
+
+        let outcome = drive_json_rpc_open_loop(
+            &client,
+            offsets_ns,
+            concurrency,
+            "open-loop/daemon-rpc",
+            "engine.info",
+            gen_cfg,
+        )
+        .await;
+
+        drop(client);
+        gen_bg.abort_all();
+        while gen_bg.join_next().await.is_some() {}
+        outcome
     });
 
-    let (reader, writer) = dialer
-        .connect()
-        .await
-        .map_err(|err| MicroError::WorkerFailed {
-            brick: "open-loop/daemon-rpc".to_owned(),
-            detail: format!("dialing engine failed: {err}"),
-        })?
-        .split();
-    let client = JsonRpcClient::spawn(reader, writer, "open-loop/daemon-rpc", &mut bg_set);
-    let _ = client.call_raw(0, hello_json_line()).await?;
-
-    let samples = drive_json_rpc_open_loop(
-        &client,
-        offsets_ns,
-        concurrency,
-        "open-loop/daemon-rpc",
-        "engine.info",
-    )
-    .await?;
-
-    drop(client);
     drop(dialer);
-    bg_set.abort_all();
-    while bg_set.join_next().await.is_some() {}
-    Ok(samples)
+    abort_sut_tasks(sut_runtime, sut_set);
+    result
 }
 
-async fn setup_mcp_client(
+async fn setup_mcp_sut(
     dialer: &InMemoryDialer,
-    bg_set: &mut JoinSet<()>,
-) -> Result<JsonRpcClient, MicroError> {
+    sut_set: &mut JoinSet<()>,
+) -> Result<
+    (
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ),
+    MicroError,
+> {
     let (engine_read, engine_write) = dialer
         .connect()
         .await
@@ -512,64 +598,85 @@ async fn setup_mcp_client(
     let server = McpServer::new(options, link);
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (srv_rx, srv_tx) = tokio::io::split(server_io);
-    bg_set.spawn(async move {
+    sut_set.spawn(async move {
         let _ = serve_io(server, srv_rx, srv_tx).await;
     });
-
     let (cli_rx, cli_tx) = tokio::io::split(client_io);
-    let client = JsonRpcClient::spawn(cli_rx, cli_tx, "open-loop/goodfetch-mcp", bg_set);
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "goodfetch-bench", "version": "0.0.0" }
-        }
-    });
-    let _ = client.call_raw(0, init_req.to_string()).await?;
-    let initialized_notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    client.notify(initialized_notif.to_string())?;
-    Ok(client)
+    Ok((cli_rx, cli_tx))
 }
 
 /// Drives real `goodfetch-mcp::server::McpServer` backed by a real
-/// `goodfetch-engine::Engine` over `goodfetch_mcp::transports::serve_io` with
-/// open-loop MCP `tools/list` arrivals.
-async fn run_mcp_trial(
+/// `goodfetch-engine::Engine` on the SUT runtime from an isolated Generator
+/// runtime and OS pacer thread.
+fn run_mcp_trial(
+    sut_runtime: &tokio::runtime::Runtime,
+    gen_runtime: &tokio::runtime::Runtime,
     offsets_ns: &[u64],
     concurrency: usize,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    gen_cfg: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let home = create_temp_home("creating temp home for goodfetch-mcp open-loop")?;
     let engine = build_bench_engine("open-loop/goodfetch-mcp")?;
     let (network, dialer) = transport::in_memory();
-    let deps = bench_engine_dependencies(home.path(), paused_epoch_clock());
+    let home_path = home.path().to_path_buf();
 
-    let mut bg_set = JoinSet::new();
-    bg_set.spawn(async move {
-        let _ = engine.run_attached(Network::InMemory(network), deps).await;
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let deps = bench_engine_dependencies(&home_path, paused_epoch_clock());
+            let _ = engine.run_attached(Network::InMemory(network), deps).await;
+        },
+        sut_runtime.handle(),
+    );
+
+    let (cli_rx, cli_tx) = match sut_runtime.block_on(setup_mcp_sut(&dialer, &mut sut_set)) {
+        Ok(parts) => parts,
+        Err(err) => {
+            drop(dialer);
+            abort_sut_tasks(sut_runtime, sut_set);
+            return Err(err);
+        }
+    };
+
+    let result = gen_runtime.block_on(async {
+        let mut gen_bg = JoinSet::new();
+        let client = JsonRpcClient::spawn(cli_rx, cli_tx, "open-loop/goodfetch-mcp", &mut gen_bg);
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "goodfetch-bench", "version": "0.0.0" }
+            }
+        });
+        let _ = client.call_verified_raw(0, init_req.to_string()).await?;
+        let initialized_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        client.notify(initialized_notif.to_string())?;
+
+        let outcome = drive_json_rpc_open_loop(
+            &client,
+            offsets_ns,
+            concurrency,
+            "open-loop/goodfetch-mcp",
+            "tools/list",
+            gen_cfg,
+        )
+        .await;
+
+        drop(client);
+        gen_bg.abort_all();
+        while gen_bg.join_next().await.is_some() {}
+        outcome
     });
 
-    let client = setup_mcp_client(&dialer, &mut bg_set).await?;
-    let samples = drive_json_rpc_open_loop(
-        &client,
-        offsets_ns,
-        concurrency,
-        "open-loop/goodfetch-mcp",
-        "tools/list",
-    )
-    .await?;
-
-    drop(client);
     drop(dialer);
-    bg_set.abort_all();
-    while bg_set.join_next().await.is_some() {}
-    Ok(samples)
+    abort_sut_tasks(sut_runtime, sut_set);
+    result
 }
 
 struct DaemonPick;
@@ -592,28 +699,25 @@ fn in_memory_daemon_listener(path: &str) -> (DaemonListener, InMemoryDialer) {
     (listener, dialer)
 }
 
-struct LiveViewArrival {
-    request_index: u64,
-    scheduled_at_ns: u64,
-    depth: u64,
-}
-
 struct LiveViewInFlight {
+    frame_number: u64,
     request_index: u64,
     scheduled_at_ns: u64,
     started_at_ns: u64,
     depth: u64,
 }
 
-/// Real `goodfetch_engine::live_view::FrameSource` driven by an open-loop
-/// arrival queue and paced by viewer acknowledgments so every scheduled frame
-/// traverses `goodfetch_engine::live_view::LiveView` and WebSocket delivery.
+/// Real `goodfetch_engine::live_view::FrameSource` driven by the isolated
+/// open-loop pacer queue and bounded by a parameterized `ack_gate` window
+/// strictly inside the benchmark harness (zero counted work added to Shared
+/// path C6, #4692).
 struct ScheduledLiveViewSource {
-    arrivals_rx: mpsc::UnboundedReceiver<LiveViewArrival>,
-    in_flight_tx: mpsc::UnboundedSender<LiveViewInFlight>,
+    arrivals_rx: mpsc::Receiver<PacedArrival>,
+    in_flight_tx: mpsc::Sender<LiveViewInFlight>,
     ack_gate: Arc<Semaphore>,
     started_tx: Option<oneshot::Sender<()>>,
-    origin: Instant,
+    schedule_origin: Arc<OnceLock<Instant>>,
+    published_frame_seq: u64,
     payload: String,
 }
 
@@ -646,13 +750,21 @@ impl FrameSource for ScheduledLiveViewSource {
                 .recv()
                 .await
                 .ok_or(WatchFailure::ViewerGone)?;
-            let started_at_ns = duration_to_ns(self.origin.elapsed());
-            let _ = self.in_flight_tx.send(LiveViewInFlight {
-                request_index: arrival.request_index,
-                scheduled_at_ns: arrival.scheduled_at_ns,
-                started_at_ns,
-                depth: arrival.depth,
-            });
+            self.published_frame_seq += 1;
+            let started_at_ns = self
+                .schedule_origin
+                .get()
+                .map_or(0, |origin| duration_to_ns(origin.elapsed()));
+            let _ = self
+                .in_flight_tx
+                .send(LiveViewInFlight {
+                    frame_number: self.published_frame_seq,
+                    request_index: arrival.request_index,
+                    scheduled_at_ns: arrival.scheduled_at_ns,
+                    started_at_ns,
+                    depth: arrival.queue_depth,
+                })
+                .await;
             Ok(SourceFrame {
                 width: 1280.0,
                 height: 720.0,
@@ -694,10 +806,10 @@ type LiveViewSocket = tokio_tungstenite::WebSocketStream<
 >;
 
 fn spawn_live_view_daemon(
+    sut_runtime: &tokio::runtime::Runtime,
     home: &Path,
     watched: Arc<BenchWatchedSessions>,
-    bg_set: &mut JoinSet<()>,
-) -> Result<(InMemoryDialer, InMemoryDialer), MicroError> {
+) -> Result<(InMemoryDialer, InMemoryDialer, JoinSet<()>), MicroError> {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: valid semver"),
@@ -718,33 +830,33 @@ fn spawn_live_view_daemon(
         .expect("invariant: literal loopback socket address");
     let deps = bench_engine_dependencies(home, Clock::system());
 
-    bg_set.spawn(async move {
-        let options = DaemonOptions {
-            token: LIVE_VIEW_TOKEN.to_owned(),
-            endpoint: DaemonEndpoint::Unix("open-loop-live-view-rpc".into()),
-            pid: std::process::id(),
-            idle_timeout: Duration::from_millis(50),
-            // LiveView WebSocket viewers are observers and do not register as
-            // holding RPC clients; keep the benchmark daemon alive until
-            // `run_live_view_trial` aborts `bg_set` so slow rates or host load
-            // never trip `DaemonEnd::Idle` mid-trial.
-            keep_alive: true,
-            holds: Holds::new(),
-            succession: Arc::new(DaemonPick),
-            drain: Drain {
-                asked: None,
-                grace: Duration::from_millis(50),
-            },
-            install: None,
-            ops: Ops::default(),
-            websocket: None,
-            accounts: None,
-            live_view: Some(LiveViewAt::Address(live_view_listener, address)),
-            http_listener: None,
-        };
-        let _ = engine.run_daemon(daemon_listener, deps, options).await;
-    });
-    Ok((daemon_dialer, live_view_dialer))
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let options = DaemonOptions {
+                token: LIVE_VIEW_TOKEN.to_owned(),
+                endpoint: DaemonEndpoint::Unix("open-loop-live-view-rpc".into()),
+                pid: std::process::id(),
+                idle_timeout: Duration::from_millis(50),
+                keep_alive: true,
+                holds: Holds::new(),
+                succession: Arc::new(DaemonPick),
+                drain: Drain {
+                    asked: None,
+                    grace: Duration::from_millis(50),
+                },
+                install: None,
+                ops: Ops::default(),
+                websocket: None,
+                accounts: None,
+                live_view: Some(LiveViewAt::Address(live_view_listener, address)),
+                http_listener: None,
+            };
+            let _ = engine.run_daemon(daemon_listener, deps, options).await;
+        },
+        sut_runtime.handle(),
+    );
+    Ok((daemon_dialer, live_view_dialer, sut_set))
 }
 
 async fn connect_live_view_viewer(dialer: &InMemoryDialer) -> Result<LiveViewSocket, MicroError> {
@@ -790,22 +902,41 @@ async fn connect_live_view_viewer(dialer: &InMemoryDialer) -> Result<LiveViewSoc
 
 async fn collect_live_view_frames(
     socket: &mut LiveViewSocket,
-    expected: usize,
+    expected_upper_bound: usize,
     origin: Instant,
-    in_flight_rx: &mut mpsc::UnboundedReceiver<LiveViewInFlight>,
+    in_flight_rx: &mut mpsc::Receiver<LiveViewInFlight>,
     in_flight: &InFlightCounter,
     ack_gate: &Semaphore,
-) -> Result<Vec<ArrivalSample>, MicroError> {
-    let mut samples = Vec::with_capacity(expected);
-    while samples.len() < expected {
-        let Some(Ok(message)) = socket.next().await else {
-            return Err(MicroError::WorkerFailed {
-                brick: "open-loop/live-view".to_owned(),
-                detail: format!(
-                    "LiveView WebSocket closed after {} of {expected} frames",
-                    samples.len()
-                ),
-            });
+    mut final_frame_rx: oneshot::Receiver<u64>,
+) -> Result<(Vec<ArrivalSample>, u64), MicroError> {
+    let mut samples = Vec::with_capacity(expected_upper_bound);
+    let mut coalesced_frames = 0u64;
+    let mut last_seen_frame = 0u64;
+    let mut final_frame_target: Option<u64> = None;
+
+    while final_frame_target.is_none_or(|target| last_seen_frame < target) {
+        let message = tokio::select! {
+            biased;
+            res = &mut final_frame_rx, if final_frame_target.is_none() => {
+                let target = res.unwrap_or(last_seen_frame);
+                final_frame_target = Some(target);
+                if last_seen_frame >= target {
+                    break;
+                }
+                continue;
+            }
+            next = socket.next() => {
+                let Some(Ok(message)) = next else {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "open-loop/live-view".to_owned(),
+                        detail: format!(
+                            "LiveView WebSocket closed after frame {last_seen_frame} (collected {} samples, coalesced {coalesced_frames})",
+                            samples.len()
+                        ),
+                    });
+                };
+                message
+            }
         };
         let Message::Text(text) = message else {
             continue;
@@ -818,7 +949,16 @@ async fn collect_live_view_frames(
         match parsed.get("kind").and_then(Value::as_str) {
             Some("frame") => {
                 let finished_ns = duration_to_ns(origin.elapsed());
-                let ack = json!({ "kind": "acknowledge", "frame": parsed["frame"] });
+                let frame_num =
+                    parsed["frame"]
+                        .as_u64()
+                        .ok_or_else(|| MicroError::WorkerFailed {
+                            brick: "open-loop/live-view".to_owned(),
+                            detail: format!(
+                                "LiveView frame message missing numeric frame id: {parsed}"
+                            ),
+                        })?;
+                let ack = json!({ "kind": "acknowledge", "frame": frame_num });
                 socket
                     .send(Message::text(ack.to_string()))
                     .await
@@ -826,25 +966,38 @@ async fn collect_live_view_frames(
                         brick: "open-loop/live-view".to_owned(),
                         detail: format!("LiveView acknowledge send failed: {err}"),
                     })?;
-                let meta = in_flight_rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| MicroError::WorkerFailed {
-                        brick: "open-loop/live-view".to_owned(),
-                        detail: "missing LiveView in-flight metadata for delivered frame"
-                            .to_owned(),
-                    })?;
-                in_flight.leave();
-                ack_gate.add_permits(1);
+
+                // Align frame_num with in-flight metadata; when ack_window > 1,
+                // intermediate frames overwritten by LiveView's latest-frame
+                // backpressure are drained and their permits returned cleanly.
+                let delivered_meta = loop {
+                    let meta = in_flight_rx
+                        .recv()
+                        .await
+                        .ok_or_else(|| MicroError::WorkerFailed {
+                            brick: "open-loop/live-view".to_owned(),
+                            detail: format!(
+                                "missing LiveView in-flight metadata for delivered frame {frame_num}"
+                            ),
+                        })?;
+                    in_flight.leave();
+                    ack_gate.add_permits(1);
+                    if meta.frame_number == frame_num {
+                        break meta;
+                    }
+                    coalesced_frames += 1;
+                };
+
                 std::hint::black_box(parsed["data"].as_str().map_or(0, str::len));
                 samples.push(ArrivalSample::from_timestamps(
-                    meta.request_index,
-                    meta.scheduled_at_ns,
-                    meta.started_at_ns,
+                    delivered_meta.request_index,
+                    delivered_meta.scheduled_at_ns,
+                    delivered_meta.started_at_ns,
                     finished_ns,
-                    meta.depth,
+                    delivered_meta.depth,
                     None,
                 ));
+                last_seen_frame = frame_num;
             }
             Some("error") => {
                 return Err(MicroError::WorkerFailed {
@@ -855,26 +1008,69 @@ async fn collect_live_view_frames(
             _ => {}
         }
     }
-    Ok(samples)
+    Ok((samples, coalesced_frames))
 }
 
-/// Drives open-loop Live view frame arrivals through a real `Engine::run_daemon`
-/// with `LiveViewAt::Address`, `WatchedSessions`, and a real `tokio_tungstenite`
-/// WebSocket viewer acknowledging each frame.
-async fn run_live_view_trial(offsets_ns: &[u64]) -> Result<Vec<ArrivalSample>, MicroError> {
+fn finalize_live_view_outcome(
+    mut samples: Vec<ArrivalSample>,
+    coalesced_frames: u64,
+    pacer_handle: std::thread::JoinHandle<crate::open_loop::generator::PacerSummary>,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
+    let pacer = pacer_handle.join().map_err(|_| MicroError::WorkerFailed {
+        brick: "open-loop/live-view".to_owned(),
+        detail: "isolated LiveView pacer thread panicked".to_owned(),
+    })?;
+    samples.sort_by_key(|s| s.request_index);
+    let mut resp_hist = HdrHistogram::default_nanos();
+    for sample in &samples {
+        resp_hist.record(sample.response_time_ns);
+    }
+    let generator_health = GeneratorHealthTuple::evaluate(
+        pacer.scheduled_arrivals,
+        pacer.dropped_arrivals,
+        pacer.schedule_lag_histogram.value_at_percentile(99.0),
+        resp_hist.value_at_percentile(99.0),
+    );
+    Ok(OpenLoopDriveOutcome {
+        samples,
+        scheduled_arrivals: pacer.scheduled_arrivals,
+        errored_requests: 0,
+        error_samples: Vec::new(),
+        dropped_arrivals: pacer.dropped_arrivals,
+        coalesced_frames,
+        schedule_lag_histogram: pacer.schedule_lag_histogram,
+        generator_health,
+        pacer_thread_id: pacer.pacer_thread_id,
+        pinning_applied: pacer.pinning_applied,
+    })
+}
+
+/// Drives open-loop Live view frame arrivals on disjoint SUT and Generator
+/// runtimes with a parameterized `ack_window` semaphore strictly inside the
+/// benchmark harness (#4692).
+fn run_live_view_trial_isolated(
+    sut_runtime: &tokio::runtime::Runtime,
+    gen_runtime: &tokio::runtime::Runtime,
+    offsets_ns: &[u64],
+    ack_window: usize,
+    gen_cfg: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let home = create_temp_home("creating temp home for live-view open-loop")?;
-    let (arrivals_tx, arrivals_rx) = mpsc::unbounded_channel();
-    let (in_flight_tx, mut in_flight_rx) = mpsc::unbounded_channel();
-    let ack_gate = Arc::new(Semaphore::new(1));
+    let (arrivals_tx, arrivals_rx) = mpsc::channel::<PacedArrival>(gen_cfg.queue_capacity.max(1));
+    let keep_arrivals_open = arrivals_tx.clone();
+    let bounded_ack_window = ack_window.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW);
+    let (in_flight_tx, mut in_flight_rx) = mpsc::channel(bounded_ack_window + 1);
+    let ack_gate = Arc::new(Semaphore::new(bounded_ack_window));
     let (started_tx, started_rx) = oneshot::channel();
-    let origin = now_instant();
+    let schedule_origin = Arc::new(OnceLock::new());
 
     let source = ScheduledLiveViewSource {
         arrivals_rx,
         in_flight_tx,
         ack_gate: Arc::clone(&ack_gate),
         started_tx: Some(started_tx),
-        origin,
+        schedule_origin: Arc::clone(&schedule_origin),
+        published_frame_seq: 0,
         payload: "A".repeat(24 * 1024),
     };
     let (_tabs_tx, tabs_rx) = watch::channel(vec![PageId("page-live-bench".to_owned())]);
@@ -888,60 +1084,58 @@ async fn run_live_view_trial(offsets_ns: &[u64]) -> Result<Vec<ArrivalSample>, M
         source: std::sync::Mutex::new(Some(Box::new(source))),
     });
 
-    let mut bg_set = JoinSet::new();
-    let (_daemon_dialer, live_view_dialer) =
-        spawn_live_view_daemon(home.path(), watched, &mut bg_set)?;
-    let mut socket = connect_live_view_viewer(&live_view_dialer).await?;
+    let (_daemon_dialer, live_view_dialer, sut_set) =
+        spawn_live_view_daemon(sut_runtime, home.path(), watched)?;
 
-    started_rx.await.map_err(|_| MicroError::WorkerFailed {
-        brick: "open-loop/live-view".to_owned(),
-        detail: "LiveView FrameSource never started".to_owned(),
-    })?;
+    let mut pacer_handle_slot: Option<std::thread::JoinHandle<PacerSummary>> = None;
+    let result = gen_runtime.block_on(async {
+        let mut socket = connect_live_view_viewer(&live_view_dialer).await?;
+        started_rx.await.map_err(|_| MicroError::WorkerFailed {
+            brick: "open-loop/live-view".to_owned(),
+            detail: "LiveView FrameSource never started".to_owned(),
+        })?;
 
-    let in_flight = Arc::new(InFlightCounter::default());
-    let schedule_origin = now_instant();
-    let offsets_owned = offsets_ns.to_vec();
-    let in_flight_sched = Arc::clone(&in_flight);
-    let mut sched_set = JoinSet::new();
-    sched_set.spawn(async move {
-        for (index, scheduled_ns) in offsets_owned.into_iter().enumerate() {
-            let target_instant = schedule_origin + Duration::from_nanos(scheduled_ns);
-            tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
-            let depth = in_flight_sched.enter();
-            let scheduled_from_origin = duration_to_ns(
-                target_instant
-                    .checked_duration_since(origin)
-                    .unwrap_or_default(),
-            );
-            if arrivals_tx
-                .send(LiveViewArrival {
-                    request_index: u64::try_from(index).unwrap_or(0),
-                    scheduled_at_ns: scheduled_from_origin,
-                    depth,
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
+        let origin = now_instant();
+        let _ = schedule_origin.set(origin);
+        let in_flight = Arc::new(InFlightCounter::default());
+        let (final_frame_tx, final_frame_rx) = oneshot::channel::<u64>();
+        let pacer_handle = spawn_isolated_pacer(
+            offsets_ns.to_vec(),
+            origin,
+            arrivals_tx,
+            Arc::clone(&in_flight),
+            gen_cfg.clone(),
+            Some(final_frame_tx),
+            "open-loop/live-view",
+        )?;
+        pacer_handle_slot = Some(pacer_handle);
+
+        let (samples, coalesced_frames) = collect_live_view_frames(
+            &mut socket,
+            offsets_ns.len(),
+            origin,
+            &mut in_flight_rx,
+            &in_flight,
+            &ack_gate,
+            final_frame_rx,
+        )
+        .await?;
+
+        let _ = socket.close(None).await;
+        drop(keep_arrivals_open);
+        let pacer_handle = pacer_handle_slot
+            .take()
+            .expect("invariant: pacer handle initialized before frame collection");
+        finalize_live_view_outcome(samples, coalesced_frames, pacer_handle)
     });
 
-    let mut samples = collect_live_view_frames(
-        &mut socket,
-        offsets_ns.len(),
-        origin,
-        &mut in_flight_rx,
-        &in_flight,
-        &ack_gate,
-    )
-    .await?;
-
-    let _ = socket.close(None).await;
-    while sched_set.join_next().await.is_some() {}
-    bg_set.abort_all();
-    while bg_set.join_next().await.is_some() {}
-    samples.sort_by_key(|s| s.request_index);
-    Ok(samples)
+    // Abort SUT tasks first so `ScheduledLiveViewSource` drops `arrivals_rx`,
+    // allowing the OS pacer thread to observe `Closed` and exit immediately on error.
+    abort_sut_tasks(sut_runtime, sut_set);
+    if let Some(pacer_handle) = pacer_handle_slot {
+        let _ = pacer_handle.join();
+    }
+    result
 }
 
 #[derive(Clone, Default)]
@@ -978,10 +1172,10 @@ impl BlockClassifier for NoBlockClassifier {
     }
 }
 
-async fn setup_collie_pool_session(
+fn spawn_collie_pool_sut(
+    sut_runtime: &tokio::runtime::Runtime,
     home: &Path,
-    bg_set: &mut JoinSet<()>,
-) -> Result<(JsonRpcClient, InMemoryDialer, CertifiedFakeCdpWs, String), MicroError> {
+) -> Result<(InMemoryDialer, CertifiedFakeCdpWs, JoinSet<()>), MicroError> {
     let fake_cdp =
         CertifiedFakeCdpWs::start(CertifiedFakeCdp::new()).map_err(|source| MicroError::Io {
             context: "starting CertifiedFakeCdp WebSocket for collie-pool open-loop".to_owned(),
@@ -1007,136 +1201,146 @@ async fn setup_collie_pool_session(
 
     let (network, dialer) = transport::in_memory();
     let deps = bench_engine_dependencies(home, Clock::system());
-    bg_set.spawn(async move {
-        let _ = engine.run_attached(Network::InMemory(network), deps).await;
-    });
-
-    let (reader, writer) = dialer
-        .connect()
-        .await
-        .map_err(|err| MicroError::WorkerFailed {
-            brick: "open-loop/collie-pool".to_owned(),
-            detail: format!("dialing Collie pool engine failed: {err}"),
-        })?
-        .split();
-    let client = JsonRpcClient::spawn(reader, writer, "open-loop/collie-pool", bg_set);
-
-    let _ = client.call_raw(0, hello_json_line()).await?;
-    let _ = client
-        .call_method(
-            1,
-            "run.start",
-            &json!({
-                "run_id": "open-loop-collie-pool",
-                "settings": { "browser": { "headless": false } }
-            }),
-        )
-        .await?;
-    let session_reply = client
-        .call_method(
-            2,
-            "run.new_session",
-            &json!({ "run_id": "open-loop-collie-pool" }),
-        )
-        .await?;
-    let session_id = session_reply["result"]["session_id"]
-        .as_str()
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: "open-loop/collie-pool".to_owned(),
-            detail: format!("run.new_session missing session_id: {session_reply}"),
-        })?
-        .to_owned();
-    Ok((client, dialer, fake_cdp, session_id))
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let _ = engine.run_attached(Network::InMemory(network), deps).await;
+        },
+        sut_runtime.handle(),
+    );
+    Ok((dialer, fake_cdp, sut_set))
 }
 
-/// Drives open-loop arrivals against Collie's real browser/session pool
-/// (`goodfetch-engine::Engine` + `goodfetch_page::contribution_with` +
-/// `Launcher::cdp_endpoint` backed by `CertifiedFakeCdp`), opening and closing
-/// pooled pages via real `run.new_session` -> `session.new_page` ->
-/// `page.close` RPCs.
-async fn run_collie_pool_trial(
+async fn run_collie_pool_page_roundtrip(
+    client: &JsonRpcClient,
+    session_id: &str,
+    base_id: u64,
+) -> Result<ArrivalOutcome, MicroError> {
+    let open_line = json!({
+        "jsonrpc": "2.0",
+        "id": base_id,
+        "method": "session.new_page",
+        "params": { "session_id": session_id },
+    })
+    .to_string();
+    let open_raw = client.call_raw(base_id, open_line).await?;
+    let opened = match inspect_json_rpc_reply(&open_raw) {
+        Ok(val) => val,
+        Err(err) => {
+            return Ok(ArrivalOutcome::Failed {
+                detail: format!("session.new_page id={base_id}: {err}"),
+            });
+        }
+    };
+    let Some(page_id) = opened["result"]["page_id"].as_str().map(str::to_owned) else {
+        return Ok(ArrivalOutcome::Failed {
+            detail: format!("session.new_page missing page_id: {opened}"),
+        });
+    };
+    let close_line = json!({
+        "jsonrpc": "2.0",
+        "id": base_id + 1,
+        "method": "page.close",
+        "params": { "page_id": page_id },
+    })
+    .to_string();
+    let close_raw = client.call_raw(base_id + 1, close_line).await?;
+    match inspect_json_rpc_reply(&close_raw) {
+        Ok(closed) => {
+            std::hint::black_box(closed);
+            Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
+        }
+        Err(err) => Ok(ArrivalOutcome::Failed {
+            detail: format!("page.close id={}: {err}", base_id + 1),
+        }),
+    }
+}
+
+/// Drives open-loop arrivals against Collie's real browser/session pool on the
+/// SUT runtime from an isolated Generator runtime and OS pacer thread.
+fn run_collie_pool_trial(
+    sut_runtime: &tokio::runtime::Runtime,
+    gen_runtime: &tokio::runtime::Runtime,
     offsets_ns: &[u64],
     concurrency: usize,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    gen_cfg: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let home = create_temp_home("creating temp home for collie-pool open-loop")?;
-    let mut bg_set = JoinSet::new();
-    let (client, dialer, fake_cdp, session_id) =
-        setup_collie_pool_session(home.path(), &mut bg_set).await?;
+    let (dialer, fake_cdp, sut_set) = spawn_collie_pool_sut(sut_runtime, home.path())?;
 
-    let concurrency_gate = Arc::new(Semaphore::new(concurrency.clamp(1, 8)));
-    let origin = now_instant();
-    let in_flight = Arc::new(InFlightCounter::default());
-    let mut requests_set: JoinSet<Result<ArrivalSample, MicroError>> = JoinSet::new();
+    let result = gen_runtime.block_on(async {
+        let mut gen_bg = JoinSet::new();
+        let (reader, writer) = dialer
+            .connect()
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "open-loop/collie-pool".to_owned(),
+                detail: format!("dialing Collie pool engine failed: {err}"),
+            })?
+            .split();
+        let client = JsonRpcClient::spawn(reader, writer, "open-loop/collie-pool", &mut gen_bg);
 
-    for (index, &scheduled_ns) in offsets_ns.iter().enumerate() {
-        let target_instant = origin + Duration::from_nanos(scheduled_ns);
-        tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
+        let _ = client.call_verified_raw(0, hello_json_line()).await?;
+        let _ = client
+            .call_method(
+                1,
+                "run.start",
+                &json!({
+                    "run_id": "open-loop-collie-pool",
+                    "settings": { "browser": { "headless": false } }
+                }),
+            )
+            .await?;
+        let session_reply = client
+            .call_method(
+                2,
+                "run.new_session",
+                &json!({ "run_id": "open-loop-collie-pool" }),
+            )
+            .await?;
+        let session_id = session_reply["result"]["session_id"]
+            .as_str()
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: "open-loop/collie-pool".to_owned(),
+                detail: format!("run.new_session missing session_id: {session_reply}"),
+            })?
+            .to_owned();
 
-        let depth = in_flight.enter();
-        let client_ref = client.clone();
-        let session_ref = session_id.clone();
-        let gate_ref = Arc::clone(&concurrency_gate);
-        let in_flight_ref = Arc::clone(&in_flight);
-        let base_id = 10 + u64::try_from(index).unwrap_or(0) * 2;
+        let outcome =
+            drive_isolated_open_loop(
+                offsets_ns,
+                concurrency.clamp(1, 8),
+                "open-loop/collie-pool",
+                gen_cfg,
+                |req_index| {
+                    let client_ref = client.clone();
+                    let session_ref = session_id.clone();
+                    let base_id = 10 + req_index * 2;
+                    async move {
+                        run_collie_pool_page_roundtrip(&client_ref, &session_ref, base_id).await
+                    }
+                },
+            )
+            .await;
 
-        requests_set.spawn(async move {
-            let _permit =
-                gate_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|err| MicroError::WorkerFailed {
-                        brick: "open-loop/collie-pool".to_owned(),
-                        detail: format!("collie-pool semaphore closed: {err}"),
-                    })?;
-            let started_ns = duration_to_ns(origin.elapsed());
-            let opened = client_ref
-                .call_method(
-                    base_id,
-                    "session.new_page",
-                    &json!({ "session_id": session_ref }),
-                )
-                .await?;
-            let page_id = opened["result"]["page_id"]
-                .as_str()
-                .ok_or_else(|| MicroError::WorkerFailed {
-                    brick: "open-loop/collie-pool".to_owned(),
-                    detail: format!("session.new_page missing page_id: {opened}"),
-                })?
-                .to_owned();
-            let closed = client_ref
-                .call_method(base_id + 1, "page.close", &json!({ "page_id": page_id }))
-                .await?;
-            let finished_ns = duration_to_ns(origin.elapsed());
-            in_flight_ref.leave();
-            std::hint::black_box(closed);
-            Ok(ArrivalSample::from_timestamps(
-                u64::try_from(index).unwrap_or(0),
-                scheduled_ns,
-                started_ns,
-                finished_ns,
-                depth,
-                None,
-            ))
-        });
-    }
+        let finish_id = 10 + u64::try_from(offsets_ns.len()).unwrap_or(0) * 2 + 10;
+        let _ = client
+            .call_method(
+                finish_id,
+                "run.finish",
+                &json!({ "run_id": "open-loop-collie-pool" }),
+            )
+            .await;
+        drop(client);
+        gen_bg.abort_all();
+        while gen_bg.join_next().await.is_some() {}
+        outcome
+    });
 
-    let mut samples = collect_join_set(requests_set, "open-loop/collie-pool").await?;
-    samples.sort_by_key(|s| s.request_index);
-
-    let finish_id = 10 + u64::try_from(offsets_ns.len()).unwrap_or(0) * 2 + 10;
-    let _ = client
-        .call_method(
-            finish_id,
-            "run.finish",
-            &json!({ "run_id": "open-loop-collie-pool" }),
-        )
-        .await;
-    drop(client);
     drop(dialer);
-    bg_set.abort_all();
-    while bg_set.join_next().await.is_some() {}
+    abort_sut_tasks(sut_runtime, sut_set);
     drop(fake_cdp);
-    Ok(samples)
+    result
 }
 
 /// Typed `MemoryTables` table storing each domain's `next_allowed` timestamp so
@@ -1299,107 +1503,82 @@ async fn acquire_politeness_permit(
     Ok((permit, earliest_allowed, actual_send))
 }
 
-/// Drives real multi-domain `goodfetch_engine::politeness::Politeness::own`
-/// with persisted `MemoryTables` delay state under open-loop arrivals, measuring
-/// both response time and Politeness delay jitter (`actual_send - earliest_allowed`).
-async fn run_politeness_jitter_trial(
+/// Drives real multi-domain `goodfetch_engine::politeness::Politeness::own` on
+/// the SUT runtime from an isolated Generator runtime and OS pacer thread.
+fn run_politeness_jitter_trial(
+    sut_runtime: &tokio::runtime::Runtime,
+    gen_runtime: &tokio::runtime::Runtime,
     offsets_ns: &[u64],
     concurrency: usize,
-) -> Result<Vec<ArrivalSample>, MicroError> {
+    gen_cfg: &IsolatedGeneratorConfig,
+) -> Result<OpenLoopDriveOutcome, MicroError> {
     let domain_count = concurrency.clamp(2, 4);
     let domains: Vec<String> = (0..domain_count)
         .map(|d| format!("politeness-{d}.l2-openloop.invalid"))
         .collect();
 
-    let (_handle, mut own) = Politeness::own(&PolitenessOptions::default());
-    let rule = SharedRule::new(PerDomainDelayRule {
-        delay: POLITENESS_DOMAIN_DELAY,
-        concurrency: 1,
-    });
-    let holder = Holder {
-        run_id: "l2-openloop-politeness".to_owned(),
-        epoch: 1,
-        run_folder: PathBuf::from("l2-openloop"),
-        delegates: false,
-    };
-
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PolitenessCmd>();
-    let mut actor_set = JoinSet::new();
-    actor_set.spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                PolitenessCmd::Take { domain, now, reply } => {
-                    let taken = own.take(&domain, &holder, &rule, now);
-                    let _ = reply.send(taken);
-                }
-                PolitenessCmd::GiveBack { permit, now } => {
-                    let _ = own.give_back(&permit, &rule, Ending::Done, now);
+    let mut sut_set = JoinSet::new();
+    sut_set.spawn_on(
+        async move {
+            let (_handle, mut own) = Politeness::own(&PolitenessOptions::default());
+            let rule = SharedRule::new(PerDomainDelayRule {
+                delay: POLITENESS_DOMAIN_DELAY,
+                concurrency: 1,
+            });
+            let holder = Holder {
+                run_id: "l2-openloop-politeness".to_owned(),
+                epoch: 1,
+                run_folder: PathBuf::from("l2-openloop"),
+                delegates: false,
+            };
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    PolitenessCmd::Take { domain, now, reply } => {
+                        let taken = own.take(&domain, &holder, &rule, now);
+                        let _ = reply.send(taken);
+                    }
+                    PolitenessCmd::GiveBack { permit, now } => {
+                        let _ = own.give_back(&permit, &rule, Ending::Done, now);
+                    }
                 }
             }
-        }
+        },
+        sut_runtime.handle(),
+    );
+
+    let result = gen_runtime.block_on(async {
+        drive_isolated_open_loop(
+            offsets_ns,
+            concurrency.clamp(1, 32),
+            "open-loop/politeness-jitter",
+            gen_cfg,
+            |req_idx| {
+                let domain_idx = usize::try_from(req_idx).unwrap_or(0) % domains.len();
+                let domain = domains[domain_idx].clone();
+                let tx = cmd_tx.clone();
+                async move {
+                    let (permit, earliest_allowed, actual_send) =
+                        acquire_politeness_permit(&tx, &domain).await?;
+                    let jitter_ns = actual_send
+                        .duration_since(earliest_allowed)
+                        .map_or(0, duration_to_ns);
+                    let _ = tx.send(PolitenessCmd::GiveBack {
+                        permit,
+                        now: actual_send,
+                    });
+                    Ok(ArrivalOutcome::Succeeded {
+                        jitter_ns: Some(jitter_ns),
+                    })
+                }
+            },
+        )
+        .await
     });
 
-    let origin = now_instant();
-    let in_flight = Arc::new(InFlightCounter::default());
-    let mut requests_set: JoinSet<Result<ArrivalSample, MicroError>> = JoinSet::new();
-
-    for (index, &scheduled_ns) in offsets_ns.iter().enumerate() {
-        let target_instant = origin + Duration::from_nanos(scheduled_ns);
-        tokio::time::sleep_until(tokio::time::Instant::from_std(target_instant)).await;
-
-        let depth = in_flight.enter();
-        let domain = domains[index % domains.len()].clone();
-        let tx = cmd_tx.clone();
-        let in_flight_ref = Arc::clone(&in_flight);
-
-        requests_set.spawn(async move {
-            let started_ns = duration_to_ns(origin.elapsed());
-            let (permit, earliest_allowed, actual_send) =
-                acquire_politeness_permit(&tx, &domain).await?;
-            let jitter_ns = actual_send
-                .duration_since(earliest_allowed)
-                .map_or(0, duration_to_ns);
-            let _ = tx.send(PolitenessCmd::GiveBack {
-                permit,
-                now: actual_send,
-            });
-            let finished_ns = duration_to_ns(origin.elapsed());
-            in_flight_ref.leave();
-            Ok(ArrivalSample::from_timestamps(
-                u64::try_from(index).unwrap_or(0),
-                scheduled_ns,
-                started_ns,
-                finished_ns,
-                depth,
-                Some(jitter_ns),
-            ))
-        });
-    }
-
-    let mut samples = collect_join_set(requests_set, "open-loop/politeness-jitter").await?;
-    samples.sort_by_key(|s| s.request_index);
     drop(cmd_tx);
-    while actor_set.join_next().await.is_some() {}
-    Ok(samples)
-}
-
-async fn collect_join_set(
-    mut set: JoinSet<Result<ArrivalSample, MicroError>>,
-    brick: &str,
-) -> Result<Vec<ArrivalSample>, MicroError> {
-    let mut samples = Vec::with_capacity(set.len());
-    while let Some(joined) = set.join_next().await {
-        let sample = joined.map_err(|err| MicroError::WorkerFailed {
-            brick: brick.to_owned(),
-            detail: format!("open-loop request task panicked or cancelled: {err}"),
-        })??;
-        samples.push(sample);
-    }
-    Ok(samples)
-}
-
-fn duration_to_ns(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+    abort_sut_tasks(sut_runtime, sut_set);
+    result
 }
 
 #[cfg(test)]
@@ -1412,10 +1591,35 @@ mod tests {
         // hold RPC presence, so the benchmark daemon must stay alive until all
         // scheduled frames are delivered and acknowledged.
         let offsets_ns = [0, 35_000_000, 70_000_000];
-        let runtime = build_runtime("open-loop/live-view", 2, 2).expect("build runtime");
-        let samples = runtime
-            .block_on(run_live_view_trial(&offsets_ns))
-            .expect("live-view trial must deliver all frames without idle disconnect");
-        assert_eq!(samples.len(), offsets_ns.len());
+        let outcome =
+            run_live_view_trial_with_ack_window(&offsets_ns, 1, &OpenLoopCorePlan::default())
+                .expect("live-view trial must deliver all frames without idle disconnect");
+        assert_eq!(outcome.samples.len(), offsets_ns.len());
+        assert_eq!(outcome.coalesced_frames, 0);
+    }
+
+    #[test]
+    fn live_view_parameterized_ack_window_completes_without_deadlock_or_drift() {
+        // Burst 12 frames 250 us apart with ack_window = 4: LiveView's
+        // latest-frame backpressure may coalesce intermediate frames while
+        // every delivered sample retains exact request metadata and the trial
+        // completes cleanly on the final frame.
+        let offsets_ns: Vec<u64> = (0..12_u64).map(|i| i * 250_000).collect();
+        let outcome =
+            run_live_view_trial_with_ack_window(&offsets_ns, 4, &OpenLoopCorePlan::default())
+                .expect("live-view trial with ack_window=4 must complete cleanly");
+        assert_eq!(outcome.scheduled_arrivals, 12);
+        assert_eq!(
+            outcome.samples.len() as u64 + outcome.coalesced_frames,
+            12,
+            "every dispatched frame must be either delivered or accounted as coalesced"
+        );
+        assert!(
+            outcome
+                .samples
+                .last()
+                .is_some_and(|s| s.request_index == 11),
+            "final scheduled frame must always be delivered"
+        );
     }
 }

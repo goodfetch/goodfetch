@@ -1,11 +1,15 @@
-//! Paired-block statistical inference for Layer 3 Standings (spec #4144,
-//! ticket #4173, amended by spec #4659 / ticket #4444).
+//! Paired-block and unpaired nonparametric statistical inference for Goodfetch
+//! benchmarks (spec #4144, ticket #4173; amended by spec #4659 / ticket #4444
+//! and spec #4661 / ticket #4693).
 //!
 //! Size: one concern — the paired-block statistical inference engine (exact
 //! sign-flip permutation, Hodges-Lehmann point estimates and test-inversion
 //! intervals, confirmatory block-count floors, manifest-joined cell pairing,
 //! ordinal-only Lachin worst-rank, Wilson completion-rate intervals, and
-//! single-family Holm-Bonferroni correction) kept cohesive in one module.
+//! single-family Holm-Bonferroni correction) kept cohesive in one module,
+//! re-exporting dedicated submodules for studentized permutation
+//! Brunner-Munzel (`brunner_munzel`) and Harrell-Davis Shift Function deciles
+//! (`shift_function`).
 //!
 //! Computes intra-block log-ratios with exact paired-block sign-flip
 //! permutation (`2^n` exhaustive enumeration for `n <= 20`, Phipson-Smyth
@@ -20,6 +24,21 @@
 //! worst-rank failure handling alongside completed-pair effect ratios and
 //! Wilson 95% completion-rate intervals, and single-family Holm-Bonferroni
 //! correction across a campaign's full pre-registered claims manifest.
+
+mod beta;
+pub mod brunner_munzel;
+pub mod shift_function;
+
+pub use brunner_munzel::{
+    BrunnerMunzelConfig, BrunnerMunzelError, BrunnerMunzelResult, BrunnerMunzelStatistic,
+    DEFAULT_BM_EXACT_COMBINATION_LIMIT, DEFAULT_BM_PERMUTATION_RESAMPLES, DEFAULT_BM_SEED,
+    PermutationMode, brunner_munzel_permutation,
+};
+pub use shift_function::{
+    DEFAULT_SHIFT_BOOTSTRAP_RESAMPLES, DEFAULT_SHIFT_DECILES, DEFAULT_SHIFT_SEED,
+    ShiftDecileComparison, ShiftFunctionConfig, ShiftFunctionError, ShiftFunctionResult,
+    harrell_davis_quantile, shift_function, shift_function_deciles,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

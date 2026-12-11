@@ -661,3 +661,438 @@ exit 0\n",
         lines[1]
     );
 }
+
+#[cfg(unix)]
+fn write_stub_oha_script(dir: &Path, log_file: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stub_oha = dir.join("stub-oha.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'oha 1.4.0'; exit 0; fi\n\
+echo \"$*\" >> '{}'\n\
+cat <<'EOF'\n\
+{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.0015,\"requestsPerSec\":600.0}},\"latencyPercentiles\":{{\"p95\":0.003,\"p99\":0.005}},\"statusCodeDistribution\":{{\"200\":600}},\"errorDistribution\":{{}}}}\n\
+EOF\n",
+        log_file.display()
+    );
+    std::fs::write(&stub_oha, script).expect("write stub oha");
+    std::fs::set_permissions(&stub_oha, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub oha");
+    stub_oha
+}
+
+#[cfg(unix)]
+fn run_headroom_cli_case(
+    target_rps: &str,
+    quiet_cores: &str,
+    oha_bin: &str,
+    json_out: Option<&Path>,
+    lock_path: &Path,
+) -> std::process::Output {
+    let mut args = vec![
+        "certify-headroom".to_owned(),
+        "--target-rps".to_owned(),
+        target_rps.to_owned(),
+        "--duration-secs".to_owned(),
+        "1".to_owned(),
+        "--concurrency".to_owned(),
+        "4".to_owned(),
+        "--allow-dev-slot".to_owned(),
+        "--quiet-cores".to_owned(),
+        quiet_cores.to_owned(),
+        "--allow-invalidated-artifact".to_owned(),
+        "--oha-bin".to_owned(),
+        oha_bin.to_owned(),
+        "--lock-path".to_owned(),
+        lock_path.to_str().expect("utf-8").to_owned(),
+    ];
+    if let Some(json) = json_out {
+        args.push("--json".to_owned());
+        args.push(json.to_str().expect("utf-8").to_owned());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    {
+        // Isolate `/proc/net/netstat` (`TcpExt.ListenOverflows`) from parallel Proving ground
+        // tests in other nextest slots without modifying production code or nextest config.
+        let test_unshare = Path::new("/usr/local/libexec/goodfetch-test-tools/unshare");
+        if test_unshare.is_file() {
+            let bench = crate::bench_bin();
+            return std::process::Command::new(test_unshare)
+                .args([
+                    "-Urn",
+                    "sh",
+                    "-c",
+                    "PATH=\"/usr/sbin:/sbin:$PATH\" ip link set lo up && exec \"$@\"",
+                    "--",
+                ])
+                .arg(&bench)
+                .args(&refs)
+                .output()
+                .expect("goodfetch-bench binary must launch inside isolated test netns");
+        }
+    }
+    run_cli(&refs)
+}
+
+#[cfg(unix)]
+#[test]
+fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missing_binary() {
+    use goodfetch_bench::headroom::{
+        HEADROOM_REPORT_SCHEMA_VERSION, HeadroomBreach, HeadroomReport,
+    };
+    use goodfetch_bench::session::discover_host_topology;
+
+    let dir = TempDir::new().expect("temp dir");
+    let lock_path = dir.path().join("headroom.lock");
+    let log_file = dir.path().join("oha-invocations.log");
+    let stub_oha = write_stub_oha_script(dir.path(), &log_file);
+    let quiet_cores_arg = discover_host_topology()
+        .filter(|topo| topo.physical_cores.len() >= 3)
+        .map_or_else(
+            || "0,1,2".to_owned(),
+            |topo| {
+                format!(
+                    "{},{},{}",
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                    topo.physical_cores[2].primary_cpu
+                )
+            },
+        );
+    let oha_str = stub_oha.to_str().expect("utf-8");
+
+    // 1. Passing certification: 600 req/s >= 3 * 150 req/s, low PG CPU, 0 listen overflows.
+    let pass_json = dir.path().join("headroom-pass.json");
+    let pass = run_headroom_cli_case(
+        "150",
+        &quiet_cores_arg,
+        oha_str,
+        Some(&pass_json),
+        &lock_path,
+    );
+    assert!(
+        pass.status.success(),
+        "passing headroom certification failed: stderr={}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let pass_report: HeadroomReport =
+        serde_json::from_str(&std::fs::read_to_string(&pass_json).expect("read pass json"))
+            .expect("parse pass HeadroomReport");
+    assert_eq!(pass_report.schema_version, HEADROOM_REPORT_SCHEMA_VERSION);
+    assert!(pass_report.certified);
+    assert!(pass_report.achieved_ratio >= 3.0);
+    assert!(pass_report.benchmark_observations_enabled);
+    assert_eq!(pass_report.proving_ground_workers, 1);
+    assert_eq!(pass_report.breaches, Vec::<HeadroomBreach>::new());
+    let invoked = std::fs::read_to_string(&log_file).expect("read oha log");
+    assert!(
+        invoked.contains("--no-tui --output-format json -z 1s -c 4 -H Host: realistic.localhost:")
+    );
+
+    // 2. Fail-closed headroom ratio breach: 600 req/s / 250 req/s = 2.4x < 3.0x.
+    let fail_json = dir.path().join("headroom-fail.json");
+    let fail = run_headroom_cli_case(
+        "250",
+        &quiet_cores_arg,
+        oha_str,
+        Some(&fail_json),
+        &lock_path,
+    );
+    assert!(
+        !fail.status.success(),
+        "headroom ratio breach (< 3x) must fail closed"
+    );
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("insufficient_headroom_ratio"));
+    let fail_report: HeadroomReport =
+        serde_json::from_str(&std::fs::read_to_string(&fail_json).expect("read fail json"))
+            .expect("parse fail HeadroomReport");
+    assert!(!fail_report.certified);
+    assert!(
+        fail_report
+            .breaches
+            .iter()
+            .any(|b| matches!(b, HeadroomBreach::InsufficientHeadroomRatio { .. }))
+    );
+
+    // 3. Fail-closed missing oha binary.
+    let missing = run_headroom_cli_case(
+        "100",
+        &quiet_cores_arg,
+        "/nonexistent-goodfetch-oha",
+        None,
+        &lock_path,
+    );
+    assert!(
+        !missing.status.success(),
+        "missing oha binary must fail closed"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_stderr.contains("unsupported_on_os") && missing_stderr.contains("oha"));
+}
+
+mod wan_network_shaping {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use goodfetch_bench::compare::{
+        CampaignTier, CompareRequest, run_competitive_campaign_with_backend,
+    };
+    use goodfetch_bench::competitor::LifecycleKind;
+    use goodfetch_bench::identity::{HostIdentity, HostSystemMetadata};
+    use goodfetch_bench::network::{
+        NetAdminPrivilege, NetworkShapingCapabilities, ResolvedNetworkPlan, WanProfileSpec,
+        validate_wan_shaping_capability,
+    };
+    use goodfetch_bench::proving_ground::{
+        build_serve_command_args, build_veth_serve_command_args,
+    };
+    use goodfetch_bench::schema::MicroError;
+    use goodfetch_bench::session::format_utc_now;
+    use goodfetch_bench::types::{
+        CommandSpec, CoreIsolationMode, ExecutionClass, HostCapabilities, HostError,
+        HostFailureStatus, HostProbe, NetworkLatencyProfile, NetworkShaperMode,
+        OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ThermalState,
+        TransparentHugePagesState, WorkloadRun,
+    };
+    use goodfetch_bench::{HostBackend, IdentityContext};
+
+    struct UnprivilegedLinuxBackend;
+
+    impl HostBackend for UnprivilegedLinuxBackend {
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: OptionalCapabilityState::Available {
+                        detail: "1".to_owned(),
+                    },
+                    cgroup_v2: OptionalCapabilityState::Available {
+                        detail: "user.slice delegated".to_owned(),
+                    },
+                    tc_netem: OptionalCapabilityState::Unavailable {
+                        reason: "CAP_NET_ADMIN and netns/ifb unavailable".to_owned(),
+                    },
+                    valgrind: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<HostProbe, HostError> {
+            Ok(HostProbe {
+                cpu_idle_percent: Some(98.0),
+                cpu_psi_some_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(85.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.0),
+                disk_busy_percent: Some(0.1),
+                thermal_state: ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.0),
+                thp_state: TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            })
+        }
+
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Test Node".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "7.0.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(false),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("test-node".to_owned()),
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn run_workload(&self, _spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+            Err(HostError::ExecutionFailed {
+                detail: "unused in fail-closed network capability test".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn strict_exclusive_wan_compare_fails_closed_with_invalidated_network_without_degrading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("compare-wan.lock");
+        let backend = UnprivilegedLinuxBackend;
+
+        for profile in [
+            NetworkLatencyProfile::Rtt20,
+            NetworkLatencyProfile::Rtt100,
+            NetworkLatencyProfile::Rtt300,
+        ] {
+            // Even with `netem = false`, strict-exclusive + non-local WAN MUST NOT
+            // silently degrade to loopback or proxy sleep timers; it must fail closed
+            // with HostError::InvalidatedNetwork.
+            let req = CompareRequest {
+                campaign: "wan-fail-closed".to_owned(),
+                tier: CampaignTier::Core,
+                competitors: vec!["foxhound".to_owned()],
+                scenarios: vec!["raw".to_owned()],
+                blocks: 1,
+                warmup_iterations: 0,
+                pages: 1,
+                concurrency: 1,
+                lifecycle: LifecycleKind::Cold,
+                include_base_default: false,
+                allow_dev_slot: false,
+                quiet_cores: Vec::new(),
+                allow_invalidated_artifact: false,
+                network_profile: profile,
+                netem: false,
+                seed: 4691,
+                trial_timeout: Duration::from_secs(10),
+                redo_ledger: None,
+                redo_reason: None,
+                collie_ablation: None,
+                base_bin: None,
+                peak_bin: None,
+                registry_dir: None,
+                workspace_root: None,
+                proving_ground_bin: None,
+                lock_path: Some(lock_path.clone()),
+                ndjson_out: None,
+                json_out: None,
+                reproduction_command: format!(
+                    "goodfetch-bench compare --network-profile {}",
+                    profile.proving_ground_arg()
+                ),
+            };
+            let err = run_competitive_campaign_with_backend(&req, &backend)
+                .expect_err("strict-exclusive WAN without shaping capability must fail closed");
+            match &err {
+                MicroError::Host(host_err) => {
+                    assert_eq!(
+                        host_err.failure_status(),
+                        Some(HostFailureStatus::InvalidatedNetwork),
+                        "expected InvalidatedNetwork for {}, got: {err}",
+                        profile.proving_ground_arg()
+                    );
+                }
+                other => panic!(
+                    "expected MicroError::Host(InvalidatedNetwork) for {}, got: {other:?}",
+                    profile.proving_ground_arg()
+                ),
+            }
+            assert!(
+                err.to_string()
+                    .contains(HostFailureStatus::InvalidatedNetwork.code()),
+                "error text must carry invalidated_network status: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_args_never_simulate_sleep_loss_and_veth_args_disable_loopback_shaping() {
+        let proxy_args = build_serve_command_args(
+            4691,
+            "127.0.0.1:0",
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::ProvingGroundUserSpace,
+        );
+        assert!(proxy_args.windows(2).any(|w| w == ["--shaper", "proxy"]));
+        assert!(
+            proxy_args.windows(2).any(|w| w == ["--loss", "0"]),
+            "proxy link shaping must pin --loss 0 (no async-sleep packet-loss simulation): {proxy_args:?}"
+        );
+
+        let veth_args = build_veth_serve_command_args(4691, "10.201.1.2:0");
+        assert!(
+            veth_args
+                .windows(2)
+                .any(|w| w == ["--address", "10.201.1.2:0"])
+        );
+        assert!(
+            veth_args
+                .windows(2)
+                .any(|w| w == ["--network-profile", "none"]),
+            "veth/IFB server runs with --network-profile none so kernel veth/IFB owns shaping: {veth_args:?}"
+        );
+        assert!(!veth_args.iter().any(|a| a == "--shaper"));
+
+        let missing_caps = NetworkShapingCapabilities {
+            os: "linux".to_owned(),
+            has_ip_command: true,
+            has_tc_command: true,
+            privilege: NetAdminPrivilege::Unavailable {
+                reason: "no CAP_NET_ADMIN".to_owned(),
+            },
+            has_veth_support: true,
+            has_ifb_support: true,
+            has_netem_support: true,
+            has_netns_support: false,
+        };
+        let loss_spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt100)
+            .expect("rtt-100")
+            .with_loss_bps(50)
+            .expect("0.5% loss");
+        let err = validate_wan_shaping_capability(
+            ExecutionClass::DevIsolated,
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::ProvingGroundUserSpace,
+            Some(loss_spec),
+            &missing_caps,
+        )
+        .expect_err("proxy shaper must reject sleep-timer packet loss");
+        assert_eq!(
+            err.failure_status(),
+            Some(HostFailureStatus::InvalidatedNetwork)
+        );
+
+        let ready = NetworkShapingCapabilities {
+            os: "linux".to_owned(),
+            has_ip_command: true,
+            has_tc_command: true,
+            privilege: NetAdminPrivilege::SudoNonInteractive,
+            has_veth_support: true,
+            has_ifb_support: true,
+            has_netem_support: true,
+            has_netns_support: true,
+        };
+        let plan = validate_wan_shaping_capability(
+            ExecutionClass::StrictExclusive,
+            NetworkLatencyProfile::Rtt100,
+            NetworkShaperMode::KernelTcNetem,
+            Some(loss_spec),
+            &ready,
+        )
+        .expect("strict-exclusive WAN with ready caps selects SymmetricVethIfb");
+        assert!(matches!(plan, ResolvedNetworkPlan::SymmetricVethIfb { .. }));
+    }
+}

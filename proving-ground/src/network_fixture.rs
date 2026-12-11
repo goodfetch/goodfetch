@@ -265,6 +265,7 @@ async fn watch(
         let Ok((stream, source)) = accepted else {
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let Ok(destination) = stream.local_addr() else {
             continue;
         };

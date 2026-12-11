@@ -414,6 +414,7 @@ struct AttachedEngineTelemetry {
 ///
 /// Returns [`MicroError`] if engine initialization, attached execution, or
 /// telemetry persistence fails.
+#[inline(never)]
 #[expect(
     clippy::cast_precision_loss,
     reason = "nanosecond CPU durations in attached engine telemetry fit cleanly in f64"
@@ -477,6 +478,7 @@ pub fn run_foxhound_attached_engine(
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
 )]
+#[inline(never)]
 #[expect(
     clippy::disallowed_methods,
     reason = "creates an isolated temporary home directory for one Foxhound ablation run"

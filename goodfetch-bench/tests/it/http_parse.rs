@@ -1,5 +1,10 @@
 //! End-to-end CLI tests for `http-fetch` and `parse-extract` Layer 1 brick
 //! families (#4164), parameterized with `rstest` named cases.
+//!
+//! Also hosts the live Linux `sudo -n` symmetric `veth` + `IFB` `tc netem`
+//! integration test (#4691) because `.config/nextest.toml` routes `http_parse::`
+//! into `[profile.heavy]`, keeping privileged kernel-netns execution out of
+//! `hermetic` and `t2`.
 
 use goodfetch_bench::schema::{CallgrindAggregation, TrialMode};
 use goodfetch_bench::types::ExecutionClass;
@@ -184,4 +189,230 @@ fn parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available() {
         assert_eq!(cg.raw_ir_samples.len(), 3);
         assert!(cg.ir > 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end live Linux kernel test verifies MTU 1500, symmetric egress/IFB netem, shared DNS resolution, HTTP RTT, and clean Drop teardown on one ephemeral veth pair"
+)]
+fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
+    use std::net::IpAddr;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
+    use goodfetch_bench::network::{
+        ETHERNET_MTU, NetAdminPrivilege, NetworkShapingCapabilities, WanProfileSpec,
+    };
+    use goodfetch_bench::proving_ground::ProvingGroundHandle;
+    use goodfetch_bench::types::{NetworkLatencyProfile, NetworkShaperMode};
+    use goodfetch_bench::validate::build_smoke_spec;
+
+    let caps = NetworkShapingCapabilities::probe();
+    if !caps.is_ready() {
+        crate::skip_or_fail_missing_tool(
+            "live veth/IFB tc netem integration test",
+            &caps.missing_reasons().join("; "),
+        );
+        return;
+    }
+
+    let resolve_tool = |program: &str| -> String {
+        for prefix in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+            let candidate = format!("{prefix}/{program}");
+            if Path::new(&candidate).is_file() {
+                return candidate;
+            }
+        }
+        program.to_owned()
+    };
+
+    let run_priv = |program: &str, args: &[&str]| -> String {
+        let resolved_program = resolve_tool(program);
+        let mut cmd = match &caps.privilege {
+            NetAdminPrivilege::SudoNonInteractive => {
+                let mut c = Command::new(resolve_tool("sudo"));
+                c.arg("-n").arg(&resolved_program);
+                c
+            }
+            NetAdminPrivilege::DirectCapNetAdmin | NetAdminPrivilege::Unavailable { .. } => {
+                Command::new(&resolved_program)
+            }
+        };
+        let out = cmd
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("running `{program} {}`: {e}", args.join(" ")));
+        assert!(
+            out.status.success(),
+            "`{program} {}` failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Start Proving ground over symmetric veth (MTU 1500) + IFB tc netem with rtt-20
+    // (10ms one-way delay, 2ms jitter, 0.1% loss applied identically on egress & ingress).
+    let spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt20).expect("rtt-20");
+    let pg = ProvingGroundHandle::start_for_execution_class(
+        4691,
+        None,
+        ExecutionClass::StrictExclusive,
+        NetworkLatencyProfile::Rtt20,
+        NetworkShaperMode::KernelTcNetem,
+        Some(spec),
+        &caps,
+    )
+    .expect("start Proving ground on symmetric veth MTU 1500 + IFB netem");
+
+    let link = pg
+        .network_link()
+        .expect("Proving ground handle records active network link")
+        .clone();
+    assert_eq!(link.profile, NetworkLatencyProfile::Rtt20);
+    assert_eq!(link.shaper_mode, NetworkShaperMode::KernelTcNetem);
+    assert_eq!(link.mtu, Some(ETHERNET_MTU));
+    assert!(!link.uses_proxy_sleep_loss);
+    let topo = link.topology.expect("symmetric veth/IFB topology recorded");
+    assert_eq!(pg.address().ip(), IpAddr::V4(topo.peer_ip));
+
+    // 1. Verify live kernel MTU == 1500 on host veth, peer veth (inside netns), and IFB.
+    let host_mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", topo.host_veth))
+        .expect("read host veth mtu");
+    assert_eq!(host_mtu.trim(), "1500");
+    let ifb_mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", topo.ifb_device))
+        .expect("read ifb mtu");
+    assert_eq!(ifb_mtu.trim(), "1500");
+    let peer_link_info = run_priv(
+        "ip",
+        &["-n", &topo.netns, "link", "show", "dev", &topo.peer_veth],
+    );
+    assert!(
+        peer_link_info.contains("mtu 1500"),
+        "peer veth must have mtu 1500: {peer_link_info}"
+    );
+
+    // 2. Verify symmetric tc netem (delay, jitter, loss) on BOTH egress veth and ingress IFB.
+    let egress_qdisc = run_priv("tc", &["qdisc", "show", "dev", &topo.host_veth]);
+    assert!(
+        egress_qdisc.contains("netem")
+            && egress_qdisc.contains("delay 10ms")
+            && egress_qdisc.contains("2ms")
+            && egress_qdisc.contains("loss 0.1%"),
+        "expected symmetric egress netem (10ms, 2ms jitter, 0.1% loss) on {}, got: {egress_qdisc}",
+        topo.host_veth
+    );
+    assert!(
+        egress_qdisc.contains("ingress"),
+        "expected ingress qdisc on {}, got: {egress_qdisc}",
+        topo.host_veth
+    );
+
+    let ingress_filter = run_priv("tc", &["filter", "show", "dev", &topo.host_veth, "ingress"]);
+    assert!(
+        ingress_filter.contains("mirred") && ingress_filter.contains(&topo.ifb_device),
+        "expected mirred ingress redirect to {}, got: {ingress_filter}",
+        topo.ifb_device
+    );
+
+    let ifb_qdisc = run_priv("tc", &["qdisc", "show", "dev", &topo.ifb_device]);
+    assert!(
+        ifb_qdisc.contains("netem")
+            && ifb_qdisc.contains("delay 10ms")
+            && ifb_qdisc.contains("2ms")
+            && ifb_qdisc.contains("loss 0.1%"),
+        "expected symmetric ingress netem (10ms, 2ms jitter, 0.1% loss) on {}, got: {ifb_qdisc}",
+        topo.ifb_device
+    );
+
+    // 3. Verify shared Proving ground DNS fixture resolver resolves fixture hosts to the veth peer IP.
+    let dns_addr = pg
+        .dns_address()
+        .expect("Proving ground reports shared DNS fixture address");
+    assert_eq!(dns_addr.ip(), IpAddr::V4(topo.peer_ip));
+    let resolved = pg
+        .resolve_fixture_hosts(&[
+            "realistic.localhost".to_owned(),
+            "polite-1.localhost".to_owned(),
+            "article.localhost".to_owned(),
+        ])
+        .expect("shared DNS fixture resolves Proving ground hosts over shaped veth/IFB");
+    for host in [
+        "realistic.localhost",
+        "polite-1.localhost",
+        "article.localhost",
+    ] {
+        assert_eq!(
+            resolved.get(host).map(Vec::as_slice),
+            Some(&[IpAddr::V4(topo.peer_ip)][..]),
+            "host `{host}` must resolve via shared DNS fixture to veth peer IP {}",
+            topo.peer_ip
+        );
+    }
+
+    // 4. Verify AdapterTrialSpec smoke wiring exposes shared DNS server and MTU 1500.
+    let smoke_spec = build_smoke_spec(
+        "raw",
+        &pg,
+        5,
+        CompileAxis::Base,
+        GuaranteeAxis::Matched,
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        smoke_spec
+            .extra
+            .get("dns_server")
+            .and_then(serde_json::Value::as_str),
+        Some(dns_addr.to_string().as_str())
+    );
+    assert_eq!(
+        smoke_spec
+            .extra
+            .get("network_profile")
+            .and_then(serde_json::Value::as_str),
+        Some("rtt-20")
+    );
+    assert_eq!(
+        smoke_spec
+            .extra
+            .get("mtu")
+            .and_then(serde_json::Value::as_u64),
+        Some(u64::from(ETHERNET_MTU))
+    );
+
+    // 5. Verify real HTTP request traverses the shaped veth/IFB link cleanly
+    //    (kernel qdisc/MTU/IFB state above proves shaping without wall-clock assertions, ADR 0064).
+    let (status, body) = pg
+        .http_get(Some("realistic.localhost"), "/sites/5/1")
+        .expect("HTTP GET across shaped veth/IFB link succeeds");
+    assert_eq!(status, 200);
+    assert_ne!(body.len(), 0);
+
+    // 6. Drop handle and assert 100% clean teardown of IFB, veth, and netns.
+    let host_veth = topo.host_veth;
+    let ifb_device = topo.ifb_device;
+    let netns = topo.netns;
+    drop(pg);
+
+    assert!(
+        !Path::new(&format!("/sys/class/net/{host_veth}")).exists(),
+        "host veth `{host_veth}` must be removed on Drop"
+    );
+    assert!(
+        !Path::new(&format!("/sys/class/net/{ifb_device}")).exists(),
+        "IFB device `{ifb_device}` must be removed on Drop"
+    );
+    let netns_list = run_priv("ip", &["netns", "list"]);
+    assert!(
+        !netns_list
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(netns.as_str())),
+        "ephemeral netns `{netns}` must be removed on Drop: {netns_list}"
+    );
 }

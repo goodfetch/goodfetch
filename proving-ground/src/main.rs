@@ -93,6 +93,7 @@ use clap::Parser as _;
 use crate::browser_builds::BrowserBuilds;
 use crate::command::{Command, Copy, FirefoxProfile, NetworkProfile, Serve, Shaper, Tasks};
 use crate::network::{Loss, Network, Profile};
+use crate::observation::ObservationMode;
 use crate::online::Online;
 use crate::server::{Server, StopSignal};
 use crate::site::Site;
@@ -116,10 +117,6 @@ fn main() -> Result<()> {
 
 /// Builds the runtime `serve` runs on, then serves until stopped.
 fn run(serve: &Serve) -> Result<()> {
-    let runtime = goodfetch_runtime::multi_thread()
-        .enable_all()
-        .build()
-        .context("building the Tokio runtime")?;
     let Serve {
         seed,
         copy,
@@ -129,7 +126,20 @@ fn run(serve: &Serve) -> Result<()> {
         shaper,
         ref browser_builds,
         ref online_config,
+        workers,
+        benchmark_observations,
     } = *serve;
+    let observation_mode = if benchmark_observations {
+        ObservationMode::BenchmarkCounters
+    } else {
+        ObservationMode::Full
+    };
+    let mut runtime = goodfetch_runtime::multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = workers {
+        runtime.worker_threads(workers.get());
+    }
+    let runtime = runtime.build().context("building the Tokio runtime")?;
     let builds = match browser_builds {
         Some(folder) => BrowserBuilds::read(folder)?,
         None => BrowserBuilds::default(),
@@ -146,6 +156,7 @@ fn run(serve: &Serve) -> Result<()> {
         (network_profile, loss, shaper),
         builds,
         online,
+        observation_mode,
     ))
 }
 
@@ -177,6 +188,7 @@ async fn shape_and_serve(
     (network_profile, loss, shaper): (NetworkProfile, Loss, Shaper),
     builds: BrowserBuilds,
     online: Option<Online>,
+    observation_mode: ObservationMode,
 ) -> Result<()> {
     let stop_signal = StopSignal::listen()?;
     let profile = match network_profile.round_trip() {
@@ -187,7 +199,7 @@ async fn shape_and_serve(
     let (network, server) = match (profile, shaper) {
         (None, _) => (
             Network::unshaped(),
-            Server::bind(address, None, seed, builds, online).await?,
+            Server::bind(address, None, seed, builds, online, observation_mode).await?,
         ),
         (Some(profile), Shaper::Proxy) => {
             let network = Network::proxy(profile, seed, address).await?;
@@ -195,11 +207,12 @@ async fn shape_and_serve(
             let behind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             (
                 network,
-                Server::bind(behind, reached_on, seed, builds, online).await?,
+                Server::bind(behind, reached_on, seed, builds, online, observation_mode).await?,
             )
         }
         (Some(profile), Shaper::Netem) => {
-            let server = Server::bind(address, None, seed, builds, online).await?;
+            let server =
+                Server::bind(address, None, seed, builds, online, observation_mode).await?;
             (
                 Network::netem(profile, server.address().port()).await?,
                 server,

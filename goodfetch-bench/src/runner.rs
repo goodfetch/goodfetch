@@ -20,7 +20,7 @@ use crate::gate::{
 };
 use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::HostLockManager;
-use crate::profiler::capture_profile;
+use crate::profiler::{VpmuSession, capture_profile};
 use crate::schema::{
     BenchmarkLayer, BrickTrialRecord, CountedMetrics, MeasurementMode, MicroError,
     TRIAL_SCHEMA_VERSION, TrialArtifact, TrialMode, WorkerOutput,
@@ -572,7 +572,9 @@ fn run_wall_brick(
         pinned_cores: pinned_cores.to_vec(),
         sample_interval: Duration::from_millis(25),
     };
+    let vpmu_session = VpmuSession::start();
     let run = backend.run_workload(&cmd)?;
+    let vpmu_metrics = vpmu_session.finish();
     match run.termination {
         RunTermination::Exited { code: Some(0) } => {}
         other => {
@@ -585,6 +587,7 @@ fn run_wall_brick(
 
     let worker = read_worker_output(&brick_id, &out_file)?;
     let mut wall_metrics = build_wall_metrics(run.usage, worker.tokio_runtime);
+    wall_metrics.vpmu = Some(vpmu_metrics);
 
     if request.profile {
         let profile_dir = persistent_profile_dir(request.json_out.as_deref())?;
@@ -846,6 +849,18 @@ fn read_worker_output(brick_id: &str, path: &Path) -> Result<WorkerOutput, Micro
     })
 }
 
+/// Dedicated non-inlined entrypoint invoked inside `__worker` so Callgrind's
+/// `--toggle-collect=*goodfetch_bench::runner::run_measured_brick*` scopes
+/// instruction counting strictly to the brick workload, excluding CLI startup
+/// and JSON serialization teardown (spec #4661, #4695).
+#[inline(never)]
+fn run_measured_brick(
+    brick: &BrickSpec,
+    options: &crate::bricks::BrickRunOptions,
+) -> Result<WorkerOutput, MicroError> {
+    (brick.run)(options)
+}
+
 /// Executes a single `<family>/<case>` brick worker invocation, stamps
 /// `worker_allocator` (`"mimalloc"` or `"system"`), and writes the serialized
 /// [`WorkerOutput`] JSON payload to `out_path` (shared by `goodfetch-bench`
@@ -880,7 +895,7 @@ pub fn execute_worker_to_file(
         browsers_path,
         goodfetch_home,
     };
-    let mut output = (bricks[0].run)(&options)?;
+    let mut output = run_measured_brick(bricks[0], &options)?;
     output.extra.insert(
         "worker_allocator".to_owned(),
         serde_json::Value::String(worker_allocator.to_owned()),

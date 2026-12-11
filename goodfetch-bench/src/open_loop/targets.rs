@@ -73,7 +73,7 @@ use tokio_tungstenite::tungstenite::http;
 
 use crate::open_loop::generator::{
     ArrivalOutcome, GeneratorHealthTuple, InFlightCounter, IsolatedGeneratorConfig,
-    OpenLoopCorePlan, OpenLoopDriveOutcome, PacedArrival, build_pinned_runtime,
+    OpenLoopCorePlan, OpenLoopDriveOutcome, PacedArrival, PacerSummary, build_pinned_runtime,
     drive_isolated_open_loop, duration_to_ns, inspect_json_rpc_reply, now_instant,
     spawn_isolated_pacer,
 };
@@ -460,6 +460,13 @@ async fn drive_json_rpc_open_loop(
 /// reply for JSON-RPC `"error"` fields and excluding errored responses from
 /// success latency histograms (#4692).
 ///
+/// # Cancel safety
+///
+/// Not cancel-safe. Dropping the returned future aborts the background JSON-RPC
+/// reader/writer tasks in its [`JoinSet`], drops the underlying I/O transport,
+/// and leaves the OS pacer thread to exit on its next tick after observing the
+/// closed arrival channel; partial arrival samples are discarded.
+///
 /// # Errors
 ///
 /// Returns [`MicroError`] on transport/runtime failure.
@@ -706,7 +713,7 @@ struct LiveViewInFlight {
 /// path C6, #4692).
 struct ScheduledLiveViewSource {
     arrivals_rx: mpsc::Receiver<PacedArrival>,
-    in_flight_tx: mpsc::UnboundedSender<LiveViewInFlight>,
+    in_flight_tx: mpsc::Sender<LiveViewInFlight>,
     ack_gate: Arc<Semaphore>,
     started_tx: Option<oneshot::Sender<()>>,
     schedule_origin: Arc<OnceLock<Instant>>,
@@ -748,13 +755,16 @@ impl FrameSource for ScheduledLiveViewSource {
                 .schedule_origin
                 .get()
                 .map_or(0, |origin| duration_to_ns(origin.elapsed()));
-            let _ = self.in_flight_tx.send(LiveViewInFlight {
-                frame_number: self.published_frame_seq,
-                request_index: arrival.request_index,
-                scheduled_at_ns: arrival.scheduled_at_ns,
-                started_at_ns,
-                depth: arrival.queue_depth,
-            });
+            let _ = self
+                .in_flight_tx
+                .send(LiveViewInFlight {
+                    frame_number: self.published_frame_seq,
+                    request_index: arrival.request_index,
+                    scheduled_at_ns: arrival.scheduled_at_ns,
+                    started_at_ns,
+                    depth: arrival.queue_depth,
+                })
+                .await;
             Ok(SourceFrame {
                 width: 1280.0,
                 height: 720.0,
@@ -894,7 +904,7 @@ async fn collect_live_view_frames(
     socket: &mut LiveViewSocket,
     expected_upper_bound: usize,
     origin: Instant,
-    in_flight_rx: &mut mpsc::UnboundedReceiver<LiveViewInFlight>,
+    in_flight_rx: &mut mpsc::Receiver<LiveViewInFlight>,
     in_flight: &InFlightCounter,
     ack_gate: &Semaphore,
     mut final_frame_rx: oneshot::Receiver<u64>,
@@ -1048,10 +1058,9 @@ fn run_live_view_trial_isolated(
     let home = create_temp_home("creating temp home for live-view open-loop")?;
     let (arrivals_tx, arrivals_rx) = mpsc::channel::<PacedArrival>(gen_cfg.queue_capacity.max(1));
     let keep_arrivals_open = arrivals_tx.clone();
-    let (in_flight_tx, mut in_flight_rx) = mpsc::unbounded_channel();
-    let ack_gate = Arc::new(Semaphore::new(
-        ack_window.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW),
-    ));
+    let bounded_ack_window = ack_window.clamp(1, MAX_LIVE_VIEW_ACK_WINDOW);
+    let (in_flight_tx, mut in_flight_rx) = mpsc::channel(bounded_ack_window + 1);
+    let ack_gate = Arc::new(Semaphore::new(bounded_ack_window));
     let (started_tx, started_rx) = oneshot::channel();
     let schedule_origin = Arc::new(OnceLock::new());
 
@@ -1078,6 +1087,7 @@ fn run_live_view_trial_isolated(
     let (_daemon_dialer, live_view_dialer, sut_set) =
         spawn_live_view_daemon(sut_runtime, home.path(), watched)?;
 
+    let mut pacer_handle_slot: Option<std::thread::JoinHandle<PacerSummary>> = None;
     let result = gen_runtime.block_on(async {
         let mut socket = connect_live_view_viewer(&live_view_dialer).await?;
         started_rx.await.map_err(|_| MicroError::WorkerFailed {
@@ -1098,6 +1108,7 @@ fn run_live_view_trial_isolated(
             Some(final_frame_tx),
             "open-loop/live-view",
         )?;
+        pacer_handle_slot = Some(pacer_handle);
 
         let (samples, coalesced_frames) = collect_live_view_frames(
             &mut socket,
@@ -1112,10 +1123,18 @@ fn run_live_view_trial_isolated(
 
         let _ = socket.close(None).await;
         drop(keep_arrivals_open);
+        let pacer_handle = pacer_handle_slot
+            .take()
+            .expect("invariant: pacer handle initialized before frame collection");
         finalize_live_view_outcome(samples, coalesced_frames, pacer_handle)
     });
 
+    // Abort SUT tasks first so `ScheduledLiveViewSource` drops `arrivals_rx`,
+    // allowing the OS pacer thread to observe `Closed` and exit immediately on error.
     abort_sut_tasks(sut_runtime, sut_set);
+    if let Some(pacer_handle) = pacer_handle_slot {
+        let _ = pacer_handle.join();
+    }
     result
 }
 

@@ -66,6 +66,12 @@ impl SharedFixtureDnsResolver {
     /// Resolves IPv4 A records for `host` asynchronously through the shared
     /// Proving ground DNS fixture server over TCP (RFC 1035 §4.2.2).
     ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe. Dropping the returned future closes the ephemeral TCP
+    /// connection without leaving shared state inconsistent (only the
+    /// monotonic query transaction-ID counter has been advanced).
+    ///
     /// # Errors
     ///
     /// Returns [`MicroError::WorkerFailed`] if the DNS query fails or returns no addresses.

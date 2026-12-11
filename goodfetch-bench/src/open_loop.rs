@@ -330,10 +330,8 @@ pub struct OpenLoopTrialRecord {
     /// Number of completed successful arrivals in this trial (matches `response_summary.sample_count`).
     pub requests: u64,
     /// Number of JSON-RPC or application errors excluded from success latency histograms.
-    #[serde(default)]
     pub errored_requests: u64,
     /// Number of arrivals dropped by the generator before dispatch.
-    #[serde(default)]
     pub dropped_arrivals: u64,
     /// Number of Live view frames coalesced by latest-frame backpressure (when `ack_window > 1`).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -379,10 +377,8 @@ pub struct TargetOpenLoopReport {
     /// Number of trials merged into the aggregate `HdrHistogram`.
     pub trials_merged: usize,
     /// Total JSON-RPC/application errors across all trials (excluded from success histograms).
-    #[serde(default)]
     pub errored_requests: u64,
     /// Total arrivals dropped by the generator across all trials.
-    #[serde(default)]
     pub dropped_arrivals: u64,
     /// Whether every trial for this target passed Generator Health Tuple and validity checks.
     pub valid: bool,

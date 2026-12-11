@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::HostBackend;
 use crate::identity::HostIdentity;
+use crate::network::resolve_and_validate_wan_shaping;
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
 use crate::session::{
@@ -213,10 +214,8 @@ pub struct OhaSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p99_latency_secs: Option<f64>,
     /// HTTP status code histogram (`statusCodeDistribution`).
-    #[serde(default)]
     pub status_code_distribution: BTreeMap<String, u64>,
     /// Transport/client error histogram (`errorDistribution`).
-    #[serde(default)]
     pub error_distribution: BTreeMap<String, u64>,
 }
 
@@ -500,7 +499,6 @@ pub struct HeadroomReport {
     /// Parsed `oha` summary statistics.
     pub oha_summary: OhaSummary,
     /// Structured diagnostics for every breached condition (empty iff `certified`).
-    #[serde(default)]
     pub breaches: Vec<HeadroomBreach>,
 }
 
@@ -957,6 +955,17 @@ fn build_headroom_report(
     }
 }
 
+fn check_headroom_core_isolation(assignment: Option<&CoreAssignment>) -> Option<String> {
+    let host_topology = discover_host_topology();
+    match (&host_topology, assignment) {
+        (Some(topo), Some(a)) => topo.verify_three_way_disjoint(a).err(),
+        (None, Some(a)) if !a.is_three_way_disjoint() => {
+            Some("core assignment contains overlapping logical CPUs across roles".to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Runs pre-campaign Proving ground headroom certification with explicit
 /// [`HostBackend`] and [`HeadroomTelemetrySource`] seams.
 ///
@@ -971,15 +980,17 @@ pub fn certify_headroom_with_backend_and_telemetry(
 ) -> Result<HeadroomReport, MicroError> {
     validate_headroom_request(req)?;
     let (oha_binary, oha_version) = resolve_oha_binary(req.oha_bin.as_deref())?;
-    let network_shaper = req
-        .network_profile
-        .resolve_shaper_mode(req.netem)
-        .map_err(MicroError::InvalidArgument)?;
     let execution_class = if req.allow_dev_slot {
         ExecutionClass::DevIsolated
     } else {
         ExecutionClass::StrictExclusive
     };
+    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
+        execution_class,
+        req.network_profile,
+        req.netem,
+        &backend.capabilities(),
+    )?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "certify-headroom",
@@ -997,14 +1008,7 @@ pub fn certify_headroom_with_backend_and_telemetry(
         backend,
     )?;
 
-    let host_topology = discover_host_topology();
-    let core_isolation_error = match (&host_topology, &session.core_assignment) {
-        (Some(topo), Some(assignment)) => topo.verify_three_way_disjoint(assignment).err(),
-        (None, Some(assignment)) if !assignment.is_three_way_disjoint() => {
-            Some("core assignment contains overlapping logical CPUs across roles".to_owned())
-        }
-        _ => None,
-    };
+    let core_isolation_error = check_headroom_core_isolation(session.core_assignment.as_ref());
 
     let pg_cores: Vec<u32> = session
         .core_assignment
@@ -1024,9 +1028,10 @@ pub fn certify_headroom_with_backend_and_telemetry(
         })
         .unwrap_or_else(|| NonZeroUsize::new(1).expect("invariant: 1 is non-zero"));
 
-    let pg = ProvingGroundHandle::start_with_options(
+    let pg = ProvingGroundHandle::start_for_execution_class_with_options(
         req.seed,
         req.proving_ground_bin.as_deref(),
+        execution_class,
         &ProvingGroundLaunchOptions {
             network_profile: req.network_profile,
             shaper_mode: network_shaper,
@@ -1034,6 +1039,8 @@ pub fn certify_headroom_with_backend_and_telemetry(
             benchmark_observations: true,
             pinned_cores: pg_cores.clone(),
         },
+        None,
+        &net_caps,
     )?;
 
     let pg_assigned_cores = pg_cores.len().max(1);

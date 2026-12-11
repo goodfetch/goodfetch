@@ -45,7 +45,7 @@ use crate::gate::{
     evaluate_mid_block_breach,
 };
 use crate::identity::HostIdentity;
-use crate::network::{NetworkShapingCapabilities, validate_wan_shaping_capability};
+use crate::network::resolve_and_validate_wan_shaping;
 use crate::pgo::disclose_profile_pgo;
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
@@ -62,7 +62,7 @@ use crate::types::{
     CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::validate::{build_smoke_spec, matches_scenario_host};
+use crate::validate::{build_smoke_spec, matches_scenario_host, matches_scenario_host_name};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
 /// Schema version stamped on every Layer 3 unified competitive report.
@@ -674,10 +674,8 @@ pub struct CompetitiveReport {
     /// Count of raw trial records (including archived `--redo` history).
     pub total_trial_records: usize,
     /// Configured pre-Block-0 warmup iterations per warm arm (#4693).
-    #[serde(default)]
     pub warmup_iterations_configured: u32,
     /// Total pre-Block-0 warmup iterations executed and discarded before Block 0 (#4693).
-    #[serde(default)]
     pub warmup_iterations_discarded: u64,
 }
 
@@ -832,24 +830,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
-    let require_netem = req.netem
-        || (execution_class == ExecutionClass::StrictExclusive
-            && req.network_profile.is_non_local_wan());
-    let network_shaper = req
-        .network_profile
-        .resolve_shaper_mode(require_netem)
-        .map_err(MicroError::InvalidArgument)?;
-    let net_caps = NetworkShapingCapabilities::from_host_capabilities(&backend.capabilities());
-    if execution_class == ExecutionClass::StrictExclusive && req.network_profile.is_non_local_wan()
-    {
-        validate_wan_shaping_capability(
-            execution_class,
-            req.network_profile,
-            network_shaper,
-            None,
-            &net_caps,
-        )?;
-    }
+    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
+        execution_class,
+        req.network_profile,
+        req.netem,
+        &backend.capabilities(),
+    )?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -1593,12 +1579,18 @@ fn count_observed_200_requests(scenario: &str, observations: Option<&serde_json:
     {
         return hosts
             .iter()
-            .filter(|(host, _)| matches_scenario_host(scenario, host, "/"))
+            .filter(|(host, _)| matches_scenario_host_name(scenario, host))
             .filter_map(|(_, snap)| {
-                snap.get("statuses")
+                let status_200 = snap
+                    .get("statuses")
                     .and_then(serde_json::Value::as_object)
                     .and_then(|statuses| statuses.get("200"))
+                    .and_then(serde_json::Value::as_u64)?;
+                let count = snap
+                    .get("case_requests")
                     .and_then(serde_json::Value::as_u64)
+                    .map_or(status_200, |case_reqs| status_200.min(case_reqs));
+                Some(count)
             })
             .sum();
     }
@@ -3147,7 +3139,17 @@ done\n",
 
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let mut req = test_compare_request(default_workspace_root(), "mock-cold", "raw", 1, 4447);
-        req.allow_dev_slot = false;
+        // Proxy shaper runs in DevIsolated (StrictExclusive WAN requires kernel veth/IFB).
+        req.allow_dev_slot = true;
+        let (pg_core, tool_core) = discover_host_topology()
+            .filter(|topo| topo.physical_cores.len() >= 2)
+            .map_or((0, 1), |topo| {
+                (
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                )
+            });
+        req.quiet_cores = vec![pg_core, tool_core];
         req.allow_invalidated_artifact = false;
         req.network_profile = NetworkLatencyProfile::Rtt20;
         req.netem = false;
@@ -3158,9 +3160,10 @@ done\n",
 
         let err = run_competitive_campaign_with_backend(&req, &backend)
             .expect_err("out-of-tolerance network shaper must fail closed");
+        let err_text = err.to_string();
         assert!(
-            err.to_string().contains("invalidated_network"),
-            "expected invalidated_network error, got {err}"
+            err_text.contains("invalidated_network") && err_text.contains("tolerance"),
+            "expected invalidated_network tolerance error, got {err_text}"
         );
 
         let ndjson_path = dir.path().join("net-invalidated.ndjson");
@@ -3197,6 +3200,55 @@ done\n",
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn count_observed_200_requests_handles_benchmark_counters_for_all_scenarios() {
+        let obs = serde_json::json!({
+            "mode": "benchmark_counters",
+            "hosts": {
+                "realistic.localhost": {
+                    "requests": 1_005,
+                    "case_requests": 1_000,
+                    "statuses": { "200": 1_001, "404": 4 }
+                },
+                "rendered.localhost": {
+                    "requests": 1_000,
+                    "case_requests": 1_000,
+                    "statuses": { "200": 995, "500": 5 }
+                },
+                "polite-1.localhost": {
+                    "requests": 502,
+                    "case_requests": 500,
+                    "statuses": { "200": 501 }
+                },
+                "polite-2.localhost": {
+                    "requests": 500,
+                    "case_requests": 500,
+                    "statuses": { "200": 500 }
+                },
+                "page-load.test": {
+                    "requests": 10,
+                    "case_requests": 8,
+                    "statuses": { "200": 9 }
+                },
+                "click.actionability.test": {
+                    "requests": 4,
+                    "case_requests": 4,
+                    "statuses": { "200": 4 }
+                },
+                "unrelated.localhost": {
+                    "requests": 999,
+                    "case_requests": 999,
+                    "statuses": { "200": 999 }
+                }
+            }
+        });
+        assert_eq!(count_observed_200_requests("raw", Some(&obs)), 1_000);
+        assert_eq!(count_observed_200_requests("rendered", Some(&obs)), 995);
+        assert_eq!(count_observed_200_requests("polite", Some(&obs)), 1_000);
+        assert_eq!(count_observed_200_requests("browser", Some(&obs)), 8);
+        assert_eq!(count_observed_200_requests("collie", Some(&obs)), 4);
     }
 
     fn synthetic_view(

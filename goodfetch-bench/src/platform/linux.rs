@@ -158,6 +158,48 @@ pub fn parse_cpu_list(raw: &str) -> Vec<u32> {
     cpus.into_iter().collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CoreGroupKey {
+    Siblings {
+        numa_node: u32,
+        package_id: u32,
+        siblings: Vec<u32>,
+    },
+    PackageCore {
+        numa_node: u32,
+        package_id: u32,
+        core_id: u32,
+    },
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous sysfs CPU topology inspection for SMT/NUMA core pinning (STYLE.md)"
+)]
+fn read_online_cpu_ids(cpu_root: &Path) -> Option<BTreeSet<u32>> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut cpu_ids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(cpu_id) = rest.parse::<u32>()
+        {
+            // Respect offline CPUs when `/sys/devices/system/cpu/cpu<N>/online` exists.
+            let online_path = entry.path().join("online");
+            if let Ok(online) = std::fs::read_to_string(&online_path)
+                && online.trim() == "0"
+            {
+                continue;
+            }
+            cpu_ids.insert(cpu_id);
+        }
+    }
+    (!cpu_ids.is_empty()).then_some(cpu_ids)
+}
+
 /// Discovers SMT- and NUMA-aware [`CpuTopology`] from a Linux `/sys`-shaped
 /// root directory (`<sys_root>/devices/system/{cpu,node}`) (#4690).
 ///
@@ -171,7 +213,7 @@ pub fn parse_cpu_list(raw: &str) -> Vec<u32> {
 #[must_use]
 pub fn discover_cpu_topology_in_root(sys_root: &Path) -> Option<CpuTopology> {
     let cpu_root = sys_root.join("devices/system/cpu");
-    let entries = std::fs::read_dir(&cpu_root).ok()?;
+    let cpu_ids = read_online_cpu_ids(&cpu_root)?;
 
     let mut cpu_to_numa: BTreeMap<u32, u32> = BTreeMap::new();
     if let Ok(node_entries) = std::fs::read_dir(sys_root.join("devices/system/node")) {
@@ -192,32 +234,9 @@ pub fn discover_cpu_topology_in_root(sys_root: &Path) -> Option<CpuTopology> {
         }
     }
 
-    let mut cpu_ids = BTreeSet::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let text = name.to_string_lossy();
-        if let Some(rest) = text.strip_prefix("cpu")
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(cpu_id) = rest.parse::<u32>()
-        {
-            // Respect offline CPUs when `/sys/devices/system/cpu/cpu<N>/online` exists.
-            let online_path = entry.path().join("online");
-            if let Ok(online) = std::fs::read_to_string(&online_path)
-                && online.trim() == "0"
-            {
-                continue;
-            }
-            cpu_ids.insert(cpu_id);
-        }
-    }
-
-    if cpu_ids.is_empty() {
-        return None;
-    }
-
-    // Group logical CPUs into physical cores keyed by sibling set (or package+core).
-    let mut by_core_key: BTreeMap<(u32, u32, Vec<u32>), PhysicalCore> = BTreeMap::new();
+    // Group logical CPUs into physical cores keyed by sibling set (or package+core
+    // fallback when `thread_siblings_list` is absent or empty).
+    let mut by_core_key: BTreeMap<CoreGroupKey, PhysicalCore> = BTreeMap::new();
     for &cpu_id in &cpu_ids {
         let topo_dir = cpu_root.join(format!("cpu{cpu_id}/topology"));
         let package_id = std::fs::read_to_string(topo_dir.join("physical_package_id"))
@@ -233,26 +252,51 @@ pub fn discover_cpu_topology_in_root(sys_root: &Path) -> Option<CpuTopology> {
             .map(|raw| parse_cpu_list(&raw))
             .unwrap_or_default();
         siblings.retain(|id| cpu_ids.contains(id));
-        if siblings.is_empty() {
-            siblings.push(cpu_id);
-        }
         siblings.sort_unstable();
         siblings.dedup();
-        let primary_cpu = *siblings.first()?;
-        let numa_node = cpu_to_numa
-            .get(&primary_cpu)
-            .or_else(|| cpu_to_numa.get(&cpu_id))
-            .copied()
-            .unwrap_or(0);
 
-        let key = (numa_node, package_id, siblings.clone());
-        by_core_key.entry(key).or_insert(PhysicalCore {
-            numa_node,
-            package_id,
-            core_id,
-            primary_cpu,
-            thread_siblings: siblings,
-        });
+        if let Some(&primary_cpu) = siblings.first() {
+            let numa_node = cpu_to_numa
+                .get(&primary_cpu)
+                .or_else(|| cpu_to_numa.get(&cpu_id))
+                .copied()
+                .unwrap_or(0);
+            let key = CoreGroupKey::Siblings {
+                numa_node,
+                package_id,
+                siblings: siblings.clone(),
+            };
+            by_core_key.entry(key).or_insert(PhysicalCore {
+                numa_node,
+                package_id,
+                core_id,
+                primary_cpu,
+                thread_siblings: siblings,
+            });
+        } else {
+            let numa_node = cpu_to_numa.get(&cpu_id).copied().unwrap_or(0);
+            let key = CoreGroupKey::PackageCore {
+                numa_node,
+                package_id,
+                core_id,
+            };
+            by_core_key
+                .entry(key)
+                .and_modify(|core| {
+                    if !core.thread_siblings.contains(&cpu_id) {
+                        core.thread_siblings.push(cpu_id);
+                        core.thread_siblings.sort_unstable();
+                    }
+                    core.primary_cpu = core.primary_cpu.min(cpu_id);
+                })
+                .or_insert(PhysicalCore {
+                    numa_node,
+                    package_id,
+                    core_id,
+                    primary_cpu: cpu_id,
+                    thread_siblings: vec![cpu_id],
+                });
+        }
     }
 
     let cores: Vec<PhysicalCore> = by_core_key.into_values().collect();
@@ -1801,6 +1845,32 @@ mod tests {
         assert_eq!(topo.physical_cores[2].numa_node, 1);
         assert_eq!(topo.physical_cores[2].primary_cpu, 2);
         assert_eq!(topo.physical_cores[2].thread_siblings, vec![2, 6]);
+    }
+
+    #[test]
+    fn discovers_smt_topology_fallback_by_package_and_core_id_without_siblings_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node0 = dir.path().join("devices/system/node/node0");
+        std::fs::create_dir_all(&node0).expect("mkdir node0");
+        std::fs::write(node0.join("cpulist"), "0-1,4-5\n").expect("write node0");
+
+        for (cpu, pkg, core) in [(0u32, 0u32, 0u32), (4, 0, 0), (1, 0, 1), (5, 0, 1)] {
+            let topo = dir
+                .path()
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).expect("mkdir cpu topo");
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).expect("pkg");
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).expect("core");
+        }
+
+        let topo = discover_cpu_topology_in_root(dir.path()).expect("discover fallback topology");
+        assert!(topo.has_smt());
+        assert_eq!(topo.logical_cpu_count(), 4);
+        assert_eq!(topo.physical_cores.len(), 2);
+        assert_eq!(topo.physical_cores[0].primary_cpu, 0);
+        assert_eq!(topo.physical_cores[0].thread_siblings, vec![0, 4]);
+        assert_eq!(topo.physical_cores[1].primary_cpu, 1);
+        assert_eq!(topo.physical_cores[1].thread_siblings, vec![1, 5]);
     }
 
     #[test]

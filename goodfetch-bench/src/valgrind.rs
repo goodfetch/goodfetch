@@ -42,6 +42,14 @@ pub const FOXHOUND_ABLATION_TOGGLE_COLLECT: &str =
 
 /// Default Callgrind `--toggle-collect` glob scoping Collie Layer 2 ablation
 /// workers (`__ablation-worker --product collie`) to the measured page-load entrypoint.
+/// Callgrind `--toggle-collect` glob for the Foxhound Attached engine child
+/// subprocess (`+attached_ipc` row, `#4695`).
+pub const FOXHOUND_ATTACHED_ENGINE_TOGGLE_COLLECT: &str =
+    "*goodfetch_bench::ablation::foxhound::run_foxhound_attached_engine*";
+
+/// Callgrind `--toggle-collect` glob for Collie ablation worker entrypoint
+/// (not combined with `--trace-children=yes` on external Chromium processes,
+/// which never enter this Rust symbol).
 pub const COLLIE_ABLATION_TOGGLE_COLLECT: &str =
     "*goodfetch_bench::ablation::collie::run_collie_worker*";
 
@@ -50,18 +58,27 @@ pub const ABLATION_WORKER_TOGGLE_COLLECT: &str = "*goodfetch_bench::ablation::ru
 
 /// Resolves the Callgrind `--toggle-collect` entrypoint glob(s) for a worker
 /// invocation from its subcommand arguments (`__worker` or `__ablation-worker`).
+///
+/// For Foxhound ablation, includes both `run_foxhound_worker` and the
+/// `+attached_ipc` child engine symbol `run_foxhound_attached_engine` so
+/// `--trace-children=yes` captures child engine `Ir`. For Collie ablation,
+/// returns an empty list because `--trace-children=yes` traces external
+/// Chromium processes that never enter `run_collie_worker` (passing
+/// `--collect-atstart=no` would zero out all child browser `Ir`).
 #[must_use]
 pub fn resolve_callgrind_toggle_collect(worker_args_without_out: &[String]) -> Vec<String> {
     match worker_args_without_out.first().map(String::as_str) {
         Some("__worker") => vec![MICRO_WORKER_TOGGLE_COLLECT.to_owned()],
         Some("__ablation-worker") => {
             let product = extract_cli_flag_value(worker_args_without_out, "--product");
-            let pattern = match product {
-                Some("foxhound") => FOXHOUND_ABLATION_TOGGLE_COLLECT,
-                Some("collie") => COLLIE_ABLATION_TOGGLE_COLLECT,
-                _ => ABLATION_WORKER_TOGGLE_COLLECT,
-            };
-            vec![pattern.to_owned()]
+            match product {
+                Some("foxhound") => vec![
+                    FOXHOUND_ABLATION_TOGGLE_COLLECT.to_owned(),
+                    FOXHOUND_ATTACHED_ENGINE_TOGGLE_COLLECT.to_owned(),
+                ],
+                Some("collie") => Vec::new(),
+                _ => vec![ABLATION_WORKER_TOGGLE_COLLECT.to_owned()],
+            }
         }
         _ => Vec::new(),
     }
@@ -1315,9 +1332,15 @@ exit 0\n",
             "--product".to_owned(),
             "foxhound".to_owned(),
             "--row".to_owned(),
-            "core".to_owned(),
+            "attached_ipc".to_owned(),
         ]);
-        assert_eq!(foxhound, vec![FOXHOUND_ABLATION_TOGGLE_COLLECT.to_owned()]);
+        assert_eq!(
+            foxhound,
+            vec![
+                FOXHOUND_ABLATION_TOGGLE_COLLECT.to_owned(),
+                FOXHOUND_ATTACHED_ENGINE_TOGGLE_COLLECT.to_owned(),
+            ]
+        );
 
         let collie = resolve_callgrind_toggle_collect(&[
             "__ablation-worker".to_owned(),
@@ -1325,15 +1348,35 @@ exit 0\n",
             "--row".to_owned(),
             "row0".to_owned(),
         ]);
-        assert_eq!(collie, vec![COLLIE_ABLATION_TOGGLE_COLLECT.to_owned()]);
+        assert!(
+            collie.is_empty(),
+            "Collie ablation traces external Chromium children and must not pass --collect-atstart=no: {collie:?}"
+        );
 
         let args = build_callgrind_args("/tmp/cg.out", true, &foxhound);
         assert!(args.contains(&"--collect-atstart=no".to_owned()));
         assert!(args.contains(&format!(
             "--toggle-collect={FOXHOUND_ABLATION_TOGGLE_COLLECT}"
         )));
+        assert!(args.contains(&format!(
+            "--toggle-collect={FOXHOUND_ATTACHED_ENGINE_TOGGLE_COLLECT}"
+        )));
         assert!(args.contains(&"--trace-children=yes".to_owned()));
         assert!(args.contains(&"--callgrind-out-file=/tmp/cg.out".to_owned()));
+
+        let collie_args = build_callgrind_args("/tmp/collie-cg-%p.out", true, &collie);
+        assert!(
+            !collie_args.iter().any(|a| a == "--collect-atstart=no"),
+            "Collie Callgrind args must not disable child collection at start: {collie_args:?}"
+        );
+        assert!(
+            !collie_args
+                .iter()
+                .any(|a| a.starts_with("--toggle-collect=")),
+            "Collie Callgrind args must not emit --toggle-collect for external Chromium children: {collie_args:?}"
+        );
+        assert!(collie_args.contains(&"--trace-children=yes".to_owned()));
+        assert!(collie_args.contains(&"--callgrind-out-file=/tmp/collie-cg-%p.out".to_owned()));
     }
 
     #[test]

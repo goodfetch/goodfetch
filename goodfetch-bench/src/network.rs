@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::schema::MicroError;
 use crate::types::{
     ExecutionClass, HostCapabilities, HostError, NetworkLatencyProfile, NetworkShaperMode,
     OptionalCapabilityState,
@@ -310,21 +311,6 @@ impl NetworkShapingCapabilities {
         };
         Self {
             os: caps.os.clone(),
-            has_ip_command: true,
-            has_tc_command: true,
-            privilege,
-            has_veth_support: true,
-            has_ifb_support: true,
-            has_netem_support: true,
-            has_netns_support: true,
-        }
-    }
-
-    /// Returns a fully-capable Linux fixture for deterministic unit tests.
-    #[must_use]
-    pub fn ready_linux(privilege: NetAdminPrivilege) -> Self {
-        Self {
-            os: "linux".to_owned(),
             has_ip_command: true,
             has_tc_command: true,
             privilege,
@@ -669,6 +655,33 @@ pub fn validate_wan_shaping_for_host_capabilities(
     )
 }
 
+/// Resolves the effective [`NetworkShaperMode`] and validates strict-exclusive
+/// WAN shaping capability up front before opening a host session or launching
+/// Proving ground (`#4691`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if the profile/shaper combination is
+/// invalid or [`MicroError::Host`]`(`[`HostError::InvalidatedNetwork`]`)` when
+/// strict-exclusive WAN shaping prerequisites are unavailable.
+pub(crate) fn resolve_and_validate_wan_shaping(
+    execution_class: ExecutionClass,
+    profile: NetworkLatencyProfile,
+    requested_netem: bool,
+    host_caps: &HostCapabilities,
+) -> Result<(NetworkShaperMode, NetworkShapingCapabilities), MicroError> {
+    let require_netem = requested_netem
+        || (execution_class == ExecutionClass::StrictExclusive && profile.is_non_local_wan());
+    let network_shaper = profile
+        .resolve_shaper_mode(require_netem)
+        .map_err(MicroError::InvalidArgument)?;
+    let net_caps = NetworkShapingCapabilities::from_host_capabilities(host_caps);
+    if execution_class == ExecutionClass::StrictExclusive && profile.is_non_local_wan() {
+        validate_wan_shaping_capability(execution_class, profile, network_shaper, None, &net_caps)?;
+    }
+    Ok((network_shaper, net_caps))
+}
+
 pub(crate) fn resolve_tool_path(program: &str) -> String {
     for prefix in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
         let candidate = format!("{prefix}/{program}");
@@ -934,7 +947,16 @@ mod tests {
 
     #[test]
     fn strict_exclusive_wan_selects_symmetric_veth_ifb_when_capable() {
-        let ready = NetworkShapingCapabilities::ready_linux(NetAdminPrivilege::DirectCapNetAdmin);
+        let ready = NetworkShapingCapabilities {
+            os: "linux".to_owned(),
+            has_ip_command: true,
+            has_tc_command: true,
+            privilege: NetAdminPrivilege::DirectCapNetAdmin,
+            has_veth_support: true,
+            has_ifb_support: true,
+            has_netem_support: true,
+            has_netns_support: true,
+        };
         let plan = validate_wan_shaping_capability(
             ExecutionClass::StrictExclusive,
             NetworkLatencyProfile::Rtt100,

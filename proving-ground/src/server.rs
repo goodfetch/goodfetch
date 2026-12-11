@@ -138,7 +138,9 @@ impl Server {
             client_certificate: authority.client_certificate_server_config(),
         };
         let observations = Arc::new(Observations::with_mode(hosts, observation_mode));
-        let blackhole = if address.is_ipv4() {
+        let blackhole = if address.is_ipv4()
+            && !matches!(observation_mode, ObservationMode::BenchmarkCounters)
+        {
             Blackhole::bind(port).await
         } else {
             None

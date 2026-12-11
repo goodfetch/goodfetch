@@ -984,7 +984,6 @@ pub struct CoreAssignment {
     /// Physical core primary CPUs assigned to the measured tool (SUT) process tree.
     pub tool_cores: Vec<u32>,
     /// Physical core primary CPUs assigned to the benchmark harness / load generator.
-    #[serde(default)]
     pub harness_cores: Vec<u32>,
     /// Isolation mechanism enforcing (or hinting) this assignment.
     pub mode: CoreIsolationMode,

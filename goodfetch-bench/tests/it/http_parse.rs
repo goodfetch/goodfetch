@@ -1,5 +1,10 @@
 //! End-to-end CLI tests for `http-fetch` and `parse-extract` Layer 1 brick
 //! families (#4164), parameterized with `rstest` named cases.
+//!
+//! Also hosts the live Linux `sudo -n` symmetric `veth` + `IFB` `tc netem`
+//! integration test (#4691) because `.config/nextest.toml` routes `http_parse::`
+//! into `[profile.heavy]`, keeping privileged kernel-netns execution out of
+//! `hermetic` and `t2`.
 
 use goodfetch_bench::schema::{CallgrindAggregation, TrialMode};
 use goodfetch_bench::types::ExecutionClass;
@@ -196,7 +201,7 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
     use std::net::IpAddr;
     use std::path::Path;
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
     use goodfetch_bench::network::{
@@ -215,15 +220,26 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         return;
     }
 
+    let resolve_tool = |program: &str| -> String {
+        for prefix in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+            let candidate = format!("{prefix}/{program}");
+            if Path::new(&candidate).is_file() {
+                return candidate;
+            }
+        }
+        program.to_owned()
+    };
+
     let run_priv = |program: &str, args: &[&str]| -> String {
+        let resolved_program = resolve_tool(program);
         let mut cmd = match &caps.privilege {
             NetAdminPrivilege::SudoNonInteractive => {
-                let mut c = Command::new("/usr/bin/sudo");
-                c.arg("-n").arg(program);
+                let mut c = Command::new(resolve_tool("sudo"));
+                c.arg("-n").arg(&resolved_program);
                 c
             }
             NetAdminPrivilege::DirectCapNetAdmin | NetAdminPrivilege::Unavailable { .. } => {
-                Command::new(program)
+                Command::new(&resolved_program)
             }
         };
         let out = cmd
@@ -273,7 +289,7 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         .expect("read ifb mtu");
     assert_eq!(ifb_mtu.trim(), "1500");
     let peer_link_info = run_priv(
-        "/usr/sbin/ip",
+        "ip",
         &["-n", &topo.netns, "link", "show", "dev", &topo.peer_veth],
     );
     assert!(
@@ -282,7 +298,7 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
     );
 
     // 2. Verify symmetric tc netem (delay, jitter, loss) on BOTH egress veth and ingress IFB.
-    let egress_qdisc = run_priv("/usr/sbin/tc", &["qdisc", "show", "dev", &topo.host_veth]);
+    let egress_qdisc = run_priv("tc", &["qdisc", "show", "dev", &topo.host_veth]);
     assert!(
         egress_qdisc.contains("netem")
             && egress_qdisc.contains("delay 10ms")
@@ -297,17 +313,14 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         topo.host_veth
     );
 
-    let ingress_filter = run_priv(
-        "/usr/sbin/tc",
-        &["filter", "show", "dev", &topo.host_veth, "ingress"],
-    );
+    let ingress_filter = run_priv("tc", &["filter", "show", "dev", &topo.host_veth, "ingress"]);
     assert!(
         ingress_filter.contains("mirred") && ingress_filter.contains(&topo.ifb_device),
         "expected mirred ingress redirect to {}, got: {ingress_filter}",
         topo.ifb_device
     );
 
-    let ifb_qdisc = run_priv("/usr/sbin/tc", &["qdisc", "show", "dev", &topo.ifb_device]);
+    let ifb_qdisc = run_priv("tc", &["qdisc", "show", "dev", &topo.ifb_device]);
     assert!(
         ifb_qdisc.contains("netem")
             && ifb_qdisc.contains("delay 10ms")
@@ -373,18 +386,13 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         Some(u64::from(ETHERNET_MTU))
     );
 
-    // 5. Verify real HTTP request traverses the shaped veth/IFB link with observable WAN RTT.
-    let started = Instant::now();
+    // 5. Verify real HTTP request traverses the shaped veth/IFB link cleanly
+    //    (kernel qdisc/MTU/IFB state above proves shaping without wall-clock assertions, ADR 0064).
     let (status, body) = pg
         .http_get(Some("realistic.localhost"), "/sites/5/1")
         .expect("HTTP GET across shaped veth/IFB link succeeds");
-    let elapsed = started.elapsed();
     assert_eq!(status, 200);
     assert_ne!(body.len(), 0);
-    assert!(
-        elapsed >= Duration::from_millis(15),
-        "expected >= 15ms RTT across rtt-20 symmetric veth/IFB link, observed {elapsed:?}"
-    );
 
     // 6. Drop handle and assert 100% clean teardown of IFB, veth, and netns.
     let host_veth = topo.host_veth;
@@ -400,7 +408,7 @@ fn live_veth_mtu_1500_ifb_netem_shaping_shared_dns_and_clean_drop_teardown() {
         !Path::new(&format!("/sys/class/net/{ifb_device}")).exists(),
         "IFB device `{ifb_device}` must be removed on Drop"
     );
-    let netns_list = run_priv("/usr/sbin/ip", &["netns", "list"]);
+    let netns_list = run_priv("ip", &["netns", "list"]);
     assert!(
         !netns_list
             .lines()

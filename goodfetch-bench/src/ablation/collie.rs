@@ -403,6 +403,24 @@ pub fn locate_pinned_chrome_cache(
 /// # Errors
 ///
 /// Returns [`MicroError`] if the Collie run, navigation, or Proving ground query fails.
+#[inline(never)]
+pub fn run_collie_worker(
+    row: CollieRow,
+    page: ColliePage,
+    pg_addr: SocketAddr,
+    browsers_root: &Path,
+) -> Result<AblationWorkerOutput, MicroError> {
+    let site_ip = pg_addr.ip().to_string();
+    run_collie_worker_with_site_ip(row, page, pg_addr, &site_ip, browsers_root)
+}
+
+/// Runs one Collie ablation page load against `pg_addr`, resolving fixture hostnames
+/// to `site_ip` (which may come from the shared Proving ground DNS fixture, `#4691`).
+///
+/// # Errors
+///
+/// Returns [`MicroError`] if creating the temporary home directory or running the
+/// Collie page load fails.
 #[expect(
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
@@ -412,10 +430,11 @@ pub fn locate_pinned_chrome_cache(
     clippy::disallowed_methods,
     reason = "creates an isolated temporary home directory for one Collie ablation page load"
 )]
-pub fn run_collie_worker(
+pub fn run_collie_worker_with_site_ip(
     row: CollieRow,
     page: ColliePage,
     pg_addr: SocketAddr,
+    site_ip: &str,
     browsers_root: &Path,
 ) -> Result<AblationWorkerOutput, MicroError> {
     let label = format!("ablation/collie/{}{}", row.name(), page.path());
@@ -426,9 +445,8 @@ pub fn run_collie_worker(
     let pg = ProvingGroundHandle::connect(pg_addr);
     let bytes_before = read_page_load_bytes(&pg).unwrap_or(0);
 
-    let site_ip = pg_addr.ip().to_string();
     let target_url = format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path());
-    let settings = row.run_settings_json(&site_ip);
+    let settings = row.run_settings_json(site_ip);
     let metrics = Metrics::default();
     let work = metrics.counted_work().clone();
     let vfs = CountingVfs::register();

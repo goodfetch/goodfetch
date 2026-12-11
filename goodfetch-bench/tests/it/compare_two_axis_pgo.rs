@@ -2231,6 +2231,8 @@ fn compare_base_bin_and_peak_bin_execute_verified_shipped_binaries_over_attached
             "raw",
             "--blocks",
             "1",
+            "--warmup",
+            "0",
             "--pages",
             "2",
             "--allow-dev-slot",

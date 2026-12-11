@@ -161,8 +161,12 @@ pub(super) fn execute_collie_actions_trial(
         resolved_plan.push((task, url));
     }
 
-    let site_ip = pg_addr.ip().to_string();
-    let settings = build_collie_actions_settings(ablation_row, &site_ip, &hosts, action_timeout_ms);
+    let mut host_ips = BTreeMap::new();
+    for host in &hosts {
+        let ip = super::resolve_scenario_site_ip(spec, host, pg_addr)?;
+        host_ips.insert(host.clone(), ip);
+    }
+    let settings = build_collie_actions_settings(ablation_row, &host_ips, action_timeout_ms);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie actions trial".to_owned(),
@@ -345,14 +349,13 @@ fn fetch_proving_ground_task_urls(
 
 fn build_collie_actions_settings(
     ablation_row: CollieRow,
-    site_ip: &str,
-    hosts: &BTreeSet<String>,
+    host_ips: &BTreeMap<String, String>,
     action_timeout_ms: u64,
 ) -> Value {
     let resolved = ablation_row.resolved_settings();
     let mut resolve = serde_json::Map::new();
-    let mut private_ranges = Vec::with_capacity(hosts.len());
-    for host in hosts {
+    let mut private_ranges = Vec::with_capacity(host_ips.len());
+    for (host, site_ip) in host_ips {
         resolve.insert(host.clone(), json!([site_ip]));
         private_ranges.push(host.clone());
     }

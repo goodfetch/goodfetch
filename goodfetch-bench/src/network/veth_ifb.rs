@@ -364,19 +364,29 @@ impl VethIfbShaper {
         &self.privilege
     }
 
-    /// Spawns `program` with `args` inside the peer network namespace (`ip netns exec`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MicroError::Io`] if spawning fails.
-    pub fn spawn_in_netns(&self, program: &Path, args: &[String]) -> Result<Child, MicroError> {
+    /// Builds a [`Command`] configured to run `program` with `args` inside the
+    /// peer network namespace (`ip netns exec`) with `stdin`/`stderr` set to null
+    /// and `stdout` piped. Callers may attach pre-exec hooks (such as Linux CPU
+    /// affinity pinning) before spawning.
+    #[must_use]
+    pub fn build_netns_command(&self, program: &Path, args: &[String]) -> Command {
         let mut cmd: Command = build_privileged_command(&self.privilege, "ip");
         cmd.args(["netns", "exec", &self.topology.netns]);
         cmd.arg(program);
         cmd.args(args);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    /// Spawns `program` with `args` inside the peer network namespace (`ip netns exec`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError::Io`] if spawning fails.
+    pub fn spawn_in_netns(&self, program: &Path, args: &[String]) -> Result<Child, MicroError> {
+        let mut cmd = self.build_netns_command(program, args);
         cmd.spawn().map_err(|source| MicroError::Io {
             context: format!(
                 "spawning `{}` inside netns `{}`",

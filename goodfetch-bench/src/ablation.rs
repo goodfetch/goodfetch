@@ -30,7 +30,7 @@ use crate::ablation::collie::{
 use crate::ablation::foxhound::{FoxhoundRow, run_foxhound_worker};
 use crate::backend::HostBackend;
 use crate::identity::HostIdentity;
-use crate::proving_ground::ProvingGroundHandle;
+use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::{
     CallgrindMetrics, CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ValgrindStatus,
 };
@@ -375,10 +375,8 @@ pub struct AblationReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_overhead: Option<InteractionOverhead>,
     /// Configured pre-Block-0 warmup iterations per measured warm row (#4693).
-    #[serde(default)]
     pub warmup_iterations_configured: u32,
     /// Total pre-Block-0 warmup iterations executed and discarded before measured rows (#4693).
-    #[serde(default)]
     pub warmup_iterations_discarded: u64,
 }
 
@@ -785,6 +783,25 @@ fn build_unavailable_collie_rows(selected: &[CollieRow], reason: &str) -> Vec<Ab
     rows
 }
 
+fn start_ablation_proving_ground(
+    request: &AblationRequest,
+    core_assignment: Option<&CoreAssignment>,
+) -> Result<ProvingGroundHandle, MicroError> {
+    match request.proving_ground_addr {
+        Some(addr) => Ok(ProvingGroundHandle::connect(addr)),
+        None => ProvingGroundHandle::start_with_options(
+            request.seed,
+            request.proving_ground_bin.as_deref(),
+            &ProvingGroundLaunchOptions {
+                workers: core_assignment.and_then(CoreAssignment::proving_ground_workers),
+                pinned_cores: core_assignment
+                    .map_or_else(Vec::new, |a| a.proving_ground_cores.clone()),
+                ..ProvingGroundLaunchOptions::default()
+            },
+        ),
+    }
+}
+
 fn execute_collie_rows(
     selected: &[CollieRow],
     browsers_root: &Path,
@@ -793,10 +810,7 @@ fn execute_collie_rows(
     core_assignment: Option<&CoreAssignment>,
     cost_model: &CostModel,
 ) -> Result<(Vec<AblationRowResult>, u64), MicroError> {
-    let pg = match request.proving_ground_addr {
-        Some(addr) => ProvingGroundHandle::connect(addr),
-        None => ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?,
-    };
+    let pg = start_ablation_proving_ground(request, core_assignment)?;
     let current_exe = std::env::current_exe().map_err(|source| MicroError::Io {
         context: "resolving current goodfetch-bench executable".to_owned(),
         source,
@@ -1026,10 +1040,7 @@ fn run_foxhound_ablation(
         backend,
     )?;
 
-    let pg = match request.proving_ground_addr {
-        Some(addr) => ProvingGroundHandle::connect(addr),
-        None => ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?,
-    };
+    let pg = start_ablation_proving_ground(request, session.core_assignment.as_ref())?;
     let current_exe = std::env::current_exe().map_err(|source| MicroError::Io {
         context: "resolving current goodfetch-bench executable".to_owned(),
         source,

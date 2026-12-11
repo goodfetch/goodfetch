@@ -942,11 +942,11 @@ mod tests {
             }
         }
 
-        let fpr = f64::from(null_rejections) / f64::from(replicates);
+        let false_positive_rate = f64::from(null_rejections) / f64::from(replicates);
         let power = f64::from(alt_detections) / f64::from(replicates);
         assert!(
-            fpr <= 0.10,
-            "studentized permutation BM Type-I error drifted under 6x heteroscedastic weak null: {fpr:.3} ({null_rejections}/{replicates})"
+            false_positive_rate <= 0.10,
+            "studentized permutation BM Type-I error drifted under 6x heteroscedastic weak null: {false_positive_rate:.3} ({null_rejections}/{replicates})"
         );
         assert!(
             power >= 0.80,

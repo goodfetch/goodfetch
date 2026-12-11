@@ -382,37 +382,37 @@ fn isolated_generator_runs_on_separate_thread_and_invalidates_breached_health_tu
         async move {
             while let Some(reply) = req_rx.recv().await {
                 let _ = tid_tx.send(format!("{:?}", std::thread::current().id()));
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 let _ = reply.send(());
             }
         },
         sut_rt.handle(),
     );
 
-    // Inject 10 ms lag into the isolated pacer thread against a 2 ms SUT so
-    // schedule_lag p99 clearly exceeds 5% of SUT p99 and marks the trial invalid.
-    let offsets: Vec<u64> = (0..10_u64).map(|i| i * 3_000_000).collect();
-    let lag_cfg = IsolatedGeneratorConfig {
+    // Drive a burst with `queue_capacity = 1` against a slower single-concurrency SUT
+    // so the isolated pacer runs on a strictly disjoint OS thread and drops arrivals
+    // non-blockingly (> 0.1%), invalidating the trial via GeneratorHealthTuple.
+    let offsets: Vec<u64> = (0..25_u64).map(|i| i * 1_000_000).collect();
+    let drop_cfg = IsolatedGeneratorConfig {
         harness_cores: core_plan.harness_cores.clone(),
-        queue_capacity: 64,
-        injected_lag_ns: 10_000_000,
+        queue_capacity: 1,
     };
     let outcome = gen_rt
         .block_on(drive_isolated_open_loop(
             &offsets,
-            2,
-            "it/isolated-lag",
-            &lag_cfg,
+            1,
+            "it/isolated-drops",
+            &drop_cfg,
             |_idx| {
                 let tx = req_tx.clone();
                 async move {
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     tx.send(reply_tx).map_err(|_| MicroError::WorkerFailed {
-                        brick: "it/isolated-lag".to_owned(),
+                        brick: "it/isolated-drops".to_owned(),
                         detail: "SUT closed".to_owned(),
                     })?;
                     reply_rx.await.map_err(|_| MicroError::WorkerFailed {
-                        brick: "it/isolated-lag".to_owned(),
+                        brick: "it/isolated-drops".to_owned(),
                         detail: "SUT dropped reply".to_owned(),
                     })?;
                     Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
@@ -435,19 +435,30 @@ fn isolated_generator_runs_on_separate_thread_and_invalidates_breached_health_tu
         outcome.pacer_thread_id,
         observed_sut_threads
     );
+    assert!(
+        outcome.dropped_arrivals > 0,
+        "expected non-blocking generator drops under saturated queue_capacity=1"
+    );
     assert!(!outcome.generator_health.healthy);
     assert!(
         outcome
             .generator_health
             .invalidation_reasons
             .iter()
-            .any(|r| r.contains("schedule_lag p99"))
+            .any(|r| r.contains("dropped arrival fraction"))
     );
 
     // Deterministic drop-rate & lag-ratio boundary checks on GeneratorHealthTuple.
     assert!(GeneratorHealthTuple::evaluate(1_000, 1, Some(50_000), Some(1_000_000)).healthy);
     assert!(!GeneratorHealthTuple::evaluate(1_000, 2, Some(50_000), Some(1_000_000)).healthy);
-    assert!(!GeneratorHealthTuple::evaluate(1_000, 0, Some(50_001), Some(1_000_000)).healthy);
+    let lag_breach = GeneratorHealthTuple::evaluate(1_000, 0, Some(50_001), Some(1_000_000));
+    assert!(!lag_breach.healthy);
+    assert!(
+        lag_breach
+            .invalidation_reasons
+            .iter()
+            .any(|r| r.contains("schedule_lag p99"))
+    );
 }
 
 #[test]

@@ -1249,30 +1249,41 @@ fn check_js_execution_guarantee(
     ok
 }
 
-pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
+pub(crate) fn matches_scenario_host_name(scenario: &str, host: &str) -> bool {
     match KnownScenario::parse(scenario) {
         Some(
             KnownScenario::Raw
             | KnownScenario::Realistic
             | KnownScenario::Handled
             | KnownScenario::Auto,
-        ) => host == "realistic.localhost" && target.starts_with("/sites/"),
+        ) => host == "realistic.localhost",
+        Some(KnownScenario::Polite) => host.starts_with("polite-") && host.ends_with(".localhost"),
+        Some(KnownScenario::Rendered) => host == "rendered.localhost",
+        Some(KnownScenario::Extraction) => host == "article.localhost",
+        Some(KnownScenario::Browser) => host == "page-load.test",
+        Some(KnownScenario::Collie) => host.ends_with(".actionability.test"),
+        None => false,
+    }
+}
+
+pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) -> bool {
+    if !matches_scenario_host_name(scenario, host) {
+        return false;
+    }
+    match KnownScenario::parse(scenario) {
+        Some(
+            KnownScenario::Raw
+            | KnownScenario::Realistic
+            | KnownScenario::Handled
+            | KnownScenario::Auto
+            | KnownScenario::Rendered
+            | KnownScenario::Extraction,
+        ) => target.starts_with("/sites/"),
         Some(KnownScenario::Polite) => {
-            host.starts_with("polite-")
-                && host.ends_with(".localhost")
-                && target.starts_with("/sites/")
-                && !target.ends_with("/private")
+            target.starts_with("/sites/") && !target.ends_with("/private")
         }
-        Some(KnownScenario::Rendered) => {
-            host == "rendered.localhost" && target.starts_with("/sites/")
-        }
-        Some(KnownScenario::Extraction) => {
-            host == "article.localhost" && target.starts_with("/sites/")
-        }
-        Some(KnownScenario::Browser) => {
-            host == "page-load.test" && (target == "/plain" || target == "/ads")
-        }
-        Some(KnownScenario::Collie) => host.ends_with(".actionability.test") && target == "/",
+        Some(KnownScenario::Browser) => target == "/plain" || target == "/ads",
+        Some(KnownScenario::Collie) => target == "/",
         None => false,
     }
 }

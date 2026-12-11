@@ -414,6 +414,7 @@ struct AttachedEngineTelemetry {
 ///
 /// Returns [`MicroError`] if engine initialization, attached execution, or
 /// telemetry persistence fails.
+#[inline(never)]
 #[expect(
     clippy::cast_precision_loss,
     reason = "nanosecond CPU durations in attached engine telemetry fit cleanly in f64"

@@ -44,7 +44,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::ablation::collie::{
-    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, drive_collie_jsonrpc, run_collie_worker,
+    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, drive_collie_jsonrpc,
+    run_collie_worker_with_site_ip,
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
@@ -647,7 +648,7 @@ pub(crate) fn foxhound_tier_needs_browser(fetch_tier: &str) -> bool {
 /// DNS fixture resolver when `spec.extra["dns_server"]` is wired (mandatory for
 /// shaped WAN profiles), falling back to `pg_addr.ip()` only when no shared DNS
 /// fixture address is supplied.
-fn resolve_scenario_site_ip(
+pub(super) fn resolve_scenario_site_ip(
     spec: &AdapterTrialSpec,
     seed_host: &str,
     pg_addr: SocketAddr,
@@ -1140,15 +1141,14 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
         } else {
             ColliePage::Plain
         };
+        let site_ip = resolve_scenario_site_ip(spec, PAGE_LOAD_HOST, pg_addr)?;
         if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
             let home_dir = TempDir::new().map_err(|source| MicroError::Io {
                 context: "creating temp home for Collie shipped browser trial".to_owned(),
                 source,
             })?;
             let target_url = format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path());
-            let settings = cfg
-                .ablation_row
-                .run_settings_json(&pg_addr.ip().to_string());
+            let settings = cfg.ablation_row.run_settings_json(&site_ip);
             let wall_start = Instant::now();
             run_attached_engine(
                 &shipped_bin,
@@ -1174,7 +1174,13 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                 collie_actions: None,
             });
         }
-        let worker = run_collie_worker(cfg.ablation_row, page, pg_addr, &browsers_root)?;
+        let worker = run_collie_worker_with_site_ip(
+            cfg.ablation_row,
+            page,
+            pg_addr,
+            &site_ip,
+            &browsers_root,
+        )?;
         return Ok(AdapterTrialOutput {
             ok: worker.verified_results >= 1,
             error: None,
@@ -1250,7 +1256,7 @@ fn execute_collie_extraction(
     let label = "compare/collie/extraction";
     let browsers_root = resolve_verified_first_party_browsers_path(spec, label)?;
     let (host, urls) = collie_extraction_urls(spec, pg_addr)?;
-    let site_ip = pg_addr.ip().to_string();
+    let site_ip = resolve_scenario_site_ip(spec, &host, pg_addr)?;
     let settings = build_collie_extraction_settings(ablation_row, &site_ip, &host);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {

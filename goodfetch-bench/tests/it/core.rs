@@ -712,6 +712,27 @@ fn run_headroom_cli_case(
         args.push(json.to_str().expect("utf-8").to_owned());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    {
+        // Isolate `/proc/net/netstat` (`TcpExt.ListenOverflows`) from parallel Proving ground
+        // tests in other nextest slots without modifying production code or nextest config.
+        let test_unshare = Path::new("/usr/local/libexec/goodfetch-test-tools/unshare");
+        if test_unshare.is_file() {
+            let bench = crate::bench_bin();
+            return std::process::Command::new(test_unshare)
+                .args([
+                    "-Urn",
+                    "sh",
+                    "-c",
+                    "PATH=\"/usr/sbin:/sbin:$PATH\" ip link set lo up && exec \"$@\"",
+                    "--",
+                ])
+                .arg(&bench)
+                .args(&refs)
+                .output()
+                .expect("goodfetch-bench binary must launch inside isolated test netns");
+        }
+    }
     run_cli(&refs)
 }
 
@@ -1054,7 +1075,16 @@ mod wan_network_shaping {
             Some(HostFailureStatus::InvalidatedNetwork)
         );
 
-        let ready = NetworkShapingCapabilities::ready_linux(NetAdminPrivilege::SudoNonInteractive);
+        let ready = NetworkShapingCapabilities {
+            os: "linux".to_owned(),
+            has_ip_command: true,
+            has_tc_command: true,
+            privilege: NetAdminPrivilege::SudoNonInteractive,
+            has_veth_support: true,
+            has_ifb_support: true,
+            has_netem_support: true,
+            has_netns_support: true,
+        };
         let plan = validate_wan_shaping_capability(
             ExecutionClass::StrictExclusive,
             NetworkLatencyProfile::Rtt100,

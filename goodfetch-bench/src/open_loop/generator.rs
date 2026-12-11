@@ -417,9 +417,6 @@ pub struct IsolatedGeneratorConfig {
     pub harness_cores: Vec<u32>,
     /// Non-blocking bounded arrival queue capacity from pacer thread to workers.
     pub queue_capacity: usize,
-    /// Artificial per-arrival lag (nanoseconds) injected on the pacer thread for
-    /// deterministic Generator Health Tuple invalidation testing (`0` in normal runs).
-    pub injected_lag_ns: u64,
 }
 
 impl Default for IsolatedGeneratorConfig {
@@ -427,7 +424,6 @@ impl Default for IsolatedGeneratorConfig {
         Self {
             harness_cores: Vec::new(),
             queue_capacity: DEFAULT_ARRIVAL_QUEUE_CAPACITY,
-            injected_lag_ns: 0,
         }
     }
 }
@@ -440,7 +436,6 @@ impl IsolatedGeneratorConfig {
         Self {
             harness_cores,
             queue_capacity: scheduled_count.max(DEFAULT_ARRIVAL_QUEUE_CAPACITY),
-            injected_lag_ns: 0,
         }
     }
 }
@@ -570,11 +565,6 @@ pub(crate) fn spawn_isolated_pacer(
             for (idx, scheduled_ns) in offsets_ns.into_iter().enumerate() {
                 let target_instant = origin + Duration::from_nanos(scheduled_ns);
                 wait_until_precise(target_instant);
-                if config.injected_lag_ns > 0 {
-                    wait_until_precise(
-                        now_instant() + Duration::from_nanos(config.injected_lag_ns),
-                    );
-                }
                 let dispatched_ns = duration_to_ns(origin.elapsed());
                 let schedule_lag_ns = dispatched_ns.saturating_sub(scheduled_ns);
                 let depth = in_flight.enter();
@@ -583,12 +573,20 @@ pub(crate) fn spawn_isolated_pacer(
                     scheduled_at_ns: scheduled_ns,
                     queue_depth: depth,
                 };
-                if tx.try_send(arrival).is_ok() {
-                    dispatched_arrivals += 1;
-                    schedule_lag_histogram.record(schedule_lag_ns);
-                } else {
-                    in_flight.leave();
-                    dropped_arrivals += 1;
+                match tx.try_send(arrival) {
+                    Ok(()) => {
+                        dispatched_arrivals += 1;
+                        schedule_lag_histogram.record(schedule_lag_ns);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        in_flight.leave();
+                        dropped_arrivals += 1;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        in_flight.leave();
+                        dropped_arrivals += 1;
+                        break;
+                    }
                 }
             }
             drop(tx);
@@ -609,9 +607,44 @@ pub(crate) fn spawn_isolated_pacer(
         })
 }
 
+async fn drain_open_loop_requests(
+    requests_set: &mut JoinSet<Result<Result<ArrivalSample, String>, MicroError>>,
+    expected_count: usize,
+    brick: &'static str,
+) -> Result<(Vec<ArrivalSample>, u64, Vec<String>), MicroError> {
+    let mut samples = Vec::with_capacity(expected_count);
+    let mut errored_requests = 0u64;
+    let mut error_samples = Vec::new();
+    while let Some(joined) = requests_set.join_next().await {
+        let outcome = joined.map_err(|err| MicroError::WorkerFailed {
+            brick: brick.to_owned(),
+            detail: format!("open-loop request task panicked or cancelled: {err}"),
+        })??;
+        match outcome {
+            Ok(sample) => samples.push(sample),
+            Err(detail) => {
+                errored_requests += 1;
+                if error_samples.len() < MAX_ERROR_SAMPLES_RETAINED {
+                    error_samples.push(detail);
+                }
+            }
+        }
+    }
+    samples.sort_by_key(|s| s.request_index);
+    Ok((samples, errored_requests, error_samples))
+}
+
 /// Drives an asynchronous request closure from an isolated OS pacer thread
 /// pinned to `config.harness_cores`, separating successful latencies from
 /// errored replies and enforcing the [`GeneratorHealthTuple`].
+///
+/// # Cancel safety
+///
+/// Not cancel-safe for in-flight work. Dropping the returned future closes the
+/// arrival channel receiver and aborts spawned worker tasks in the internal
+/// [`JoinSet`]; the OS pacer thread observes `TrySendError::Closed` and exits
+/// on its next tick, though the thread handle is detached rather than joined
+/// and any partial arrival samples are discarded.
 ///
 /// # Errors
 ///
@@ -647,56 +680,53 @@ where
     let mut requests_set: JoinSet<Result<Result<ArrivalSample, String>, MicroError>> =
         JoinSet::new();
 
-    while let Some(arrival) = rx.recv().await {
-        let permit = Arc::clone(&concurrency_gate)
-            .acquire_owned()
-            .await
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: brick.to_owned(),
-                detail: format!("{brick} concurrency semaphore closed: {err}"),
-            })?;
-        let in_flight_ref = Arc::clone(&in_flight);
-        let fut = op(arrival.request_index);
+    let loop_result: Result<(Vec<ArrivalSample>, u64, Vec<String>), MicroError> = async {
+        while let Some(arrival) = rx.recv().await {
+            let permit = Arc::clone(&concurrency_gate)
+                .acquire_owned()
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: brick.to_owned(),
+                    detail: format!("{brick} concurrency semaphore closed: {err}"),
+                })?;
+            let in_flight_ref = Arc::clone(&in_flight);
+            let fut = op(arrival.request_index);
 
-        requests_set.spawn(async move {
-            let _permit = permit;
-            let started_ns = duration_to_ns(origin.elapsed());
-            let res = fut.await;
-            let finished_ns = duration_to_ns(origin.elapsed());
-            in_flight_ref.leave();
-            match res? {
-                ArrivalOutcome::Succeeded { jitter_ns } => Ok(Ok(ArrivalSample::from_timestamps(
-                    arrival.request_index,
-                    arrival.scheduled_at_ns,
-                    started_ns,
-                    finished_ns,
-                    arrival.queue_depth,
-                    jitter_ns,
-                ))),
-                ArrivalOutcome::Failed { detail } => Ok(Err(detail)),
-            }
-        });
-    }
-
-    let mut samples = Vec::with_capacity(offsets_ns.len());
-    let mut errored_requests = 0u64;
-    let mut error_samples = Vec::new();
-    while let Some(joined) = requests_set.join_next().await {
-        let outcome = joined.map_err(|err| MicroError::WorkerFailed {
-            brick: brick.to_owned(),
-            detail: format!("open-loop request task panicked or cancelled: {err}"),
-        })??;
-        match outcome {
-            Ok(sample) => samples.push(sample),
-            Err(detail) => {
-                errored_requests += 1;
-                if error_samples.len() < MAX_ERROR_SAMPLES_RETAINED {
-                    error_samples.push(detail);
+            requests_set.spawn(async move {
+                let _permit = permit;
+                let started_ns = duration_to_ns(origin.elapsed());
+                let res = fut.await;
+                let finished_ns = duration_to_ns(origin.elapsed());
+                in_flight_ref.leave();
+                match res? {
+                    ArrivalOutcome::Succeeded { jitter_ns } => {
+                        Ok(Ok(ArrivalSample::from_timestamps(
+                            arrival.request_index,
+                            arrival.scheduled_at_ns,
+                            started_ns,
+                            finished_ns,
+                            arrival.queue_depth,
+                            jitter_ns,
+                        )))
+                    }
+                    ArrivalOutcome::Failed { detail } => Ok(Err(detail)),
                 }
-            }
+            });
         }
+        drop(rx);
+        drain_open_loop_requests(&mut requests_set, offsets_ns.len(), brick).await
     }
-    samples.sort_by_key(|s| s.request_index);
+    .await;
+
+    let (samples, errored_requests, error_samples) = match loop_result {
+        Ok(ok) => ok,
+        Err(err) => {
+            requests_set.abort_all();
+            while requests_set.join_next().await.is_some() {}
+            let _ = pacer_handle.join();
+            return Err(err);
+        }
+    };
 
     let pacer = pacer_handle.join().map_err(|_| MicroError::WorkerFailed {
         brick: brick.to_owned(),
@@ -830,60 +860,35 @@ mod tests {
     }
 
     #[test]
-    fn isolated_driver_invalidates_trial_on_injected_lag_and_on_injected_drops() {
+    fn isolated_driver_uses_disjoint_pacer_thread_and_invalidates_on_queue_drops() {
         let rt = build_pinned_runtime("test-gen", "open-loop-test-gen", 2, 1, &[])
             .expect("build runtime");
+        let caller_tid = format!("{:?}", std::thread::current().id());
 
-        // 1. Injected 8 ms schedule lag against a 2 ms SUT -> lag p99 >> 5% of SUT p99 -> invalid.
-        let offsets: Vec<u64> = (0..12_u64).map(|i| i * 2_000_000).collect();
-        let lag_cfg = IsolatedGeneratorConfig {
-            harness_cores: Vec::new(),
-            queue_capacity: 64,
-            injected_lag_ns: 8_000_000,
-        };
-        let lag_outcome = rt
-            .block_on(drive_isolated_open_loop(
-                &offsets,
-                4,
-                "test/injected-lag",
-                &lag_cfg,
-                |_idx| async {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
-                },
-            ))
-            .expect("drive with injected lag");
-        assert!(!lag_outcome.generator_health.healthy);
-        assert!(
-            lag_outcome
-                .generator_health
-                .invalidation_reasons
-                .iter()
-                .any(|r| r.contains("schedule_lag p99")),
-            "expected schedule_lag invalidation, got {:?}",
-            lag_outcome.generator_health
-        );
-
-        // 2. Tiny queue_capacity = 1 against a slow 25 ms single-concurrency SUT at 1,000 req/s
-        // causes non-blocking generator drops (> 0.1%) -> invalid.
+        // Tiny queue_capacity = 1 against a slow 25 ms single-concurrency SUT at 1,000 req/s
+        // causes non-blocking generator drops (> 0.1%) -> invalid, while pacer stays on its
+        // own dedicated OS thread.
         let burst_offsets: Vec<u64> = (0..25_u64).map(|i| i * 1_000_000).collect();
         let drop_cfg = IsolatedGeneratorConfig {
             harness_cores: Vec::new(),
             queue_capacity: 1,
-            injected_lag_ns: 0,
         };
         let drop_outcome = rt
             .block_on(drive_isolated_open_loop(
                 &burst_offsets,
                 1,
-                "test/injected-drops",
+                "test/queue-drops",
                 &drop_cfg,
                 |_idx| async {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     Ok(ArrivalOutcome::Succeeded { jitter_ns: None })
                 },
             ))
-            .expect("drive with injected drops");
+            .expect("drive with bounded queue drops");
+        assert_ne!(
+            drop_outcome.pacer_thread_id, caller_tid,
+            "pacer must execute on a dedicated OS thread disjoint from caller"
+        );
         assert!(
             drop_outcome.dropped_arrivals > 0,
             "expected generator drops under saturated bounded queue"

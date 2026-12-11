@@ -477,6 +477,7 @@ pub fn run_foxhound_attached_engine(
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
 )]
+#[inline(never)]
 #[expect(
     clippy::disallowed_methods,
     reason = "creates an isolated temporary home directory for one Foxhound ablation run"

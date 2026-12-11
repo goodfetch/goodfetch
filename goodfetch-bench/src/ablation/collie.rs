@@ -407,6 +407,7 @@ pub fn locate_pinned_chrome_cache(
     clippy::cast_precision_loss,
     reason = "wall and CPU durations in ablation worker telemetry fit cleanly in f64"
 )]
+#[inline(never)]
 #[expect(
     clippy::disallowed_methods,
     reason = "creates an isolated temporary home directory for one Collie ablation page load"

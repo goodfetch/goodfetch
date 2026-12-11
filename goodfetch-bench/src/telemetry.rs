@@ -129,6 +129,7 @@ pub fn build_wall_metrics(
         processes_observed: usage.processes_observed,
         tokio_runtime,
         profile_artifact: None,
+        vpmu: None,
     }
 }
 

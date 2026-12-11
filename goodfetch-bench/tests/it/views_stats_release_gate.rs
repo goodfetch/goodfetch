@@ -185,19 +185,19 @@ fn exact_aggregation_algebra_and_merged_hdr_histograms() {
     let gm = geometric_mean(&[2.0, 0.5]).expect("geometric mean");
     assert!((gm - 1.0).abs() < 1e-9);
 
-    // Merged HdrHistogram suppresses p95 when N < 20 and p99 when N < 100.
+    // Merged HdrHistogram enforces NIST quantile floors (p95 >= 59, p99 >= 299).
     let mut h1 = HdrHistogram::new(DEFAULT_LOWEST_NS, DEFAULT_HIGHEST_NS, DEFAULT_SIGFIGS).unwrap();
     let mut h2 = HdrHistogram::new(DEFAULT_LOWEST_NS, DEFAULT_HIGHEST_NS, DEFAULT_SIGFIGS).unwrap();
-    for i in 1..=10_u64 {
+    for i in 1..=30_u64 {
         h1.record(i * 1_000_000);
-        h2.record((i + 10) * 1_000_000);
+        h2.record((i + 30) * 1_000_000);
     }
     let mut t1 = make_trial(
-        "raw", "foxhound", "foxhound", 1, 0, "t1", 1000.0, 1000.0, 10,
+        "raw", "foxhound", "foxhound", 1, 0, "t1", 1000.0, 1000.0, 30,
     );
     t1.latency_histogram = Some(h1.to_snapshot());
     let mut t2 = make_trial(
-        "raw", "foxhound", "foxhound", 1, 1, "t1", 1000.0, 1000.0, 10,
+        "raw", "foxhound", "foxhound", 1, 1, "t1", 1000.0, 1000.0, 30,
     );
     t2.latency_histogram = Some(h2.to_snapshot());
 
@@ -207,10 +207,10 @@ fn exact_aggregation_algebra_and_merged_hdr_histograms() {
         .latency_quantiles
         .as_ref()
         .expect("merged quantiles");
-    assert_eq!(q.sample_count, 20);
+    assert_eq!(q.sample_count, 60);
     assert!(q.p50_ns.is_some());
-    assert!(q.p95_ns.is_some(), "N=20 must unlock p95");
-    assert!(q.p99_ns.is_none(), "N=20 < 100 must suppress p99");
+    assert!(q.p95_ns.is_some(), "N=60 >= 59 must unlock p95");
+    assert!(q.p99_ns.is_none(), "N=60 < 299 must suppress p99");
 }
 
 #[test]

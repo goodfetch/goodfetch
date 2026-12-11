@@ -44,6 +44,10 @@ use crate::valgrind::{ValgrindConfig, ValgrindPolicy, resolve_transport, run_cal
 /// Schema version stamped on every Layer 2 ablation report.
 pub const ABLATION_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.ablation.v1";
 
+/// Default number of pre-Block-0 warmup iterations executed and discarded per
+/// measured warm ablation row before recording metrics (#4693).
+pub const DEFAULT_ABLATION_WARMUP_ITERATIONS: u32 = 1;
+
 /// Transparent reference cloud-compute unit price per vCPU-second (USD).
 /// Derived from Hetzner dedicated vCPU / standard cloud compute reference (~$0.0414/vCPU-hr).
 pub const USD_PER_CPU_SECOND: f64 = 0.000_011_5;
@@ -370,6 +374,12 @@ pub struct AblationReport {
     /// all default-active single toggles, and `Default` were measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_overhead: Option<InteractionOverhead>,
+    /// Configured pre-Block-0 warmup iterations per measured warm row (#4693).
+    #[serde(default)]
+    pub warmup_iterations_configured: u32,
+    /// Total pre-Block-0 warmup iterations executed and discarded before measured rows (#4693).
+    #[serde(default)]
+    pub warmup_iterations_discarded: u64,
 }
 
 impl AblationReport {
@@ -513,6 +523,10 @@ pub struct AblationRequest {
     pub valgrind_policy: ValgrindPolicy,
     /// Base page count `N1` for Foxhound crawls (`N2 = 2 * N1` for 2-point marginal `ΔIr`).
     pub pages: u64,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per warm
+    /// row before timing (`0` disables warmup; skipped under `PageCacheMode::Cold`
+    /// and pure `MeasurementMode::Counted`; `#4693`).
+    pub warmup_iterations: u32,
     /// Deterministic Proving ground seed.
     pub seed: u64,
     /// Explicit quiet-share cores for `dev-isolated` wall runs.
@@ -552,6 +566,7 @@ impl Default for AblationRequest {
             page_cache: PageCacheMode::Unchanged,
             valgrind_policy: ValgrindPolicy::Auto,
             pages: 10,
+            warmup_iterations: DEFAULT_ABLATION_WARMUP_ITERATIONS,
             seed: 4170,
             quiet_cores: Vec::new(),
             lock_path: None,
@@ -718,8 +733,8 @@ fn run_collie_ablation(
         request.default_goodfetch_home.as_deref(),
     );
 
-    let rows = match chrome_cache {
-        Err(reason) => build_unavailable_collie_rows(&selected, &reason),
+    let (rows, warmup_iterations_discarded) = match chrome_cache {
+        Err(reason) => (build_unavailable_collie_rows(&selected, &reason), 0),
         Ok(browsers_root) => execute_collie_rows(
             &selected,
             &browsers_root,
@@ -743,6 +758,8 @@ fn run_collie_ablation(
         cost_model,
         rows,
         interaction_overhead: None,
+        warmup_iterations_configured: request.warmup_iterations,
+        warmup_iterations_discarded,
     };
     write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
@@ -775,7 +792,7 @@ fn execute_collie_rows(
     request: &AblationRequest,
     core_assignment: Option<&CoreAssignment>,
     cost_model: &CostModel,
-) -> Result<Vec<AblationRowResult>, MicroError> {
+) -> Result<(Vec<AblationRowResult>, u64), MicroError> {
     let pg = match request.proving_ground_addr {
         Some(addr) => ProvingGroundHandle::connect(addr),
         None => ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?,
@@ -789,6 +806,7 @@ fn execute_collie_rows(
         .unwrap_or_default();
 
     let mut rows = Vec::with_capacity(selected.len() * 2);
+    let mut warmup_discarded_total: u64 = 0;
     for page in ColliePage::all() {
         let mut baseline: Option<AblationMetrics> = None;
         for &row in selected {
@@ -801,7 +819,7 @@ fn execute_collie_rows(
                 });
                 continue;
             }
-            let metrics = measure_collie_row(
+            let (metrics, discarded) = measure_collie_row(
                 row,
                 page,
                 pg.address(),
@@ -812,6 +830,7 @@ fn execute_collie_rows(
                 &pinned_cores,
                 cost_model,
             )?;
+            warmup_discarded_total = warmup_discarded_total.saturating_add(discarded);
             let marginal = if row == CollieRow::Row0 {
                 baseline = Some(metrics.clone());
                 None
@@ -827,7 +846,7 @@ fn execute_collie_rows(
             });
         }
     }
-    Ok(rows)
+    Ok((rows, warmup_discarded_total))
 }
 
 #[expect(
@@ -844,14 +863,12 @@ fn measure_collie_row(
     request: &AblationRequest,
     pinned_cores: &[u32],
     cost_model: &CostModel,
-) -> Result<AblationMetrics, MicroError> {
-    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+) -> Result<(AblationMetrics, u64), MicroError> {
     let needs_counted = matches!(
         request.mode,
         MeasurementMode::Counted | MeasurementMode::Both
     );
     let tmp = create_ablation_temp_dir(&format!("Collie row `{}`", row.name()))?;
-    let out_file = tmp.path().join("collie-worker.json");
     let args_without_out = vec![
         "__ablation-worker".to_owned(),
         "--product".to_owned(),
@@ -865,24 +882,16 @@ fn measure_collie_row(
         "--browsers-root".to_owned(),
         browsers_root.display().to_string(),
     ];
-    let mut worker_args = args_without_out.clone();
-    worker_args.push("--out".to_owned());
-    worker_args.push(out_file.display().to_string());
-
     let brick = format!("ablation/collie/{}{}", row.name(), page.path());
-    let (worker, usage) = run_ablation_worker_via_backend(
+    let (worker, usage, discarded) = run_ablation_worker_with_warmup(
         backend,
         worker_bin,
-        worker_args,
-        &out_file,
+        &args_without_out,
+        tmp.path(),
         row.name(),
         &brick,
-        if needs_wall {
-            request.page_cache
-        } else {
-            PageCacheMode::Unchanged
-        },
-        if needs_wall { pinned_cores } else { &[] },
+        request,
+        pinned_cores,
     )?;
 
     let vg = if needs_counted {
@@ -900,7 +909,10 @@ fn measure_collie_row(
         TwoPointValgrind::default()
     };
 
-    Ok(assemble_ablation_metrics(worker, &usage, vg, cost_model))
+    Ok((
+        assemble_ablation_metrics(worker, &usage, vg, cost_model),
+        discarded,
+    ))
 }
 
 /// Builds the selected Foxhound rows for `feature_filter` (always including
@@ -962,6 +974,8 @@ fn build_dry_run_report(
         cost_model,
         rows,
         interaction_overhead: None,
+        warmup_iterations_configured: request.warmup_iterations,
+        warmup_iterations_discarded: 0,
     };
     write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
@@ -1027,8 +1041,9 @@ fn run_foxhound_ablation(
         .unwrap_or_default();
 
     let mut measured_by_row: BTreeMap<FoxhoundRow, AblationMetrics> = BTreeMap::new();
+    let mut warmup_iterations_discarded: u64 = 0;
     for &row in &selected {
-        let metrics = measure_foxhound_row(
+        let (metrics, discarded) = measure_foxhound_row(
             row,
             pg.address(),
             &current_exe,
@@ -1037,6 +1052,7 @@ fn run_foxhound_ablation(
             &pinned_cores,
             &cost_model,
         )?;
+        warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(discarded);
         measured_by_row.insert(row, metrics);
     }
 
@@ -1072,6 +1088,8 @@ fn run_foxhound_ablation(
         cost_model,
         rows,
         interaction_overhead,
+        warmup_iterations_configured: request.warmup_iterations,
+        warmup_iterations_discarded,
     };
     write_pretty_json(request.json_out.as_deref(), &report, "AblationReport")?;
     Ok(report)
@@ -1166,6 +1184,71 @@ fn run_foxhound_two_point_valgrind(
     Ok(TwoPointValgrind::from_two_point(outcome_n1, callgrind_n2))
 }
 
+fn effective_ablation_warmup_iterations(request: &AblationRequest) -> u32 {
+    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+    if needs_wall && request.page_cache != PageCacheMode::Cold {
+        request.warmup_iterations
+    } else {
+        0
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared ablation warmup + measured execution helper eliminates duplication across Foxhound and Collie rows"
+)]
+fn run_ablation_worker_with_warmup(
+    backend: &dyn HostBackend,
+    worker_bin: &Path,
+    args_without_out: &[String],
+    tmp_dir: &Path,
+    row_name: &str,
+    brick: &str,
+    request: &AblationRequest,
+    pinned_cores: &[u32],
+) -> Result<(AblationWorkerOutput, ProcessTreeUsage, u64), MicroError> {
+    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+    let warmup_runs = effective_ablation_warmup_iterations(request);
+    if warmup_runs > 0 {
+        let warmup_out = tmp_dir.join("warmup-worker.json");
+        let mut warmup_args = args_without_out.to_vec();
+        warmup_args.push("--out".to_owned());
+        warmup_args.push(warmup_out.display().to_string());
+        for _ in 0..warmup_runs {
+            let _discarded = run_ablation_worker_via_backend(
+                backend,
+                worker_bin,
+                warmup_args.clone(),
+                &warmup_out,
+                row_name,
+                brick,
+                request.page_cache,
+                pinned_cores,
+            )?;
+        }
+    }
+
+    let out_file = tmp_dir.join("worker.json");
+    let mut worker_args = args_without_out.to_vec();
+    worker_args.push("--out".to_owned());
+    worker_args.push(out_file.display().to_string());
+    let (worker, usage) = run_ablation_worker_via_backend(
+        backend,
+        worker_bin,
+        worker_args,
+        &out_file,
+        row_name,
+        brick,
+        if needs_wall {
+            request.page_cache
+        } else {
+            PageCacheMode::Unchanged
+        },
+        if needs_wall { pinned_cores } else { &[] },
+    )?;
+    Ok((worker, usage, u64::from(warmup_runs)))
+}
+
 fn measure_foxhound_row(
     row: FoxhoundRow,
     pg_addr: SocketAddr,
@@ -1174,31 +1257,24 @@ fn measure_foxhound_row(
     request: &AblationRequest,
     pinned_cores: &[u32],
     cost_model: &CostModel,
-) -> Result<AblationMetrics, MicroError> {
-    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+) -> Result<(AblationMetrics, u64), MicroError> {
     let needs_counted = matches!(
         request.mode,
         MeasurementMode::Counted | MeasurementMode::Both
     );
 
     let tmp = create_ablation_temp_dir(&format!("ablation row `{}`", row.name()))?;
-    let out_file = tmp.path().join("worker.json");
-    let worker_args = ablation_worker_args(row, pg_addr, request.pages, Some(&out_file));
+    let args_without_out = ablation_worker_args(row, pg_addr, request.pages, None);
     let brick = format!("ablation/foxhound/{}", row.name());
-
-    let (worker, usage) = run_ablation_worker_via_backend(
+    let (worker, usage, discarded) = run_ablation_worker_with_warmup(
         backend,
         worker_bin,
-        worker_args,
-        &out_file,
+        &args_without_out,
+        tmp.path(),
         row.name(),
         &brick,
-        if needs_wall {
-            request.page_cache
-        } else {
-            PageCacheMode::Unchanged
-        },
-        if needs_wall { pinned_cores } else { &[] },
+        request,
+        pinned_cores,
     )?;
 
     let vg = if needs_counted {
@@ -1207,7 +1283,10 @@ fn measure_foxhound_row(
         TwoPointValgrind::default()
     };
 
-    Ok(assemble_ablation_metrics(worker, &usage, vg, cost_model))
+    Ok((
+        assemble_ablation_metrics(worker, &usage, vg, cost_model),
+        discarded,
+    ))
 }
 
 fn assemble_ablation_metrics(
@@ -1885,5 +1964,237 @@ mod tests {
 
         let page_check_on = CollieRow::PageCheck.run_settings_json("127.0.0.1");
         assert!(page_check_on.get("session").is_none());
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "synchronous unit test mock HostBackend records invocation count per ablation row"
+    )]
+    struct WarmupRecordingBackend {
+        calls_per_row: std::sync::Mutex<BTreeMap<String, u32>>,
+    }
+
+    impl WarmupRecordingBackend {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "synchronous unit test mock HostBackend constructor"
+        )]
+        fn new() -> Self {
+            Self {
+                calls_per_row: std::sync::Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl HostBackend for WarmupRecordingBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            use crate::types::{
+                CoreIsolationMode, HostCapabilities, OptionalCapabilities, OptionalCapabilityState,
+            };
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: OptionalCapabilityState::Available {
+                        detail: "1".to_owned(),
+                    },
+                    cgroup_v2: OptionalCapabilityState::Available {
+                        detail: "delegated".to_owned(),
+                    },
+                    tc_netem: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    valgrind: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            use crate::types::{HostProbe, ThermalState, TransparentHugePagesState};
+            Ok(HostProbe {
+                cpu_idle_percent: Some(98.0),
+                cpu_psi_some_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(85.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.0),
+                disk_busy_percent: Some(0.1),
+                thermal_state: ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.0),
+                thp_state: TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            })
+        }
+
+        fn build_identity(
+            &self,
+            ctx: &crate::backend::IdentityContext,
+        ) -> Result<HostIdentity, crate::types::HostError> {
+            use crate::identity::HostSystemMetadata;
+            use crate::types::TransparentHugePagesState;
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Test Node".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "7.0.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(false),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("test-node".to_owned()),
+                    captured_at: None,
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), crate::types::HostError> {
+            Ok(())
+        }
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "synchronous unit test mock writes synthetic worker JSON to temp dir"
+        )]
+        fn run_workload(
+            &self,
+            spec: &CommandSpec,
+        ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+            use crate::types::{CpuUsage, MemorySample, WorkloadRun};
+            let row_name = spec
+                .args
+                .windows(2)
+                .find_map(|w| (w[0] == "--row").then(|| w[1].clone()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let out_path = spec
+                .args
+                .windows(2)
+                .find_map(|w| (w[0] == "--out").then(|| PathBuf::from(&w[1])))
+                .expect("worker --out arg");
+            let call_idx = {
+                let mut guard = self.calls_per_row.lock().expect("lock");
+                let entry = guard.entry(row_name.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let is_cold_start = call_idx <= 2;
+            let wall_s = if is_cold_start { 5.0 } else { 0.05 };
+            let peak_bytes = if is_cold_start {
+                500_000_000
+            } else {
+                10_000_000
+            };
+            let payload = AblationWorkerOutput {
+                row_name,
+                pages_requested: 10,
+                verified_results: 10,
+                wall_ms: wall_s * 1_000.0,
+                cpu_user_s: wall_s * 0.5,
+                cpu_sys_s: 0.0,
+                ram_gb_s: 0.001,
+                memory_peak_bytes: peak_bytes,
+                bytes_transferred: 1024,
+                counted_work: Metric::Measured(BTreeMap::new()),
+                counting_vfs: CountingVfsMetrics::default(),
+            };
+            std::fs::write(
+                &out_path,
+                serde_json::to_vec(&payload).expect("serialize worker output"),
+            )
+            .expect("write worker output");
+            Ok(WorkloadRun {
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: ProcessTreeUsage {
+                    cpu: Metric::Measured(CpuUsage {
+                        user_seconds: wall_s * 0.5,
+                        system_seconds: 0.0,
+                    }),
+                    peak_memory_bytes: Metric::Measured(peak_bytes),
+                    ram_gb_seconds: Metric::Measured(0.001),
+                    memory_samples: 1,
+                    memory_sample: MemorySample::not_applicable(),
+                    processes_observed: 1,
+                    wall_seconds: wall_s,
+                },
+                surviving_children: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn ablation_warm_executes_and_discards_pre_block_0_warmup_iterations() {
+        let dir = TempDir::new().expect("tempdir");
+        let backend = WarmupRecordingBackend::new();
+        let req = AblationRequest {
+            product: AblationProduct::Foxhound,
+            feature: Some("+robots_txt".to_owned()),
+            mode: MeasurementMode::Wall,
+            dry_run: false,
+            allow_dev_slot: true,
+            allow_invalidated_artifact: true,
+            page_cache: PageCacheMode::Warm,
+            warmup_iterations: 2,
+            pages: 10,
+            lock_path: Some(dir.path().join("ablation-warmup.lock")),
+            proving_ground_addr: Some("127.0.0.1:9".parse().expect("addr")),
+            ..AblationRequest::default()
+        };
+
+        let report = run_ablation_with_backend(&req, &backend).expect("warm ablation succeeds");
+        assert_eq!(report.warmup_iterations_configured, 2);
+        assert_eq!(
+            report.warmup_iterations_discarded, 4,
+            "2 rows x 2 warmups = 4 discarded"
+        );
+        assert_eq!(report.rows.len(), 2);
+        for row in &report.rows {
+            let m = row.metrics.as_ref().expect("row measured");
+            assert!(
+                (m.wall_ms - 50.0).abs() < 1e-6,
+                "cold-start 5000ms warmup must not contaminate measured row `{}`: got {}ms",
+                row.plan.name,
+                m.wall_ms
+            );
+            assert_eq!(m.memory_peak_bytes, 10_000_000);
+        }
+        {
+            let calls = backend.calls_per_row.lock().expect("lock");
+            assert_eq!(calls.get("core"), Some(&3));
+            assert_eq!(calls.get("+robots_txt"), Some(&3));
+        }
+
+        // Cold page-cache mode must skip warmup discard completely.
+        let cold_backend = WarmupRecordingBackend::new();
+        let mut cold_req = req;
+        cold_req.page_cache = PageCacheMode::Cold;
+        cold_req.lock_path = Some(dir.path().join("ablation-cold-warmup.lock"));
+        let cold_report =
+            run_ablation_with_backend(&cold_req, &cold_backend).expect("cold ablation succeeds");
+        assert_eq!(cold_report.warmup_iterations_configured, 2);
+        assert_eq!(cold_report.warmup_iterations_discarded, 0);
+        let cold_calls = cold_backend.calls_per_row.lock().expect("lock");
+        assert_eq!(cold_calls.get("core"), Some(&1));
+        assert_eq!(cold_calls.get("+robots_txt"), Some(&1));
     }
 }

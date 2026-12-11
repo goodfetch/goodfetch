@@ -21,7 +21,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use goodfetch_bench::ablation::foxhound::run_foxhound_attached_engine;
 use goodfetch_bench::ablation::{
-    AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
+    AblationProduct, AblationRequest, DEFAULT_ABLATION_WARMUP_ITERATIONS, run_ablation,
+    run_ablation_worker,
 };
 use goodfetch_bench::baseline::{Baseline0Request, run_baseline_0};
 use goodfetch_bench::bricks::all_bricks;
@@ -32,7 +33,7 @@ use goodfetch_bench::calibrate::{
 use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
     CampaignTier, CompareRequest, DEFAULT_COMPARE_REPORT, DEFAULT_COMPARE_SEED,
-    run_competitive_campaign,
+    DEFAULT_COMPARE_WARMUP_ITERATIONS, run_competitive_campaign,
 };
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
@@ -282,8 +283,8 @@ struct OpenLoopArgs {
     /// Target arrival rate in requests per second.
     #[arg(long, default_value_t = 100.0)]
     rate: f64,
-    /// Number of scheduled arrivals per trial.
-    #[arg(long, default_value_t = 120)]
+    /// Number of scheduled arrivals per trial (defaults to 300 to satisfy NIST p99=299 floor).
+    #[arg(long, default_value_t = 300)]
     requests: u64,
     /// Number of independent trials merged via `HdrHistogram::merge`.
     #[arg(long, default_value_t = 2)]
@@ -347,6 +348,9 @@ struct AblationArgs {
     /// Base page count `N1` for Foxhound crawls (`N2 = 2 * N1` for 2-point marginal `ΔIr`).
     #[arg(long, default_value_t = 10)]
     pages: u64,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per measured warm row (`0` disables warmup).
+    #[arg(long = "warmup", default_value_t = DEFAULT_ABLATION_WARMUP_ITERATIONS)]
+    warmup: u32,
     /// Deterministic Proving ground seed.
     #[arg(long, default_value_t = 4170)]
     seed: u64,
@@ -496,6 +500,9 @@ struct CompareArgs {
     /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).
     #[arg(long)]
     blocks: Option<u32>,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per warm arm before Block 0 (`0` disables warmup).
+    #[arg(long = "warmup", default_value_t = DEFAULT_COMPARE_WARMUP_ITERATIONS)]
+    warmup: u32,
     /// Pages per crawl scenario trial.
     #[arg(long, default_value_t = 10)]
     pages: u64,
@@ -940,6 +947,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         competitors: args.competitors,
         scenarios: args.scenarios,
         blocks,
+        warmup_iterations: args.warmup,
         pages: args.pages,
         concurrency: args.concurrency,
         lifecycle,
@@ -1091,6 +1099,7 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         page_cache: args.page_cache.into(),
         valgrind_policy,
         pages: args.pages,
+        warmup_iterations: args.warmup,
         seed: args.seed,
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,

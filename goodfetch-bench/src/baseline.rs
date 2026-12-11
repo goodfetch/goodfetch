@@ -1102,6 +1102,7 @@ fn execute_live_baseline_0_layers(
             page_cache: PageCacheMode::Unchanged,
             valgrind_policy: ValgrindPolicy::Auto,
             pages: 10,
+            warmup_iterations: crate::ablation::DEFAULT_ABLATION_WARMUP_ITERATIONS,
             seed: 4170,
             quiet_cores: Vec::new(),
             lock_path: req.lock_path.clone(),
@@ -1152,7 +1153,7 @@ fn execute_live_baseline_0_layers(
         schedule: ArrivalSchedule::ConstantRate {
             rate_per_sec: 100.0,
         },
-        requests_per_trial: 120,
+        requests_per_trial: 300,
         trials: 2,
         concurrency: 4,
         execution_class: if req.allow_dev_slot {
@@ -1201,6 +1202,7 @@ pub fn build_baseline_0_layer3_compare_request(
         competitors: Vec::new(),
         scenarios: plan.layer3_scenarios.clone(),
         blocks: plan.layer3_blocks,
+        warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
         pages: 10,
         concurrency: 4,
         lifecycle: LifecycleKind::Warm,

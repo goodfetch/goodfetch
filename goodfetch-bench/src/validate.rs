@@ -614,20 +614,7 @@ pub fn build_smoke_spec(
         };
 
     let mut extra = BTreeMap::new();
-    if let Some(dns_addr) = pg.dns_address() {
-        extra.insert("dns_server".to_owned(), Value::String(dns_addr.to_string()));
-    }
-    if let Some(link) = pg.network_link()
-        && link.profile.is_shaped()
-    {
-        extra.insert(
-            "network_profile".to_owned(),
-            Value::String(link.profile.proving_ground_arg().to_owned()),
-        );
-        if let Some(mtu) = link.mtu {
-            extra.insert("mtu".to_owned(), serde_json::json!(mtu));
-        }
-    }
+    insert_smoke_network_metadata(&mut extra, pg);
     if scenario == "collie" {
         let tasks = collie_smoke_actionability_tasks();
         extra.insert(
@@ -658,6 +645,23 @@ pub fn build_smoke_spec(
         extract_main_content,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(30_000),
         extra,
+    }
+}
+
+fn insert_smoke_network_metadata(extra: &mut BTreeMap<String, Value>, pg: &ProvingGroundHandle) {
+    if let Some(dns_addr) = pg.dns_address() {
+        extra.insert("dns_server".to_owned(), Value::String(dns_addr.to_string()));
+    }
+    if let Some(link) = pg.network_link()
+        && link.profile.is_shaped()
+    {
+        extra.insert(
+            "network_profile".to_owned(),
+            Value::String(link.profile.proving_ground_arg().to_owned()),
+        );
+        if let Some(mtu) = link.mtu {
+            extra.insert("mtu".to_owned(), serde_json::json!(mtu));
+        }
     }
 }
 

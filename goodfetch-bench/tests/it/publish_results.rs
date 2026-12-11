@@ -323,6 +323,10 @@ fn make_trial(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthetic run fixture populates CompetitiveReport, NDJSON trials, and calibrated calibration.toml"
+)]
 fn build_synthetic_run(
     run_dir: &Path,
     commit: &str,
@@ -416,6 +420,8 @@ fn build_synthetic_run(
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,
         total_trial_records: trials.len(),
+        warmup_iterations_configured: 0,
+        warmup_iterations_discarded: 0,
     };
 
     std::fs::create_dir_all(run_dir).expect("mkdir run_dir");
@@ -1647,6 +1653,8 @@ fn write_variant_arm_run(run_dir: &Path) {
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,
         total_trial_records: trials.len(),
+        warmup_iterations_configured: 0,
+        warmup_iterations_discarded: 0,
     };
 
     std::fs::create_dir_all(run_dir).expect("mkdir run_dir");
@@ -2135,6 +2143,8 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,
         total_trial_records: trials.len(),
+        warmup_iterations_configured: 0,
+        warmup_iterations_discarded: 0,
     };
     std::fs::create_dir_all(run_dir).expect("mkdir run");
     std::fs::write(

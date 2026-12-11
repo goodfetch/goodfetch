@@ -715,31 +715,30 @@ fn spawn_and_read_serve_line(
     shaper: Option<&VethIfbShaper>,
     pinned_cores: &[u32],
 ) -> Result<(Child, ServeLine), MicroError> {
-    let mut child = match shaper {
-        Some(active) => active.spawn_in_netns(program, args)?,
-        None => {
-            let mut cmd = Command::new(program);
-            cmd.args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(target_os = "linux")]
-            if !pinned_cores.is_empty() {
-                crate::platform::linux::apply_linux_core_affinity_pre_exec(&mut cmd, pinned_cores)
-                    .map_err(|source| MicroError::Io {
-                        context: format!(
-                            "configuring Linux CPU affinity {pinned_cores:?} for proving-ground"
-                        ),
-                        source,
-                    })?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = pinned_cores;
-            cmd.spawn().map_err(|source| MicroError::Io {
-                context: format!("spawning proving-ground `{}`", program.display()),
-                source,
-            })?
+    let mut child = if let Some(active) = shaper {
+        active.spawn_in_netns(program, args)?
+    } else {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        if !pinned_cores.is_empty() {
+            crate::platform::linux::apply_linux_core_affinity_pre_exec(&mut cmd, pinned_cores)
+                .map_err(|source| MicroError::Io {
+                    context: format!(
+                        "configuring Linux CPU affinity {pinned_cores:?} for proving-ground"
+                    ),
+                    source,
+                })?;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pinned_cores;
+        cmd.spawn().map_err(|source| MicroError::Io {
+            context: format!("spawning proving-ground `{}`", program.display()),
+            source,
+        })?
     };
 
     let Some(stdout) = child.stdout.take() else {

@@ -945,6 +945,7 @@ mod wan_network_shaping {
                 competitors: vec!["foxhound".to_owned()],
                 scenarios: vec!["raw".to_owned()],
                 blocks: 1,
+                warmup_iterations: 0,
                 pages: 1,
                 concurrency: 1,
                 lifecycle: LifecycleKind::Cold,

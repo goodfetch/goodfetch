@@ -815,13 +815,24 @@ impl HostIdentity {
             self.capabilities.supports_uncached_data_reads
         );
         if let Some(assignment) = &self.core_assignment {
-            let _ = writeln!(
-                out,
-                "- **Core assignment:** proving_ground={:?}, tool={:?} ({})",
-                assignment.proving_ground_cores,
-                assignment.tool_cores,
-                assignment.mode.label()
-            );
+            if assignment.harness_cores.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "- **Core assignment:** proving_ground={:?}, tool={:?} ({})",
+                    assignment.proving_ground_cores,
+                    assignment.tool_cores,
+                    assignment.mode.label()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- **Core assignment:** proving_ground={:?}, tool={:?}, harness={:?} ({})",
+                    assignment.proving_ground_cores,
+                    assignment.tool_cores,
+                    assignment.harness_cores,
+                    assignment.mode.label()
+                );
+            }
         }
         let _ = writeln!(
             out,
@@ -957,8 +968,9 @@ mod tests {
                 ]),
                 execution_class: ExecutionClass::StrictExclusive,
                 core_assignment: Some(CoreAssignment {
-                    proving_ground_cores: vec![0, 1, 2, 3],
-                    tool_cores: vec![4, 5, 6, 7],
+                    proving_ground_cores: vec![0, 2, 4, 6],
+                    tool_cores: vec![12, 14, 16, 18],
+                    harness_cores: vec![8, 10],
                     mode: CoreIsolationMode::LinuxCgroupCpuset,
                 }),
                 page_cache_mode: PageCacheMode::Cold,
@@ -1072,7 +1084,7 @@ mod tests {
             "- **Symbol ordering:** enabled",
             "- **Execution class:** strict-exclusive (publishable: true)",
             "- **OS isolation capabilities:** core_isolation=linux_cgroup_cpuset, executable_page_cache_eviction=true, tc_netem=true, uncached_data_reads=true",
-            "- **Core assignment:** proving_ground=[0, 1, 2, 3], tool=[4, 5, 6, 7] (linux_cgroup_cpuset)",
+            "- **Core assignment:** proving_ground=[0, 2, 4, 6], tool=[12, 14, 16, 18], harness=[8, 10] (linux_cgroup_cpuset)",
             "- **Optional host capabilities:** perf_event_paranoid=available (1), cgroup_v2=available (user.slice delegated), tc_netem=available (sch_netem loaded), valgrind=available (3.24.0), samply=unavailable (not installed)",
             "- **Page-cache mode:** cold",
             "- **Network shaper mode:** tc-netem",

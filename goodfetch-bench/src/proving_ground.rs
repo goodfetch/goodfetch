@@ -31,6 +31,23 @@ use tokio::net::TcpStream;
 use crate::schema::MicroError;
 use crate::types::{NetworkLatencyProfile, NetworkShaperMode};
 
+/// Configuration options when spawning a local `goodfetch-proving-ground`
+/// server (#4690).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProvingGroundLaunchOptions {
+    /// Shaped network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
+    /// Network shaper mode (`none`, `tc-netem`, `proving-ground-userspace`).
+    pub shaper_mode: NetworkShaperMode,
+    /// Bounded Tokio worker thread count (`--workers <N>`).
+    pub workers: Option<NonZeroUsize>,
+    /// Opt-in lock-free `--benchmark-observations` mode for timed high-RPS
+    /// benchmarks and headroom certification (never enabled on `validate`).
+    pub benchmark_observations: bool,
+    /// Physical core indices to pin the spawned Proving ground process onto.
+    pub pinned_cores: Vec<u32>,
+}
+
 /// Builds the exact `goodfetch-proving-ground serve` argument vector for `seed`,
 /// `address`, `network_profile`, and `shaper_mode`.
 ///
@@ -57,6 +74,26 @@ pub fn build_serve_command_args(
     args
 }
 
+/// Builds the exact `goodfetch-proving-ground serve` argument vector including
+/// bounded `--workers <N>` and opt-in `--benchmark-observations` (#4690).
+#[must_use]
+pub fn build_serve_command_args_with_options(
+    seed: u64,
+    address: &str,
+    options: &ProvingGroundLaunchOptions,
+) -> Vec<String> {
+    let mut args =
+        build_serve_command_args(seed, address, options.network_profile, options.shaper_mode);
+    if let Some(workers) = options.workers {
+        args.push("--workers".to_owned());
+        args.push(workers.get().to_string());
+    }
+    if options.benchmark_observations {
+        args.push("--benchmark-observations".to_owned());
+    }
+    args
+}
+
 /// Handle to either an externally managed or harness-spawned local
 /// `goodfetch-proving-ground` server.
 #[derive(Debug)]
@@ -64,6 +101,9 @@ pub struct ProvingGroundHandle {
     address: SocketAddr,
     serve_line: Option<ServeLine>,
     child: Option<Child>,
+    workers: Option<NonZeroUsize>,
+    benchmark_observations: bool,
+    pinned_cores: Vec<u32>,
 }
 
 impl ProvingGroundHandle {
@@ -74,6 +114,9 @@ impl ProvingGroundHandle {
             address,
             serve_line: None,
             child: None,
+            workers: None,
+            benchmark_observations: false,
+            pinned_cores: Vec::new(),
         }
     }
 
@@ -85,12 +128,7 @@ impl ProvingGroundHandle {
     /// Returns [`MicroError`] if the binary cannot be located, fails to start,
     /// or fails to emit a valid JSON [`ServeLine`].
     pub fn start(seed: u64, bin_override: Option<&Path>) -> Result<Self, MicroError> {
-        Self::start_with_network(
-            seed,
-            bin_override,
-            NetworkLatencyProfile::None,
-            NetworkShaperMode::None,
-        )
+        Self::start_with_options(seed, bin_override, &ProvingGroundLaunchOptions::default())
     }
 
     /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
@@ -101,28 +139,68 @@ impl ProvingGroundHandle {
     ///
     /// Returns [`MicroError`] if the binary cannot be located, fails to start,
     /// or fails to emit a valid JSON [`ServeLine`].
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "spawns the local proving-ground fixture server synchronously"
-    )]
     pub fn start_with_network(
         seed: u64,
         bin_override: Option<&Path>,
         network_profile: NetworkLatencyProfile,
         shaper_mode: NetworkShaperMode,
     ) -> Result<Self, MicroError> {
+        Self::start_with_options(
+            seed,
+            bin_override,
+            &ProvingGroundLaunchOptions {
+                network_profile,
+                shaper_mode,
+                ..ProvingGroundLaunchOptions::default()
+            },
+        )
+    }
+
+    /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
+    /// applying bounded `--workers`, opt-in `--benchmark-observations`, and
+    /// OS core pinning when configured (#4690).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the binary cannot be located, affinity setup
+    /// fails, the process fails to start, or it fails to emit a valid JSON
+    /// [`ServeLine`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the local proving-ground fixture server synchronously"
+    )]
+    pub fn start_with_options(
+        seed: u64,
+        bin_override: Option<&Path>,
+        options: &ProvingGroundLaunchOptions,
+    ) -> Result<Self, MicroError> {
         let program = resolve_proving_ground_bin(bin_override)?;
-        let args = build_serve_command_args(seed, LOOPBACK_PORT_0, network_profile, shaper_mode);
-        let mut child = Command::new(&program)
-            .args(args)
+        let args = build_serve_command_args_with_options(seed, LOOPBACK_PORT_0, options);
+        let mut cmd = Command::new(&program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+
+        #[cfg(target_os = "linux")]
+        if !options.pinned_cores.is_empty() {
+            crate::platform::linux::apply_linux_core_affinity_pre_exec(
+                &mut cmd,
+                &options.pinned_cores,
+            )
             .map_err(|source| MicroError::Io {
-                context: format!("spawning proving-ground `{}`", program.display()),
+                context: format!(
+                    "configuring Linux CPU affinity {:?} for proving-ground",
+                    options.pinned_cores
+                ),
                 source,
             })?;
+        }
+
+        let mut child = cmd.spawn().map_err(|source| MicroError::Io {
+            context: format!("spawning proving-ground `{}`", program.display()),
+            source,
+        })?;
 
         let Some(stdout) = child.stdout.take() else {
             terminate_child(&mut child);
@@ -167,7 +245,34 @@ impl ProvingGroundHandle {
             address: serve_line.address,
             serve_line: Some(serve_line),
             child: Some(child),
+            workers: options.workers,
+            benchmark_observations: options.benchmark_observations,
+            pinned_cores: options.pinned_cores.clone(),
         })
+    }
+
+    /// Returns the OS process ID of a harness-spawned Proving ground child, if any.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Returns the bounded Tokio worker count passed via `--workers`, if configured.
+    #[must_use]
+    pub const fn workers(&self) -> Option<NonZeroUsize> {
+        self.workers
+    }
+
+    /// Returns whether `--benchmark-observations` was enabled on launch.
+    #[must_use]
+    pub const fn benchmark_observations(&self) -> bool {
+        self.benchmark_observations
+    }
+
+    /// Returns the physical core indices configured for Proving ground pinning.
+    #[must_use]
+    pub fn pinned_cores(&self) -> &[u32] {
+        &self.pinned_cores
     }
 
     /// Returns the bound loopback socket address.
@@ -594,4 +699,41 @@ pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf
 fn find_workspace_root() -> Option<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     manifest_dir.parent().map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_args_with_options_propagates_bounded_workers_and_benchmark_observations() {
+        let default_args = build_serve_command_args_with_options(
+            42,
+            "127.0.0.1:0",
+            &ProvingGroundLaunchOptions::default(),
+        );
+        assert!(!default_args.iter().any(|a| a == "--workers"));
+        assert!(!default_args.iter().any(|a| a == "--benchmark-observations"));
+
+        let bench_args = build_serve_command_args_with_options(
+            42,
+            "127.0.0.1:0",
+            &ProvingGroundLaunchOptions {
+                network_profile: NetworkLatencyProfile::Rtt20,
+                shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                workers: NonZeroUsize::new(4),
+                benchmark_observations: true,
+                pinned_cores: vec![0, 2, 4, 6],
+            },
+        );
+        let workers_pos = bench_args
+            .iter()
+            .position(|a| a == "--workers")
+            .expect("--workers flag present");
+        assert_eq!(
+            bench_args.get(workers_pos + 1).map(String::as_str),
+            Some("4")
+        );
+        assert!(bench_args.iter().any(|a| a == "--benchmark-observations"));
+    }
 }

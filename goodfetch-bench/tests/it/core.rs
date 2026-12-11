@@ -661,3 +661,152 @@ exit 0\n",
         lines[1]
     );
 }
+
+#[cfg(unix)]
+fn write_stub_oha_script(dir: &Path, log_file: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stub_oha = dir.join("stub-oha.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'oha 1.4.0'; exit 0; fi\n\
+echo \"$*\" >> '{}'\n\
+cat <<'EOF'\n\
+{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.0015,\"requestsPerSec\":600.0}},\"latencyPercentiles\":{{\"p95\":0.003,\"p99\":0.005}},\"statusCodeDistribution\":{{\"200\":600}},\"errorDistribution\":{{}}}}\n\
+EOF\n",
+        log_file.display()
+    );
+    std::fs::write(&stub_oha, script).expect("write stub oha");
+    std::fs::set_permissions(&stub_oha, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub oha");
+    stub_oha
+}
+
+#[cfg(unix)]
+fn run_headroom_cli_case(
+    target_rps: &str,
+    quiet_cores: &str,
+    oha_bin: &str,
+    json_out: Option<&Path>,
+    lock_path: &Path,
+) -> std::process::Output {
+    let mut args = vec![
+        "certify-headroom".to_owned(),
+        "--target-rps".to_owned(),
+        target_rps.to_owned(),
+        "--duration-secs".to_owned(),
+        "1".to_owned(),
+        "--concurrency".to_owned(),
+        "4".to_owned(),
+        "--allow-dev-slot".to_owned(),
+        "--quiet-cores".to_owned(),
+        quiet_cores.to_owned(),
+        "--allow-invalidated-artifact".to_owned(),
+        "--oha-bin".to_owned(),
+        oha_bin.to_owned(),
+        "--lock-path".to_owned(),
+        lock_path.to_str().expect("utf-8").to_owned(),
+    ];
+    if let Some(json) = json_out {
+        args.push("--json".to_owned());
+        args.push(json.to_str().expect("utf-8").to_owned());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli(&refs)
+}
+
+#[cfg(unix)]
+#[test]
+fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missing_binary() {
+    use goodfetch_bench::headroom::{
+        HEADROOM_REPORT_SCHEMA_VERSION, HeadroomBreach, HeadroomReport,
+    };
+    use goodfetch_bench::session::discover_host_topology;
+
+    let dir = TempDir::new().expect("temp dir");
+    let lock_path = dir.path().join("headroom.lock");
+    let log_file = dir.path().join("oha-invocations.log");
+    let stub_oha = write_stub_oha_script(dir.path(), &log_file);
+    let quiet_cores_arg = discover_host_topology()
+        .filter(|topo| topo.physical_cores.len() >= 3)
+        .map_or_else(
+            || "0,1,2".to_owned(),
+            |topo| {
+                format!(
+                    "{},{},{}",
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                    topo.physical_cores[2].primary_cpu
+                )
+            },
+        );
+    let oha_str = stub_oha.to_str().expect("utf-8");
+
+    // 1. Passing certification: 600 req/s >= 3 * 150 req/s, low PG CPU, 0 listen overflows.
+    let pass_json = dir.path().join("headroom-pass.json");
+    let pass = run_headroom_cli_case(
+        "150",
+        &quiet_cores_arg,
+        oha_str,
+        Some(&pass_json),
+        &lock_path,
+    );
+    assert!(
+        pass.status.success(),
+        "passing headroom certification failed: stderr={}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let pass_report: HeadroomReport =
+        serde_json::from_str(&std::fs::read_to_string(&pass_json).expect("read pass json"))
+            .expect("parse pass HeadroomReport");
+    assert_eq!(pass_report.schema_version, HEADROOM_REPORT_SCHEMA_VERSION);
+    assert!(pass_report.certified);
+    assert!(pass_report.achieved_ratio >= 3.0);
+    assert!(pass_report.benchmark_observations_enabled);
+    assert_eq!(pass_report.proving_ground_workers, 1);
+    assert_eq!(pass_report.breaches, Vec::<HeadroomBreach>::new());
+    let invoked = std::fs::read_to_string(&log_file).expect("read oha log");
+    assert!(
+        invoked.contains("--no-tui --output-format json -z 1s -c 4 -H Host: realistic.localhost:")
+    );
+
+    // 2. Fail-closed headroom ratio breach: 600 req/s / 250 req/s = 2.4x < 3.0x.
+    let fail_json = dir.path().join("headroom-fail.json");
+    let fail = run_headroom_cli_case(
+        "250",
+        &quiet_cores_arg,
+        oha_str,
+        Some(&fail_json),
+        &lock_path,
+    );
+    assert!(
+        !fail.status.success(),
+        "headroom ratio breach (< 3x) must fail closed"
+    );
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("insufficient_headroom_ratio"));
+    let fail_report: HeadroomReport =
+        serde_json::from_str(&std::fs::read_to_string(&fail_json).expect("read fail json"))
+            .expect("parse fail HeadroomReport");
+    assert!(!fail_report.certified);
+    assert!(
+        fail_report
+            .breaches
+            .iter()
+            .any(|b| matches!(b, HeadroomBreach::InsufficientHeadroomRatio { .. }))
+    );
+
+    // 3. Fail-closed missing oha binary.
+    let missing = run_headroom_cli_case(
+        "100",
+        &quiet_cores_arg,
+        "/nonexistent-goodfetch-oha",
+        None,
+        &lock_path,
+    );
+    assert!(
+        !missing.status.success(),
+        "missing oha binary must fail closed"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_stderr.contains("unsupported_on_os") && missing_stderr.contains("oha"));
+}

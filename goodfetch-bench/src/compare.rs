@@ -41,15 +41,16 @@ use crate::competitor::{
     default_registry_dir, default_workspace_root, discover_competitors,
 };
 use crate::gate::{
-    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, evaluate_mid_block_breach,
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
+    evaluate_mid_block_breach,
 };
 use crate::identity::HostIdentity;
 use crate::pgo::disclose_profile_pgo;
-use crate::proving_ground::ProvingGroundHandle;
+use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
 use crate::session::{
-    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
-    write_pretty_json,
+    HostSessionParams, discover_host_topology, format_utc_now, native_backend, open_host_session,
+    resolve_git_head_sha, write_pretty_json,
 };
 use crate::stats::{PairedStatsConfig, StandingComparison, compare_campaign_arms};
 use crate::trial_schema::{
@@ -57,7 +58,7 @@ use crate::trial_schema::{
     RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
 use crate::types::{
-    ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
+    CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
 use crate::validate::{build_smoke_spec, matches_scenario_host};
@@ -72,6 +73,11 @@ pub const DEFAULT_COMPARE_SEED: u64 = 4144;
 /// Default path of the unified `goodfetch-bench compare` JSON report, aligned
 /// with `xtask targets report` (`xtask/src/targets.rs`) and `just targets` (#4446).
 pub const DEFAULT_COMPARE_REPORT: &str = "target/bench/compare-report.json";
+
+/// Page-count threshold at which timed `compare` campaigns enable lock-free
+/// Proving ground `--benchmark-observations` mode (#4690). Validation
+/// (`validate.rs`) never enables this flag.
+pub const HIGH_RPS_BENCHMARK_OBSERVATIONS_PAGE_THRESHOLD: u64 = 1_000;
 
 /// Default Layer 3 scenarios scheduled when [`CompareRequest::scenarios`] is empty,
 /// aligned with Baseline 0 requirements (`foxhound -> raw`, `collie -> browser`,
@@ -838,6 +844,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let session_tool_cores: Vec<u32> = session_core_assignment
         .as_ref()
         .map_or_else(Vec::new, |c| c.tool_cores.clone());
+    let host_topology = discover_host_topology();
     let caps = backend.capabilities();
     let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let block_gate_req = GateRequest {
@@ -854,11 +861,21 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         block_thresholds.max_wait_seconds = 0;
     }
 
-    let pg = ProvingGroundHandle::start_with_network(
+    let pg_options = ProvingGroundLaunchOptions {
+        network_profile: req.network_profile,
+        shaper_mode: network_shaper,
+        workers: session_core_assignment
+            .as_ref()
+            .and_then(CoreAssignment::proving_ground_workers),
+        benchmark_observations: req.pages >= HIGH_RPS_BENCHMARK_OBSERVATIONS_PAGE_THRESHOLD,
+        pinned_cores: session_core_assignment
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.proving_ground_cores.clone()),
+    };
+    let pg = ProvingGroundHandle::start_with_options(
         req.seed,
         req.proving_ground_bin.as_deref(),
-        req.network_profile,
-        network_shaper,
+        &pg_options,
     )?;
     let network_invalidation = evaluate_network_shaper_invalidation(
         req.network_profile,
@@ -982,9 +999,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             let cell_records_start = new_records.len();
             for block in 0..req.blocks.max(1) {
                 let block_wait_started = Instant::now();
-                let block_decision = match evaluate_block_start(
+                let block_decision = match evaluate_block_start_with_topology(
                     &caps,
                     &block_gate_req,
+                    host_topology.as_ref(),
                     &block_thresholds,
                     || probe_for_class(backend, execution_class, &req.quiet_cores),
                     sleep_seconds,
@@ -1438,6 +1456,37 @@ pub(crate) fn propagate_warm_close_orphans(
     }
 }
 
+fn count_observed_200_requests(scenario: &str, observations: Option<&serde_json::Value>) -> u64 {
+    let Some(obs) = observations else {
+        return 0;
+    };
+    if let Ok(received) = ReceivedRequests::read(obs) {
+        let distinct: std::collections::BTreeSet<(&str, &str)> = received
+            .of_the_case()
+            .filter(|req| {
+                req.status == Some(200) && matches_scenario_host(scenario, &req.host, &req.target)
+            })
+            .map(|req| (req.host.as_str(), req.target.as_str()))
+            .collect();
+        return distinct.len() as u64;
+    }
+    if obs.get("mode").and_then(serde_json::Value::as_str) == Some("benchmark_counters")
+        && let Some(hosts) = obs.get("hosts").and_then(serde_json::Value::as_object)
+    {
+        return hosts
+            .iter()
+            .filter(|(host, _)| matches_scenario_host(scenario, host, "/"))
+            .filter_map(|(_, snap)| {
+                snap.get("statuses")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|statuses| statuses.get("200"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .sum();
+    }
+    0
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
@@ -1459,19 +1508,7 @@ pub(crate) fn build_trial_record(
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
     invalidation: &InvalidationState,
 ) -> Layer3TrialRecord {
-    let observed_200 = observations
-        .and_then(|obs| ReceivedRequests::read(obs).ok())
-        .map_or(0, |r| {
-            let distinct: std::collections::BTreeSet<(&str, &str)> = r
-                .of_the_case()
-                .filter(|req| {
-                    req.status == Some(200)
-                        && matches_scenario_host(scenario, &req.host, &req.target)
-                })
-                .map(|req| (req.host.as_str(), req.target.as_str()))
-                .collect();
-            distinct.len() as u64
-        });
+    let observed_200 = count_observed_200_requests(scenario, observations);
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
     let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
@@ -2574,7 +2611,17 @@ done\n",
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let mut req = test_compare_request(default_workspace_root(), "mock-warm", "raw", 1, 4447);
         req.allow_dev_slot = true;
-        req.quiet_cores = vec![0, 1];
+        // Pick two distinct physical cores so SMT sibling deduplication gives both
+        // Proving ground and tool distinct physical cores.
+        let (pg_core, tool_core) = discover_host_topology()
+            .filter(|topo| topo.physical_cores.len() >= 2)
+            .map_or((0, 1), |topo| {
+                (
+                    topo.physical_cores[0].primary_cpu,
+                    topo.physical_cores[1].primary_cpu,
+                )
+            });
+        req.quiet_cores = vec![pg_core, tool_core];
         req.allow_invalidated_artifact = false;
         req.lifecycle = LifecycleKind::Warm;
         req.registry_dir = Some(registry);
@@ -2587,15 +2634,17 @@ done\n",
             .core_assignment
             .as_ref()
             .expect("dev-isolated with quiet_cores plans disjoint core assignment");
-        assert_eq!(assigned.tool_cores, vec![1]);
+        assert_eq!(assigned.proving_ground_cores, vec![pg_core]);
+        assert_eq!(assigned.tool_cores, vec![tool_core]);
         let affinity = std::fs::read_to_string(&affinity_file).expect("read warm affinity");
         let allowed = affinity
             .split_once(':')
             .map(|(_, v)| v.trim())
             .unwrap_or_default();
         assert_eq!(
-            allowed, "1",
-            "warm adapter process must be pinned to assigned tool core 1, got `{affinity}`"
+            allowed,
+            tool_core.to_string(),
+            "warm adapter process must be pinned to assigned tool core {tool_core}, got `{affinity}`"
         );
     }
 

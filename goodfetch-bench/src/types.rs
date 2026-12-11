@@ -1,7 +1,13 @@
 //! Immutable domain types for cross-platform host metrology, fail-closed
-//! execution classes, capability disclosure, and process-tree accounting.
+//! execution classes, capability disclosure, SMT/NUMA CPU topology, and
+//! process-tree accounting.
+//!
+//! Size: one concern — immutable shared domain types, tagged `Metric<T>`,
+//! fail-closed `HostError` / `HostFailureStatus`, CPU topology, and core
+//! assignment contracts imported across the harness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -75,10 +81,11 @@ impl PageCacheMode {
 }
 
 /// Active network latency/loss shaper mode for a benchmark run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkShaperMode {
     /// No artificial network shaping (loopback at 0 ms).
+    #[default]
     None,
     /// Linux kernel `tc netem` packet scheduler.
     KernelTcNetem,
@@ -761,15 +768,223 @@ impl PgoDisclosure {
     }
 }
 
-/// Disjoint CPU core assignment between the Proving ground and the measured tool.
+/// One physical CPU core with its NUMA node, package ID, primary logical CPU,
+/// and all simultaneous multithreading (SMT) sibling logical CPU IDs (#4690).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalCore {
+    /// NUMA node index owning this physical core (`0` on UMA hosts).
+    pub numa_node: u32,
+    /// Physical package (socket) identifier (`0` when unknown).
+    pub package_id: u32,
+    /// Physical core identifier within the package.
+    pub core_id: u32,
+    /// Primary logical CPU thread selected for pinning (lowest sibling ID).
+    pub primary_cpu: u32,
+    /// All logical CPU IDs sharing this physical core (sorted, deduplicated, non-empty).
+    pub thread_siblings: Vec<u32>,
+}
+
+/// SMT- and NUMA-aware physical CPU topology used to compute three-way disjoint
+/// core partitions with zero SMT sibling-thread overlap (#4690).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTopology {
+    /// Physical cores sorted deterministically by `(numa_node, package_id, primary_cpu)`.
+    pub physical_cores: Vec<PhysicalCore>,
+}
+
+impl CpuTopology {
+    /// Constructs a canonical [`CpuTopology`] from physical core descriptors,
+    /// sorting and deduplicating sibling lists and physical cores.
+    #[must_use]
+    pub fn from_physical_cores(cores: Vec<PhysicalCore>) -> Self {
+        let mut normalized: Vec<PhysicalCore> = cores
+            .into_iter()
+            .filter_map(|mut core| {
+                if core.thread_siblings.is_empty() {
+                    core.thread_siblings.push(core.primary_cpu);
+                }
+                core.thread_siblings.sort_unstable();
+                core.thread_siblings.dedup();
+                let primary = *core.thread_siblings.first()?;
+                core.primary_cpu = primary;
+                Some(core)
+            })
+            .collect();
+        normalized.sort_by_key(|c| (c.numa_node, c.package_id, c.primary_cpu, c.core_id));
+        normalized.dedup_by(|a, b| a.thread_siblings == b.thread_siblings);
+        Self {
+            physical_cores: normalized,
+        }
+    }
+
+    /// Builds a synthetic non-SMT single-NUMA topology with one logical CPU per
+    /// physical core (`0..logical_cpus`), used when OS topology files are unavailable.
+    #[must_use]
+    pub fn synthetic_linear(logical_cpus: usize) -> Self {
+        let physical_cores = (0..logical_cpus)
+            .filter_map(|idx| u32::try_from(idx).ok())
+            .map(|cpu| PhysicalCore {
+                numa_node: 0,
+                package_id: 0,
+                core_id: cpu,
+                primary_cpu: cpu,
+                thread_siblings: vec![cpu],
+            })
+            .collect();
+        Self { physical_cores }
+    }
+
+    /// Returns `true` if any physical core exposes more than one SMT thread sibling.
+    #[must_use]
+    pub fn has_smt(&self) -> bool {
+        self.physical_cores
+            .iter()
+            .any(|core| core.thread_siblings.len() > 1)
+    }
+
+    /// Returns the number of distinct NUMA nodes represented in this topology.
+    #[must_use]
+    pub fn numa_node_count(&self) -> usize {
+        self.physical_cores
+            .iter()
+            .map(|c| c.numa_node)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// Returns the total number of logical CPUs across all physical cores.
+    #[must_use]
+    pub fn logical_cpu_count(&self) -> usize {
+        self.physical_cores
+            .iter()
+            .map(|c| c.thread_siblings.len())
+            .sum()
+    }
+
+    /// Returns the index in `self.physical_cores` owning logical `cpu`, if present.
+    #[must_use]
+    pub fn physical_core_index_for_cpu(&self, cpu: u32) -> Option<usize> {
+        self.physical_cores
+            .iter()
+            .position(|core| core.thread_siblings.contains(&cpu))
+    }
+
+    /// Returns `true` if any logical CPU in `a` shares a physical core (same CPU
+    /// or SMT sibling thread) with any logical CPU in `b`.
+    #[must_use]
+    pub fn has_sibling_overlap(&self, a: &[u32], b: &[u32]) -> bool {
+        let mut a_physical = BTreeSet::new();
+        for &cpu in a {
+            if let Some(idx) = self.physical_core_index_for_cpu(cpu) {
+                a_physical.insert(idx);
+            } else if b.contains(&cpu) {
+                return true;
+            }
+        }
+        for &cpu in b {
+            if let Some(idx) = self.physical_core_index_for_cpu(cpu)
+                && a_physical.contains(&idx)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Verifies that `assignment` assigns pairwise-disjoint physical core sets
+    /// across Proving ground, measured tool (SUT), and harness load generator
+    /// with zero SMT sibling-thread overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive diagnostic string naming the overlapping pair if
+    /// any logical CPU or SMT sibling thread overlaps across roles.
+    pub fn verify_three_way_disjoint(&self, assignment: &CoreAssignment) -> Result<(), String> {
+        let pairs = [
+            (
+                "proving_ground",
+                assignment.proving_ground_cores.as_slice(),
+                "tool",
+                assignment.tool_cores.as_slice(),
+            ),
+            (
+                "proving_ground",
+                assignment.proving_ground_cores.as_slice(),
+                "harness",
+                assignment.harness_cores.as_slice(),
+            ),
+            (
+                "tool",
+                assignment.tool_cores.as_slice(),
+                "harness",
+                assignment.harness_cores.as_slice(),
+            ),
+        ];
+        for (lhs_name, lhs, rhs_name, rhs) in pairs {
+            if self.has_sibling_overlap(lhs, rhs) {
+                return Err(format!(
+                    "{lhs_name} cores {lhs:?} and {rhs_name} cores {rhs:?} share a physical core or SMT sibling thread"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Linux `/proc/net/netstat` TCP listen-queue overflow counters (#4690).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenOverflowCounters {
+    /// Cumulative `TcpExt.ListenOverflows` counter.
+    pub listen_overflows: u64,
+    /// Cumulative `TcpExt.ListenDrops` counter.
+    pub listen_drops: u64,
+}
+
+impl ListenOverflowCounters {
+    /// Computes saturating counter deltas from an earlier snapshot `before`.
+    #[must_use]
+    pub const fn saturating_delta(self, before: Self) -> Self {
+        Self {
+            listen_overflows: self
+                .listen_overflows
+                .saturating_sub(before.listen_overflows),
+            listen_drops: self.listen_drops.saturating_sub(before.listen_drops),
+        }
+    }
+}
+
+/// Disjoint three-way CPU core assignment separating the Proving ground server,
+/// the measured tool (system under test), and the harness load generator (#4690).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreAssignment {
-    /// Core indices assigned to the Proving ground server.
+    /// Physical core primary CPUs assigned to the Proving ground server.
     pub proving_ground_cores: Vec<u32>,
-    /// Core indices assigned to the measured tool process tree.
+    /// Physical core primary CPUs assigned to the measured tool (SUT) process tree.
     pub tool_cores: Vec<u32>,
+    /// Physical core primary CPUs assigned to the benchmark harness / load generator.
+    #[serde(default)]
+    pub harness_cores: Vec<u32>,
     /// Isolation mechanism enforcing (or hinting) this assignment.
     pub mode: CoreIsolationMode,
+}
+
+impl CoreAssignment {
+    /// Returns the bounded Tokio worker thread count for the launched Proving
+    /// ground process (equal to `proving_ground_cores.len()` when non-empty).
+    #[must_use]
+    pub fn proving_ground_workers(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.proving_ground_cores.len())
+    }
+
+    /// Returns `true` when `proving_ground_cores`, `tool_cores`, and
+    /// `harness_cores` have zero pairwise logical CPU overlap.
+    #[must_use]
+    pub fn is_three_way_disjoint(&self) -> bool {
+        let pg: BTreeSet<u32> = self.proving_ground_cores.iter().copied().collect();
+        let tool: BTreeSet<u32> = self.tool_cores.iter().copied().collect();
+        let harness: BTreeSet<u32> = self.harness_cores.iter().copied().collect();
+        pg.is_disjoint(&tool) && pg.is_disjoint(&harness) && tool.is_disjoint(&harness)
+    }
 }
 
 /// Specification for executing one isolated workload through [`crate::HostBackend`].

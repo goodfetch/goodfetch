@@ -14,6 +14,7 @@
 )]
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -39,6 +40,12 @@ use goodfetch_bench::extraction::{
 };
 use goodfetch_bench::first_party::{
     resolve_foxhound_browsers_path, run_collie_competitor_cli, run_foxhound_competitor_cli,
+};
+use goodfetch_bench::headroom::{
+    DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
+    DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
+    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HeadroomRequest, HeadroomThresholds,
+    certify_headroom,
 };
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
@@ -92,6 +99,9 @@ enum Command {
     ReleaseGate(ReleaseGateArgs),
     /// Run a Layer 3 orthogonal 2-axis competitive campaign (`Base | Peak` x `Default | Matched`).
     Compare(CompareArgs),
+    /// Certify >= 3x Proving ground load headroom with native Rust `oha`, low server CPU (< 50%), and zero listen overflows (`#4690`).
+    #[command(name = "certify-headroom")]
+    CertifyHeadroom(CertifyHeadroomArgs),
     /// Run CCX53 platform pre-check and empirical A/A variance calibration (`#4178`).
     #[command(name = "calibrate-aa")]
     CalibrateAa(CalibrateAaArgs),
@@ -554,6 +564,67 @@ struct CompareArgs {
 }
 
 #[derive(Args)]
+struct CertifyHeadroomArgs {
+    /// Expected campaign load in requests per second (certified at `>= min_headroom_ratio × target_rps`).
+    #[arg(long, default_value_t = 100.0)]
+    target_rps: f64,
+    /// Minimum required headroom ratio (`achieved_rps / target_rps`, default `3.0`).
+    #[arg(long, default_value_t = DEFAULT_MIN_HEADROOM_RATIO)]
+    min_headroom_ratio: f64,
+    /// Strict upper bound on Proving ground CPU utilization percent (`< 50.0%`).
+    #[arg(long, default_value_t = DEFAULT_MAX_PG_CPU_PERCENT)]
+    max_pg_cpu_percent: f64,
+    /// Minimum required `oha` request success rate in `0.0..=1.0`.
+    #[arg(long, default_value_t = DEFAULT_MIN_SUCCESS_RATE)]
+    min_success_rate: f64,
+    /// Load duration in seconds passed to `oha -z <N>s`.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_DURATION_SECS)]
+    duration_secs: u64,
+    /// Concurrent connections passed to `oha -c <N>`.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_CONCURRENCY)]
+    concurrency: usize,
+    /// Deterministic Proving ground seed.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_SEED)]
+    seed: u64,
+    /// Proving ground `Host` header to exercise.
+    #[arg(long, default_value = DEFAULT_HEADROOM_HOST)]
+    host: String,
+    /// Proving ground HTTP path to exercise.
+    #[arg(long, default_value = DEFAULT_HEADROOM_PATH)]
+    path: String,
+    /// Optional explicit Proving ground Tokio worker cap (`--workers <N>`).
+    #[arg(long)]
+    pg_workers: Option<NonZeroUsize>,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[arg(long, value_enum, default_value_t = NetworkLatencyProfile::None)]
+    network_profile: NetworkLatencyProfile,
+    /// Require Linux kernel `tc netem` shaper when using a shaped profile.
+    #[arg(long)]
+    netem: bool,
+    /// Override external `oha` executable path (defaults to `"oha"` on PATH).
+    #[arg(long)]
+    oha_bin: Option<PathBuf>,
+    /// Optional explicit `goodfetch-proving-ground` executable path.
+    #[arg(long, hide = true)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` runs to emit an invalidated host identity on host noise.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Optional exclusive host lock file override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Optional path to write the structured JSON headroom certification report.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct CalibrateAaArgs {
     /// Number of interleaved paired blocks `B` for intra-binary A/A (default: 15).
     #[arg(long, default_value_t = DEFAULT_AA_BLOCKS)]
@@ -677,6 +748,7 @@ fn main() -> ExitCode {
         Command::Validate(args) => run_validate_cli(args),
         Command::ReleaseGate(args) => run_release_gate_cli(&args),
         Command::Compare(args) => run_compare_cli(args),
+        Command::CertifyHeadroom(args) => run_certify_headroom_cli(args),
         Command::CalibrateAa(args) => run_calibrate_aa_cli(args),
         Command::Baseline0(args) => run_baseline_0_cli(args),
         Command::Publish(args) => run_publish_cli(args),
@@ -702,6 +774,54 @@ fn main() -> ExitCode {
         Command::Worker(args) => run_worker_cli(&args),
         Command::AblationWorker(args) => run_ablation_worker_cli(&args),
         Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
+    }
+}
+
+fn run_certify_headroom_cli(args: CertifyHeadroomArgs) -> ExitCode {
+    let req = HeadroomRequest {
+        target_rps: args.target_rps,
+        duration_secs: args.duration_secs,
+        concurrency: args.concurrency,
+        seed: args.seed,
+        host: args.host,
+        path: args.path,
+        network_profile: args.network_profile,
+        netem: args.netem,
+        pg_workers: args.pg_workers,
+        oha_bin: args.oha_bin,
+        proving_ground_bin: args.proving_ground_bin,
+        thresholds: HeadroomThresholds {
+            min_headroom_ratio: args.min_headroom_ratio,
+            max_pg_cpu_percent: args.max_pg_cpu_percent,
+            max_listen_overflow_delta: 0,
+            min_success_rate: args.min_success_rate,
+        },
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        json_out: args.json,
+        reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
+    };
+    match certify_headroom(&req) {
+        Ok(report) => {
+            if req.json_out.is_none()
+                && let Ok(json) = serde_json::to_string_pretty(&report)
+            {
+                println!("{json}");
+            }
+            match report.ensure_certified() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1408,5 +1528,30 @@ mod tests {
         };
         assert_eq!(args.base_bin, Some(PathBuf::from("/tmp/goodfetch-base")));
         assert_eq!(args.peak_bin, Some(PathBuf::from("/tmp/goodfetch-peak")));
+    }
+
+    #[test]
+    fn certify_headroom_cli_parses_oha_bin_and_bounded_workers() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "certify-headroom",
+            "--target-rps",
+            "250",
+            "--oha-bin",
+            "/tmp/fake-oha",
+            "--pg-workers",
+            "3",
+            "--allow-dev-slot",
+            "--quiet-cores",
+            "0,2,4",
+        ])
+        .expect("certify-headroom args must parse");
+        let Command::CertifyHeadroom(args) = cli.command else {
+            panic!("expected CertifyHeadroom subcommand");
+        };
+        assert!((args.target_rps - 250.0).abs() < 1e-9);
+        assert_eq!(args.oha_bin, Some(PathBuf::from("/tmp/fake-oha")));
+        assert_eq!(args.pg_workers, NonZeroUsize::new(3));
+        assert_eq!(args.quiet_cores, vec![0, 2, 4]);
     }
 }

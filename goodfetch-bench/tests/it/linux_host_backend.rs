@@ -539,3 +539,256 @@ fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill()
         "leaked child PID {leaked_pid} must be terminated cleanly by cgroup.kill"
     );
 }
+
+#[test]
+fn linux_three_way_core_pinning_and_bounded_proving_ground_launch_enforces_zero_smt_overlap() {
+    use goodfetch_bench::gate::plan_three_way_cores;
+    use goodfetch_bench::platform::linux::{discover_native_cpu_topology, parse_cpu_list};
+    use goodfetch_bench::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
+    use goodfetch_bench::types::CoreIsolationMode;
+
+    let topo = discover_native_cpu_topology().expect("Linux sysfs CPU topology must be readable");
+    assert!(
+        !topo.physical_cores.is_empty(),
+        "expected at least one physical core"
+    );
+
+    let assigned = plan_three_way_cores(
+        &topo,
+        CoreIsolationMode::LinuxCgroupCpuset,
+        ExecutionClass::StrictExclusive,
+        &[],
+    )
+    .expect("strict-exclusive three-way core assignment on Linux host");
+    topo.verify_three_way_disjoint(&assigned)
+        .expect("three-way assignment must have zero SMT sibling overlap");
+    assert_ne!(assigned.proving_ground_cores, [] as [u32; 0]);
+    assert_ne!(assigned.tool_cores, [] as [u32; 0]);
+    if topo.physical_cores.len() >= 3 {
+        assert_ne!(assigned.harness_cores, [] as [u32; 0]);
+    }
+
+    // Launch Proving ground pinned to its physical cores with bounded workers and
+    // lock-free `--benchmark-observations`.
+    let pg_workers = assigned
+        .proving_ground_workers()
+        .expect("non-empty proving_ground_cores yields bounded worker count");
+    let pg = ProvingGroundHandle::start_with_options(
+        4690,
+        None,
+        &ProvingGroundLaunchOptions {
+            workers: Some(pg_workers),
+            benchmark_observations: true,
+            pinned_cores: assigned.proving_ground_cores.clone(),
+            ..ProvingGroundLaunchOptions::default()
+        },
+    )
+    .expect("start pinned Proving ground with bounded workers and benchmark observations");
+    let pg_pid = pg.pid().expect("spawned Proving ground exposes PID");
+    assert_eq!(pg.workers(), Some(pg_workers));
+    assert!(pg.benchmark_observations());
+
+    let status = std::fs::read_to_string(format!("/proc/{pg_pid}/status"))
+        .expect("read Proving ground /proc/<pid>/status");
+    let allowed_raw = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .expect("Cpus_allowed_list present in /proc/<pid>/status");
+    let actual_cpus = parse_cpu_list(allowed_raw);
+    let mut expected_cpus = assigned.proving_ground_cores.clone();
+    expected_cpus.sort_unstable();
+    assert_eq!(
+        actual_cpus, expected_cpus,
+        "Proving ground must be kernel-pinned strictly to proving_ground_cores"
+    );
+
+    let bench_obs = pg
+        .observations()
+        .expect("GET /observations in benchmark mode");
+    assert_eq!(
+        bench_obs.get("mode").and_then(serde_json::Value::as_str),
+        Some("benchmark_counters"),
+        "benchmark_observations launch must tag /observations with mode=benchmark_counters"
+    );
+    drop(pg);
+
+    // Default `ProvingGroundHandle::start` (used by `validate`) must NEVER enable
+    // `--benchmark-observations`, preserving the full `requests` array.
+    let default_pg = ProvingGroundHandle::start(4690, None).expect("start default Proving ground");
+    assert!(!default_pg.benchmark_observations());
+    let default_obs = default_pg
+        .observations()
+        .expect("GET /observations in default mode");
+    assert!(
+        default_obs.get("mode").is_none(),
+        "default Proving ground observations must not set benchmark_counters mode"
+    );
+    assert!(
+        default_obs.get("requests").is_some(),
+        "default Proving ground observations must preserve full requests array"
+    );
+}
+
+struct ScriptedHeadroomTelemetry {
+    cpu_step: std::cell::Cell<u32>,
+    overflow_step: std::cell::Cell<u32>,
+    cpu_delta_seconds: f64,
+    overflow_delta: u64,
+}
+
+impl ScriptedHeadroomTelemetry {
+    fn new(cpu_delta_seconds: f64, overflow_delta: u64) -> Self {
+        Self {
+            cpu_step: std::cell::Cell::new(0),
+            overflow_step: std::cell::Cell::new(0),
+            cpu_delta_seconds,
+            overflow_delta,
+        }
+    }
+}
+
+impl goodfetch_bench::headroom::HeadroomTelemetrySource for ScriptedHeadroomTelemetry {
+    fn sample_pg_cpu_seconds(&self, _pg_pid: u32) -> Result<f64, String> {
+        let n = self.cpu_step.get();
+        self.cpu_step.set(n + 1);
+        Ok(if n == 0 {
+            1.0
+        } else {
+            1.0 + self.cpu_delta_seconds
+        })
+    }
+
+    fn sample_listen_overflows(
+        &self,
+    ) -> Result<Option<goodfetch_bench::types::ListenOverflowCounters>, String> {
+        let n = self.overflow_step.get();
+        self.overflow_step.set(n + 1);
+        Ok(Some(if n == 0 {
+            goodfetch_bench::types::ListenOverflowCounters {
+                listen_overflows: 10,
+                listen_drops: 10,
+            }
+        } else {
+            goodfetch_bench::types::ListenOverflowCounters {
+                listen_overflows: 10 + self.overflow_delta,
+                listen_drops: 10 + self.overflow_delta,
+            }
+        }))
+    }
+
+    fn require_listen_overflow_check(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn linux_headroom_certification_pins_oha_and_fails_closed_on_cpu_and_listen_overflow_breaches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_bench::headroom::{
+        HeadroomBreach, HeadroomRequest, certify_headroom_with_backend_and_telemetry,
+    };
+    use goodfetch_bench::platform::linux::{discover_native_cpu_topology, parse_cpu_list};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let affinity_file = dir.path().join("oha-affinity.txt");
+    let stub_oha = dir.path().join("stub-oha-linux.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'oha 1.4.0'; exit 0; fi\n\
+grep '^Cpus_allowed_list:' /proc/self/status > '{}' || true\n\
+cat <<'EOF'\n\
+{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.001,\"requestsPerSec\":500.0}},\"latencyPercentiles\":{{\"p95\":0.002,\"p99\":0.004}},\"statusCodeDistribution\":{{\"200\":500}},\"errorDistribution\":{{}}}}\n\
+EOF\n",
+        affinity_file.display()
+    );
+    std::fs::write(&stub_oha, script).expect("write stub oha");
+    std::fs::set_permissions(&stub_oha, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub oha");
+
+    let topo = discover_native_cpu_topology().expect("Linux topology");
+    let quiet_cores: Vec<u32> = topo
+        .physical_cores
+        .iter()
+        .take(3)
+        .map(|c| c.primary_cpu)
+        .collect();
+    assert!(quiet_cores.len() >= 3, "need at least 3 physical cores");
+
+    let backend = LinuxHostBackend::new();
+    let mut req = HeadroomRequest::for_target_rps(100.0);
+    req.duration_secs = 1;
+    req.concurrency = 4;
+    req.oha_bin = Some(stub_oha);
+    req.allow_dev_slot = true;
+    req.allow_invalidated_artifact = true;
+    req.quiet_cores = quiet_cores;
+    req.lock_path = Some(dir.path().join("linux-headroom.lock"));
+
+    // 1. Passing: 5x headroom, 20% PG CPU (< 50%), 0 listen overflows, oha pinned to harness_cores.
+    let pass_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.20, 0),
+    )
+    .expect("passing headroom run");
+    assert!(pass_report.certified);
+    pass_report.ensure_certified().expect("certified");
+    let assigned = pass_report
+        .core_assignment
+        .as_ref()
+        .expect("core assignment");
+    topo.verify_three_way_disjoint(assigned)
+        .expect("zero SMT sibling overlap");
+    let oha_affinity_raw = std::fs::read_to_string(&affinity_file).expect("read oha affinity");
+    let oha_allowed = parse_cpu_list(oha_affinity_raw.split_once(':').map_or("", |(_, v)| v));
+    assert_eq!(
+        oha_allowed, assigned.harness_cores,
+        "oha load generator must be kernel-pinned to harness_cores"
+    );
+
+    // 2. CPU ceiling breach: 0.75 CPU-s over ~1.0s on 1 PG core >= 50%.
+    let cpu_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.75, 0),
+    )
+    .expect("cpu breach report returned");
+    assert!(!cpu_report.certified);
+    assert!(
+        cpu_report
+            .breaches
+            .iter()
+            .any(|b| matches!(b, HeadroomBreach::ProvingGroundCpuCeilingExceeded { .. }))
+    );
+    assert!(
+        cpu_report
+            .ensure_certified()
+            .expect_err("CPU ceiling breach must fail closed")
+            .to_string()
+            .contains("proving_ground_cpu_ceiling_exceeded")
+    );
+
+    // 3. ListenOverflows delta breach: delta = 2 > 0.
+    let overflow_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.15, 2),
+    )
+    .expect("overflow breach report returned");
+    assert!(!overflow_report.certified);
+    assert!(overflow_report.breaches.iter().any(|b| matches!(
+        b,
+        HeadroomBreach::ListenOverflowDetected {
+            listen_overflow_delta: 2,
+            ..
+        }
+    )));
+    assert!(
+        overflow_report
+            .ensure_certified()
+            .expect_err("ListenOverflows breach must fail closed")
+            .to_string()
+            .contains("listen_overflow_detected")
+    );
+}

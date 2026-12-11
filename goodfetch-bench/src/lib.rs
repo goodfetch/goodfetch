@@ -20,6 +20,7 @@ pub mod competitor;
 pub mod extraction;
 pub mod first_party;
 pub mod gate;
+pub mod headroom;
 pub mod identity;
 pub mod lock;
 pub mod open_loop;
@@ -59,7 +60,18 @@ pub use extraction::{
 };
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
-    evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
+    evaluate_block_start_with_topology, evaluate_mid_block_breach, evaluate_probe,
+    plan_disjoint_cores, plan_three_way_cores, validate_capabilities,
+};
+pub use headroom::{
+    DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
+    DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
+    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HEADROOM_REPORT_SCHEMA_VERSION,
+    HeadroomBreach, HeadroomMeasurements, HeadroomReport, HeadroomRequest, HeadroomTelemetrySource,
+    HeadroomThresholds, HeadroomVerdict, NativeHeadroomTelemetry, OhaSummary,
+    build_oha_command_args, certify_headroom, certify_headroom_with_backend,
+    certify_headroom_with_backend_and_telemetry, evaluate_headroom, parse_oha_json,
+    resolve_oha_binary,
 };
 pub use identity::{
     BuildMetadata, HostIdentity, HostIdentityBuildParams, HostIdentityHard, HostIdentitySoft,
@@ -85,11 +97,12 @@ pub use schema::{
     WallMetrics, WorkerOutput, WorkloadDescriptor,
 };
 pub use types::{
-    CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemorySample, Metric, MissingReason,
-    NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
-    OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination,
-    ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    CommandSpec, CoreAssignment, CoreIsolationMode, CpuTopology, CpuUsage, ExecutionClass,
+    HostCapabilities, HostError, HostFailureStatus, HostProbe, ListenOverflowCounters,
+    MemorySample, Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode,
+    OptimizationFlag, OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure,
+    PhysicalCore, ProcessTreeUsage, RunTermination, ThermalState, TransparentHugePagesState,
+    WorkloadKind, WorkloadRun,
 };
 pub use worker_freshness::{
     COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,

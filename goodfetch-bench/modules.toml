@@ -84,6 +84,15 @@ extraction = [
 ]
 first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "proving_ground", "schema"]
 gate = ["identity", "types"]
+headroom = [
+    "backend",
+    "identity",
+    "platform",
+    "proving_ground",
+    "schema",
+    "session",
+    "types",
+]
 identity = ["types"]
 lock = ["types"]
 open_loop = [
@@ -99,7 +108,7 @@ open_loop = [
 pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
-proving_ground = ["schema", "types"]
+proving_ground = ["platform", "schema", "types"]
 publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
 release_gate = ["calibration", "competitor", "stats", "trial_schema", "views"]
 runner = [

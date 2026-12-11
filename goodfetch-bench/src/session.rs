@@ -11,16 +11,16 @@ use serde::Serialize;
 
 use crate::backend::{HostBackend, IdentityContext};
 use crate::gate::{
-    GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
-    validate_capabilities,
+    GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
+    plan_disjoint_cores, plan_three_way_cores, validate_capabilities,
 };
 pub use crate::identity::format_utc_now;
 use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::{HostLockGuard, HostLockManager};
 use crate::schema::MicroError;
 use crate::types::{
-    CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode, PageCacheMode,
-    WorkloadKind,
+    CoreAssignment, CpuTopology, ExecutionClass, HostFailureStatus, NetworkShaperMode,
+    PageCacheMode, WorkloadKind,
 };
 
 /// Host-gate and identity parameters shared across Layer 2 benchmark commands.
@@ -73,6 +73,19 @@ impl ActiveHostSession {
     }
 }
 
+/// Discovers the active host's SMT/NUMA [`CpuTopology`] when supported by the OS.
+#[must_use]
+pub fn discover_host_topology() -> Option<CpuTopology> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::discover_native_cpu_topology()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Returns the active OS's native [`HostBackend`].
 #[must_use]
 pub fn native_backend() -> Box<dyn HostBackend> {
@@ -88,6 +101,19 @@ pub fn native_backend() -> Box<dyn HostBackend> {
     {
         Box::new(crate::platform::windows::WindowsHostBackend::new())
     }
+}
+
+fn plan_session_cores(
+    topology: Option<&CpuTopology>,
+    logical_cpus: usize,
+    isolation: crate::types::CoreIsolationMode,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Option<CoreAssignment> {
+    topology.map_or_else(
+        || plan_disjoint_cores(logical_cpus, isolation, execution_class, quiet_cores),
+        |topo| plan_three_way_cores(topo, isolation, execution_class, quiet_cores),
+    )
 }
 
 /// Acquires the exclusive host lock (for timed blocks), evaluates quiet-host
@@ -114,6 +140,7 @@ pub fn open_host_session(
     };
 
     let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let host_topology = discover_host_topology();
     let caps = backend.capabilities();
 
     let (core_assignment, host_warnings, invalidated) = if params.requires_timed_gate {
@@ -132,9 +159,10 @@ pub fn open_host_session(
             thresholds.max_wait_seconds = 0;
         }
         let started = Instant::now();
-        let decision = evaluate_block_start(
+        let decision = evaluate_block_start_with_topology(
             &caps,
             &gate_req,
+            host_topology.as_ref(),
             &thresholds,
             || {
                 if params.execution_class == ExecutionClass::DevIsolated {
@@ -151,7 +179,8 @@ pub fn open_host_session(
                 core_assignment, ..
             } => (core_assignment, Vec::new(), false),
             GateDecision::Invalidated { reasons, .. } => {
-                let cores = plan_disjoint_cores(
+                let cores = plan_session_cores(
+                    host_topology.as_ref(),
                     logical_cpus,
                     caps.core_isolation,
                     params.execution_class,
@@ -162,7 +191,8 @@ pub fn open_host_session(
         }
     } else {
         validate_capabilities(&caps, params.page_cache, params.network_shaper)?;
-        let cores = plan_disjoint_cores(
+        let cores = plan_session_cores(
+            host_topology.as_ref(),
             logical_cpus,
             caps.core_isolation,
             params.execution_class,

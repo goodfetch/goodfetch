@@ -34,8 +34,19 @@ baseline = [
     "valgrind",
     "views",
 ]
-bricks = ["schema", "telemetry", "workloads"]
-calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
+bricks = ["schema", "telemetry", "types", "workloads"]
+calibrate = [
+    "backend",
+    "bricks",
+    "calibration",
+    "competitor",
+    "identity",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+]
 calibration = []
 collie_actions = []
 compare = [
@@ -82,12 +93,12 @@ open_loop = [
     "telemetry",
     "types",
 ]
-pgo = ["competitor", "types"]
+pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema", "types"]
-publish = ["compare", "competitor", "identity", "stats", "trial_schema", "views"]
-release_gate = ["calibration", "stats", "trial_schema", "views"]
+publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
+release_gate = ["calibration", "competitor", "stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -100,11 +111,12 @@ runner = [
     "telemetry",
     "types",
     "valgrind",
+    "worker_freshness",
     "workloads",
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
-stats = ["calibration", "competitor", "trial_schema", "views"]
+stats = ["calibration", "competitor", "trial_schema", "types", "views"]
 telemetry = ["schema", "types"]
 trial_schema = ["collie_actions", "competitor", "open_loop", "types"]
 types = []
@@ -119,5 +131,6 @@ validate = [
     "types",
 ]
 valgrind = ["schema", "types"]
-views = ["competitor", "open_loop", "schema", "trial_schema"]
+views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
+worker_freshness = ["schema"]
 workloads = ["schema"]

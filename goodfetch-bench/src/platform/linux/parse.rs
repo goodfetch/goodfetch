@@ -1,7 +1,7 @@
 //! Pure, cross-platform parsers for Linux `/proc`, `/sys`, and `cgroup v2`
 //! files (#4153). Compiled and unit-tested on every OS.
 
-use crate::types::{CpuUsage, MemoryBreakdown, ThermalState};
+use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ThermalState};
 
 /// Parsed Linux `cgroup v2` `cpu.stat` accounting values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,9 +61,9 @@ pub fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
     })
 }
 
-/// Parses `/proc/<pid>/smaps_rollup` into `PSS`, `USS` (`Private_Clean + Private_Dirty`),
-/// and `RssAnon` (`Anonymous`) in bytes.
-pub fn parse_smaps_rollup(raw: &str) -> MemoryBreakdown {
+/// Parses `/proc/<pid>/smaps_rollup` into `sum_pss_bytes`, `sum_uss_bytes`
+/// (`Private_Clean + Private_Dirty`), and `rss_anon_bytes` (`Anonymous`) in bytes.
+pub fn parse_smaps_rollup(raw: &str) -> MemorySample {
     let mut pss_kib = None;
     let mut private_clean_kib = 0u64;
     let mut private_dirty_kib = 0u64;
@@ -96,16 +96,35 @@ pub fn parse_smaps_rollup(raw: &str) -> MemoryBreakdown {
         }
     }
 
-    MemoryBreakdown {
-        pss_bytes: pss_kib.map(|k| k.saturating_mul(1024)),
-        uss_bytes: saw_private.then(|| {
-            private_clean_kib
-                .saturating_add(private_dirty_kib)
-                .saturating_mul(1024)
-        }),
-        rss_anon_bytes: anon_kib.map(|k| k.saturating_mul(1024)),
-        phys_footprint_bytes: None,
-        private_working_set_bytes: None,
+    let missing_field = |field: &str| {
+        Metric::Missing(MissingReason::SourceUnavailable {
+            detail: format!("`{field}` absent from smaps_rollup"),
+        })
+    };
+
+    MemorySample {
+        sum_pss_bytes: pss_kib.map_or_else(
+            || missing_field("Pss"),
+            |k| Metric::Measured(k.saturating_mul(1024)),
+        ),
+        sum_uss_bytes: if saw_private {
+            Metric::Measured(
+                private_clean_kib
+                    .saturating_add(private_dirty_kib)
+                    .saturating_mul(1024),
+            )
+        } else {
+            missing_field("Private_Clean/Private_Dirty")
+        },
+        rss_anon_bytes: anon_kib.map_or_else(
+            || missing_field("Anonymous"),
+            |k| Metric::Measured(k.saturating_mul(1024)),
+        ),
+        cgroup_working_set_bytes: Metric::NotApplicable,
+        cgroup_peak_bytes: Metric::NotApplicable,
+        phys_footprint_bytes: Metric::Unsupported,
+        private_working_set_bytes: Metric::Unsupported,
+        max_rss_bytes: Metric::NotApplicable,
     }
 }
 
@@ -341,6 +360,7 @@ mod tests {
         parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
         parse_psi_some_avg10, parse_smaps_rollup,
     };
+    use crate::types::Metric;
     use crate::types::ThermalState;
 
     #[test]
@@ -368,9 +388,11 @@ mod tests {
 
         let smaps = "Rss: 20480 kB\nPss: 16384 kB\nPrivate_Clean: 1024 kB\nPrivate_Dirty: 12288 kB\nAnonymous: 12288 kB\n";
         let mem = parse_smaps_rollup(smaps);
-        assert_eq!(mem.pss_bytes, Some(16_384 * 1024));
-        assert_eq!(mem.uss_bytes, Some(13_312 * 1024));
-        assert_eq!(mem.rss_anon_bytes, Some(12_288 * 1024));
+        assert_eq!(mem.sum_pss_bytes, Metric::Measured(16_384 * 1024));
+        assert_eq!(mem.sum_uss_bytes, Metric::Measured(13_312 * 1024));
+        assert_eq!(mem.rss_anon_bytes, Metric::Measured(12_288 * 1024));
+        assert_eq!(mem.phys_footprint_bytes, Metric::Unsupported);
+        assert_eq!(mem.max_rss_bytes, Metric::NotApplicable);
 
         let meminfo =
             "MemTotal:       1000000 kB\nMemFree:         200000 kB\nMemAvailable:    750000 kB\n";

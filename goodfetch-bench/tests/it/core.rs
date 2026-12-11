@@ -10,7 +10,7 @@ use goodfetch_bench::schema::{
     BenchmarkLayer, MeasurementMode, ProfileArtifact, ProfileStatus, TRIAL_SCHEMA_VERSION,
     TrialArtifact, TrialMode, ValgrindStatus,
 };
-use goodfetch_bench::types::ExecutionClass;
+use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
 use goodfetch_bench::workloads::{
     DEV_HOST_SUFFIX, DEV_PAGE_MARKER, DEV_PATH_PREFIX, DEV_SEED_BASE, DEV_WORKLOAD_NAMESPACE,
     LAYER3_RESERVED_HOSTS, LAYER3_RESERVED_PAGE_MARKERS, LAYER3_RESERVED_PATHS, dev_url,
@@ -45,7 +45,8 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(artifact.mode, MeasurementMode::Wall);
     assert_eq!(artifact.execution_class, ExecutionClass::DevIsolated);
     assert!(!artifact.publishable);
-    assert_eq!(artifact.host_identity.allocator, "system");
+    assert_eq!(artifact.host_identity.hard.allocator, "system");
+    assert!(artifact.host_identity.host_hard_hash.starts_with("sha256:"));
     assert_eq!(artifact.workload.namespace, DEV_WORKLOAD_NAMESPACE);
     assert_eq!(artifact.trials.len(), 1);
 
@@ -54,14 +55,21 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(trial.case, "cpu-bound");
     assert_eq!(trial.mode, TrialMode::Wall);
     let wall = trial.wall.as_ref().expect("wall metrics present");
+    let on_cpu = wall
+        .on_cpu_share
+        .copied_value()
+        .expect("measured on_cpu_share");
     assert!(
-        wall.on_cpu_share > 0.85,
-        "expected on_cpu_share > 0.85 on CPU-bound fixture, got {:.3} (wall_ns={}, cpu_total_ns={})",
-        wall.on_cpu_share,
+        on_cpu > 0.85,
+        "expected on_cpu_share > 0.85 on CPU-bound fixture, got {:.3} (wall_ns={}, cpu_total_ns={:?})",
+        on_cpu,
         wall.wall_ns,
         wall.cpu_total_ns
     );
-    assert!(wall.memory_peak_bytes > 0, "expected non-zero memory.peak");
+    assert!(
+        wall.memory_peak_bytes.copied_value().unwrap_or(0) > 0,
+        "expected non-zero memory.peak"
+    );
     let tokio_metrics = wall
         .tokio_runtime
         .as_ref()
@@ -88,13 +96,20 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
         .wall
         .as_ref()
         .expect("wall metrics present");
-    let min_off_cpu = (wall.wall_ns * 8) / 10;
+    let on_cpu = wall
+        .on_cpu_share
+        .copied_value()
+        .expect("measured on_cpu_share");
     assert!(
-        wall.off_cpu_ns > min_off_cpu,
-        "expected off_cpu_ns ({}) > 0.8 * wall_ns ({}), on_cpu_share={:.3}",
+        on_cpu < 0.25,
+        "expected low on_cpu_share (< 0.25) on async-wait fixture, got {on_cpu:.3} (wall_ns={}, cpu_total_ns={:?})",
+        wall.wall_ns,
+        wall.cpu_total_ns
+    );
+    assert_eq!(
         wall.off_cpu_ns,
-        min_off_cpu,
-        wall.on_cpu_share
+        Metric::Missing(MissingReason::NotInstrumented),
+        "off_cpu_ns must never be fabricated by saturating wall_ns - cpu_total_ns"
     );
     let tokio_metrics = wall
         .tokio_runtime
@@ -353,4 +368,137 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
             assert!(!sample_html.contains(marker));
         }
     }
+}
+
+#[test]
+fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
+    use goodfetch_bench::types::{Metric, MissingReason};
+
+    let unmeasured_artifact = run_and_parse(&[
+        "micro",
+        "frontier/normalize-key",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "16",
+    ]);
+    let unmeasured_counted = unmeasured_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert_eq!(
+        unmeasured_counted.counted_work,
+        Metric::Missing(MissingReason::NotInstrumented)
+    );
+    assert_eq!(unmeasured_counted.counting_vfs, Metric::NotApplicable);
+
+    let synthetic_artifact = run_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "1000",
+    ]);
+    let synthetic_counted = synthetic_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert_eq!(
+        synthetic_counted.counted_work,
+        Metric::Missing(MissingReason::NotInstrumented)
+    );
+
+    let measured_artifact = run_and_parse(&[
+        "micro",
+        "parse-extract/dom-query-tree",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--scale",
+        "4",
+    ]);
+    let measured_counted = measured_artifact.trials[0]
+        .counted
+        .as_ref()
+        .expect("counted metrics");
+    assert!(
+        matches!(measured_counted.counted_work, Metric::Measured(ref map) if !map.is_empty()),
+        "expected genuinely CountedWork-instrumented brick to emit non-empty Metric::Measured, got {:?}",
+        measured_counted.counted_work
+    );
+    assert_ne!(
+        unmeasured_counted.counted_work,
+        measured_counted.counted_work
+    );
+}
+
+#[test]
+fn micro_cli_accepts_no_worker_rebuild_flag_and_public_freshness_api_rejects_stale_worker() {
+    use goodfetch_bench::runner::{
+        COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, WorkerFreshnessStatus,
+        WorkerRebuildPolicy, WorkerStaleReason, ensure_fresh_counted_worker_with,
+        sha256_file_prefixed, verify_counted_worker_freshness,
+    };
+
+    let artifact = run_and_parse(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "counted",
+        "--allow-dev-slot",
+        "--skip-valgrind",
+        "--no-worker-rebuild",
+        "--scale",
+        "1000",
+    ]);
+    assert_eq!(artifact.trials.len(), 1);
+    assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
+
+    let dir = TempDir::new().expect("temp dir");
+    let current_exe = dir.path().join("goodfetch-bench");
+    let bench_exe = dir
+        .path()
+        .join("bench-worker")
+        .join("release")
+        .join("goodfetch-bench");
+    std::fs::create_dir_all(bench_exe.parent().expect("parent")).expect("mkdir bench-worker");
+    std::fs::write(&current_exe, b"parent-release-binary").expect("write current exe");
+    std::fs::write(&bench_exe, b"preexisting-unstamped-worker").expect("write unstamped worker");
+
+    let expected = CountedWorkerFreshnessInputs {
+        git_head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        worktree_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_owned(),
+        current_exe_sha256: sha256_file_prefixed(&current_exe).expect("hash current exe"),
+        profile: COUNTED_WORKER_PROFILE.to_owned(),
+    };
+
+    assert_eq!(
+        verify_counted_worker_freshness(&bench_exe, &expected).expect("verify unstamped"),
+        WorkerFreshnessStatus::Stale(WorkerStaleReason::MissingStamp)
+    );
+
+    let mut rebuilds = 0usize;
+    let err = ensure_fresh_counted_worker_with(
+        &bench_exe,
+        &expected,
+        WorkerRebuildPolicy::FailClosed,
+        "synthetic/cpu-bound",
+        || {
+            rebuilds += 1;
+            Ok(())
+        },
+    )
+    .expect_err("unstamped worker must fail closed when rebuilds are disabled");
+    assert_eq!(rebuilds, 0);
+    assert!(
+        err.to_string().contains("--no-worker-rebuild"),
+        "expected fail-closed diagnostic mentioning --no-worker-rebuild, got: {err}"
+    );
 }

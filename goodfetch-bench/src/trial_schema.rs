@@ -3,14 +3,17 @@
 //! (spec #4144, ticket #4173).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::collie_actions::CollieActionSummary;
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
-use crate::types::ProcessTreeUsage;
+use crate::types::{NetworkLatencyProfile, ProcessTreeUsage};
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
 pub const LAYER3_TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.trial.v1";
@@ -30,8 +33,10 @@ pub struct PairingKey {
     pub commit: String,
     /// Unique run identifier for the campaign invocation.
     pub run_id: String,
-    /// Stable host identity digest (`HostIdentity` fingerprint or label).
+    /// Stable host identity digest (`HostIdentityHard` SHA-256 fingerprint).
     pub host_id: String,
+    /// Deterministic workload configuration digest preventing cross-workload pairing.
+    pub workload_digest: String,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
@@ -46,6 +51,81 @@ pub struct PairingKey {
     pub arm: String,
     /// Unique attempt identifier for auditability and `--redo` lineage.
     pub attempt_id: String,
+}
+
+/// Explicit planned-block join key preventing positional pairing across
+/// mismatched hosts, lifecycles, workloads, or task IDs (`#4444`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PlannedBlockJoinKey {
+    /// Experiment / campaign identifier.
+    pub experiment: String,
+    /// Deterministic `HostIdentityHard` SHA-256 hash.
+    pub host_hard_hash: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest.
+    pub workload_digest: String,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Active worker concurrency for the cell.
+    pub concurrency: u32,
+    /// Paired interleaved block ordinal (`0..B`).
+    pub block: u32,
+    /// Task identifier inside the block.
+    pub task_id: String,
+}
+
+/// Mandatory typed invalidation reason required whenever re-running a block via
+/// interleaved `--redo` (`#4444`).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum RedoInvalidationReason {
+    /// Quiet-host contract was breached before or during the original block.
+    HostInvalidated,
+    /// Network shaper calibration or loopback transport fault invalidated the block.
+    NetworkShaperInvalidated,
+    /// External harness or infrastructure fault prevented clean trial completion.
+    InfrastructureFault,
+}
+
+impl RedoInvalidationReason {
+    /// Canonical `snake_case` wire and CLI representation.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HostInvalidated => "host_invalidated",
+            Self::NetworkShaperInvalidated => "network_shaper_invalidated",
+            Self::InfrastructureFault => "infrastructure_fault",
+        }
+    }
+}
+
+impl fmt::Display for RedoInvalidationReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl FromStr for RedoInvalidationReason {
+    type Err = TrialLedgerError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "host_invalidated" => Ok(Self::HostInvalidated),
+            "network_shaper_invalidated" => Ok(Self::NetworkShaperInvalidated),
+            "infrastructure_fault" => Ok(Self::InfrastructureFault),
+            other => Err(TrialLedgerError::InvalidRedo {
+                detail: format!(
+                    "untyped or unknown --redo reason `{other}` (expected `host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`)"
+                ),
+            }),
+        }
+    }
 }
 
 /// Fail-closed invalidation state carried by raw trials and propagated to every
@@ -144,6 +224,8 @@ pub struct Layer3TrialRecord {
     pub product: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
+    /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
     /// True wall-clock cell window duration in milliseconds for the block/arm
     /// (fixes legacy bug B: never replaced with summed task wall durations).
     pub window_ms: f64,
@@ -190,6 +272,10 @@ pub struct Layer3TrialRecord {
     /// Fresh randomization seed used when interleaving a `--redo` generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redo_seed: Option<u64>,
+    /// Mandatory typed invalidation reason recorded whenever `redo_generation > 0`
+    /// or when a record is archived by `--redo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_reason: Option<RedoInvalidationReason>,
     /// Optional extraction quality F1 score joined from Spec 4's corpus scorer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_f1: Option<f64>,
@@ -199,6 +285,25 @@ pub struct Layer3TrialRecord {
     /// Optional Collie actionability & Guard-off Provenance telemetry (`#2440`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collie_actions: Option<CollieActionSummary>,
+}
+
+/// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic
+/// row-permutation invariance across every view and statistical estimator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CanonicalSortKey<'a> {
+    pub campaign: &'a str,
+    pub family: &'a str,
+    pub host_id: &'a str,
+    pub lifecycle: LifecycleKind,
+    pub workload_digest: &'a str,
+    pub compile_axis: CompileAxis,
+    pub guarantee_axis: GuaranteeAxis,
+    pub concurrency: u32,
+    pub block: u32,
+    pub task: &'a str,
+    pub arm: &'a str,
+    pub redo_generation: u32,
+    pub attempt_id: &'a str,
 }
 
 impl Layer3TrialRecord {
@@ -223,35 +328,41 @@ impl Layer3TrialRecord {
             || self.verified_results == 0
     }
 
+    /// Returns the explicit planned-block join key for this trial record.
+    #[must_use]
+    pub fn planned_block_join_key(&self) -> PlannedBlockJoinKey {
+        PlannedBlockJoinKey {
+            experiment: self.key.campaign.clone(),
+            host_hard_hash: self.key.host_id.clone(),
+            lifecycle: self.lifecycle,
+            workload_digest: self.key.workload_digest.clone(),
+            compile_axis: self.key.compile_axis,
+            guarantee_axis: self.key.guarantee_axis,
+            concurrency: self.key.concurrency,
+            block: self.key.block,
+            task_id: self.key.task.clone(),
+        }
+    }
+
     /// Deterministic canonical sort key ensuring bit-identical row-permutation
     /// invariance across every view and statistical estimator.
     #[must_use]
-    pub fn canonical_sort_key(
-        &self,
-    ) -> (
-        &str,
-        &str,
-        CompileAxis,
-        GuaranteeAxis,
-        u32,
-        u32,
-        &str,
-        &str,
-        u32,
-        &str,
-    ) {
-        (
-            self.key.campaign.as_str(),
-            self.family.as_str(),
-            self.key.compile_axis,
-            self.key.guarantee_axis,
-            self.key.concurrency,
-            self.key.block,
-            self.key.task.as_str(),
-            self.key.arm.as_str(),
-            self.redo_generation,
-            self.key.attempt_id.as_str(),
-        )
+    pub fn canonical_sort_key(&self) -> CanonicalSortKey<'_> {
+        CanonicalSortKey {
+            campaign: self.key.campaign.as_str(),
+            family: self.family.as_str(),
+            host_id: self.key.host_id.as_str(),
+            lifecycle: self.lifecycle,
+            workload_digest: self.key.workload_digest.as_str(),
+            compile_axis: self.key.compile_axis,
+            guarantee_axis: self.key.guarantee_axis,
+            concurrency: self.key.concurrency,
+            block: self.key.block,
+            task: self.key.task.as_str(),
+            arm: self.key.arm.as_str(),
+            redo_generation: self.redo_generation,
+            attempt_id: self.key.attempt_id.as_str(),
+        }
     }
 }
 
@@ -288,6 +399,15 @@ pub fn parse_ndjson(raw: &str) -> Result<Vec<Layer3TrialRecord>, TrialLedgerErro
                 line: idx + 1,
                 source,
             })?;
+        if rec.redo_generation > 0 && rec.redo_reason.is_none() {
+            return Err(TrialLedgerError::InvalidRedo {
+                detail: format!(
+                    "NDJSON line {} has redo_generation={} without a typed redo_reason",
+                    idx + 1,
+                    rec.redo_generation
+                ),
+            });
+        }
         records.push(rec);
     }
     Ok(records)
@@ -308,7 +428,18 @@ pub fn serialize_ndjson(records: &[Layer3TrialRecord]) -> Result<String, serde_j
 }
 
 /// Cell-block scope key targeted by a non-destructive interleaved `--redo`.
-type RedoBlockKey = (String, String, CompileAxis, GuaranteeAxis, u32, u32);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RedoBlockKey<'a> {
+    campaign: &'a str,
+    family: &'a str,
+    host_id: &'a str,
+    lifecycle: LifecycleKind,
+    workload_digest: &'a str,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    concurrency: u32,
+    block: u32,
+}
 
 /// Applies a non-destructive, interleaved `--redo` batch to an existing trial ledger.
 ///
@@ -316,21 +447,28 @@ type RedoBlockKey = (String, String, CompileAxis, GuaranteeAxis, u32, u32);
 /// `earlier.retain(...)` and re-ran a single arm without re-interleaving), this:
 /// 1. Refuses any `--redo` block that does not re-run every arm originally present
 ///    in that block (enforcing interleaved paired re-execution),
-/// 2. Archives superseded originals (`archived = true`, `archived_at_utc = Some(...)`)
-///    without deleting a single original record,
-/// 3. Stamps `redo_generation = max_prev + 1` and `redo_seed = Some(redo_seed)` on
-///    the appended redo records.
+/// 2. Requires a typed [`RedoInvalidationReason`] (`host_invalidated`,
+///    `network_shaper_invalidated`, or `infrastructure_fault`),
+/// 3. Archives superseded originals (`archived = true`, `archived_at_utc = Some(...)`,
+///    `redo_reason = Some(reason)`) without deleting a single original record,
+/// 4. Stamps `redo_generation = max_prev + 1`, `redo_seed = Some(redo_seed)`, and
+///    `redo_reason = Some(reason)` on the appended redo records.
 ///
 /// # Errors
 ///
 /// Returns [`TrialLedgerError::InvalidRedo`] if `redo_records` is empty, lacks
-/// multiple interleaved arms for any redone block, or omits any original arm.
+/// a typed invalidation reason, lacks multiple interleaved arms for any redone
+/// block, or omits any original arm.
 pub fn apply_interleaved_redo(
     existing: &[Layer3TrialRecord],
     redo_records: &[Layer3TrialRecord],
     archived_at_utc: &str,
     redo_seed: u64,
+    redo_reason: Option<RedoInvalidationReason>,
 ) -> Result<Vec<Layer3TrialRecord>, TrialLedgerError> {
+    let reason = redo_reason.ok_or_else(|| TrialLedgerError::InvalidRedo {
+        detail: "missing typed --redo invalidation reason (expected `host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`)".to_owned(),
+    })?;
     if redo_records.is_empty() {
         return Err(TrialLedgerError::InvalidRedo {
             detail: "redo batch must contain at least one interleaved block".to_owned(),
@@ -342,7 +480,7 @@ pub fn apply_interleaved_redo(
         });
     }
 
-    let mut redo_arms_by_block: BTreeMap<RedoBlockKey, BTreeSet<&str>> = BTreeMap::new();
+    let mut redo_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
     for rec in redo_records {
         redo_arms_by_block
             .entry(redo_block_key(rec))
@@ -350,12 +488,12 @@ pub fn apply_interleaved_redo(
             .insert(rec.key.arm.as_str());
     }
 
-    let mut existing_arms_by_block: BTreeMap<RedoBlockKey, BTreeSet<&str>> = BTreeMap::new();
-    let mut max_gen_by_block: BTreeMap<RedoBlockKey, u32> = BTreeMap::new();
+    let mut existing_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
+    let mut max_gen_by_block: BTreeMap<RedoBlockKey<'_>, u32> = BTreeMap::new();
     for rec in existing.iter().filter(|r| r.is_active()) {
         let bk = redo_block_key(rec);
         existing_arms_by_block
-            .entry(bk.clone())
+            .entry(bk)
             .or_default()
             .insert(rec.key.arm.as_str());
         let entry = max_gen_by_block.entry(bk).or_insert(0);
@@ -367,7 +505,7 @@ pub fn apply_interleaved_redo(
             return Err(TrialLedgerError::InvalidRedo {
                 detail: format!(
                     "block {} in family `{}` only re-ran arm(s) {:?}; --redo must re-run both arms interleaved",
-                    bk.5, bk.1, new_arms
+                    bk.block, bk.family, new_arms
                 ),
             });
         }
@@ -377,7 +515,7 @@ pub fn apply_interleaved_redo(
                 return Err(TrialLedgerError::InvalidRedo {
                     detail: format!(
                         "block {} in family `{}` omitted existing arm(s) {:?}; --redo must re-interleave every arm",
-                        bk.5, bk.1, missing
+                        bk.block, bk.family, missing
                     ),
                 });
             }
@@ -387,34 +525,39 @@ pub fn apply_interleaved_redo(
     let mut merged = Vec::with_capacity(existing.len() + redo_records.len());
     for rec in existing {
         let mut cloned = rec.clone();
-        if cloned.is_active() && redo_arms_by_block.contains_key(&redo_block_key(&cloned)) {
+        if cloned.is_active() && redo_arms_by_block.contains_key(&redo_block_key(rec)) {
             cloned.archived = true;
             cloned.archived_at_utc = Some(archived_at_utc.to_owned());
+            cloned.redo_reason = Some(reason);
         }
         merged.push(cloned);
     }
 
     for rec in redo_records {
         let mut cloned = rec.clone();
-        let bk = redo_block_key(&cloned);
+        let bk = redo_block_key(rec);
         let prev_gen = max_gen_by_block.get(&bk).copied().unwrap_or(0);
         cloned.archived = false;
         cloned.archived_at_utc = None;
         cloned.redo_generation = prev_gen.saturating_add(1);
         cloned.redo_seed = Some(redo_seed);
+        cloned.redo_reason = Some(reason);
         merged.push(cloned);
     }
 
     Ok(merged)
 }
 
-fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey {
-    (
-        rec.key.campaign.clone(),
-        rec.family.clone(),
-        rec.key.compile_axis,
-        rec.key.guarantee_axis,
-        rec.key.concurrency,
-        rec.key.block,
-    )
+fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey<'_> {
+    RedoBlockKey {
+        campaign: rec.key.campaign.as_str(),
+        family: rec.family.as_str(),
+        host_id: rec.key.host_id.as_str(),
+        lifecycle: rec.lifecycle,
+        workload_digest: rec.key.workload_digest.as_str(),
+        compile_axis: rec.key.compile_axis,
+        guarantee_axis: rec.key.guarantee_axis,
+        concurrency: rec.key.concurrency,
+        block: rec.key.block,
+    }
 }

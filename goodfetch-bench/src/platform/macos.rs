@@ -6,9 +6,9 @@
 pub mod parse;
 
 pub use parse::{
-    MacOsRusageSample, aggregate_tree_rusage, classify_xcpm_thermal_level, mach_ticks_to_ns,
-    macos_capabilities, parse_iostat_sample, parse_pmset_therm, parse_vm_pressure_level,
-    validate_macos_page_cache,
+    MacOsRusageSample, MacOsTreeAccumulator, aggregate_tree_rusage, classify_xcpm_thermal_level,
+    collect_tree_descendants, mach_ticks_to_ns, macos_capabilities, parse_iostat_sample,
+    parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
 };
 
 #[cfg(target_os = "macos")]
@@ -30,17 +30,16 @@ mod native {
     use std::time::{Duration, Instant};
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::{HostIdentity, HostSystemMetadata};
+    use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
     use crate::platform::macos::parse::{
-        MacOsRusageSample, aggregate_tree_rusage, classify_xcpm_thermal_level, mach_ticks_to_ns,
-        macos_capabilities, parse_iostat_sample, parse_pmset_therm, parse_vm_pressure_level,
-        validate_macos_page_cache,
+        MacOsRusageSample, MacOsTreeAccumulator, classify_xcpm_thermal_level,
+        collect_tree_descendants, mach_ticks_to_ns, macos_capabilities, parse_iostat_sample,
+        parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
     };
-    use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
+    use crate::platform::read_through_file;
     use crate::types::{
-        CommandSpec, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
-        OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
-        TransparentHugePagesState, WorkloadRun,
+        CommandSpec, HostCapabilities, HostError, HostProbe, OptionalCapabilityState,
+        PageCacheMode, RunTermination, ThermalState, TransparentHugePagesState, WorkloadRun,
     };
 
     unsafe extern "C" {
@@ -144,6 +143,10 @@ mod native {
             let cpu_model = sysctl_string(c"machdep.cpu.brand_string")
                 .unwrap_or_else(|| "Apple Silicon".to_owned());
             let physical_memory_bytes = sysctl_copy::<u64>(c"hw.memsize");
+            let cpu_stepping = sysctl_copy::<i32>(c"machdep.cpu.stepping").map(|v| v.to_string());
+            let cpu_microcode =
+                sysctl_copy::<i32>(c"machdep.cpu.microcode_version").map(|v| format!("0x{v:x}"));
+            let hostname = sysctl_string(c"kern.hostname");
 
             // Platform-specific `HostController` trait shape mirrors `platform/windows.rs` (ADR 0025).
             // jscpd:ignore-start
@@ -154,11 +157,18 @@ mod native {
                     kernel,
                     arch: std::env::consts::ARCH.to_owned(),
                     cpu_model,
+                    cpu_stepping,
+                    cpu_microcode,
                     logical_cpus: std::thread::available_parallelism()
                         .map_or(1, std::num::NonZero::get),
                     physical_memory_bytes,
                     smt_enabled: None,
+                    numa_nodes: Some(1),
+                    cpu_governor: None,
                     turbo_enabled: None,
+                    hostname,
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
                 },
                 caps,
                 probe.thp_state,
@@ -275,73 +285,22 @@ mod native {
         }
     }
 
-    #[derive(Default)]
-    struct MacOsAccumulator {
-        per_pid: BTreeMap<u32, MacOsRusageSample>,
-        peak_memory_bytes: u64,
-        peak_footprint_bytes: u64,
-        ram_gb_seconds: f64,
-        memory_samples: u64,
-        max_processes: u32,
-    }
-
-    impl MacOsAccumulator {
-        fn sample(
-            &mut self,
-            guard: &mut ProcessGroupGuard,
-            numerator: u32,
-            denominator: u32,
-            dt: f64,
-        ) {
-            let live_pids = collect_descendants(guard.root_pid_u32());
-            for &pid in &live_pids {
-                guard.seen_pids.insert(pid);
-                if let Some(sample) = read_pid_rusage(pid, numerator, denominator) {
-                    self.per_pid
-                        .entry(pid)
-                        .and_modify(|prev| {
-                            prev.user_ns = prev.user_ns.max(sample.user_ns);
-                            prev.system_ns = prev.system_ns.max(sample.system_ns);
-                            prev.phys_footprint_bytes = sample.phys_footprint_bytes;
-                            prev.lifetime_max_phys_footprint_bytes = prev
-                                .lifetime_max_phys_footprint_bytes
-                                .max(sample.lifetime_max_phys_footprint_bytes);
-                        })
-                        .or_insert(sample);
-                }
-            }
-            self.max_processes = self
-                .max_processes
-                .max(u32::try_from(live_pids.len()).unwrap_or(u32::MAX));
-
-            let (_, current_fp, lifetime_peak_sum) =
-                aggregate_tree_rusage(&self.per_pid, &live_pids);
-            if current_fp > 0 {
-                self.peak_footprint_bytes = self.peak_footprint_bytes.max(current_fp);
-                self.peak_memory_bytes = self
-                    .peak_memory_bytes
-                    .max(current_fp)
-                    .max(lifetime_peak_sum);
-                self.ram_gb_seconds += accumulate_ram_gb_seconds(current_fp, dt);
-                self.memory_samples = self.memory_samples.saturating_add(1);
+    fn sample_macos_tree(
+        acc: &mut MacOsTreeAccumulator,
+        guard: &mut ProcessGroupGuard,
+        numerator: u32,
+        denominator: u32,
+        dt: f64,
+    ) {
+        let live_pids = collect_descendants(guard.root_pid_u32());
+        let mut samples = Vec::with_capacity(live_pids.len());
+        for &pid in &live_pids {
+            guard.seen_pids.insert(pid);
+            if let Some(sample) = read_pid_rusage(pid, numerator, denominator) {
+                samples.push((pid, sample));
             }
         }
-
-        fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
-            let (cpu, _, lifetime_peak_sum) = aggregate_tree_rusage(&self.per_pid, &[]);
-            ProcessTreeUsage {
-                cpu,
-                peak_memory_bytes: self.peak_memory_bytes.max(lifetime_peak_sum),
-                ram_gb_seconds: self.ram_gb_seconds,
-                memory_samples: self.memory_samples,
-                memory_breakdown: MemoryBreakdown {
-                    phys_footprint_bytes: Some(self.peak_footprint_bytes),
-                    ..MemoryBreakdown::default()
-                },
-                processes_observed: self.max_processes.max(1),
-                wall_seconds,
-            }
-        }
+        acc.record_sample(&live_pids, &samples, dt);
     }
 
     struct SpawnAttrGuard(libc::posix_spawnattr_t);
@@ -518,13 +477,13 @@ mod native {
             .clamp(Duration::from_millis(5), Duration::from_millis(250));
 
         let mut last_tick = started;
-        let mut acc = MacOsAccumulator::default();
+        let mut acc = MacOsTreeAccumulator::default();
 
         let termination = loop {
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_tick).as_secs_f64();
             last_tick = now;
-            acc.sample(&mut guard, numerator, denominator, dt);
+            sample_macos_tree(&mut acc, &mut guard, numerator, denominator, dt);
 
             if let Some(term) = guard.try_wait()? {
                 break term;
@@ -589,23 +548,13 @@ mod native {
             user_ns: mach_ticks_to_ns(info.ri_user_time, numerator, denominator),
             system_ns: mach_ticks_to_ns(info.ri_system_time, numerator, denominator),
             phys_footprint_bytes: info.ri_phys_footprint,
-            lifetime_max_phys_footprint_bytes: info.ri_lifetime_max_phys_footprint,
         })
     }
 
     fn collect_descendants(root: u32) -> Vec<u32> {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![root];
-        let mut out = Vec::new();
-        while let Some(pid) = stack.pop() {
-            if visited.insert(pid) {
-                out.push(pid);
-                if let Ok(raw_pid) = c_int::try_from(pid) {
-                    stack.extend(direct_children(raw_pid));
-                }
-            }
-        }
-        out
+        collect_tree_descendants(root, |pid| {
+            c_int::try_from(pid).map_or_else(|_| Vec::new(), direct_children)
+        })
     }
 
     // `goodfetch-bench` is a standalone metrology harness independent of `goodfetch-engine` (ADRs 0025 and 0087).

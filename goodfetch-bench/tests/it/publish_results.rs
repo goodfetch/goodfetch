@@ -4,6 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use goodfetch_bench::calibration::{
+    CalibrationConfigError, load_builtin_calibration, save_calibration_to_path,
+};
 use goodfetch_bench::compare::{
     COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
 };
@@ -16,13 +19,13 @@ use goodfetch_bench::publish::{
     publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
-    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
+    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, serialize_ndjson,
 };
 use goodfetch_bench::types::{
-    CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemoryBreakdown,
+    CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemorySample, Metric,
     NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
     PageCacheMode, PgoDisclosure, ProcessTreeUsage, TransparentHugePagesState,
 };
@@ -201,10 +204,17 @@ fn sample_host(hardware: &str, execution_class: ExecutionClass) -> HostIdentity 
             kernel: "6.8.0-49-generic".to_owned(),
             arch: "x86_64".to_owned(),
             cpu_model: "AMD EPYC 9654".to_owned(),
+            cpu_stepping: Some("1".to_owned()),
+            cpu_microcode: Some("0xa101144".to_owned()),
             logical_cpus: 32,
             physical_memory_bytes: Some(128 * 1024 * 1024 * 1024),
             smt_enabled: Some(true),
+            numa_nodes: Some(1),
+            cpu_governor: Some("performance".to_owned()),
             turbo_enabled: Some(false),
+            hostname: Some("ccx53-publish-test".to_owned()),
+            captured_at: Some("2026-12-10T18:00:00Z".to_owned()),
+            transient_notes: BTreeMap::new(),
         },
         HostCapabilities {
             os: "linux".to_owned(),
@@ -259,6 +269,7 @@ fn make_trial(
             commit: commit.to_owned(),
             run_id: "run-001".to_owned(),
             host_id: "hetzner-ccx53".to_owned(),
+            workload_digest: format!("workload-{family}"),
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency: 16,
@@ -270,6 +281,7 @@ fn make_trial(
         family: family.to_owned(),
         product: arm.to_owned(),
         lifecycle: LifecycleKind::Warm,
+        network_profile: goodfetch_bench::types::NetworkLatencyProfile::None,
         window_ms,
         wall_ms: window_ms,
         verified_results,
@@ -279,14 +291,14 @@ fn make_trial(
         timed_out: false,
         failed_reason: None,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage {
+            cpu: Metric::Measured(CpuUsage {
                 user_seconds: window_ms / 1000.0 * 0.8,
                 system_seconds: window_ms / 1000.0 * 0.2,
-            },
-            peak_memory_bytes: 64 * 1024 * 1024,
-            ram_gb_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.05),
             memory_samples: 10,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds: window_ms / 1000.0,
         },
@@ -298,6 +310,7 @@ fn make_trial(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
@@ -375,12 +388,11 @@ fn build_synthetic_run(
 
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&trials, &rate_card).expect("build views");
-    let mut standings =
-        compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
-    standings.extend(compare_paired_blocks(
+    let standings = compare_campaign_arms(
         &trials,
-        &PairedStatsConfig::confirmatory("collie"),
-    ));
+        &["foxhound", "collie"],
+        &PairedStatsConfig::confirmatory("foxhound"),
+    );
 
     let publishable = host.is_publishable();
     let report = CompetitiveReport {
@@ -411,6 +423,11 @@ fn build_synthetic_run(
         serialize_ndjson(&trials).expect("serialize trials"),
     )
     .expect("write trials.ndjson");
+    let mut cal = load_builtin_calibration();
+    cal.calibrated = true;
+    "synthetic-ccx53-calibrated".clone_into(&mut cal.source);
+    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
+        .expect("write calibrated calibration.toml");
 
     (report, trials)
 }
@@ -645,7 +662,7 @@ fn refuses_incomplete_unnamed_machine_missing_report_and_failed_same_work() {
         publish_run_with_git(&req, &git).expect_err("fewer than 5 blocks must fail"),
         PublishError::InsufficientTrials {
             found_blocks: 3,
-            required_blocks: MIN_PAIRED_BLOCKS,
+            required_blocks: MIN_EXPLORATORY_BLOCKS,
             ..
         }
     ));
@@ -880,7 +897,7 @@ fn publishes_whole_run_including_losses_and_inconclusive_with_product_names_and_
     let (raw_report, _) = build_synthetic_run(
         &run_dir,
         VERSION_COMMIT,
-        5,
+        8,
         sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
         true,
     );
@@ -1180,7 +1197,7 @@ fn review_regressions_redaction_json_min_blocks_and_claims_metadata() {
     assert!(!redacted.contains("bob@example.com"));
     assert_eq!(parsed["url"], "http://corpus.localhost/p1");
 
-    // S5: min_blocks < MIN_PAIRED_BLOCKS (5) is refused fail-closed.
+    // S5: min_blocks < MIN_EXPLORATORY_BLOCKS (5) is refused fail-closed.
     let tmp = tempfile::tempdir().expect("tempdir");
     let run_dir = tmp.path().join("run");
     let repo_root = tmp.path().join("repo");
@@ -1384,5 +1401,59 @@ fn review_regression_is_on_main_rejects_feature_branch_and_accepts_origin_main()
             .is_on_main(&repo_root, &origin_main_sha)
             .expect("check origin/main"),
         "commit on origin/main ahead of lagging local main must be accepted"
+    );
+}
+
+#[test]
+fn publish_rejects_uncalibrated_or_missing_calibration_config() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path().join("repo");
+    let run_dir = tmp.path().join("run");
+    let git = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+    build_synthetic_run(&run_dir, VERSION_COMMIT, 6, host, true);
+
+    // 1. Overwrite run_dir/calibration.toml with `calibrated = false` -> rejected fail-closed.
+    let uncal = load_builtin_calibration();
+    assert!(!uncal.calibrated);
+    save_calibration_to_path(&run_dir.join("calibration.toml"), &uncal)
+        .expect("write uncalibrated calibration.toml");
+    let mut req = PublishRequest::new(run_dir.clone(), repo_root.clone());
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-10").expect("date"));
+    let err_uncal =
+        publish_run_with_git(&req, &git).expect_err("uncalibrated run calibration.toml must fail");
+    assert!(
+        matches!(
+            err_uncal,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error, got: {err_uncal:?}"
+    );
+
+    // 2. Removing run_dir/calibration.toml falls back to uncalibrated built-in -> rejected fail-closed.
+    std::fs::remove_file(run_dir.join("calibration.toml")).expect("remove calibration.toml");
+    let err_missing = publish_run_with_git(&req, &git)
+        .expect_err("missing calibration.toml with uncalibrated built-in must fail");
+    assert!(
+        matches!(
+            err_missing,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error on built-in fallback, got: {err_missing:?}"
+    );
+
+    // 3. Explicit `--calibration-config` pointing to an uncalibrated file -> rejected fail-closed.
+    let explicit_uncal = tmp.path().join("explicit-uncal.toml");
+    save_calibration_to_path(&explicit_uncal, &uncal).expect("write explicit uncal");
+    req.calibration_config = Some(explicit_uncal);
+    let err_explicit = publish_run_with_git(&req, &git)
+        .expect_err("explicit uncalibrated --calibration-config must fail");
+    assert!(
+        matches!(
+            err_explicit,
+            PublishError::Calibration(CalibrationConfigError::Uncalibrated { .. })
+        ),
+        "expected Uncalibrated error on explicit path, got: {err_explicit:?}"
     );
 }

@@ -103,19 +103,23 @@ fn storage_sqlite_brick_runs_real_run_state_with_counting_vfs(
     ]);
     assert_eq!(counted.execution_class, ExecutionClass::DevIsolated);
     let metrics = counted.trials[0].counted.as_ref().expect("counted");
+    let vfs = metrics
+        .counting_vfs
+        .copied_value()
+        .expect("measured counting_vfs");
     assert!(
-        metrics.counting_vfs.opens > 0,
+        vfs.opens > 0,
         "{target} must open real SQLite databases through CountingVfs"
     );
     if expects_syncs {
         assert!(
-            metrics.counting_vfs.syncs > 0,
+            vfs.syncs > 0,
             "{target} must record real CountingVfs xSync calls"
         );
     }
     if target == "storage-sqlite/durability-off" {
         assert_eq!(
-            metrics.counting_vfs.syncs, 0,
+            vfs.syncs, 0,
             "Durability::OFF must issue zero fsyncs through CountingVfs"
         );
     }

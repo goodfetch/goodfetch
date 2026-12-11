@@ -45,8 +45,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::schema::{MicroError, TrialMode, WorkerOutput};
+use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::{DEV_PATH_PREFIX, dev_url};
 
 const PAGE_BENCH_TARGET: &str = "goodfetch-page/benches/instructions";
@@ -321,7 +322,7 @@ fn run_c1_encode_decode(options: &BrickRunOptions) -> Result<WorkerOutput, Micro
         units_completed: completed,
         unit_label: "messages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -410,7 +411,7 @@ fn run_c2_isolated_world(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         units_completed: reads_done,
         unit_label: "reads".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -473,7 +474,7 @@ fn run_c3_guard_check(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
         units_completed: armed_count,
         unit_label: "round_trips".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -642,7 +643,7 @@ fn run_c5_fetch_vs_relay(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         units_completed: requests,
         unit_label: "requests".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -794,7 +795,7 @@ fn run_c7_in_memory(
         units_completed: cold_done.saturating_add(spare_done),
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -864,8 +865,8 @@ fn run_c7_live_chrome(
         case: "c7-page-spare-reuse".to_owned(),
         units_completed: cold_done.saturating_add(spare_done),
         unit_label: "pages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -1182,7 +1183,7 @@ fn run_pool_recycle(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
         units_completed: browsers_recycled,
         unit_label: "cycles".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

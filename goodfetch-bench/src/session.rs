@@ -14,12 +14,13 @@ use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
     validate_capabilities,
 };
-use crate::identity::HostIdentity;
+pub use crate::identity::format_utc_now;
+use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::{HostLockGuard, HostLockManager};
 use crate::schema::MicroError;
 use crate::types::{
-    CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode, OptimizationFlag,
-    PageCacheMode, PgoDisclosure, WorkloadKind,
+    CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode, PageCacheMode,
+    WorkloadKind,
 };
 
 /// Host-gate and identity parameters shared across Layer 2 benchmark commands.
@@ -51,15 +52,25 @@ pub struct HostSessionParams<'a> {
 }
 
 /// Active host session holding the optional OS-enforced lock guard alongside
-/// the validated `HostIdentity` and core assignment.
+/// the validated two-tier `HostIdentity`, build metadata, and core assignment.
 pub struct ActiveHostSession {
     _lock: Option<HostLockGuard>,
-    /// Validated `HostIdentity` for this run.
+    /// Validated two-tier `HostIdentity` for this run.
     pub host_identity: HostIdentity,
+    /// Real build metadata recorded from `build.rs` and explicit overrides.
+    pub build_metadata: BuildMetadata,
     /// Planned disjoint core assignment (when supported by the OS).
     pub core_assignment: Option<CoreAssignment>,
     /// Quiet-host warnings collected under `--allow-invalidated-artifact`.
     pub host_warnings: Vec<String>,
+}
+
+impl ActiveHostSession {
+    /// Returns the deterministic `host_hard_hash` SHA-256 digest for this session.
+    #[must_use]
+    pub fn host_hard_hash(&self) -> &str {
+        self.host_identity.host_hard_hash()
+    }
 }
 
 /// Returns the active OS's native [`HostBackend`].
@@ -160,16 +171,17 @@ pub fn open_host_session(
         (cores, Vec::new(), false)
     };
 
+    let build_metadata = BuildMetadata::current_with_profile_override(Some(params.build_profile));
     let mut pinned_versions = BTreeMap::new();
     pinned_versions.insert(
         "goodfetch-bench".to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     let ctx = IdentityContext {
-        allocator: "system".to_owned(),
-        build_profile: params.build_profile.to_owned(),
-        pgo: PgoDisclosure::Disabled,
-        symbol_ordering: OptimizationFlag::Disabled,
+        allocator: build_metadata.allocator.clone(),
+        build_profile: build_metadata.build_profile.clone(),
+        pgo: build_metadata.pgo.clone(),
+        symbol_ordering: build_metadata.symbol_ordering,
         pinned_versions,
         execution_class: params.execution_class,
         core_assignment: core_assignment.clone(),
@@ -185,6 +197,7 @@ pub fn open_host_session(
     Ok(ActiveHostSession {
         _lock: lock,
         host_identity,
+        build_metadata,
         core_assignment,
         host_warnings,
     })
@@ -239,35 +252,6 @@ pub fn opt_path(path: Option<&PathBuf>) -> Option<&Path> {
     path.map(PathBuf::as_path)
 }
 
-/// Formats the current wall-clock UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
-#[must_use]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "stamps wall-clock UTC timestamps for benchmark artifacts via SystemTime::now (STYLE.md)"
-)]
-pub fn format_utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    // Civil date from Unix epoch days (Howard Hinnant's algorithm).
-    let z = days.cast_signed() + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
 /// Resolves the Git `HEAD` commit SHA in `workspace_root` (falling back to `"unknown"`).
 #[must_use]
 #[expect(
@@ -284,4 +268,141 @@ pub fn resolve_git_head_sha(workspace_root: &Path) -> String {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|sha| !sha.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{BuildMetadata, HostSystemMetadata};
+    use crate::types::{
+        CommandSpec, CoreIsolationMode, HostCapabilities, HostError, HostProbe,
+        OptionalCapabilities, OptionalCapabilityState, ThermalState, TransparentHugePagesState,
+        WorkloadRun,
+    };
+
+    struct DummyBackend;
+
+    impl HostBackend for DummyBackend {
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    cgroup_v2: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    tc_netem: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    valgrind: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                    samply: OptionalCapabilityState::Unavailable {
+                        reason: "test".to_owned(),
+                    },
+                },
+            }
+        }
+
+        fn probe(&self) -> Result<HostProbe, HostError> {
+            Ok(HostProbe {
+                cpu_idle_percent: Some(98.0),
+                cpu_psi_some_avg10: Some(0.0),
+                memory_psi_some_avg10: Some(0.0),
+                memory_available_percent: Some(80.0),
+                memory_pressure_critical: false,
+                io_psi_some_avg10: Some(0.0),
+                disk_busy_percent: Some(0.5),
+                thermal_state: ThermalState::Nominal,
+                reserved_cores_idle_percent: Some(98.0),
+                thp_state: TransparentHugePagesState::Madvise,
+                active_conflicting_processes: Vec::new(),
+            })
+        }
+
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Test Node".to_owned(),
+                    os: "Linux".to_owned(),
+                    kernel: "6.8.0".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0x1".to_owned()),
+                    logical_cpus: 8,
+                    physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(true),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("test-node-01".to_owned()),
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
+                },
+                self.capabilities(),
+                TransparentHugePagesState::Madvise,
+                ctx.to_build_params(),
+            ))
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn run_workload(&self, _spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+            Err(HostError::ExecutionFailed {
+                detail: "unused in unit test".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn active_host_session_populates_build_metadata_and_host_hard_hash() {
+        let session = open_host_session(
+            &HostSessionParams {
+                lock_label: "test-session",
+                execution_class: ExecutionClass::DevIsolated,
+                allow_invalidated_artifact: false,
+                requires_timed_gate: false,
+                lock_already_held: true,
+                page_cache: PageCacheMode::Unchanged,
+                network_shaper: NetworkShaperMode::None,
+                quiet_cores: &[],
+                lock_path: None,
+                build_profile: "auto",
+                reproduction_command: "goodfetch-bench test",
+            },
+            &DummyBackend,
+        )
+        .expect("open session");
+
+        let expected = BuildMetadata::current_with_profile_override(Some("auto"));
+        assert_eq!(session.build_metadata, expected);
+        assert_eq!(session.host_identity.hard.allocator, expected.allocator);
+        assert_eq!(
+            session.host_identity.hard.build_profile,
+            expected.build_profile
+        );
+        assert_eq!(session.host_identity.hard.pgo, expected.pgo);
+        assert_eq!(
+            session.host_identity.hard.symbol_ordering,
+            expected.symbol_ordering
+        );
+        assert!(session.host_hard_hash().starts_with("sha256:"));
+        assert_eq!(
+            session.host_hard_hash(),
+            session.host_identity.hard.host_hard_hash()
+        );
+    }
 }

@@ -26,7 +26,6 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use goodfetch_counted_work::CountedWork;
 use goodfetch_encoding::{Kind, content_type, declared};
 use goodfetch_fetch_tier::sniff;
 use http::{Request, Response, StatusCode};
@@ -42,8 +41,9 @@ use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
-use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::schema::{MicroError, WorkerOutput};
+use crate::telemetry::{TokioMetricsSnapshot, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::{DEV_PATH_PREFIX, dev_host, generate_dev_html_specimen};
 
 const WORKSPACE_TARGET: &str = "goodfetch-fetch-tier/benches/instructions";
@@ -425,8 +425,8 @@ fn run_h1_reuse(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
         case: "h1-reuse".to_owned(),
         units_completed: requests,
         unit_label: "requests".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -485,8 +485,8 @@ fn run_h2_loopback(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError
         case: "h2-loopback".to_owned(),
         units_completed: requests,
         unit_label: "requests".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -628,8 +628,8 @@ fn run_tls_h2_loopback(options: &BrickRunOptions) -> Result<WorkerOutput, MicroE
         case: "tls-h2-loopback".to_owned(),
         units_completed: requests,
         unit_label: "requests".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -724,8 +724,8 @@ fn run_pool_scaling(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
         case: "pool-scaling".to_owned(),
         units_completed: executed_requests,
         unit_label: "requests".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -759,8 +759,8 @@ fn run_decode_plain(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
         case: "decode-plain".to_owned(),
         units_completed: documents,
         unit_label: "documents".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -807,8 +807,8 @@ fn run_decode_gzip(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError
         case: "decode-gzip".to_owned(),
         units_completed: documents,
         unit_label: "documents".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -862,8 +862,8 @@ fn run_decode_br(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
         case: "decode-br".to_owned(),
         units_completed: documents,
         unit_label: "documents".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -912,8 +912,8 @@ fn run_decode_zstd(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError
         case: "decode-zstd".to_owned(),
         units_completed: documents,
         unit_label: "documents".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -1036,8 +1036,8 @@ fn run_decode_odd_charsets(options: &BrickRunOptions) -> Result<WorkerOutput, Mi
         case: "decode-odd-charsets".to_owned(),
         units_completed: documents,
         unit_label: "documents".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })

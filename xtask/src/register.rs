@@ -1,8 +1,8 @@
 //! `xtask register check`, in `just lint`: keeps `ci/quality-register.toml`
 //! (and `TESTING.md`'s generated Quality register) honest (ADR 0140). It reads
 //! the typed TOML manifest and ADR 0140's Shared-path inventory, and fails on
-//! an unreadable manifest, a forbidden competitive ratio row, an enforced row
-//! whose command does not exist, an expired Exception, a Shared path with no
+//! an unreadable manifest, a forbidden competitive ratio row, an enforced or
+//! telemetry row whose command does not exist, an expired Exception, a Shared path with no
 //! row, a row above its contract with no Exception, and a difference from
 //! `xtask perf`'s ceilings. From [`NOTICE_DAYS`] before an Exception's expiry
 //! to that day, it notes the Exception, which fails nothing.
@@ -135,7 +135,7 @@ fn checked(root: &Path, today: Date, xtask: &clap::Command) -> Result<Checked> {
     };
     let justfile = Justfile::load(root)?;
     findings.extend(no_competitive_ratios(&register));
-    findings.extend(enforced_commands(&register, root, &justfile, xtask));
+    findings.extend(checked_commands(&register, root, &justfile, xtask));
     let Checked {
         findings: expired,
         notes,
@@ -213,14 +213,14 @@ fn no_competitive_ratios(register: &QualityRegister) -> Vec<Finding> {
         .collect()
 }
 
-fn enforced_commands(
+fn checked_commands(
     register: &QualityRegister,
     root: &Path,
     justfile: &Justfile,
     xtask: &clap::Command,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    register.for_each_enforced_command(|subject, command| {
+    register.for_each_checked_command(|subject, command| {
         if !commands::exists(command, root, justfile, xtask) {
             findings.push(Finding::new(
                 "command-missing",

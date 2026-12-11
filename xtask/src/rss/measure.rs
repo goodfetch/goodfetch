@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::catalog::Product;
 
 use crate::output;
+use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
 use super::crawl::{self, Site};
@@ -31,12 +32,15 @@ use super::scenario::Scenario;
 /// once `page_cache` has left the executable's pages where it says, and
 /// appends each peak to `out`.
 pub(crate) fn measure(
+    root: &Path,
     scenarios: &[Scenario],
     tools: &Path,
     out: &Path,
     runs: u32,
     page_cache: PageCache,
+    quiet_host: &QuietHostOptions,
 ) -> Result<()> {
+    let _host_lock = acquire_quiet_host(root, "xtask-rss-measure", quiet_host)?;
     let tools = ToolManifest::read(tools)?;
     let platform = Platform::current()?;
     let probe = std::env::current_exe().context("finding xtask's own executable")?;

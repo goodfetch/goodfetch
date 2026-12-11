@@ -1,18 +1,24 @@
 //! Empirical A/A variance-component calibration (`just bench calibrate-aa`,
-//! Spec #4145, ticket #4178).
+//! Spec #4145, ticket #4178, amended by Spec #4659 / ticket #4455).
 //!
 //! Captures the complete host platform pre-check record (`cgroup v2`,
 //! `AllowedCPUs`, PSI `cpu`/`memory`/`io`, `tc netem`, THP, `valgrind`,
 //! `samply`, `perf_event_paranoid`, disjoint Proving ground vs tool core plan,
 //! and recorded server CPU headroom) under the exclusive host lock, runs
-//! intra-binary A/A (`B = 15`, verifying empirical false-positive rate
-//! `<= alpha`), decomposes `(sigma_exec, sigma_build, sigma_env)` across
-//! distinct rebuild binaries and `envp` padding (`0`, `1 KiB`, `8 KiB`),
-//! compares `strict-exclusive` vs `dev-isolated` (4-core quiet share), derives
-//! `(B, rope_delta)` with `B >= 5`, and runs automated calibration artifact
-//! self-checks.
+//! intra-binary A/A (`B = 15`, `0/299` target through the production exact
+//! sign-flip `Standing` evaluator including Holm-Bonferroni and `TOST`/`ROPE`),
+//! decomposes `(sigma_exec, sigma_build, sigma_env)` across distinct rebuild
+//! binaries (`--compare-binary`) and `envp` padding (`0`, `1 KiB`, `8 KiB`),
+//! compares `strict-exclusive` vs `dev-isolated` (4-core quiet share), sizes
+//! `B` and minimum detectable effect (MDE) under fixed ADR 0025 (`D1`)
+//! `SESOI`/`ROPE` margins (`±5%` / `±2%` / `±1%`), and runs automated
+//! calibration artifact self-checks.
 
-use std::collections::BTreeMap;
+//! Size: one cohesive concern — empirical A/A variance-component calibration
+//! (`just bench calibrate-aa`: platform pre-check, probe execution, Standing A/A
+//! evaluation, variance decomposition, self-checks, and gated config persistence).
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,18 +27,28 @@ use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::HostBackend;
+use crate::bricks::resolve_target;
 use crate::calibration::{
-    CALIBRATION_SCHEMA_VERSION, CalibrationConfig, MIN_CALIBRATED_BLOCKS,
-    derive_calibration_params, load_builtin_calibration, save_calibration_to_path,
+    CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
+    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL,
+    ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
+    confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
+    save_calibration_to_path,
 };
+use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::identity::HostIdentity;
 use crate::schema::MicroError;
 use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
+use crate::stats::{CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks};
+use crate::trial_schema::{
+    InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
+};
 use crate::types::{
-    CommandSpec, CoreAssignment, ExecutionClass, NetworkShaperMode, OptionalCapabilityState,
-    PageCacheMode, TransparentHugePagesState,
+    CommandSpec, CoreAssignment, CpuUsage, ExecutionClass, MemorySample, Metric, MissingReason,
+    NetworkShaperMode, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
+    TransparentHugePagesState,
 };
 
 /// Schema version stamped on every `calibrate-aa` JSON report.
@@ -41,8 +57,12 @@ pub const CALIBRATE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.calibrate-aa.
 /// Default number of interleaved paired blocks for intra-binary A/A calibration.
 pub const DEFAULT_AA_BLOCKS: u32 = 15;
 
+/// Number of sign-flip A/A replicates evaluated through the production
+/// `Standing` evaluator (`0/299` calibration target, `#4455`).
+pub const AA_CALIBRATION_REPLICATES: usize = 299;
+
 /// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
-pub const DEFAULT_AA_PROBE_BRICK: &str = "html/dom-parse";
+pub const DEFAULT_AA_PROBE_BRICK: &str = "parse-extract/dom-query-tree";
 
 /// Deterministic `envp` padding sizes (bytes) used to isolate `sigma_env`
 /// (`0`, `1 KiB`, `8 KiB`).
@@ -81,25 +101,34 @@ pub struct PlatformPreCheckRecord {
     pub host_identity: HostIdentity,
 }
 
-/// Intra-binary A/A empirical false-positive rate and execution noise summary.
+/// Intra-binary A/A empirical false-positive rate and execution noise summary
+/// evaluated through the production exact sign-flip `Standing` pipeline (`#4455`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntraBinaryAaResult {
     /// Paired block count `B` executed (default: `15`).
     pub blocks: u32,
     /// Target two-sided significance threshold `alpha`.
     pub alpha: f64,
-    /// Student-t critical value computed for `df = B - 1` at two-sided `alpha`.
-    pub t_critical: f64,
+    /// Fixed `D1` `ROPE` half-width used by the `Standing` evaluator.
+    pub rope_delta: f64,
     /// Paired intra-block log-ratios `ln(arm_b / arm_a)`.
     pub pair_log_ratios: Vec<f64>,
-    /// Number of A/A null sign-flip replicates evaluated.
+    /// Production `Standing` verdict on the unflipped observed A/A pairs.
+    pub observed_standing: StandingVerdict,
+    /// Number of A/A null sign-flip replicates evaluated through `Standing` (`299`).
     pub replicates_tested: usize,
-    /// Number of false-positive rejections (`|t| > t_critical`) at level `alpha`.
+    /// Number of false-positive `Standing` calls (`Ahead` or `Behind`).
     pub false_positives: usize,
+    /// Number of replicates classified `StandingVerdict::Equivalent`.
+    pub equivalent_replicates: usize,
+    /// Number of replicates classified `StandingVerdict::Inconclusive`.
+    pub inconclusive_replicates: usize,
     /// Empirical false-positive rate (`false_positives / replicates_tested`).
     pub empirical_false_positive_rate: f64,
-    /// Whether `empirical_false_positive_rate <= alpha`.
+    /// Whether observed A/A had no false positive and `empirical_false_positive_rate <= alpha`.
     pub false_positive_rate_within_alpha: bool,
+    /// Whether the `0/299` calibration target was met (zero replicate and observed false positives).
+    pub zero_false_positives_target_met: bool,
     /// Estimated execution noise `sigma_exec` on the log-ratio scale.
     pub sigma_exec: f64,
     /// Number of blocks invalidated by host noise.
@@ -112,11 +141,13 @@ pub struct IntraBinaryAaResult {
 pub struct VarianceDecomposition {
     /// Execution noise standard deviation `sigma_exec` (log-ratio scale).
     pub sigma_exec: f64,
-    /// Inter-build variance component `sigma_build` (log-ratio scale).
-    pub sigma_build: f64,
+    /// Inter-build variance component `sigma_build` (log-ratio scale), tagged
+    /// [`Metric::Missing`] whenever fewer than two distinct `--compare-binary`
+    /// executables were measured (never silently recorded as `0.0`).
+    pub sigma_build: Metric<f64>,
     /// Environment-padding variance component `sigma_env` (log-ratio scale).
     pub sigma_env: f64,
-    /// Combined root-sum-of-squares noise `sqrt(sigma_exec^2 + sigma_build^2 + sigma_env^2)`.
+    /// Combined root-sum-of-squares noise over measured variance components.
     pub sigma_total: f64,
     /// Tested `envp` padding sizes in bytes (`[0, 1024, 8192]`).
     pub envp_padding_bytes: Vec<usize>,
@@ -151,13 +182,13 @@ pub struct ClassNoiseComparison {
 pub struct CalibrationSelfCheck {
     /// `true` iff every automated calibration invariant passed.
     pub passed: bool,
-    /// Empirical A/A false-positive rate `<= alpha`.
+    /// Empirical A/A false-positive rate `<= alpha` and `0/299` `Standing` target met.
     pub false_positive_rate_ok: bool,
     /// Zero `invalidated_host` blocks in retained `strict-exclusive` data.
     pub zero_strict_invalidated_host: bool,
-    /// Derived paired block count `B >= 5`.
+    /// Derived paired block count `B` meets confirmatory and minimum floor.
     pub derived_blocks_ge_floor: bool,
-    /// All variance components `(sigma_exec, sigma_build, sigma_env)` are finite and `>= 0.0`.
+    /// All required variance components are finite, non-negative, and measured.
     pub variance_components_finite: bool,
     /// Disjoint Proving ground vs tool cores planned when core isolation is supported.
     pub disjoint_cores_planned: bool,
@@ -174,10 +205,11 @@ pub struct CalibrateAaRequest {
     pub alpha: f64,
     /// Deterministic PRNG seed for interleaving and dry-run synthesis.
     pub seed: u64,
-    /// Layer 1 brick `<family>/<case>` executed by live A/A probes (default: `html/dom-parse`).
+    /// Layer 1 brick `<family>/<case>` executed by live A/A probes (default: `parse-extract/dom-query-tree`).
     pub probe_brick: String,
-    /// Optional distinct rebuild binary paths compared to measure `sigma_build`
-    /// (when fewer than 2 paths are supplied, `builds_compared = 1` and `sigma_build = 0.0`).
+    /// Distinct rebuild binary paths compared to measure `sigma_build`
+    /// (at least two distinct paths are required for publishable `strict-exclusive`
+    /// runs; single-binary `dev-isolated` runs record `sigma_build` as `Metric::Missing`).
     pub compare_binaries: Vec<PathBuf>,
     /// Run full platform pre-check, lock, and mathematical calibration pipeline
     /// using deterministic synthetic A/A samples without spawning timed binaries.
@@ -228,17 +260,20 @@ pub struct CalibrateAaReport {
     pub dry_run: bool,
     /// Active execution class (`strict-exclusive` or `dev-isolated`).
     pub execution_class: ExecutionClass,
-    /// Publishability (`true` only under valid `strict-exclusive` non-dry-run).
+    /// Publishability (`true` only under valid `strict-exclusive` non-dry-run
+    /// with measured `sigma_build` and passing self-checks).
     pub publishable: bool,
     /// Complete host platform pre-check record.
     pub precheck: PlatformPreCheckRecord,
-    /// Intra-binary A/A result (`B = 15`, false-positive rate `<= alpha`).
+    /// Intra-binary A/A result (`B = 15`, `0/299` `Standing` target).
     pub intra_binary_aa: IntraBinaryAaResult,
     /// Variance decomposition `(sigma_exec, sigma_build, sigma_env)`.
     pub variance: VarianceDecomposition,
     /// `strict-exclusive` vs `dev-isolated` noise envelope comparison.
     pub class_comparison: ClassNoiseComparison,
-    /// Derived `(B, rope_delta, alpha)` calibration configuration.
+    /// Derived paired-block sizing and minimum detectable effect under fixed `D1` `ROPE`.
+    pub derived_params: DerivedCalibrationParams,
+    /// Derived `(B, fixed D1 ROPE margins, alpha)` calibration configuration.
     pub derived_config: CalibrationConfig,
     /// Automated calibration artifact self-checks.
     pub self_check: CalibrationSelfCheck,
@@ -259,8 +294,9 @@ pub fn run_calibrate_aa(req: &CalibrateAaRequest) -> Result<CalibrateAaReport, M
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on invalid arguments, lock contention, quiet-host
-/// breach, or I/O failure.
+/// Returns [`MicroError`] on invalid arguments, missing distinct
+/// `--compare-binary` paths for publishable calibration, lock contention,
+/// quiet-host breach, or I/O failure.
 #[expect(
     clippy::too_many_lines,
     reason = "calibrate-aa orchestrator keeps host session, pre-check, A/A evaluation, variance decomposition, config derivation, and self-checks cohesive"
@@ -269,17 +305,30 @@ pub fn run_calibrate_aa_with_backend(
     req: &CalibrateAaRequest,
     backend: &dyn HostBackend,
 ) -> Result<CalibrateAaReport, MicroError> {
-    if req.blocks < MIN_CALIBRATED_BLOCKS {
-        return Err(MicroError::InvalidArgument(format!(
-            "--blocks ({}) must be >= {MIN_CALIBRATED_BLOCKS}",
-            req.blocks
-        )));
-    }
     if !req.alpha.is_finite() || req.alpha <= 0.0 || req.alpha >= 1.0 {
         return Err(MicroError::InvalidArgument(format!(
             "--alpha ({}) must be finite and in (0.0, 1.0)",
             req.alpha
         )));
+    }
+    let min_blocks = u32::try_from(confirmatory_block_floor(1, req.alpha))
+        .unwrap_or(u32::MAX)
+        .max(MIN_CALIBRATED_BLOCKS);
+    if req.blocks < min_blocks {
+        return Err(MicroError::InvalidArgument(format!(
+            "--blocks ({}) must be >= {min_blocks} (confirmatory A/A floor for alpha = {})",
+            req.blocks, req.alpha
+        )));
+    }
+    match resolve_target(&req.probe_brick) {
+        Ok(list) if list.len() == 1 => {}
+        Ok(_) => {
+            return Err(MicroError::InvalidArgument(format!(
+                "--probe-brick must resolve to a single `<family>/<case>`, got `{}`",
+                req.probe_brick
+            )));
+        }
+        Err(err) => return Err(err),
     }
 
     let execution_class = if req.allow_dev_slot {
@@ -287,6 +336,26 @@ pub fn run_calibrate_aa_with_backend(
     } else {
         ExecutionClass::StrictExclusive
     };
+    if req.write_config.is_some()
+        && (req.dry_run || execution_class != ExecutionClass::StrictExclusive)
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "refusing --write-config: persisting calibration.toml requires a non-dry-run strict-exclusive calibrate-aa run (dry_run={}, execution_class={})",
+            req.dry_run,
+            execution_class.label()
+        )));
+    }
+    let distinct_binaries = distinct_compare_binaries(&req.compare_binaries);
+    if !req.dry_run
+        && execution_class == ExecutionClass::StrictExclusive
+        && distinct_binaries.len() < 2
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "publishable strict-exclusive calibrate-aa requires at least two distinct --compare-binary executables to measure sigma_build (got {}; pass --allow-dev-slot for a non-publishable single-binary run with unmeasured sigma_build)",
+            distinct_binaries.len()
+        )));
+    }
+
     let quiet_cores = if req.quiet_cores.is_empty() {
         DEFAULT_DEV_QUIET_CORES.to_vec()
     } else {
@@ -304,7 +373,7 @@ pub fn run_calibrate_aa_with_backend(
             network_shaper: NetworkShaperMode::None,
             quiet_cores: &quiet_cores,
             lock_path: req.lock_path.as_deref(),
-            build_profile: "release",
+            build_profile: "auto",
             reproduction_command: &req.reproduction_command,
         },
         backend,
@@ -316,11 +385,13 @@ pub fn run_calibrate_aa_with_backend(
     let samples = if req.dry_run {
         synthesize_dry_run_aa_samples(req.blocks, req.seed)
     } else {
-        measure_live_aa_samples(req, backend, &session, &quiet_cores)?
+        measure_live_aa_samples(req, &distinct_binaries, backend, &session, &quiet_cores)?
     };
 
+    let fixed_rope_delta = ROPE_DELTA_THROUGHPUT_MEMORY_COST;
     let intra_binary_aa = evaluate_intra_binary_aa(
         &samples.pair_log_ratios,
+        fixed_rope_delta,
         req.alpha,
         req.seed,
         strict_invalidated,
@@ -345,26 +416,28 @@ pub fn run_calibrate_aa_with_backend(
         dev_invalidated_blocks: 0,
     };
 
-    let builtin = load_builtin_calibration();
-    let (derived_blocks, derived_rope_delta) = derive_calibration_params(
+    let derived_params = derive_calibration_params(
         variance.sigma_exec,
-        variance.sigma_build,
+        variance.sigma_build.copied_value(),
         variance.sigma_env,
         req.alpha,
+        DEFAULT_PLANNED_HYPOTHESES,
+        RopeMarginClass::ThroughputMemoryCost,
     );
     let adblock_tol = ((3.0 * variance.sigma_exec * 100.0).clamp(0.5, 5.0) * 100.0).round() / 100.0;
-    let derived_config = CalibrationConfig {
+    let mut derived_config = CalibrationConfig {
         schema_version: CALIBRATION_SCHEMA_VERSION,
-        calibrated: !req.dry_run && execution_class == ExecutionClass::StrictExclusive,
+        calibrated: false,
         source: if req.dry_run {
             "calibrate-aa-dry-run".to_owned()
         } else {
-            format!("calibrate-aa:{}", precheck.host_identity.hardware)
+            format!("calibrate-aa:{}", precheck.host_identity.soft.hardware)
         },
-        blocks: derived_blocks,
-        rope_delta: derived_rope_delta,
+        blocks: derived_params.blocks,
+        rope_delta: ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+        chromium_control_rope_delta: ROPE_DELTA_CHROMIUM_CONTROL,
+        counted_work_rope_delta: ROPE_DELTA_COUNTED_WORK,
         alpha: req.alpha,
-        bootstrap_resamples: builtin.bootstrap_resamples,
         adblock_callgrind_tolerance_pct: adblock_tol,
     };
 
@@ -372,33 +445,61 @@ pub fn run_calibrate_aa_with_backend(
         &precheck,
         &intra_binary_aa,
         &variance,
+        &derived_params,
         &derived_config,
         execution_class,
     );
 
-    if let Some(config_path) = req.write_config.as_deref() {
-        save_calibration_to_path(config_path, &derived_config)
-            .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
-    }
+    let can_calibrate = !req.dry_run
+        && execution_class == ExecutionClass::StrictExclusive
+        && session.host_warnings.is_empty()
+        && variance.sigma_build.is_measured()
+        && self_check.passed;
+    derived_config.calibrated = can_calibrate;
 
     let report = CalibrateAaReport {
         schema_version: CALIBRATE_REPORT_SCHEMA_VERSION.to_owned(),
         dry_run: req.dry_run,
         execution_class,
-        publishable: !req.dry_run
-            && execution_class.publishable()
-            && session.host_warnings.is_empty()
-            && self_check.passed,
+        publishable: can_calibrate && execution_class.publishable(),
         precheck,
         intra_binary_aa,
         variance,
         class_comparison,
+        derived_params,
         derived_config,
         self_check,
     };
 
     write_pretty_json(req.json_out.as_deref(), &report, "CalibrateAaReport")?;
+    if let Some(config_path) = req.write_config.as_deref() {
+        if !can_calibrate {
+            return Err(MicroError::InvalidArgument(format!(
+                "refusing --write-config `{}`: calibration config can only be persisted as calibrated=true for non-dry-run strict-exclusive runs with passing self-checks (failures: {})",
+                config_path.display(),
+                report.self_check.failures.join("; ")
+            )));
+        }
+        save_calibration_to_path(config_path, &report.derived_config)
+            .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
+    }
+
     Ok(report)
+}
+
+/// Deduplicates `--compare-binary` paths by canonical filesystem identity
+/// (falling back to the lexical path when the path does not yet exist, as in
+/// mock-backend tests).
+fn distinct_compare_binaries(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut distinct = Vec::new();
+    for path in paths {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            distinct.push(path.clone());
+        }
+    }
+    distinct
 }
 
 /// Collects the complete platform pre-check record from `backend` and `session`.
@@ -430,6 +531,9 @@ pub fn collect_platform_precheck(
 
 /// Decomposes empirical variance into `(sigma_exec, sigma_build, sigma_env)`
 /// on the log-ratio scale using one-way random-effects variance components.
+///
+/// When `build_group_means.len() < 2`, `sigma_build` is tagged
+/// [`Metric::Missing`] rather than silently recorded as `0.0`.
 #[must_use]
 pub fn decompose_variance(
     intra_pair_log_ratios: &[f64],
@@ -440,8 +544,17 @@ pub fn decompose_variance(
     let pair_sd = sample_std_dev(intra_pair_log_ratios);
     let sigma_exec = pair_sd / 2.0_f64.sqrt();
 
-    let build_between = sample_std_dev(build_group_means);
-    let sigma_build = build_between.max(0.0);
+    let (sigma_build, build_component) = if build_group_means.len() >= 2 {
+        let build_between = sample_std_dev(build_group_means).max(0.0);
+        (Metric::Measured(build_between), build_between)
+    } else {
+        (
+            Metric::Missing(MissingReason::SourceUnavailable {
+                detail: "fewer than two distinct --compare-binary executables supplied".to_owned(),
+            }),
+            0.0,
+        )
+    };
 
     let env_between = sample_std_dev(env_group_means);
     let sigma_env = env_between.max(0.0);
@@ -449,7 +562,7 @@ pub fn decompose_variance(
     let sigma_total = sigma_exec
         .mul_add(
             sigma_exec,
-            sigma_build.mul_add(sigma_build, sigma_env * sigma_env),
+            build_component.mul_add(build_component, sigma_env * sigma_env),
         )
         .sqrt();
 
@@ -463,32 +576,10 @@ pub fn decompose_variance(
     }
 }
 
-/// Computes the two-sided Student-t critical value `t_{1 - alpha/2, df}` for
-/// arbitrary degrees of freedom `df >= 1` and significance level `alpha` in
-/// `(0, 1)` via Abramowitz & Stegun 26.2.23 normal quantile + Cornish-Fisher
-/// expansion.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "degrees of freedom fit cleanly in f64"
-)]
-pub fn student_t_critical(df: usize, alpha: f64) -> f64 {
-    let clamped_alpha = alpha.clamp(1e-6, 0.999);
-    let z = inverse_standard_normal(1.0 - clamped_alpha / 2.0);
-    let v = df.max(1) as f64;
-    let z2 = z * z;
-    let z3 = z2 * z;
-    let z5 = z3 * z2;
-    let z7 = z5 * z2;
-    let c1 = (z3 + z) / (4.0 * v);
-    let c2 = (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * v * v);
-    let c3 = (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * v * v * v);
-    z + c1 + c2 + c3
-}
-
-/// Evaluates intra-binary A/A paired log-ratios and verifies pure statistical
-/// empirical false-positive rate `<= alpha` via deterministic sign-flip
-/// permutation replicates under the true A/A null (`mean = 0`, zero ROPE masking).
+/// Evaluates intra-binary A/A paired log-ratios through the production exact
+/// sign-flip `Standing` evaluator (including Holm-Bonferroni and `TOST`/`ROPE`)
+/// over [`AA_CALIBRATION_REPLICATES`] (`299`) deterministic sign-flip
+/// replicates plus the unflipped observed A/A series (`#4455`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -496,48 +587,166 @@ pub fn student_t_critical(df: usize, alpha: f64) -> f64 {
 )]
 pub fn evaluate_intra_binary_aa(
     pair_log_ratios: &[f64],
+    rope_delta: f64,
     alpha: f64,
     seed: u64,
     invalidated_host_blocks: usize,
 ) -> IntraBinaryAaResult {
     let pair_sd = sample_std_dev(pair_log_ratios);
     let sigma_exec = pair_sd / 2.0_f64.sqrt();
-    let replicates = 2_000usize;
+    let replicates = AA_CALIBRATION_REPLICATES;
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
 
-    let count = pair_log_ratios.len().max(1);
-    let df = count.saturating_sub(1).max(1);
-    let n = count as f64;
-    let t_critical = student_t_critical(df, alpha);
-    let mut false_positives = 0usize;
+    let mut stats_cfg = PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(rope_delta);
+    stats_cfg.alpha = alpha;
+    stats_cfg.correction = CorrectionMode::HolmBonferroni;
 
-    for _ in 0..replicates {
+    let observed_standing =
+        evaluate_aa_standing_series("calibrate-aa-observed", pair_log_ratios, &stats_cfg);
+
+    let mut false_positives = 0usize;
+    let mut equivalent_replicates = 0usize;
+    let mut inconclusive_replicates = 0usize;
+
+    for rep in 0..replicates {
         let flipped: Vec<f64> = pair_log_ratios
             .iter()
             .map(|&d| if rng.next_u64() & 1 == 0 { d } else { -d })
             .collect();
-        let mean = flipped.iter().sum::<f64>() / n;
-        let sd = sample_std_dev(&flipped);
-        let se = sd / n.sqrt();
-        if se > 1e-12 && (mean / se).abs() > t_critical {
-            false_positives += 1;
+        let verdict =
+            evaluate_aa_standing_series(&format!("calibrate-aa-rep-{rep}"), &flipped, &stats_cfg);
+        match verdict {
+            StandingVerdict::Ahead | StandingVerdict::Behind => false_positives += 1,
+            StandingVerdict::Equivalent => equivalent_replicates += 1,
+            StandingVerdict::Inconclusive
+            | StandingVerdict::Unreliable
+            | StandingVerdict::Invalidated => inconclusive_replicates += 1,
         }
     }
 
     let empirical_false_positive_rate = false_positives as f64 / replicates as f64;
+    let has_confirmatory_floor = pair_log_ratios.len() >= confirmatory_block_floor(1, alpha);
+    let observed_ok = !matches!(
+        observed_standing,
+        StandingVerdict::Ahead | StandingVerdict::Behind
+    );
+
     IntraBinaryAaResult {
         blocks: u32::try_from(pair_log_ratios.len()).unwrap_or(u32::MAX),
         alpha,
-        t_critical,
+        rope_delta,
         pair_log_ratios: pair_log_ratios.to_vec(),
+        observed_standing,
         replicates_tested: replicates,
         false_positives,
+        equivalent_replicates,
+        inconclusive_replicates,
         empirical_false_positive_rate,
-        false_positive_rate_within_alpha: empirical_false_positive_rate <= alpha,
+        false_positive_rate_within_alpha: has_confirmatory_floor
+            && observed_ok
+            && empirical_false_positive_rate <= alpha,
+        zero_false_positives_target_met: has_confirmatory_floor
+            && observed_ok
+            && false_positives == 0,
         sigma_exec,
         invalidated_host_blocks,
+    }
+}
+
+/// Evaluates one paired A/A log-ratio series through the production
+/// [`compare_paired_blocks`] `Standing` evaluator.
+fn evaluate_aa_standing_series(
+    campaign: &str,
+    pair_log_ratios: &[f64],
+    stats_cfg: &PairedStatsConfig,
+) -> StandingVerdict {
+    if pair_log_ratios.is_empty() {
+        return StandingVerdict::Inconclusive;
+    }
+    let mut records = Vec::with_capacity(pair_log_ratios.len() * 2);
+    for (idx, &lr) in pair_log_ratios.iter().enumerate() {
+        let block = u32::try_from(idx).unwrap_or(u32::MAX);
+        // Under ThroughputVerifiedPerSec (verified_results = 100):
+        // arm_a throughput = 100 / 0.1 = 1000/s;
+        // arm_b window_ms = 100 * exp(-lr) => throughput = 1000 * exp(lr) => ln(b/a) == lr.
+        let baseline_window_ms = 100.0;
+        let candidate_window_ms = (100.0 * (-lr.clamp(-10.0, 10.0)).exp()).max(1e-6);
+        records.push(aa_trial_record(
+            campaign,
+            block,
+            "aa-arm-a",
+            baseline_window_ms,
+        ));
+        records.push(aa_trial_record(
+            campaign,
+            block,
+            "aa-arm-b",
+            candidate_window_ms,
+        ));
+    }
+    compare_paired_blocks(&records, stats_cfg)
+        .into_iter()
+        .next()
+        .map_or(StandingVerdict::Inconclusive, |comp| comp.verdict)
+}
+
+fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Layer3TrialRecord {
+    let wall_seconds = window_ms / 1000.0;
+    Layer3TrialRecord {
+        schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+        key: PairingKey {
+            campaign: campaign.to_owned(),
+            product_version: "calibrate-aa".to_owned(),
+            commit: "calibrate-aa".to_owned(),
+            run_id: campaign.to_owned(),
+            host_id: "calibrate-aa-host".to_owned(),
+            workload_digest: "calibrate-aa-workload".to_owned(),
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Default,
+            concurrency: 1,
+            block,
+            task: "aa-probe".to_owned(),
+            arm: arm.to_owned(),
+            attempt_id: format!("{campaign}-b{block}-{arm}"),
+        },
+        family: "calibrate-aa".to_owned(),
+        product: "goodfetch-bench".to_owned(),
+        lifecycle: LifecycleKind::Warm,
+        network_profile: crate::types::NetworkLatencyProfile::None,
+        window_ms,
+        wall_ms: window_ms,
+        verified_results: 100,
+        false_success_count: 0,
+        same_work_ok: true,
+        oracle_ok: true,
+        timed_out: false,
+        failed_reason: None,
+        usage: ProcessTreeUsage {
+            cpu: Metric::Measured(CpuUsage {
+                user_seconds: wall_seconds * 0.8,
+                system_seconds: wall_seconds * 0.1,
+            }),
+            peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.032 * wall_seconds),
+            memory_samples: 1,
+            memory_sample: MemorySample::not_applicable(),
+            processes_observed: 1,
+            wall_seconds,
+        },
+        surviving_children: 0,
+        open_loop: None,
+        latency_histogram: None,
+        invalidation: InvalidationState::Valid,
+        archived: false,
+        archived_at_utc: None,
+        redo_generation: 0,
+        redo_seed: None,
+        redo_reason: None,
+        extraction_f1: None,
+        extraction_rouge_lsum: None,
+        collie_actions: None,
     }
 }
 
@@ -547,17 +756,34 @@ pub fn run_calibration_self_checks(
     precheck: &PlatformPreCheckRecord,
     aa: &IntraBinaryAaResult,
     variance: &VarianceDecomposition,
+    derived_params: &DerivedCalibrationParams,
     derived: &CalibrationConfig,
     execution_class: ExecutionClass,
 ) -> CalibrationSelfCheck {
     let mut failures = Vec::new();
 
-    let false_positive_rate_ok = aa.false_positive_rate_within_alpha;
+    let false_positive_rate_ok =
+        aa.false_positive_rate_within_alpha && aa.zero_false_positives_target_met;
     if !false_positive_rate_ok {
-        failures.push(format!(
-            "empirical A/A false-positive rate ({:.4}) exceeded alpha ({:.4})",
-            aa.empirical_false_positive_rate, aa.alpha
-        ));
+        if matches!(
+            aa.observed_standing,
+            StandingVerdict::Ahead | StandingVerdict::Behind
+        ) {
+            failures.push(format!(
+                "observed A/A Standing verdict was {:?} (expected equivalent or inconclusive)",
+                aa.observed_standing
+            ));
+        }
+        if aa.false_positives > 0 {
+            failures.push(format!(
+                "Standing A/A calibration recorded {}/{} false positive(s) (rate {:.4}, alpha {:.4}, target 0/{})",
+                aa.false_positives,
+                aa.replicates_tested,
+                aa.empirical_false_positive_rate,
+                aa.alpha,
+                aa.replicates_tested
+            ));
+        }
     }
 
     let zero_strict_invalidated_host =
@@ -569,22 +795,32 @@ pub fn run_calibration_self_checks(
         ));
     }
 
-    let derived_blocks_ge_floor = derived.blocks >= MIN_CALIBRATED_BLOCKS;
+    let required_floor = derived_params
+        .confirmatory_block_floor
+        .max(MIN_CALIBRATED_BLOCKS);
+    let derived_blocks_ge_floor = derived.blocks >= required_floor;
     if !derived_blocks_ge_floor {
         failures.push(format!(
-            "derived blocks ({}) < floor ({MIN_CALIBRATED_BLOCKS})",
+            "derived blocks ({}) < floor ({required_floor})",
             derived.blocks
         ));
     }
 
+    let sigma_build_valid = match &variance.sigma_build {
+        Metric::Measured(v) | Metric::Partial { value: v, .. } => v.is_finite() && *v >= 0.0,
+        Metric::Missing(_) => execution_class != ExecutionClass::StrictExclusive,
+        Metric::Denied | Metric::Unsupported | Metric::NotApplicable => false,
+    };
     let variance_components_finite = variance.sigma_exec.is_finite()
         && variance.sigma_exec >= 0.0
-        && variance.sigma_build.is_finite()
-        && variance.sigma_build >= 0.0
+        && sigma_build_valid
         && variance.sigma_env.is_finite()
         && variance.sigma_env >= 0.0;
     if !variance_components_finite {
-        failures.push("one or more variance components are non-finite or negative".to_owned());
+        failures.push(
+            "one or more variance components are missing (for strict-exclusive), non-finite, or negative"
+                .to_owned(),
+        );
     }
 
     let disjoint_cores_planned = precheck
@@ -643,6 +879,7 @@ fn synthesize_dry_run_aa_samples(blocks: u32, seed: u64) -> RawAaSamples {
 
 fn measure_live_aa_samples(
     req: &CalibrateAaRequest,
+    distinct_binaries: &[PathBuf],
     backend: &dyn HostBackend,
     session: &ActiveHostSession,
     quiet_cores: &[u32],
@@ -689,12 +926,13 @@ fn measure_live_aa_samples(
         env_means.push(mean);
     }
 
-    // Inter-build variance component: only compares genuinely distinct binaries supplied
-    // via `--compare-binary`; when fewer than 2 distinct binaries are provided, reports
-    // `builds_compared = 1` and `sigma_build = 0.0` rather than re-running the same binary.
+    // Inter-build variance component: compares genuinely distinct binaries supplied
+    // via `--compare-binary`; when fewer than 2 distinct binaries are provided
+    // (permitted only in non-publishable `dev-isolated` runs), `build_means` stays
+    // empty so `decompose_variance` tags `sigma_build` as `Metric::Missing`.
     let mut build_means = Vec::new();
-    if req.compare_binaries.len() >= 2 {
-        for bin in &req.compare_binaries {
+    if distinct_binaries.len() >= 2 {
+        for bin in distinct_binaries {
             let mut samples = Vec::with_capacity(3);
             for _ in 0..3 {
                 samples.push(
@@ -758,6 +996,49 @@ fn run_aa_probe(
         sample_interval: Duration::from_millis(50),
     };
     let run = backend.run_workload(&spec)?;
+    match run.termination {
+        RunTermination::Exited { code: Some(0) } => {}
+        RunTermination::Exited { code: Some(code) } => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!(
+                    "calibrate-aa worker `{}` exited with non-zero status code {code}",
+                    exe.display()
+                ),
+            });
+        }
+        RunTermination::Exited { code: None } => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!(
+                    "calibrate-aa worker `{}` terminated by signal",
+                    exe.display()
+                ),
+            });
+        }
+        RunTermination::TimedOut => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!("calibrate-aa worker `{}` timed out", exe.display()),
+            });
+        }
+        RunTermination::Cancelled => {
+            return Err(MicroError::WorkerFailed {
+                brick: probe_brick.to_owned(),
+                detail: format!("calibrate-aa worker `{}` was cancelled", exe.display()),
+            });
+        }
+    }
+    if run.surviving_children > 0 {
+        return Err(MicroError::WorkerFailed {
+            brick: probe_brick.to_owned(),
+            detail: format!(
+                "calibrate-aa worker `{}` left {} surviving child process(es)",
+                exe.display(),
+                run.surviving_children
+            ),
+        });
+    }
     Ok(run.usage.wall_seconds.max(1e-6))
 }
 
@@ -775,20 +1056,6 @@ fn sample_std_dev(values: &[f64]) -> f64 {
     var.max(0.0).sqrt()
 }
 
-/// Rational approximation for the standard normal inverse CDF `Phi^{-1}(p)`
-/// (Abramowitz & Stegun 26.2.23, max absolute error `< 4.5e-4`).
-fn inverse_standard_normal(p: f64) -> f64 {
-    let q = if p > 0.5 { 1.0 - p } else { p };
-    let t = (-2.0 * q.max(1e-12).ln()).sqrt();
-    let num = 0.010_328_f64.mul_add(t, 0.802_853).mul_add(t, 2.515_517);
-    let den = 0.001_308_f64
-        .mul_add(t, 0.189_269)
-        .mul_add(t, 1.432_788)
-        .mul_add(t, 1.0);
-    let z = t - num / den;
-    if p > 0.5 { z } else { -z }
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "uniform [0, 1) conversion from 53-bit integer mantissa"
@@ -797,4 +1064,197 @@ fn next_standard_normal(rng: &mut ChaCha20Rng) -> f64 {
     let u1 = (((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)).max(1e-12);
     let u2 = ((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn six_percent_regression_under_elevated_variance_is_never_equivalent() {
+        // Elevated simulated host noise (`sigma_exec = 0.08`, where legacy `2 * sigma_total`
+        // would have widened ROPE to ~0.16 and falsely classified a 6% regression as `equivalent`).
+        let derived = derive_calibration_params(
+            0.08,
+            Some(0.02),
+            0.01,
+            0.05,
+            1,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert!((derived.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
+
+        let mut stats_cfg =
+            PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(derived.rope_delta);
+        stats_cfg.alpha = 0.05;
+        stats_cfg.correction = CorrectionMode::HolmBonferroni;
+
+        // True 6% regression (`ln(0.94) ~= -0.06188`) with elevated symmetric per-block noise.
+        let base_shift = 0.94_f64.ln();
+        let noisy_regression: Vec<f64> = [
+            0.075, -0.068, 0.052, -0.049, 0.081, -0.072, 0.044, -0.039, 0.061, -0.058, 0.035,
+            -0.041, 0.064, -0.055, 0.028,
+        ]
+        .iter()
+        .map(|&noise| base_shift + noise)
+        .collect();
+        let verdict_noisy =
+            evaluate_aa_standing_series("high-var-6pct-reg", &noisy_regression, &stats_cfg);
+        assert!(
+            matches!(
+                verdict_noisy,
+                StandingVerdict::Inconclusive | StandingVerdict::Behind
+            ),
+            "6% regression under elevated host variance must resolve to Inconclusive or Behind, got {verdict_noisy:?}"
+        );
+
+        // With moderate noise and enough blocks, the same 6% regression resolves to Behind (never Equivalent).
+        let moderate_regression: Vec<f64> = [
+            0.008, -0.006, 0.005, -0.007, 0.004, -0.005, 0.006, -0.004, 0.007, -0.006, 0.005,
+            -0.003, 0.004, -0.005, 0.003,
+        ]
+        .iter()
+        .map(|&noise| base_shift + noise)
+        .collect();
+        let verdict_moderate =
+            evaluate_aa_standing_series("mod-var-6pct-reg", &moderate_regression, &stats_cfg);
+        assert_eq!(
+            verdict_moderate,
+            StandingVerdict::Behind,
+            "clear 6% regression must resolve to Behind under fixed ±5% D1 ROPE"
+        );
+    }
+
+    #[test]
+    fn evaluate_intra_binary_aa_passes_zero_of_299_on_quiet_pairs() {
+        let quiet_pairs = vec![
+            0.008, -0.007, 0.005, -0.006, 0.009, -0.004, 0.003, -0.008, 0.006, -0.005, 0.004,
+            -0.003, 0.007, -0.006, 0.002,
+        ];
+        let quiet = evaluate_intra_binary_aa(
+            &quiet_pairs,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4178,
+            0,
+        );
+        assert_eq!(quiet.replicates_tested, AA_CALIBRATION_REPLICATES);
+        assert_eq!(quiet.observed_standing, StandingVerdict::Equivalent);
+        assert_eq!(quiet.false_positives, 0);
+        assert!(quiet.false_positive_rate_within_alpha);
+        assert!(quiet.zero_false_positives_target_met);
+    }
+
+    #[test]
+    fn evaluate_intra_binary_aa_catches_systematic_bias_and_excess_noise() {
+        // Systematic 10% A/A bias must fail via production Standing evaluator.
+        let biased_pairs = vec![0.10; 12];
+        let biased = evaluate_intra_binary_aa(
+            &biased_pairs,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4178,
+            0,
+        );
+        assert_eq!(biased.observed_standing, StandingVerdict::Ahead);
+        assert!(!biased.false_positive_rate_within_alpha);
+        assert!(!biased.zero_false_positives_target_met);
+
+        // Extreme host noise well outside fixed ±5% ROPE must produce Standing
+        // false positives across the 299 sign-flip replicates and fail the 0/299 target.
+        let extreme_noise_pairs = vec![
+            0.35, -0.32, 0.28, -0.30, 0.40, -0.25, 0.31, -0.36, 0.29, -0.27, 0.33, -0.34,
+        ];
+        let noisy = evaluate_intra_binary_aa(
+            &extreme_noise_pairs,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4178,
+            0,
+        );
+        assert!(
+            noisy.false_positives > 0,
+            "extreme noise >> ±5% ROPE must produce Standing false positives across 299 replicates"
+        );
+        assert!(!noisy.zero_false_positives_target_met);
+    }
+
+    #[test]
+    fn decompose_variance_tags_sigma_build_missing_without_two_builds() {
+        let intra = vec![0.01, -0.01, 0.015, -0.015, 0.005, -0.005];
+        let envs = vec![0.0, 0.002, -0.002];
+
+        let unmeasured = decompose_variance(&intra, &[], &envs);
+        assert_eq!(unmeasured.builds_compared, 1);
+        assert!(
+            matches!(
+                unmeasured.sigma_build,
+                Metric::Missing(MissingReason::SourceUnavailable { .. })
+            ),
+            "single-binary variance decomposition must mark sigma_build Missing, got {:?}",
+            unmeasured.sigma_build
+        );
+
+        let measured = decompose_variance(&intra, &[0.0, 0.02, -0.02], &envs);
+        assert_eq!(measured.builds_compared, 3);
+        assert!(
+            matches!(measured.sigma_build, Metric::Measured(v) if v > 0.0),
+            "multi-binary variance decomposition must measure sigma_build, got {:?}",
+            measured.sigma_build
+        );
+    }
+
+    #[test]
+    fn evaluate_intra_binary_aa_fails_closed_below_confirmatory_block_floor() {
+        // B = 5 at alpha = 0.05 (floor = 6): even extreme systematic bias clamps to
+        // Inconclusive in Standing, so evaluate_intra_binary_aa must fail closed.
+        let biased_b5 = vec![0.50; 5];
+        let res_b5 =
+            evaluate_intra_binary_aa(&biased_b5, ROPE_DELTA_THROUGHPUT_MEMORY_COST, 0.05, 4178, 0);
+        assert_eq!(res_b5.observed_standing, StandingVerdict::Inconclusive);
+        assert!(!res_b5.false_positive_rate_within_alpha);
+        assert!(!res_b5.zero_false_positives_target_met);
+
+        // B = 6 at alpha = 0.01 (floor = ceil(log2(200)) = 8) must also fail closed.
+        let biased_b6_a01 = vec![0.50; 6];
+        let res_b6 = evaluate_intra_binary_aa(
+            &biased_b6_a01,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.01,
+            4178,
+            0,
+        );
+        assert!(!res_b6.false_positive_rate_within_alpha);
+        assert!(!res_b6.zero_false_positives_target_met);
+    }
+
+    #[test]
+    fn run_calibrate_aa_rejects_blocks_below_confirmatory_floor_for_alpha() {
+        let backend = native_backend();
+        let req_b5 = CalibrateAaRequest {
+            blocks: 5,
+            alpha: 0.05,
+            dry_run: true,
+            ..CalibrateAaRequest::default()
+        };
+        let err_b5 = run_calibrate_aa_with_backend(&req_b5, backend.as_ref())
+            .expect_err("B = 5 at alpha = 0.05 must be rejected below floor 6");
+        assert!(
+            err_b5.to_string().contains(">= 6"),
+            "unexpected error for B=5, alpha=0.05: {err_b5}"
+        );
+
+        let req_b6_a01 = CalibrateAaRequest {
+            blocks: 6,
+            alpha: 0.01,
+            dry_run: true,
+            ..CalibrateAaRequest::default()
+        };
+        let err_b6 = run_calibrate_aa_with_backend(&req_b6_a01, backend.as_ref())
+            .expect_err("B = 6 at alpha = 0.01 must be rejected below floor 8");
+        assert!(
+            err_b6.to_string().contains(">= 8"),
+            "unexpected error for B=6, alpha=0.01: {err_b6}"
+        );
+    }
 }

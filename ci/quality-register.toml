@@ -2307,7 +2307,7 @@ today = { value = 234.45 }
 tolerance = 0
 exception = "X3"
 benchmark = "heap::crawl::in_memory_pages"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "F1.analysis_handoffs.handler"
@@ -2756,7 +2756,7 @@ contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release
 today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
 tolerance = 0
 benchmark = "xtask perf"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_per_url"
@@ -2771,7 +2771,7 @@ contract = { max = 8, text = "≤ 8 (ADR 0134)" }
 today = { value = 5.24, note = "(#2169, with the batch's visits memory holds until they are written; 4.14 without memory)" }
 tolerance = 0
 benchmark = "heap::frontier::enqueue"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_growth_per_url"
@@ -2786,7 +2786,7 @@ contract = { max = 8, text = "≤ 8 (ADR 0142)" }
 today = { value = 0.02, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::grow"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_before_spill"
@@ -2801,7 +2801,7 @@ contract = { max = 95, text = "≤ 95 (ADR 0142)" }
 today = { value = 85.89, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::hold"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "run_state.heap_past_spill"
@@ -2816,7 +2816,7 @@ contract = { max = 110, text = "≤ 110 (ADR 0142: the budget + 10 %)" }
 today = { value = 101.49, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::spill"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.admission_ns_per_url"
@@ -2847,3 +2847,4 @@ contract = { text = "none: a ratchet (ADR 0072)" }
 today = { value = 88.61, note = "%" }
 tolerance = 0.005
 benchmark = "just coverage all"
+checked_by = "`just coverage all`"

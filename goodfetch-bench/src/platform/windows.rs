@@ -52,7 +52,7 @@ mod native {
     };
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::{HostIdentity, HostSystemMetadata};
+    use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
     use crate::platform::windows::parse::{
         SystemTimesTicks, build_affinity_mask, build_windows_command_line,
         compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
@@ -61,9 +61,9 @@ mod native {
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
-        OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
-        TransparentHugePagesState, WorkloadRun,
+        CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, MemorySample, Metric,
+        MissingReason, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination,
+        ThermalState, TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Windows [`HostBackend`] isolating workloads in Win32 Job Objects
@@ -142,6 +142,10 @@ mod native {
             let (cpu_model, os_version, hardware) =
                 parse_windows_host_metadata(combined.as_deref());
 
+            let hostname = std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+
             Ok(HostIdentity::from_parts(
                 HostSystemMetadata {
                     hardware,
@@ -149,11 +153,18 @@ mod native {
                     kernel: os_version,
                     arch: std::env::consts::ARCH.to_owned(),
                     cpu_model,
+                    cpu_stepping: None,
+                    cpu_microcode: None,
                     logical_cpus: std::thread::available_parallelism()
                         .map_or(1, std::num::NonZero::get),
                     physical_memory_bytes,
                     smt_enabled: None,
+                    numa_nodes: None,
+                    cpu_governor: None,
                     turbo_enabled: None,
+                    hostname,
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
                 },
                 caps,
                 probe.thp_state,
@@ -246,7 +257,8 @@ mod native {
     #[derive(Default)]
     struct JobAccumulator {
         cpu: CpuUsage,
-        peak_job_memory_bytes: u64,
+        saw_cpu: bool,
+        peak_job_memory_bytes: Option<u64>,
         peak_private_working_set_bytes: u64,
         ram_gb_seconds: f64,
         memory_samples: u64,
@@ -258,6 +270,7 @@ mod native {
         fn sample(&mut self, job: HANDLE, dt: f64) {
             if let Some(acct) = query_job_accounting(job) {
                 let usage = job_cpu_usage(acct.TotalUserTime, acct.TotalKernelTime);
+                self.saw_cpu = true;
                 self.cpu.user_seconds = self.cpu.user_seconds.max(usage.user_seconds);
                 self.cpu.system_seconds = self.cpu.system_seconds.max(usage.system_seconds);
                 self.max_processes = self
@@ -265,7 +278,10 @@ mod native {
                     .max(acct.TotalProcesses.max(acct.ActiveProcesses));
             }
             if let Some(peak) = query_job_peak_memory(job) {
-                self.peak_job_memory_bytes = self.peak_job_memory_bytes.max(peak);
+                self.peak_job_memory_bytes = Some(
+                    self.peak_job_memory_bytes
+                        .map_or(peak, |prev| prev.max(peak)),
+                );
             }
 
             let pids = query_job_pids(job);
@@ -287,16 +303,51 @@ mod native {
                 .unwrap_or(u32::MAX)
                 .max(self.max_processes)
                 .max(1);
+            let cpu = if self.saw_cpu {
+                Metric::Measured(self.cpu)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+            let private_working_set_bytes = if self.memory_samples > 0 {
+                Metric::Measured(self.peak_private_working_set_bytes)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+            let max_rss_bytes = self.peak_job_memory_bytes.map_or(
+                Metric::Missing(MissingReason::NoSamplesCollected),
+                Metric::Measured,
+            );
+            let peak_opt = match (
+                self.peak_job_memory_bytes,
+                (self.memory_samples > 0).then_some(self.peak_private_working_set_bytes),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let peak_memory_bytes = peak_opt.map_or(
+                Metric::Missing(MissingReason::NoSamplesCollected),
+                Metric::Measured,
+            );
+            let ram_gb_seconds = if self.memory_samples > 0 {
+                Metric::Measured(self.ram_gb_seconds)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
             ProcessTreeUsage {
-                cpu: self.cpu,
-                peak_memory_bytes: self
-                    .peak_job_memory_bytes
-                    .max(self.peak_private_working_set_bytes),
-                ram_gb_seconds: self.ram_gb_seconds,
+                cpu,
+                peak_memory_bytes,
+                ram_gb_seconds,
                 memory_samples: self.memory_samples,
-                memory_breakdown: MemoryBreakdown {
-                    private_working_set_bytes: Some(self.peak_private_working_set_bytes),
-                    ..MemoryBreakdown::default()
+                memory_sample: MemorySample {
+                    sum_pss_bytes: Metric::Unsupported,
+                    sum_uss_bytes: Metric::Unsupported,
+                    rss_anon_bytes: Metric::Unsupported,
+                    cgroup_working_set_bytes: Metric::Unsupported,
+                    cgroup_peak_bytes: Metric::Unsupported,
+                    phys_footprint_bytes: Metric::Unsupported,
+                    private_working_set_bytes,
+                    max_rss_bytes,
                 },
                 processes_observed: observed,
                 wall_seconds,

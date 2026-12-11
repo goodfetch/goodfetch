@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::identity::HostIdentity;
-use crate::types::{ExecutionClass, HostError, MemoryBreakdown};
+use crate::types::{ExecutionClass, HostError, MemorySample, Metric};
 
 /// Version identifier stamped on every trial artifact produced across Layers 1–3.
 pub const TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.trial.v1";
@@ -160,10 +160,11 @@ pub enum ValgrindStatus {
 pub struct CountedMetrics {
     /// Quiet-host sleep performed before this trial (must be `0` for counted runs).
     pub quiet_wait_seconds: u64,
-    /// Non-zero `CountedWork` counters emitted by the workload (sorted by row name).
-    pub counted_work: BTreeMap<String, u64>,
-    /// Deterministic file/WAL sync and open counts (`CountingVfs`).
-    pub counting_vfs: CountingVfsMetrics,
+    /// Non-zero `CountedWork` counters emitted by the workload (sorted by row name),
+    /// tagged so uninstrumented bricks remain distinct from measured zero-count maps.
+    pub counted_work: Metric<BTreeMap<String, u64>>,
+    /// Deterministic file/WAL sync and open counts (`CountingVfs`), tagged when not applicable.
+    pub counting_vfs: Metric<CountingVfsMetrics>,
     /// Callgrind instruction count readings when Valgrind ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callgrind: Option<CallgrindMetrics>,
@@ -228,23 +229,23 @@ pub struct WallMetrics {
     /// Elapsed wall-clock duration in nanoseconds.
     pub wall_ns: u64,
     /// Whole-process-tree user-space CPU time in nanoseconds.
-    pub cpu_user_ns: u64,
+    pub cpu_user_ns: Metric<u64>,
     /// Whole-process-tree kernel/system CPU time in nanoseconds.
-    pub cpu_sys_ns: u64,
+    pub cpu_sys_ns: Metric<u64>,
     /// Total whole-process-tree CPU time (`cpu_user_ns + cpu_sys_ns`).
-    pub cpu_total_ns: u64,
-    /// Derived off-CPU waiting time in nanoseconds (`wall_ns.saturating_sub(cpu_total_ns)`).
-    pub off_cpu_ns: u64,
-    /// Fraction of wall-clock time spent on-CPU (`cpu_total_ns / wall_ns`, clamped to `0.0..=1.0`).
-    pub on_cpu_share: f64,
+    pub cpu_total_ns: Metric<u64>,
+    /// Derived off-CPU waiting time in nanoseconds.
+    pub off_cpu_ns: Metric<u64>,
+    /// Fraction of wall-clock time spent on-CPU (`cpu_total_ns / wall_ns`).
+    pub on_cpu_share: Metric<f64>,
     /// Peak resident/physical memory across the process tree in bytes (`memory.peak`).
-    pub memory_peak_bytes: u64,
+    pub memory_peak_bytes: Metric<u64>,
     /// Time-integrated memory consumption in decimal gigabyte-seconds (`RAM·GB·s`).
-    pub ram_gb_seconds: f64,
+    pub ram_gb_seconds: Metric<f64>,
     /// Periodic memory samples collected during execution.
     pub memory_samples: u64,
-    /// OS-native resident/private memory breakdown (`PSS`/`USS`/`RssAnon`, `ri_phys_footprint`, or Win32 private working set).
-    pub memory_breakdown: MemoryBreakdown,
+    /// Separated OS-native resident/private memory sample fields by exact kernel semantic.
+    pub memory_sample: MemorySample,
     /// Maximum number of concurrent/observed processes in the tree.
     pub processes_observed: u32,
     /// Stable Tokio `RuntimeMetrics` captured inside the worker runtime.
@@ -390,10 +391,10 @@ pub struct WorkerOutput {
     pub units_completed: u64,
     /// Label for one workload unit.
     pub unit_label: String,
-    /// Non-zero `CountedWork` counters observed.
-    pub counted_work: BTreeMap<String, u64>,
-    /// Deterministic file/WAL sync and open counts observed.
-    pub counting_vfs: CountingVfsMetrics,
+    /// Non-zero `CountedWork` counters observed, or unmeasured status when uninstrumented.
+    pub counted_work: Metric<BTreeMap<String, u64>>,
+    /// Deterministic file/WAL sync and open counts observed, or `NotApplicable` when unused.
+    pub counting_vfs: Metric<CountingVfsMetrics>,
     /// Stable Tokio `RuntimeMetrics` delta, when the brick executed on a Tokio runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokio_runtime: Option<TokioRuntimeMetrics>,

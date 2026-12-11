@@ -38,6 +38,7 @@ pub mod types;
 pub mod valgrind;
 pub mod validate;
 pub mod views;
+pub mod worker_freshness;
 pub mod workloads;
 
 pub use ablation::{
@@ -59,7 +60,10 @@ pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
 };
-pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+pub use identity::{
+    BuildMetadata, HostIdentity, HostIdentityBuildParams, HostIdentityHard, HostIdentitySoft,
+    HostSystemMetadata,
+};
 pub use lock::{HostLockGuard, HostLockManager};
 pub use open_loop::{
     ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
@@ -81,8 +85,12 @@ pub use schema::{
 };
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile,
-    NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
-    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
-    TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    HostError, HostFailureStatus, HostProbe, MemorySample, Metric, MissingReason,
+    NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
+    OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination,
+    ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+};
+pub use worker_freshness::{
+    COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,
+    WORKER_FRESHNESS_SCHEMA_VERSION, WorkerFreshnessStatus, WorkerRebuildPolicy, WorkerStaleReason,
 };

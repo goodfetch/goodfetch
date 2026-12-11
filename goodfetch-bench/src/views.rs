@@ -19,6 +19,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
+use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 
 /// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
 ///
@@ -157,7 +158,7 @@ pub struct PerVerifiedView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_gb_seconds_per_verified: Option<f64>,
     /// Peak resident memory observed across the process tree (`memory.peak`).
-    pub peak_memory_bytes: u64,
+    pub peak_memory_bytes: Metric<u64>,
 }
 
 /// View 3 (ADR 0025): Dedicated host economics (`$/1,000 verified`).
@@ -182,11 +183,14 @@ pub struct ComputeDensityView {
     pub usd_per_1k_verified: CostValue,
 }
 
-/// Complete ADR 0025 3+1 view bundle for one `(campaign, family, compile, guarantee, concurrency, arm)` cell.
+/// Complete ADR 0025 3+1 view bundle for one `(campaign, host_hard_hash, family,
+/// compile, guarantee, concurrency, network_profile, arm)` cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CellThreePlusOneViews {
     /// Campaign identifier.
     pub campaign: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint (`key.host_id`).
+    pub host_hard_hash: String,
     /// ADR 0025 family / scenario name.
     pub family: String,
     /// Product identifier.
@@ -197,6 +201,8 @@ pub struct CellThreePlusOneViews {
     pub guarantee_axis: GuaranteeAxis,
     /// Active worker concurrency.
     pub concurrency: u32,
+    /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    pub network_profile: NetworkLatencyProfile,
     /// Arm identifier.
     pub arm: String,
     /// Total active blocks observed in this cell.
@@ -302,10 +308,21 @@ pub fn merge_histograms(
     Ok(Some(QuantileSummary::from_histogram(&merged)))
 }
 
-type CellGroupKey = (String, String, CompileAxis, GuaranteeAxis, u32, String);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CellGroupKey<'a> {
+    campaign: &'a str,
+    host_hard_hash: &'a str,
+    family: &'a str,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    concurrency: u32,
+    network_profile: NetworkLatencyProfile,
+    arm: &'a str,
+}
 
-/// Builds deterministic ADR 0025 3+1 views for every active `(campaign, family,
-/// compile_axis, guarantee_axis, concurrency, arm)` cell in `records`.
+/// Builds deterministic ADR 0025 3+1 views for every active `(campaign,
+/// host_hard_hash, family, compile_axis, guarantee_axis, concurrency,
+/// network_profile, arm)` cell in `records`.
 ///
 /// Row-permutation invariant: sorting occurs before aggregation. Archived
 /// `--redo` originals are excluded from active totals while remaining in the
@@ -321,38 +338,29 @@ pub fn build_views(
     let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
-    let mut groups: BTreeMap<CellGroupKey, Vec<&Layer3TrialRecord>> = BTreeMap::new();
+    let mut groups: BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for rec in active {
-        let key = (
-            rec.key.campaign.clone(),
-            rec.family.clone(),
-            rec.key.compile_axis,
-            rec.key.guarantee_axis,
-            rec.key.concurrency,
-            rec.key.arm.clone(),
-        );
+        let key = CellGroupKey {
+            campaign: rec.key.campaign.as_str(),
+            host_hard_hash: rec.key.host_id.as_str(),
+            family: rec.family.as_str(),
+            compile_axis: rec.key.compile_axis,
+            guarantee_axis: rec.key.guarantee_axis,
+            concurrency: rec.key.concurrency,
+            network_profile: rec.network_profile,
+            arm: rec.key.arm.as_str(),
+        };
         groups.entry(key).or_default().push(rec);
     }
 
     let mut views = Vec::with_capacity(groups.len());
-    for ((campaign, family, compile_axis, guarantee_axis, concurrency, arm), cell_records) in groups
-    {
-        views.push(aggregate_cell_view(
-            campaign,
-            family,
-            compile_axis,
-            guarantee_axis,
-            concurrency,
-            arm,
-            &cell_records,
-            rate_card,
-        )?);
+    for (key, cell_records) in groups {
+        views.push(aggregate_cell_view(key, &cell_records, rate_card)?);
     }
     Ok(views)
 }
 
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "cell aggregation computes all four ADR 0025 views in one pass over canonically grouped blocks"
 )]
@@ -361,18 +369,13 @@ pub fn build_views(
     reason = "verified result counts and block counts fit well within f64 exact integer precision"
 )]
 fn aggregate_cell_view(
-    campaign: String,
-    family: String,
-    compile_axis: CompileAxis,
-    guarantee_axis: GuaranteeAxis,
-    concurrency: u32,
-    arm: String,
+    key: CellGroupKey<'_>,
     cell_records: &[&Layer3TrialRecord],
     rate_card: &ComputeRateCard,
 ) -> Result<CellThreePlusOneViews, MicroError> {
     let product = cell_records
         .first()
-        .map_or_else(|| arm.clone(), |r| r.product.clone());
+        .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
 
     let mut by_block: BTreeMap<u32, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for &rec in cell_records {
@@ -386,8 +389,11 @@ fn aggregate_cell_view(
     let mut total_verified = 0_u64;
     let mut total_false_success = 0_u64;
     let mut total_cpu_seconds = 0.0_f64;
+    let mut saw_cpu = false;
     let mut total_ram_gb_seconds = 0.0_f64;
-    let mut peak_memory_bytes = 0_u64;
+    let mut saw_ram = false;
+    let mut peak_memory_bytes: Option<u64> = None;
+    let mut first_absent_peak: Option<Metric<u64>> = None;
     let mut block_rates: Vec<(f64, f64)> = Vec::new();
     let mut snapshots: Vec<&HdrHistogramSnapshot> = Vec::new();
     let mut f1_values: Vec<(f64, f64)> = Vec::new();
@@ -408,9 +414,24 @@ fn aggregate_cell_view(
             }
             block_verified = block_verified.saturating_add(rec.verified_results);
             total_false_success = total_false_success.saturating_add(rec.false_success_count);
-            total_cpu_seconds += rec.usage.cpu.total_seconds().max(0.0);
-            total_ram_gb_seconds += rec.usage.ram_gb_seconds.max(0.0);
-            peak_memory_bytes = peak_memory_bytes.max(rec.usage.peak_memory_bytes);
+            if let Some(cpu) = rec.usage.cpu.copied_value() {
+                total_cpu_seconds += cpu.total_seconds().max(0.0);
+                saw_cpu = true;
+            }
+            if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
+                total_ram_gb_seconds += ram.max(0.0);
+                saw_ram = true;
+            }
+            match &rec.usage.peak_memory_bytes {
+                Metric::Measured(v) | Metric::Partial { value: v, .. } => {
+                    peak_memory_bytes = Some(peak_memory_bytes.map_or(*v, |p| p.max(*v)));
+                }
+                absent => {
+                    if first_absent_peak.is_none() {
+                        first_absent_peak = Some(absent.clone());
+                    }
+                }
+            }
             if let Some(snap) = &rec.latency_histogram {
                 snapshots.push(snap);
             }
@@ -447,18 +468,22 @@ fn aggregate_cell_view(
     let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
         if total_verified > 0 {
             let v = total_verified as f64;
-            let cpu_v = total_cpu_seconds / v;
-            let ram_v = total_ram_gb_seconds / v;
+            let cpu_v = saw_cpu.then_some(total_cpu_seconds / v);
+            let ram_v = saw_ram.then_some(total_ram_gb_seconds / v);
             (
                 Some((true_window_seconds * 1000.0) / v),
-                Some(cpu_v),
-                Some(ram_v),
-                Some(cpu_v * 1000.0),
-                Some(ram_v * 1000.0),
+                cpu_v,
+                ram_v,
+                cpu_v.map(|c| c * 1000.0),
+                ram_v.map(|r| r * 1000.0),
             )
         } else {
             (None, None, None, None, None)
         };
+    let peak_memory_metric = peak_memory_bytes.map_or_else(
+        || first_absent_peak.unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
+        Metric::Measured,
+    );
 
     let dedicated_usd_per_1k = match (rate_card.dedicated_host_usd_per_hour, total_verified) {
         (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 => {
@@ -492,13 +517,15 @@ fn aggregate_cell_view(
     };
 
     Ok(CellThreePlusOneViews {
-        campaign,
-        family,
+        campaign: key.campaign.to_owned(),
+        host_hard_hash: key.host_hard_hash.to_owned(),
+        family: key.family.to_owned(),
         product,
-        compile_axis,
-        guarantee_axis,
-        concurrency,
-        arm,
+        compile_axis: key.compile_axis,
+        guarantee_axis: key.guarantee_axis,
+        concurrency: key.concurrency,
+        network_profile: key.network_profile,
+        arm: key.arm.to_owned(),
         blocks_total,
         blocks_completed,
         completion_rate,
@@ -516,7 +543,7 @@ fn aggregate_cell_view(
             wall_ms_per_verified,
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
-            peak_memory_bytes,
+            peak_memory_bytes: peak_memory_metric,
         },
         view3_dedicated_host: DedicatedHostView {
             dedicated_host_seconds: true_window_seconds,

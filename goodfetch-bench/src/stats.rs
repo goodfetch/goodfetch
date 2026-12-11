@@ -1,35 +1,167 @@
 //! Paired-block statistical inference for Layer 3 Standings (spec #4144,
-//! ticket #4173).
+//! ticket #4173, amended by spec #4659 / ticket #4444).
 //!
-//! Computes intra-block log-ratios with hierarchical block bootstrap (and exact
-//! Wilcoxon signed-rank / paired Hodges-Lehmann on single-task cells), enforces
-//! the `B >= 5` block floor (`B < 5` stays unranked `inconclusive`), applies
-//! Holm-Bonferroni FWER across one declared primary metric per family (BH only
-//! in explicit exploratory mode), applies ROPE `±Δ` and TOST (90% CI) for
-//! `equivalent`, enters failed/timed-out/`same_work`-violating blocks as worst
-//! rank beside completion rate `k_ok / B` (zero trial retries; blocking `ahead`
-//! below 100% against a 100% rival; `> 20%` failures = `unreliable`), and
-//! propagates all host/network/oracle invalidations.
+//! Size: one concern — the paired-block statistical inference engine (exact
+//! sign-flip permutation, Hodges-Lehmann point estimates and test-inversion
+//! intervals, confirmatory block-count floors, manifest-joined cell pairing,
+//! ordinal-only Lachin worst-rank, Wilson completion-rate intervals, and
+//! single-family Holm-Bonferroni correction) kept cohesive in one module.
+//!
+//! Computes intra-block log-ratios with exact paired-block sign-flip
+//! permutation (`2^n` exhaustive enumeration for `n <= 20`, Phipson-Smyth
+//! `(1 + b) / (1 + R)` Monte Carlo for `n > 20`), Hodges-Lehmann point
+//! estimates, exact sign-flip test-inversion intervals (`90%` TOST, `95%`
+//! superiority), confirmatory paired-block floors `ceil(log2(2m / alpha))`
+//! (allowing `dev-isolated` runs with `n >= 5` tagged exploratory and
+//! non-publishable, clamped to `Inconclusive` below the confirmatory floor),
+//! explicit manifest-joined pairing on
+//! `(experiment, host_hard_hash, lifecycle, workload_digest, compile_axis,
+//! guarantee_axis, concurrency, block, task_id)`, ordinal-only Lachin
+//! worst-rank failure handling alongside completed-pair effect ratios and
+//! Wilson 95% completion-rate intervals, and single-family Holm-Bonferroni
+//! correction across a campaign's full pre-registered claims manifest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use crate::calibration::load_builtin_calibration;
-use crate::competitor::{CompileAxis, GuaranteeAxis};
-use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
+use crate::calibration::{
+    confirmatory_block_floor as calibration_confirmatory_block_floor, load_builtin_calibration,
+};
+use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
+use crate::types::ExecutionClass;
 use crate::views::{ComputeRateCard, geometric_mean};
 
-/// Minimum number of paired blocks `B` required before any Standing may rank.
-pub const MIN_PAIRED_BLOCKS: usize = 5;
+/// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
+pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
+
+/// Default confirmatory paired block count (`ceil(log2(2 * 100 / 0.05)) = 12`).
+pub const DEFAULT_CONFIRMATORY_BLOCKS: usize = 12;
+
+/// Exhaustive `2^n` sign-flip enumeration threshold (`n <= 20`).
+pub const EXACT_SIGN_FLIP_MAX_BLOCKS: usize = 20;
+
+/// Minimum Phipson-Smyth Monte Carlo sign-flip resamples for `n > 20`.
+pub const MIN_MONTE_CARLO_RESAMPLES: usize = 9_999;
 
 /// Maximum candidate block failure fraction (`20%`) before marking `Unreliable`.
 pub const MAX_FAILURE_RATE_RELIABLE: f64 = 0.20;
 
-/// Default number of deterministic hierarchical block bootstrap resamples.
-pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 2_000;
+/// Two-sided 95% standard normal quantile (`z_{0.975}`) for Wilson score intervals.
+const WILSON_Z95: f64 = 1.959_963_984_540_054;
+
+/// Computes the confirmatory paired-block floor `ceil(log2(2m / alpha))`.
+///
+/// Yields `6` for `m = 1, alpha = 0.05` (`2 / 2^6 = 0.03125 < 0.05`) and `12`
+/// for `m <= 100, alpha = 0.05`.
+#[must_use]
+pub fn confirmatory_block_floor(hypotheses: usize, alpha: f64) -> usize {
+    calibration_confirmatory_block_floor(hypotheses, alpha)
+}
+
+/// Computes the minimum Phipson-Smyth Monte Carlo sign-flip resample count
+/// `R >= max(9_999, ceil(m / alpha) - 1)` such that `1 / (1 + R) < alpha / m`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "hypothesis counts and resample counts stay well within f64 exact integer range"
+)]
+pub fn monte_carlo_resamples_for(hypotheses: usize, alpha: f64) -> usize {
+    let m = hypotheses.max(1) as f64;
+    let a = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+        alpha
+    } else {
+        0.05
+    };
+    let min_for_fwer = (m / a).ceil() as usize;
+    MIN_MONTE_CARLO_RESAMPLES.max(min_for_fwer)
+}
+
+/// Wilson 95% score confidence interval for an unconditional completion rate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WilsonInterval {
+    /// Lower bound in `[0.0, 1.0]`.
+    pub low: f64,
+    /// Upper bound in `[0.0, 1.0]`.
+    pub high: f64,
+}
+
+/// Computes the exact Wilson 95% score confidence interval for `successes / total`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "block counts fit exactly in f64"
+)]
+pub fn wilson_ci95(successes: usize, total: usize) -> Option<WilsonInterval> {
+    if total == 0 {
+        return None;
+    }
+    let k = successes.min(total) as f64;
+    let n = total as f64;
+    let p = k / n;
+    let z2 = WILSON_Z95 * WILSON_Z95;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (WILSON_Z95 * ((p * (1.0 - p)) / n + z2 / (4.0 * n * n)).sqrt()) / denom;
+    Some(WilsonInterval {
+        low: (center - half).clamp(0.0, 1.0),
+        high: (center + half).clamp(0.0, 1.0),
+    })
+}
+
+/// One pre-registered comparative claim in a campaign's single Holm-Bonferroni family.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PreRegisteredClaim {
+    /// Candidate arm identifier (`foxhound`, `collie`, etc.).
+    pub candidate_arm: String,
+    /// Rival arm identifier (`spider`, `crawlee-js`, `foxhound@previous`, etc.).
+    pub rival_arm: String,
+    /// ADR 0025 family / scenario name.
+    pub family: String,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Active worker concurrency.
+    pub concurrency: u32,
+    /// Single declared primary metric for this claim.
+    pub primary_metric: PrimaryMetric,
+}
+
+/// Pre-registered claims manifest defining one unified Holm-Bonferroni family
+/// per published campaign (`#4444`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimsManifest {
+    /// Pre-registered comparative claims evaluated in a single FWER pass.
+    pub claims: Vec<PreRegisteredClaim>,
+    /// Optional explicit planned-block join keys that all paired trials must match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_blocks: Vec<PlannedBlockJoinKey>,
+}
+
+/// Fail-closed pairing and manifest validation errors (`#4444`).
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PairingError {
+    /// Arms or blocks failed to match on the explicit planned-block join key.
+    #[error("mismatched planned-block join key: {detail}")]
+    MismatchedJoinKey {
+        /// Specific key mismatch diagnostic.
+        detail: String,
+    },
+    /// Pre-registered claims manifest was empty or invalid.
+    #[error("invalid claims manifest: {detail}")]
+    InvalidManifest {
+        /// Specific manifest validation diagnostic.
+        detail: String,
+    },
+}
 
 /// Declared primary metric per ADR 0025 family for confirmatory Holm-Bonferroni FWER.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -96,7 +228,8 @@ pub enum StandingVerdict {
     Invalidated,
 }
 
-/// Configuration for [`compare_paired_blocks`].
+/// Configuration for [`compare_paired_blocks`], [`compare_campaign_arms`], and
+/// [`compare_campaign_claims`].
 #[derive(Clone, Debug)]
 pub struct PairedStatsConfig {
     /// Candidate arm name (for example `"foxhound"` or `"collie"`).
@@ -109,15 +242,18 @@ pub struct PairedStatsConfig {
     pub alpha: f64,
     /// Multiple-testing correction mode (default: `HolmBonferroni`).
     pub correction: CorrectionMode,
-    /// Number of deterministic hierarchical block bootstrap resamples.
-    pub bootstrap_resamples: usize,
+    /// Execution class (`StrictExclusive` confirmatory vs `DevIsolated` exploratory).
+    pub execution_class: ExecutionClass,
+    /// Optional pre-registered hypothesis count `m` for confirmatory block floor
+    /// and Monte Carlo resample sizing.
+    pub expected_hypotheses: Option<usize>,
     /// Versioned compute rate card for cost-based primary metrics.
     pub rate_card: ComputeRateCard,
 }
 
 impl PairedStatsConfig {
-    /// Default confirmatory configuration targeting `candidate_arm`, seeded
-    /// from [`load_builtin_calibration`] (`goodfetch-bench/calibration.toml`).
+    /// Default confirmatory (`strict-exclusive`) configuration targeting `candidate_arm`,
+    /// seeded from [`load_builtin_calibration`] (`goodfetch-bench/calibration.toml`).
     #[must_use]
     pub fn confirmatory(candidate_arm: impl Into<String>) -> Self {
         let cal = load_builtin_calibration();
@@ -127,9 +263,31 @@ impl PairedStatsConfig {
             rope_delta: cal.rope_delta,
             alpha: cal.alpha,
             correction: CorrectionMode::HolmBonferroni,
-            bootstrap_resamples: cal.bootstrap_resamples,
+            execution_class: ExecutionClass::StrictExclusive,
+            expected_hypotheses: None,
             rate_card: ComputeRateCard::default_public(),
         }
+    }
+
+    /// Exploratory (`dev-isolated`, non-publishable) configuration allowing `n >= 5`
+    /// while clamping any comparison below the confirmatory floor to `Inconclusive`.
+    #[must_use]
+    pub fn exploratory_dev_isolated(candidate_arm: impl Into<String>) -> Self {
+        Self::confirmatory(candidate_arm).with_execution_class(ExecutionClass::DevIsolated)
+    }
+
+    /// Sets the execution class (`StrictExclusive` vs `DevIsolated`).
+    #[must_use]
+    pub const fn with_execution_class(mut self, execution_class: ExecutionClass) -> Self {
+        self.execution_class = execution_class;
+        self
+    }
+
+    /// Sets an explicit pre-registered hypothesis count `m` for FWER and floor sizing.
+    #[must_use]
+    pub const fn with_expected_hypotheses(mut self, hypotheses: usize) -> Self {
+        self.expected_hypotheses = Some(hypotheses);
+        self
     }
 
     /// Overrides the Region of Practical Equivalence half-width `Δ` on the log-ratio scale.
@@ -158,7 +316,7 @@ impl PairedStatsConfig {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "paired cell evaluation keeps block pairing, fail-closed checks, and bootstrap estimation cohesive"
+        reason = "paired cell evaluation keeps manifest-joined pairing, fail-closed checks, and exact sign-flip inference cohesive"
     )]
     #[expect(
         clippy::cast_precision_loss,
@@ -166,15 +324,13 @@ impl PairedStatsConfig {
     )]
     fn evaluate_pair(
         &self,
-        campaign: &str,
-        family: &str,
-        compile_axis: CompileAxis,
-        guarantee_axis: GuaranteeAxis,
-        concurrency: u32,
+        scope: &CellScopeKey,
+        candidate_arm: &str,
         rival_arm: &str,
         metric: PrimaryMetric,
         cand_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
         rival_blocks: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
+        family_hypotheses: usize,
     ) -> StandingComparison {
         let paired_block_ids: Vec<u32> = cand_blocks
             .keys()
@@ -182,6 +338,9 @@ impl PairedStatsConfig {
             .copied()
             .collect();
         let blocks_total = paired_block_ids.len();
+        let floor = confirmatory_block_floor(family_hypotheses, self.alpha);
+        let is_exploratory = self.execution_class == ExecutionClass::DevIsolated
+            || self.correction == CorrectionMode::BenjaminiHochbergExploratory;
 
         let mut invalidation = InvalidationState::Valid;
         let mut cand_ok = 0usize;
@@ -192,8 +351,14 @@ impl PairedStatsConfig {
             Vec::with_capacity(blocks_total);
 
         for block_id in &paired_block_ids {
-            let c_metric = summarize_block_arm(&cand_blocks[block_id], metric, &self.rate_card);
-            let r_metric = summarize_block_arm(&rival_blocks[block_id], metric, &self.rate_card);
+            let c_recs = &cand_blocks[block_id];
+            let r_recs = &rival_blocks[block_id];
+            if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
+                invalidation =
+                    invalidation.combine(&InvalidationState::InvalidatedOracle { reason: detail });
+            }
+            let c_metric = summarize_block_arm(c_recs, metric, &self.rate_card);
+            let r_metric = summarize_block_arm(r_recs, metric, &self.rate_card);
             invalidation = invalidation
                 .combine(&c_metric.invalidation)
                 .combine(&r_metric.invalidation);
@@ -226,20 +391,32 @@ impl PairedStatsConfig {
         let rival_absolute = mean_opt(&rival_abs_vals);
 
         let mut base = StandingComparison {
-            campaign: campaign.to_owned(),
-            family: family.to_owned(),
-            compile_axis,
-            guarantee_axis,
-            concurrency,
-            candidate_arm: self.candidate_arm.clone(),
+            campaign: scope.experiment.clone(),
+            family: scope.family.clone(),
+            host_hard_hash: scope.host_hard_hash.clone(),
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest.clone(),
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            concurrency: scope.concurrency,
+            candidate_arm: candidate_arm.to_owned(),
             rival_arm: rival_arm.to_owned(),
             primary_metric: metric,
             blocks_total,
+            confirmatory_block_floor: floor,
+            exploratory: is_exploratory,
+            publishable: !is_exploratory
+                && self.execution_class == ExecutionClass::StrictExclusive
+                && invalidation.is_valid()
+                && blocks_total >= floor,
             candidate_blocks_ok: cand_ok,
             rival_blocks_ok: rival_ok,
             candidate_completion_rate: cand_rate,
             rival_completion_rate: rival_rate,
+            candidate_completion_ci95: wilson_ci95(cand_ok, blocks_total),
+            rival_completion_ci95: wilson_ci95(rival_ok, blocks_total),
             effect_ratio_geomean: None,
+            effect_ratio_hodges_lehmann: None,
             candidate_absolute,
             rival_absolute,
             ci95_log_low: None,
@@ -258,6 +435,7 @@ impl PairedStatsConfig {
 
         if !invalidation.is_valid() {
             base.verdict = StandingVerdict::Invalidated;
+            base.publishable = false;
             base.reason = format!(
                 "propagated {}: {}",
                 invalidation.label(),
@@ -266,10 +444,11 @@ impl PairedStatsConfig {
             return base;
         }
 
-        if blocks_total < MIN_PAIRED_BLOCKS {
+        if blocks_total < MIN_EXPLORATORY_BLOCKS {
             base.verdict = StandingVerdict::Inconclusive;
+            base.publishable = false;
             base.reason = format!(
-                "insufficient_blocks: observed B={blocks_total} < {MIN_PAIRED_BLOCKS} minimum paired blocks"
+                "insufficient_blocks: observed B={blocks_total} < {MIN_EXPLORATORY_BLOCKS} minimum paired blocks"
             );
             return base;
         }
@@ -285,45 +464,47 @@ impl PairedStatsConfig {
             return base;
         }
 
-        let log_ratios = compute_worst_rank_log_ratios(&block_pairs, metric);
-        let ratios: Vec<f64> = log_ratios.iter().map(|d| d.exp()).collect();
-        base.effect_ratio_geomean = geometric_mean(&ratios);
-
-        let single_task_cell = block_pairs
+        // Completed-pair log-ratios ONLY — never inject synthetic failure penalties
+        // into exponentiated effect ratios or Hodges-Lehmann location estimates.
+        let completed_log_ratios: Vec<f64> = block_pairs
             .iter()
-            .all(|(c, r)| c.task_values.len() <= 1 && r.task_values.len() <= 1);
-        if single_task_cell {
-            base.hodges_lehmann_log_ratio = paired_hodges_lehmann(&log_ratios);
+            .filter_map(|(c, r)| match (c.block_value, r.block_value) {
+                (Some(cv), Some(rv)) => Some(favorable_log_ratio(cv, rv, metric)),
+                _ => None,
+            })
+            .collect();
+        let completed_ratios: Vec<f64> = completed_log_ratios.iter().map(|d| d.exp()).collect();
+        base.effect_ratio_geomean = geometric_mean(&completed_ratios);
+        base.hodges_lehmann_log_ratio = paired_hodges_lehmann(&completed_log_ratios);
+        base.effect_ratio_hodges_lehmann = base.hodges_lehmann_log_ratio.map(f64::exp);
+
+        let seed = derive_cell_seed(scope, candidate_arm, rival_arm);
+        let any_failed = block_pairs.iter().any(|(c, r)| c.failed || r.failed);
+
+        // Exact sign-flip test-inversion intervals on completed pairs (95% superiority & 90% TOST).
+        if !completed_log_ratios.is_empty() {
+            let intervals =
+                sign_flip_intervals(&completed_log_ratios, family_hypotheses, self.alpha, seed);
+            base.ci95_log_low = intervals.ci95.map(|(lo, _)| lo);
+            base.ci95_log_high = intervals.ci95.map(|(_, hi)| hi);
+            base.tost90_log_low = intervals.tost90.map(|(lo, _)| lo);
+            base.tost90_log_high = intervals.tost90.map(|(_, hi)| hi);
         }
 
-        let seed = derive_cell_seed(
-            campaign,
-            family,
-            compile_axis,
-            guarantee_axis,
-            concurrency,
-            &self.candidate_arm,
-            rival_arm,
-        );
-        let boot = hierarchical_block_bootstrap(
-            &block_pairs,
-            &log_ratios,
-            metric,
-            self.bootstrap_resamples.max(200),
-            seed,
-        );
-        base.ci95_log_low = Some(boot.ci95_low);
-        base.ci95_log_high = Some(boot.ci95_high);
-        base.tost90_log_low = Some(boot.tost90_low);
-        base.tost90_log_high = Some(boot.tost90_high);
+        if any_failed {
+            // Lachin (1999) worst-rank strictly for ordinal ranking — never alters
+            // completed-pair effect ratios or intervals.
+            let ordinal_scores = lachin_worst_rank_signed_scores(&block_pairs, metric);
+            let worst_rank_p =
+                exact_sign_flip_p(&ordinal_scores, family_hypotheses, self.alpha, seed);
+            base.wilcoxon_p_value = worst_rank_p;
+            base.raw_p_value = worst_rank_p;
+        } else {
+            base.wilcoxon_p_value = exact_wilcoxon_signed_rank_p(&completed_log_ratios);
+            base.raw_p_value =
+                exact_sign_flip_p(&completed_log_ratios, family_hypotheses, self.alpha, seed);
+        }
 
-        // Exact Wilcoxon signed-rank is retained as a secondary diagnostic on
-        // single-task cells; primary p-values come from the hierarchical block
-        // bootstrap so both multi-task cells and B = 5 cells can rank cleanly.
-        base.wilcoxon_p_value = single_task_cell
-            .then(|| exact_wilcoxon_signed_rank_p(&log_ratios))
-            .flatten();
-        base.raw_p_value = Some(boot.two_sided_p);
         base
     }
 }
@@ -331,10 +512,16 @@ impl PairedStatsConfig {
 /// Paired-block Standing comparison between `candidate_arm` and `rival_arm`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandingComparison {
-    /// Campaign identifier.
+    /// Campaign / experiment identifier.
     pub campaign: String,
     /// ADR 0025 family / scenario name.
     pub family: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint for this paired cell.
+    pub host_hard_hash: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`) for this paired cell.
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest for this paired cell.
+    pub workload_digest: String,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
@@ -349,45 +536,62 @@ pub struct StandingComparison {
     pub primary_metric: PrimaryMetric,
     /// Effective paired block count `B` (multi-task blocks count as 1 block each).
     pub blocks_total: usize,
+    /// Required confirmatory paired-block floor `ceil(log2(2m / alpha))` for this campaign.
+    pub confirmatory_block_floor: usize,
+    /// Whether this comparison ran in exploratory mode (`dev-isolated` or BH).
+    pub exploratory: bool,
+    /// Whether this Standing is eligible for publication (`false` for `dev-isolated`,
+    /// exploratory runs, invalidated runs, or `B < confirmatory_block_floor`).
+    pub publishable: bool,
     /// Candidate completed blocks `k_ok`.
     pub candidate_blocks_ok: usize,
     /// Rival completed blocks `k_ok`.
     pub rival_blocks_ok: usize,
-    /// Candidate completion rate `k_ok / B`.
+    /// Candidate unconditional completion rate `k_ok / B`.
     pub candidate_completion_rate: f64,
-    /// Rival completion rate `k_ok / B`.
+    /// Rival unconditional completion rate `k_ok / B`.
     pub rival_completion_rate: f64,
-    /// Geometric mean of favorable paired ratios (`> 1.0` favors candidate).
+    /// Wilson 95% score confidence interval for candidate unconditional completion rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_completion_ci95: Option<WilsonInterval>,
+    /// Wilson 95% score confidence interval for rival unconditional completion rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_completion_ci95: Option<WilsonInterval>,
+    /// Geometric mean of completed-pair favorable ratios (`> 1.0` favors candidate;
+    /// never distorted by synthetic worst-rank failure penalties).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_ratio_geomean: Option<f64>,
+    /// Exponentiated Hodges-Lehmann completed-pair effect ratio (`exp(hodges_lehmann_log_ratio)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_ratio_hodges_lehmann: Option<f64>,
     /// Candidate absolute metric value beside the dimensionless ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_absolute: Option<f64>,
     /// Rival absolute metric value beside the dimensionless ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_absolute: Option<f64>,
-    /// 95% hierarchical block bootstrap CI lower bound on favorable log-ratio.
+    /// 95% exact sign-flip test-inversion CI lower bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci95_log_low: Option<f64>,
-    /// 95% hierarchical block bootstrap CI upper bound on favorable log-ratio.
+    /// 95% exact sign-flip test-inversion CI upper bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci95_log_high: Option<f64>,
-    /// 90% TOST CI lower bound on favorable log-ratio.
+    /// 90% exact sign-flip TOST CI lower bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tost90_log_low: Option<f64>,
-    /// 90% TOST CI upper bound on favorable log-ratio.
+    /// 90% exact sign-flip TOST CI upper bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tost90_log_high: Option<f64>,
-    /// Paired Hodges-Lehmann location estimator on favorable log-ratios (single-task cells).
+    /// Paired Hodges-Lehmann median of Walsh averages on completed favorable log-ratios.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hodges_lehmann_log_ratio: Option<f64>,
-    /// Exact two-sided Wilcoxon signed-rank p-value over block log-ratios.
+    /// Exact two-sided Wilcoxon signed-rank (or ordinal Lachin worst-rank) p-value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wilcoxon_p_value: Option<f64>,
-    /// Raw two-sided p-value before FWER/FDR correction.
+    /// Raw strictly-positive two-sided sign-flip p-value before FWER/FDR correction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_p_value: Option<f64>,
-    /// FWER (Holm-Bonferroni) or exploratory FDR (BH) adjusted p-value.
+    /// FWER (single-family Holm-Bonferroni) or exploratory FDR (BH) adjusted p-value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusted_p_value: Option<f64>,
     /// Configured ROPE half-width `Δ` on the log-ratio scale.
@@ -400,18 +604,28 @@ pub struct StandingComparison {
     pub invalidation: InvalidationState,
 }
 
-type CellScopeKey = (String, String, CompileAxis, GuaranteeAxis, u32);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CellScopeKey {
+    experiment: String,
+    family: String,
+    host_hard_hash: String,
+    lifecycle: LifecycleKind,
+    workload_digest: String,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    concurrency: u32,
+}
 
 #[derive(Clone, Debug)]
 struct BlockArmMetric {
     failed: bool,
     invalidation: InvalidationState,
-    task_values: Vec<f64>,
     block_value: Option<f64>,
 }
 
 /// Computes paired-block Standings for `config.candidate_arm` against every rival
-/// arm sharing `(campaign, family, compile_axis, guarantee_axis, concurrency)`.
+/// arm sharing `(experiment, family, host_hard_hash, lifecycle, workload_digest,
+/// compile_axis, guarantee_axis, concurrency)`.
 ///
 /// Strictly row-permutation invariant: inputs are canonically sorted before pairing.
 #[must_use]
@@ -419,25 +633,48 @@ pub fn compare_paired_blocks(
     records: &[Layer3TrialRecord],
     config: &PairedStatsConfig,
 ) -> Vec<StandingComparison> {
+    compare_campaign_arms(records, &[config.candidate_arm.as_str()], config)
+}
+
+type ArmBlocks<'a> = BTreeMap<&'a str, BTreeMap<u32, Vec<&'a Layer3TrialRecord>>>;
+
+/// Computes paired-block Standings across ALL `candidate_arms` in a campaign and
+/// applies Holm-Bonferroni (or exploratory BH) correction in ONE unified pass.
+///
+/// Replaces fragmented per-arm calls so FWER scales by the true campaign-wide
+/// hypothesis count `m` rather than smaller per-arm subsets.
+#[must_use]
+pub fn compare_campaign_arms(
+    records: &[Layer3TrialRecord],
+    candidate_arms: &[&str],
+    config: &PairedStatsConfig,
+) -> Vec<StandingComparison> {
     let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let mut cells: BTreeMap<CellScopeKey, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for rec in active {
-        let scope = (
-            rec.key.campaign.clone(),
-            rec.family.clone(),
-            rec.key.compile_axis,
-            rec.key.guarantee_axis,
-            rec.key.concurrency,
-        );
+        let scope = CellScopeKey {
+            experiment: rec.key.campaign.clone(),
+            family: rec.family.clone(),
+            host_hard_hash: rec.key.host_id.clone(),
+            lifecycle: rec.lifecycle,
+            workload_digest: rec.key.workload_digest.clone(),
+            compile_axis: rec.key.compile_axis,
+            guarantee_axis: rec.key.guarantee_axis,
+            concurrency: rec.key.concurrency,
+        };
         cells.entry(scope).or_default().push(rec);
     }
 
-    let mut results = Vec::new();
-    for ((campaign, family, compile_axis, guarantee_axis, concurrency), cell_recs) in cells {
-        let metric = config.primary_metric_for(&family);
-        let mut arms: BTreeMap<&str, BTreeMap<u32, Vec<&Layer3TrialRecord>>> = BTreeMap::new();
+    // First pass: discover all planned (scope, candidate_arm, rival_arm) pairs
+    // so family size `m` is known upfront for confirmatory floors and MC sizing.
+    let mut cell_arms: Vec<(CellScopeKey, ArmBlocks<'_>)> = Vec::with_capacity(cells.len());
+    let mut planned_pairs: Vec<(usize, String, String)> = Vec::new();
+    let mut seen_pairs: BTreeSet<(usize, String, String)> = BTreeSet::new();
+
+    for (scope, cell_recs) in cells {
+        let mut arms: ArmBlocks<'_> = BTreeMap::new();
         for &rec in &cell_recs {
             arms.entry(rec.key.arm.as_str())
                 .or_default()
@@ -445,30 +682,274 @@ pub fn compare_paired_blocks(
                 .or_default()
                 .push(rec);
         }
-        let Some(cand_blocks) = arms.get(config.candidate_arm.as_str()) else {
-            continue;
-        };
-        for (&rival_arm, rival_blocks) in &arms {
-            if rival_arm == config.candidate_arm {
+        let cell_idx = cell_arms.len();
+        for &cand in candidate_arms {
+            if !arms.contains_key(cand) {
                 continue;
             }
-            let comp = config.evaluate_pair(
-                &campaign,
-                &family,
-                compile_axis,
-                guarantee_axis,
-                concurrency,
-                rival_arm,
-                metric,
-                cand_blocks,
-                rival_blocks,
-            );
-            results.push(comp);
+            for &rival in arms.keys() {
+                if rival == cand {
+                    continue;
+                }
+                if rival
+                    .strip_suffix("@previous")
+                    .is_some_and(|base| base != cand)
+                {
+                    continue;
+                }
+                let pair_key = (cell_idx, cand.to_owned(), rival.to_owned());
+                if seen_pairs.insert(pair_key.clone()) {
+                    planned_pairs.push(pair_key);
+                }
+            }
+        }
+        cell_arms.push((scope, arms));
+    }
+
+    let family_hypotheses = config
+        .expected_hypotheses
+        .unwrap_or(0)
+        .max(planned_pairs.len())
+        .max(1);
+
+    let mut results = Vec::with_capacity(planned_pairs.len());
+    for (cell_idx, cand_arm, rival_arm) in planned_pairs {
+        let (scope, arms) = &cell_arms[cell_idx];
+        let metric = config.primary_metric_for(&scope.family);
+        let cand_blocks = &arms[cand_arm.as_str()];
+        let rival_blocks = &arms[rival_arm.as_str()];
+        let comp = config.evaluate_pair(
+            scope,
+            &cand_arm,
+            &rival_arm,
+            metric,
+            cand_blocks,
+            rival_blocks,
+            family_hypotheses,
+        );
+        results.push(comp);
+    }
+
+    apply_multiple_testing_correction(&mut results, config, family_hypotheses);
+    results
+}
+
+/// Evaluates a campaign's full pre-registered [`ClaimsManifest`] in ONE unified
+/// Holm-Bonferroni pass and fails closed on any mismatched join key across
+/// `(experiment, host_hard_hash, lifecycle, workload_digest, compile_axis,
+/// guarantee_axis, concurrency, block, task_id)`.
+///
+/// # Errors
+///
+/// Returns [`PairingError::InvalidManifest`] if the manifest contains no claims,
+/// or [`PairingError::MismatchedJoinKey`] if records for a pre-registered claim
+/// fail to join cleanly on the full planned-block join key.
+pub fn compare_campaign_claims(
+    records: &[Layer3TrialRecord],
+    manifest: &ClaimsManifest,
+    config: &PairedStatsConfig,
+) -> Result<Vec<StandingComparison>, PairingError> {
+    if manifest.claims.is_empty() {
+        return Err(PairingError::InvalidManifest {
+            detail: "pre-registered claims manifest must contain at least one claim".to_owned(),
+        });
+    }
+
+    let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
+    active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+
+    let allowed_planned: Option<BTreeSet<&PlannedBlockJoinKey>> =
+        (!manifest.planned_blocks.is_empty()).then(|| manifest.planned_blocks.iter().collect());
+
+    let family_hypotheses = config
+        .expected_hypotheses
+        .unwrap_or(0)
+        .max(manifest.claims.len());
+
+    let mut results = Vec::with_capacity(manifest.claims.len());
+    for claim in &manifest.claims {
+        let (scope, cand_blocks, rival_blocks) =
+            collect_claim_paired_blocks(&active, claim, allowed_planned.as_ref())?;
+        let comp = config.evaluate_pair(
+            &scope,
+            &claim.candidate_arm,
+            &claim.rival_arm,
+            claim.primary_metric,
+            &cand_blocks,
+            &rival_blocks,
+            family_hypotheses,
+        );
+        results.push(comp);
+    }
+
+    apply_multiple_testing_correction(&mut results, config, family_hypotheses);
+    Ok(results)
+}
+
+type ClaimBlockPair<'a> = (
+    CellScopeKey,
+    BTreeMap<u32, Vec<&'a Layer3TrialRecord>>,
+    BTreeMap<u32, Vec<&'a Layer3TrialRecord>>,
+);
+
+fn index_arm_records_by_join_key<'a>(
+    records: &[&'a Layer3TrialRecord],
+    role: &str,
+    arm: &str,
+    allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
+) -> Result<BTreeMap<PlannedBlockJoinKey, &'a Layer3TrialRecord>, PairingError> {
+    let mut by_key: BTreeMap<PlannedBlockJoinKey, &'a Layer3TrialRecord> = BTreeMap::new();
+    for &rec in records {
+        let key = rec.planned_block_join_key();
+        if let Some(allowed) = allowed_planned
+            && !allowed.contains(&key)
+        {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!(
+                    "{role} `{arm}` record with key {key:?} is not in planned_blocks manifest"
+                ),
+            });
+        }
+        if by_key.insert(key.clone(), rec).is_some() {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!("duplicate {role} `{arm}` record for join key {key:?}"),
+            });
+        }
+    }
+    Ok(by_key)
+}
+
+fn collect_claim_paired_blocks<'a>(
+    active: &[&'a Layer3TrialRecord],
+    claim: &PreRegisteredClaim,
+    allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
+) -> Result<ClaimBlockPair<'a>, PairingError> {
+    let mut cand_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    let mut rival_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    for &rec in active {
+        if rec.family == claim.family
+            && rec.key.compile_axis == claim.compile_axis
+            && rec.key.guarantee_axis == claim.guarantee_axis
+            && rec.key.concurrency == claim.concurrency
+        {
+            if rec.key.arm == claim.candidate_arm {
+                cand_recs.push(rec);
+            } else if rec.key.arm == claim.rival_arm {
+                rival_recs.push(rec);
+            }
         }
     }
 
-    apply_multiple_testing_correction(&mut results, config);
-    results
+    if cand_recs.is_empty() || rival_recs.is_empty() {
+        return Err(PairingError::MismatchedJoinKey {
+            detail: format!(
+                "claim `{}` vs `{}` in family `{}` missing records (candidate={}, rival={})",
+                claim.candidate_arm,
+                claim.rival_arm,
+                claim.family,
+                cand_recs.len(),
+                rival_recs.len()
+            ),
+        });
+    }
+
+    let cand_by_key = index_arm_records_by_join_key(
+        &cand_recs,
+        "candidate",
+        &claim.candidate_arm,
+        allowed_planned,
+    )?;
+    let rival_by_key =
+        index_arm_records_by_join_key(&rival_recs, "rival", &claim.rival_arm, allowed_planned)?;
+
+    if cand_by_key.len() != rival_by_key.len() || !cand_by_key.keys().eq(rival_by_key.keys()) {
+        return Err(PairingError::MismatchedJoinKey {
+            detail: format!(
+                "candidate `{}` and rival `{}` in family `{}` have mismatched planned-block join keys (host/lifecycle/workload_digest/block/task_id must match identically)",
+                claim.candidate_arm, claim.rival_arm, claim.family
+            ),
+        });
+    }
+
+    let first_key = cand_by_key
+        .keys()
+        .next()
+        .expect("invariant: cand_by_key is non-empty");
+    let scope = CellScopeKey {
+        experiment: first_key.experiment.clone(),
+        family: claim.family.clone(),
+        host_hard_hash: first_key.host_hard_hash.clone(),
+        lifecycle: first_key.lifecycle,
+        workload_digest: first_key.workload_digest.clone(),
+        compile_axis: first_key.compile_axis,
+        guarantee_axis: first_key.guarantee_axis,
+        concurrency: first_key.concurrency,
+    };
+    for key in cand_by_key.keys() {
+        if key.experiment != scope.experiment
+            || key.host_hard_hash != scope.host_hard_hash
+            || key.lifecycle != scope.lifecycle
+            || key.workload_digest != scope.workload_digest
+        {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!(
+                    "claim `{}` vs `{}` spans mixed scopes ({scope:?} vs {key:?})",
+                    claim.candidate_arm, claim.rival_arm
+                ),
+            });
+        }
+    }
+
+    let mut cand_blocks: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
+    let mut rival_blocks: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
+    for (key, &c_rec) in &cand_by_key {
+        let r_rec = rival_by_key[key];
+        cand_blocks.entry(key.block).or_default().push(c_rec);
+        rival_blocks.entry(key.block).or_default().push(r_rec);
+    }
+
+    Ok((scope, cand_blocks, rival_blocks))
+}
+
+fn verify_block_task_pairing(
+    block_id: u32,
+    cand_recs: &[&Layer3TrialRecord],
+    rival_recs: &[&Layer3TrialRecord],
+) -> Result<(), String> {
+    let mut cand_keys: BTreeSet<PlannedBlockJoinKey> = BTreeSet::new();
+    for &rec in cand_recs {
+        let key = rec.planned_block_join_key();
+        if !cand_keys.insert(key.clone()) {
+            return Err(format!(
+                "duplicate candidate task_id `{}` in block {block_id}",
+                key.task_id
+            ));
+        }
+    }
+    let mut rival_keys: BTreeSet<PlannedBlockJoinKey> = BTreeSet::new();
+    for &rec in rival_recs {
+        let key = rec.planned_block_join_key();
+        if !rival_keys.insert(key.clone()) {
+            return Err(format!(
+                "duplicate rival task_id `{}` in block {block_id}",
+                key.task_id
+            ));
+        }
+    }
+    if cand_keys != rival_keys {
+        return Err(format!(
+            "mismatched planned-block join keys in block {block_id}: candidate tasks {:?} vs rival tasks {:?}",
+            cand_keys
+                .iter()
+                .map(|k| k.task_id.as_str())
+                .collect::<Vec<_>>(),
+            rival_keys
+                .iter()
+                .map(|k| k.task_id.as_str())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    Ok(())
 }
 
 fn summarize_block_arm(
@@ -481,9 +962,10 @@ fn summarize_block_arm(
     let mut block_window_ms = 0.0_f64;
     let mut total_verified = 0_u64;
     let mut total_cpu = 0.0_f64;
+    let mut saw_cpu = false;
     let mut total_ram = 0.0_f64;
-    let mut peak_mem = 0_u64;
-    let mut task_values = Vec::with_capacity(records.len());
+    let mut saw_ram = false;
+    let mut peak_mem: Option<u64> = None;
 
     for &rec in records {
         invalidation = invalidation.combine(&rec.invalidation);
@@ -494,11 +976,16 @@ fn summarize_block_arm(
             block_window_ms = rec.window_ms;
         }
         total_verified = total_verified.saturating_add(rec.verified_results);
-        total_cpu += rec.usage.cpu.total_seconds().max(0.0);
-        total_ram += rec.usage.ram_gb_seconds.max(0.0);
-        peak_mem = peak_mem.max(rec.usage.peak_memory_bytes);
-        if let Some(tv) = single_record_metric(rec, metric, rate_card) {
-            task_values.push(tv);
+        if let Some(cpu) = rec.usage.cpu.copied_value() {
+            total_cpu += cpu.total_seconds().max(0.0);
+            saw_cpu = true;
+        }
+        if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
+            total_ram += ram.max(0.0);
+            saw_ram = true;
+        }
+        if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
+            peak_mem = Some(peak_mem.map_or(peak, |p| p.max(peak)));
         }
     }
 
@@ -509,8 +996,8 @@ fn summarize_block_arm(
             metric,
             block_window_ms,
             total_verified,
-            total_cpu,
-            total_ram,
+            saw_cpu.then_some(total_cpu),
+            saw_ram.then_some(total_ram),
             peak_mem,
             rate_card,
         )
@@ -519,28 +1006,8 @@ fn summarize_block_arm(
     BlockArmMetric {
         failed: failed || block_value.is_none(),
         invalidation,
-        task_values,
         block_value,
     }
-}
-
-fn single_record_metric(
-    rec: &Layer3TrialRecord,
-    metric: PrimaryMetric,
-    rate_card: &ComputeRateCard,
-) -> Option<f64> {
-    if rec.is_failed_or_disqualified() {
-        return None;
-    }
-    aggregate_block_metric(
-        metric,
-        rec.window_ms,
-        rec.verified_results,
-        rec.usage.cpu.total_seconds().max(0.0),
-        rec.usage.ram_gb_seconds.max(0.0),
-        rec.usage.peak_memory_bytes,
-        rate_card,
-    )
 }
 
 #[expect(
@@ -551,9 +1018,9 @@ fn aggregate_block_metric(
     metric: PrimaryMetric,
     window_ms: f64,
     verified: u64,
-    cpu_seconds: f64,
-    ram_gb_seconds: f64,
-    peak_memory_bytes: u64,
+    cpu_seconds: Option<f64>,
+    ram_gb_seconds: Option<f64>,
+    peak_memory_bytes: Option<u64>,
     rate_card: &ComputeRateCard,
 ) -> Option<f64> {
     let window_secs = window_ms / 1000.0;
@@ -583,47 +1050,81 @@ fn aggregate_block_metric(
         PrimaryMetric::ComputeDensityUsdPer1k => {
             let cpu_r = rate_card.usd_per_cpu_second?;
             let ram_r = rate_card.usd_per_ram_gb_second?;
+            let cpu = cpu_seconds?;
+            let ram = ram_gb_seconds?;
             if verified > 0 {
-                let cost =
-                    ((cpu_seconds * cpu_r + ram_gb_seconds * ram_r) / verified as f64) * 1000.0;
+                let cost = ((cpu * cpu_r + ram * ram_r) / verified as f64) * 1000.0;
                 (cost > 0.0).then_some(cost)
             } else {
                 None
             }
         }
         PrimaryMetric::PeakMemoryBytes => {
-            (peak_memory_bytes > 0).then_some(peak_memory_bytes as f64)
+            let peak = peak_memory_bytes?;
+            (peak > 0).then_some(peak as f64)
         }
     };
     val.filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Computes favorable intra-block log-ratios where positive values ALWAYS favor
-/// the candidate arm, placing failed/disqualified blocks at worst rank.
-fn compute_worst_rank_log_ratios(
+/// Computes ordinal-only Lachin (1999) worst-rank signed scores across all
+/// paired blocks. Completed pairs receive midranks `1..=k` by `|log_ratio|`;
+/// single-arm failures tie strictly above all completed pairs with sign `-` for
+/// candidate failure and `+` for rival failure; both-failed pairs score `0.0`.
+///
+/// Because only ordinal ranks are produced, no arbitrary numerical penalty ever
+/// enters exponentiated effect ratios.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "block counts fit cleanly in f64"
+)]
+fn lachin_worst_rank_signed_scores(
     block_pairs: &[(BlockArmMetric, BlockArmMetric)],
     metric: PrimaryMetric,
 ) -> Vec<f64> {
-    let mut observed_mag = 0.0_f64;
-    for (c, r) in block_pairs {
-        if let (Some(cv), Some(rv)) = (c.block_value, r.block_value) {
-            let lr = favorable_log_ratio(cv, rv, metric).abs();
-            if lr > observed_mag {
-                observed_mag = lr;
+    let mut completed_nonzero: Vec<(usize, f64)> = Vec::new();
+    let mut single_failures: Vec<(usize, f64)> = Vec::new();
+    let mut scores = vec![0.0_f64; block_pairs.len()];
+
+    for (idx, (c, r)) in block_pairs.iter().enumerate() {
+        match (c.block_value, r.block_value) {
+            (Some(cv), Some(rv)) => {
+                let lr = favorable_log_ratio(cv, rv, metric);
+                if lr.is_finite() && lr.abs() > 1e-12 {
+                    completed_nonzero.push((idx, lr));
+                }
             }
+            (None, Some(_)) => single_failures.push((idx, -1.0)),
+            (Some(_), None) => single_failures.push((idx, 1.0)),
+            (None, None) => {}
         }
     }
-    let worst_penalty = (observed_mag + 1.0).max(2.0);
 
-    block_pairs
-        .iter()
-        .map(|(c, r)| match (c.block_value, r.block_value) {
-            (Some(cv), Some(rv)) => favorable_log_ratio(cv, rv, metric),
-            (None, Some(_)) => -worst_penalty,
-            (Some(_), None) => worst_penalty,
-            (None, None) => 0.0,
-        })
-        .collect()
+    completed_nonzero.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+    let k = completed_nonzero.len();
+    let mut i = 0;
+    while i < k {
+        let mut j = i + 1;
+        while j < k && (completed_nonzero[j].1.abs() - completed_nonzero[i].1.abs()).abs() <= 1e-12
+        {
+            j += 1;
+        }
+        let avg_rank = (i + 1 + j) as f64 / 2.0;
+        for &(orig_idx, lr) in &completed_nonzero[i..j] {
+            scores[orig_idx] = avg_rank.copysign(lr);
+        }
+        i = j;
+    }
+
+    if !single_failures.is_empty() {
+        let f = single_failures.len();
+        let worst_rank = k as f64 + f64::midpoint(f as f64, 1.0);
+        for (orig_idx, sign) in single_failures {
+            scores[orig_idx] = worst_rank * sign;
+        }
+    }
+
+    scores
 }
 
 fn favorable_log_ratio(candidate: f64, rival: f64, metric: PrimaryMetric) -> f64 {
@@ -634,86 +1135,284 @@ fn favorable_log_ratio(candidate: f64, rival: f64, metric: PrimaryMetric) -> f64
     }
 }
 
-struct BootstrapIntervals {
-    ci95_low: f64,
-    ci95_high: f64,
-    tost90_low: f64,
-    tost90_high: f64,
-    two_sided_p: f64,
+/// Exact paired-block sign-flip two-sided p-value:
+/// - Exhaustive `2^n` enumeration via meet-in-the-middle for `n <= 20` (`p >= 2 / 2^n`),
+/// - Phipson-Smyth plus-one Monte Carlo `(1 + b) / (1 + R)` with
+///   `R >= max(9_999, ceil(m / alpha))` for `n > 20` (`p >= 1 / (1 + R)`).
+///
+/// Strictly positive for every non-empty slice — can never collapse to `0.0`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "exact permutation counts (<= 2^20) and Monte Carlo counts fit cleanly in f64"
+)]
+pub fn exact_sign_flip_p(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64) -> Option<f64> {
+    let finite: Vec<f64> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
+    let n = finite.len();
+    if n == 0 {
+        return None;
+    }
+    let t_obs = finite.iter().copied().sum::<f64>().abs();
+    let abs_scale = finite.iter().map(|d| d.abs()).sum::<f64>();
+    let eps = 64.0 * f64::EPSILON * abs_scale.max(1.0);
+    if t_obs <= eps {
+        return Some(1.0);
+    }
+    let threshold = (t_obs - eps).max(0.0);
+
+    if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+        let mid = n / 2;
+        let left = all_signed_sums(&finite[..mid]);
+        let right = all_signed_sums(&finite[mid..]);
+        let mut count_ge = 0u64;
+        let mut j = right.len();
+        for &a in &left {
+            while j > 0 && a + right[j - 1] >= threshold {
+                j -= 1;
+            }
+            count_ge += (right.len() - j) as u64;
+        }
+        let total = 1u64 << n;
+        let extreme = (count_ge.saturating_mul(2)).clamp(2, total);
+        return Some(extreme as f64 / total as f64);
+    }
+
+    let resamples = monte_carlo_resamples_for(hypotheses, alpha);
+    let mut rng = rng_from_u64(seed);
+    let mut extreme = 0usize;
+    for _ in 0..resamples {
+        let mut sum = 0.0_f64;
+        let mut idx = 0;
+        while idx < n {
+            let mut bits = rng.next_u64();
+            let chunk = (n - idx).min(64);
+            for _ in 0..chunk {
+                let d = finite[idx];
+                if (bits & 1) != 0 {
+                    sum += d;
+                } else {
+                    sum -= d;
+                }
+                bits >>= 1;
+                idx += 1;
+            }
+        }
+        if sum.abs() >= threshold {
+            extreme += 1;
+        }
+    }
+    Some((1 + extreme) as f64 / (1 + resamples) as f64)
+}
+
+struct SignFlipIntervals {
+    ci95: Option<(f64, f64)>,
+    tost90: Option<(f64, f64)>,
+}
+
+/// Computes exact paired-block sign-flip test-inversion confidence intervals
+/// (`95%` superiority at `tail_alpha = 0.025` and `90%` TOST at `tail_alpha = 0.05`).
+#[must_use]
+pub fn sign_flip_inversion_ci(
+    diffs: &[f64],
+    tail_alpha: f64,
+    hypotheses: usize,
+    alpha: f64,
+    seed: u64,
+) -> Option<(f64, f64)> {
+    let finite: Vec<f64> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
+    if finite.is_empty() || !tail_alpha.is_finite() || tail_alpha <= 0.0 || tail_alpha >= 0.5 {
+        return None;
+    }
+    if finite.len() <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+        return exact_sign_flip_ci_exhaustive(&finite, tail_alpha);
+    }
+    let means = mc_sign_flip_subset_means(&finite, hypotheses, alpha, seed);
+    select_mc_inversion_ci(&means, tail_alpha)
+}
+
+fn sign_flip_intervals(
+    diffs: &[f64],
+    hypotheses: usize,
+    alpha: f64,
+    seed: u64,
+) -> SignFlipIntervals {
+    let finite: Vec<f64> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
+    if finite.is_empty() {
+        return SignFlipIntervals {
+            ci95: None,
+            tost90: None,
+        };
+    }
+    if finite.len() <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+        return SignFlipIntervals {
+            ci95: exact_sign_flip_ci_exhaustive(&finite, 0.025),
+            tost90: exact_sign_flip_ci_exhaustive(&finite, 0.05),
+        };
+    }
+    let means = mc_sign_flip_subset_means(&finite, hypotheses, alpha, seed);
+    SignFlipIntervals {
+        ci95: select_mc_inversion_ci(&means, 0.025),
+        tost90: select_mc_inversion_ci(&means, 0.05),
+    }
 }
 
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "bootstrap resample counts and percentile indices stay small and non-negative"
+    reason = "exact permutation counts (<= 2^20) fit cleanly in f64 and u64"
 )]
-fn hierarchical_block_bootstrap(
-    block_pairs: &[(BlockArmMetric, BlockArmMetric)],
-    block_log_ratios: &[f64],
-    metric: PrimaryMetric,
-    resamples: usize,
-    seed: u64,
-) -> BootstrapIntervals {
-    let n = block_pairs.len();
+fn exact_sign_flip_ci_exhaustive(diffs: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
+    let n = diffs.len();
+    let total = 1u64 << n;
+    let reject_max = (tail_alpha * total as f64 + 1e-12).floor() as u64;
+    if reject_max < 1 {
+        // 1 / 2^n > tail_alpha: no location shift can be rejected at this level.
+        return None;
+    }
+    let target = reject_max + 1;
+    let low = exact_sign_flip_lower_bound(diffs, target);
+    let neg: Vec<f64> = diffs.iter().map(|&d| -d).collect();
+    let high = -exact_sign_flip_lower_bound(&neg, target);
+    Some((low.min(high), low.max(high)))
+}
+
+fn exact_sign_flip_lower_bound(diffs: &[f64], target: u64) -> f64 {
+    let min_d = diffs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_d = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if (max_d - min_d).abs() <= 1e-15 {
+        return min_d;
+    }
+    let mid_idx = diffs.len() / 2;
+    let mut left_buf = Vec::with_capacity(1usize << mid_idx);
+    let mut right_buf = Vec::with_capacity(1usize << (diffs.len() - mid_idx));
+    let span = max_d - min_d;
+    let mut lo = min_d - span * 1e-12 - 1e-12;
+    let mut hi = max_d;
+    for _ in 0..56 {
+        let mid = f64::midpoint(lo, hi);
+        if count_shifted_subset_sums_le(diffs, mid, &mut left_buf, &mut right_buf) >= target {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi.clamp(min_d, max_d)
+}
+
+fn count_shifted_subset_sums_le(
+    diffs: &[f64],
+    theta: f64,
+    left: &mut Vec<f64>,
+    right: &mut Vec<f64>,
+) -> u64 {
+    let mid = diffs.len() / 2;
+    fill_subset_sums_shifted(&diffs[..mid], theta, left);
+    fill_subset_sums_shifted(&diffs[mid..], theta, right);
+    let scale = diffs.iter().map(|d| (d - theta).abs()).sum::<f64>();
+    let eps = 64.0 * f64::EPSILON * scale.max(1.0);
+    let mut count = 0u64;
+    let mut j = right.len();
+    for &a in left.iter() {
+        while j > 0 && a + right[j - 1] > eps {
+            j -= 1;
+        }
+        count += j as u64;
+    }
+    count
+}
+
+fn all_signed_sums(slice: &[f64]) -> Vec<f64> {
+    let mut sums = Vec::with_capacity(1usize << slice.len());
+    sums.push(0.0);
+    for &d in slice {
+        let len = sums.len();
+        for i in 0..len {
+            let v = sums[i];
+            sums[i] = v - d;
+            sums.push(v + d);
+        }
+    }
+    sums.sort_unstable_by(f64::total_cmp);
+    sums
+}
+
+fn fill_subset_sums_shifted(slice: &[f64], theta: f64, sums: &mut Vec<f64>) {
+    sums.clear();
+    sums.push(0.0);
+    for &d in slice {
+        let shifted = d - theta;
+        let len = sums.len();
+        for i in 0..len {
+            sums.push(sums[i] + shifted);
+        }
+    }
+    sums.sort_unstable_by(f64::total_cmp);
+}
+
+fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
+    let mut sums = Vec::with_capacity(1usize << slice.len());
+    fill_subset_sums_shifted(slice, theta, &mut sums);
+    sums
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "subset sizes stay small and convert cleanly to f64"
+)]
+fn mc_sign_flip_subset_means(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64) -> Vec<f64> {
+    let n = diffs.len();
+    let resamples = monte_carlo_resamples_for(hypotheses, alpha);
+    let mut rng = rng_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
+    let mut means = Vec::with_capacity(resamples);
+    while means.len() < resamples {
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        let mut idx = 0;
+        while idx < n {
+            let mut bits = rng.next_u64();
+            let chunk = (n - idx).min(64);
+            for _ in 0..chunk {
+                if (bits & 1) != 0 {
+                    sum += diffs[idx];
+                    count += 1;
+                }
+                bits >>= 1;
+                idx += 1;
+            }
+        }
+        if count > 0 {
+            means.push(sum / count as f64);
+        }
+    }
+    means.sort_by(f64::total_cmp);
+    means
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Monte Carlo order-statistic indices are small positive integers"
+)]
+fn select_mc_inversion_ci(sorted_means: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
+    let r = sorted_means.len();
+    if r == 0 {
+        return None;
+    }
+    let k = (tail_alpha * (1 + r) as f64 + 1e-12).floor() as usize;
+    if k == 0 || k > r / 2 {
+        return None;
+    }
+    let low = sorted_means[k - 1];
+    let high = sorted_means[r - k];
+    Some((low.min(high), low.max(high)))
+}
+
+fn rng_from_u64(seed: u64) -> ChaCha20Rng {
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    let mut rng = ChaCha20Rng::from_seed(seed_bytes);
-
-    let mut means = Vec::with_capacity(resamples);
-    let mut le_zero = 0usize;
-    let mut ge_zero = 0usize;
-
-    for _ in 0..resamples {
-        let mut sum = 0.0_f64;
-        for _ in 0..n {
-            let b_idx = usize::try_from(rng.next_u64()).unwrap_or(0) % n;
-            let (c, r) = &block_pairs[b_idx];
-            // Hierarchical step: when a block contains multiple verified tasks,
-            // resample tasks inside the sampled block; otherwise use block log-ratio.
-            let sample_lr = if !c.failed
-                && !r.failed
-                && c.task_values.len() > 1
-                && c.task_values.len() == r.task_values.len()
-            {
-                let m = c.task_values.len();
-                let mut inner_sum = 0.0_f64;
-                for _ in 0..m {
-                    let t_idx = usize::try_from(rng.next_u64()).unwrap_or(0) % m;
-                    inner_sum +=
-                        favorable_log_ratio(c.task_values[t_idx], r.task_values[t_idx], metric);
-                }
-                inner_sum / m as f64
-            } else {
-                block_log_ratios[b_idx]
-            };
-            sum += sample_lr;
-        }
-        let mean = sum / n as f64;
-        if mean <= 0.0 {
-            le_zero += 1;
-        }
-        if mean >= 0.0 {
-            ge_zero += 1;
-        }
-        means.push(mean);
-    }
-
-    means.sort_by(f64::total_cmp);
-    let pct = |p: f64| -> f64 {
-        let idx = ((p * (means.len() - 1) as f64).round() as usize).min(means.len() - 1);
-        means[idx]
-    };
-    let tail = le_zero.min(ge_zero) as f64 / resamples as f64;
-    let two_sided_p = (2.0 * tail).min(1.0);
-
-    BootstrapIntervals {
-        ci95_low: pct(0.025),
-        ci95_high: pct(0.975),
-        tost90_low: pct(0.05),
-        tost90_high: pct(0.95),
-        two_sided_p,
-    }
+    ChaCha20Rng::from_seed(seed_bytes)
 }
 
 /// Exact paired Hodges-Lehmann location estimator (median of Walsh averages `(d_i + d_j) / 2`).
@@ -780,20 +1479,20 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
     let w_obs = w_pos.min(total_rank - w_pos);
 
     if n <= 20 {
-        let subsets = 1usize << n;
-        let mut extreme = 0usize;
-        for mask in 0..subsets {
-            let mut sum = 0.0_f64;
-            for (bit, &r) in ranks.iter().enumerate() {
-                if (mask & (1usize << bit)) != 0 {
-                    sum += r;
-                }
+        let mid = n / 2;
+        let left = all_subset_sums_shifted(&ranks[..mid], 0.0);
+        let right = all_subset_sums_shifted(&ranks[mid..], 0.0);
+        let threshold = w_obs + 1e-9;
+        let mut extreme = 0u64;
+        let mut j = right.len();
+        for &a in &left {
+            while j > 0 && a + right[j - 1] > threshold {
+                j -= 1;
             }
-            if sum <= w_obs + 1e-9 {
-                extreme += 1;
-            }
+            extreme += j as u64;
         }
-        let p = (2.0 * extreme as f64 / subsets as f64).min(1.0);
+        let total = 1u64 << n;
+        let p = (2.0 * extreme as f64 / total as f64).min(1.0);
         return Some(p);
     }
 
@@ -811,6 +1510,7 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
 fn apply_multiple_testing_correction(
     results: &mut [StandingComparison],
     config: &PairedStatsConfig,
+    family_hypotheses: usize,
 ) {
     // Collect indices of testable comparisons that carry a raw p-value.
     let testable: Vec<usize> = results
@@ -820,7 +1520,7 @@ fn apply_multiple_testing_correction(
             !matches!(
                 c.verdict,
                 StandingVerdict::Invalidated | StandingVerdict::Unreliable
-            ) && c.blocks_total >= MIN_PAIRED_BLOCKS
+            ) && c.blocks_total >= MIN_EXPLORATORY_BLOCKS
                 && c.raw_p_value.is_some()
         })
         .map(|(idx, _)| idx)
@@ -834,7 +1534,7 @@ fn apply_multiple_testing_correction(
             pa.total_cmp(&pb).then_with(|| a.cmp(&b))
         });
 
-        let m = ordered.len();
+        let m = family_hypotheses.max(ordered.len());
         match config.correction {
             CorrectionMode::HolmBonferroni => {
                 let mut running_max = 0.0_f64;
@@ -852,8 +1552,9 @@ fn apply_multiple_testing_correction(
             }
             CorrectionMode::BenjaminiHochbergExploratory => {
                 let mut running_min = 1.0_f64;
+                let observed_m = ordered.len();
                 for (rev_i, &idx) in ordered.iter().rev().enumerate() {
-                    let rank = m - rev_i;
+                    let rank = observed_m - rev_i;
                     let p = results[idx].raw_p_value.unwrap_or(1.0);
                     #[expect(
                         clippy::cast_precision_loss,
@@ -871,15 +1572,37 @@ fn apply_multiple_testing_correction(
         if matches!(
             comp.verdict,
             StandingVerdict::Invalidated | StandingVerdict::Unreliable
-        ) || comp.blocks_total < MIN_PAIRED_BLOCKS
+        ) || comp.blocks_total < MIN_EXPLORATORY_BLOCKS
         {
             continue;
         }
-        assign_final_verdict(comp, config.alpha);
+        assign_final_verdict(comp, config.alpha, config.execution_class);
     }
 }
 
-fn assign_final_verdict(comp: &mut StandingComparison, alpha: f64) {
+fn assign_final_verdict(
+    comp: &mut StandingComparison,
+    alpha: f64,
+    execution_class: ExecutionClass,
+) {
+    if comp.blocks_total < comp.confirmatory_block_floor {
+        comp.verdict = StandingVerdict::Inconclusive;
+        comp.publishable = false;
+        if execution_class == ExecutionClass::DevIsolated {
+            comp.exploratory = true;
+            comp.reason = format!(
+                "exploratory dev-isolated run clamped to inconclusive: observed B={} < confirmatory floor {} (non-publishable)",
+                comp.blocks_total, comp.confirmatory_block_floor
+            );
+        } else {
+            comp.reason = format!(
+                "insufficient_blocks: observed B={} < confirmatory floor {} (ceil(log2(2m / alpha)))",
+                comp.blocks_total, comp.confirmatory_block_floor
+            );
+        }
+        return;
+    }
+
     let delta = comp.rope_delta.abs();
     let (Some(ci_lo), Some(ci_hi), Some(tost_lo), Some(tost_hi)) = (
         comp.ci95_log_low,
@@ -888,13 +1611,17 @@ fn assign_final_verdict(comp: &mut StandingComparison, alpha: f64) {
         comp.tost90_log_high,
     ) else {
         comp.verdict = StandingVerdict::Inconclusive;
-        "missing confidence intervals".clone_into(&mut comp.reason);
+        "missing sign-flip inversion confidence intervals".clone_into(&mut comp.reason);
         return;
     };
     let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
 
-    // TOST equivalence: 90% CI lies completely inside [-delta, +delta].
-    if tost_lo >= -delta && tost_hi <= delta {
+    // TOST equivalence: 90% CI lies completely inside [-delta, +delta] without
+    // unilateral candidate failure deficit.
+    if tost_lo >= -delta
+        && tost_hi <= delta
+        && comp.candidate_completion_rate + 1e-12 >= comp.rival_completion_rate
+    {
         comp.verdict = StandingVerdict::Equivalent;
         comp.reason =
             format!("90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within ROPE ±{delta:.4}");
@@ -940,15 +1667,7 @@ fn mean_opt(values: &[f64]) -> Option<f64> {
     Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
-fn derive_cell_seed(
-    campaign: &str,
-    family: &str,
-    compile_axis: CompileAxis,
-    guarantee_axis: GuaranteeAxis,
-    concurrency: u32,
-    candidate: &str,
-    rival: &str,
-) -> u64 {
+fn derive_cell_seed(scope: &CellScopeKey, candidate: &str, rival: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -957,11 +1676,14 @@ fn derive_cell_seed(
         }
         *h ^= 0xff;
     };
-    feed(&mut hash, campaign.as_bytes());
-    feed(&mut hash, family.as_bytes());
-    feed(&mut hash, compile_axis.label().as_bytes());
-    feed(&mut hash, guarantee_axis.label().as_bytes());
-    feed(&mut hash, &concurrency.to_le_bytes());
+    feed(&mut hash, scope.experiment.as_bytes());
+    feed(&mut hash, scope.family.as_bytes());
+    feed(&mut hash, scope.host_hard_hash.as_bytes());
+    feed(&mut hash, scope.lifecycle.label().as_bytes());
+    feed(&mut hash, scope.workload_digest.as_bytes());
+    feed(&mut hash, scope.compile_axis.label().as_bytes());
+    feed(&mut hash, scope.guarantee_axis.label().as_bytes());
+    feed(&mut hash, &scope.concurrency.to_le_bytes());
     feed(&mut hash, candidate.as_bytes());
     feed(&mut hash, rival.as_bytes());
     hash
@@ -987,7 +1709,7 @@ mod tests {
     use super::*;
     use crate::competitor::LifecycleKind;
     use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
-    use crate::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+    use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
     fn make_single_task_block(
         family: &str,
@@ -1006,6 +1728,7 @@ mod tests {
                 commit: "test".to_owned(),
                 run_id: "run-0".to_owned(),
                 host_id: "host-0".to_owned(),
+                workload_digest: format!("workload-{family}"),
                 compile_axis: CompileAxis::Peak,
                 guarantee_axis: GuaranteeAxis::Matched,
                 concurrency: 4,
@@ -1017,6 +1740,7 @@ mod tests {
             family: family.to_owned(),
             product: arm.to_owned(),
             lifecycle: LifecycleKind::Warm,
+            network_profile: crate::types::NetworkLatencyProfile::None,
             window_ms,
             wall_ms: window_ms,
             verified_results: verified,
@@ -1026,14 +1750,14 @@ mod tests {
             timed_out: false,
             failed_reason: None,
             usage: ProcessTreeUsage {
-                cpu: CpuUsage {
+                cpu: Metric::Measured(CpuUsage {
                     user_seconds: 0.1,
                     system_seconds: 0.05,
-                },
-                peak_memory_bytes: 32 * 1024 * 1024,
-                ram_gb_seconds: 0.032,
+                }),
+                peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.032),
                 memory_samples: 4,
-                memory_breakdown: MemoryBreakdown::default(),
+                memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
                 wall_seconds: window_ms / 1_000.0,
             },
@@ -1045,6 +1769,7 @@ mod tests {
             archived_at_utc: None,
             redo_generation: 0,
             redo_seed: None,
+            redo_reason: None,
             extraction_f1: None,
             extraction_rouge_lsum: None,
             collie_actions: None,
@@ -1268,8 +1993,7 @@ mod tests {
         let mut shuffled = records.clone();
         shuffled.reverse();
 
-        let mut holm_cfg = PairedStatsConfig::confirmatory("foxhound");
-        holm_cfg.bootstrap_resamples = 1_000;
+        let holm_cfg = PairedStatsConfig::confirmatory("foxhound");
         let holm = compare_paired_blocks(&shuffled, &holm_cfg);
         assert_eq!(
             holm,
@@ -1383,8 +2107,7 @@ mod tests {
         let replicates = 150_u32;
         let blocks = 12_u32;
         let shift_15pct = 1.15_f64.ln();
-        let mut cfg = PairedStatsConfig::confirmatory("foxhound");
-        cfg.bootstrap_resamples = 200;
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
 
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let mut h0_false_positives = 0_u32;
@@ -1491,16 +2214,15 @@ mod tests {
                 records.push(make_single_task_block("raw", "foxhound", block, a));
                 records.push(make_single_task_block("raw", "spider", block, b));
             }
-            let mut cfg = PairedStatsConfig::confirmatory("foxhound");
-            cfg.bootstrap_resamples = 200;
+            let cfg = PairedStatsConfig::confirmatory("foxhound");
             let comps = compare_paired_blocks(&records, &cfg);
             prop_assert_eq!(comps.len(), 1);
             let comp = &comps[0];
 
             let raw_p = comp.raw_p_value.expect("raw_p_value present");
             let adj_p = comp.adjusted_p_value.expect("adjusted_p_value present");
-            prop_assert!(raw_p.is_finite() && (0.0..=1.0).contains(&raw_p));
-            prop_assert!(adj_p.is_finite() && (0.0..=1.0).contains(&adj_p));
+            prop_assert!(raw_p.is_finite() && raw_p > 0.0 && raw_p <= 1.0);
+            prop_assert!(adj_p.is_finite() && adj_p > 0.0 && adj_p <= 1.0);
             prop_assert!(
                 (comp.hodges_lehmann_log_ratio.expect("hl") - hl_ab).abs() < 1e-11,
                 "compare_paired_blocks HL mismatch"
@@ -1509,13 +2231,388 @@ mod tests {
                 (comp.wilcoxon_p_value.expect("wilcoxon") - p_ab).abs() < 1e-11,
                 "compare_paired_blocks Wilcoxon mismatch"
             );
-            let ci95_low = comp.ci95_log_low.expect("ci95_low");
-            let ci95_high = comp.ci95_log_high.expect("ci95_high");
             let tost90_low = comp.tost90_log_low.expect("tost90_low");
             let tost90_high = comp.tost90_log_high.expect("tost90_high");
-            prop_assert!(ci95_low <= tost90_low + 1e-12);
             prop_assert!(tost90_low <= tost90_high + 1e-12);
-            prop_assert!(tost90_high <= ci95_high + 1e-12);
+            if pairs.len() >= 6 {
+                let ci95_low = comp.ci95_log_low.expect("ci95_low");
+                let ci95_high = comp.ci95_log_high.expect("ci95_high");
+                prop_assert!(ci95_low <= tost90_low + 1e-12);
+                prop_assert!(tost90_high <= ci95_high + 1e-12);
+            }
         }
+    }
+
+    #[test]
+    fn exact_sign_flip_all_same_sign_small_sample_and_phipson_smyth_never_emit_zero_p() {
+        // n = 5..=20: exhaustive 2^n enumeration yields exact 2 / 2^n > 0.0.
+        for n in [5_u32, 6, 8, 12, 20] {
+            let diffs = vec![0.25_f64; n as usize];
+            let p = exact_sign_flip_p(&diffs, 1, 0.05, 42).expect("p");
+            let expected = 2.0 / f64::from(1_u32 << n);
+            assert!(
+                p > 0.0 && (p - expected).abs() < 1e-15,
+                "n={n}: expected exact 2/2^n = {expected}, got {p}"
+            );
+        }
+
+        // n = 25 (> 20): Phipson-Smyth (1 + b) / (1 + R) with R >= max(9_999, ceil(m/alpha) - 1).
+        let diffs_25 = vec![0.35_f64; 25];
+        let p_25_m1 = exact_sign_flip_p(&diffs_25, 1, 0.05, 7).expect("p_25_m1");
+        let expected_min_r1 = monte_carlo_resamples_for(1, 0.05);
+        assert!(expected_min_r1 >= 9_999);
+        let min_r1_f64 = f64::from(u32::try_from(expected_min_r1).expect("fits u32"));
+        assert!(
+            p_25_m1 >= 1.0 / (1.0 + min_r1_f64) - 1e-15 && p_25_m1 > 0.0,
+            "Phipson-Smyth p must be strictly positive, got {p_25_m1}"
+        );
+
+        // Large hypothesis family m = 1000 at alpha = 0.05 requires R >= ceil(1000 / 0.05) - 1 = 19_999.
+        let r_m1000 = monte_carlo_resamples_for(1_000, 0.05);
+        assert!(
+            r_m1000 >= 19_999,
+            "expected R >= 19_999 for m=1000, alpha=0.05, got {r_m1000}"
+        );
+    }
+
+    #[rstest]
+    #[case::n6(6_u32, 250_u32, 0x4444_0006_u64)]
+    #[case::n12(12_u32, 250_u32, 0x4444_0012_u64)]
+    #[case::n25(25_u32, 120_u32, 0x4444_0025_u64)]
+    fn null_type_i_error_controlled_across_block_counts(
+        #[case] blocks: u32,
+        #[case] replicates: u32,
+        #[case] seed: u64,
+    ) {
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
+        let mut false_positives = 0_u32;
+        let mut raw_p_rejections = 0_u32;
+
+        for _ in 0..replicates {
+            let mut rows = Vec::with_capacity((blocks as usize) * 2);
+            for b in 0..blocks {
+                let lr = 0.05 * next_standard_normal(&mut rng);
+                rows.push(make_single_task_block(
+                    "raw",
+                    "foxhound",
+                    b,
+                    100.0 * lr.exp(),
+                ));
+                rows.push(make_single_task_block("raw", "spider", b, 100.0));
+            }
+            let res = compare_paired_blocks(&rows, &cfg);
+            assert_eq!(res.len(), 1);
+            let raw_p = res[0].raw_p_value.expect("raw_p");
+            assert!(raw_p > 0.0 && raw_p <= 1.0);
+            if raw_p < 0.05 {
+                raw_p_rejections += 1;
+            }
+            if matches!(
+                res[0].verdict,
+                StandingVerdict::Ahead | StandingVerdict::Behind
+            ) {
+                false_positives += 1;
+            }
+        }
+
+        let fp_rate = f64::from(false_positives) / f64::from(replicates);
+        let raw_rate = f64::from(raw_p_rejections) / f64::from(replicates);
+        assert!(
+            fp_rate <= 0.05,
+            "n={blocks}: Standing Type I error exceeded 0.05: {fp_rate:.3} ({false_positives}/{replicates})"
+        );
+        assert!(
+            raw_rate <= 0.09,
+            "n={blocks}: raw sign-flip Type I error drifted above MC tolerance: {raw_rate:.3} ({raw_p_rejections}/{replicates})"
+        );
+    }
+
+    #[test]
+    fn confirmatory_floor_and_dev_isolated_exploratory_clamping() {
+        assert_eq!(confirmatory_block_floor(1, 0.05), 6);
+        assert_eq!(confirmatory_block_floor(100, 0.05), 12);
+        assert_eq!(DEFAULT_CONFIRMATORY_BLOCKS, 12);
+
+        // 8 blocks with m = 20 pre-registered hypotheses (floor = ceil(log2(800)) = 10 > 8):
+        // dev-isolated run with 5 <= n < floor is tagged exploratory/non-publishable and clamped Inconclusive.
+        let mut rows = Vec::new();
+        for b in 0..8_u32 {
+            rows.push(make_single_task_block("raw", "foxhound", b, 200.0));
+            rows.push(make_single_task_block("raw", "spider", b, 100.0));
+        }
+        let dev_cfg =
+            PairedStatsConfig::exploratory_dev_isolated("foxhound").with_expected_hypotheses(20);
+        let dev_res = compare_paired_blocks(&rows, &dev_cfg);
+        assert_eq!(dev_res.len(), 1);
+        assert_eq!(dev_res[0].confirmatory_block_floor, 10);
+        assert!(dev_res[0].exploratory);
+        assert!(!dev_res[0].publishable);
+        assert_eq!(dev_res[0].verdict, StandingVerdict::Inconclusive);
+
+        let conf_cfg = PairedStatsConfig::confirmatory("foxhound").with_expected_hypotheses(20);
+        let conf_res = compare_paired_blocks(&rows, &conf_cfg);
+        assert!(!conf_res[0].exploratory);
+        assert!(!conf_res[0].publishable);
+        assert_eq!(conf_res[0].verdict, StandingVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn manifest_pairing_fails_closed_on_mismatched_host_lifecycle_workload_or_task_id() {
+        let base_claim = PreRegisteredClaim {
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "spider".to_owned(),
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 4,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+        };
+        let manifest = ClaimsManifest {
+            claims: vec![base_claim],
+            planned_blocks: Vec::new(),
+        };
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
+
+        // 1. Mismatched host_hard_hash -> never pairs in compare_paired_blocks, Err in compare_campaign_claims.
+        let mut host_mismatch = Vec::new();
+        for b in 0..6_u32 {
+            let mut c = make_single_task_block("raw", "foxhound", b, 200.0);
+            c.key.host_id = "host-a".to_owned();
+            let mut r = make_single_task_block("raw", "spider", b, 100.0);
+            r.key.host_id = "host-b".to_owned();
+            host_mismatch.push(c);
+            host_mismatch.push(r);
+        }
+        assert_eq!(compare_paired_blocks(&host_mismatch, &cfg), Vec::new());
+        assert!(matches!(
+            compare_campaign_claims(&host_mismatch, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+
+        // 2. Mismatched lifecycle (Cold vs Warm) -> fail closed.
+        let mut lifecycle_mismatch = Vec::new();
+        for b in 0..6_u32 {
+            let mut c = make_single_task_block("raw", "foxhound", b, 200.0);
+            c.lifecycle = LifecycleKind::Cold;
+            let r = make_single_task_block("raw", "spider", b, 100.0);
+            lifecycle_mismatch.push(c);
+            lifecycle_mismatch.push(r);
+        }
+        assert_eq!(compare_paired_blocks(&lifecycle_mismatch, &cfg), Vec::new());
+        assert!(matches!(
+            compare_campaign_claims(&lifecycle_mismatch, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+
+        // 3. Mismatched workload_digest -> fail closed.
+        let mut digest_mismatch = Vec::new();
+        for b in 0..6_u32 {
+            let mut c = make_single_task_block("raw", "foxhound", b, 200.0);
+            c.key.workload_digest = "digest-v1".to_owned();
+            let mut r = make_single_task_block("raw", "spider", b, 100.0);
+            r.key.workload_digest = "digest-v2".to_owned();
+            digest_mismatch.push(c);
+            digest_mismatch.push(r);
+        }
+        assert_eq!(compare_paired_blocks(&digest_mismatch, &cfg), Vec::new());
+        assert!(matches!(
+            compare_campaign_claims(&digest_mismatch, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+
+        // 4. Mismatched task_id inside block 0 -> fail closed (Invalidated in compare_paired_blocks, Err in manifest join).
+        let mut task_mismatch = Vec::new();
+        for b in 0..6_u32 {
+            let mut c = make_single_task_block("raw", "foxhound", b, 200.0);
+            let mut r = make_single_task_block("raw", "spider", b, 100.0);
+            if b == 0 {
+                c.key.task = "task-alpha".to_owned();
+                r.key.task = "task-beta".to_owned();
+            }
+            task_mismatch.push(c);
+            task_mismatch.push(r);
+        }
+        let res = compare_paired_blocks(&task_mismatch, &cfg);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].verdict, StandingVerdict::Invalidated);
+        assert!(matches!(
+            compare_campaign_claims(&task_mismatch, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+    }
+
+    #[test]
+    fn ordinal_only_lachin_worst_rank_preserves_completed_pair_ratio_and_reports_wilson_ci() {
+        // 6 blocks: 5 completed blocks where candidate is exactly 2.0x faster, and 1 candidate failure.
+        let mut rows = Vec::new();
+        for b in 0..6_u32 {
+            let mut c = make_single_task_block("raw", "foxhound", b, 200.0);
+            if b == 5 {
+                c.timed_out = true;
+                c.verified_results = 0;
+            }
+            let r = make_single_task_block("raw", "spider", b, 100.0);
+            rows.push(c);
+            rows.push(r);
+        }
+        let res = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("foxhound"));
+        assert_eq!(res.len(), 1);
+        let st = &res[0];
+
+        // Completed-pair effect ratio and Hodges-Lehmann MUST remain exact 2.0x (never distorted by synthetic penalty).
+        assert!(
+            (st.effect_ratio_geomean.expect("geomean") - 2.0).abs() < 1e-9,
+            "failed block must never distort completed-pair geomean: got {:?}",
+            st.effect_ratio_geomean
+        );
+        assert!(
+            (st.effect_ratio_hodges_lehmann.expect("hl ratio") - 2.0).abs() < 1e-9,
+            "failed block must never distort completed-pair HL ratio: got {:?}",
+            st.effect_ratio_hodges_lehmann
+        );
+
+        // Unconditional completion rate + Wilson 95% CI reported beside effect ratio.
+        assert!((st.candidate_completion_rate - 5.0 / 6.0).abs() < 1e-12);
+        let cand_ci = st
+            .candidate_completion_ci95
+            .expect("candidate Wilson 95% CI");
+        let rival_ci = st.rival_completion_ci95.expect("rival Wilson 95% CI");
+        assert!(cand_ci.low > 0.35 && cand_ci.low < st.candidate_completion_rate);
+        assert!(cand_ci.high > st.candidate_completion_rate && cand_ci.high < 1.0);
+        assert!(rival_ci.low > 0.55 && (rival_ci.high - 1.0).abs() < 1e-12);
+
+        // Ordinal worst-rank p-value is strictly positive and reflects the failed block (not 2/64 = 0.03125).
+        let p = st.raw_p_value.expect("raw_p");
+        assert!(
+            p > 0.03125,
+            "ordinal worst-rank failure must weaken p-value above all-positive 2/64, got {p}"
+        );
+        assert_ne!(st.verdict, StandingVerdict::Ahead);
+    }
+
+    #[test]
+    fn single_family_holm_across_claims_manifest_is_stricter_than_fragmented_per_arm_calls() {
+        // Two candidate arms (`foxhound` on `raw` and `collie` on `browser`), 12 blocks each,
+        // both with identical all-positive signal so raw_p = 2 / 4096 = 0.00048828125.
+        let mut rows = Vec::new();
+        for b in 0..12_u32 {
+            rows.push(make_single_task_block("raw", "foxhound", b, 150.0));
+            rows.push(make_single_task_block("raw", "spider", b, 100.0));
+            rows.push(make_single_task_block("browser", "collie", b, 150.0));
+            rows.push(make_single_task_block("browser", "playwright", b, 100.0));
+        }
+
+        // Fragmented per-arm calls (m = 1 each) produce adj_p = 1 * (2/4096).
+        let frag_fox = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("foxhound"));
+        let frag_col = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("collie"));
+        let frag_p = frag_fox[0].adjusted_p_value.expect("frag fox adj_p");
+        assert!((frag_p - 2.0 / 4096.0).abs() < 1e-15);
+        assert!(
+            (frag_col[0].adjusted_p_value.expect("frag col adj_p") - 2.0 / 4096.0).abs() < 1e-15
+        );
+
+        // Unified single-family Holm via ClaimsManifest (m = 2) scales by 2 -> 4/4096 > 2/4096.
+        let manifest = ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "spider".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 4,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                },
+                PreRegisteredClaim {
+                    candidate_arm: "collie".to_owned(),
+                    rival_arm: "playwright".to_owned(),
+                    family: "browser".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 4,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                },
+            ],
+            planned_blocks: Vec::new(),
+        };
+        let unified = compare_campaign_claims(
+            &rows,
+            &manifest,
+            &PairedStatsConfig::confirmatory("foxhound"),
+        )
+        .expect("unified manifest comparison");
+        assert_eq!(unified.len(), 2);
+        for st in &unified {
+            let adj = st.adjusted_p_value.expect("unified adj_p");
+            assert!(
+                adj > frag_p,
+                "single-family Holm ({adj}) must be strictly stricter than per-arm fragmented ({frag_p})"
+            );
+            assert!((adj - 4.0 / 4096.0).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn typed_redo_reason_validation_and_persistence() {
+        use crate::trial_schema::{
+            RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+        };
+        use std::str::FromStr;
+
+        assert_eq!(
+            RedoInvalidationReason::from_str("host_invalidated").expect("host"),
+            RedoInvalidationReason::HostInvalidated
+        );
+        assert_eq!(
+            RedoInvalidationReason::from_str("network_shaper_invalidated").expect("net"),
+            RedoInvalidationReason::NetworkShaperInvalidated
+        );
+        assert_eq!(
+            RedoInvalidationReason::from_str("infrastructure_fault").expect("infra"),
+            RedoInvalidationReason::InfrastructureFault
+        );
+        assert!(RedoInvalidationReason::from_str("just_felt_like_it").is_err());
+        assert!(RedoInvalidationReason::from_str("").is_err());
+
+        let orig = vec![
+            make_single_task_block("raw", "foxhound", 0, 100.0),
+            make_single_task_block("raw", "spider", 0, 100.0),
+        ];
+        let redo = vec![
+            make_single_task_block("raw", "foxhound", 0, 120.0),
+            make_single_task_block("raw", "spider", 0, 100.0),
+        ];
+        assert!(apply_interleaved_redo(&orig, &redo, "2026-12-10T00:00:00Z", 1, None).is_err());
+
+        let merged = apply_interleaved_redo(
+            &orig,
+            &redo,
+            "2026-12-10T00:00:00Z",
+            1,
+            Some(RedoInvalidationReason::NetworkShaperInvalidated),
+        )
+        .expect("typed redo succeeds");
+        let ndjson = serialize_ndjson(&merged).expect("serialize");
+        let reparsed = parse_ndjson(&ndjson).expect("reparse");
+        assert!(
+            reparsed
+                .iter()
+                .filter(|r| r.redo_generation == 1)
+                .all(|r| r.redo_reason == Some(RedoInvalidationReason::NetworkShaperInvalidated))
+        );
+
+        // Tampered NDJSON with redo_generation > 0 and missing redo_reason fails closed on parse.
+        let mut tampered = reparsed;
+        for rec in &mut tampered {
+            if rec.redo_generation > 0 {
+                rec.redo_reason = None;
+            }
+        }
+        let tampered_ndjson = serialize_ndjson(&tampered).expect("serialize tampered");
+        assert!(
+            parse_ndjson(&tampered_ndjson).is_err(),
+            "parse_ndjson must reject redo_generation > 0 without redo_reason"
+        );
     }
 }

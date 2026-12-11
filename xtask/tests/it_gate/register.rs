@@ -40,6 +40,12 @@ lint: fmt-check
 
 fmt-check:
     cargo fmt --all --check
+
+counts *args:
+    cargo run --package xtask -- counts {{args}}
+
+perf *args:
+    ci/perf.sh {{args}}
 ";
 
 /// A workspace holding the clean register, ADR 0140's inventory, the justfile
@@ -90,6 +96,27 @@ fn an_enforced_row_whose_command_does_not_exist_fails(
     let outcome = check(&workspace, TODAY);
 
     assert_eq!(outcome.findings(), vec![finding("command-missing", row)]);
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::nonexistent_just_recipe("`just no-such-bench-recipe`")]
+#[case::nonexistent_xtask_subcommand("`xtask no-such-subcommand`")]
+fn a_telemetry_row_whose_command_does_not_exist_fails(#[case] command: &str) {
+    let workspace = clean();
+    workspace.append(
+        MANIFEST,
+        &format!(
+            "\n[[row]]\nid = \"telemetry.stale_cmd\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"stale command check\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = {{ max = 1 }}\ntoday = {{ value = 0 }}\ntolerance = 0\nchecked_by = \"{command}\"\n"
+        ),
+    );
+
+    let outcome = check(&workspace, TODAY);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("command-missing", "telemetry.stale_cmd")]
+    );
     assert_eq!(outcome.code, 1);
 }
 

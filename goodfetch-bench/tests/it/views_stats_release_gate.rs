@@ -4,23 +4,26 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_bench::calibration::{
+    CalibrationConfig, load_builtin_calibration, save_calibration_to_path,
+};
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::open_loop::histogram::{
     DEFAULT_HIGHEST_NS, DEFAULT_LOWEST_NS, DEFAULT_SIGFIGS, HdrHistogram,
 };
 use goodfetch_bench::release_gate::{
-    ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
-    evaluate_release_gate_path,
+    RegressionWaiver, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
+    evaluate_release_gate_input, evaluate_release_gate_path,
 };
 use goodfetch_bench::stats::{
-    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
-    exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
+    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_campaign_arms,
+    compare_paired_blocks, exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
-    apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+    RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
 };
-use goodfetch_bench::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+use goodfetch_bench::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 use goodfetch_bench::views::{
     ComputeRateCard, CostValue, build_views, geometric_mean, weighted_arithmetic_mean,
     weighted_harmonic_mean,
@@ -50,6 +53,7 @@ fn make_trial(
             commit: "deadbeef".to_owned(),
             run_id: "run-1".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
+            workload_digest: format!("workload-{family}-c{concurrency}"),
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency,
@@ -61,6 +65,7 @@ fn make_trial(
         family: family.to_owned(),
         product: product.to_owned(),
         lifecycle: LifecycleKind::Warm,
+        network_profile: goodfetch_bench::types::NetworkLatencyProfile::None,
         window_ms,
         wall_ms,
         verified_results: verified,
@@ -70,14 +75,14 @@ fn make_trial(
         timed_out: false,
         failed_reason: None,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage {
+            cpu: Metric::Measured(CpuUsage {
                 user_seconds: 0.4,
                 system_seconds: 0.1,
-            },
-            peak_memory_bytes: 64 * 1024 * 1024,
-            ram_gb_seconds: 0.064,
+            }),
+            peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(0.064),
             memory_samples: 10,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds: wall_ms / 1000.0,
         },
@@ -89,6 +94,7 @@ fn make_trial(
         archived_at_utc: None,
         redo_generation: 0,
         redo_seed: None,
+        redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
@@ -358,17 +364,36 @@ fn non_destructive_interleaved_redo_and_invalidation_propagation() {
         "raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100,
     )];
     assert!(
-        apply_interleaved_redo(&orig, &bad_redo, "2026-11-30T16:00:00Z", 99).is_err(),
+        apply_interleaved_redo(
+            &orig,
+            &bad_redo,
+            "2026-11-30T16:00:00Z",
+            99,
+            Some(RedoInvalidationReason::HostInvalidated),
+        )
+        .is_err(),
         "single-arm redo must fail closed"
     );
 
-    // Valid interleaved --redo of block 0 archives originals and clears invalidation cleanly.
+    // Missing typed invalidation reason MUST be rejected.
     let good_redo = vec![
         make_trial("raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100),
         make_trial("raw", "spider", "spider", 4, 0, "t1", 1000.0, 1000.0, 100),
     ];
-    let merged =
-        apply_interleaved_redo(&orig, &good_redo, "2026-11-30T16:00:00Z", 99).expect("redo");
+    assert!(
+        apply_interleaved_redo(&orig, &good_redo, "2026-11-30T16:00:00Z", 99, None).is_err(),
+        "--redo without typed reason must fail closed"
+    );
+
+    // Valid interleaved --redo of block 0 archives originals, persists typed reason, and clears invalidation cleanly.
+    let merged = apply_interleaved_redo(
+        &orig,
+        &good_redo,
+        "2026-11-30T16:00:00Z",
+        99,
+        Some(RedoInvalidationReason::HostInvalidated),
+    )
+    .expect("redo");
     assert_eq!(
         merged.len(),
         orig.len() + 2,
@@ -376,6 +401,12 @@ fn non_destructive_interleaved_redo_and_invalidation_propagation() {
     );
     assert_eq!(merged.iter().filter(|r| r.archived).count(), 2);
     assert_eq!(merged.iter().filter(|r| r.redo_generation == 1).count(), 2);
+    assert!(
+        merged
+            .iter()
+            .filter(|r| r.redo_generation == 1)
+            .all(|r| r.redo_reason == Some(RedoInvalidationReason::HostInvalidated))
+    );
 
     let clean_views = build_views(&merged, &ComputeRateCard::default_public()).expect("views");
     assert!(clean_views.iter().all(|v| v.invalidation.is_valid()));
@@ -400,6 +431,9 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
     );
 
     // 3. Empty candidate_trials -> InsufficientData.
+    let mut calibrated_fixture = load_builtin_calibration();
+    calibrated_fixture.calibrated = true;
+    "synthetic-calibrated-test".clone_into(&mut calibrated_fixture.source);
     let empty_input = ReleaseGateInput {
         candidate_version: "0.1.0-rc.1".to_owned(),
         required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
@@ -415,6 +449,10 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
+        calibration: Some(calibrated_fixture),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
     };
     let empty_res = evaluate_release_gate_input(&empty_input, ReleaseGateMode::Release);
     assert_eq!(
@@ -457,30 +495,58 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
 
 #[test]
 fn five_block_strongly_separated_cell_ranks_ahead_under_block_bootstrap() {
-    let mut trials = Vec::new();
+    // Under exact paired-block sign-flip inference (#4444), B=5 has minimum two-sided
+    // p-value 2/2^5 = 0.0625 >= 0.05 (below the confirmatory floor ceil(log2(2*1/0.05)) = 6),
+    // so both confirmatory and dev-isolated B=5 clamp to Inconclusive, while B=6 ranks Ahead.
+    let mut b5_trials = Vec::new();
     for block in 0..5_u32 {
-        trials.push(make_trial(
+        b5_trials.push(make_trial(
             "raw", "foxhound", "foxhound", 4, block, "t1", 200.0, 200.0, 100,
         ));
-        trials.push(make_trial(
+        b5_trials.push(make_trial(
             "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
         ));
     }
-    let standings = compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
-    assert_eq!(standings.len(), 1);
-    assert_eq!(standings[0].blocks_total, 5);
-    assert_eq!(
-        standings[0].verdict,
-        StandingVerdict::Ahead,
-        "strongly separated B=5 cell must rank Ahead (not blocked by Wilcoxon 2/2^5=0.0625): {:?}",
-        standings[0]
+    let b5_conf = compare_paired_blocks(&b5_trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(b5_conf.len(), 1);
+    assert_eq!(b5_conf[0].blocks_total, 5);
+    assert_eq!(b5_conf[0].confirmatory_block_floor, 6);
+    assert_eq!(b5_conf[0].verdict, StandingVerdict::Inconclusive);
+    assert!(!b5_conf[0].publishable);
+    assert!(
+        (b5_conf[0].raw_p_value.expect("raw_p") - 0.0625).abs() < 1e-12,
+        "exact B=5 all-same-sign sign-flip p-value must equal 2/32 = 0.0625"
     );
-    assert!(standings[0].wilcoxon_p_value.is_some());
 
-    // Exploratory BH mode produces bounded adjusted p-values and ranks the same separation.
+    let b5_dev = compare_paired_blocks(
+        &b5_trials,
+        &PairedStatsConfig::exploratory_dev_isolated("foxhound"),
+    );
+    assert_eq!(b5_dev[0].verdict, StandingVerdict::Inconclusive);
+    assert!(b5_dev[0].exploratory);
+    assert!(!b5_dev[0].publishable);
+
+    // Adding the 6th paired block satisfies the confirmatory floor (ceil(log2(40)) = 6):
+    // exact sign-flip p = 2/64 = 0.03125 < 0.05 and 95% inversion CI > ROPE -> Ahead.
+    let mut b6_trials = b5_trials;
+    b6_trials.push(make_trial(
+        "raw", "foxhound", "foxhound", 4, 5, "t1", 200.0, 200.0, 100,
+    ));
+    b6_trials.push(make_trial(
+        "raw", "spider", "spider", 4, 5, "t1", 1000.0, 1000.0, 100,
+    ));
+    let b6_standings =
+        compare_paired_blocks(&b6_trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(b6_standings.len(), 1);
+    assert_eq!(b6_standings[0].blocks_total, 6);
+    assert_eq!(b6_standings[0].verdict, StandingVerdict::Ahead);
+    assert!(b6_standings[0].publishable);
+    assert!(b6_standings[0].wilcoxon_p_value.is_some());
+
+    // Exploratory BH mode produces bounded adjusted p-values and ranks the same B=6 separation.
     let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
     bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
-    let bh = compare_paired_blocks(&trials, &bh_cfg);
+    let bh = compare_paired_blocks(&b6_trials, &bh_cfg);
     assert_eq!(bh.len(), 1);
     assert!(bh[0].adjusted_p_value.is_some_and(|p| p < 0.05));
     assert_eq!(bh[0].verdict, StandingVerdict::Ahead);
@@ -527,5 +593,747 @@ fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
         res.blocking_reasons
             .iter()
             .any(|r| r.kind == "empty_claims")
+    );
+}
+
+#[test]
+fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
+    let mut valid_trials = Vec::new();
+    for block in 0..6_u32 {
+        valid_trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        valid_trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        ));
+    }
+    let mut input = ReleaseGateInput {
+        candidate_version: "0.1.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: valid_trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: None,
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
+    };
+    // 1. Omitted calibration falls back to built-in pre-Baseline-0 default (`calibrated = false`) -> rejected.
+    let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(res.decision.exit_code(), 75);
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config"),
+        "expected uncalibrated_config blocking reason, got: {:?}",
+        res.blocking_reasons
+    );
+
+    // 2. Explicit inline `calibrated = false` -> rejected.
+    let uncalibrated: CalibrationConfig = load_builtin_calibration();
+    assert!(!uncalibrated.calibrated);
+    input.calibration = Some(uncalibrated.clone());
+    let explicit_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        explicit_res.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        explicit_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config")
+    );
+
+    // 3. File-based `calibration_path` rejects uncalibrated file and accepts calibrated file.
+    let tmp = TempDir::new().expect("tempdir");
+    let uncal_path = tmp.path().join("uncal.toml");
+    save_calibration_to_path(&uncal_path, &uncalibrated).expect("write uncal.toml");
+    input.calibration = None;
+    input.calibration_path = Some(uncal_path.clone());
+    let gate_json = tmp.path().join("gate-uncal.json");
+    std::fs::write(
+        &gate_json,
+        serde_json::to_string_pretty(&input).expect("serialize gate-uncal"),
+    )
+    .expect("write gate-uncal.json");
+    let path_uncal = evaluate_release_gate_path(&gate_json, ReleaseGateMode::Release);
+    assert_eq!(
+        path_uncal.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        path_uncal
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config")
+    );
+
+    let mut calibrated = uncalibrated;
+    calibrated.calibrated = true;
+    "ccx53-calibrated".clone_into(&mut calibrated.source);
+    let cal_path = tmp.path().join("cal.toml");
+    save_calibration_to_path(&cal_path, &calibrated).expect("write cal.toml");
+    input.calibration_path = Some(cal_path);
+    let gate_cal_json = tmp.path().join("gate-cal.json");
+    std::fs::write(
+        &gate_cal_json,
+        serde_json::to_string_pretty(&input).expect("serialize gate-cal"),
+    )
+    .expect("write gate-cal.json");
+    let path_cal = evaluate_release_gate_path(&gate_cal_json, ReleaseGateMode::Release);
+    assert_eq!(
+        path_cal.decision,
+        ReleaseGateDecisionKind::Pass,
+        "calibrated config must pass release-gate, got: {:?}",
+        path_cal.blocking_reasons
+    );
+}
+
+fn summary_row_json(product: &str, family: &str, value: f64) -> serde_json::Value {
+    serde_json::json!({
+        "family": family,
+        "product": product,
+        "is_competitor": false,
+        "gate_passed": true,
+        "verified": 15,
+        "false_success": 0,
+        "failed": 0,
+        "primary_metric_value": value
+    })
+}
+
+fn summary_gate_payload(with_calibration: bool) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "mode": "release",
+        "claims": [
+            {
+                "family": "extraction",
+                "product": "collie",
+                "primary_metric": "task_p50_ms_verified",
+                "delta": 0.1,
+                "delta_approved_by_owner": true
+            },
+            {
+                "family": "http-crawl",
+                "product": "foxhound",
+                "primary_metric": "verified_tasks_per_second",
+                "delta": 0.1,
+                "delta_approved_by_owner": true
+            }
+        ],
+        "candidate_rows": [
+            summary_row_json("collie", "extraction", 100.0),
+            summary_row_json("foxhound", "http-crawl", 200.0)
+        ],
+        "previous_release_rows": [
+            summary_row_json("collie", "extraction", 100.0),
+            summary_row_json("foxhound", "http-crawl", 200.0)
+        ]
+    });
+    if with_calibration {
+        obj["calibration"] = serde_json::json!({
+            "schema_version": 1,
+            "calibrated": true,
+            "source": "ccx53-summary-test",
+            "blocks": 12,
+            "rope_delta": 0.05,
+            "chromium_control_rope_delta": 0.02,
+            "counted_work_rope_delta": 0.01,
+            "alpha": 0.05,
+            "adblock_callgrind_tolerance_pct": 1.0
+        });
+    }
+    obj
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test fixture write"
+)]
+fn summary_release_gate_fails_closed_when_calibration_omitted_and_passes_when_calibrated() {
+    let tmp = TempDir::new().expect("tempdir");
+    let uncal_summary = tmp.path().join("summary-no-cal.json");
+    std::fs::write(&uncal_summary, summary_gate_payload(false).to_string())
+        .expect("write summary without cal");
+    let uncal_res = evaluate_release_gate_path(&uncal_summary, ReleaseGateMode::Release);
+    assert_eq!(
+        uncal_res.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+    assert!(
+        uncal_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "uncalibrated_config"),
+        "expected uncalibrated_config when calibration omitted in SummaryGateInput, got {:?}",
+        uncal_res.blocking_reasons
+    );
+
+    let cal_summary = tmp.path().join("summary-with-cal.json");
+    std::fs::write(&cal_summary, summary_gate_payload(true).to_string())
+        .expect("write summary with cal");
+    let cal_res = evaluate_release_gate_path(&cal_summary, ReleaseGateMode::Release);
+    assert_eq!(
+        cal_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "expected calibrated summary gate to pass, got {:?}",
+        cal_res.blocking_reasons
+    );
+}
+
+fn calibrated_test_config() -> CalibrationConfig {
+    let mut cfg = load_builtin_calibration();
+    cfg.calibrated = true;
+    "ccx53-test-calibrated".clone_into(&mut cfg.source);
+    cfg
+}
+
+fn cross_campaign_regression_gate_input() -> ReleaseGateInput {
+    let mut cand_trials = Vec::new();
+    let mut prev_trials = Vec::new();
+    for block in 0..8_u32 {
+        let mut c_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.2.0".clone_into(&mut c_collie.key.campaign);
+        let mut p_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.1.0".clone_into(&mut p_collie.key.campaign);
+
+        // Candidate foxhound regresses 2x vs previous release (wall 1000ms vs 500ms -> half throughput).
+        let mut c_fox = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 1000.0, 1000.0, 100,
+        );
+        "rc-0.2.0".clone_into(&mut c_fox.key.campaign);
+        let mut p_fox = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.1.0".clone_into(&mut p_fox.key.campaign);
+
+        cand_trials.push(c_collie);
+        cand_trials.push(c_fox);
+        prev_trials.push(p_collie);
+        prev_trials.push(p_fox);
+    }
+
+    ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: cand_trials,
+        candidate_trials_path: None,
+        previous_release_trials: prev_trials,
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: Some("2026-12-10".to_owned()),
+    }
+}
+
+#[test]
+fn release_gate_previous_pairing_fails_closed_on_cross_campaign_regression_mismatched_host_and_missing_pairs()
+ {
+    // 1. Cross-campaign @previous with IDENTICAL HostIdentityHard SHA-256 pairs cleanly
+    // and catches a candidate regression instead of silently passing.
+    let base_input = cross_campaign_regression_gate_input();
+    let reg_res = evaluate_release_gate_input(&base_input, ReleaseGateMode::Release);
+    assert_eq!(
+        reg_res.decision,
+        ReleaseGateDecisionKind::Failed,
+        "cross-campaign @previous regression on identical host must fail closed, got {:?}",
+        reg_res.blocking_reasons
+    );
+    assert!(
+        reg_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "performance_regression" && r.product == "foxhound"),
+        "expected performance_regression for foxhound, got {:?}",
+        reg_res.blocking_reasons
+    );
+
+    // 2. Mismatched HostIdentityHard SHA-256 across candidate and @previous must fail closed.
+    let mut bad_host_input = base_input.clone();
+    for rec in &mut bad_host_input.previous_release_trials {
+        "host-different-sha256".clone_into(&mut rec.key.host_id);
+    }
+    let host_res = evaluate_release_gate_input(&bad_host_input, ReleaseGateMode::Release);
+    assert_ne!(host_res.decision, ReleaseGateDecisionKind::Pass);
+    assert!(
+        host_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "mismatched_previous_host_identity"),
+        "expected mismatched_previous_host_identity, got {:?}",
+        host_res.blocking_reasons
+    );
+
+    // 3. Missing @previous pairs (dropped blocks on identical host) must fail closed.
+    let mut missing_pair_input = base_input;
+    missing_pair_input
+        .previous_release_trials
+        .retain(|r| r.key.block < 5);
+    let pair_res = evaluate_release_gate_input(&missing_pair_input, ReleaseGateMode::Release);
+    assert_ne!(pair_res.decision, ReleaseGateDecisionKind::Pass);
+    assert!(
+        pair_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "missing_previous_pair"),
+        "expected missing_previous_pair, got {:?}",
+        pair_res.blocking_reasons
+    );
+}
+
+#[test]
+fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_waivers() {
+    let base_input = cross_campaign_regression_gate_input();
+
+    // 1. Expired owner waiver still fails closed.
+    let mut expired_waiver_input = base_input.clone();
+    expired_waiver_input.regression_waivers = vec![RegressionWaiver {
+        product: "foxhound".to_owned(),
+        family: "raw".to_owned(),
+        approved_by: "owner".to_owned(),
+        approved_on: "2026-11-01".to_owned(),
+        expires_on: "2026-12-01".to_owned(),
+        reason: "temporary parser migration".to_owned(),
+    }];
+    let expired_res = evaluate_release_gate_input(&expired_waiver_input, ReleaseGateMode::Release);
+    assert_eq!(expired_res.decision, ReleaseGateDecisionKind::Failed);
+    assert!(
+        expired_res
+            .blocking_reasons
+            .iter()
+            .any(|r| r.message.contains("expired")),
+        "expected expired waiver detail, got {:?}",
+        expired_res.blocking_reasons
+    );
+
+    // 2. Valid active dated owner waiver permits the acknowledged regression.
+    let mut waived_input = base_input.clone();
+    waived_input.regression_waivers = vec![RegressionWaiver {
+        product: "foxhound".to_owned(),
+        family: "raw".to_owned(),
+        approved_by: "owner".to_owned(),
+        approved_on: "2026-12-09".to_owned(),
+        expires_on: "2027-01-30".to_owned(),
+        reason: "accepted during Phase 0 migration (#4659)".to_owned(),
+    }];
+    let waived_res = evaluate_release_gate_input(&waived_input, ReleaseGateMode::Release);
+    assert_eq!(
+        waived_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "valid dated owner waiver must permit acknowledged regression, got {:?}",
+        waived_res.blocking_reasons
+    );
+    assert!(
+        waived_res.baseline_established.is_none(),
+        "previous-release comparison must not emit baseline_established"
+    );
+
+    // 3. Interleaved same-campaign @previous trials with equal performance pass.
+    let mut interleaved_trials = Vec::new();
+    for block in 0..8_u32 {
+        interleaved_trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        interleaved_trials.push(make_trial(
+            "browser",
+            "collie",
+            "collie@previous",
+            1,
+            block,
+            "t1",
+            500.0,
+            500.0,
+            10,
+        ));
+        interleaved_trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        ));
+        interleaved_trials.push(make_trial(
+            "raw",
+            "foxhound",
+            "foxhound@previous",
+            4,
+            block,
+            "t1",
+            500.0,
+            500.0,
+            100,
+        ));
+    }
+    let mut same_campaign_input = base_input;
+    same_campaign_input.candidate_trials = interleaved_trials;
+    same_campaign_input.previous_release_trials = Vec::new();
+    let same_campaign_res =
+        evaluate_release_gate_input(&same_campaign_input, ReleaseGateMode::Release);
+    assert_eq!(
+        same_campaign_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "interleaved same-campaign @previous blocks must pair and pass, got {:?}",
+        same_campaign_res.blocking_reasons
+    );
+    assert!(same_campaign_res.baseline_established.is_none());
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test fixture write"
+)]
+fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_measured_cause() {
+    // 1. Unapproved claim (delta_approved_by_owner: false) with regression must NOT be silently skipped.
+    let tmp = TempDir::new().expect("tempdir");
+    let mut payload = summary_gate_payload(true);
+    payload["evaluated_on"] = serde_json::json!("2026-12-10");
+    payload["claims"][0]["delta_approved_by_owner"] = serde_json::json!(false);
+    payload["candidate_rows"][0]["primary_metric_value"] = serde_json::json!(150.0); // 50% worse latency
+    let path = tmp.path().join("unapproved-reg.json");
+    std::fs::write(&path, payload.to_string()).expect("write unapproved reg");
+    let res = evaluate_release_gate_path(&path, ReleaseGateMode::Release);
+    assert_eq!(
+        res.decision,
+        ReleaseGateDecisionKind::Block,
+        "unapproved summary claim with regression must never be silently skipped"
+    );
+
+    // 1b. Adding a valid owner-approved dated waiver permits the acknowledged summary regression to pass.
+    payload["regression_waivers"] = serde_json::json!([{
+        "product": "collie",
+        "family": "extraction",
+        "approved_by": "owner",
+        "approved_on": "2026-12-09",
+        "expires_on": "2027-01-30",
+        "reason": "owner accepted extraction latency trade-off"
+    }]);
+    let waived_path = tmp.path().join("waived-summary.json");
+    std::fs::write(&waived_path, payload.to_string()).expect("write waived summary");
+    let waived_res = evaluate_release_gate_path(&waived_path, ReleaseGateMode::Release);
+    assert_eq!(
+        waived_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "valid dated waiver must permit acknowledged summary regression, got {:?}",
+        waived_res.blocking_reasons
+    );
+
+    // 1c. Expired waiver on summary regression fails closed again.
+    payload["regression_waivers"][0]["expires_on"] = serde_json::json!("2026-12-01");
+    let expired_path = tmp.path().join("expired-waiver-summary.json");
+    std::fs::write(&expired_path, payload.to_string()).expect("write expired waiver summary");
+    let expired_res = evaluate_release_gate_path(&expired_path, ReleaseGateMode::Release);
+    assert_eq!(expired_res.decision, ReleaseGateDecisionKind::Block);
+
+    // 2. Behind-competitor rows must NEVER copy StandingComparison::reason into measured_cause.
+    let mut trials = Vec::new();
+    for block in 0..8_u32 {
+        trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+        trials.push(make_trial(
+            "raw", "spider", "spider", 4, block, "t1", 400.0, 400.0, 100,
+        ));
+    }
+    let input = ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
+    };
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(decision.decision, ReleaseGateDecisionKind::Pass);
+    assert_eq!(decision.behind_competitors.len(), 1);
+    let row = &decision.behind_competitors[0];
+    assert!(
+        row.measured_cause.is_empty(),
+        "measured_cause must stay empty instead of copying statistical prose, got `{}`",
+        row.measured_cause
+    );
+    let standing = decision
+        .standings
+        .iter()
+        .find(|s| s.rival_arm == "spider")
+        .expect("spider standing");
+    assert_ne!(row.measured_cause, standing.reason);
+    assert_eq!(
+        row.statistical_reason.as_deref(),
+        Some(standing.reason.as_str())
+    );
+}
+
+#[test]
+fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms() {
+    let mut trials = Vec::new();
+    for block in 0..8_u32 {
+        // Both required products share the same (campaign, family, host, lifecycle, workload, axes, concurrency) cell.
+        // Neither regresses vs its own @previous, but foxhound is 5x faster than collie.
+        trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        trials.push(make_trial(
+            "browser",
+            "collie",
+            "collie@previous",
+            1,
+            block,
+            "t1",
+            500.0,
+            500.0,
+            10,
+        ));
+        trials.push(make_trial(
+            "browser", "foxhound", "foxhound", 1, block, "t1", 100.0, 100.0, 10,
+        ));
+        trials.push(make_trial(
+            "browser",
+            "foxhound",
+            "foxhound@previous",
+            1,
+            block,
+            "t1",
+            100.0,
+            100.0,
+            10,
+        ));
+    }
+
+    let cfg = PairedStatsConfig::confirmatory("collie");
+    let standings = compare_campaign_arms(&trials, &["collie", "foxhound"], &cfg);
+    assert!(
+        standings.iter().all(|st| {
+            st.rival_arm
+                .strip_suffix("@previous")
+                .is_none_or(|base| base == st.candidate_arm)
+        }),
+        "compare_campaign_arms must never cross-pair a candidate with a foreign @previous arm: {standings:?}"
+    );
+    // Expected pairs: collie vs collie@previous, collie vs foxhound, foxhound vs foxhound@previous, foxhound vs collie.
+    assert_eq!(
+        standings.len(),
+        4,
+        "foreign @previous arms must not inflate Holm-Bonferroni family size m"
+    );
+
+    let input = ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["browser".to_owned()]),
+        ]),
+        candidate_trials: trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:browser".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: Some("2026-12-10".to_owned()),
+    };
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "shared cell with non-regressing products must not trigger false foreign @previous regression, got {:?}",
+        decision.blocking_reasons
+    );
+    assert!(
+        decision
+            .behind_competitors
+            .iter()
+            .all(|row| !row.competitor.ends_with("@previous")),
+        "foreign @previous arm must never leak into behind_competitors: {:?}",
+        decision.behind_competitors
+    );
+}
+
+#[test]
+fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without_flagging_competitors()
+ {
+    let mut cand_trials = Vec::new();
+    let mut prev_trials = Vec::new();
+    for block in 0..8_u32 {
+        // Required collie:browser cell (fully paired).
+        let mut c_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.2.0".clone_into(&mut c_collie.key.campaign);
+        let mut p_collie = make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        );
+        "rc-0.1.0".clone_into(&mut p_collie.key.campaign);
+        cand_trials.push(c_collie);
+        prev_trials.push(p_collie);
+
+        // Required foxhound:raw Cell A (concurrency=1, CompileAxis::Base) — fully paired.
+        let mut c_fox_a = make_trial(
+            "raw", "foxhound", "foxhound", 1, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.2.0".clone_into(&mut c_fox_a.key.campaign);
+        let mut p_fox_a = make_trial(
+            "raw", "foxhound", "foxhound", 1, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.1.0".clone_into(&mut p_fox_a.key.campaign);
+        cand_trials.push(c_fox_a);
+        prev_trials.push(p_fox_a);
+
+        // Required foxhound:raw Cell B (concurrency=4, CompileAxis::Peak) — MISSING @previous!
+        let mut c_fox_b = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.2.0".clone_into(&mut c_fox_b.key.campaign);
+        c_fox_b.key.compile_axis = CompileAxis::Peak;
+        cand_trials.push(c_fox_b);
+
+        // Competitor arm in `raw` with NO @previous — must NEVER be flagged.
+        let mut c_spider = make_trial("raw", "spider", "spider", 1, block, "t1", 500.0, 500.0, 100);
+        "rc-0.2.0".clone_into(&mut c_spider.key.campaign);
+        cand_trials.push(c_spider);
+    }
+
+    let mut input = ReleaseGateInput {
+        candidate_version: "0.2.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: cand_trials,
+        candidate_trials_path: None,
+        previous_release_trials: prev_trials,
+        previous_release_trials_path: None,
+        claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: Some(calibrated_test_config()),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: Some("2026-12-10".to_owned()),
+    };
+
+    let missing_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_ne!(
+        missing_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "uncovered second cell for required foxhound:raw must fail closed"
+    );
+    assert!(
+        missing_res.blocking_reasons.iter().any(|r| {
+            r.kind == "missing_previous_pair"
+                && r.product == "foxhound"
+                && r.family_or_capability == "raw"
+        }),
+        "expected missing_previous_pair for foxhound:raw Cell B, got {:?}",
+        missing_res.blocking_reasons
+    );
+    assert!(
+        missing_res
+            .blocking_reasons
+            .iter()
+            .all(|r| r.product != "spider"),
+        "competitor arms without @previous must never be flagged: {:?}",
+        missing_res.blocking_reasons
+    );
+
+    // Once Cell B's @previous blocks are supplied (competitor spider still has none), gate passes.
+    for block in 0..8_u32 {
+        let mut p_fox_b = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        "rc-0.1.0".clone_into(&mut p_fox_b.key.campaign);
+        p_fox_b.key.compile_axis = CompileAxis::Peak;
+        input.previous_release_trials.push(p_fox_b);
+    }
+    let covered_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        covered_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "covering all required candidate cells (without competitor @previous) must pass, got {:?}",
+        covered_res.blocking_reasons
+    );
+}
+
+#[test]
+fn release_gate_rejects_future_dated_regression_waiver_before_approval_date() {
+    let mut input = cross_campaign_regression_gate_input();
+    input.evaluated_on = Some("2026-12-10".to_owned());
+    input.regression_waivers = vec![RegressionWaiver {
+        product: "foxhound".to_owned(),
+        family: "raw".to_owned(),
+        approved_by: "owner".to_owned(),
+        approved_on: "2026-12-15".to_owned(),
+        expires_on: "2027-01-30".to_owned(),
+        reason: "future-dated waiver not yet effective".to_owned(),
+    }];
+
+    let early_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        early_res.decision,
+        ReleaseGateDecisionKind::Failed,
+        "future-dated waiver before approved_on must fail closed, got {:?}",
+        early_res.blocking_reasons
+    );
+    assert!(
+        early_res.blocking_reasons.iter().any(|r| {
+            r.kind == "performance_regression"
+                && r.product == "foxhound"
+                && r.message.contains("2026-12-15")
+        }),
+        "expected future-dated waiver rejection citing approved_on date, got {:?}",
+        early_res.blocking_reasons
+    );
+
+    // On the approval date itself, the waiver becomes active and passes.
+    input.evaluated_on = Some("2026-12-15".to_owned());
+    let active_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(
+        active_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "waiver must be active on its approved_on date, got {:?}",
+        active_res.blocking_reasons
     );
 }

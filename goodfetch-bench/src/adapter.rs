@@ -38,8 +38,8 @@ use crate::competitor::{
 };
 use crate::platform::accumulate_ram_gb_seconds;
 use crate::types::{
-    CommandSpec, CpuUsage, HostError, MemoryBreakdown, PageCacheMode, ProcessTreeUsage,
-    RunTermination,
+    CommandSpec, CpuUsage, HostError, MemorySample, Metric, MissingReason, PageCacheMode,
+    ProcessTreeUsage, RunTermination,
 };
 
 /// Wire protocol version for symmetric `warm` NDJSON sessions.
@@ -864,15 +864,25 @@ fn build_warm_usage(
     memory_samples: u64,
     wall_seconds: f64,
 ) -> ProcessTreeUsage {
+    let peak_metric = if memory_samples > 0 || peak_memory_bytes > 0 {
+        Metric::Measured(peak_memory_bytes)
+    } else {
+        Metric::Missing(MissingReason::NoSamplesCollected)
+    };
+    let ram_metric = if memory_samples > 0 {
+        Metric::Measured(ram_gb_seconds)
+    } else {
+        Metric::Missing(MissingReason::NoSamplesCollected)
+    };
     ProcessTreeUsage {
-        cpu: CpuUsage {
+        cpu: Metric::Measured(CpuUsage {
             user_seconds: (cpu_after.user_seconds - cpu_before.user_seconds).max(0.0),
             system_seconds: (cpu_after.system_seconds - cpu_before.system_seconds).max(0.0),
-        },
-        peak_memory_bytes,
-        ram_gb_seconds,
+        }),
+        peak_memory_bytes: peak_metric,
+        ram_gb_seconds: ram_metric,
         memory_samples,
-        memory_breakdown: MemoryBreakdown::default(),
+        memory_sample: MemorySample::not_applicable(),
         processes_observed: 1,
         wall_seconds,
     }
@@ -944,11 +954,19 @@ fn warm_timeout_execution(
         lifecycle: LifecycleKind::Warm,
         termination: RunTermination::TimedOut,
         usage: ProcessTreeUsage {
-            cpu: CpuUsage::default(),
-            peak_memory_bytes,
-            ram_gb_seconds,
+            cpu: Metric::Missing(MissingReason::NoSamplesCollected),
+            peak_memory_bytes: if memory_samples > 0 || peak_memory_bytes > 0 {
+                Metric::Measured(peak_memory_bytes)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            },
+            ram_gb_seconds: if memory_samples > 0 {
+                Metric::Measured(ram_gb_seconds)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            },
             memory_samples,
-            memory_breakdown: MemoryBreakdown::default(),
+            memory_sample: MemorySample::not_applicable(),
             processes_observed: 1,
             wall_seconds,
         },
@@ -972,8 +990,16 @@ fn warm_pipe_failure(
         lifecycle: LifecycleKind::Warm,
         termination: RunTermination::Exited { code: None },
         usage: ProcessTreeUsage {
-            peak_memory_bytes,
-            ram_gb_seconds,
+            peak_memory_bytes: if memory_samples > 0 || peak_memory_bytes > 0 {
+                Metric::Measured(peak_memory_bytes)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            },
+            ram_gb_seconds: if memory_samples > 0 {
+                Metric::Measured(ram_gb_seconds)
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            },
             memory_samples,
             wall_seconds,
             ..ProcessTreeUsage::default()

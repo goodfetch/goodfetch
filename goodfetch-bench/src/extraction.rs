@@ -39,6 +39,7 @@ use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
 use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
 use crate::telemetry::snapshot_counted_work;
+use crate::types::Metric;
 use crate::types::{ExecutionClass, PageCacheMode};
 
 /// Version identifier stamped on every Layer 2 extraction Pareto report.
@@ -184,8 +185,7 @@ pub struct ExtractorEvaluation {
     /// Peak resident memory observed during the run in bytes.
     pub peak_rss_bytes: u64,
     /// Structural `CountedWork` counters recorded during extraction.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub counted_work: BTreeMap<String, u64>,
+    pub counted_work: Metric<BTreeMap<String, u64>>,
     /// Whether this extractor lies on the non-dominated Pareto frontier over
     /// `(macro_f1 ↑, macro_rouge_lsum ↑, cpu_s_per_1k_pages ↓, ram_gb_s_per_1k_pages ↓)`.
     pub on_pareto_frontier: bool,
@@ -1290,7 +1290,7 @@ mod tests {
             cpu_s_per_1k_pages: cpu,
             ram_gb_s_per_1k_pages: ram,
             peak_rss_bytes: 1_000_000,
-            counted_work: BTreeMap::new(),
+            counted_work: Metric::Measured(BTreeMap::new()),
             on_pareto_frontier: false,
         };
 

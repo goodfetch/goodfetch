@@ -570,7 +570,9 @@ fn summarize_arm(
     let mut missed_tasks: BTreeSet<String> = BTreeSet::new();
 
     for rec in recs {
-        peak_memory_bytes = peak_memory_bytes.max(rec.usage.peak_memory_bytes);
+        if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
+            peak_memory_bytes = peak_memory_bytes.max(peak);
+        }
         if !rec.same_work_ok {
             same_work_ok = false;
         }
@@ -580,7 +582,9 @@ fn summarize_arm(
             if summary.actions_attempted > 0 {
                 let denom = summary.actions_attempted as f64;
                 wall_per_action.push(rec.wall_ms / denom);
-                cpu_per_action.push((rec.usage.cpu.total_seconds() * 1_000.0) / denom);
+                if let Some(cpu) = rec.usage.cpu.copied_value() {
+                    cpu_per_action.push((cpu.total_seconds() * 1_000.0) / denom);
+                }
                 if let Some(cdp) = summary.cdp_commands {
                     cdp_per_action.push(cdp as f64 / denom);
                 }

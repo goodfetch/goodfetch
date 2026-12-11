@@ -30,7 +30,8 @@ use goodfetch_bench::calibrate::{
 };
 use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
-    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign,
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_REPORT, DEFAULT_COMPARE_SEED,
+    run_competitive_campaign,
 };
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
@@ -42,8 +43,9 @@ use goodfetch_bench::first_party::{
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
-use goodfetch_bench::runner::{MicroRunRequest, run_micro};
+use goodfetch_bench::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
+use goodfetch_bench::trial_schema::RedoInvalidationReason;
 use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
@@ -189,6 +191,10 @@ struct MicroArgs {
     /// Override worker executable path for `counted` mode.
     #[arg(long, hide = true)]
     counted_worker_bin: Option<PathBuf>,
+    /// Fail closed instead of automatically rebuilding a missing or stale
+    /// isolated `[profile.bench]` counted worker binary.
+    #[arg(long)]
+    no_worker_rebuild: bool,
     /// Override worker executable path for `wall` mode.
     #[arg(long, hide = true)]
     wall_worker_bin: Option<PathBuf>,
@@ -504,6 +510,10 @@ struct CompareArgs {
     /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
     #[arg(long)]
     redo: Option<PathBuf>,
+    /// Mandatory typed invalidation reason when `--redo` is supplied
+    /// (`host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`).
+    #[arg(long, value_enum)]
+    redo_reason: Option<RedoInvalidationReason>,
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) populating
     /// Interception and Egress relay rows in the Collie price table (`#2440`).
     #[arg(long)]
@@ -514,9 +524,9 @@ struct CompareArgs {
     /// Optional path to write raw NDJSON trial records.
     #[arg(long)]
     ndjson: Option<PathBuf>,
-    /// Optional path to write unified competitive report JSON.
-    #[arg(long)]
-    json: Option<PathBuf>,
+    /// Path to write unified competitive report JSON (aligned with `xtask targets report` and `just targets`).
+    #[arg(long, default_value = DEFAULT_COMPARE_REPORT)]
+    json: PathBuf,
     /// Optional explicit `goodfetch-proving-ground` binary path.
     #[arg(long, hide = true)]
     proving_ground_bin: Option<PathBuf>,
@@ -629,11 +639,14 @@ struct PublishArgs {
     #[arg(long)]
     correction_link: Option<String>,
     /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
-    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_PAIRED_BLOCKS)]
+    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS)]
     min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
     seed: u64,
+    /// Optional explicit calibrated `calibration.toml` path.
+    #[arg(long)]
+    calibration_config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -770,6 +783,16 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.redo.is_some() && args.redo_reason.is_none() {
+        eprintln!(
+            "error: `--redo` requires `--redo-reason <host_invalidated|network_shaper_invalidated|infrastructure_fault>`"
+        );
+        return ExitCode::from(2);
+    }
+    if args.redo.is_none() && args.redo_reason.is_some() {
+        eprintln!("error: `--redo-reason` requires `--redo <ledger>`");
+        return ExitCode::from(2);
+    }
     let blocks = args
         .blocks
         .unwrap_or_else(|| load_builtin_calibration().blocks);
@@ -790,22 +813,19 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         seed: args.seed,
         trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
         redo_ledger: args.redo,
+        redo_reason: args.redo_reason,
         collie_ablation: args.collie_ablation,
         registry_dir: args.registry,
         workspace_root: None,
         proving_ground_bin: args.proving_ground_bin,
         lock_path: args.lock_path,
         ndjson_out: args.ndjson,
-        json_out: args.json,
+        json_out: Some(args.json),
         reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
     };
     match run_competitive_campaign(&req) {
         Ok(report) => {
-            if req.json_out.is_none() {
-                if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    println!("{json}");
-                }
-            } else if let Some(md) = report.format_collie_markdown() {
+            if let Some(md) = report.format_collie_markdown() {
                 print!("{md}");
             }
             ExitCode::SUCCESS
@@ -1191,6 +1211,11 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         (false, false) => ValgrindPolicy::Auto,
     };
 
+    let worker_rebuild_policy = if args.no_worker_rebuild {
+        WorkerRebuildPolicy::FailClosed
+    } else {
+        WorkerRebuildPolicy::AutoRebuild
+    };
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = MicroRunRequest {
         target,
@@ -1205,6 +1230,7 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,
         counted_worker_bin: args.counted_worker_bin,
+        worker_rebuild_policy,
         wall_worker_bin: args.wall_worker_bin,
         valgrind_bin: args.valgrind_bin,
         valgrind_container_image: args.valgrind_container_image,
@@ -1300,11 +1326,11 @@ fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
 }
 
 fn run_publish_cli(args: PublishArgs) -> ExitCode {
-    if args.min_blocks < goodfetch_bench::stats::MIN_PAIRED_BLOCKS {
+    if args.min_blocks < goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS {
         eprintln!(
             "error: `--min-blocks` ({}) must be at least {} (ADR 0025)",
             args.min_blocks,
-            goodfetch_bench::stats::MIN_PAIRED_BLOCKS
+            goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS
         );
         return ExitCode::from(2);
     }
@@ -1332,6 +1358,7 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         correction_link: args.correction_link,
         min_blocks: args.min_blocks,
         proving_ground_seed: args.seed,
+        calibration_config: args.calibration_config,
     };
     match publish_run(&request) {
         Ok(outcome) => {
@@ -1348,5 +1375,29 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_json_defaults_to_targets_compare_report_path() {
+        let cli = Cli::try_parse_from(["goodfetch-bench", "compare"])
+            .expect("default compare args parse");
+        let Command::Compare(args) = cli.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(args.json, PathBuf::from(DEFAULT_COMPARE_REPORT));
+        assert_eq!(args.json, PathBuf::from("target/bench/compare-report.json"));
+
+        let custom =
+            Cli::try_parse_from(["goodfetch-bench", "compare", "--json", "custom/report.json"])
+                .expect("explicit --json compare args parse");
+        let Command::Compare(custom_args) = custom.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(custom_args.json, PathBuf::from("custom/report.json"));
     }
 }

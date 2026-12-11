@@ -66,18 +66,24 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
     assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
     assert_eq!(run.surviving_children, 0);
     assert!(
-        run.usage.cpu.total_seconds() > 0.01,
+        run.usage
+            .cpu
+            .copied_value()
+            .is_some_and(|c| c.total_seconds() > 0.01),
         "expected measurable CPU·s, got {:?}",
         run.usage.cpu
     );
     assert!(
-        run.usage.peak_memory_bytes >= 6 * 1024 * 1024,
-        "expected >= 6 MiB peak memory across parent+child, got {}",
+        run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024,
+        "expected >= 6 MiB peak memory across parent+child, got {:?}",
         run.usage.peak_memory_bytes
     );
     assert!(
-        run.usage.ram_gb_seconds > 0.0,
-        "expected positive RAM·GB·s, got {}",
+        run.usage
+            .ram_gb_seconds
+            .copied_value()
+            .is_some_and(|v| v > 0.0),
+        "expected positive RAM·GB·s, got {:?}",
         run.usage.ram_gb_seconds
     );
     assert!(
@@ -85,8 +91,14 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         "expected at least one memory sample"
     );
     assert!(
-        run.usage.memory_breakdown.pss_bytes.unwrap_or(0) > 0,
-        "expected smaps_rollup PSS reading"
+        run.usage
+            .memory_sample
+            .sum_pss_bytes
+            .copied_value()
+            .unwrap_or(0)
+            > 0,
+        "expected smaps_rollup sum(PSS) reading, got {:?}",
+        run.usage.memory_sample
     );
 
     let child_pid: i32 = std::fs::read_to_string(&pid_file)
@@ -120,7 +132,36 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         .expect("build Linux HostIdentity");
     assert_eq!(identity.capabilities.os, "linux");
     assert!(identity.capabilities.can_evict_executable_page_cache);
-    assert!(identity.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.hard.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.host_hard_hash.starts_with("sha256:"));
+    assert_eq!(identity.host_hard_hash, identity.hard.host_hard_hash());
+}
+
+#[test]
+fn linux_cold_wall_clock_is_decoupled_from_memory_sampler_interval() {
+    let backend = LinuxHostBackend::new();
+    // Run a very fast sub-25ms executable with a large 200ms memory sampler interval.
+    // Because exit detection uses blocking waitid(WNOWAIT) on a dedicated waiter thread,
+    // wall_seconds must reflect actual execution time rather than quantizing to 200ms.
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        page_cache: PageCacheMode::Cold,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(200),
+    };
+
+    let run = backend.run_workload(&spec).expect("run fast cold command");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+    assert!(
+        run.usage.wall_seconds < 0.15,
+        "sub-25ms cold workload wall_seconds ({:.4}s) must not be quantized to 200ms sample_interval",
+        run.usage.wall_seconds
+    );
 }
 
 #[test]

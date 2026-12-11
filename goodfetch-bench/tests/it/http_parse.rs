@@ -122,7 +122,11 @@ fn parse_extract_brick_runs_in_counted_mode(
             .expect("counted")
             .counted_work;
         assert!(
-            work.get("F1.rule_list_builds").copied().unwrap_or(0) > 0,
+            work.value()
+                .and_then(|m| m.get("F1.rule_list_builds"))
+                .copied()
+                .unwrap_or(0)
+                > 0,
             "real FilterLists cleanup must record F1.rule_list_builds: {work:?}"
         );
     }

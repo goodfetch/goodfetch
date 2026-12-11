@@ -4,9 +4,9 @@ Decided in [ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and
 
 ### What gates a change
 
-- **Only counted figures fail a change:** instructions and heap metrics per benchmark, protocol and render counts per scenario, and bundle bytes. No check on a GitHub-hosted runner compares a duration with a threshold.
+- **Only counted figures fail a change:** deterministic `Counted work` (`just counts --fast`), protocol/MCP/import count snapshots, compiled bundle bytes, and — when run on demand under `xtask perf` — instructions and heap metrics per benchmark. Under the Two-Speed Operating Model ([ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and-time-is-measured-on-the-reference-host.md), 2026-12-09 amendment `D3`), merge gates stay deterministic and under 30 seconds with zero wall-clock gates and zero fleet pause, while Valgrind-backed Callgrind/DHAT (`xtask perf`, `just counts --deep`), RSS ceilings, open-loop generators, soaks, Sinks, Proving ground headroom, Kennel, `Goodfetch Chromium` paired benchmarks, AI Evaluations, and competitor runs execute strictly on demand. No check on a GitHub-hosted runner compares a duration with a threshold.
   _Why:_ shared runners vary by about 2.7% in wall time, and instruction counts of one binary on one machine repeat exactly.
-- **No test asserts elapsed time, a rate or a duration.** Time is measured only by the Performance series and the benchmark, both Live checks.
+- **No test asserts elapsed time, a rate or a duration.** Time is measured only by on-demand paired benchmarks (`goodfetch-bench`, `tango-bench`) and the `HostIdentityHard`-keyed `Performance series` (checked by Apache Otava and `FACF` noisy bisection).
 - **Until M1's optimization pass, the counted figures inform and fail nothing,** a dated waiver of the [Quality register](../../TESTING.md#exceptions) (X20) ([ADR 0134](../adr/0134-absolute-ceilings-and-performance-targets-join-the-per-change-budget-and-m1-ends-with-an-optimization-pass.md), as amended on 2026-10-22; extended to `drift.reference` by [ADR 0140](../adr/0140-every-shared-per-unit-path-has-one-owner-module-a-cost-contract-of-counted-work-and-a-benchmark.md)'s note of 2026-12-09). `xtask perf` lists each figure past its threshold, over its ceiling, or over its pinned reference limit, with its change or value, as a `note[performance-change]`, `note[over-ceiling]`, or `note[drift-reference]` line in the gate's log, and no pull request needs a "Performance change" section or acceptance comment. A broken measurement still fails: a benchmark that fails its admission, a ceiling whose figure the head lost, or a pinned reference build that measured none of the head's figures (`drift-reference-not-measured`). The switch is the constant `GATING` in `xtask/src/perf/budget.rs`; `#1933` sets it back to `Enforced`, and the acceptance, ceiling, and reference drift rules below gate from then on.
 
 ### Benchmarks
@@ -25,7 +25,7 @@ Decided in [ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and
 ### The comparison with the base
 
 - **`xtask perf` measures the base and the head in the same job, on the same runner:** on a pull request, the merge commit against its first parent, the base branch's head, so the head adds exactly the pull request's change; the group's base in the merge queue. Never a stored figure from another machine.
-- **The gate trips at +5%** on instructions, total allocations, total bytes or bytes at the global maximum of any benchmark, and at **+5 kB brotli** on any size-limit entry. No entry exists yet: `.size-limit.json` comes with the entries of the TypeScript packages ([ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and-time-is-measured-on-the-reference-host.md); #1415 owns the list), and until then `xtask perf` measures no size.
+- **The gate trips at +5%** on instructions, total allocations, total bytes or bytes at the global maximum of any benchmark, and at **+5 kB brotli** on any `size-limit` entry. `.size-limit.json` defines the TypeScript SDK, adapter, and integration package entries (migrating to compiled `dist/` outputs under `size-limit@14.3.0` per ADR 0071's 2026-12-09 amendment). Website lab Web Vitals (`LCP`, `CLS`, `INP`/`LoAF`) are measured with Playwright and browser `PerformanceObserver` (`D7`, zero Lighthouse CI).
 - **Once the budget gates again, a tripped pull request passes only with a "Performance change" section** in its body, listing each tripped figure with its measured change and reason, accepted explicitly by the owner when merging ([ADR 0133](../adr/0133-agent-work-follows-the-matt-pocock-skills-as-written-and-the-fresh-review-is-retired.md)).
   - Each line names the figure as the table does, with a change at least the measured one: `- goodfetch-frontier/instructions::admission::admit/one_heavy_domain_and_a_thousand_small instructions: +5.10%, <reason>`, or `- size-limit/<entry> brotli: +6.20 kB, <reason>`.
   - The owner accepts with a comment saying "Performance change accepted" and naming the head SHA, then re-runs the `perf` job with `gh run rerun <run-id> --job <job-id>`. Its steps are not test steps and its figures repeat exactly, so the re-run measures the same change and is no retry: nothing flaky is masked ([ADR 0135](../adr/0135-while-the-repository-is-private-the-owners-machine-runs-the-pull-request-tier-in-a-throwaway-linux-vm-and-private-fuzzing-nightly.md), as amended on 2026-10-19). The same holds for `size` where it gates. "all green" still refuses a run whose earlier attempt failed a `Test` step.
@@ -95,12 +95,12 @@ Decided in [ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and
 
 | Check | Suite |
 |---|---|
-| Count snapshots in unit tests | Quick |
-| Count snapshots against the binary, the Python import set | Pre-merge (Linux x64); Release on every cell |
-| `xtask perf` against the base, and benchmark admission | Pre-merge (Linux x64); Release adds Linux arm64 |
-| Resident-memory ceilings | Release, every OS |
+| Count snapshots in unit tests and deterministic `just counts --fast` | Quick and merge gate (`< 30 s`, Two-Speed `D3`) |
+| Count snapshots against the binary, the Python import set, compiled bundle-size checks | Merge gate (`T1`/`T2`); Release on every cell |
+| `xtask perf` (Callgrind/DHAT) against the base, `just counts --deep`, and benchmark admission | On demand (`T3` / `just perf`); Release adds Linux arm64 |
+| Resident-memory ceilings (whole-tree cgroup v2 `sum(PSS)` / macOS recursive `phys_footprint`) | On demand (`just rss`) and Release, every OS |
 | Absolute ceilings | with `xtask perf` |
-| The Frontier at scale (up to 100,000 URLs outside the Release suite) and the Daemon soak | Pre-merge (Linux x64, Windows x64 under Wine); Release, every OS |
-| Performance targets and the Spider comparison | the owner's machine, before each owner test; never a suite |
-| Drift check against the last release | the daily test-health job |
-| Performance series | a nightly Live check on the owner's machine when it is on, labelled with that machine; the rented reference host is declined while there is no revenue (ADR 0076). |
+| The Frontier at scale (up to 100,000 URLs outside the Release suite) and the Daemon soak | Pre-merge (Linux x64, Windows x64 under Wine); Release, every OS; multi-hour soaks on demand |
+| Paired Rust wall microbenchmarks (`tango-bench`), Performance targets, `Goodfetch Chromium` vs `Control build` (`D6`), and `goodfetch-bench` comparisons | On demand on a quiet host under the exclusive host lock; never a per-PR merge gate |
+| Drift check against the last release | On-demand test-health check |
+| Performance series | Persisted on demand per `HostIdentityHard` SHA-256 (zero server crons), checked by Apache Otava and `FACF` noisy bisection; the rented reference host is declined while there is no revenue (ADR 0076). |

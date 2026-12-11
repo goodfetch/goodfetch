@@ -3252,7 +3252,7 @@ done\n",
                     path: "/sites/2/1".to_owned(),
                     title: "Oak Bench & Co.".to_owned(),
                     paragraphs: vec![
-                        "Oak Bench is piece number 1 of the catalogue. Brass hinges hold the lid square across every season. Cedar rails resist damp along the boathouse wall. Each plank is planed flat before oiling.".to_owned(),
+                        "Oak Bench is piece number 1 of the catalogue. Brass hinges hold the lid square across every season. Cedar rails resist damp along the boathouse wall. Each plank is planned flat before oiling.".to_owned(),
                         "Harbour crews stack spare oars beside the dry loft. Fresh hemp line dries faster on slatted racks. Painted markers show the draft at every slipway. Morning fog clears quickly once the wind turns.".to_owned(),
                         "Toolboxes remain latched while the launch crosses the chop. Iron cleats bolt cleanly through oak gunwales. Spare lanterns hang dry beneath the forward thwart. Canvas covers shed rain before it pools.".to_owned(),
                     ],

@@ -4,15 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import importlib.util
 import socketserver
 import stat
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
-import adapter
+if TYPE_CHECKING:
+    from types import ModuleType
+
+
+def _load_adapter() -> ModuleType:
+    """Load the sibling `adapter.py` regardless of working directory."""
+    adapter_path = Path(__file__).resolve().parent / "adapter.py"
+    spec = importlib.util.spec_from_file_location("adapter", adapter_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load adapter module from {adapter_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["adapter"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+adapter = _load_adapter()
 
 
 class _FixtureHandler(http.server.BaseHTTPRequestHandler):

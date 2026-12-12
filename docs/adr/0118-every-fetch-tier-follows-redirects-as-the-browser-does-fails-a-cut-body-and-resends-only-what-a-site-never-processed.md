@@ -233,3 +233,19 @@ Their classes are `TooManyRedirectsError` and `ResponseTruncatedError` under ADR
   - [Proving ground: ported HTTP-incident, access-policy and identity pages](https://github.com/goodfetch/goodfetch/issues/162) gains the pages the cases need: each kind of cut body, GOAWAY, REFUSED_STREAM, a 421, `HTTP_1_1_REQUIRED`, `ENHANCE_YOUR_CALM`, a keep-alive connection closed at reuse, `Retry-After` in each form and on a 3xx, refresh stubs, and a host whose IPv6 path drops packets.
   - [Decoding a response the same way on every tier](https://github.com/goodfetch/goodfetch/issues/550) keeps the mislabelled `Content-Encoding` of row H25.
 - **The `prototype/sdk-api` sketch** holds the two classes in the Collie client's `page` files, `retryAfter` on `BlockedError` and `ResponseUnavailableError`, the three settings in Foxhound's `settings` and `politeness` files, and a snippet in each language. Rows U12, U13, H02, H05, H07, H15 and H24 of its pitfall catalog close as Handled.
+
+## Evidence before accepting or repeating a request (2026-12-12)
+
+These decisions set the requirements for [#4880](https://github.com/goodfetch/goodfetch/issues/4880). They resolve the open browser exception in the #759 note and ADR 0067. A received bare carriage return must fail with `navigation_failed` on both paths before any resulting cookie, redirect or Page state can be used. The existing treatment of a bare line feed remains.
+
+- The later #1732 completion rule supersedes a length-only test. A live browser response capable of carrying a body is cut if completion reports zero network bytes including headers, even with coding or chunking. Exclude HEAD, 1xx, 204, 304, cache and service-worker answers. An empty body with counted headers is valid. Keep a cut out of the handler and cache, report `response_truncated` under ordinary retry accounting and preserve the disconnect on replay, including revisits.
+- Where charset verification requires a second GET, charge it and repeat all applicable admission checks. Only a complete response with the same URL, status and decoded bytes validates the first document. On mismatch or uncertainty, withhold it and report the reason. A change alone proves no cut. Preserve refusals and waits. Never substitute the second page, issue a third verification or contact the live site during strict replay.
+- A generic HTTP/2 failure may slow a domain but cannot justify a resend. A shutdown qualifies only with positive evidence that this hop was unprocessed, such as a remote `NO_ERROR` GOAWAY whose last processed stream precedes ours. Preserve the other protocol and origin conditions above. At most one permitted resend uses a fresh connection, keeps the Permit and charges bytes to Usage.
+
+### One optional recovery after a site 429
+
+[#4754](https://github.com/goodfetch/goodfetch/issues/4754) adds one opt-in exception for a live site's otherwise terminal `rate_limit` block on an original plain document GET. A rewritten method, a handled status, a cut, an uncertain Effect or a response from a proxy, robots check, recording or provider cannot qualify. Keep a trusted wait even on a cut.
+
+The observing Run judges the delay when requested, using dispatch time for a handler-reported deadline. With backoff enabled the bound is the larger of its effective ceiling and `politeness.retry_after.max`. An excessive delay holds unsent work on that key until expiry. Other sharing Runs assess the remaining wait on admission. A redirect's requested wait stays local to its chain.
+
+Before retrying the original Crawl request, prove consumption of the allowance through the existing durable batch. If that cannot happen in time, keep the block with its reason. Never force a flush or replace an uncertain send after interruption. Recheck cancellation, deadline, retry budget, Limits and ordinary admission at every applicable hop. No redirect renews the allowance.

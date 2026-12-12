@@ -138,3 +138,9 @@ Failure point 7 becomes **typed** in all three languages, with no change to the 
   - pain 23 (`rel-incorrect-incomplete`) cites it for files that are never left partial.
 - **Other tickets of the map.** [Close the pain coverage matrix](https://github.com/goodfetch/goodfetch/issues/485) receives P48's and P53's filled rows and scenario 05's failure point 7, now typed.
 - **The `prototype/sdk-api` sketch** holds the two classes in its `results` files for each language, with `saveAs`'s notes in its `output`, `page` and `run` files.
+
+## Installation and power loss (2026-12-12)
+
+[#4881](https://github.com/goodfetch/goodfetch/issues/4881) narrows the guarantee that a failed save preserves the prior destination to failures **before replacement**. The writer stages the complete file in a hidden sibling. On critical engine storage refuse a new file before writing. Preserve the existing distinction between path and storage errors.
+
+If replacement succeeds and synchronizing the parent directory then fails, the complete file has been installed. Report `file_write_failed` with the destination side (`program` for a program path), completed replacement and unconfirmed survival of a power cut. An unsupported directory sync follows the existing platform rule. Never roll back or retry automatically, since a later writer may already have replaced the file. Apply this boundary to Attached writes and each SDK's Daemon saves. A save error cannot erase the primary Run outcome.

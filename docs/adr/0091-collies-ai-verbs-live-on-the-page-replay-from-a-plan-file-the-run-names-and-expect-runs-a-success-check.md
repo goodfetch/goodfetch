@@ -160,3 +160,11 @@ A navigation an AI step starts toward a domain the run's policy forbids raises t
   - Mapping the catalog to each language and surface: the per-language forms of `expect`, `not` and the overloads.
 - **TESTING.md** gains AI verb conformance cases.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `ai` files for each language.
+
+## Evidence at selection, replay and completion (2026-12-12)
+
+[#4762](https://github.com/goodfetch/goodfetch/issues/4762) keeps the ordinary SDK observation default. MCP and the CLI agent command use the bounded AI view with omissions indicated and controls only on request. An Element reference, a position, a partial list or model confidence cannot prove uniqueness. Match the intent and owning entity against the authorized alternatives on first selection and recheck the Target fingerprint when replaying. Refuse an ambiguous choice without expanding the observation.
+
+A Plan match performs no provider initialization, disclosure prompt, reservation or model call (ADR 0009). A second opinion requires a separate explicit request with its own authority, applicable Limits, Model allowance and visible Usage. Frozen replay permits none. Keep the one Repair for an eligible drifted verb separate from the Agent's bounded live continuation.
+
+For an opt-in Success check on one action, compare a pre-input baseline with fresh evidence tied to the intended Page, operation and entity. A prior or unrelated success message cannot prove this action succeeded. Missing proof cannot trigger a second send, reopen an Effect or replace the Run's Verdict.

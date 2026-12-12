@@ -68,6 +68,12 @@ env:
 
 On a node of any other kind the label is absent and the value is empty. `GOODFETCH_EKS_FARGATE_PROFILE` is the one deployment variable that may be empty, so the same pod spec works on every node. Without it, a pod on Fargate looks like any pod under Kubernetes' `RuntimeDefault` seccomp profile, and every browser launch is refused with `browser_sandbox_unavailable`. Don't let a browser without a sandbox open sites you don't trust.
 
+## Checking a file after a failed save
+
+Before replacement, a failed save leaves the previous file in place, or the path absent if there was no file. After replacement, synchronizing the parent directory can still fail. In that case the complete new file was installed, but a power cut could lose the change (ADR 0116).
+
+If you see `file_write_failed`, check the destination before retrying. For a file saved by your program over a Daemon connection, check the program's machine. Confirm the file belongs to this save before doing anything with it. Another writer may already have replaced it again. Avoid deleting it or repeating a browser action just because the save reported an error.
+
 ## When a Limit holds a Run already going
 
 A Limit set or raised while a Run is going (`usage set`, `usage raise`) holds the Run's next charge when the process that changed it is the one working the Run: the Daemon you asked, or a program's own engine. A Run another process works, such as an engine a program started itself while you ask the Daemon, reads the Limits again before it takes its next Slice, and `usage.ledger_read_interval` after its last read at the latest: one second unless you set it. Until then it charges only what its Slices already hold, and a Run no Limit held goes on for at most that interval.
@@ -80,6 +86,10 @@ version = "0.1"
 [settings.usage]
 ledger_read_interval = 100
 ```
+
+## Charges after an interrupted Run
+
+Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. A default crawl can charge an outstanding Slice in full. For example, if it used four units of a ten-unit Slice before the crash, the Limit can still lose all ten. Unreadable state can also leave the full Slice charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
 ## The age notice
 

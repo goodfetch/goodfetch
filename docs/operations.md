@@ -89,7 +89,7 @@ ledger_read_interval = 100
 
 ## Charges after an interrupted Run
 
-Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. A default crawl can charge an outstanding Slice in full. For example, if it used four units of a ten-unit Slice before the crash, the Limit can still lose all ten. Unreadable state can also leave the full Slice charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
+Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. If the state is unreadable, a whole outstanding Slice can remain charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
 ## The age notice
 

@@ -107,11 +107,15 @@ ADR 0142 calls for the first enabled page, age or byte threshold to close a batc
 
 A handler can read its own staged value by key. Lists of keys, Records, errors and Dataset counts read committed state. A read does not force a commit. If the attempt fails, the staged change goes with it. An independent write through the program's Run waits for its own commit and can survive the failed attempt.
 
-The retained-state budget (`run_state.memory.budget`, 64 MiB by default) covers the Frontier, Leases and pending changes. With an enabled trigger, pressure can evict committed state without bringing the next batch forward. With all three disabled, allow a positive budget for pending work and a write on pressure or exhaustion. A zero budget requires an active trigger and still allows pending changes while committed state is read from the run file.
+The retained-state budget (`run_state.memory.budget`, 64 MiB by default) covers the Frontier, Leases and pending changes. With an enabled trigger, pressure can evict committed state without bringing the next batch forward. With all three triggers disabled, ADR 0142 requires a positive budget and a write on memory pressure or exhaustion. That safeguard still needs verification in [#4780](https://github.com/goodfetch/goodfetch/issues/4780). Keep a page or age trigger enabled instead of relying on the budget alone to limit pending work. A zero budget requires an active trigger and still allows pending changes while committed state is read from the run file.
 
 A successful clean stop writes and syncs outstanding changes even at `off`. After a crash, check existing deliveries before repeating any work. A local rollback cannot undo a write already accepted by a Sink. The sent mark of a declared Effect has its own [synchronization rule](effects.md#before-the-first-send).
 
-Use `config explain` to see the effective settings and their sources. The Run report identifies weakened settings. The Audit log and Usage ledger have separate guarantees. See [charges after an interrupted Run](operations.md#charges-after-an-interrupted-run).
+Use `config explain` to see the effective settings and their sources. The Run report identifies weakened settings. The Audit log and Usage ledger have separate guarantees.
+
+## Charges after an interrupted Run
+
+Check the Usage ledger before retrying a crawl after a crash. With the default settings, the Limit can lose an entire outstanding Slice even if the crawl used only four of its ten units. Unreadable state can also leave the full Slice charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
 ## Browser recycling
 

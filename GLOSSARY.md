@@ -333,7 +333,7 @@ A consistent, self-contained copy of a run's state from which the run can resume
 _Avoid_: snapshot, savepoint, backup
 
 **Durability level**:
-What a run's state survives, chosen per run with `run_state.durability`, each value a preset of the batch settings (`run_state.batch.*` and `run_state.commit_interval`), which a person may also set one by one: a crash or a power cut can require repeating the last Run-state batch and attempts in flight at `batch`, the default preset; nothing but the attempts in flight at `full`; nothing to a process crash, and recent commits to a power cut, at `fast`; nothing to a process crash, and at most one `run_state.commit_interval` to a power cut, at `periodic`; at `off` an unclean Run folder is discarded. A clean stop loses nothing at any level.
+What a Run's state survives. Each value of `run_state.durability` sets a preset for `run_state.batch.*` and `run_state.commit_interval`, which a person can also set individually. A process crash can require repeating attempts in flight at `full`, `fast` and `periodic`. At `batch`, the default, up to one Run-state batch can also need repeating. A power cut has the same effect at `full` and `batch`. It can also roll back recent commits at `fast` or up to one `run_state.commit_interval` of work at `periodic`. At `off`, recovery discards the unclean Run folder. A clean stop loses nothing at any level.
 _Avoid_: persistence mode, sync mode, fsync mode
 
 **Run state**:

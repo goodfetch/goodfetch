@@ -1400,11 +1400,13 @@ mod tests {
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
                 main_text: Some("Oak Bench & Co.".to_owned()),
+                format: None,
                 bytes: 15,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
         };
         let mut violations = Vec::new();
         let ok = check_extraction_oracle(&output, &answers, 1, &mut violations);
@@ -1437,11 +1439,13 @@ mod tests {
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
                 main_text: Some(full_body),
+                format: None,
                 bytes: 512,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1463,11 +1467,13 @@ mod tests {
                 status: 200,
                 title: Some("Wrong Headline".to_owned()),
                 main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
+                format: None,
                 bytes: 512,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1532,6 +1538,7 @@ mod tests {
                 browser_launched,
                 elapsed_ms: 1.0,
                 collie_actions: None,
+                delivery_timing: None,
             }),
             diagnostic: None,
         }
@@ -1965,6 +1972,7 @@ mod tests {
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
                 main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
+                format: None,
                 bytes: 512,
             }],
         );

@@ -1550,6 +1550,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     status: 200,
                     title: Some(title),
                     main_text: Some(main_text),
+                    format: None,
                     bytes,
                 });
             }
@@ -1563,6 +1564,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             browser_launched: spec.render_js,
             elapsed_ms: 10.0,
             collie_actions: None,
+            delivery_timing: None,
         };
         std::fs::write(
             out_path,

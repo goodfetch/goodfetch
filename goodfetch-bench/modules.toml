@@ -70,6 +70,7 @@ compare = [
     "types",
     "validate",
     "views",
+    "witness",
 ]
 competitor = []
 extraction = [
@@ -83,7 +84,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema"]
+first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "witness"]
 gate = ["identity", "types"]
 headroom = [
     "backend",
@@ -149,5 +150,6 @@ validate = [
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
+witness = ["adapter", "extraction", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

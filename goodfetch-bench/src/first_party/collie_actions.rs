@@ -304,6 +304,7 @@ pub(super) fn execute_collie_actions_trial(
             status: 200,
             title: None,
             main_text: None,
+            format: None,
             bytes: 0,
         })
         .collect();
@@ -327,6 +328,7 @@ pub(super) fn execute_collie_actions_trial(
             provenance_forced_missing_unguarded: prov_audit.forced_missing_unguarded_mark,
             cdp_commands,
         }),
+        delivery_timing: None,
     })
 }
 

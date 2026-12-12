@@ -1652,8 +1652,14 @@ pub(crate) fn build_trial_record(
     let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
     let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
     let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
-    let extraction_verdict = (scenario == "extraction")
-        .then(|| evaluate_extraction_oracle(exec, extraction_answers, spec.expected_pages));
+    let extraction_verdict = (scenario == "extraction").then(|| {
+        evaluate_extraction_oracle(
+            exec,
+            extraction_answers,
+            spec.expected_pages,
+            crate::witness::snapshot::ExtractionFormat::from_spec(spec).ok(),
+        )
+    });
     let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
             arm_name,
@@ -1798,8 +1804,9 @@ fn evaluate_trial_verification(
         } else {
             0
         };
-        let same_work_ok = adapter_ok && verified >= spec.expected_pages;
+        let same_work_ok = adapter_ok && verdict.ok && verified >= spec.expected_pages;
         let oracle_ok = adapter_ok
+            && verdict.ok
             && observed_200 >= spec.expected_pages
             && verdict.verified_pages >= spec.expected_pages
             && false_success == 0;
@@ -1899,12 +1906,14 @@ struct ExtractionOracleVerdict {
     mean_f1: Option<f64>,
     mean_rouge_lsum: Option<f64>,
     failure_reason: Option<String>,
+    ok: bool,
 }
 
 fn evaluate_extraction_oracle(
     exec: &AdapterTrialExecution,
     answers: Option<&goodfetch_test_support::ArticleAnswers>,
     expected_pages: u64,
+    expected_format: Option<crate::witness::snapshot::ExtractionFormat>,
 ) -> ExtractionOracleVerdict {
     let Some(answers) = answers.filter(|a| !a.pages.is_empty()) else {
         return ExtractionOracleVerdict {
@@ -1914,6 +1923,7 @@ fn evaluate_extraction_oracle(
             failure_reason: Some(
                 "extraction oracle missing Proving ground `/article-answers` reference".to_owned(),
             ),
+            ok: false,
         };
     };
     let Some(output) = &exec.output else {
@@ -1922,92 +1932,28 @@ fn evaluate_extraction_oracle(
             mean_f1: None,
             mean_rouge_lsum: None,
             failure_reason: None,
+            ok: false,
         };
     };
 
-    let mut f1_sum = 0.0_f64;
-    let mut rouge_sum = 0.0_f64;
-    let mut matched_items = 0_u64;
-    let mut verified_pages = 0_u64;
-    let mut page_failures = Vec::new();
-
-    for answer in &answers.pages {
-        let mut best_score: Option<crate::extraction::PageQualityScore> = None;
-        for item in output
-            .items
-            .iter()
-            .filter(|item| item.url.ends_with(&answer.path))
-        {
-            let candidate_text = item.main_text.as_deref().unwrap_or("");
-            let score = crate::extraction::score_article_page(candidate_text, answer);
-            let replace = match best_score {
-                None => true,
-                Some(best) => {
-                    let cur_ok = score.meets_article_oracle();
-                    let best_ok = best.meets_article_oracle();
-                    (cur_ok && !best_ok)
-                        || (cur_ok == best_ok
-                            && (score.f1 > best.f1
-                                || ((score.f1 - best.f1).abs() < 1e-12
-                                    && score.rouge_lsum > best.rouge_lsum)))
-                }
-            };
-            if replace {
-                best_score = Some(score);
-            }
-        }
-        match best_score {
-            Some(score) => {
-                matched_items += 1;
-                f1_sum += score.f1;
-                rouge_sum += score.rouge_lsum;
-                if score.meets_article_oracle() {
-                    verified_pages += 1;
-                } else if page_failures.len() < 3 {
-                    page_failures.push(format!(
-                        "{}: recall={:.2} f1={:.2} (min {:.2}/{:.2})",
-                        answer.path,
-                        score.recall,
-                        score.f1,
-                        crate::extraction::MIN_ARTICLE_EXTRACTION_RECALL,
-                        crate::extraction::MIN_ARTICLE_EXTRACTION_F1
-                    ));
-                }
-            }
-            None => {
-                if page_failures.len() < 3 {
-                    page_failures.push(format!("{}: missing item", answer.path));
-                }
-            }
-        }
-    }
-
-    let (mean_f1, mean_rouge_lsum) = if matched_items == 0 && !output.ok {
+    let report = crate::witness::snapshot::verify_article_delivery(
+        &output.items,
+        answers,
+        expected_pages,
+        expected_format,
+    );
+    let (mean_f1, mean_rouge_lsum) = if report.matched_identities == 0 && !output.ok {
         (None, None)
     } else {
-        #[expect(clippy::cast_precision_loss, reason = "answer page count fits in f64")]
-        let denom = answers.pages.len() as f64;
-        (Some(f1_sum / denom), Some(rouge_sum / denom))
-    };
-
-    let failure_reason = if verified_pages < expected_pages {
-        let detail = if page_failures.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", page_failures.join("; "))
-        };
-        Some(format!(
-            "extraction oracle verified only {verified_pages}/{expected_pages} article page(s) against full reference body{detail}"
-        ))
-    } else {
-        None
+        (report.mean_f1, report.mean_rouge_lsum)
     };
 
     ExtractionOracleVerdict {
-        verified_pages,
+        verified_pages: report.verified_pages,
         mean_f1,
         mean_rouge_lsum,
-        failure_reason,
+        failure_reason: report.failure_reason,
+        ok: report.ok,
     }
 }
 
@@ -2176,6 +2122,7 @@ mod tests {
                 browser_launched: false,
                 elapsed_ms: 500.0,
                 collie_actions: None,
+                delivery_timing: None,
             }),
             diagnostic: None,
         };
@@ -2261,6 +2208,7 @@ mod tests {
                     provenance_forced_missing_unguarded: 0,
                     cdp_commands: Some(10),
                 }),
+                delivery_timing: None,
             }),
             diagnostic: None,
         };
@@ -2353,6 +2301,7 @@ mod tests {
                 browser_launched: false,
                 elapsed_ms: 200.0,
                 collie_actions: None,
+                delivery_timing: None,
             }),
             diagnostic: None,
         };
@@ -2590,6 +2539,7 @@ mod tests {
                     browser_launched: false,
                     elapsed_ms: 10.0,
                     collie_actions: None,
+                    delivery_timing: None,
                 };
                 let encoded = serde_json::to_vec(&payload).expect("encode mock output");
                 std::fs::write(out_path, encoded).expect("write mock out.json");
@@ -3597,6 +3547,7 @@ done\n",
                 browser_launched: false,
                 elapsed_ms: 250.0,
                 collie_actions: None,
+                delivery_timing: None,
             }),
             diagnostic: None,
         }
@@ -3659,6 +3610,7 @@ done\n",
                 status: 200,
                 title: Some(ans.title.clone()),
                 main_text: Some(ans.title.clone()),
+                format: None,
                 bytes: ans.title.len() as u64,
             })
             .collect();
@@ -3686,21 +3638,7 @@ done\n",
                 .is_some_and(|r| r.contains("extraction oracle") && r.contains("0/2"))
         );
 
-        let full_body_items: Vec<crate::adapter::AdapterItem> = answers
-            .pages
-            .iter()
-            .map(|ans| {
-                let body = ans.paragraphs.join("\n\n");
-                let bytes = body.len() as u64;
-                crate::adapter::AdapterItem {
-                    url: format!("http://article.localhost:8080{}", ans.path),
-                    status: 200,
-                    title: Some(ans.title.clone()),
-                    main_text: Some(body),
-                    bytes,
-                }
-            })
-            .collect();
+        let full_body_items = full_body_items_from_answers(&answers);
         let full_rec = build_extraction_test_record(
             full_body_items.clone(),
             Some(&answers),
@@ -3734,6 +3672,68 @@ done\n",
                 .failed_reason
                 .as_deref()
                 .is_some_and(|r| r.contains("/article-answers"))
+        );
+    }
+
+    fn full_body_items_from_answers(
+        answers: &goodfetch_test_support::ArticleAnswers,
+    ) -> Vec<crate::adapter::AdapterItem> {
+        answers
+            .pages
+            .iter()
+            .map(|ans| {
+                let body = ans.paragraphs.join("\n\n");
+                let bytes = body.len() as u64;
+                crate::adapter::AdapterItem {
+                    url: format!("http://article.localhost:8080{}", ans.path),
+                    status: 200,
+                    title: Some(ans.title.clone()),
+                    main_text: Some(body),
+                    format: None,
+                    bytes,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_trial_record_extraction_oracle_rejects_duplicates_and_missing() {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+        let full_body_items = full_body_items_from_answers(&answers);
+
+        // Duplicate hiding a missing article while preserving total item count (2) must fail!
+        let dup_hides_missing = vec![full_body_items[0].clone(), full_body_items[0].clone()];
+        let dup_rec = build_extraction_test_record(
+            dup_hides_missing,
+            Some(&answers),
+            &obs,
+            "att-dup-hides-missing",
+        );
+        assert!(!dup_rec.oracle_ok);
+        assert!(!dup_rec.same_work_ok);
+        assert!(
+            dup_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("missing") && r.contains("duplicates")),
+            "expected missing + duplicates failure, got {:?}",
+            dup_rec.failed_reason
+        );
+
+        // Extra duplicate even when every expected article is present must also fail multiplicity!
+        let mut extra_dup = full_body_items;
+        extra_dup.push(extra_dup[0].clone());
+        let extra_dup_rec =
+            build_extraction_test_record(extra_dup, Some(&answers), &obs, "att-extra-dup");
+        assert!(!extra_dup_rec.oracle_ok);
+        assert!(!extra_dup_rec.same_work_ok);
+        assert!(
+            extra_dup_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("duplicates")),
+            "expected duplicates failure, got {:?}",
+            extra_dup_rec.failed_reason
         );
     }
 

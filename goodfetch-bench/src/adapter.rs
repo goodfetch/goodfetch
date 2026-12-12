@@ -76,6 +76,19 @@ pub struct AdapterTrialSpec {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Lifecycle delivery timing milestones recorded from trial start (`#4775`, `#4776`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeliveryTiming {
+    /// Elapsed milliseconds from trial start to first delivered result at the consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_result_ms: Option<f64>,
+    /// Elapsed milliseconds from trial start to last consumed result at the consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consumed_ms: Option<f64>,
+    /// Elapsed milliseconds from trial start through mandatory client/engine close.
+    pub close_completed_ms: f64,
+}
+
 /// One fetched or extracted page reported by an adapter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterItem {
@@ -89,6 +102,9 @@ pub struct AdapterItem {
     /// Extracted main text content (optional except for extraction scenarios).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_text: Option<String>,
+    /// Materialized consumer format (`"text"`, `"markdown"`, etc.) when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     /// Response body size in bytes.
     #[serde(default)]
     pub bytes: u64,
@@ -118,6 +134,9 @@ pub struct AdapterTrialOutput {
     /// Optional Collie actionability and Guard-off Provenance telemetry (`#2440`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collie_actions: Option<CollieActionSummary>,
+    /// Optional delivery timing milestones through mandatory close (`#4775`, `#4776`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_timing: Option<DeliveryTiming>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.

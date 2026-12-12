@@ -51,8 +51,8 @@ use crate::ablation::collie::{
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
-    AdapterItem, AdapterTrialOutput, AdapterTrialSpec, WARM_PROTOCOL_VERSION, WarmMessageIn,
-    WarmMessageOut,
+    AdapterItem, AdapterTrialOutput, AdapterTrialSpec, DeliveryTiming, WARM_PROTOCOL_VERSION,
+    WarmMessageIn, WarmMessageOut,
 };
 use crate::bricks::build_runtime;
 use crate::chrome::{
@@ -62,6 +62,7 @@ use crate::chrome::{
 use crate::competitor::GuaranteeAxis;
 use crate::network::SharedFixtureDnsResolver;
 use crate::schema::MicroError;
+use crate::witness::snapshot::{DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState};
 
 /// Returns the host core count used to size the Foxhound first-party adapter's
 /// Tokio worker and blocking thread pools, matching host parallelism instead of
@@ -522,6 +523,9 @@ fn trial_output_from_result(
     match result {
         Ok(mut out) => {
             out.elapsed_ms = elapsed_ms;
+            if let Some(timing) = out.delivery_timing.as_mut() {
+                timing.close_completed_ms = elapsed_ms;
+            }
             out
         }
         Err(err) => AdapterTrialOutput {
@@ -532,6 +536,11 @@ fn trial_output_from_result(
             browser_launched: err.browser_launched,
             elapsed_ms,
             collie_actions: None,
+            delivery_timing: Some(DeliveryTiming {
+                first_result_ms: None,
+                last_consumed_ms: None,
+                close_completed_ms: elapsed_ms,
+            }),
         },
     }
 }
@@ -539,12 +548,13 @@ fn trial_output_from_result(
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
 fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
     let started = Instant::now();
-    let result = execute_foxhound_inner(spec);
+    let result = execute_foxhound_inner(spec, started);
     trial_output_from_result(result, started.elapsed().as_secs_f64() * 1000.0)
 }
 
 fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
+    started: Instant,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
@@ -559,6 +569,7 @@ fn execute_foxhound_inner(
         Some("attached") => EngineTransportMode::Attached,
         _ => EngineTransportMode::Linked,
     };
+    let requested_format = ExtractionFormat::from_spec(spec)?;
     let cfg = foxhound_settings_for_scenario(
         &spec.scenario,
         spec.guarantee_axis,
@@ -588,7 +599,8 @@ fn execute_foxhound_inner(
             &spec.seed_url,
             &cfg.settings_json,
             cfg.extraction_enabled,
-            spec.expected_pages,
+            requested_format,
+            started,
             &label,
         )?,
         (None, EngineTransportMode::Linked) => {
@@ -602,7 +614,8 @@ fn execute_foxhound_inner(
                 &spec.seed_url,
                 &cfg.settings_json,
                 cfg.extraction_enabled,
-                spec.expected_pages,
+                requested_format,
+                started,
                 &label,
             )?
         }
@@ -614,15 +627,73 @@ fn execute_foxhound_inner(
             &spec.seed_url,
             &cfg.settings_json,
             cfg.extraction_enabled,
-            spec.expected_pages,
+            requested_format,
+            started,
             &label,
         )?,
     };
 
+    let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(build_foxhound_trial_output(
+        spec,
+        cfg.extraction_enabled,
+        crawl_result,
+        close_completed_ms,
+    ))
+}
+
+fn build_foxhound_trial_output(
+    spec: &AdapterTrialSpec,
+    extraction_enabled: bool,
+    crawl_result: FoxhoundCrawlOutcome,
+    close_completed_ms: f64,
+) -> AdapterTrialOutput {
+    let delivery_timing = Some(DeliveryTiming {
+        first_result_ms: crawl_result.first_result_ms,
+        last_consumed_ms: crawl_result.last_consumed_ms,
+        close_completed_ms,
+    });
+
+    if let Some(delivery_err) = crawl_result.delivery_error {
+        return AdapterTrialOutput {
+            ok: false,
+            error: Some(delivery_err),
+            pages_fetched: crawl_result.succeeded,
+            items: crawl_result.items,
+            browser_launched: crawl_result.browser_launched,
+            elapsed_ms: close_completed_ms,
+            collie_actions: None,
+            delivery_timing,
+        };
+    }
+
     // Never query Proving ground `/observations` or issue duplicate HTTP fetches:
     // items and counts come strictly from Foxhound's own crawl report / dataset.
+    if extraction_enabled {
+        let delivered = crawl_result.items.len() as u64;
+        let ok = delivered == spec.expected_pages && crawl_result.succeeded >= spec.expected_pages;
+        let error = if ok {
+            None
+        } else {
+            Some(format!(
+                "Foxhound delivered {delivered}/{} extracted articles (fetched {})",
+                spec.expected_pages, crawl_result.succeeded
+            ))
+        };
+        return AdapterTrialOutput {
+            ok,
+            error,
+            pages_fetched: crawl_result.succeeded,
+            items: crawl_result.items,
+            browser_launched: crawl_result.browser_launched,
+            elapsed_ms: close_completed_ms,
+            collie_actions: None,
+            delivery_timing,
+        };
+    }
+
     let pages_fetched = (crawl_result.items.len() as u64).max(crawl_result.succeeded);
-    Ok(AdapterTrialOutput {
+    AdapterTrialOutput {
         ok: pages_fetched >= spec.expected_pages,
         error: if pages_fetched >= spec.expected_pages {
             None
@@ -635,9 +706,10 @@ fn execute_foxhound_inner(
         pages_fetched,
         items: crawl_result.items,
         browser_launched: crawl_result.browser_launched,
-        elapsed_ms: 0.0,
+        elapsed_ms: close_completed_ms,
         collie_actions: None,
-    })
+        delivery_timing,
+    }
 }
 
 /// Returns whether `fetch_tier` may launch Chrome for Testing (`"browser"` or `"auto"`).
@@ -745,6 +817,9 @@ struct FoxhoundCrawlOutcome {
     items: Vec<AdapterItem>,
     report_browser_time_ms: u64,
     browser_launched: bool,
+    delivery_error: Option<String>,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
 }
 
 fn linked_browser_launched(work: &CountedWork, report_browser_time_ms: u64) -> bool {
@@ -780,7 +855,7 @@ fn finalize_linked_crawl_result(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, extraction flag, and label"
+    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, extraction format, start clock, and label"
 )]
 fn run_foxhound_linked_crawl(
     home_dir: &Path,
@@ -790,7 +865,8 @@ fn run_foxhound_linked_crawl(
     start_url: &str,
     settings: &Value,
     read_dataset: bool,
-    expected_pages: u64,
+    requested_format: ExtractionFormat,
+    started: Instant,
     label: &str,
 ) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
     let work = metrics.counted_work().clone();
@@ -820,7 +896,8 @@ fn run_foxhound_linked_crawl(
                 start_url,
                 settings,
                 read_dataset,
-                expected_pages,
+                requested_format,
+                started,
                 label,
             )
         },
@@ -1000,7 +1077,7 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, fetch tier, seed, settings, extraction flag, and label"
+    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, fetch tier, seed, settings, extraction format, start clock, and label"
 )]
 fn run_foxhound_attached_crawl(
     explicit_bin: Option<&Path>,
@@ -1010,7 +1087,8 @@ fn run_foxhound_attached_crawl(
     start_url: &str,
     settings: &Value,
     read_dataset: bool,
-    expected_pages: u64,
+    requested_format: ExtractionFormat,
+    started: Instant,
     label: &str,
 ) -> Result<FoxhoundCrawlOutcome, MicroError> {
     let bin_name = if cfg!(windows) {
@@ -1047,7 +1125,8 @@ fn run_foxhound_attached_crawl(
                 start_url,
                 settings,
                 read_dataset,
-                expected_pages,
+                requested_format,
+                started,
                 label,
             )
         },
@@ -1057,13 +1136,18 @@ fn run_foxhound_attached_crawl(
     Ok(out)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "JSON-RPC crawl driver takes reader, writer, seed, settings, dataset drain toggle, extraction format, start clock, and diagnostic label"
+)]
 async fn drive_foxhound_crawl<R, W>(
     reader: R,
     mut writer: W,
     start_url: &str,
     settings: &Value,
     read_dataset: bool,
-    expected_pages: u64,
+    requested_format: ExtractionFormat,
+    started: Instant,
     label: &str,
 ) -> Result<FoxhoundCrawlOutcome, MicroError>
 where
@@ -1089,7 +1173,7 @@ where
     check_rpc_ok(&hello, "hello", label)?;
 
     let extraction_formats = if read_dataset {
-        json!({ "text": true, "metadata": true })
+        requested_format.crawl_formats_json()
     } else {
         json!({})
     };
@@ -1130,71 +1214,91 @@ where
         });
     }
 
-    let mut items = Vec::new();
-    if read_dataset {
-        let page_resp = rpc_call(
-            &mut lines,
-            &mut writer,
-            4,
-            "dataset.page",
-            &json!({
-                "run_id": "compare-layer3",
-                "dataset": "pages",
-                "limit": expected_pages.clamp(1, 1_000),
-            }),
-            label,
-        )
-        .await?;
-        check_rpc_ok(&page_resp, "dataset.page", label)?;
-        items = decode_dataset_page_items(&page_resp);
-    }
-    let _ = writer.shutdown().await;
     let succeeded = report["requests"]["succeeded"]
         .as_u64()
         .or_else(|| report["pages"]["succeeded"].as_u64())
         .or_else(|| report["counts"]["succeeded"].as_u64())
         .unwrap_or(0);
     let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
+
+    let (items, delivery_error, first_result_ms, last_consumed_ms) = if read_dataset {
+        drain_foxhound_dataset_pages(&mut lines, &mut writer, requested_format, started, label)
+            .await
+    } else {
+        (Vec::new(), None, None, None)
+    };
+
+    let _ = writer.shutdown().await;
     Ok(FoxhoundCrawlOutcome {
         succeeded,
         items,
         report_browser_time_ms,
         browser_launched: false,
+        delivery_error,
+        first_result_ms,
+        last_consumed_ms,
     })
 }
 
-fn decode_dataset_page_items(page_resp: &Value) -> Vec<AdapterItem> {
-    let mut items = Vec::new();
-    let Some(records) = page_resp["result"]["records"].as_array() else {
-        return items;
-    };
-    for rec in records {
-        let url = rec["value"]["url"]
-            .as_str()
-            .or_else(|| rec["url"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        let title = rec["value"]["metadata"]["title"]
-            .as_str()
-            .or_else(|| rec["value"]["title"].as_str())
-            .map(str::to_owned);
-        let main_text = rec["value"]["text"]
-            .as_str()
-            .or_else(|| rec["value"]["markdown"].as_str())
-            .or_else(|| rec["value"]["main_text"].as_str())
-            .map(str::to_owned);
-        let bytes = main_text.as_deref().map_or(0, str::len) as u64;
-        if !url.is_empty() {
-            items.push(AdapterItem {
-                url,
-                status: 200,
-                title,
-                main_text,
-                bytes,
-            });
+async fn drain_foxhound_dataset_pages<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    requested_format: ExtractionFormat,
+    started: Instant,
+    label: &str,
+) -> (Vec<AdapterItem>, Option<String>, Option<f64>, Option<f64>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut next_rpc_id = 4_u64;
+    let mut state = SnapshotDrainState::new(DATASET_PAGE_MAX_LIMIT, requested_format, started);
+    loop {
+        let page_req = match state.next_request() {
+            Ok(req) => req,
+            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
+        };
+        let rpc_id = next_rpc_id;
+        next_rpc_id = next_rpc_id.saturating_add(1);
+        let mut params = serde_json::Map::new();
+        params.insert("run_id".to_owned(), json!("compare-layer3"));
+        params.insert("dataset".to_owned(), json!("pages"));
+        params.insert("limit".to_owned(), json!(page_req.limit));
+        if let Some(after_cursor) = page_req.after {
+            params.insert("after".to_owned(), json!(after_cursor));
+        }
+        if let Some(fixed_through) = page_req.through {
+            params.insert("through".to_owned(), json!(fixed_through));
+        }
+        let page_resp = match rpc_call(
+            lines,
+            writer,
+            rpc_id,
+            "dataset.page",
+            &Value::Object(params),
+            label,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
+        };
+        if let Err(err) = check_rpc_ok(&page_resp, "dataset.page", label) {
+            return (Vec::new(), Some(err.to_string()), None, None);
+        }
+        match state.accept_page(&page_resp) {
+            Ok(Some(outcome)) => {
+                return (
+                    outcome.items,
+                    None,
+                    outcome.first_result_ms,
+                    outcome.last_consumed_ms,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
         }
     }
-    items
 }
 
 /// Executes one real `goodfetch-collie` competitive trial (single-page extraction
@@ -1214,6 +1318,7 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             browser_launched: spec.render_js,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             collie_actions: None,
+            delivery_timing: None,
         },
     }
 }
@@ -1262,11 +1367,13 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                     status: 200,
                     title: None,
                     main_text: None,
+                    format: None,
                     bytes: 0,
                 }],
                 browser_launched: true,
                 elapsed_ms,
                 collie_actions: None,
+                delivery_timing: None,
             });
         }
         let worker = run_collie_worker_with_site_ip(
@@ -1285,11 +1392,13 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                 status: 200,
                 title: None,
                 main_text: None,
+                format: None,
                 bytes: worker.bytes_transferred,
             }],
             browser_launched: true,
             elapsed_ms: worker.wall_ms,
             collie_actions: None,
+            delivery_timing: None,
         });
     }
 
@@ -1417,6 +1526,7 @@ fn execute_collie_extraction(
         browser_launched,
         elapsed_ms: 0.0,
         collie_actions: None,
+        delivery_timing: None,
     })
 }
 
@@ -1531,6 +1641,7 @@ where
         status,
         title,
         main_text,
+        format: Some("text".to_owned()),
         bytes,
     }))
 }
@@ -1587,7 +1698,8 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 false,
-                5,
+                ExtractionFormat::Text,
+                Instant::now(),
                 "test/foxhound-rpc",
             )
             .await
@@ -1642,7 +1754,8 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 false,
-                5,
+                ExtractionFormat::Text,
+                Instant::now(),
                 "test/foxhound-rpc-absent",
             )
             .await
@@ -1819,7 +1932,8 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 false,
-                5,
+                ExtractionFormat::Text,
+                Instant::now(),
                 "test/foxhound-linked-err",
             )
             .await;
@@ -2269,6 +2383,181 @@ mod tests {
             bounded_msg.len() <= 4608,
             "bounded stderr error must cap stderr tail near 4 KiB, got {} bytes",
             bounded_msg.len()
+        );
+    }
+
+    #[test]
+    fn drive_foxhound_crawl_drains_1002_page_snapshot() {
+        let rt = build_foxhound_runtime("test-drive-drain-1002").expect("rt");
+        let outcome = rt.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_r, client_w) = tokio::io::split(client_io);
+            let (server_r, mut server_w) = tokio::io::split(server_io);
+
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(server_r).lines();
+                let mut saw_page2_through = None;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).expect("req json");
+                    let id = req["id"].as_u64().expect("id");
+                    let method = req["method"].as_str().expect("method");
+                    let reply = match method {
+                        "hello" | "crawl.start" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        }
+                        "run.finish" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "lifecycle": "finished", "requests": { "succeeded": 1002 } }
+                        }),
+                        "dataset.page" => {
+                            let after = req["params"].get("after").and_then(Value::as_u64);
+                            let through = req["params"].get("through").and_then(Value::as_u64);
+                            if after.is_some() {
+                                saw_page2_through = through;
+                            }
+                            let bound = through.unwrap_or(1002);
+                            let start = after.map_or(1, |a| a + 1);
+                            let end = (start + 999).min(bound);
+                            let records: Vec<Value> = (start..=end)
+                                .map(|n| {
+                                    json!({
+                                        "number": n,
+                                        "url": format!("http://article.localhost:8080/sites/1002/{n}"),
+                                        "value": {
+                                            "url": format!("http://article.localhost:8080/sites/1002/{n}"),
+                                            "metadata": { "title": format!("Item {n}") },
+                                            "text": format!("Item {n} is piece number {n} of the catalogue.")
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let next = (end < bound).then_some(end);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "records": records, "through": bound, "next": next }
+                            })
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    let mut encoded = serde_json::to_string(&reply).expect("encode");
+                    encoded.push('\n');
+                    server_w.write_all(encoded.as_bytes()).await.expect("write");
+                    server_w.flush().await.expect("flush");
+                }
+                saw_page2_through
+            });
+
+            let started = Instant::now();
+            let outcome = drive_foxhound_crawl(
+                client_r,
+                client_w,
+                "http://article.localhost:8080/sites/1002/1",
+                &json!({}),
+                true,
+                ExtractionFormat::Text,
+                started,
+                "test-1002",
+            )
+            .await
+            .expect("drive_foxhound_crawl must succeed");
+            let saw_page2_through = srv_set
+                .join_next()
+                .await
+                .expect("server joined")
+                .expect("server task ok");
+            (outcome, saw_page2_through)
+        });
+
+        assert_eq!(outcome.1, Some(1002), "page 2 must pin through=1002");
+        assert_eq!(outcome.0.succeeded, 1002);
+        assert_eq!(outcome.0.items.len(), 1002);
+        assert_eq!(outcome.0.delivery_error, None);
+        assert!(outcome.0.first_result_ms.is_some());
+        assert!(outcome.0.last_consumed_ms.is_some());
+    }
+
+    #[test]
+    fn drive_foxhound_crawl_preserves_fetch_count_on_delivery_failure() {
+        let rt = build_foxhound_runtime("test-drive-drain-fail").expect("rt");
+        let failed = rt.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_r, client_w) = tokio::io::split(client_io);
+            let (server_r, mut server_w) = tokio::io::split(server_io);
+
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(server_r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).expect("req json");
+                    let id = req["id"].as_u64().expect("id");
+                    let method = req["method"].as_str().expect("method");
+                    let reply = match method {
+                        "hello" | "crawl.start" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        }
+                        "run.finish" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "lifecycle": "finished", "requests": { "succeeded": 1001 } }
+                        }),
+                        "dataset.page" => {
+                            let records: Vec<Value> = (1..=1000)
+                                .map(|n| {
+                                    json!({
+                                        "number": n,
+                                        "url": format!("http://article.localhost:8080/sites/1001/{n}"),
+                                        "value": {
+                                            "url": format!("http://article.localhost:8080/sites/1001/{n}"),
+                                            "text": format!("Item {n}")
+                                        }
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "records": records, "through": 1001, "next": null }
+                            })
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    let mut encoded = serde_json::to_string(&reply).expect("encode");
+                    encoded.push('\n');
+                    server_w.write_all(encoded.as_bytes()).await.expect("write");
+                    server_w.flush().await.expect("flush");
+                }
+            });
+
+            let outcome = drive_foxhound_crawl(
+                client_r,
+                client_w,
+                "http://article.localhost:8080/sites/1001/1",
+                &json!({}),
+                true,
+                ExtractionFormat::Text,
+                Instant::now(),
+                "test-1001-broken",
+            )
+            .await
+            .expect("drive returns outcome preserving fetch count");
+            let _ = srv_set.join_next().await;
+            outcome
+        });
+
+        assert_eq!(
+            failed.succeeded, 1001,
+            "observed fetch count must be preserved when delivery fails"
+        );
+        assert!(
+            failed
+                .delivery_error
+                .as_deref()
+                .is_some_and(|e| e.contains("omitted continuation")),
+            "expected missing continuation error, got {:?}",
+            failed.delivery_error
         );
     }
 }

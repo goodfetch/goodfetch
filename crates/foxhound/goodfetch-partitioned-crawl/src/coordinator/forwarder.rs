@@ -1,6 +1,11 @@
 //! Bounded, durable, credit-based link forwarder with live-owner refresh,
 //! memory/spill outbox, and explicit incomplete-crawl surfacing (ADRs 0024,
 //! 0052, 0054, 0059 and 0142, Q22, #4478).
+//!
+//! Size: one cohesive concern — a Partition's outbound link forwarder
+//! (`LivePartitionRouter`, `ForwarderHandle`, `ForwardOutbox` memory/SQLite
+//! spill queue, live-owner refresh, and `drain_outbound_windows` task loop)
+//! sharing one credit-window and sequence-tracking invariant.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};

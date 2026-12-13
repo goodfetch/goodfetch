@@ -230,6 +230,10 @@ struct MicroArgs {
 }
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct exposes independent boolean CLI switches"
+)]
 struct ExtractionArgs {
     /// Deterministic Proving ground seed (ignored when `--local-corpus` is set).
     #[arg(long, default_value_t = DEFAULT_CORPUS_SEED)]
@@ -240,6 +244,15 @@ struct ExtractionArgs {
     /// Optional path to an out-of-Git local open-license corpus directory.
     #[arg(long)]
     local_corpus: Option<PathBuf>,
+    /// Optional path to a `WebMainBench` (`Apache-2.0`) dataset directory or `.jsonl` file (`#4673`).
+    #[arg(long)]
+    webmainbench: Option<PathBuf>,
+    /// Optional path to a `WCXB` license manifest or directory checked by the fail-closed SPDX gate prior to download/vendoring (`#4673`).
+    #[arg(long)]
+    wcxb_manifest: Option<PathBuf>,
+    /// Exclude Proving ground `article.localhost` `answer.paragraphs` pages from the extraction run.
+    #[arg(long)]
+    no_article_paragraphs: bool,
     /// Optional explicit path to `goodfetch-proving-ground` binary.
     #[arg(long)]
     proving_ground_bin: Option<PathBuf>,
@@ -1331,6 +1344,9 @@ fn run_extraction_cli(args: ExtractionArgs) -> ExitCode {
         seed: args.seed,
         pages_per_template: args.pages,
         local_corpus: args.local_corpus,
+        webmainbench: args.webmainbench,
+        wcxb_manifest: args.wcxb_manifest,
+        include_article_paragraphs: !args.no_article_paragraphs,
         proving_ground_bin: args.proving_ground_bin,
         proving_ground_addr: args.proving_ground_addr,
         include_naive_baseline: args.include_naive_baseline,

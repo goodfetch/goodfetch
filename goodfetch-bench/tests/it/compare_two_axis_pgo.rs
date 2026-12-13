@@ -612,6 +612,8 @@ fn synthetic_collie_trial_with_axes(
             provenance_forced_missing_unguarded: 0,
             cdp_commands,
         }),
+        delivery_timing: None,
+        witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
     }
 }
 

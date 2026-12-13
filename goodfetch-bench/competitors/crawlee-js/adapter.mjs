@@ -44,6 +44,8 @@ async function runTrial(spec) {
   const robotsCache = new Map();
   const items = [];
   const seen = new Set();
+  let firstResultMs = null;
+  let lastConsumedMs = null;
 
   async function allowedByRobots(rawUrl) {
     if (!respectRobots) return true;
@@ -68,10 +70,16 @@ async function runTrial(spec) {
       maxRequestRetries: 0,
       async requestHandler({ request, $, body, enqueueLinks, response }) {
         const status = response?.statusCode ?? 200;
-        const url = request.url;
-        if (status === 200 && !seen.has(url) && items.length < targetPages) {
+        const url = request.loadedUrl ?? request.url;
+        if ((status === 200 || status >= 400) && items.length < targetPages) {
+          seen.add(request.url);
           seen.add(url);
-          const title = $("title").first().text().replace(/\s+/g, " ").trim() || undefined;
+          const nowMs = performance.now() - started;
+          if (firstResultMs === null) firstResultMs = nowMs;
+          lastConsumedMs = nowMs;
+          const title = spec.extract_main_content
+            ? $("title").first().text().replace(/\s+/g, " ").trim() || undefined
+            : undefined;
           const mainText = spec.extract_main_content
             ? $("article, main").first().text().replace(/\s+/g, " ").trim()
             : undefined;
@@ -126,6 +134,14 @@ async function runTrial(spec) {
   }
   await crawler.teardown();
 
+  const closeCompletedMs = performance.now() - started;
+  const steadyRatePerSec =
+    items.length >= 2 &&
+    firstResultMs !== null &&
+    lastConsumedMs !== null &&
+    lastConsumedMs > firstResultMs
+      ? (items.length - 1) / ((lastConsumedMs - firstResultMs) / 1000)
+      : null;
   const ok = items.length >= targetPages;
   return {
     ok,
@@ -133,7 +149,13 @@ async function runTrial(spec) {
     pages_fetched: items.length,
     items,
     browser_launched: false,
-    elapsed_ms: performance.now() - started,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: steadyRatePerSec,
+    },
   };
 }
 

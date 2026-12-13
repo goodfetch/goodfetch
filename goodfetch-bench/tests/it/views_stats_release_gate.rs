@@ -101,6 +101,8 @@ fn make_trial(
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
+        delivery_timing: None,
+        witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
     }
 }
 

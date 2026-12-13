@@ -230,6 +230,8 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
     seed_port = parsed.port
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
 
     def _same_scope(url: str) -> bool:
         p = urlparse(url)
@@ -260,11 +262,16 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
             self,
             response: scrapy.http.Response,
         ) -> Iterator[scrapy.Request]:
+            nonlocal first_result_ms, last_consumed_ms
             if len(items) >= target:
                 return
             url = response.url
-            if response.status == 200 and url not in seen:
+            if response.status == 200 or response.status >= 400:
                 seen.add(url)
+                now_ms = (time.perf_counter() - started) * 1000.0
+                if first_result_ms is None:
+                    first_result_ms = now_ms
+                last_consumed_ms = now_ms
                 items.append(
                     {
                         "url": url,
@@ -286,8 +293,18 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     await runner.crawl(BenchSpider).asFuture(loop)
 
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
+    steady_rate_per_sec: float | None = None
+    if (
+        fetched >= 2
+        and first_result_ms is not None
+        and last_consumed_ms is not None
+        and last_consumed_ms > first_result_ms
+    ):
+        steady_rate_per_sec = (fetched - 1) / (
+            (last_consumed_ms - first_result_ms) / 1000.0
+        )
     ok = fetched >= target
     return {
         "ok": ok,
@@ -295,7 +312,13 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": render_js,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     }
 
 

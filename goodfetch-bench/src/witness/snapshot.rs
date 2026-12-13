@@ -230,11 +230,12 @@ impl SnapshotDrainOutcome {
     /// Builds a [`DeliveryTiming`] milestone record once mandatory close finishes.
     #[must_use]
     pub fn into_delivery_timing(&self, close_completed_ms: f64) -> DeliveryTiming {
-        DeliveryTiming {
-            first_result_ms: self.first_result_ms,
-            last_consumed_ms: self.last_consumed_ms,
+        DeliveryTiming::from_milestones(
+            self.first_result_ms,
+            self.last_consumed_ms,
             close_completed_ms,
-        }
+            self.items.len() as u64,
+        )
     }
 }
 

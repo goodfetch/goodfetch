@@ -10,7 +10,7 @@
     reason = "standalone external competitor crate outside the Goodfetch workspace; workspace goodfetch-runtime/TaskTracker/Clock/sync wrappers are not dependencies"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -333,11 +333,17 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
     let reading = tokio::spawn(async move {
         let mut items: Vec<Value> = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut first_result_ms: Option<f64> = None;
+        let mut last_consumed_ms: Option<f64> = None;
         let mut record_page = |page: spider::page::Page| {
             let status = page.status_code.as_u16();
             let url = page.get_url().to_owned();
-            if status == 200 && seen.insert(url.clone()) {
+            if status == 200 || status >= 400 {
+                let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if first_result_ms.is_none() {
+                    first_result_ms = Some(now_ms);
+                }
+                last_consumed_ms = Some(now_ms);
                 let bytes = page.get_bytes().map_or(0, <[u8]>::len) as u64;
                 items.push(json!({
                     "url": url,
@@ -351,13 +357,13 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
                 page = pages.recv() => match page {
                     Ok(page) => record_page(page),
                     Err(RecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                    Err(RecvError::Closed) => return Ok(items),
+                    Err(RecvError::Closed) => return Ok((items, first_result_ms, last_consumed_ms)),
                 },
                 _ = &mut ended => loop {
                     match pages.try_recv() {
                         Ok(page) => record_page(page),
                         Err(TryRecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                        Err(_) => return Ok(items),
+                        Err(_) => return Ok((items, first_result_ms, last_consumed_ms)),
                     }
                 },
             }
@@ -374,14 +380,21 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
     website.crawl_raw().await;
 
     let _ = done.send(());
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let items = match reading.await {
-        Ok(Ok(items)) => items,
-        Ok(Err(err)) => return error_output(&err, elapsed_ms),
-        Err(err) => return error_output(&format!("collector task failed: {err}"), elapsed_ms),
+    let (items, first_result_ms, last_consumed_ms) = match reading.await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return error_output(&err, started.elapsed().as_secs_f64() * 1000.0),
+        Err(err) => {
+            return error_output(
+                &format!("collector task failed: {err}"),
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
     };
+    let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let fetched = items.len() as u64;
+    let steady_rate_per_sec =
+        compute_steady_rate_per_sec(fetched, first_result_ms, last_consumed_ms);
     let ok = fetched >= target;
     let error = if ok {
         Value::Null
@@ -395,8 +408,30 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": spec.render_js,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     })
+}
+
+fn compute_steady_rate_per_sec(
+    fetched: u64,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
+) -> Option<f64> {
+    if fetched < 2 {
+        return None;
+    }
+    let first = first_result_ms?;
+    let last = last_consumed_ms?;
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last <= first {
+        return None;
+    }
+    Some(((fetched - 1) as f64) / ((last - first) / 1000.0))
 }
 
 /// Fetch `{origin}/robots.txt` once and expand all `User-agent: *` `Disallow:`
@@ -816,6 +851,9 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(3), "unexpected output: {out}");
+        assert!(out["delivery_timing"]["first_result_ms"].is_number());
+        assert!(out["delivery_timing"]["last_consumed_ms"].is_number());
+        assert!(out["delivery_timing"]["close_completed_ms"].is_number());
         assert_eq!(
             server.robots_fetches.load(Ordering::SeqCst),
             1,

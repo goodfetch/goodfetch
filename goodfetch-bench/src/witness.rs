@@ -5,4 +5,5 @@
 //! evidence, Collie action outcomes, and Proving ground site-ledger reports
 //! stay isolated and independently testable.
 
+pub mod raw_visit;
 pub mod snapshot;

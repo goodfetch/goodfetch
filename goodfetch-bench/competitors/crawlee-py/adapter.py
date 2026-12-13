@@ -225,6 +225,8 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
     service_locator.storage_instance_manager.clear_cache()
     config = Configuration(purge_on_start=True)
     storage_client = MemoryStorageClient()
@@ -254,13 +256,19 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
 
     @crawler.router.default_handler
     async def handle_rendered(context: PlaywrightCrawlingContext) -> None:
-        url = context.request.url
-        if url in seen or len(items) >= target:
+        nonlocal first_result_ms, last_consumed_ms
+        url = context.request.loaded_url or context.request.url
+        if len(items) >= target:
             return
         status = int(context.response.status) if context.response else 0
         html_text = await context.page.content()
-        if status == 200:
+        if status == 200 or status >= 400:
+            seen.add(context.request.url)
             seen.add(url)
+            now_ms = (time.perf_counter() - started) * 1000.0
+            if first_result_ms is None:
+                first_result_ms = now_ms
+            last_consumed_ms = now_ms
             items.append(
                 {
                     "url": url,
@@ -284,8 +292,9 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
             await context.add_requests(next_urls)
 
     await crawler.run([seed_url])
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
+    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -293,8 +302,29 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": True,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     }
+
+
+def _steady_rate(
+    fetched: int,
+    first_result_ms: float | None,
+    last_consumed_ms: float | None,
+) -> float | None:
+    if (
+        fetched < 2
+        or first_result_ms is None
+        or last_consumed_ms is None
+        or last_consumed_ms <= first_result_ms
+    ):
+        return None
+    return (fetched - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -327,6 +357,8 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
 
     service_locator.storage_instance_manager.clear_cache()
     config = Configuration(purge_on_start=True)
@@ -349,13 +381,19 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     @crawler.router.default_handler
     async def handle_page(context: HttpCrawlingContext) -> None:
-        url = context.request.url
-        if url in seen or len(items) >= target:
+        nonlocal first_result_ms, last_consumed_ms
+        url = context.request.loaded_url or context.request.url
+        if len(items) >= target:
             return
         status = int(context.http_response.status_code)
         body = await context.http_response.read()
-        if status == 200:
+        if status == 200 or status >= 400:
+            seen.add(context.request.url)
             seen.add(url)
+            now_ms = (time.perf_counter() - started) * 1000.0
+            if first_result_ms is None:
+                first_result_ms = now_ms
+            last_consumed_ms = now_ms
             items.append({"url": url, "status": status, "bytes": len(body)})
 
         if len(items) >= target:
@@ -383,8 +421,9 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     await crawler.run([seed_url])
 
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
+    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -392,7 +431,13 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": False,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     }
 
 

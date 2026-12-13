@@ -1792,6 +1792,8 @@ mod tests {
             extraction_f1: None,
             extraction_rouge_lsum: None,
             collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: crate::types::WitnessEligibility::Eligible,
         }
     }
 

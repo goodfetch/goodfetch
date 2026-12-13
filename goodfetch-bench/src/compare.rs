@@ -1649,17 +1649,32 @@ pub(crate) fn build_trial_record(
     invalidation: &InvalidationState,
 ) -> Layer3TrialRecord {
     let observed_200 = count_observed_200_requests(scenario, observations);
-    let adapter_ok = exec.output.as_ref().is_some_and(|o| o.ok);
-    let adapter_reported = exec.output.as_ref().map_or(0, |o| o.pages_fetched);
-    let collie_actions = exec.output.as_ref().and_then(|o| o.collie_actions.clone());
+    let (adapter_ok, adapter_reported, adapter_items, collie_actions) = match exec.output.as_ref() {
+        Some(o) => (
+            o.ok,
+            o.pages_fetched,
+            o.items.as_slice(),
+            o.collie_actions.clone(),
+        ),
+        None => (false, 0, &[][..], None),
+    };
     let extraction_verdict = (scenario == "extraction").then(|| {
-        evaluate_extraction_oracle(
-            exec,
-            extraction_answers,
-            spec.expected_pages,
-            crate::witness::snapshot::ExtractionFormat::from_spec(spec).ok(),
-        )
+        let fmt = crate::witness::snapshot::ExtractionFormat::from_spec(spec).ok();
+        evaluate_extraction_oracle(exec, extraction_answers, spec.expected_pages, fmt)
     });
+    let raw_visit_verdict = evaluate_raw_visit_if_applicable(
+        scenario,
+        spec,
+        adapter_ok,
+        adapter_reported,
+        adapter_items,
+        observations,
+    );
+    let witness_eligibility = raw_visit_verdict
+        .as_ref()
+        .map_or(crate::types::WitnessEligibility::Eligible, |v| {
+            v.eligibility.clone()
+        });
     let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
             arm_name,
@@ -1670,9 +1685,138 @@ pub(crate) fn build_trial_record(
             observed_200,
             collie_actions.as_ref(),
             extraction_verdict.as_ref(),
+            raw_visit_verdict.as_ref(),
         );
-    let timed_out = matches!(exec.termination, RunTermination::TimedOut);
-    let failed_reason = exec.diagnostic.clone().or(verification_err).or_else(|| {
+    let delivery_timing = exec
+        .output
+        .as_ref()
+        .and_then(|o| o.delivery_timing)
+        .map(|timing| timing.with_verified_steady_rate(verified));
+    let (extraction_f1, extraction_rouge_lsum) =
+        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
+    let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
+    let key = build_trial_pairing_key(
+        req,
+        commit,
+        host,
+        comp,
+        arm_name,
+        scenario,
+        compile,
+        guarantee,
+        block,
+        attempt_id,
+        spec,
+        exec.lifecycle,
+    );
+
+    Layer3TrialRecord {
+        schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+        key,
+        family: scenario.to_owned(),
+        product: comp.manifest.name.clone(),
+        lifecycle: exec.lifecycle,
+        network_profile: req.network_profile,
+        window_ms: wall_ms,
+        wall_ms,
+        verified_results: verified,
+        false_success_count: false_success,
+        same_work_ok,
+        oracle_ok,
+        timed_out: matches!(exec.termination, RunTermination::TimedOut),
+        failed_reason: resolve_trial_failed_reason(exec, verification_err),
+        usage: exec.usage.clone(),
+        surviving_children: exec.surviving_children,
+        open_loop: None,
+        latency_histogram: None,
+        invalidation: invalidation.clone(),
+        archived: false,
+        archived_at_utc: None,
+        redo_generation: 0,
+        redo_seed: None,
+        redo_reason: None,
+        extraction_f1,
+        extraction_rouge_lsum,
+        collie_actions,
+        delivery_timing,
+        witness_eligibility,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pairing key assembly threads all orthogonal Layer 3 experimental axes"
+)]
+fn build_trial_pairing_key(
+    req: &CompareRequest,
+    commit: &str,
+    host: &HostIdentity,
+    comp: &LoadedCompetitor,
+    arm_name: &str,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    block: u32,
+    attempt_id: &str,
+    spec: &AdapterTrialSpec,
+    lifecycle: LifecycleKind,
+) -> PairingKey {
+    let workload_digest = compute_workload_digest(
+        scenario,
+        req.pages,
+        spec.concurrency,
+        req.network_profile,
+        lifecycle,
+        compile,
+        guarantee,
+    );
+    PairingKey {
+        campaign: req.campaign.clone(),
+        product_version: comp.manifest.version.clone(),
+        commit: commit.to_owned(),
+        run_id: format!("run-{}", req.seed),
+        host_id: host.host_hard_hash.clone(),
+        workload_digest,
+        compile_axis: compile,
+        guarantee_axis: guarantee,
+        concurrency: spec.concurrency,
+        block,
+        task: "primary".to_owned(),
+        arm: arm_name.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+    }
+}
+
+fn evaluate_raw_visit_if_applicable(
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    adapter_ok: bool,
+    adapter_reported: u64,
+    adapter_items: &[crate::adapter::AdapterItem],
+    observations: Option<&serde_json::Value>,
+) -> Option<crate::witness::raw_visit::RawVisitTrialVerdict> {
+    if !crate::witness::raw_visit::is_raw_visit_scenario(scenario) {
+        return None;
+    }
+    Some(crate::witness::raw_visit::evaluate_raw_visit_trial(
+        &crate::witness::raw_visit::RawVisitTrialInput {
+            scenario,
+            seed_url: &spec.seed_url,
+            expected_pages: spec.expected_pages,
+            respect_robots: spec.respect_robots,
+            adapter_ok,
+            reported_pages: adapter_reported,
+            items: adapter_items,
+            observations,
+        },
+    ))
+}
+
+fn resolve_trial_failed_reason(
+    exec: &AdapterTrialExecution,
+    verification_err: Option<String>,
+) -> Option<String> {
+    exec.diagnostic.clone().or(verification_err).or_else(|| {
         exec.output.as_ref().and_then(|o| {
             if o.ok {
                 None
@@ -1684,65 +1828,7 @@ pub(crate) fn build_trial_record(
                 )
             }
         })
-    });
-    let (extraction_f1, extraction_rouge_lsum) =
-        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
-    let wall_ms = (exec.usage.wall_seconds * 1000.0).max(0.001);
-    let invalidation = invalidation.clone();
-
-    let workload_digest = compute_workload_digest(
-        scenario,
-        req.pages,
-        spec.concurrency,
-        req.network_profile,
-        exec.lifecycle,
-        compile,
-        guarantee,
-    );
-
-    Layer3TrialRecord {
-        schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
-        key: PairingKey {
-            campaign: req.campaign.clone(),
-            product_version: comp.manifest.version.clone(),
-            commit: commit.to_owned(),
-            run_id: format!("run-{}", req.seed),
-            host_id: host.host_hard_hash.clone(),
-            workload_digest,
-            compile_axis: compile,
-            guarantee_axis: guarantee,
-            concurrency: spec.concurrency,
-            block,
-            task: "primary".to_owned(),
-            arm: arm_name.to_owned(),
-            attempt_id: attempt_id.to_owned(),
-        },
-        family: scenario.to_owned(),
-        product: comp.manifest.name.clone(),
-        lifecycle: exec.lifecycle,
-        network_profile: req.network_profile,
-        window_ms: wall_ms,
-        wall_ms,
-        verified_results: verified,
-        false_success_count: false_success,
-        same_work_ok,
-        oracle_ok,
-        timed_out,
-        failed_reason,
-        usage: exec.usage.clone(),
-        surviving_children: exec.surviving_children,
-        open_loop: None,
-        latency_histogram: None,
-        invalidation,
-        archived: false,
-        archived_at_utc: None,
-        redo_generation: 0,
-        redo_seed: None,
-        redo_reason: None,
-        extraction_f1,
-        extraction_rouge_lsum,
-        collie_actions,
-    }
+    })
 }
 
 fn compute_workload_digest(
@@ -1790,7 +1876,30 @@ fn evaluate_trial_verification(
     observed_200: u64,
     collie_actions: Option<&collie::CollieActionSummary>,
     extraction_verdict: Option<&ExtractionOracleVerdict>,
+    raw_visit_verdict: Option<&crate::witness::raw_visit::RawVisitTrialVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
+    if let Some(verdict) = raw_visit_verdict {
+        if !verdict.eligibility.is_eligible() {
+            let err = if adapter_ok {
+                verdict.failure_reason.clone()
+            } else {
+                None
+            };
+            return (0, 0, false, false, err);
+        }
+        let err = if adapter_ok {
+            verdict.failure_reason.clone()
+        } else {
+            None
+        };
+        return (
+            verdict.verified_pages,
+            verdict.false_success_count,
+            verdict.ok,
+            verdict.ok,
+            err,
+        );
+    }
     if let Some(verdict) = extraction_verdict {
         let verified = if adapter_ok {
             observed_200
@@ -2325,6 +2434,8 @@ mod tests {
         rec.verified_results = 5;
         rec.same_work_ok = true;
         rec.oracle_ok = true;
+        rec.witness_eligibility = crate::types::WitnessEligibility::Eligible;
+        rec.failed_reason = None;
         rec
     }
 
@@ -3496,38 +3607,39 @@ done\n",
             boilerplate: vec!["Tidewater Supply masthead".to_owned()],
             ad: "Sponsored offer from Harbourline Freight".to_owned(),
         };
-        let make_obs_req = |seq: u64, host: &str, target: &str, status: u16| {
-            serde_json::json!({
-                "sequence": seq,
-                "connection": 0,
-                "task": null,
-                "host": host,
-                "protocol": "http/1.1",
-                "kind": "request",
-                "method": "GET",
-                "target": target,
-                "pseudo_header_order": null,
-                "headers": [],
-                "cookies": [],
-                "message_signature": null,
-                "tls": null,
-                "http2": null,
-                "status": status,
-                "timing": {
-                    "arrived_microseconds": seq * 100,
-                    "answered_microseconds": seq * 100 + 10
-                },
-                "bytes": {},
-                "body": {}
-            })
-        };
         let obs = serde_json::json!({
             "requests": [
-                make_obs_req(0, "article.localhost", "/sites/2/1", 200),
-                make_obs_req(1, "article.localhost", "/sites/2/2", 200)
+                test_observed_request(0, "article.localhost", "/sites/2/1", 200),
+                test_observed_request(1, "article.localhost", "/sites/2/2", 200)
             ]
         });
         (answers, obs)
+    }
+
+    fn test_observed_request(seq: u64, host: &str, target: &str, status: u16) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": seq,
+            "connection": 0,
+            "task": null,
+            "host": host,
+            "protocol": "http/1.1",
+            "kind": "request",
+            "method": "GET",
+            "target": target,
+            "pseudo_header_order": null,
+            "headers": [],
+            "cookies": [],
+            "message_signature": null,
+            "tls": null,
+            "http2": null,
+            "status": status,
+            "timing": {
+                "arrived_microseconds": seq * 100,
+                "answered_microseconds": seq * 100 + 10
+            },
+            "bytes": {},
+            "body": {}
+        })
     }
 
     fn make_extraction_exec(items: Vec<crate::adapter::AdapterItem>) -> AdapterTrialExecution {
@@ -3849,11 +3961,14 @@ while IFS= read -r line; do\n\
     *'\"type\":\"run\"'*)\n\
       count=$((count + 1))\n\
       id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+      seed=$(printf '%s' \"$line\" | sed -n 's/.*\"seed_url\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+      pg=$(printf '%s' \"$line\" | sed -n 's/.*\"proving_ground_addr\":\"\\([^\"]*\\)\".*/\\1/p')\n\
       printf '%s\\n' \"$id\" >> \"{}\"\n\
       if [ \"$count\" -le 2 ]; then\n\
         printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":false,\"error\":\"cold-start warmup\",\"pages_fetched\":0,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":250.0}}}}\\n' \"$id\"\n\
       else\n\
-        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\"\n\
+        curl -sf --connect-to \"::${{pg}}\" \"$seed\" >/dev/null 2>&1 || true\n\
+        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[{{\"url\":\"%s\",\"status\":200,\"bytes\":0}}],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\" \"$seed\"\n\
       fi\n\
       ;;\n\
   esac\n\
@@ -4137,5 +4252,239 @@ done\n",
             matches!(err, MicroError::Host(_)),
             "--tier core --scenario raw --base-bin must clear multi-product guard and binary verification (expected Host error at open_host_session, got {err:?})"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test exercises 999-page full log, 1001-page aggregated counters, duplicate substitution, and ineligible witness"
+    )]
+    fn build_trial_record_verifies_raw_visits_at_999_and_1001_rejects_dup_and_flags_ineligible() {
+        use crate::types::{DeliveryTiming, WitnessEligibility};
+        use crate::witness::raw_visit::{case_200_visit_digest_lanes, format_digest_lanes};
+
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let host = test_host_identity();
+
+        let make_items = |pages: u64, dup_42: bool| -> Vec<crate::adapter::AdapterItem> {
+            (1..=pages)
+                .map(|p| {
+                    let effective = if dup_42 && p == 42 { 1 } else { p };
+                    crate::adapter::AdapterItem {
+                        url: format!("http://realistic.localhost:8080/sites/{pages}/{effective}"),
+                        status: 200,
+                        title: None,
+                        main_text: None,
+                        format: None,
+                        bytes: 0,
+                    }
+                })
+                .collect()
+        };
+
+        let make_spec = |pages: u64, seed_url: &str| AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: seed_url.to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: pages,
+            concurrency: 4,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+
+        let make_exec =
+            |pages: u64, items: Vec<crate::adapter::AdapterItem>| AdapterTrialExecution {
+                lifecycle: LifecycleKind::Warm,
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: crate::types::ProcessTreeUsage {
+                    wall_seconds: 0.6,
+                    ..crate::types::ProcessTreeUsage::default()
+                },
+                surviving_children: 0,
+                output: Some(AdapterTrialOutput {
+                    ok: true,
+                    error: None,
+                    pages_fetched: pages,
+                    items,
+                    browser_launched: false,
+                    elapsed_ms: 600.0,
+                    collie_actions: None,
+                    delivery_timing: Some(DeliveryTiming::from_milestones(
+                        Some(20.0),
+                        Some(520.0),
+                        600.0,
+                        pages,
+                    )),
+                }),
+                diagnostic: None,
+            };
+
+        // 1. 999 pages (full log): passes and retains delivery timing milestones separately.
+        let cmp_req_999 = test_compare_request(ws.clone(), "foxhound", "raw", 999, 4776);
+        let spec_999 = make_spec(999, "http://realistic.localhost:8080/sites/999/1");
+        let mut observed_log_999 = Vec::new();
+        let mut seq = 0_u64;
+        for p in 1..=999_u64 {
+            if p % 10 == 7 {
+                observed_log_999.push(test_observed_request(
+                    seq,
+                    "realistic.localhost",
+                    &format!("/sites/999/moved/{p}"),
+                    301,
+                ));
+                seq += 1;
+            }
+            observed_log_999.push(test_observed_request(
+                seq,
+                "realistic.localhost",
+                &format!("/sites/999/{p}"),
+                200,
+            ));
+            seq += 1;
+        }
+        let obs_999 = serde_json::json!({ "requests": observed_log_999 });
+        let ok_999 = build_trial_record(
+            &cmp_req_999,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-999-ok",
+            &spec_999,
+            &make_exec(999, make_items(999, false)),
+            Some(&obs_999),
+            None,
+            &InvalidationState::Valid,
+        );
+        assert!(ok_999.same_work_ok, "{:?}", ok_999.failed_reason);
+        assert!(ok_999.oracle_ok);
+        assert_eq!(ok_999.verified_results, 999);
+        assert_eq!(ok_999.witness_eligibility, WitnessEligibility::Eligible);
+        let timing = ok_999.delivery_timing.expect("delivery timing retained");
+        assert_eq!(timing.first_result_ms, Some(20.0));
+        assert_eq!(timing.last_consumed_ms, Some(520.0));
+        assert_eq!(timing.close_completed_ms, 600.0);
+        assert!(
+            timing
+                .steady_rate_per_sec
+                .is_some_and(|r| (r - 1996.0).abs() < 1e-6)
+        );
+
+        // 2. 1,001 pages (aggregated counters): passes clean, rejects duplicate substitution.
+        let cmp_req_1001 = test_compare_request(ws, "foxhound", "raw", 1_001, 4776);
+        let spec_1001 = make_spec(1_001, "http://realistic.localhost:8080/sites/1001/1");
+        let build_agg = |dup_42: bool| -> serde_json::Value {
+            let mut lanes = [0_u64; 4];
+            for p in 1..=1_001_u64 {
+                let effective = if dup_42 && p == 42 { 1 } else { p };
+                let delta = case_200_visit_digest_lanes(
+                    "realistic.localhost",
+                    &format!("/sites/1001/{effective}"),
+                );
+                for (acc, d) in lanes.iter_mut().zip(delta) {
+                    *acc = acc.wrapping_add(d);
+                }
+            }
+            let digest = format_digest_lanes(lanes);
+            let redirects = (1..=1_001_u64).filter(|p| p % 10 == 7).count() as u64;
+            serde_json::json!({
+                "mode": "benchmark_counters",
+                "total_requests": 1_001 + redirects,
+                "case_200_requests": 1_001,
+                "case_error_requests": 0,
+                "robots_requests": 0,
+                "private_requests": 0,
+                "case_200_visit_digest": digest,
+                "hosts": {
+                    "realistic.localhost": {
+                        "requests": 1_001 + redirects,
+                        "case_requests": 1_001 + redirects,
+                        "case_200_requests": 1_001,
+                        "case_error_requests": 0,
+                        "robots_requests": 0,
+                        "private_requests": 0,
+                        "statuses": { "200": 1_001, "301": redirects },
+                        "case_200_visit_digest": digest,
+                    }
+                }
+            })
+        };
+        let obs_1001_ok = build_agg(false);
+        let obs_1001_dup = build_agg(true);
+        let ok_1001 = build_trial_record(
+            &cmp_req_1001,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-1001-ok",
+            &spec_1001,
+            &make_exec(1_001, make_items(1_001, false)),
+            Some(&obs_1001_ok),
+            None,
+            &InvalidationState::Valid,
+        );
+        assert!(ok_1001.same_work_ok, "{:?}", ok_1001.failed_reason);
+        assert_eq!(ok_1001.verified_results, 1_001);
+
+        let rejected_1001 = build_trial_record(
+            &cmp_req_1001,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-1001-dup",
+            &spec_1001,
+            &make_exec(1_001, make_items(1_001, false)),
+            Some(&obs_1001_dup),
+            None,
+            &InvalidationState::Valid,
+        );
+        assert!(!rejected_1001.same_work_ok);
+        assert!(!rejected_1001.oracle_ok);
+        assert!(rejected_1001.is_failed_or_disqualified());
+
+        // 3. Unsupported witness -> reported as Ineligible and disqualified.
+        let unsupported_spec = make_spec(10, "http://unsupported.example:8080/custom");
+        let inelig = build_trial_record(
+            &cmp_req_999,
+            "abc123",
+            &host,
+            &comp,
+            "foxhound",
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-inelig",
+            &unsupported_spec,
+            &make_exec(10, Vec::new()),
+            Some(&obs_999),
+            None,
+            &InvalidationState::Valid,
+        );
+        assert!(!inelig.witness_eligibility.is_eligible());
+        assert!(!inelig.same_work_ok);
+        assert!(inelig.is_failed_or_disqualified());
     }
 }

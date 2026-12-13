@@ -76,18 +76,7 @@ pub struct AdapterTrialSpec {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Lifecycle delivery timing milestones recorded from trial start (`#4775`, `#4776`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DeliveryTiming {
-    /// Elapsed milliseconds from trial start to first delivered result at the consumer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_result_ms: Option<f64>,
-    /// Elapsed milliseconds from trial start to last consumed result at the consumer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_consumed_ms: Option<f64>,
-    /// Elapsed milliseconds from trial start through mandatory client/engine close.
-    pub close_completed_ms: f64,
-}
+pub use crate::types::DeliveryTiming;
 
 /// One fetched or extracted page reported by an adapter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +160,7 @@ pub enum WarmMessageOut {
         /// Echoed attempt identifier.
         id: String,
         /// Structured trial output.
-        result: AdapterTrialOutput,
+        result: Box<AdapterTrialOutput>,
     },
     /// Protocol or execution error message.
     Error {
@@ -916,7 +905,7 @@ fn decode_warm_done_line(
             termination: RunTermination::Exited { code: Some(0) },
             usage,
             surviving_children: 0,
-            output: Some(result),
+            output: Some(*result),
             diagnostic: None,
         },
         Ok(WarmMessageOut::Done { id, .. }) => AdapterTrialExecution {

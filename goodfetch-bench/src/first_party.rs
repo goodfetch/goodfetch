@@ -62,6 +62,7 @@ use crate::chrome::{
 use crate::competitor::GuaranteeAxis;
 use crate::network::SharedFixtureDnsResolver;
 use crate::schema::MicroError;
+use crate::witness::raw_visit::RawOutcomesDrainState;
 use crate::witness::snapshot::{DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState};
 
 /// Returns the host core count used to size the Foxhound first-party adapter's
@@ -455,7 +456,10 @@ where
                 WarmMessageIn::Quit => break,
                 WarmMessageIn::Run { id, spec } => {
                     let result = executor(&spec);
-                    write_ndjson_stdout(&WarmMessageOut::Done { id, result })?;
+                    write_ndjson_stdout(&WarmMessageOut::Done {
+                        id,
+                        result: Box::new(result),
+                    })?;
                 }
             }
         }
@@ -536,11 +540,7 @@ fn trial_output_from_result(
             browser_launched: err.browser_launched,
             elapsed_ms,
             collie_actions: None,
-            delivery_timing: Some(DeliveryTiming {
-                first_result_ms: None,
-                last_consumed_ms: None,
-                close_completed_ms: elapsed_ms,
-            }),
+            delivery_timing: Some(DeliveryTiming::from_milestones(None, None, elapsed_ms, 0)),
         },
     }
 }
@@ -648,11 +648,13 @@ fn build_foxhound_trial_output(
     crawl_result: FoxhoundCrawlOutcome,
     close_completed_ms: f64,
 ) -> AdapterTrialOutput {
-    let delivery_timing = Some(DeliveryTiming {
-        first_result_ms: crawl_result.first_result_ms,
-        last_consumed_ms: crawl_result.last_consumed_ms,
+    let delivered_count = crawl_result.items.len() as u64;
+    let delivery_timing = Some(DeliveryTiming::from_milestones(
+        crawl_result.first_result_ms,
+        crawl_result.last_consumed_ms,
         close_completed_ms,
-    });
+        delivered_count,
+    ));
 
     if let Some(delivery_err) = crawl_result.delivery_error {
         return AdapterTrialOutput {
@@ -1225,7 +1227,7 @@ where
         drain_foxhound_dataset_pages(&mut lines, &mut writer, requested_format, started, label)
             .await
     } else {
-        (Vec::new(), None, None, None)
+        drain_foxhound_raw_outcomes(&mut lines, &mut writer, started, label).await
     };
 
     let _ = writer.shutdown().await;
@@ -1240,65 +1242,122 @@ where
     })
 }
 
+type DrainResult = (Vec<AdapterItem>, Option<String>, Option<f64>, Option<f64>);
+
+async fn drain_rpc_pages<R, W, S, FReq, FAccept>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    method: &str,
+    label: &str,
+    state: &mut S,
+    mut next_params: FReq,
+    mut accept: FAccept,
+) -> DrainResult
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    FReq: FnMut(&S) -> Result<Value, String>,
+    FAccept: FnMut(
+        &mut S,
+        &Value,
+    ) -> Result<Option<(Vec<AdapterItem>, Option<f64>, Option<f64>)>, String>,
+{
+    let mut next_rpc_id = 4_u64;
+    loop {
+        let params = match next_params(state) {
+            Ok(p) => p,
+            Err(err) => return (Vec::new(), Some(err), None, None),
+        };
+        let rpc_id = next_rpc_id;
+        next_rpc_id = next_rpc_id.saturating_add(1);
+        let page_resp = match rpc_call(lines, writer, rpc_id, method, &params, label).await {
+            Ok(resp) => resp,
+            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
+        };
+        if let Err(err) = check_rpc_ok(&page_resp, method, label) {
+            return (Vec::new(), Some(err.to_string()), None, None);
+        }
+        match accept(state, &page_resp) {
+            Ok(Some((items, first, last))) => return (items, None, first, last),
+            Ok(None) => {}
+            Err(err) => return (Vec::new(), Some(err), None, None),
+        }
+    }
+}
+
 async fn drain_foxhound_dataset_pages<R, W>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
     writer: &mut W,
     requested_format: ExtractionFormat,
     started: Instant,
     label: &str,
-) -> (Vec<AdapterItem>, Option<String>, Option<f64>, Option<f64>)
+) -> DrainResult
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut next_rpc_id = 4_u64;
     let mut state = SnapshotDrainState::new(DATASET_PAGE_MAX_LIMIT, requested_format, started);
-    loop {
-        let page_req = match state.next_request() {
-            Ok(req) => req,
-            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
-        };
-        let rpc_id = next_rpc_id;
-        next_rpc_id = next_rpc_id.saturating_add(1);
-        let mut params = serde_json::Map::new();
-        params.insert("run_id".to_owned(), json!("compare-layer3"));
-        params.insert("dataset".to_owned(), json!("pages"));
-        params.insert("limit".to_owned(), json!(page_req.limit));
-        if let Some(after_cursor) = page_req.after {
-            params.insert("after".to_owned(), json!(after_cursor));
-        }
-        if let Some(fixed_through) = page_req.through {
-            params.insert("through".to_owned(), json!(fixed_through));
-        }
-        let page_resp = match rpc_call(
-            lines,
-            writer,
-            rpc_id,
-            "dataset.page",
-            &Value::Object(params),
-            label,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
-        };
-        if let Err(err) = check_rpc_ok(&page_resp, "dataset.page", label) {
-            return (Vec::new(), Some(err.to_string()), None, None);
-        }
-        match state.accept_page(&page_resp) {
-            Ok(Some(outcome)) => {
-                return (
-                    outcome.items,
-                    None,
-                    outcome.first_result_ms,
-                    outcome.last_consumed_ms,
-                );
+    drain_rpc_pages(
+        lines,
+        writer,
+        "dataset.page",
+        label,
+        &mut state,
+        |s| {
+            let page_req = s.next_request().map_err(|e| e.to_string())?;
+            let mut params = serde_json::Map::new();
+            params.insert("run_id".to_owned(), json!("compare-layer3"));
+            params.insert("dataset".to_owned(), json!("pages"));
+            params.insert("limit".to_owned(), json!(page_req.limit));
+            if let Some(after_cursor) = page_req.after {
+                params.insert("after".to_owned(), json!(after_cursor));
             }
-            Ok(None) => {}
-            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
-        }
-    }
+            if let Some(fixed_through) = page_req.through {
+                params.insert("through".to_owned(), json!(fixed_through));
+            }
+            Ok(Value::Object(params))
+        },
+        |s, reply| {
+            s.accept_page(reply)
+                .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+}
+
+async fn drain_foxhound_raw_outcomes<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    started: Instant,
+    label: &str,
+) -> DrainResult
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut state = RawOutcomesDrainState::new(started);
+    drain_rpc_pages(
+        lines,
+        writer,
+        "run.outcomes",
+        label,
+        &mut state,
+        |s| {
+            let mut params = serde_json::Map::new();
+            params.insert("run_id".to_owned(), json!("compare-layer3"));
+            if let Some(after) = s.next_after() {
+                params.insert("after".to_owned(), json!(after));
+            }
+            Ok(Value::Object(params))
+        },
+        |s, reply| {
+            s.accept_page(reply)
+                .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
 }
 
 /// Executes one real `goodfetch-collie` competitive trial (single-page extraction
@@ -1679,6 +1738,19 @@ mod tests {
                             "requests": { "succeeded": 5 },
                             "usage": { "browser_time": 420 },
                         }),
+                        "run.outcomes" => json!({
+                            "outcomes": (1..=5_u64).map(|n| json!({
+                                "position": n,
+                                "request": { "id": format!("r{n}"), "url": format!("http://rendered.localhost:8080/sites/5/{n}"), "label": "page", "depth": 1 },
+                                "attempts": 1,
+                                "errors": [],
+                                "ended_at": "2026-12-13T00:00:00Z",
+                                "kind": "succeeded",
+                                "records": []
+                            })).collect::<Vec<_>>(),
+                            "next": 5,
+                            "ended": true,
+                        }),
                         _ => json!({}),
                     };
                     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -1736,6 +1808,11 @@ mod tests {
                     let method = msg["method"].as_str().expect("method");
                     let result = match method {
                         "run.finish" => json!({ "lifecycle": "finished" }),
+                        "run.outcomes" => json!({
+                            "outcomes": [],
+                            "next": 0,
+                            "ended": true,
+                        }),
                         _ => json!({}),
                     };
                     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -2559,5 +2636,117 @@ mod tests {
             "expected missing continuation error, got {:?}",
             failed.delivery_error
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-memory JSON-RPC mock server drives hello, crawl.start, run.finish, and 4 pages of run.outcomes"
+    )]
+    fn drive_foxhound_crawl_drains_1001_raw_outcomes_without_dataset_records() {
+        let rt = build_foxhound_runtime("test-drive-raw-1001").expect("rt");
+        let (outcome, saw_dataset_page) = rt.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_r, client_w) = tokio::io::split(client_io);
+            let (server_r, mut server_w) = tokio::io::split(server_io);
+
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(server_r).lines();
+                let mut saw_dataset_page = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).expect("req json");
+                    let id = req["id"].as_u64().expect("id");
+                    let method = req["method"].as_str().expect("method");
+                    let reply = match method {
+                        "hello" | "crawl.start" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        }
+                        "run.finish" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "lifecycle": "finished", "requests": { "succeeded": 1001 } }
+                        }),
+                        "run.outcomes" => {
+                            let after = req["params"]
+                                .get("after")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let start = after + 1;
+                            let end = (start + 255).min(1_001);
+                            let outcomes: Vec<Value> = (start..=end)
+                                .map(|n| {
+                                    json!({
+                                        "position": n,
+                                        "request": {
+                                            "id": format!("r{n}"),
+                                            "url": format!("http://realistic.localhost:8080/sites/1001/{n}"),
+                                            "label": "page",
+                                            "depth": 1
+                                        },
+                                        "attempts": 1,
+                                        "errors": [],
+                                        "ended_at": "2026-12-13T00:00:00Z",
+                                        "kind": "succeeded",
+                                        "records": []
+                                    })
+                                })
+                                .collect();
+                            let ended = end == 1_001;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "outcomes": outcomes, "next": end, "ended": ended }
+                            })
+                        }
+                        "dataset.page" => {
+                            saw_dataset_page = true;
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "records": [], "through": 0 } })
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    let mut encoded = serde_json::to_string(&reply).expect("encode");
+                    encoded.push('\n');
+                    server_w.write_all(encoded.as_bytes()).await.expect("write");
+                    server_w.flush().await.expect("flush");
+                }
+                saw_dataset_page
+            });
+
+            let outcome = drive_foxhound_crawl(
+                client_r,
+                client_w,
+                "http://realistic.localhost:8080/sites/1001/1",
+                &json!({}),
+                false,
+                ExtractionFormat::Text,
+                Instant::now(),
+                "test-raw-1001",
+            )
+            .await
+            .expect("drive_foxhound_crawl raw succeeds");
+            let saw_dataset_page = srv_set
+                .join_next()
+                .await
+                .expect("server joined")
+                .expect("server task ok");
+            (outcome, saw_dataset_page)
+        });
+
+        assert!(
+            !saw_dataset_page,
+            "raw visits must not require dataset.page article Records"
+        );
+        assert_eq!(outcome.succeeded, 1_001);
+        assert_eq!(outcome.items.len(), 1_001);
+        assert!(
+            outcome
+                .items
+                .iter()
+                .all(|i| i.title.is_none() && i.main_text.is_none())
+        );
+        assert_eq!(outcome.delivery_error, None);
+        assert!(outcome.first_result_ms.is_some());
+        assert!(outcome.last_consumed_ms.is_some());
     }
 }

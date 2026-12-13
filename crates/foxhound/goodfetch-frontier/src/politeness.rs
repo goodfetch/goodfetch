@@ -66,7 +66,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{
     Ending, Hold, KeyState, MemoryTables, PermitRule, Politeness, PolitenessError,
-    PolitenessTables, Step, Verdict, milliseconds, moment,
+    PolitenessTables, SharedRule, Step, Verdict, milliseconds, moment,
 };
 use goodfetch_engine::settings::{Resolved, catalog_default};
 use goodfetch_protocol::catalog::Setting;
@@ -85,7 +85,7 @@ mod pace;
 pub use pace::Pace;
 
 /// The table the rule keeps each domain key's shared state in.
-pub(crate) const TABLES: PolitenessTables = PolitenessTables {
+pub const TABLES: PolitenessTables = PolitenessTables {
     name: "goodfetch-frontier",
     statements: &[
         "CREATE TABLE IF NOT EXISTS domain_limits (
@@ -592,6 +592,13 @@ impl DomainRule {
             entropy,
         }
     }
+}
+
+/// Builds a type-erased [`SharedRule`] backed by Foxhound's real per-domain
+/// Politeness rule (`DomainRule`) for `settings` and `entropy`.
+#[must_use]
+pub fn domain_rule(settings: &Resolved, entropy: Entropy) -> SharedRule {
+    SharedRule::new(DomainRule::of(settings, Arc::new(Mutex::new(entropy))))
 }
 
 /// The parts of a domain key's state a change reads; the others load as if

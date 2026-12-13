@@ -100,6 +100,29 @@ pub struct ArchivedPartition {
     pub records: BTreeMap<String, Vec<DatasetRecord>>,
 }
 
+/// Structured error recorded when a Partition's link forwarder could not
+/// confirm durable acceptance or deduplication by a live owner Partition
+/// before its deadline or cancellation (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingIncompleteRecord {
+    /// Structured error code (`"partition_forward_incomplete"`).
+    pub code: String,
+    /// Human-readable description of why forwarded links remained undelivered.
+    pub message: String,
+    /// Source Partition index whose forwarder hit the terminal outcome.
+    pub source_partition: u32,
+    /// Source Partition Run ID.
+    pub source_run_id: RunId,
+    /// Number of forwarded links left undelivered (in-flight + pending + spilled).
+    pub undelivered_count: u64,
+    /// Distinct domain keys whose forwarded links could not be delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Machine-readable terminal reason (`"no_live_owner"`, `"deadline_exceeded"`,
+    /// `"cancelled"`, `"handoff_unavailable"`).
+    pub reason: String,
+}
+
 /// Durable record of one Partitioned crawl on the Lead Daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionedCrawlRecord {
@@ -126,6 +149,11 @@ pub struct PartitionedCrawlRecord {
     /// so aggregation retains all committed work (ADR 0054).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub departed: Vec<ArchivedPartition>,
+    /// Unrecoverable forwarding failures recorded when forwarded links could
+    /// not be accepted or deduplicated by a live owner Partition (ADR 0054,
+    /// Q22, #4478).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_forwards: Vec<ForwardingIncompleteRecord>,
 }
 
 /// Records `membership` inside a Partition's own run-state SQLite file.

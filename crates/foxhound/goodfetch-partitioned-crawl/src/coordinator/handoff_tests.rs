@@ -59,6 +59,7 @@ type RpcFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>
 pub(super) struct ScriptedPeer {
     member: String,
     on_extension: ExtFn,
+    on_lead_extension: ExtFn,
     on_rpc: RpcFn,
 }
 
@@ -68,9 +69,24 @@ impl ScriptedPeer {
         on_extension: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
         on_rpc: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_lead(
+            member,
+            on_extension,
+            |_, _| Ok(json!({ "ok": true })),
+            on_rpc,
+        )
+    }
+
+    pub(super) fn with_lead(
+        member: &str,
+        on_extension: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
+        on_lead_extension: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
+        on_rpc: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             member: member.to_owned(),
             on_extension: Box::new(on_extension),
+            on_lead_extension: Box::new(on_lead_extension),
             on_rpc: Box::new(on_rpc),
         }
     }
@@ -122,10 +138,11 @@ impl GroupPeer for ScriptedPeer {
 
     fn call_lead_extension(
         &self,
-        _extension_method: String,
-        _payload: Value,
+        extension_method: String,
+        payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        Box::pin(async { Ok(json!({ "ok": true })) })
+        let result = (self.on_lead_extension)(&extension_method, &payload);
+        Box::pin(async move { result })
     }
 
     fn call_member_extension(
@@ -742,6 +759,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
         departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
     };
     state.cache_record(record_e3.clone());
 
@@ -775,6 +793,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
             datasets: Vec::new(),
             records: BTreeMap::new(),
         }],
+        incomplete_forwards: Vec::new(),
     };
     state.cache_record(record_e4.clone());
     {
@@ -1098,6 +1117,7 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
         start_params: Some(start_params),
         known_domains: BTreeSet::new(),
         departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
     });
 
     let ctx = GroupMembershipContext {

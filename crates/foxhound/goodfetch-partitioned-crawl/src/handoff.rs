@@ -87,6 +87,25 @@ pub const PEER_ARCHIVE_PARTITION: &str = "partition.archive_partition";
 /// when no live Partition remains (#4501).
 pub const PEER_REROUTE_ADOPTED_DOMAIN: &str = "partition.reroute_adopted_domain";
 
+/// Peer extension method on the Lead Daemon used by a link forwarder after
+/// consecutive `run_not_found` replies to re-resolve the live owner of a
+/// domain (transferring seen fingerprints and ADR 0052 site-access decisions
+/// from an ended Partition without reopening it, ADR 0054, Q22, #4478).
+pub const PEER_RESOLVE_FORWARD_OWNER: &str = "partition.resolve_owner";
+
+/// Peer extension method on the Lead Daemon recording a structured terminal
+/// forwarding failure so `run.report` surfaces `Completeness::Incomplete` with
+/// structured error details (ADR 0054, Q22, #4478).
+pub const PEER_REPORT_INCOMPLETE_FORWARD: &str = "partition.report_incomplete_forward";
+
+/// Peer extension method querying a Partition member's active link forwarder
+/// for pending outbound count and any terminal incomplete error (#4478).
+pub const PEER_FORWARD_STATUS: &str = "partition.forward_status";
+
+/// Structured error code surfaced when forwarded links cannot be durably
+/// accepted or deduplicated by a live owner Partition (ADR 0054, Q22, #4478).
+pub const PARTITION_FORWARD_INCOMPLETE: &str = "partition_forward_incomplete";
+
 /// Serializable representation of a Wall allowance [`RefetchStopped`] entry
 /// moved with its domain key during Partition handoff or `runs adopt`
 /// (ADRs 0052 and 0054).
@@ -391,6 +410,61 @@ pub struct RerouteAdoptedDomainResponse {
     /// Live target Partition chosen by the reroute, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<PartitionSlot>,
+}
+
+/// Payload for `partition.resolve_owner` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveForwardOwnerRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Domain key whose forwarded links repeatedly received `run_not_found`.
+    pub domain_key: String,
+    /// Partition index that answered `run_not_found` (must never be reopened).
+    pub ended_partition: u32,
+    /// Sender's current `partition_map_epoch`.
+    pub known_map_epoch: u64,
+}
+
+/// Response for `partition.resolve_owner` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveForwardOwnerResponse {
+    /// Authoritative [`PartitionMap`] from Lead (may carry a higher epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<PartitionMap>,
+    /// Resolved live owner Partition slot for `domain_key`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PartitionSlot>,
+    /// Machine-readable reason when `owner` is `None` (`"no_live_owner"` or
+    /// `"handoff_unavailable"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Payload for `partition.report_incomplete_forward` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReportIncompleteForwardRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Structured terminal forwarding failure to persist on the crawl record.
+    pub record: crate::store::ForwardingIncompleteRecord,
+}
+
+/// Payload for `partition.forward_status` (#4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardStatusRequest {
+    /// Partition Run ID whose forwarder status is being queried.
+    pub run_id: RunId,
+}
+
+/// Response for `partition.forward_status` (#4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardStatusResponse {
+    /// Number of unacked forwarded links currently queued, in flight, or spilled.
+    pub pending: u64,
+    /// Terminal incomplete forwarding record, if the forwarder ended with
+    /// undelivered links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<crate::store::ForwardingIncompleteRecord>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.

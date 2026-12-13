@@ -1,0 +1,2102 @@
+//! Bounded, durable, credit-based link forwarder with live-owner refresh,
+//! memory/spill outbox, and explicit incomplete-crawl surfacing (ADRs 0024,
+//! 0052, 0054, 0059 and 0142, Q22, #4478).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use goodfetch_crawl::CrawlRuntime;
+use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{CallContext, GroupPeer};
+use goodfetch_frontier::{DomainKeys, host_of};
+use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::run::durability::{
+    DURABILITY_BATCH, DURABILITY_FAST, DURABILITY_OFF, DURABILITY_PERIODIC, MEMORY_BUDGET,
+    RUN_STATE_DURABILITY, RUN_STATE_MEMORY_BUDGET,
+};
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::{Map, Value};
+use tokio::sync::{Notify, mpsc, watch};
+
+use super::State;
+use crate::forwarding::{
+    CreditWindow, ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, MAX_BATCH_LINKS,
+    PEER_FORWARD_LINKS,
+};
+use crate::handoff::{
+    PARTITION_FORWARD_INCOMPLETE, PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER,
+    ReportIncompleteForwardRequest, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
+    trace_finish_fetch, trace_start_fetch,
+};
+use crate::rendezvous::PartitionMap;
+use crate::store::ForwardingIncompleteRecord;
+use crate::sync::{Mutex, RwLock};
+
+/// Retry backoff when forwarding links to a peer fails transiently.
+pub(super) const FORWARD_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Consecutive `run_not_found` replies for one target Partition before the
+/// forwarder refreshes ownership from Lead under the delivery deadline (#4478).
+pub(super) const MISSING_RUN_REFRESH_THRESHOLD: u32 = 3;
+
+/// Default deadline for ownership refresh and unrecovered forwarding stalls
+/// before the crawl surfaces an explicit incomplete error (#4478).
+pub(super) const DEFAULT_FORWARD_DELIVERY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Bounded channel capacity between Run-state admission and the per-Partition
+/// peer-link forwarder task (`STYLE.md` bounded channels).
+const FORWARDER_CHANNEL_CAPACITY: usize = 128;
+
+/// SQLite sidecar filename inside a Partition's run folder storing pending
+/// forwarded links under the effective durability policy / memory spill budget.
+pub(super) const FORWARD_OUTBOX_FILE: &str = "forward-outbox.sqlite";
+
+/// Effective durability and memory-spill policy for a Partition's outbound
+/// link forwarder (ADR 0142, Q22, #4478).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ForwardDurabilityPolicy {
+    /// Persist pending forwarded links to disk so crashes/restarts recover
+    /// unacked work (`true` for `full`, `batch`, `fast`, `periodic`; `false`
+    /// for `off`).
+    pub(super) persist_pending: bool,
+    /// Use `PRAGMA synchronous = FULL` on outbox commits (`full`, `batch`) vs
+    /// `NORMAL` (`fast`, `periodic`, `off`).
+    pub(super) sync_writes: bool,
+    /// Maximum heap bytes of pending forwarded links kept in memory before
+    /// spilling excess items to SQLite (`0` keeps pending links spilled on
+    /// disk and reloads one batch at a time).
+    pub(super) memory_budget_bytes: usize,
+}
+
+impl Default for ForwardDurabilityPolicy {
+    fn default() -> Self {
+        Self {
+            persist_pending: true,
+            sync_writes: true,
+            memory_budget_bytes: usize::try_from(MEMORY_BUDGET).unwrap_or(usize::MAX),
+        }
+    }
+}
+
+impl ForwardDurabilityPolicy {
+    pub(super) fn from_durability_and_budget(durability: &str, memory_budget: u64) -> Self {
+        let (persist_pending, sync_writes) = match durability {
+            DURABILITY_OFF => (false, false),
+            DURABILITY_FAST | DURABILITY_PERIODIC => (true, false),
+            _ => (true, true),
+        };
+        Self {
+            persist_pending,
+            sync_writes,
+            memory_budget_bytes: usize::try_from(memory_budget).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(super) fn from_resolved(resolved: &Resolved) -> Self {
+        let durability = resolved
+            .effective(&RUN_STATE_DURABILITY)
+            .and_then(|entry| entry.value.as_str())
+            .unwrap_or(DURABILITY_BATCH);
+        let memory_budget = resolved
+            .effective(&RUN_STATE_MEMORY_BUDGET)
+            .and_then(|entry| entry.value.as_u64())
+            .unwrap_or(MEMORY_BUDGET);
+        Self::from_durability_and_budget(durability, memory_budget)
+    }
+
+    pub(super) fn from_settings_map(settings: &Map<String, Value>) -> Self {
+        let run_state = settings.get("run_state").and_then(Value::as_object);
+        let durability = run_state
+            .and_then(|rs| rs.get("durability"))
+            .and_then(Value::as_str)
+            .unwrap_or(DURABILITY_BATCH);
+        let memory_budget = run_state
+            .and_then(|rs| rs.get("memory"))
+            .and_then(Value::as_object)
+            .and_then(|mem| mem.get("budget"))
+            .and_then(Value::as_u64)
+            .unwrap_or(MEMORY_BUDGET);
+        Self::from_durability_and_budget(durability, memory_budget)
+    }
+}
+
+/// Live handle to one Partition's outbound link forwarder task so `run.progress`,
+/// `run.report`, `run.stop`/`run.abort`, and tests observe pending work, cancel
+/// cleanly, and surface structured incomplete errors (#4478).
+#[derive(Debug)]
+pub(super) struct ForwarderHandle {
+    queued_items: Mutex<usize>,
+    terminal_error: Mutex<Option<ForwardingIncompleteRecord>>,
+    cancel_tx: watch::Sender<bool>,
+    overflow_inbox: Mutex<VecDeque<ForwardedItem>>,
+    overflow_notify: Notify,
+}
+
+impl ForwarderHandle {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        (
+            Arc::new(Self {
+                queued_items: Mutex::new(0),
+                terminal_error: Mutex::new(None),
+                cancel_tx,
+                overflow_inbox: Mutex::new(VecDeque::new()),
+                overflow_notify: Notify::new(),
+            }),
+            cancel_rx,
+        )
+    }
+
+    pub(super) fn pending_count(&self) -> usize {
+        *self.queued_items.lock()
+    }
+
+    pub(super) fn terminal_error(&self) -> Option<ForwardingIncompleteRecord> {
+        self.terminal_error.lock().clone()
+    }
+
+    pub(super) fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    fn note_enqueued(&self, count: usize) {
+        let mut q = self.queued_items.lock();
+        *q = q.saturating_add(count);
+    }
+
+    fn note_resolved(&self, count: usize) {
+        let mut q = self.queued_items.lock();
+        *q = q.saturating_sub(count);
+    }
+
+    fn set_pending_count(&self, count: usize) {
+        *self.queued_items.lock() = count;
+    }
+
+    fn push_overflow_inbox(&self, items: Vec<ForwardedItem>) {
+        self.overflow_inbox.lock().extend(items);
+        self.overflow_notify.notify_one();
+    }
+
+    fn take_overflow_inbox(&self) -> Vec<ForwardedItem> {
+        let mut guard = self.overflow_inbox.lock();
+        guard.drain(..).collect()
+    }
+
+    fn record_terminal(&self, record: ForwardingIncompleteRecord) {
+        *self.terminal_error.lock() = Some(record);
+        *self.queued_items.lock() = 0;
+    }
+}
+
+/// Live [`PartitionRouter`] sharing an atomically updatable [`PartitionMap`]
+/// across `partition_map_epoch` changes (ADR 0054 and ADR 0140, F3).
+#[derive(Debug)]
+pub(super) struct LivePartitionRouter {
+    local_partition: u32,
+    member_name: String,
+    map: Arc<RwLock<Arc<PartitionMap>>>,
+    domain_keys: Arc<DomainKeys>,
+    outbound: mpsc::Sender<Vec<ForwardedItem>>,
+    handle: Arc<ForwarderHandle>,
+    /// Per-domain active fetch count so `goodfetch::partition` `start_fetch` /
+    /// `finish_fetch` transitions match `PartitionHandoff.tla`'s set-valued
+    /// `inFlight[d]` (`0 -> 1` emits `start_fetch`, `1 -> 0` emits `finish_fetch`).
+    active_fetches: Mutex<BTreeMap<String, usize>>,
+}
+
+impl LivePartitionRouter {
+    fn current_map(&self) -> Arc<PartitionMap> {
+        Arc::clone(&self.map.read())
+    }
+}
+
+impl PartitionRouter for LivePartitionRouter {
+    fn map_epoch(&self) -> u64 {
+        self.current_map().map_epoch
+    }
+
+    fn route_url(&self, url: &str) -> Option<(String, u32)> {
+        let host = host_of(url);
+        if host.is_empty() {
+            return None;
+        }
+        let domain_key = self.domain_keys.key(host);
+        let map = self.current_map();
+        let owner = map.owner_of(&domain_key);
+        if owner.partition == self.local_partition {
+            None
+        } else {
+            Some((domain_key, owner.partition))
+        }
+    }
+
+    fn forward(&self, items: Vec<ForwardedItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.handle.note_enqueued(items.len());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            match self.outbound.try_send(items) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(items)) => {
+                    // On an inline runtime we cannot block inside `forward`;
+                    // hand to the forwarder's overflow inbox so the task
+                    // spills/enqueues them without dropping any item (#4478).
+                    self.handle.push_overflow_inbox(items);
+                }
+                Err(mpsc::error::TrySendError::Closed(items)) => {
+                    self.handle.push_overflow_inbox(items);
+                }
+            }
+        } else if let Err(mpsc::error::SendError(items)) = self.outbound.blocking_send(items) {
+            self.handle.push_overflow_inbox(items);
+        }
+    }
+
+    fn on_start_fetch(&self, domain_key: &str) {
+        let mut counts = self.active_fetches.lock();
+        let count = counts.entry(domain_key.to_owned()).or_insert(0);
+        if *count == 0 {
+            trace_start_fetch(domain_key, &self.member_name);
+        }
+        *count = count.saturating_add(1);
+    }
+
+    fn on_finish_fetch(&self, domain_key: &str) {
+        let mut counts = self.active_fetches.lock();
+        if let Some(count) = counts.get_mut(domain_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(domain_key);
+                trace_finish_fetch(domain_key, &self.member_name);
+            }
+        }
+    }
+}
+
+pub(super) struct ForwarderTarget {
+    pub(super) crawl_id: RunId,
+    pub(super) local_partition: u32,
+    pub(super) local_run_id: RunId,
+    pub(super) map: Arc<RwLock<Arc<PartitionMap>>>,
+    pub(super) domain_keys: Arc<DomainKeys>,
+    pub(super) run_folder: Option<PathBuf>,
+    pub(super) durability: ForwardDurabilityPolicy,
+    pub(super) delivery_deadline: Duration,
+}
+
+#[derive(Default)]
+struct TargetQueue {
+    window: CreditWindow,
+    pending_seqs: VecDeque<u64>,
+    in_flight_seqs: Vec<u64>,
+    in_flight_bytes: usize,
+    pending_bytes: VecDeque<usize>,
+}
+
+impl TargetQueue {
+    fn push(
+        &mut self,
+        seq: u64,
+        link: ForwardedLink,
+        est_bytes: usize,
+    ) -> Result<(), Box<ForwardedLink>> {
+        match self.window.push(link) {
+            Ok(()) => {
+                self.pending_seqs.push_back(seq);
+                self.pending_bytes.push_back(est_bytes);
+                Ok(())
+            }
+            Err(boxed) => Err(boxed),
+        }
+    }
+
+    fn take_batch(&mut self) -> Option<(Vec<u64>, Vec<ForwardedLink>)> {
+        let batch = self.window.take_batch()?;
+        let count = batch.len();
+        let mut seqs = Vec::with_capacity(count);
+        let mut bytes = 0_usize;
+        for _ in 0..count {
+            if let Some(seq) = self.pending_seqs.pop_front() {
+                seqs.push(seq);
+            }
+            if let Some(b) = self.pending_bytes.pop_front() {
+                bytes = bytes.saturating_add(b);
+            }
+        }
+        self.in_flight_seqs.clone_from(&seqs);
+        self.in_flight_bytes = bytes;
+        Some((seqs, batch))
+    }
+
+    fn acknowledge(&mut self, credits_granted: u32) -> (Vec<u64>, usize) {
+        self.window.acknowledge(credits_granted);
+        let seqs = std::mem::take(&mut self.in_flight_seqs);
+        let bytes = std::mem::take(&mut self.in_flight_bytes);
+        (seqs, bytes)
+    }
+
+    fn fail_in_flight(&mut self) {
+        let count = self.in_flight_seqs.len();
+        if count == 0 {
+            return;
+        }
+        self.window.fail_in_flight();
+        let seqs = std::mem::take(&mut self.in_flight_seqs);
+        let total_bytes = std::mem::take(&mut self.in_flight_bytes);
+        let per_item = total_bytes / count.max(1);
+        for (idx, seq) in seqs.into_iter().rev().enumerate() {
+            self.pending_seqs.push_front(seq);
+            let b = if idx + 1 == count {
+                total_bytes.saturating_sub(per_item.saturating_mul(count - 1))
+            } else {
+                per_item
+            };
+            self.pending_bytes.push_front(b);
+        }
+    }
+
+    fn drain_all_unacked(&mut self) -> (Vec<(u64, ForwardedLink, usize)>, usize) {
+        self.fail_in_flight();
+        let mut out = Vec::new();
+        let mut drained_bytes = 0_usize;
+        while self.window.has_unacked() {
+            if self.window.credits() == 0 {
+                // `in_flight` is empty right after `fail_in_flight`, so
+                // granting drain credits drops nothing and lets `take_batch`
+                // empty `pending` cleanly without mutating `forwarding.rs`.
+                self.window.acknowledge(64);
+            }
+            let Some(batch) = self.window.take_batch() else {
+                break;
+            };
+            for link in batch {
+                let seq = self.pending_seqs.pop_front().unwrap_or(0);
+                let bytes = self
+                    .pending_bytes
+                    .pop_front()
+                    .unwrap_or_else(|| estimate_link_bytes(&link));
+                drained_bytes = drained_bytes.saturating_add(bytes);
+                out.push((seq, link, bytes));
+            }
+            self.window.acknowledge(64);
+        }
+        (out, drained_bytes)
+    }
+
+    fn has_unacked(&self) -> bool {
+        self.window.has_unacked()
+    }
+
+    fn unacked_len(&self) -> usize {
+        self.pending_seqs.len() + self.in_flight_seqs.len()
+    }
+
+    fn credits(&self) -> u32 {
+        self.window.credits()
+    }
+
+    fn is_full(&self) -> bool {
+        self.window.is_full()
+    }
+}
+
+fn estimate_link_bytes(link: &ForwardedLink) -> usize {
+    let payload_bytes = link
+        .payload
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .map_or(0, |s| s.len());
+    let key_bytes = link.key.as_ref().map_or(0, String::len);
+    64 + link.url.len() + link.label.len() + link.domain_key.len() + payload_bytes + key_bytes
+}
+
+fn item_into_link(item: ForwardedItem) -> ForwardedLink {
+    ForwardedLink {
+        url: item.url,
+        label: item.label,
+        payload: item.payload,
+        method: item.method,
+        body: item.body,
+        key: item.key,
+        priority: item.priority,
+        forefront: item.forefront,
+        domain_key: item.domain_key,
+    }
+}
+
+/// Durable + memory-bounded outbound link queue with SQLite spill (#4478).
+pub(super) struct ForwardOutbox {
+    policy: ForwardDurabilityPolicy,
+    spill_path: Option<PathBuf>,
+    conn: Option<Connection>,
+    next_seq: u64,
+    windows: BTreeMap<u32, TargetQueue>,
+    in_memory_bytes: usize,
+    loaded_seqs: BTreeSet<u64>,
+    spilled_count: usize,
+    /// Domain keys currently represented in in-memory windows per target.
+    in_memory_domains: BTreeMap<u64, String>,
+}
+
+impl ForwardOutbox {
+    pub(super) fn open_or_recover(
+        run_folder: Option<&Path>,
+        policy: ForwardDurabilityPolicy,
+        map: &PartitionMap,
+        local_partition: u32,
+    ) -> (Self, Vec<(u64, ForwardedLink)>) {
+        let spill_path = run_folder.map(|folder| folder.join(FORWARD_OUTBOX_FILE));
+        let mut outbox = Self {
+            policy,
+            spill_path,
+            conn: None,
+            next_seq: 1,
+            windows: BTreeMap::new(),
+            in_memory_bytes: 0,
+            loaded_seqs: BTreeSet::new(),
+            spilled_count: 0,
+            in_memory_domains: BTreeMap::new(),
+        };
+        let mut local_items = Vec::new();
+        if outbox.spill_path.as_ref().is_some_and(|p| p.exists()) && outbox.ensure_sqlite().is_ok()
+        {
+            if let Some(conn) = outbox.conn.as_ref() {
+                let stats: rusqlite::Result<(i64, i64)> = conn
+                    .prepare_cached("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM pending_forwards")
+                    .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))));
+                if let Ok((count, max_seq)) = stats {
+                    outbox.spilled_count = usize::try_from(count.max(0)).unwrap_or(0);
+                    outbox.next_seq = u64::try_from(max_seq.max(0)).unwrap_or(0).saturating_add(1);
+                }
+            }
+            if outbox.spilled_count > 0 {
+                local_items = outbox.refill_from_spill(map, local_partition);
+            }
+        }
+        (outbox, local_items)
+    }
+
+    fn ensure_sqlite(&mut self) -> Result<(), String> {
+        if self.conn.is_some() {
+            return Ok(());
+        }
+        let Some(path) = self.spill_path.as_ref() else {
+            return Err("no run folder configured for forward outbox spill".to_owned());
+        };
+        let conn = Connection::open(path).map_err(|e| format!("open forward outbox: {e}"))?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let sync_pragma = if self.policy.sync_writes {
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"
+        } else {
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
+        };
+        conn.execute_batch(sync_pragma)
+            .map_err(|e| format!("configure forward outbox: {e}"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_forwards (
+                 seq INTEGER NOT NULL PRIMARY KEY,
+                 link_json TEXT NOT NULL
+             ) STRICT",
+        )
+        .map_err(|e| format!("init forward outbox schema: {e}"))?;
+        self.conn = Some(conn);
+        Ok(())
+    }
+
+    fn persist_entries(&mut self, entries: &[(u64, &ForwardedLink)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.ensure_sqlite()?;
+        let Some(conn) = self.conn.as_mut() else {
+            return Ok(());
+        };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin forward outbox write: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO pending_forwards (seq, link_json) VALUES (?1, ?2)",
+                )
+                .map_err(|e| format!("prepare forward outbox insert: {e}"))?;
+            for (seq, link) in entries {
+                let json =
+                    serde_json::to_string(link).expect("invariant: ForwardedLink encodes as JSON");
+                stmt.execute((i64::try_from(*seq).unwrap_or(i64::MAX), json))
+                    .map_err(|e| format!("insert forward outbox row: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("commit forward outbox write: {e}"))
+    }
+
+    fn delete_seqs(&mut self, seqs: &[u64]) {
+        if seqs.is_empty() || self.conn.is_none() {
+            return;
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            if let Ok(mut stmt) = tx.prepare_cached("DELETE FROM pending_forwards WHERE seq = ?1") {
+                for seq in seqs {
+                    let _ = stmt.execute([i64::try_from(*seq).unwrap_or(i64::MAX)]);
+                }
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    /// Enqueues newly discovered items, persisting under the effective
+    /// durability policy and spilling excess items to SQLite whenever the
+    /// memory budget (or per-target `CreditWindow` cap) would be exceeded.
+    /// Returns any items already owned by `local_partition` under `map`.
+    pub(super) fn enqueue(
+        &mut self,
+        items: Vec<ForwardedItem>,
+        map: &PartitionMap,
+        local_partition: u32,
+    ) -> Vec<(u64, ForwardedLink)> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut assigned: Vec<(u64, ForwardedLink)> = Vec::with_capacity(items.len());
+        for item in items {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            assigned.push((seq, item_into_link(item)));
+        }
+        if self.policy.persist_pending && self.spill_path.is_some() {
+            let refs: Vec<(u64, &ForwardedLink)> =
+                assigned.iter().map(|(seq, link)| (*seq, link)).collect();
+            if let Err(error) = self.persist_entries(&refs) {
+                tracing::warn!(%error, "failed persisting pending forwarded links to outbox");
+            }
+        }
+        let mut to_spill_only: Vec<(u64, ForwardedLink)> = Vec::new();
+        let mut local_items: Vec<(u64, ForwardedLink)> = Vec::new();
+        for (seq, link) in assigned {
+            let owner = map.owner_of(&link.domain_key).partition;
+            if owner == local_partition {
+                local_items.push((seq, link));
+                continue;
+            }
+            let est_bytes = estimate_link_bytes(&link);
+            let fits_budget = self.policy.memory_budget_bytes > 0
+                && self.in_memory_bytes.saturating_add(est_bytes)
+                    <= self.policy.memory_budget_bytes;
+            let can_spill = self.spill_path.is_some();
+            if fits_budget || !can_spill {
+                let target_queue = self.windows.entry(owner).or_default();
+                let domain_key = link.domain_key.clone();
+                match target_queue.push(seq, link, est_bytes) {
+                    Ok(()) => {
+                        self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+                        self.loaded_seqs.insert(seq);
+                        self.in_memory_domains.insert(seq, domain_key);
+                    }
+                    Err(overflow_link) => {
+                        to_spill_only.push((seq, *overflow_link));
+                    }
+                }
+            } else {
+                to_spill_only.push((seq, link));
+            }
+        }
+        if !to_spill_only.is_empty() {
+            if !self.policy.persist_pending && self.spill_path.is_some() {
+                let refs: Vec<(u64, &ForwardedLink)> = to_spill_only
+                    .iter()
+                    .map(|(seq, link)| (*seq, link))
+                    .collect();
+                if let Err(error) = self.persist_entries(&refs) {
+                    tracing::warn!(%error, "failed spilling excess forwarded links to outbox");
+                }
+            }
+            self.spilled_count = self.spilled_count.saturating_add(to_spill_only.len());
+        }
+        local_items
+    }
+
+    /// Reloads spilled links from SQLite into in-memory windows as budget and
+    /// `CreditWindow` capacity allow. At `memory_budget_bytes == 0`, reloads
+    /// up to one batch (`MAX_BATCH_LINKS`) whenever no in-memory links remain.
+    pub(super) fn refill_from_spill(
+        &mut self,
+        map: &PartitionMap,
+        local_partition: u32,
+    ) -> Vec<(u64, ForwardedLink)> {
+        if self.spilled_count == 0 {
+            return Vec::new();
+        }
+        let zero_budget = self.policy.memory_budget_bytes == 0;
+        if zero_budget && !self.loaded_seqs.is_empty() {
+            return Vec::new();
+        }
+        if !zero_budget && self.in_memory_bytes >= self.policy.memory_budget_bytes {
+            return Vec::new();
+        }
+        let Some(conn) = self.conn.as_ref() else {
+            return Vec::new();
+        };
+        let limit = if zero_budget {
+            MAX_BATCH_LINKS
+        } else {
+            MAX_BATCH_LINKS * 4
+        };
+        let rows: Vec<(u64, ForwardedLink)> = conn
+            .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|iter| {
+                    iter.flatten()
+                        .filter_map(|(seq_i64, json)| {
+                            let seq = u64::try_from(seq_i64).ok()?;
+                            if self.loaded_seqs.contains(&seq) {
+                                return None;
+                            }
+                            let link = serde_json::from_str::<ForwardedLink>(&json).ok()?;
+                            Some((seq, link))
+                        })
+                        .take(limit)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        let mut local_items = Vec::new();
+        for (seq, link) in rows {
+            let owner = map.owner_of(&link.domain_key).partition;
+            if owner == local_partition {
+                self.spilled_count = self.spilled_count.saturating_sub(1);
+                local_items.push((seq, link));
+                continue;
+            }
+            let est_bytes = estimate_link_bytes(&link);
+            if !zero_budget
+                && !self.loaded_seqs.is_empty()
+                && self.in_memory_bytes.saturating_add(est_bytes) > self.policy.memory_budget_bytes
+            {
+                break;
+            }
+            let queue = self.windows.entry(owner).or_default();
+            if queue.is_full() {
+                continue;
+            }
+            let domain_key = link.domain_key.clone();
+            if queue.push(seq, link, est_bytes).is_ok() {
+                self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+                self.loaded_seqs.insert(seq);
+                self.in_memory_domains.insert(seq, domain_key);
+                self.spilled_count = self.spilled_count.saturating_sub(1);
+            }
+        }
+        local_items
+    }
+
+    pub(super) fn target_ids(&self) -> Vec<u32> {
+        self.windows.keys().copied().collect()
+    }
+
+    pub(super) fn take_batch(&mut self, target: u32) -> Option<(Vec<u64>, Vec<ForwardedLink>)> {
+        self.windows.get_mut(&target)?.take_batch()
+    }
+
+    pub(super) fn acknowledge_batch(&mut self, target: u32, credits_granted: u32) -> usize {
+        let Some(queue) = self.windows.get_mut(&target) else {
+            return 0;
+        };
+        let (seqs, freed_bytes) = queue.acknowledge(credits_granted);
+        let acked_count = seqs.len();
+        self.in_memory_bytes = self.in_memory_bytes.saturating_sub(freed_bytes);
+        for seq in &seqs {
+            self.loaded_seqs.remove(seq);
+            self.in_memory_domains.remove(seq);
+        }
+        self.delete_seqs(&seqs);
+        acked_count
+    }
+
+    /// Re-inserts items whose local admission failed (e.g. because
+    /// `local_partition` itself ended before `admit_forwarded` ran) back into
+    /// `outbox` under `local_partition` so `total_unacked_count()`,
+    /// `domains_for_target()`, and `all_unacked_domains()` remain exact and
+    /// ownership can be re-resolved off the ended local Partition (#4478).
+    pub(super) fn restore_local_unadmitted(
+        &mut self,
+        local_partition: u32,
+        items: Vec<(u64, ForwardedLink)>,
+    ) {
+        for (seq, link) in items {
+            let est_bytes = estimate_link_bytes(&link);
+            let domain_key = link.domain_key.clone();
+            let queue = self.windows.entry(local_partition).or_default();
+            if queue.push(seq, link, est_bytes).is_ok() {
+                self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+                self.loaded_seqs.insert(seq);
+                self.in_memory_domains.insert(seq, domain_key);
+            } else {
+                self.spilled_count = self.spilled_count.saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn mark_local_admitted(&mut self, seqs: &[u64]) {
+        for seq in seqs {
+            self.loaded_seqs.remove(seq);
+            self.in_memory_domains.remove(seq);
+        }
+        self.delete_seqs(seqs);
+    }
+
+    pub(super) fn fail_in_flight(&mut self, target: u32) {
+        if let Some(queue) = self.windows.get_mut(&target) {
+            queue.fail_in_flight();
+        }
+    }
+
+    pub(super) fn is_credit_stalled(&self, target: u32) -> bool {
+        self.windows
+            .get(&target)
+            .is_some_and(|q| q.has_unacked() && q.credits() == 0 && q.in_flight_seqs.is_empty())
+    }
+
+    /// Reclassifies all in-memory unacked items against an updated
+    /// [`PartitionMap`], moving items whose domain owner changed to their new
+    /// target window and returning any items now owned by `local_partition`.
+    pub(super) fn reclassify_all(
+        &mut self,
+        map: &PartitionMap,
+        local_partition: u32,
+    ) -> Vec<(u64, ForwardedLink)> {
+        let targets: Vec<u32> = self.windows.keys().copied().collect();
+        let mut drained = Vec::new();
+        for target in targets {
+            if let Some(mut queue) = self.windows.remove(&target) {
+                let (items, bytes) = queue.drain_all_unacked();
+                self.in_memory_bytes = self.in_memory_bytes.saturating_sub(bytes);
+                drained.extend(items);
+            }
+        }
+        let mut local_items = Vec::new();
+        let mut spill_overflow = Vec::new();
+        for (seq, link, est_bytes) in drained {
+            let owner = map.owner_of(&link.domain_key).partition;
+            if owner == local_partition {
+                self.loaded_seqs.remove(&seq);
+                self.in_memory_domains.remove(&seq);
+                local_items.push((seq, link));
+                continue;
+            }
+            let queue = self.windows.entry(owner).or_default();
+            if queue.push(seq, link, est_bytes).is_ok() {
+                self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+            } else {
+                self.loaded_seqs.remove(&seq);
+                self.in_memory_domains.remove(&seq);
+                spill_overflow.push((seq, est_bytes));
+            }
+        }
+        // Any entries already persisted in SQLite whose new window is full
+        // remain safely in SQLite spill and reload as credits free up.
+        self.spilled_count = self.spilled_count.saturating_add(spill_overflow.len());
+        local_items
+    }
+
+    /// Distinct domain keys among all unacked (in-memory and spilled) links
+    /// currently targeting `target` under `map`.
+    pub(super) fn domains_for_target(&self, target: u32, map: &PartitionMap) -> Vec<String> {
+        let mut domains = BTreeSet::new();
+        if let Some(queue) = self.windows.get(&target) {
+            for seq in queue.in_flight_seqs.iter().chain(queue.pending_seqs.iter()) {
+                if let Some(dk) = self.in_memory_domains.get(seq) {
+                    domains.insert(dk.clone());
+                }
+            }
+        }
+        if self.spilled_count > 0
+            && let Some(conn) = self.conn.as_ref()
+            && let Ok(mut stmt) =
+                conn.prepare_cached("SELECT link_json FROM pending_forwards ORDER BY seq ASC")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json)
+                    && map.owner_of(&link.domain_key).partition == target
+                {
+                    domains.insert(link.domain_key);
+                }
+            }
+        }
+        domains.into_iter().collect()
+    }
+
+    /// Distinct domain keys across every unacked (in-memory and spilled) link.
+    pub(super) fn all_unacked_domains(&self) -> Vec<String> {
+        let mut domains: BTreeSet<String> = self.in_memory_domains.values().cloned().collect();
+        if self.spilled_count > 0
+            && let Some(conn) = self.conn.as_ref()
+            && let Ok(mut stmt) =
+                conn.prepare_cached("SELECT link_json FROM pending_forwards ORDER BY seq ASC")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json) {
+                    domains.insert(link.domain_key);
+                }
+            }
+        }
+        domains.into_iter().collect()
+    }
+
+    pub(super) fn total_unacked_count(&self) -> usize {
+        let mem: usize = self.windows.values().map(TargetQueue::unacked_len).sum();
+        mem.saturating_add(self.spilled_count)
+    }
+
+    pub(super) fn has_unacked(&self) -> bool {
+        self.spilled_count > 0 || self.windows.values().any(TargetQueue::has_unacked)
+    }
+
+    #[cfg(test)]
+    pub(super) fn spilled_count(&self) -> usize {
+        self.spilled_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_memory_bytes(&self) -> usize {
+        self.in_memory_bytes
+    }
+}
+
+pub(super) struct ForwarderDrainContext<'a> {
+    pub(super) target: &'a ForwarderTarget,
+    pub(super) state: Option<&'a Arc<State>>,
+    pub(super) runtime: &'a CrawlRuntime,
+    pub(super) peer: &'a Arc<dyn GroupPeer>,
+    pub(super) clock: &'a Clock,
+    pub(super) starter: &'a TaskStarter,
+    pub(super) handle: &'a Arc<ForwarderHandle>,
+    pub(super) cancel_rx: &'a mut watch::Receiver<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrainOutcome {
+    Drained,
+    Cancelled,
+    TerminalIncomplete,
+}
+
+enum LocalAdmitOutcome {
+    Admitted,
+    LocalEnded(String),
+    Failed(String),
+}
+
+async fn admit_local_reclassified(
+    outbox: &mut ForwardOutbox,
+    local_items: Vec<(u64, ForwardedLink)>,
+    ctx: &ForwarderDrainContext<'_>,
+) -> LocalAdmitOutcome {
+    if local_items.is_empty() {
+        return LocalAdmitOutcome::Admitted;
+    }
+    let seqs: Vec<u64> = local_items.iter().map(|(seq, _)| *seq).collect();
+    let seeds = local_items
+        .iter()
+        .cloned()
+        .map(|(_, link)| link.into_seed())
+        .collect();
+    match ctx
+        .runtime
+        .admit_forwarded(&ctx.target.local_run_id, seeds)
+        .await
+    {
+        Ok(_) => {
+            outbox.mark_local_admitted(&seqs);
+            ctx.handle.note_resolved(seqs.len());
+            LocalAdmitOutcome::Admitted
+        }
+        Err(error) => {
+            let msg = error.to_string();
+            outbox.restore_local_unadmitted(ctx.target.local_partition, local_items);
+            let detail = format!(
+                "local Partition `{}` could not admit reclassified links: {msg}",
+                ctx.target.local_run_id
+            );
+            if msg.contains("run_not_found") {
+                LocalAdmitOutcome::LocalEnded(detail)
+            } else {
+                LocalAdmitOutcome::Failed(detail)
+            }
+        }
+    }
+}
+
+/// Admits items newly owned by `local_partition`; if `local_partition` itself
+/// has ended (`run_not_found`), refreshes ownership off `local_partition` to
+/// another live Partition (never reopening `local_partition`).
+async fn handle_local_items(
+    outbox: &mut ForwardOutbox,
+    local_items: Vec<(u64, ForwardedLink)>,
+    map: &PartitionMap,
+    ctx: &ForwarderDrainContext<'_>,
+) -> Result<(), (String, String)> {
+    match admit_local_reclassified(outbox, local_items, ctx).await {
+        LocalAdmitOutcome::Admitted => Ok(()),
+        LocalAdmitOutcome::Failed(detail) => Err(("no_live_owner".to_owned(), detail)),
+        LocalAdmitOutcome::LocalEnded(detail) => {
+            match refresh_ownership_for_target(outbox, ctx.target.local_partition, map, ctx).await {
+                RefreshOutcome::Refreshed => Ok(()),
+                RefreshOutcome::TerminalNoLiveOwner(term) => {
+                    Err(("no_live_owner".to_owned(), term))
+                }
+                RefreshOutcome::Retryable(retry) => {
+                    tracing::debug!(%detail, %retry, "ended local Partition owner refresh retryable");
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+async fn report_incomplete_outcome(
+    outbox: &mut ForwardOutbox,
+    reason: &str,
+    detail: String,
+    ctx: &ForwarderDrainContext<'_>,
+) {
+    let undelivered = u64::try_from(outbox.total_unacked_count().max(1)).unwrap_or(u64::MAX);
+    let domains = outbox.all_unacked_domains();
+    let record = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
+        message: detail,
+        source_partition: ctx.target.local_partition,
+        source_run_id: ctx.target.local_run_id.clone(),
+        undelivered_count: undelivered,
+        domains,
+        reason: reason.to_owned(),
+    };
+    tracing::warn!(
+        crawl_id = %ctx.target.crawl_id,
+        source_partition = ctx.target.local_partition,
+        undelivered_count = record.undelivered_count,
+        reason = %record.reason,
+        "Partition link forwarding ended incomplete with structured error"
+    );
+    ctx.handle.record_terminal(record.clone());
+    if let Some(state) = ctx.state {
+        state.record_incomplete_forward(&ctx.target.crawl_id, record.clone());
+    }
+    let payload = serde_json::to_value(ReportIncompleteForwardRequest {
+        crawl_id: ctx.target.crawl_id.clone(),
+        record,
+    })
+    .expect("invariant: ReportIncompleteForwardRequest encodes");
+    let _ = ctx
+        .peer
+        .call_lead_extension(PEER_REPORT_INCOMPLETE_FORWARD.to_owned(), payload)
+        .await;
+}
+
+enum RefreshOutcome {
+    Refreshed,
+    Retryable(String),
+    TerminalNoLiveOwner(String),
+}
+
+async fn refresh_ownership_for_target(
+    outbox: &mut ForwardOutbox,
+    target: u32,
+    current_map: &PartitionMap,
+    ctx: &ForwarderDrainContext<'_>,
+) -> RefreshOutcome {
+    let domains = outbox.domains_for_target(target, current_map);
+    if domains.is_empty() {
+        return RefreshOutcome::Refreshed;
+    }
+    let mut latest_map = current_map.clone();
+    let mut any_unresolved_retryable: Option<String> = None;
+    for domain_key in domains {
+        if latest_map.owner_of(&domain_key).partition != target {
+            continue;
+        }
+        let req = ResolveForwardOwnerRequest {
+            crawl_id: ctx.target.crawl_id.clone(),
+            domain_key: domain_key.clone(),
+            ended_partition: target,
+            known_map_epoch: latest_map.map_epoch,
+        };
+        let payload =
+            serde_json::to_value(&req).expect("invariant: ResolveForwardOwnerRequest encodes");
+        let raw = match ctx
+            .peer
+            .call_lead_extension(PEER_RESOLVE_FORWARD_OWNER.to_owned(), payload)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                any_unresolved_retryable = Some(format!(
+                    "refreshing live owner for `{domain_key}` failed: {error}"
+                ));
+                continue;
+            }
+        };
+        let Ok(resp) = serde_json::from_value::<ResolveForwardOwnerResponse>(raw) else {
+            any_unresolved_retryable = Some(format!(
+                "invalid `partition.resolve_owner` response for `{domain_key}`"
+            ));
+            continue;
+        };
+        if let Some(updated_map) = resp.map
+            && updated_map.map_epoch > latest_map.map_epoch
+        {
+            latest_map = updated_map;
+        }
+        if resp.owner.is_none() {
+            let reason = resp.reason.as_deref().unwrap_or("handoff_unavailable");
+            if reason == "no_live_owner" {
+                return RefreshOutcome::TerminalNoLiveOwner(format!(
+                    "no live Partition remains to accept forwarded links for `{domain_key}` after Partition {target} ended"
+                ));
+            }
+            any_unresolved_retryable = Some(format!(
+                "live owner for `{domain_key}` not yet ready ({reason})"
+            ));
+        }
+    }
+    if latest_map.map_epoch > current_map.map_epoch {
+        if let Some(state) = ctx.state {
+            let _ = state.apply_published_map(&ctx.target.crawl_id, latest_map.clone());
+        } else {
+            let mut slot = ctx.target.map.write();
+            if latest_map.map_epoch > slot.map_epoch {
+                *slot = Arc::new(latest_map.clone());
+            }
+        }
+    }
+    if let Some(err) = any_unresolved_retryable {
+        RefreshOutcome::Retryable(err)
+    } else {
+        RefreshOutcome::Refreshed
+    }
+}
+
+fn absorb_ready_channels(
+    outbox: &mut ForwardOutbox,
+    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    map: &PartitionMap,
+    local_partition: u32,
+    handle: &ForwarderHandle,
+) -> Vec<(u64, ForwardedLink)> {
+    let mut local_items = Vec::new();
+    let overflow = handle.take_overflow_inbox();
+    if !overflow.is_empty() {
+        local_items.extend(outbox.enqueue(overflow, map, local_partition));
+    }
+    while let Ok(more) = rx.try_recv() {
+        local_items.extend(outbox.enqueue(more, map, local_partition));
+    }
+    local_items.extend(outbox.refill_from_spill(map, local_partition));
+    local_items
+}
+
+fn is_cancelled(starter: &TaskStarter, cancel_rx: &watch::Receiver<bool>) -> bool {
+    starter.is_cancelled() || *cancel_rx.borrow()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single forwarder drain loop coordinating batch send, 3-streak ownership refresh under deadline, local reclassification, spill refill, and cancellation"
+)]
+pub(super) async fn drain_outbound_windows(
+    outbox: &mut ForwardOutbox,
+    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    ctx: &mut ForwarderDrainContext<'_>,
+) -> DrainOutcome {
+    let crawl_id = &ctx.target.crawl_id;
+    let local_partition = ctx.target.local_partition;
+    let local_run_id = &ctx.target.local_run_id;
+    let mut not_live_streak: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut stall_deadline: Option<tokio::time::Instant> = None;
+    let mut last_map_epoch = ctx.target.map.read().map_epoch;
+    let mut last_error_detail = String::new();
+
+    loop {
+        if is_cancelled(ctx.starter, ctx.cancel_rx) {
+            if outbox.has_unacked() {
+                report_incomplete_outcome(
+                    outbox,
+                    "cancelled",
+                    format!(
+                        "forwarding cancelled with {} undelivered link(s)",
+                        outbox.total_unacked_count()
+                    ),
+                    ctx,
+                )
+                .await;
+            }
+            return DrainOutcome::Cancelled;
+        }
+
+        let map = Arc::clone(&ctx.target.map.read());
+        if map.map_epoch != last_map_epoch {
+            last_map_epoch = map.map_epoch;
+            not_live_streak.clear();
+            let local_reclassified = outbox.reclassify_all(&map, local_partition);
+            if let Err((reason, detail)) =
+                handle_local_items(outbox, local_reclassified, &map, ctx).await
+            {
+                report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+                return DrainOutcome::TerminalIncomplete;
+            }
+        }
+
+        let local_absorbed = absorb_ready_channels(outbox, rx, &map, local_partition, ctx.handle);
+        if let Err((reason, detail)) = handle_local_items(outbox, local_absorbed, &map, ctx).await {
+            report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+            return DrainOutcome::TerminalIncomplete;
+        }
+
+        if !outbox.has_unacked() {
+            return DrainOutcome::Drained;
+        }
+
+        let mut any_failed = false;
+        let targets = outbox.target_ids();
+        for target in targets {
+            if target == local_partition {
+                // Items restored after `local_partition` ended: reclassify if
+                // map advanced, otherwise refresh ownership off `local_partition`.
+                let latest_map = Arc::clone(&ctx.target.map.read());
+                let re_local = outbox.reclassify_all(&latest_map, local_partition);
+                if !re_local.is_empty() {
+                    if let Err((reason, detail)) =
+                        handle_local_items(outbox, re_local, &latest_map, ctx).await
+                    {
+                        report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+                        return DrainOutcome::TerminalIncomplete;
+                    }
+                    any_failed = true;
+                }
+                continue;
+            }
+            let Some(slot) = map.slot(target) else {
+                let local_reclassified = outbox.reclassify_all(&map, local_partition);
+                if let Err((reason, detail)) =
+                    handle_local_items(outbox, local_reclassified, &map, ctx).await
+                {
+                    report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+                    return DrainOutcome::TerminalIncomplete;
+                }
+                continue;
+            };
+
+            if outbox.is_credit_stalled(target) {
+                any_failed = true;
+                last_error_detail = format!(
+                    "target Partition {target} granted zero send credits with {} pending link(s)",
+                    outbox.total_unacked_count()
+                );
+                continue;
+            }
+
+            let Some((_seqs, links)) = outbox.take_batch(target) else {
+                continue;
+            };
+            let run_epoch = ctx.runtime.live_run_epoch(local_run_id).await.unwrap_or(1);
+            let req = ForwardLinksRequest {
+                partitioned_crawl_id: crawl_id.clone(),
+                target_partition: slot.partition,
+                target_run_id: slot.run_id.clone(),
+                sender_partition: local_partition,
+                sender_run_epoch: run_epoch,
+                partition_map_epoch: map.map_epoch,
+                credits_requested: u32::try_from(links.len()).unwrap_or(16),
+                links,
+            };
+            let payload =
+                serde_json::to_value(&req).expect("invariant: ForwardLinksRequest encodes");
+            let rpc_outcome = tokio::select! {
+                () = ctx.starter.cancelled() => {
+                    outbox.fail_in_flight(target);
+                    report_incomplete_outcome(
+                        outbox,
+                        "cancelled",
+                        format!(
+                            "forwarding cancelled while {} link(s) awaited acknowledgement",
+                            outbox.total_unacked_count()
+                        ),
+                        ctx,
+                    )
+                    .await;
+                    return DrainOutcome::Cancelled;
+                }
+                changed = ctx.cancel_rx.changed() => {
+                    if changed.is_err() || *ctx.cancel_rx.borrow() {
+                        outbox.fail_in_flight(target);
+                        report_incomplete_outcome(
+                            outbox,
+                            "cancelled",
+                            format!(
+                                "forwarding cancelled while {} link(s) awaited acknowledgement",
+                                outbox.total_unacked_count()
+                            ),
+                            ctx,
+                        )
+                        .await;
+                        return DrainOutcome::Cancelled;
+                    }
+                    continue;
+                }
+                res = ctx.peer.call_member_extension(
+                    slot.member.clone(),
+                    slot.peer_address.clone(),
+                    PEER_FORWARD_LINKS.to_owned(),
+                    payload,
+                ) => res,
+            };
+
+            match rpc_outcome {
+                Ok(raw) => match serde_json::from_value::<ForwardLinksResponse>(raw) {
+                    Ok(resp) => {
+                        not_live_streak.remove(&target);
+                        let acked = outbox.acknowledge_batch(target, resp.credits_granted);
+                        ctx.handle.note_resolved(acked);
+                        stall_deadline = None;
+                        if resp.credits_granted == 0 && outbox.is_credit_stalled(target) {
+                            any_failed = true;
+                            last_error_detail = format!(
+                                "target Partition {target} acknowledged batch with zero credits while pending links remained"
+                            );
+                        }
+                    }
+                    Err(decode_err) => {
+                        outbox.fail_in_flight(target);
+                        any_failed = true;
+                        last_error_detail = format!(
+                            "malformed `partition.forward_links` response from Partition {target}: {decode_err}"
+                        );
+                    }
+                },
+                Err(error) => {
+                    // Never acknowledge(0) or silently drop on `run_not_found`:
+                    // restore credits and keep all links pending for live-owner
+                    // re-resolution and deduplication (ADR 0054, Q22, #4478).
+                    outbox.fail_in_flight(target);
+                    let msg = error.to_string();
+                    last_error_detail = format!(
+                        "forwarding to Partition {target} (`{}`) failed: {msg}",
+                        slot.run_id
+                    );
+                    if msg.contains("run_not_found") {
+                        let streak = not_live_streak.entry(target).or_insert(0);
+                        *streak = streak.saturating_add(1);
+                        if *streak >= MISSING_RUN_REFRESH_THRESHOLD {
+                            match refresh_ownership_for_target(outbox, target, &map, ctx).await {
+                                RefreshOutcome::Refreshed => {
+                                    not_live_streak.remove(&target);
+                                    let updated_map = Arc::clone(&ctx.target.map.read());
+                                    if updated_map.map_epoch != last_map_epoch {
+                                        last_map_epoch = updated_map.map_epoch;
+                                        let local_reclassified =
+                                            outbox.reclassify_all(&updated_map, local_partition);
+                                        if let Err((reason, detail)) = handle_local_items(
+                                            outbox,
+                                            local_reclassified,
+                                            &updated_map,
+                                            ctx,
+                                        )
+                                        .await
+                                        {
+                                            report_incomplete_outcome(outbox, &reason, detail, ctx)
+                                                .await;
+                                            return DrainOutcome::TerminalIncomplete;
+                                        }
+                                    }
+                                }
+                                RefreshOutcome::TerminalNoLiveOwner(detail) => {
+                                    report_incomplete_outcome(outbox, "no_live_owner", detail, ctx)
+                                        .await;
+                                    return DrainOutcome::TerminalIncomplete;
+                                }
+                                RefreshOutcome::Retryable(detail) => {
+                                    last_error_detail = detail;
+                                    any_failed = true;
+                                }
+                            }
+                        } else {
+                            any_failed = true;
+                        }
+                    } else {
+                        tracing::debug!(
+                            %crawl_id,
+                            target,
+                            %error,
+                            "forwarded link batch failed; requeuing for at-least-once delivery"
+                        );
+                        any_failed = true;
+                    }
+                }
+            }
+        }
+
+        if any_failed {
+            let deadline = *stall_deadline
+                .get_or_insert_with(|| ctx.clock.now() + ctx.target.delivery_deadline);
+            if ctx.clock.now() >= deadline {
+                report_incomplete_outcome(
+                    outbox,
+                    "deadline_exceeded",
+                    format!(
+                        "forwarding delivery deadline exceeded with {} undelivered link(s): {last_error_detail}",
+                        outbox.total_unacked_count()
+                    ),
+                    ctx,
+                )
+                .await;
+                return DrainOutcome::TerminalIncomplete;
+            }
+            tokio::select! {
+                () = ctx.starter.cancelled() => {
+                    if outbox.has_unacked() {
+                        report_incomplete_outcome(
+                            outbox,
+                            "cancelled",
+                            format!(
+                                "forwarding cancelled during retry backoff with {} undelivered link(s)",
+                                outbox.total_unacked_count()
+                            ),
+                            ctx,
+                        )
+                        .await;
+                    }
+                    return DrainOutcome::Cancelled;
+                }
+                changed = ctx.cancel_rx.changed() => {
+                    if changed.is_err() || *ctx.cancel_rx.borrow() {
+                        if outbox.has_unacked() {
+                            report_incomplete_outcome(
+                                outbox,
+                                "cancelled",
+                                format!(
+                                    "forwarding cancelled during retry backoff with {} undelivered link(s)",
+                                    outbox.total_unacked_count()
+                                ),
+                                ctx,
+                            )
+                            .await;
+                        }
+                        return DrainOutcome::Cancelled;
+                    }
+                }
+                () = ctx.clock.sleep(FORWARD_RETRY_DELAY) => {}
+            }
+        }
+    }
+}
+
+struct ForwarderTask {
+    target: ForwarderTarget,
+    state: Option<Arc<State>>,
+    runtime: CrawlRuntime,
+    peer: Arc<dyn GroupPeer>,
+    clock: Clock,
+    starter: TaskStarter,
+    handle: Arc<ForwarderHandle>,
+}
+
+async fn run_forwarder_task(
+    task: ForwarderTask,
+    mut rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let initial_map = Arc::clone(&task.target.map.read());
+    let (mut outbox, recovered_local) = ForwardOutbox::open_or_recover(
+        task.target.run_folder.as_deref(),
+        task.target.durability,
+        &initial_map,
+        task.target.local_partition,
+    );
+    let recovered_total = outbox.total_unacked_count() + recovered_local.len();
+    if recovered_total > 0 {
+        task.handle.set_pending_count(recovered_total);
+        let mut drain_ctx = ForwarderDrainContext {
+            target: &task.target,
+            state: task.state.as_ref(),
+            runtime: &task.runtime,
+            peer: &task.peer,
+            clock: &task.clock,
+            starter: &task.starter,
+            handle: &task.handle,
+            cancel_rx: &mut cancel_rx,
+        };
+        if let Err((reason, detail)) =
+            handle_local_items(&mut outbox, recovered_local, &initial_map, &drain_ctx).await
+        {
+            report_incomplete_outcome(&mut outbox, &reason, detail, &drain_ctx).await;
+            return;
+        }
+        if outbox.has_unacked()
+            && drain_outbound_windows(&mut outbox, &mut rx, &mut drain_ctx).await
+                != DrainOutcome::Drained
+        {
+            return;
+        }
+    }
+    loop {
+        let pending_items = tokio::select! {
+            () = task.starter.cancelled() => return,
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            () = task.handle.overflow_notify.notified() => {
+                let overflow = task.handle.take_overflow_inbox();
+                if overflow.is_empty() {
+                    continue;
+                }
+                overflow
+            }
+            batch = rx.recv() => {
+                let Some(mut pending_items) = batch else {
+                    return;
+                };
+                while let Ok(more) = rx.try_recv() {
+                    pending_items.extend(more);
+                }
+                pending_items
+            }
+        };
+        let map = Arc::clone(&task.target.map.read());
+        let local_items = outbox.enqueue(pending_items, &map, task.target.local_partition);
+        let mut drain_ctx = ForwarderDrainContext {
+            target: &task.target,
+            state: task.state.as_ref(),
+            runtime: &task.runtime,
+            peer: &task.peer,
+            clock: &task.clock,
+            starter: &task.starter,
+            handle: &task.handle,
+            cancel_rx: &mut cancel_rx,
+        };
+        if let Err((reason, detail)) =
+            handle_local_items(&mut outbox, local_items, &map, &drain_ctx).await
+        {
+            report_incomplete_outcome(&mut outbox, &reason, detail, &drain_ctx).await;
+            return;
+        }
+        if drain_outbound_windows(&mut outbox, &mut rx, &mut drain_ctx).await
+            != DrainOutcome::Drained
+        {
+            return;
+        }
+    }
+}
+
+/// Spawns the per-Partition bounded credit-based at-least-once link forwarder
+/// task on `context.engine().task_starter()`.
+pub(super) fn spawn_forwarder(
+    target: ForwarderTarget,
+    state: Option<Arc<State>>,
+    runtime: CrawlRuntime,
+    peer: Arc<dyn GroupPeer>,
+    context: &CallContext,
+) -> (Arc<LivePartitionRouter>, Arc<ForwarderHandle>) {
+    let (tx, rx) = mpsc::channel::<Vec<ForwardedItem>>(FORWARDER_CHANNEL_CAPACITY);
+    let (handle, cancel_rx) = ForwarderHandle::new();
+    let router = Arc::new(LivePartitionRouter {
+        local_partition: target.local_partition,
+        member_name: peer.member_name().to_owned(),
+        map: Arc::clone(&target.map),
+        domain_keys: Arc::clone(&target.domain_keys),
+        outbound: tx,
+        handle: Arc::clone(&handle),
+        active_fetches: Mutex::new(BTreeMap::new()),
+    });
+    let starter = context.engine().task_starter().clone();
+    let task = ForwarderTask {
+        target,
+        state,
+        runtime,
+        peer,
+        clock: context.engine().clock(),
+        starter: starter.clone(),
+        handle: Arc::clone(&handle),
+    };
+    starter.spawn(run_forwarder_task(task, rx, cancel_rx));
+    (router, handle)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests use #[tokio::test] and paused Clocks to deterministically drive forwarder retries, spill, and deadlines"
+)]
+mod tests {
+    use goodfetch_engine::CallError;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::run::RUN_NOT_FOUND;
+    use goodfetch_protocol::run::durability::DURABILITY_FULL;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::json;
+
+    use super::*;
+    use crate::coordinator::handoff_tests::ScriptedPeer;
+    use crate::rendezvous::PartitionSlot;
+
+    fn slot(partition: u32, member: &str, run_id: &str) -> PartitionSlot {
+        PartitionSlot {
+            partition,
+            member: member.to_owned(),
+            run_id: RunId::parse(run_id).unwrap(),
+            peer_address: format!("{member}:9671"),
+        }
+    }
+
+    fn forwarded_items(count: usize, domain: &str, target_partition: u32) -> Vec<ForwardedItem> {
+        (1..=count)
+            .map(|i| ForwardedItem {
+                url: format!("https://{domain}/page-{i}"),
+                label: "page".to_owned(),
+                payload: None,
+                method: HttpMethod::get(),
+                body: None,
+                key: None,
+                priority: 0,
+                forefront: false,
+                domain_key: domain.to_owned(),
+                target_partition,
+                map_epoch: 1,
+            })
+            .collect()
+    }
+
+    fn test_map(epoch: u64, slots: Vec<PartitionSlot>) -> PartitionMap {
+        PartitionMap::new(epoch, slots)
+    }
+
+    struct DrainFixture<'a> {
+        crawl_id: &'a str,
+        local_run_id: &'a str,
+        map: &'a PartitionMap,
+        run_folder: &'a Path,
+        durability: ForwardDurabilityPolicy,
+    }
+
+    async fn run_drain_fixture(
+        fixture: DrainFixture<'_>,
+        peer: Arc<dyn GroupPeer>,
+        handle: Arc<ForwarderHandle>,
+        mut cancel_rx: watch::Receiver<bool>,
+        enqueue_items: Option<Vec<ForwardedItem>>,
+    ) -> (DrainOutcome, ForwardOutbox) {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let map_handle = Arc::new(RwLock::new(Arc::new(fixture.map.clone())));
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse(fixture.crawl_id).unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse(fixture.local_run_id).unwrap(),
+            map: map_handle,
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(fixture.run_folder.to_path_buf()),
+            durability: fixture.durability,
+            delivery_deadline: Duration::from_secs(2),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            fixture.durability,
+            fixture.map,
+            0,
+        );
+        if let Some(items) = enqueue_items {
+            handle.note_enqueued(items.len());
+            let local = outbox.enqueue(items, fixture.map, 0);
+            assert_eq!(local.len(), 0);
+        } else {
+            handle.set_pending_count(outbox.total_unacked_count());
+        }
+        let (_tx, mut rx) = mpsc::channel(8);
+        let runtime = CrawlRuntime::default();
+        let clock = Clock::system();
+        let starter: TaskStarter = (**owner).clone();
+        let mut ctx = ForwarderDrainContext {
+            target: &target,
+            state: None,
+            runtime: &runtime,
+            peer: &peer,
+            clock: &clock,
+            starter: &starter,
+            handle: &handle,
+            cancel_rx: &mut cancel_rx,
+        };
+        let outcome = drain_outbound_windows(&mut outbox, &mut rx, &mut ctx).await;
+        owner.stop().await;
+        (outcome, outbox)
+    }
+
+    /// At 64 outstanding sends (`INITIAL_CREDITS = 64`), losing the first reply
+    /// must requeue and deduplicate on retry so the 65th item progresses cleanly.
+    #[tokio::test]
+    async fn sixty_four_outstanding_lost_reply_requeues_and_sixty_fifth_progresses() {
+        let env = TestEnv::new();
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-lost-reply-p0"),
+                slot(1, "part-1", "fwd-lost-reply-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let dropped_once = Arc::new(Mutex::new(false));
+        let dropped_once_peer = Arc::clone(&dropped_once);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |method, payload| {
+                assert_eq!(method, PEER_FORWARD_LINKS);
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                {
+                    let mut set = delivered_peer.lock();
+                    for link in &req.links {
+                        set.insert(link.url.clone());
+                    }
+                }
+                let first = {
+                    let mut flag = dropped_once_peer.lock();
+                    let was = *flag;
+                    *flag = true;
+                    !was
+                };
+                if first {
+                    assert_eq!(
+                        req.links.len(),
+                        64,
+                        "first batch must saturate all 64 credits"
+                    );
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "simulated lost reply after remote admit",
+                    ));
+                }
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 1,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (outcome, _outbox) = run_drain_fixture(
+            DrainFixture {
+                crawl_id: "fwd-lost-reply",
+                local_run_id: "fwd-lost-reply-p0",
+                map: &map,
+                run_folder: env.folder(),
+                durability: ForwardDurabilityPolicy::default(),
+            },
+            peer,
+            Arc::clone(&handle),
+            cancel_rx,
+            Some(forwarded_items(65, "beta.test", 1)),
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(
+            delivered.lock().len(),
+            65,
+            "all 65 URLs including 65th must land"
+        );
+        assert_eq!(handle.pending_count(), 0);
+        assert!(handle.terminal_error().is_none());
+    }
+
+    /// After 3 consecutive `run_not_found` replies on 64 outstanding sends, the
+    /// forwarder must NOT call `acknowledge(0)` or drop items: it refreshes
+    /// ownership via `partition.resolve_owner`, re-routes all 65 items to the
+    /// live owner, and the 65th item progresses.
+    #[tokio::test]
+    async fn three_missing_run_replies_refresh_ownership_and_deliver_all_sixty_five() {
+        let env = TestEnv::new();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-ended-owner-p0"),
+                slot(1, "part-1", "fwd-ended-owner-p1"),
+                slot(2, "part-2", "fwd-ended-owner-p2"),
+            ],
+        );
+        map_e1.domain_overrides.insert("beta.test".to_owned(), 1);
+        let mut map_e2 = map_e1.clone();
+        map_e2.map_epoch = 2;
+        map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
+        let map_e2_for_peer = map_e2.clone();
+
+        let not_found_calls = Arc::new(Mutex::new(0_u32));
+        let not_found_calls_peer = Arc::clone(&not_found_calls);
+        let delivered_to_p2 = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_to_p2_peer = Arc::clone(&delivered_to_p2);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            move |method, payload| {
+                assert_eq!(method, PEER_FORWARD_LINKS);
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                if req.target_partition == 1 {
+                    *not_found_calls_peer.lock() += 1;
+                    return Err(CallError::new(
+                        &RUN_NOT_FOUND,
+                        "partition 1 ended",
+                        &json!({}),
+                    ));
+                }
+                assert_eq!(req.target_partition, 2);
+                {
+                    let mut set = delivered_to_p2_peer.lock();
+                    for link in &req.links {
+                        set.insert(link.url.clone());
+                    }
+                }
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 2,
+                })
+                .unwrap())
+            },
+            move |method, payload| {
+                if method == PEER_RESOLVE_FORWARD_OWNER {
+                    let req: ResolveForwardOwnerRequest =
+                        serde_json::from_value(payload.clone()).unwrap();
+                    assert_eq!(req.ended_partition, 1);
+                    assert_eq!(req.domain_key, "beta.test");
+                    return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                        map: Some(map_e2_for_peer.clone()),
+                        owner: map_e2_for_peer.slot(2).cloned(),
+                        reason: None,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (outcome, _outbox) = run_drain_fixture(
+            DrainFixture {
+                crawl_id: "fwd-ended-owner",
+                local_run_id: "fwd-ended-owner-p0",
+                map: &map_e1,
+                run_folder: env.folder(),
+                durability: ForwardDurabilityPolicy::default(),
+            },
+            peer,
+            Arc::clone(&handle),
+            cancel_rx,
+            Some(forwarded_items(65, "beta.test", 1)),
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(*not_found_calls.lock(), 3);
+        assert_eq!(
+            delivered_to_p2.lock().len(),
+            65,
+            "all 65 items (including 65th) must progress to live Partition 2"
+        );
+        assert_eq!(handle.pending_count(), 0);
+        assert!(handle.terminal_error().is_none());
+    }
+
+    /// When no live Partition remains after 3 `run_not_found` replies on 64
+    /// outstanding sends + 65th pending, all 65 receive an explicit structured
+    /// terminal incomplete error (`partition_forward_incomplete`).
+    #[tokio::test]
+    async fn ended_owner_with_no_live_fallback_surfaces_structured_incomplete_for_all_sixty_five() {
+        let env = TestEnv::new();
+        let crawl_id = RunId::parse("fwd-no-live").unwrap();
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-no-live-p0"),
+                slot(1, "part-1", "fwd-no-live-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        let map_for_peer = map.clone();
+
+        let reported = Arc::new(Mutex::new(Option::<ReportIncompleteForwardRequest>::None));
+        let reported_peer = Arc::clone(&reported);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            |_, _| {
+                Err(CallError::new(
+                    &RUN_NOT_FOUND,
+                    "partition 1 ended",
+                    &json!({}),
+                ))
+            },
+            move |method, payload| {
+                if method == PEER_RESOLVE_FORWARD_OWNER {
+                    return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                        map: Some(map_for_peer.clone()),
+                        owner: None,
+                        reason: Some("no_live_owner".to_owned()),
+                    })
+                    .unwrap());
+                }
+                if method == PEER_REPORT_INCOMPLETE_FORWARD {
+                    let req: ReportIncompleteForwardRequest =
+                        serde_json::from_value(payload.clone()).unwrap();
+                    *reported_peer.lock() = Some(req);
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (outcome, _outbox) = run_drain_fixture(
+            DrainFixture {
+                crawl_id: "fwd-no-live",
+                local_run_id: "fwd-no-live-p0",
+                map: &map,
+                run_folder: env.folder(),
+                durability: ForwardDurabilityPolicy::default(),
+            },
+            peer,
+            Arc::clone(&handle),
+            cancel_rx,
+            Some(forwarded_items(65, "beta.test", 1)),
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
+        let err = handle.terminal_error().expect("terminal structured error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.reason, "no_live_owner");
+        assert_eq!(err.undelivered_count, 65);
+        assert_eq!(err.domains, vec!["beta.test".to_owned()]);
+        let lead_rep = reported.lock().clone().expect("reported to Lead");
+        assert_eq!(lead_rep.crawl_id, crawl_id);
+        assert_eq!(lead_rep.record.undelivered_count, 65);
+    }
+
+    /// At 64 outstanding sends + 65th pending, cancellation must exit promptly,
+    /// preserve all 65 links in the durable outbox, and surface a structured
+    /// terminal outcome.
+    #[tokio::test]
+    async fn cancel_at_sixty_four_outstanding_preserves_outbox_and_reports_terminal_outcome() {
+        let env = TestEnv::new();
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-cancel-p0"),
+                slot(1, "part-1", "fwd-cancel-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let handle_for_peer = Arc::clone(&handle);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |_, _| {
+                handle_for_peer.cancel();
+                Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "transient error during cancel",
+                ))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (outcome, outbox) = run_drain_fixture(
+            DrainFixture {
+                crawl_id: "fwd-cancel",
+                local_run_id: "fwd-cancel-p0",
+                map: &map,
+                run_folder: env.folder(),
+                durability: ForwardDurabilityPolicy::default(),
+            },
+            peer,
+            Arc::clone(&handle),
+            cancel_rx,
+            Some(forwarded_items(65, "beta.test", 1)),
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::Cancelled);
+        let err = handle.terminal_error().expect("terminal cancel error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.reason, "cancelled");
+        assert_eq!(err.undelivered_count, 65);
+        drop(outbox);
+
+        // Verify recovery from durable outbox recovers all 65 links intact.
+        let (recovered, _) = ForwardOutbox::open_or_recover(
+            Some(env.folder()),
+            ForwardDurabilityPolicy::default(),
+            &map,
+            0,
+        );
+        assert_eq!(recovered.total_unacked_count(), 65);
+    }
+
+    /// Memory vs spill recovery: at `memory_budget_bytes == 0` (spill mode) and
+    /// small memory budget, excess links spill to SQLite, stay within budget,
+    /// survive restart, re-route on handoff (map epoch bump), and deliver all 65
+    /// items including the 65th.
+    #[tokio::test]
+    async fn memory_and_spill_recovery_with_handoff_delivers_all_sixty_five() {
+        let env = TestEnv::new();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-spill-p0"),
+                slot(1, "part-1", "fwd-spill-p1"),
+                slot(2, "part-2", "fwd-spill-p2"),
+            ],
+        );
+        map_e1.domain_overrides.insert("beta.test".to_owned(), 1);
+        let mut map_e2 = map_e1.clone();
+        map_e2.map_epoch = 2;
+        map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        // 1. Enqueue 65 items under `memory_budget_bytes = 0` (pure spill mode).
+        let spill_policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
+        {
+            let (mut outbox, _) =
+                ForwardOutbox::open_or_recover(Some(env.folder()), spill_policy, &map_e1, 0);
+            let _ = outbox.enqueue(forwarded_items(65, "beta.test", 1), &map_e1, 0);
+            assert_eq!(
+                outbox.in_memory_bytes(),
+                0,
+                "zero budget must spill all items to SQLite"
+            );
+            assert_eq!(outbox.spilled_count(), 65);
+            assert_eq!(outbox.total_unacked_count(), 65);
+        }
+
+        // 2. Restart/recover after a handoff bumped `map_epoch` 1 -> 2 (beta.test -> Partition 2).
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(
+                    req.target_partition, 2,
+                    "spilled items must route to new handoff owner"
+                );
+                {
+                    let mut set = delivered_peer.lock();
+                    for link in &req.links {
+                        set.insert(link.url.clone());
+                    }
+                }
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 2,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (outcome, outbox) = run_drain_fixture(
+            DrainFixture {
+                crawl_id: "fwd-spill",
+                local_run_id: "fwd-spill-p0",
+                map: &map_e2,
+                run_folder: env.folder(),
+                durability: spill_policy,
+            },
+            peer,
+            Arc::clone(&handle),
+            cancel_rx,
+            None,
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(
+            delivered.lock().len(),
+            65,
+            "all 65 spilled items must deliver after restart + handoff"
+        );
+        assert_eq!(outbox.total_unacked_count(), 0);
+        assert_eq!(handle.pending_count(), 0);
+
+        // 3. Re-opening after drain must see zero leftover rows in SQLite.
+        let (reopened, _) =
+            ForwardOutbox::open_or_recover(Some(env.folder()), spill_policy, &map_e2, 0);
+        assert_eq!(reopened.total_unacked_count(), 0);
+    }
+
+    #[test]
+    fn partial_spill_budget_memory_recovery_and_durability_off_policy() {
+        let mut map = test_map(
+            2,
+            vec![
+                slot(0, "part-0", "fwd-budget-p0"),
+                slot(2, "part-2", "fwd-budget-p2"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        // 1. Partial-spill budget bounds in-memory bytes and spills excess to SQLite.
+        let env_partial = TestEnv::new();
+        let partial_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_BATCH, 2048);
+        {
+            let (mut outbox_p, _) =
+                ForwardOutbox::open_or_recover(Some(env_partial.folder()), partial_policy, &map, 0);
+            let _ = outbox_p.enqueue(forwarded_items(65, "beta.test", 2), &map, 0);
+            assert!(outbox_p.in_memory_bytes() <= 2048);
+            assert!(outbox_p.spilled_count() > 0);
+            assert_eq!(outbox_p.total_unacked_count(), 65);
+        }
+        // 2. Restart recovery under memory budget reloads all 65 into memory.
+        let mem_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_BATCH, MEMORY_BUDGET);
+        let (recovered_mem, _) =
+            ForwardOutbox::open_or_recover(Some(env_partial.folder()), mem_policy, &map, 0);
+        assert_eq!(recovered_mem.total_unacked_count(), 65);
+        assert_eq!(recovered_mem.spilled_count(), 0);
+
+        // 3. `durability: off` within memory budget does not write SQLite.
+        let env_off = TestEnv::new();
+        let off_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
+        let (mut outbox_off, _) =
+            ForwardOutbox::open_or_recover(Some(env_off.folder()), off_policy, &map, 0);
+        let _ = outbox_off.enqueue(forwarded_items(10, "beta.test", 2), &map, 0);
+        assert_eq!(outbox_off.spilled_count(), 0);
+        assert!(!env_off.folder().join(FORWARD_OUTBOX_FILE).exists());
+    }
+}

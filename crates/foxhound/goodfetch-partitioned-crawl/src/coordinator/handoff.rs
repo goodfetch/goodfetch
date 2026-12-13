@@ -41,12 +41,14 @@ use super::{
 };
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DrainDomainsRequest, DrainDomainsResponse,
-    EndedSourceError, FencedDomainMove, HandoffDomainRequest, HandoffDomainResponse,
-    ListDomainsRequest, ListDomainsResponse, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION,
-    PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP,
-    PEER_REMOVE_MEMBER_MAP, PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse,
-    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, TransferredRefetchStop,
-    compute_moves, delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
+    EndedSourceError, FencedDomainMove, ForwardStatusRequest, ForwardStatusResponse,
+    HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
+    PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
+    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PublishMapRequest,
+    RemoveMemberMapRequest, RemoveMemberMapResponse, ReportIncompleteForwardRequest,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerRequest,
+    ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
+    delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
     install_ended_domain_snapshot, map_with_added_member, map_without_member,
     read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
     trace_ack_handoff, trace_admit_domain, trace_drain_inflight, trace_fence_domain,
@@ -692,6 +694,32 @@ async fn is_partition_slot_live(
     .is_some_and(|progress| progress.lifecycle == Lifecycle::Running)
 }
 
+fn commit_domain_override_at_epoch(
+    state: &State,
+    crawl_id: &RunId,
+    base_epoch: u64,
+    domain_key: &str,
+    target_partition: u32,
+) -> Result<Option<(PartitionMap, PartitionedCrawlRecord)>, CallError> {
+    let Some((commit_result, updated_record)) = state.mutate_known_record(crawl_id, |current| {
+        if current.map.map_epoch != base_epoch {
+            return None;
+        }
+        let new_map = current
+            .map
+            .with_domain_override(domain_key.to_owned(), target_partition)?;
+        current.map = new_map.clone();
+        current.known_domains.insert(domain_key.to_owned());
+        Some(new_map)
+    }) else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("unknown Partitioned crawl `{crawl_id}`"),
+        ));
+    };
+    Ok(commit_result.map(|new_map| (new_map, updated_record)))
+}
+
 impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
     fn handle(
         &self,
@@ -748,25 +776,14 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     })
                     .expect("invariant: RerouteAdoptedDomainResponse encodes"));
                 };
-                let Some((commit_result, updated_record)) =
-                    state.mutate_known_record(&req.crawl_id, |current| {
-                        if current.map.map_epoch != base_epoch {
-                            return None;
-                        }
-                        let new_map = current
-                            .map
-                            .with_domain_override(req.domain_key.clone(), target.partition)?;
-                        current.map = new_map.clone();
-                        current.known_domains.insert(req.domain_key.clone());
-                        Some(new_map)
-                    })
+                let Some((new_map, updated_record)) = commit_domain_override_at_epoch(
+                    &state,
+                    &req.crawl_id,
+                    base_epoch,
+                    &req.domain_key,
+                    target.partition,
+                )?
                 else {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("unknown Partitioned crawl `{}`", req.crawl_id),
-                    ));
-                };
-                let Some(new_map) = commit_result else {
                     // Concurrent epoch bump occurred while awaiting liveness RPCs;
                     // retry against the updated map.
                     continue;
@@ -789,6 +806,311 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     req.domain_key, req.crawl_id
                 ),
             ))
+        })
+    }
+}
+
+pub(super) struct ResolveForwardOwnerHandler(pub(super) Arc<State>);
+
+async fn drain_ended_owner_to_live_target(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    ended_slot: &PartitionSlot,
+    target: &PartitionSlot,
+    domain_key: &str,
+    map_epoch: u64,
+) -> bool {
+    let drain_req = DrainDomainsRequest {
+        crawl_id: crawl_id.clone(),
+        source_run_id: ended_slot.run_id.clone(),
+        source_partition: ended_slot.partition,
+        map_epoch,
+        moves: vec![crate::handoff::DomainMove {
+            domain_key: domain_key.to_owned(),
+            from_partition: ended_slot.partition,
+            from_member: ended_slot.member.clone(),
+            from_run_id: ended_slot.run_id.clone(),
+            to_partition: target.partition,
+            to_member: target.member.clone(),
+            to_run_id: target.run_id.clone(),
+            to_peer_address: target.peer_address.clone(),
+            map_epoch,
+        }],
+        reconcile_withdrawn_target: false,
+    };
+    send_drain_domains_with_warm_retry(
+        peer,
+        crawl_id,
+        &ended_slot.member,
+        &ended_slot.peer_address,
+        &drain_req,
+    )
+    .await
+    .is_ok_and(|handed_off| handed_off.iter().any(|d| d == domain_key))
+}
+
+async fn retry_pending_ended_owner_handoff(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    domain_key: &str,
+) -> Option<ResolveForwardOwnerResponse> {
+    let (ended_slot, pending_target, pending_epoch) =
+        state.pending_ended_owner_handoff(crawl_id, domain_key)?;
+    if !is_partition_slot_live(state, peer, &pending_target).await {
+        return None;
+    }
+    let map = state.get_known(crawl_id).map(|r| r.map);
+    if drain_ended_owner_to_live_target(
+        peer,
+        crawl_id,
+        &ended_slot,
+        &pending_target,
+        domain_key,
+        pending_epoch,
+    )
+    .await
+    {
+        state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
+        return Some(ResolveForwardOwnerResponse {
+            map,
+            owner: Some(pending_target),
+            reason: None,
+        });
+    }
+    Some(ResolveForwardOwnerResponse {
+        map,
+        owner: None,
+        reason: Some("handoff_unavailable".to_owned()),
+    })
+}
+
+async fn choose_next_live_owner(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    map: &PartitionMap,
+    domain_key: &str,
+    excluded: &mut BTreeSet<u32>,
+) -> Option<PartitionSlot> {
+    let candidates: Vec<PartitionSlot> = map
+        .ranked_owners_of(domain_key)
+        .into_iter()
+        .filter(|slot| !excluded.contains(&slot.partition))
+        .cloned()
+        .collect();
+    for slot in candidates {
+        if is_partition_slot_live(state, peer, &slot).await {
+            return Some(slot);
+        }
+        excluded.insert(slot.partition);
+    }
+    None
+}
+
+async fn publish_and_drain_ended_owner(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    domain_key: &str,
+    current_owner: PartitionSlot,
+    target: PartitionSlot,
+    updated_record: PartitionedCrawlRecord,
+) -> ResolveForwardOwnerResponse {
+    let new_map = updated_record.map.clone();
+    let source_to_drain = state
+        .pending_ended_owner_handoff(crawl_id, domain_key)
+        .map_or(current_owner, |(original_ended, _, _)| original_ended);
+    state.set_pending_ended_owner_handoff(
+        crawl_id.clone(),
+        domain_key.to_owned(),
+        source_to_drain.clone(),
+        target.clone(),
+        new_map.map_epoch,
+    );
+    trace_publish_map(new_map.map_epoch);
+    state.persist_record_async(updated_record).await;
+    let mut hold_by_member = BTreeMap::new();
+    hold_by_member.insert(target.member.clone(), vec![domain_key.to_owned()]);
+    broadcast_publish_map(peer, crawl_id, &new_map, &hold_by_member).await;
+
+    let owner = if drain_ended_owner_to_live_target(
+        peer,
+        crawl_id,
+        &source_to_drain,
+        &target,
+        domain_key,
+        new_map.map_epoch,
+    )
+    .await
+    {
+        state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
+        Some(target)
+    } else {
+        None
+    };
+    let reason = owner.is_none().then(|| "handoff_unavailable".to_owned());
+    ResolveForwardOwnerResponse {
+        map: Some(new_map),
+        owner,
+        reason,
+    }
+}
+
+async fn resolve_forward_owner_inner(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    req: ResolveForwardOwnerRequest,
+) -> Result<ResolveForwardOwnerResponse, CallError> {
+    let lock = state.resolve_owner_lock(&req.crawl_id, &req.domain_key);
+    let _guard = lock.lock().await;
+
+    if let Some(resp) =
+        retry_pending_ended_owner_handoff(state, peer, &req.crawl_id, &req.domain_key).await
+    {
+        return Ok(resp);
+    }
+
+    let mut excluded = BTreeSet::from([req.ended_partition]);
+    for _attempt in 0..4_u32 {
+        let Some(snapshot) = state.get_known(&req.crawl_id) else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("unknown Partitioned crawl `{}`", req.crawl_id),
+            ));
+        };
+        let base_epoch = snapshot.map.map_epoch;
+        let current_owner = snapshot.map.owner_of(&req.domain_key).clone();
+        if is_partition_slot_live(state, peer, &current_owner).await {
+            return Ok(ResolveForwardOwnerResponse {
+                map: Some(snapshot.map),
+                owner: Some(current_owner),
+                reason: None,
+            });
+        }
+        excluded.insert(current_owner.partition);
+
+        let Some(target) =
+            choose_next_live_owner(state, peer, &snapshot.map, &req.domain_key, &mut excluded)
+                .await
+        else {
+            return Ok(ResolveForwardOwnerResponse {
+                map: Some(snapshot.map),
+                owner: None,
+                reason: Some("no_live_owner".to_owned()),
+            });
+        };
+
+        let Some((_new_map, updated_record)) = commit_domain_override_at_epoch(
+            state,
+            &req.crawl_id,
+            base_epoch,
+            &req.domain_key,
+            target.partition,
+        )?
+        else {
+            continue;
+        };
+
+        return Ok(publish_and_drain_ended_owner(
+            state,
+            peer,
+            &req.crawl_id,
+            &req.domain_key,
+            current_owner,
+            target,
+            updated_record,
+        )
+        .await);
+    }
+    Err(CallError::protocol(
+        ProtocolFailure::InternalError,
+        format!(
+            "concurrent partition-map epoch updates prevented resolving live owner for `{}` on crawl `{}`",
+            req.domain_key, req.crawl_id
+        ),
+    ))
+}
+
+impl PeerExtensionHandler for ResolveForwardOwnerHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: ResolveForwardOwnerRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.resolve_owner` payload: {error}"),
+                    )
+                })?;
+            let Some(peer) = state.peer() else {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "{HOST_HANDLES_UNINITIALIZED} for `partition.resolve_owner` on `{}`",
+                        req.crawl_id
+                    ),
+                ));
+            };
+            let resp = resolve_forward_owner_inner(&state, &peer, req).await?;
+            Ok(serde_json::to_value(resp).expect("invariant: ResolveForwardOwnerResponse encodes"))
+        })
+    }
+}
+
+pub(super) struct ReportIncompleteForwardHandler(pub(super) Arc<State>);
+
+impl PeerExtensionHandler for ReportIncompleteForwardHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: ReportIncompleteForwardRequest =
+                serde_json::from_value(payload).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `partition.report_incomplete_forward` payload: {error}"),
+                    )
+                })?;
+            if let Some(updated) = state.record_incomplete_forward(&req.crawl_id, req.record) {
+                state.persist_record_async(updated).await;
+            }
+            Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+pub(super) struct ForwardStatusHandler(pub(super) Arc<State>);
+
+impl PeerExtensionHandler for ForwardStatusHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: ForwardStatusRequest = serde_json::from_value(payload).map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!("invalid `partition.forward_status` payload: {error}"),
+                )
+            })?;
+            let (pending, incomplete) = state.forwarder_status(&req.run_id);
+            Ok(serde_json::to_value(ForwardStatusResponse {
+                pending: u64::try_from(pending).unwrap_or(u64::MAX),
+                incomplete,
+            })
+            .expect("invariant: ForwardStatusResponse encodes"))
         })
     }
 }

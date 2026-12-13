@@ -766,17 +766,54 @@ fn agpl_4744_container_scaffold_passes_live_validate_against_proving_ground(
 }
 
 #[cfg(unix)]
-#[test]
-fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
+fn run_fake_runtime_teardown(
+    helper: &Path,
+    fake_bin: &Path,
+    log_path: &Path,
+    script: &str,
+    pod_name: &str,
+) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt as _;
 
+    std::fs::write(fake_bin, script).expect("write fake runtime");
+    std::fs::set_permissions(fake_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake runtime");
+    let py_code = format!(
+        "import importlib.util\n\
+         spec = importlib.util.spec_from_file_location('cpod', {})\n\
+         mod = importlib.util.module_from_spec(spec)\n\
+         spec.loader.exec_module(mod)\n\
+         survivors = mod.teardown_pod({}, {})\n\
+         assert survivors == 0, f'expected 0 survivors, got {{survivors}}'\n",
+        serde_json::to_string(&helper.to_string_lossy().as_ref()).expect("encode helper"),
+        serde_json::to_string(&fake_bin.to_string_lossy().as_ref()).expect("encode runtime"),
+        serde_json::to_string(pod_name).expect("encode pod name"),
+    );
+    let out = Command::new("python3")
+        .args(["-c", &py_code])
+        .output()
+        .expect("run python3 teardown_pod test");
+    assert!(
+        out.status.success(),
+        "python teardown_pod ({pod_name}) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(log_path)
+        .expect("read runtime call log")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
     let root = workspace_root();
     let helper = root.join("goodfetch-bench/scaffolds/http/container_pod.py");
     assert!(helper.is_file(), "container_pod.py must exist");
 
     let tmp = tempfile::tempdir().expect("tempdir for container_pod.py test");
     let log_path = tmp.path().join("podman.log");
-    let fake_podman = tmp.path().join("podman");
     let fake_podman_script = format!(
         concat!(
             "#!/usr/bin/env python3\n",
@@ -796,34 +833,13 @@ fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
         ),
         serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
     );
-    std::fs::write(&fake_podman, fake_podman_script).expect("write fake podman");
-    std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod fake podman");
-
-    let py_code = format!(
-        "import importlib.util, sys\n\
-         spec = importlib.util.spec_from_file_location('cpod', {})\n\
-         mod = importlib.util.module_from_spec(spec)\n\
-         spec.loader.exec_module(mod)\n\
-         survivors = mod.teardown_pod({}, 'gf-test-pod')\n\
-         assert survivors == 0, f'expected 0 survivors, got {{survivors}}'\n",
-        serde_json::to_string(&helper.to_string_lossy().as_ref()).expect("encode helper"),
-        serde_json::to_string(&fake_podman.to_string_lossy().as_ref()).expect("encode podman"),
+    let calls = run_fake_runtime_teardown(
+        &helper,
+        &tmp.path().join("podman"),
+        &log_path,
+        &fake_podman_script,
+        "gf-test-pod",
     );
-    let out = Command::new("python3")
-        .args(["-c", &py_code])
-        .output()
-        .expect("run python3 teardown_pod test");
-    assert!(
-        out.status.success(),
-        "python teardown_pod failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let calls: Vec<String> = std::fs::read_to_string(&log_path)
-        .expect("read podman call log")
-        .lines()
-        .map(str::to_owned)
-        .collect();
     let rm_idx = calls
         .iter()
         .position(|line| {
@@ -846,7 +862,6 @@ fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
     );
 
     let docker_log = tmp.path().join("docker.log");
-    let fake_docker = tmp.path().join("docker");
     let fake_docker_script = format!(
         concat!(
             "#!/usr/bin/env python3\n",
@@ -864,33 +879,13 @@ fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
         ),
         serde_json::to_string(&docker_log.to_string_lossy().as_ref()).expect("encode docker log")
     );
-    std::fs::write(&fake_docker, fake_docker_script).expect("write fake docker");
-    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod fake docker");
-    let py_docker = format!(
-        "import importlib.util\n\
-         spec = importlib.util.spec_from_file_location('cpod', {})\n\
-         mod = importlib.util.module_from_spec(spec)\n\
-         spec.loader.exec_module(mod)\n\
-         survivors = mod.teardown_pod({}, 'gf-docker-pod')\n\
-         assert survivors == 0, f'expected 0 docker survivors, got {{survivors}}'\n",
-        serde_json::to_string(&helper.to_string_lossy().as_ref()).expect("encode helper"),
-        serde_json::to_string(&fake_docker.to_string_lossy().as_ref()).expect("encode docker"),
+    let docker_calls = run_fake_runtime_teardown(
+        &helper,
+        &tmp.path().join("docker"),
+        &docker_log,
+        &fake_docker_script,
+        "gf-docker-pod",
     );
-    let docker_out = Command::new("python3")
-        .args(["-c", &py_docker])
-        .output()
-        .expect("run python3 docker teardown_pod test");
-    assert!(
-        docker_out.status.success(),
-        "python docker teardown_pod failed: {}",
-        String::from_utf8_lossy(&docker_out.stderr)
-    );
-    let docker_calls: Vec<String> = std::fs::read_to_string(&docker_log)
-        .expect("read docker call log")
-        .lines()
-        .map(str::to_owned)
-        .collect();
     assert!(
         docker_calls
             .iter()

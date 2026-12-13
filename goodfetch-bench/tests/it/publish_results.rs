@@ -4705,8 +4705,7 @@ maintainer_corrected = false
                     .extra
                     .get("w8_arm")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| arg_value("--arm"));
+                    .map_or_else(|| arg_value("--arm"), str::to_owned);
                 let pg_addr: SocketAddr = spec
                     .proving_ground_addr
                     .parse()

@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -186,10 +187,120 @@ def _scrape_via_firecrawl(
         conn.close()
 
 
+def _container_tail_logs(runtime: str, container_name: str, tail: int = 25) -> str:
+    proc = subprocess.run(
+        [runtime, "logs", "--tail", str(tail), container_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = "\n".join(
+        part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
+    )
+    return combined or "<no container logs>"
+
+
+def _ensure_container_running(runtime: str, container_name: str) -> None:
+    proc = subprocess.run(
+        [
+            runtime,
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{.State.ExitCode}}",
+            container_name,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or "container missing"
+        raise RuntimeError(
+            f"container `{container_name}` disappeared during startup: {detail}"
+        )
+    parts = proc.stdout.strip().split()
+    status = parts[0].lower() if parts else "unknown"
+    exit_code = parts[1] if len(parts) > 1 else "?"
+    if status not in ("running", "created", "initialized"):
+        logs = _container_tail_logs(runtime, container_name, tail=25)
+        raise RuntimeError(
+            f"container `{container_name}` exited during startup "
+            f"(status={status}, exit_code={exit_code}):\n{logs}"
+        )
+
+
+def _wait_tcp_or_crash(
+    runtime: str,
+    container_name: str,
+    host: str,
+    port: int,
+    timeout_s: float = 30.0,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err: Exception | None = None
+    next_state_check = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return
+        except OSError as exc:
+            last_err = exc
+        now = time.monotonic()
+        if now >= next_state_check:
+            _ensure_container_running(runtime, container_name)
+            next_state_check = now + 2.0
+        time.sleep(0.1)
+    logs = _container_tail_logs(runtime, container_name, tail=25)
+    raise TimeoutError(
+        f"container `{container_name}` at {host}:{port} did not become ready "
+        f"in {timeout_s}s ({last_err}):\n{logs}"
+    )
+
+
+def _wait_http_or_crash(
+    runtime: str,
+    container_name: str,
+    host: str,
+    port: int,
+    path: str = "/health/readiness",
+    timeout_s: float = 60.0,
+    accepted_statuses: tuple[int, ...] = (200,),
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err = "no response"
+    next_state_check = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=1.0)
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status in accepted_statuses:
+                return
+            last_err = f"HTTP {resp.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            last_err = str(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+        now = time.monotonic()
+        if now >= next_state_check:
+            _ensure_container_running(runtime, container_name)
+            next_state_check = now + 2.0
+        time.sleep(0.1)
+    logs = _container_tail_logs(runtime, container_name, tail=25)
+    raise TimeoutError(
+        f"HTTP service `{container_name}` at http://{host}:{port}{path} did not "
+        f"become ready in {timeout_s}s ({last_err}):\n{logs}"
+    )
+
+
 def _wait_postgres_nuq_ready(
     runtime: str, container_name: str, db_port: int, timeout_s: float = 30.0
 ) -> None:
     deadline = time.monotonic() + timeout_s
+    next_state_check = time.monotonic() + 1.5
     while time.monotonic() < deadline:
         proc = subprocess.run(
             [
@@ -214,16 +325,21 @@ def _wait_postgres_nuq_ready(
         )
         if proc.returncode == 0 and proc.stdout.strip() == "1":
             return
+        now = time.monotonic()
+        if now >= next_state_check:
+            _ensure_container_running(runtime, container_name)
+            next_state_check = now + 2.0
         time.sleep(0.25)
+    logs = _container_tail_logs(runtime, container_name, tail=25)
     raise TimeoutError(
-        f"nuq-postgres `{container_name}` did not initialize `nuq` in {timeout_s}s"
+        f"nuq-postgres `{container_name}` did not initialize `nuq` in "
+        f"{timeout_s}s:\n{logs}"
     )
 
 
-def _pick_distinct_ports(count: int) -> list[int]:
+def _pick_distinct_ports(count: int, reserved: set[int]) -> list[int]:
     """Allocate `count` distinct ephemeral loopback ports spaced apart cleanly."""
     ports: list[int] = []
-    reserved: set[int] = set()
     while len(ports) < count:
         p = container_pod.pick_free_port()
         if p >= 58_000:
@@ -236,22 +352,59 @@ def _pick_distinct_ports(count: int) -> list[int]:
     return ports
 
 
+def _pick_contiguous_port_block(
+    width: int, reserved: set[int], max_attempts: int = 256
+) -> int:
+    """Allocate `width` simultaneously free contiguous loopback TCP ports."""
+    for _ in range(max_attempts):
+        base = container_pod.pick_free_port()
+        if base >= 58_000 or (base + width) >= 65_000:
+            continue
+        if any((base + offset) in reserved for offset in range(-4, width + 4)):
+            continue
+        sockets: list[socket.socket] = []
+        try:
+            for offset in range(width):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", base + offset))
+                sockets.append(sock)
+        except OSError:
+            continue
+        finally:
+            for sock in sockets:
+                sock.close()
+        for offset in range(-4, width + 4):
+            reserved.add(base + offset)
+        return base
+    raise RuntimeError(
+        f"unable to allocate {width} contiguous free loopback ports "
+        f"after {max_attempts} attempts"
+    )
+
+
 class _FirecrawlFullPodSession:
     """Manages one 5-container rootless pod for full self-hosted Firecrawl."""
 
     def __init__(self, pg_host: str, pg_port: int) -> None:
         self.runtime = container_pod.detect_runtime()
         self.proxy = container_pod.LocalForwardProxy(pg_host, pg_port)
+        reserved_ports: set[int] = set()
         (
             self.redis_port,
             self.db_port,
             self.rmq_port,
             self.rmq_dist_port,
+            self.rmq_epmd_port,
+            self.rmq_mgmt_port,
+            self.rmq_prom_port,
             self.pw_port,
             self.api_port,
             self.worker_port,
-            self.nuq_worker_start_port,
-        ) = _pick_distinct_ports(8)
+            self.extract_worker_port,
+        ) = _pick_distinct_ports(11, reserved_ports)
+        # harness.js binds NUQ_WORKER_START_PORT (+0 worker, +1 prefetch,
+        # +2 reconciler).
+        self.nuq_worker_start_port = _pick_contiguous_port_block(3, reserved_ports)
         self.pod_name = (
             f"gf-firecrawl-{os.getpid()}-{int(time.time() * 1000) % 1000000}"
         )
@@ -322,22 +475,28 @@ class _FirecrawlFullPodSession:
         t0 = time.perf_counter()
         container_pod.create_pod(self.runtime, self.pod_name, network="host")
         try:
+            rmq_container = f"{self.pod_name}-rabbitmq"
+            rmq_nodename = f"rabbit-{os.getpid()}-{self.rmq_port}@localhost"
             container_pod.start_container(
                 self.runtime,
                 pod_name=self.pod_name,
-                name=f"{self.pod_name}-redis",
-                image=REDIS_IMAGE,
-                command=[
-                    "redis-server",
-                    "--port",
-                    str(self.redis_port),
-                    "--bind",
-                    "127.0.0.1",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                ],
+                name=rmq_container,
+                image=RMQ_IMAGE,
+                env={
+                    "ERL_EPMD_PORT": str(self.rmq_epmd_port),
+                    "ERL_EPMD_ADDRESS": "127.0.0.1",
+                    "RABBITMQ_NODENAME": rmq_nodename,
+                    "RABBITMQ_NODE_PORT": str(self.rmq_port),
+                    "RABBITMQ_NODE_IP_ADDRESS": "127.0.0.1",
+                    "RABBITMQ_DIST_PORT": str(self.rmq_dist_port),
+                    "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": (
+                        f"-rabbitmq_management listener "
+                        f"[{{port,{self.rmq_mgmt_port}}},{{ip,{{127,0,0,1}}}}] "
+                        f"-rabbitmq_prometheus tcp_config "
+                        f"[{{port,{self.rmq_prom_port}}},{{ip,{{127,0,0,1}}}}]"
+                    ),
+                },
+                extra_args=["--rm=false"],
             )
             pg_container = f"{self.pod_name}-nuq-postgres"
             container_pod.start_container(
@@ -358,25 +517,32 @@ class _FirecrawlFullPodSession:
                     "-c",
                     "listen_addresses=127.0.0.1",
                 ],
+                extra_args=["--rm=false"],
             )
+            redis_container = f"{self.pod_name}-redis"
             container_pod.start_container(
                 self.runtime,
                 pod_name=self.pod_name,
-                name=f"{self.pod_name}-rabbitmq",
-                image=RMQ_IMAGE,
-                env={
-                    "RABBITMQ_NODE_PORT": str(self.rmq_port),
-                    "RABBITMQ_NODE_IP_ADDRESS": "127.0.0.1",
-                    "RABBITMQ_DIST_PORT": str(self.rmq_dist_port),
-                    "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": (
-                        "-rabbitmq_management listener [{port,0}]"
-                    ),
-                },
+                name=redis_container,
+                image=REDIS_IMAGE,
+                command=[
+                    "redis-server",
+                    "--port",
+                    str(self.redis_port),
+                    "--bind",
+                    "127.0.0.1",
+                    "--save",
+                    "",
+                    "--appendonly",
+                    "no",
+                ],
+                extra_args=["--rm=false"],
             )
+            pw_container = f"{self.pod_name}-playwright-service"
             container_pod.start_container(
                 self.runtime,
                 pod_name=self.pod_name,
-                name=f"{self.pod_name}-playwright-service",
+                name=pw_container,
                 image=PW_IMAGE,
                 env={
                     "PORT": str(self.pw_port),
@@ -384,25 +550,38 @@ class _FirecrawlFullPodSession:
                     "BLOCK_MEDIA": "false",
                     "PROXY_SERVER": self.proxy.url,
                 },
+                extra_args=["--rm=false"],
             )
 
-            container_pod.wait_tcp_ready("127.0.0.1", self.redis_port, timeout_s=30.0)
-            container_pod.wait_tcp_ready("127.0.0.1", self.pw_port, timeout_s=45.0)
+            _wait_tcp_or_crash(
+                self.runtime,
+                redis_container,
+                "127.0.0.1",
+                self.redis_port,
+                timeout_s=30.0,
+            )
+            _wait_tcp_or_crash(
+                self.runtime, pw_container, "127.0.0.1", self.pw_port, timeout_s=45.0
+            )
             _wait_postgres_nuq_ready(
                 self.runtime, pg_container, self.db_port, timeout_s=60.0
             )
-            container_pod.wait_tcp_ready("127.0.0.1", self.rmq_port, timeout_s=60.0)
+            _wait_tcp_or_crash(
+                self.runtime, rmq_container, "127.0.0.1", self.rmq_port, timeout_s=60.0
+            )
 
             db_url = f"postgresql://postgres:postgres@127.0.0.1:{self.db_port}/postgres"
+            firecrawl_container = f"{self.pod_name}-firecrawl"
             container_pod.start_container(
                 self.runtime,
                 pod_name=self.pod_name,
-                name=f"{self.pod_name}-firecrawl",
+                name=firecrawl_container,
                 image=FIRECRAWL_IMAGE,
                 env={
                     "PORT": str(self.api_port),
                     "HOST": "127.0.0.1",
                     "WORKER_PORT": str(self.worker_port),
+                    "EXTRACT_WORKER_PORT": str(self.extract_worker_port),
                     "NUQ_WORKER_START_PORT": str(self.nuq_worker_start_port),
                     "NUQ_WORKER_COUNT": "1",
                     "REDIS_URL": f"redis://127.0.0.1:{self.redis_port}",
@@ -418,10 +597,19 @@ class _FirecrawlFullPodSession:
                     "ALLOW_LOCAL_WEBHOOKS": "true",
                     "BULL_AUTH_KEY": "goodfetch-local-bench",
                 },
+                extra_args=["--rm=false"],
             )
-            container_pod.wait_tcp_ready("127.0.0.1", self.api_port, timeout_s=60.0)
+            _wait_http_or_crash(
+                self.runtime,
+                firecrawl_container,
+                "127.0.0.1",
+                self.api_port,
+                path="/health/readiness",
+                timeout_s=60.0,
+            )
             # Allow NUQ workers inside the firecrawl harness container to attach.
             time.sleep(1.0)
+            _ensure_container_running(self.runtime, firecrawl_container)
             self.open_elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.tracker = container_pod.PodTelemetryTracker(
                 self.runtime,

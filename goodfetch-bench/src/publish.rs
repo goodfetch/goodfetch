@@ -5241,107 +5241,115 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_active_trials_handles_w8_rung2_inconclusive_and_adr0150_wording() {
+    fn sample_w8_trial(
+        outcome: crate::antibot_w8::W8VerificationOutcome,
+        reason: &str,
+        oracle_ok: bool,
+    ) -> Layer3TrialRecord {
         use crate::antibot_w8::{
             AccessMode, AntibotW8TrialEvidence, BrowserEngine, ChallengeRung, FingerprintMethod,
-            W8AccessDimensions, W8TaskOutcome, W8VerificationOutcome,
+            W8AccessDimensions, W8TaskOutcome,
         };
         use crate::trial_schema::{InvalidationState, PairingKey};
         use crate::types::{NetworkLatencyProfile, ProcessTreeUsage, WitnessEligibility};
 
-        let make_w8_trial = |outcome: W8VerificationOutcome, reason: &str, oracle_ok: bool| {
-            let dims = W8AccessDimensions::new(
-                FingerprintMethod::Engine,
-                BrowserEngine::Chromium,
-                AccessMode::Stealth,
-                159,
-                None,
-            );
-            let evidence = AntibotW8TrialEvidence::from_task_outcomes(
-                dims,
-                vec![W8TaskOutcome {
-                    task_id: "challenges/1".to_owned(),
-                    rung: ChallengeRung::Rung2Online,
-                    vendor: Some("turnstile".to_owned()),
-                    detector: None,
-                    outcome,
-                    oracle_outcome: Some(outcome.label().to_owned()),
-                    vendor_verdict_outcome: Some(outcome.label().to_owned()),
-                    reason: Some(reason.to_owned()),
-                    findings: Vec::new(),
-                }],
-            );
-            Layer3TrialRecord {
-                schema_version: crate::trial_schema::LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
-                key: PairingKey {
-                    campaign: "c".to_owned(),
-                    product_version: "0.2.0".to_owned(),
-                    commit: "1111111111111111111111111111111111111111".to_owned(),
-                    run_id: "run-1".to_owned(),
-                    host_id: "sha256:host".to_owned(),
-                    workload_digest: "sha256:w8".to_owned(),
-                    workload_size: Some(1),
-                    allocator: None,
-                    settings_profile: None,
-                    compile_axis: CompileAxis::Peak,
-                    guarantee_axis: GuaranteeAxis::Default,
-                    concurrency: 1,
-                    block: 0,
-                    task: "w8-antibot".to_owned(),
-                    arm: "collie-stealth-engine".to_owned(),
-                    attempt_id: "w8-b0".to_owned(),
-                },
-                family: "w8-antibot".to_owned(),
-                product: "collie-stealth-engine".to_owned(),
-                lifecycle: LifecycleKind::Warm,
-                network_profile: NetworkLatencyProfile::None,
-                window_ms: 100.0,
-                wall_ms: 100.0,
-                verified_results: 0,
-                false_success_count: 0,
-                same_work_ok: true,
-                oracle_ok,
-                timed_out: false,
-                failed_reason: None,
-                usage: ProcessTreeUsage::default(),
-                client_usage: None,
-                external_service_charge_usd: None,
-                surviving_children: 0,
-                open_loop: None,
-                latency_histogram: None,
-                invalidation: InvalidationState::Valid,
-                archived: false,
-                archived_at_utc: None,
-                redo_generation: 0,
-                redo_seed: None,
-                redo_reason: None,
-                extraction_f1: None,
-                extraction_rouge_lsum: None,
-                collie_actions: None,
-                delivery_timing: None,
-                witness_eligibility: WitnessEligibility::Eligible,
-                rendered_lifetime: None,
-                action_witness: None,
-                provenance: None,
-                antibot_w8: Some(evidence),
-            }
+        let dims = W8AccessDimensions::new(
+            FingerprintMethod::Engine,
+            BrowserEngine::Chromium,
+            AccessMode::Stealth,
+            159,
+            None,
+        );
+        let evidence = AntibotW8TrialEvidence::from_task_outcomes(
+            dims,
+            vec![W8TaskOutcome {
+                task_id: "challenges/1".to_owned(),
+                rung: ChallengeRung::Rung2Online,
+                vendor: Some("turnstile".to_owned()),
+                detector: None,
+                outcome,
+                oracle_outcome: Some(outcome.label().to_owned()),
+                vendor_verdict_outcome: Some(outcome.label().to_owned()),
+                reason: Some(reason.to_owned()),
+                findings: Vec::new(),
+            }],
+        );
+        Layer3TrialRecord {
+            schema_version: crate::trial_schema::LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "c".to_owned(),
+                product_version: "0.2.0".to_owned(),
+                commit: "1111111111111111111111111111111111111111".to_owned(),
+                run_id: "run-1".to_owned(),
+                host_id: "sha256:host".to_owned(),
+                workload_digest: "sha256:w8".to_owned(),
+                workload_size: Some(1),
+                allocator: None,
+                settings_profile: None,
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Default,
+                concurrency: 1,
+                block: 0,
+                task: "w8-antibot".to_owned(),
+                arm: "collie-stealth-engine".to_owned(),
+                attempt_id: "w8-b0".to_owned(),
+            },
+            family: "w8-antibot".to_owned(),
+            product: "collie-stealth-engine".to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            network_profile: NetworkLatencyProfile::None,
+            window_ms: 100.0,
+            wall_ms: 100.0,
+            verified_results: 0,
+            false_success_count: 0,
+            same_work_ok: true,
+            oracle_ok,
+            timed_out: false,
+            failed_reason: None,
+            usage: ProcessTreeUsage::default(),
+            client_usage: None,
+            external_service_charge_usd: None,
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            redo_reason: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+            collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: None,
+            provenance: None,
+            antibot_w8: Some(evidence),
+        }
+    }
+
+    #[test]
+    fn validate_active_trials_handles_w8_rung2_inconclusive_and_adr0150_wording() {
+        use crate::antibot_w8::{
+            AntibotW8TrialEvidence, ChallengeRung, W8TaskOutcome, W8VerificationOutcome,
         };
 
         // 1. Inconclusive Rung 2 vendor (zero refutations) is allowed to publish as inconclusive.
         let inconclusive =
-            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+            sample_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
         assert!(validate_active_trials(&[&inconclusive]).is_ok());
 
         // 2. Refuted task with oracle_ok=false still fails closed with FailedSameWork.
-        let refuted = make_w8_trial(W8VerificationOutcome::Refuted, "challenge_failed", false);
+        let refuted = sample_w8_trial(W8VerificationOutcome::Refuted, "challenge_failed", false);
         assert!(matches!(
             validate_active_trials(&[&refuted]),
             Err(PublishError::FailedSameWork { .. })
         ));
 
         // 3. Forbidden ADR 0150 wording inside W8 reason fails closed with Adr0150WordingViolation.
-        let bad_wording = make_w8_trial(
+        let bad_wording = sample_w8_trial(
             W8VerificationOutcome::Inconclusive,
             "attempts to bypass bot detection",
             false,
@@ -5353,7 +5361,7 @@ mod tests {
 
         // 4. Timed-out W8 trial must NOT publish even when Rung 2 is inconclusive.
         let mut timed_out =
-            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+            sample_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
         timed_out.timed_out = true;
         assert!(matches!(
             validate_active_trials(&[&timed_out]),
@@ -5362,7 +5370,7 @@ mod tests {
 
         // 5. Rung 2 inconclusive must NEVER mask unverified Rung 1 tasks (e.g. Unavailable or Inconclusive).
         let mut mixed_r1_unavail =
-            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+            sample_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
         let dims = mixed_r1_unavail
             .antibot_w8
             .as_ref()
@@ -5370,7 +5378,7 @@ mod tests {
             .dimensions
             .clone();
         mixed_r1_unavail.antibot_w8 = Some(AntibotW8TrialEvidence::from_task_outcomes(
-            dims.clone(),
+            dims,
             vec![
                 W8TaskOutcome {
                     task_id: "access/2".to_owned(),
@@ -5404,7 +5412,7 @@ mod tests {
         // 6. ADR 0150 wording violations in failed_reason, vendor, detector, oracle_outcome,
         //    or vendor_verdict_outcome must all fail closed.
         let mut bad_failed_reason =
-            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+            sample_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
         bad_failed_reason.failed_reason = Some("unblocker proxy refused".to_owned());
         assert!(matches!(
             validate_active_trials(&[&bad_failed_reason]),
@@ -5418,7 +5426,7 @@ mod tests {
             "vendor_verdict_outcome",
         ] {
             let mut bad_field =
-                make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+                sample_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
             let task = &mut bad_field.antibot_w8.as_mut().unwrap().task_outcomes[0];
             match field_case {
                 "vendor" => task.vendor = Some("undetectable-vendor".to_owned()),

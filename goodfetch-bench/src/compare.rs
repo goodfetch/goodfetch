@@ -6521,6 +6521,29 @@ done\n",
         ));
     }
 
+    fn eval_w8_verdict(
+        arm: &str,
+        spec: &AdapterTrialSpec,
+        adapter_ok: bool,
+        pages: u64,
+        verdict: &crate::witness::antibot_w8::W8TrialVerdict,
+    ) -> (u64, u64, bool, bool, Option<String>) {
+        evaluate_trial_verification(
+            arm,
+            crate::antibot_w8::W8_SCENARIO_NAME,
+            spec,
+            adapter_ok,
+            pages,
+            pages,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(verdict),
+        )
+    }
+
     #[test]
     fn evaluate_trial_verification_zeros_w8_verified_results_on_failure_and_preserves_reason() {
         use crate::antibot_w8::{
@@ -6558,24 +6581,12 @@ done\n",
             failure_reason: Some("arm `collie` reported ok=false".to_owned()),
             same_work_failure_reason: None,
         };
-        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
-            "collie",
-            W8_SCENARIO_NAME,
-            &spec,
-            false,
-            3,
-            3,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&crashed_verdict),
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("collie", &spec, false, 3, &crashed_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 0, false, false)
         );
-        assert_eq!(verified, 0);
-        assert_eq!(false_succ, 0);
-        assert!(!same_work);
-        assert!(!oracle_ok);
         assert_eq!(err.as_deref(), Some("arm `collie` reported ok=false"));
 
         // 2. `!same_work_ok` with `adapter_ok == true` must zero verified_results.
@@ -6589,24 +6600,12 @@ done\n",
             failure_reason: Some("missing task".to_owned()),
             same_work_failure_reason: Some("probe_not_run".to_owned()),
         };
-        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
-            "collie",
-            W8_SCENARIO_NAME,
-            &spec,
-            true,
-            2,
-            2,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&partial_verdict),
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("collie", &spec, true, 2, &partial_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 1, false, false)
         );
-        assert_eq!(verified, 0);
-        assert_eq!(false_succ, 1);
-        assert!(!same_work);
-        assert!(!oracle_ok);
         assert_eq!(err.as_deref(), Some("missing task"));
 
         // 3. ADR 0150 Ineligible with `!adapter_ok` must still preserve failure_reason.
@@ -6622,37 +6621,20 @@ done\n",
             failure_reason: Some("ADR 0150 wording violation on arm `rogue`".to_owned()),
             same_work_failure_reason: None,
         };
-        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
-            "rogue",
-            W8_SCENARIO_NAME,
-            &spec,
-            false,
-            1,
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&ineligible_verdict),
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("rogue", &spec, false, 1, &ineligible_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 0, false, false)
         );
-        assert_eq!(verified, 0);
-        assert_eq!(false_succ, 0);
-        assert!(!same_work);
-        assert!(!oracle_ok);
         assert!(
             err.as_deref()
                 .is_some_and(|r| r.contains("ADR 0150 wording violation"))
         );
     }
 
-    #[test]
-    fn compare_container_trial_rejects_missing_or_invalid_pod_evidence() {
-        let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl-local"), &ws)
-            .expect("load firecrawl-local");
-        let req = test_compare_request(ws, "firecrawl-local", "raw", 1, 42);
-        let host = test_host_identity();
+    fn sample_firecrawl_local_raw_fixture()
+    -> (AdapterTrialSpec, serde_json::Value, AdapterTrialExecution) {
         let spec = AdapterTrialSpec {
             scenario: "raw".to_owned(),
             seed_url: "http://realistic.localhost:8080/sites/1/1".to_owned(),
@@ -6672,7 +6654,7 @@ done\n",
             "requests": [{"path": "/sites/1/1", "status": 200}],
             "robots_requests": 0
         });
-        let exec_missing_pod = AdapterTrialExecution {
+        let exec = AdapterTrialExecution {
             lifecycle: LifecycleKind::Cold,
             termination: RunTermination::Exited { code: Some(0) },
             usage: crate::types::ProcessTreeUsage {
@@ -6706,25 +6688,65 @@ done\n",
             }),
             diagnostic: None,
         };
-        let rec = build_trial_record_with_allocator(
-            &req,
-            "0000000",
-            &host,
-            &comp,
-            "firecrawl-local",
-            "raw",
-            CompileAxis::Peak,
-            GuaranteeAxis::Matched,
-            0,
-            "firecrawl-local-b0",
-            &spec,
-            &exec_missing_pod,
-            Some(&obs),
-            None,
-            None,
-            &InvalidationState::Valid,
-            Some("mimalloc"),
-        );
+        (spec, obs, exec)
+    }
+
+    fn sample_invalid_pod_evidence(
+        manifest: &crate::competitor::ContainerScaffoldManifest,
+    ) -> crate::container_pod::ContainerPodEvidence {
+        crate::container_pod::ContainerPodEvidence {
+            deployment_shape: manifest.deployment_shape.clone(),
+            pod_name: "gf-bad-pod".to_owned(),
+            executable: manifest.executable.clone(),
+            image_digest: manifest.image_digest.clone(),
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
+            accounted_containers: vec!["firecrawl-local".to_owned()],
+            omitted_children: vec!["rogue-sidecar".to_owned()],
+            missing_required_services: Vec::new(),
+            per_container: BTreeMap::new(),
+            total_peak_sum_pss_bytes: 1024,
+            total_ram_gb_seconds: 0.01,
+            total_cpu_user_seconds: 0.05,
+            total_cpu_system_seconds: 0.01,
+            total_cpu_total_seconds: 0.06,
+            total_processes_observed: 1,
+            memory_samples: 1,
+            surviving_containers: 2,
+        }
+    }
+
+    #[test]
+    fn compare_container_trial_rejects_missing_or_invalid_pod_evidence() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl-local"), &ws)
+            .expect("load firecrawl-local");
+        let req = test_compare_request(ws, "firecrawl-local", "raw", 1, 42);
+        let host = test_host_identity();
+        let (spec, obs, exec_missing_pod) = sample_firecrawl_local_raw_fixture();
+        let build_rec = |attempt: &str, exec: &AdapterTrialExecution| {
+            build_trial_record_with_allocator(
+                &req,
+                "0000000",
+                &host,
+                &comp,
+                "firecrawl-local",
+                "raw",
+                CompileAxis::Peak,
+                GuaranteeAxis::Matched,
+                0,
+                attempt,
+                &spec,
+                exec,
+                Some(&obs),
+                None,
+                None,
+                &InvalidationState::Valid,
+                Some("mimalloc"),
+            )
+        };
+
+        let rec = build_rec("firecrawl-local-b0", &exec_missing_pod);
         assert!(
             !rec.same_work_ok,
             "container competitor missing container_pod evidence must fail same_work_ok in compare"
@@ -6759,47 +6781,10 @@ done\n",
             .container
             .as_ref()
             .expect("container manifest");
-        let mut bad_exec = exec_missing_pod.clone();
+        let mut bad_exec = exec_missing_pod;
         bad_exec.output.as_mut().expect("output").container_pod =
-            Some(crate::container_pod::ContainerPodEvidence {
-                deployment_shape: manifest.deployment_shape.clone(),
-                pod_name: "gf-bad-pod".to_owned(),
-                executable: manifest.executable.clone(),
-                image_digest: manifest.image_digest.clone(),
-                effective_options: BTreeMap::new(),
-                unavailable_hosted_features: Vec::new(),
-                accounted_containers: vec!["firecrawl-local".to_owned()],
-                omitted_children: vec!["rogue-sidecar".to_owned()],
-                missing_required_services: Vec::new(),
-                per_container: BTreeMap::new(),
-                total_peak_sum_pss_bytes: 1024,
-                total_ram_gb_seconds: 0.01,
-                total_cpu_user_seconds: 0.05,
-                total_cpu_system_seconds: 0.01,
-                total_cpu_total_seconds: 0.06,
-                total_processes_observed: 1,
-                memory_samples: 1,
-                surviving_containers: 2,
-            });
-        let mut bad_rec = build_trial_record_with_allocator(
-            &req,
-            "0000000",
-            &host,
-            &comp,
-            "firecrawl-local",
-            "raw",
-            CompileAxis::Peak,
-            GuaranteeAxis::Matched,
-            0,
-            "firecrawl-local-b1",
-            &spec,
-            &bad_exec,
-            Some(&obs),
-            None,
-            None,
-            &InvalidationState::Valid,
-            Some("mimalloc"),
-        );
+            Some(sample_invalid_pod_evidence(manifest));
+        let mut bad_rec = build_rec("firecrawl-local-b1", &bad_exec);
         assert!(!bad_rec.same_work_ok);
         assert!(!bad_rec.oracle_ok);
         assert_eq!(bad_rec.verified_results, 0);

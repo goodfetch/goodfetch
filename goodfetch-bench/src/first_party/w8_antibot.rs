@@ -128,7 +128,6 @@ pub(super) fn resolve_first_party_w8_dimensions(
 ///   with `EngineUnavailable`.
 /// - `AccessMode::Standard` omits the `stealth` object completely so no masking
 ///   key appears beside `browser.access_mode: "standard"`.
-#[must_use]
 pub(super) fn build_w8_settings_json(
     ablation_row: CollieRow,
     host_ips: &BTreeMap<String, String>,
@@ -543,6 +542,8 @@ where
     Ok(out)
 }
 
+pub(super) type W8RunItemsTiming = (Vec<AdapterItem>, Option<f64>, Option<f64>);
+
 /// Drives one W8 run (`run.start` -> `run.new_page` -> task visits -> `run.finish`)
 /// on an already-greeted Collie or Foxhound JSON-RPC session.
 pub(super) async fn drive_w8_on_session<R, W>(
@@ -553,7 +554,7 @@ pub(super) async fn drive_w8_on_session<R, W>(
     prepared: &PreparedW8Plan,
     started: Instant,
     label: &str,
-) -> Result<(Vec<AdapterItem>, Option<f64>, Option<f64>), MicroError>
+) -> Result<W8RunItemsTiming, MicroError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -570,7 +571,7 @@ where
     *next_id += 1;
     check_rpc_ok(&run_started, "run.start", label)?;
 
-    let run_result: Result<(Vec<AdapterItem>, Option<f64>, Option<f64>), MicroError> = async {
+    let run_result: Result<W8RunItemsTiming, MicroError> = async {
         let opened = rpc_call(
             lines,
             writer,

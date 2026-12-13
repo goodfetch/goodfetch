@@ -379,6 +379,7 @@ impl HostBackend for VethCompareBackend {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         std::fs::write(
             out_path,

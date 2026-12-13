@@ -146,6 +146,9 @@ pub struct AdapterTrialOutput {
     /// Auditable process, engine, browser, cache, and identity lifetime evidence (`#4778`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
+    /// Structured container pod evidence emitted by container-only HTTP scaffolds (`#4672`, `#4744`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_pod: Option<ContainerPodEvidence>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.
@@ -460,19 +463,10 @@ pub fn run_cold_trial_with_pod_evidence(
 
     let (output, pod_evidence, diagnostic) = if out_path.is_file() {
         match std::fs::read_to_string(&out_path) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(raw_val) => {
-                    let pod_ev = raw_val.get("container_pod").and_then(|v| {
-                        serde_json::from_value::<ContainerPodEvidence>(v.clone()).ok()
-                    });
-                    match serde_json::from_value::<AdapterTrialOutput>(raw_val) {
-                        Ok(parsed) => (Some(parsed), pod_ev, None),
-                        Err(err) => (
-                            None,
-                            pod_ev,
-                            Some(format!("invalid JSON in cold adapter output: {err}")),
-                        ),
-                    }
+            Ok(raw) => match serde_json::from_str::<AdapterTrialOutput>(&raw) {
+                Ok(parsed) => {
+                    let pod_ev = parsed.container_pod.clone();
+                    (Some(parsed), pod_ev, None)
                 }
                 Err(err) => (
                     None,
@@ -1019,16 +1013,9 @@ fn decode_warm_done_line_with_pod(
     raw_line: &str,
     usage: ProcessTreeUsage,
 ) -> (AdapterTrialExecution, Option<ContainerPodEvidence>) {
-    let pod_evidence = serde_json::from_str::<Value>(raw_line)
-        .ok()
-        .and_then(|v| {
-            v.get("result")
-                .and_then(|r| r.get("container_pod"))
-                .cloned()
-        })
-        .and_then(|ev| serde_json::from_value::<ContainerPodEvidence>(ev).ok());
     match serde_json::from_str::<WarmMessageOut>(raw_line) {
         Ok(WarmMessageOut::Done { id, result }) if id == attempt_id => {
+            let pod_evidence = result.container_pod.clone();
             let merged_usage = match &pod_evidence {
                 Some(pod_ev) => merge_pod_evidence_into_usage(usage, pod_ev),
                 None => usage,
@@ -2226,3 +2213,50 @@ mod os_warm {
 }
 
 use os_warm::{WarmContainment, spawn_warm_contained};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_trial_output_rejects_malformed_container_pod_json() {
+        let raw =
+            r#"{"ok":true,"pages_fetched":1,"items":[],"container_pod":{"deployment_shape":123}}"#;
+        let parsed = serde_json::from_str::<AdapterTrialOutput>(raw);
+        assert!(
+            parsed.is_err(),
+            "malformed container_pod JSON must fail AdapterTrialOutput deserialization loudly, got {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn decode_warm_done_line_rejects_malformed_container_pod_json() {
+        let raw_line = r#"{"type":"done","id":"attempt-1","result":{"ok":true,"pages_fetched":1,"items":[],"container_pod":{"pod_name":42}}}"#;
+        let (exec, pod_evidence) =
+            decode_warm_done_line_with_pod("attempt-1", raw_line, ProcessTreeUsage::default());
+        assert!(
+            exec.output.is_none(),
+            "malformed container_pod must fail warm NDJSON parsing instead of silently dropping pod_evidence"
+        );
+        assert!(pod_evidence.is_none());
+        assert!(
+            exec.diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("malformed warm NDJSON line")),
+            "expected malformed NDJSON diagnostic, got {:?}",
+            exec.diagnostic
+        );
+    }
+
+    #[test]
+    fn decode_warm_done_line_parses_typed_container_pod_evidence() {
+        let raw_line = r#"{"type":"done","id":"attempt-2","result":{"ok":true,"pages_fetched":1,"items":[],"container_pod":{"deployment_shape":"standalone-zero-db-local","pod_name":"gf-bench-pod-1","executable":"lightpanda","image_digest":"sha256:abc123","accounted_containers":["primary"],"total_peak_sum_pss_bytes":1024,"total_ram_gb_seconds":0.25,"total_cpu_user_seconds":0.1,"total_cpu_system_seconds":0.05,"total_cpu_total_seconds":0.15,"total_processes_observed":2,"surviving_containers":0}}}"#;
+        let (exec, pod_evidence) =
+            decode_warm_done_line_with_pod("attempt-2", raw_line, ProcessTreeUsage::default());
+        let output = exec.output.expect("valid warm output must parse");
+        assert_eq!(output.container_pod, pod_evidence);
+        let pod = pod_evidence.expect("typed container_pod must be populated");
+        assert_eq!(pod.pod_name, "gf-bench-pod-1");
+        assert_eq!(pod.total_peak_sum_pss_bytes, 1024);
+    }
+}

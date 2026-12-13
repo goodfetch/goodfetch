@@ -508,12 +508,6 @@ async function runTrial(spec, warmEngineInstanceId = null) {
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("--print-mcp-args")) {
-    const exe = (process.env.CHROME_BIN || "/usr/bin/chromium").trim();
-    const out = buildChromeDevtoolsMcpArgs({ executablePath: exe });
-    process.stdout.write(`${JSON.stringify(out)}\n`);
-    return;
-  }
   if (args.includes("--warm")) {
     resolveCanonicalChrome(null);
     const warmEngineInstanceId = nextInstanceId("chrome-devtools-mcp-warm");
@@ -543,9 +537,7 @@ async function main() {
   const specIdx = args.indexOf("--spec");
   const outIdx = args.indexOf("--out");
   if (specIdx === -1 || outIdx === -1) {
-    process.stderr.write(
-      "usage: adapter.mjs --spec <spec.json> --out <out.json> | --warm | --print-mcp-args\n",
-    );
+    process.stderr.write("usage: adapter.mjs --spec <spec.json> --out <out.json> | --warm\n");
     process.exit(2);
   }
   const spec = JSON.parse(fs.readFileSync(args[specIdx + 1], "utf8"));

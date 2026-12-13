@@ -4733,6 +4733,7 @@ maintainer_corrected = false
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    container_pod: None,
                 };
                 std::fs::write(&out_path, serde_json::to_vec(&payload).expect("encode out"))
                     .expect("write adapter output");

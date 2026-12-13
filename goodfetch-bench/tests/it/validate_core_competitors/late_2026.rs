@@ -202,31 +202,96 @@ fn late_2026_browser_agent_mcp_competitors_discover_and_validate_manifests() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn chrome_devtools_mcp_always_passes_telemetry_opt_out_flags() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let root = workspace_root();
-    let adapter = root.join("goodfetch-bench/competitors/chrome-devtools-mcp/adapter.mjs");
+    let adapter_src = root.join("goodfetch-bench/competitors/chrome-devtools-mcp/adapter.mjs");
     assert!(
-        adapter.is_file(),
+        adapter_src.is_file(),
         "chrome-devtools-mcp adapter.mjs must exist"
     );
-    let output = Command::new("node")
-        .arg(&adapter)
+
+    // Production adapter must not expose a test-only --print-mcp-args seam.
+    let legacy_probe = Command::new("node")
+        .arg(&adapter_src)
         .arg("--print-mcp-args")
-        .env("CHROME_BIN", "/usr/bin/true")
         .output()
-        .expect("invoke chrome-devtools-mcp adapter --print-mcp-args");
+        .expect("invoke chrome-devtools-mcp adapter with legacy flag");
     assert!(
-        output.status.success(),
-        "adapter --print-mcp-args failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !legacy_probe.status.success(),
+        "test-only --print-mcp-args flag must be removed from production adapter.mjs"
     );
-    let args: Vec<String> = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "invalid JSON from --print-mcp-args: {err}; stdout={}",
-            String::from_utf8_lossy(&output.stdout)
-        )
+
+    // Verify telemetry opt-out flags at the real child-process launch boundary by
+    // placing a recording `node_modules/.bin/chrome-devtools-mcp` shim next to a
+    // copy of `adapter.mjs` in a temporary directory.
+    let tmp = tempfile::tempdir().expect("tempdir for chrome-devtools-mcp launch test");
+    let adapter_copy = tmp.path().join("adapter.mjs");
+    std::fs::copy(&adapter_src, &adapter_copy).expect("copy adapter.mjs");
+
+    let bin_dir = tmp.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).expect("create fake node_modules/.bin");
+    let capture_path = tmp.path().join("captured-launch.json");
+    let fake_mcp = bin_dir.join("chrome-devtools-mcp");
+    let fake_mcp_script = format!(
+        "#!/usr/bin/env node\n\
+         const fs = require('node:fs');\n\
+         fs.writeFileSync({}, JSON.stringify({{\n\
+           argv: process.argv.slice(2),\n\
+           noUsageEnv: process.env.CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS ?? null,\n\
+         }}));\n\
+         process.exit(1);\n",
+        serde_json::to_string(&capture_path.to_string_lossy().as_ref()).expect("encode path")
+    );
+    std::fs::write(&fake_mcp, fake_mcp_script).expect("write fake chrome-devtools-mcp");
+    std::fs::set_permissions(&fake_mcp, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake chrome-devtools-mcp");
+
+    let fake_chrome = tmp.path().join("fake-chrome");
+    std::fs::write(&fake_chrome, "#!/bin/sh\necho 'Chromium 136.0.7103.0'\n")
+        .expect("write fake chrome");
+    std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake chrome");
+
+    let spec_path = tmp.path().join("spec.json");
+    let out_path = tmp.path().join("out.json");
+    let spec_json = serde_json::json!({
+        "scenario": "rendered",
+        "seed_url": "http://127.0.0.1:18080/",
+        "expected_pages": 1,
+        "timeout_ms": 5000,
+        "proving_ground_addr": "127.0.0.1:18080",
     });
+    std::fs::write(
+        &spec_path,
+        serde_json::to_vec(&spec_json).expect("encode spec"),
+    )
+    .expect("write spec.json");
+
+    let _output = Command::new("node")
+        .arg(&adapter_copy)
+        .arg("--spec")
+        .arg(&spec_path)
+        .arg("--out")
+        .arg(&out_path)
+        .env("CHROME_BIN", &fake_chrome)
+        .output()
+        .expect("invoke chrome-devtools-mcp adapter at real launch boundary");
+
+    let captured_raw = std::fs::read_to_string(&capture_path).unwrap_or_else(|err| {
+        panic!("fake chrome-devtools-mcp shim was not invoked at launch boundary ({err})")
+    });
+    let captured: serde_json::Value =
+        serde_json::from_str(&captured_raw).expect("parse captured launch JSON");
+    let args: Vec<String> = captured["argv"]
+        .as_array()
+        .expect("captured argv array")
+        .iter()
+        .map(|v| v.as_str().expect("argv string").to_owned())
+        .collect();
     assert!(
         args.iter().any(|arg| arg == "--no-performance-crux"),
         "chrome-devtools-mcp MUST pass --no-performance-crux, got {args:?}"
@@ -234,6 +299,11 @@ fn chrome_devtools_mcp_always_passes_telemetry_opt_out_flags() {
     assert!(
         args.iter().any(|arg| arg == "--no-usage-statistics"),
         "chrome-devtools-mcp MUST pass --no-usage-statistics, got {args:?}"
+    );
+    assert_eq!(
+        captured["noUsageEnv"].as_str(),
+        Some("1"),
+        "chrome-devtools-mcp MUST set CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1"
     );
 }
 

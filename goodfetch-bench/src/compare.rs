@@ -3137,6 +3137,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3276,6 +3277,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3364,6 +3366,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -3493,6 +3496,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3736,6 +3740,7 @@ mod tests {
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    container_pod: None,
                 };
                 let encoded = serde_json::to_vec(&payload).expect("encode mock output");
                 std::fs::write(out_path, encoded).expect("write mock out.json");
@@ -4764,6 +4769,7 @@ done\n",
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -5443,6 +5449,7 @@ done\n",
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    container_pod: None,
                 }),
                 diagnostic: None,
             };
@@ -5834,6 +5841,7 @@ done\n",
                     sandbox: crate::types::SandboxCondition::Full,
                     chrome_version: None,
                 }),
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -6018,6 +6026,7 @@ done\n",
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };

@@ -697,6 +697,7 @@ fn trial_output_from_result(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         },
     }
 }
@@ -2117,6 +2118,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
     }
 
@@ -2145,6 +2147,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
     }
 
@@ -2168,6 +2171,7 @@ fn build_foxhound_trial_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        container_pod: None,
     }
 }
 
@@ -3224,6 +3228,7 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         },
     }
 }
@@ -3289,6 +3294,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             });
         }
         let worker = run_collie_worker_with_site_ip(
@@ -3320,6 +3326,7 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         });
     }
 
@@ -3437,6 +3444,7 @@ fn execute_collie_extraction(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        container_pod: None,
     })
 }
 

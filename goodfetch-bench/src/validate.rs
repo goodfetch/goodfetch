@@ -1700,6 +1700,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         let ok = check_extraction_oracle(&spec, &output, &answers, &mut violations);
@@ -1752,6 +1753,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1842,6 +1844,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1912,6 +1915,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }

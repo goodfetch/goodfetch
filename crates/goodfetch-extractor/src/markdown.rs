@@ -7,6 +7,10 @@
 //! without a `<code>` element is a fenced code block, a table whose rows
 //! start with a row header (`<th>` beside `<td>`) keeps every cell, and a
 //! heading containing `<br>` stays on one line.
+//!
+//! Size: one concern, direct `dom_query` Markdown traversal and element
+//! rendering (headings, blocks, lists, code, links, images, and GFM tables)
+//! sharing one depth-bounded `WalkContext` state machine.
 
 mod text;
 

@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::failure::{ProviderAnswer, ProviderFailure};
 use super::{
-    Chosen, Endpoint, Offer, ProxyDriver, ProxyProvider, Refusal, Sticky, Wanted, apify,
+    Chosen, Endpoint, Offer, OpenError, ProxyDriver, ProxyProvider, Refusal, Sticky, Wanted, apify,
     bright_data, oxylabs, priced,
 };
 
@@ -291,34 +291,32 @@ fn a_metered_price_is_needed_under_a_currency_limit(
     );
 }
 
-/// A provider's `endpoint` is spoken to through the Session's loopback
-/// relay, which speaks no TLS to it, so an `https://` endpoint is refused as
-/// a `list` server's is, never spoken to in clear with the account's Basic
-/// credentials (deep review finding 599-14); `http://` and SOCKS5 ones
-/// stand.
+/// A provider's `endpoint` and `list` `servers` accept `https://` alongside
+/// `http://`, `socks5://` and `socks5h://` (spec #4615, ticket #4625) so
+/// Proxy provider credentials can traverse the network inside TLS; unsupported
+/// schemes such as `socks4://` and `ftp://` stay refused.
 ///
 /// Covers: setting:proxy.providers
 #[rstest]
-#[case::https("https://brd.superproxy.io:33335", false)]
+#[case::https("https://brd.superproxy.io:33335", true)]
 #[case::http("http://brd.superproxy.io:33335", true)]
 #[case::socks5("socks5://pr.oxylabs.io:7777", true)]
-fn an_https_endpoint_is_refused_as_an_https_list_server_is(
-    #[case] endpoint: &str,
-    #[case] read: bool,
+#[case::socks5h("socks5h://pr.oxylabs.io:7777", true)]
+#[case::socks4("socks4://pr.oxylabs.io:7777", false)]
+#[case::ftp("ftp://pr.oxylabs.io:7777", false)]
+fn proxy_provider_endpoint_and_list_server_accept_https_http_and_socks5(
+    #[case] url: &str,
+    #[case] accepted: bool,
 ) {
-    let entry = json!({ "username": "me", "password": "env:PROXY_PASSWORD", "endpoint": endpoint });
+    let endpoint_entry =
+        json!({ "username": "me", "password": "env:PROXY_PASSWORD", "endpoint": url });
+    let list_entry = json!({ "servers": [{ "server": url, "kind": "datacenter" }] });
 
-    let configuration = ProxyProviderConfiguration::read(&entry);
+    let endpoint_read = ProxyProviderConfiguration::read(&endpoint_entry);
+    let list_read = ProxyProviderConfiguration::read(&list_entry);
 
-    assert_eq!(
-        (
-            configuration.is_ok(),
-            configuration
-                .err()
-                .is_some_and(|reason| reason.contains("`endpoint`") && reason.contains(endpoint))
-        ),
-        (read, !read)
-    );
+    assert_eq!(endpoint_read.is_ok(), accepted, "{endpoint_read:?}");
+    assert_eq!(list_read.is_ok(), accepted, "{list_read:?}");
 }
 
 /// The SHA-256 of `run.session-1`, its first 16 hex digits: the sticky
@@ -393,6 +391,24 @@ fn sticky_given(chosen: &Chosen) -> (String, ProxyKind, Option<String>, Option<u
     Wanted { sticky_lifetime: Some(Duration::from_secs(630)), ..wanted(None, Some("us")) },
     ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-cc-US-sessid-{SESSION_ONE}-sesstime-11"), 630)
 )]
+#[case::oxylabs_sticky_ip_lock_explicit_false(
+    "oxylabs",
+    json!({ "sticky_ip_lock": false }),
+    wanted(None, None),
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-sessid-{SESSION_ONE}-sesstime-1440"), 86_400)
+)]
+#[case::oxylabs_sticky_ip_lock_by_default(
+    "oxylabs",
+    json!({ "sticky_ip_lock": true }),
+    wanted(None, None),
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-sessid_oneip-{SESSION_ONE}-sesstime-1440"), 86_400)
+)]
+#[case::oxylabs_sticky_ip_lock_in_a_country_for_a_shorter_lifetime(
+    "oxylabs",
+    json!({ "sticky_ip_lock": true }),
+    Wanted { sticky_lifetime: Some(Duration::from_secs(630)), ..wanted(None, Some("us")) },
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-cc-US-sessid_oneip-{SESSION_ONE}-sesstime-11"), 630)
+)]
 #[case::apify_by_default(
     "apify",
     json!({}),
@@ -462,6 +478,33 @@ fn an_adapter_whose_username_names_the_account_needs_one(#[case] name: &str) {
     );
 }
 
+/// Hard IP-lock (`sticky_ip_lock = true`) is accepted on `oxylabs` and refused
+/// with `OpenError::StickyIpLockNotSupported` on built-in providers that do not
+/// offer it (`bright_data`, `apify`, `list`), while `sticky_ip_lock = false`
+/// stays accepted on every provider (spec #4615, ticket #4626).
+///
+/// Covers: setting:proxy.providers
+#[rstest]
+#[case::oxylabs_locked("oxylabs", true, Ok(()))]
+#[case::oxylabs_unlocked("oxylabs", false, Ok(()))]
+#[case::bright_data_locked("bright_data", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::bright_data_unlocked("bright_data", false, Ok(()))]
+#[case::apify_locked("apify", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::apify_unlocked("apify", false, Ok(()))]
+#[case::list_locked("list", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::list_unlocked("list", false, Ok(()))]
+fn sticky_ip_lock_is_accepted_only_on_oxylabs(
+    #[case] name: &str,
+    #[case] sticky_ip_lock: bool,
+    #[case] expected: Result<(), OpenError>,
+) {
+    let configuration = account(Some("me"), &json!({ "sticky_ip_lock": sticky_ip_lock }));
+
+    let opened = ProxyDriver::open(name, &configuration).map(drop);
+
+    assert_eq!(opened, expected);
+}
+
 /// A provider's answer of `status` with `headers`.
 fn answer(status: u16, headers: &[(&str, &str)]) -> ProviderAnswer {
     ProviderAnswer {
@@ -511,6 +554,18 @@ const UNKNOWN_TEXT: &str = "zq-unheard-of-refusal";
 #[case::oxylabs_authentication("oxylabs", answer(407, &[("x-error-description", "Authentication failed")]), "bad_credentials")]
 #[case::oxylabs_traffic_limit("oxylabs", answer(407, &[("x-error-description", "Traffic limit exhausted")]), "quota_exhausted")]
 #[case::oxylabs_session_ended("oxylabs", answer(502, &[("x-error-description", "Exit node not found: session ended")]), "sticky_session_expired")]
+#[case::oxylabs_exit_node_offline("oxylabs", answer(502, &[("x-error-description", "Exit node offline")]), "sticky_session_expired")]
+#[case::oxylabs_exit_node_unavailable("oxylabs", answer(502, &[("x-error-description", "Exit node unavailable")]), "sticky_session_expired")]
+#[case::oxylabs_exit_node_hyphen_unavailable("oxylabs", answer(502, &[("x-error-description", "Exit-node unavailable")]), "sticky_session_expired")]
+#[case::oxylabs_exit_node_not_found("oxylabs", answer(502, &[("x-error-description", "Exit node not found")]), "sticky_session_expired")]
+#[case::oxylabs_no_exit_node_available("oxylabs", answer(502, &[("x-error-description", "No exit node available")]), "sticky_session_expired")]
+#[case::oxylabs_peer_offline("oxylabs", answer(502, &[("x-error-description", "Peer is offline")]), "sticky_session_expired")]
+#[case::oxylabs_peer_unavailable("oxylabs", answer(502, &[("x-error-description", "Peer unavailable")]), "sticky_session_expired")]
+#[case::oxylabs_peer_disconnected("oxylabs", answer(502, &[("x-error-description", "Peer disconnected")]), "sticky_session_expired")]
+#[case::oxylabs_no_available_peer("oxylabs", answer(502, &[("x-error-description", "No available peer")]), "sticky_session_expired")]
+#[case::oxylabs_502_connection_reset_by_peer("oxylabs", answer(502, &[("x-error-description", "Connection reset by peer")]), "unrecognized")]
+#[case::oxylabs_502_unknown("oxylabs", answer(502, &[("x-error-description", UNKNOWN_TEXT)]), "unrecognized")]
+#[case::oxylabs_500_peer_offline("oxylabs", answer(500, &[("x-error-description", "Peer is offline")]), "unrecognized")]
 #[case::oxylabs_unknown("oxylabs", answer(500, &[("x-error-description", UNKNOWN_TEXT)]), "unrecognized")]
 #[case::apify_authentication("apify", answer(407, &[]), "bad_credentials")]
 #[case::apify_payment_required("apify", answer(402, &[]), "quota_exhausted")]

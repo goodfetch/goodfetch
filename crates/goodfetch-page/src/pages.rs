@@ -2717,29 +2717,42 @@ impl Pages {
         } else {
             false
         };
-        let outcome = gesture(
-            &page,
-            operation,
-            &locator,
-            action,
+        let entry = forced.then(|| {
+            serde_json::json!({
+                "action": "forced_action",
+                "operation": operation,
+                "page_id": locator.page_id,
+                "session_id": page.session,
+                "unguarded": true,
+            })
+        });
+        let (outcome, forced_dispatched) = guard::track_forced_dispatch(
             forced,
-            spent,
-            context.form(),
+            gesture(
+                &page,
+                operation,
+                &locator,
+                action,
+                forced,
+                spent,
+                context.form(),
+            ),
+            || {
+                if let Some(entry) = entry.clone() {
+                    let trace = page.run.trace.clone();
+                    page.run.identity.spawn(async move {
+                        trace::provenance(&trace, entry).await;
+                    });
+                }
+            },
         )
-        .await?;
-        if forced {
-            trace::provenance(
-                &page.run.trace,
-                serde_json::json!({
-                    "action": "forced_action",
-                    "operation": operation,
-                    "page_id": locator.page_id,
-                    "session_id": page.session,
-                    "unguarded": true,
-                }),
-            )
-            .await;
+        .await;
+        if let Some(entry) = entry
+            && (outcome.is_ok() || forced_dispatched)
+        {
+            trace::provenance(&page.run.trace, entry).await;
         }
+        let outcome = outcome?;
         if let Some(pending) = outcome.needs_human_pause.clone() {
             let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
                 page_id: locator.page_id.clone(),

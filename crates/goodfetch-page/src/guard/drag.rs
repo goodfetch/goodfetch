@@ -13,10 +13,11 @@ use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
     Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, Request, ResolvedOutcome, SLICE,
     asked_of, at_deadline, check_once, deadline_error, landed, lift_hiding, lift_hiding_for,
-    mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
+    mark_forced_dispatch, mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at,
+    uncertain_error,
 };
 use crate::cdp::CdpPage;
-use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::{GestureWatch, PageDriver};
 use crate::errors::Call;
 use crate::locator::{self, LocatorRef};
 use crate::page_reads::Turn;
@@ -40,7 +41,7 @@ pub(super) async fn run(
     budget: &mut ActionBudget,
     clock: &Clock,
     dispatched: &AtomicBool,
-) -> Result<Acted, CallError> {
+) -> Result<(Acted, Option<Box<GestureWatch>>), CallError> {
     let progress = request.window.progress.clone();
     let call = Call::Action {
         operation: request.operation,
@@ -98,6 +99,7 @@ pub(super) async fn run(
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
                 dispatched.store(true, Ordering::Release);
+                mark_forced_dispatch(forced);
                 let mut watch = page.watch_gesture();
                 let pressed = budget
                     .track(Box::pin(watch.during(async {
@@ -248,8 +250,7 @@ pub(super) async fn run(
     match target_result {
         Ok(watch) => {
             drop(turn);
-            Box::pin(page.settle_gesture(watch)).await;
-            Ok(Acted::default())
+            Ok((Acted::default(), Some(Box::new(watch))))
         }
         Err(error) => {
             if !released {

@@ -1966,3 +1966,79 @@ fn drag_phase2_timeout_is_non_retryable_with_observed() {
     );
     assert_eq!(presses, 1);
 }
+
+/// `track_forced_dispatch` reports dispatched only when `mark_forced_dispatch`
+/// ran under `forced: true`, fires `on_cancel` when dropped after forced
+/// dispatch, and skips `on_cancel` on pre-dispatch drop or non-forced calls
+/// (#4783).
+#[test]
+fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch() {
+    use goodfetch_engine::sync::{AtomicU64, Ordering};
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let cancel_calls = Arc::new(AtomicU64::new(0));
+
+        let (res, dispatched) = super::track_forced_dispatch(
+            true,
+            async { Err::<(), &str>("target_unsupported") },
+            || {
+                cancel_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(
+            (res, dispatched, cancel_calls.load(Ordering::SeqCst)),
+            (Err("target_unsupported"), false, 0)
+        );
+
+        let (res, dispatched) = super::track_forced_dispatch(
+            true,
+            async {
+                super::mark_forced_dispatch(true);
+                Err::<(), &str>("post_dispatch_err")
+            },
+            || {
+                cancel_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(
+            (res, dispatched, cancel_calls.load(Ordering::SeqCst)),
+            (Err("post_dispatch_err"), true, 0)
+        );
+
+        let counter = Arc::clone(&cancel_calls);
+        {
+            let fut = super::track_forced_dispatch(
+                true,
+                async {
+                    super::mark_forced_dispatch(true);
+                    std::future::pending::<()>().await;
+                },
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
+        }
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+
+        let counter = Arc::clone(&cancel_calls);
+        {
+            let fut = super::track_forced_dispatch(
+                true,
+                async {
+                    std::future::pending::<()>().await;
+                },
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
+        }
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+    });
+}

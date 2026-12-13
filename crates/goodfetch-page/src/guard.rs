@@ -74,6 +74,60 @@ use crate::page_owner::PageOwner;
 use crate::page_reads::Turn;
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
 
+tokio::task_local! {
+    /// Whether the currently active forced gesture has dispatched real input to
+    /// the page, so Provenance still marks `forced_action` (`"unguarded": true`)
+    /// when the call subsequently fails or is cancelled (#4783).
+    static FORCED_DISPATCHED: Arc<AtomicBool>;
+}
+
+/// Marks that the current forced action has actually dispatched input to the
+/// page (ADR 0085, #4783).
+pub(super) fn mark_forced_dispatch(forced: bool) {
+    if forced {
+        let _ = FORCED_DISPATCHED.try_with(|flag| flag.store(true, Ordering::Release));
+    }
+}
+
+/// Runs `future` while tracking whether a forced gesture actually dispatched
+/// input; if the future is dropped (cancelled) after forced dispatch,
+/// `on_cancel` runs synchronously on drop so Provenance is still recorded
+/// (#4783).
+pub(crate) async fn track_forced_dispatch<F, T, C>(
+    forced: bool,
+    future: F,
+    on_cancel: C,
+) -> (T, bool)
+where
+    F: Future<Output = T>,
+    C: FnOnce(),
+{
+    struct CancelGuard<C: FnOnce()> {
+        flag: Arc<AtomicBool>,
+        on_cancel: Option<C>,
+    }
+    impl<C: FnOnce()> Drop for CancelGuard<C> {
+        fn drop(&mut self) {
+            if self.flag.load(Ordering::Acquire)
+                && let Some(on_cancel) = self.on_cancel.take()
+            {
+                on_cancel();
+            }
+        }
+    }
+    if !forced {
+        return (future.await, false);
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut guard = CancelGuard {
+        flag: Arc::clone(&flag),
+        on_cancel: Some(on_cancel),
+    };
+    let output = FORCED_DISPATCHED.scope(Arc::clone(&flag), future).await;
+    guard.on_cancel = None;
+    (output, flag.load(Ordering::Acquire))
+}
+
 /// Standalone check function used strictly on fallback isolated-frame probes
 /// (closed shadow roots / child frames / OOPIFs).
 static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -650,17 +704,21 @@ pub(crate) async fn act(
         form: request.form,
         limit: request.window.limit.clone(),
     };
+    // Every command the attempt and its post-gesture navigation settlement send
+    // counts on its kind's row (`C3.commands`, ADR 0140).
+    let operation = request.operation;
+    let counted_page = page.counting(request.action.commands(request.human_input.is_some()));
     // A check answers within its slice of the deadline, so the guard's own
     // loop reports what it saw last; past that, the page is not answering.
     let left = request.window.left();
     let total = request.window.duration;
     let progress = request.window.progress.clone();
     let dispatched = AtomicBool::new(false);
-    tokio::select! {
+    let (acted, settle) = tokio::select! {
         biased;
-        acted = Box::pin(attempt(page, request, clock, &dispatched)) => acted,
+        acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
         () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
-            if dispatched.load(Ordering::Acquire) {
+            return if dispatched.load(Ordering::Acquire) {
                 Err(uncertain_at(
                     asked,
                     WaitedFor::BROWSER_ANSWER,
@@ -677,13 +735,18 @@ pub(crate) async fn act(
                     },
                     total + SLICE,
                 ))
-            }
+            };
         }
+    };
+    if let Some(watch) = settle {
+        Box::pin(counted_page.settle_gesture(*watch, operation)).await?;
     }
+    Ok(acted)
 }
 
 /// Performs `request` on `page` through the guard, as [`act`] does, until
-/// it lands, fails or its deadline passes between two checks.
+/// it lands, fails or its deadline passes between two checks, returning any
+/// navigation watch to settle outside [`act`]'s action deadline (`#4783`).
 #[expect(
     clippy::too_many_lines,
     reason = "actionability check-and-act state loop across scroll, armed, focused, unsupported, and waiting states"
@@ -693,10 +756,7 @@ async fn attempt(
     request: Request<'_>,
     clock: &Clock,
     dispatched: &AtomicBool,
-) -> Result<Acted, CallError> {
-    // Every command the attempt sends counts on its kind's row: its checks,
-    // its input, its disarm and its wait for a navigation it started alike.
-    let page = &page.counting(request.action.commands(request.human_input.is_some()));
+) -> Result<(Acted, Option<Box<GestureWatch>>), CallError> {
     let left = request.window.left();
     let progress = request.window.progress.clone();
     let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
@@ -839,12 +899,15 @@ async fn attempt(
             Seen::Unsupported { accepts, found } => {
                 return Err(target_unsupported(request.operation, accepts, found));
             }
-            Seen::Done => return Ok(Acted::default()),
+            Seen::Done => return Ok((Acted::default(), None)),
             Seen::Selected { values } => {
-                return Ok(Acted {
-                    selected_values: values,
-                    ..Acted::default()
-                });
+                return Ok((
+                    Acted {
+                        selected_values: values,
+                        ..Acted::default()
+                    },
+                    None,
+                ));
             }
             Seen::Scroll {
                 dx,
@@ -915,12 +978,12 @@ async fn attempt(
                 match outcome {
                     PointerOutcome::Landed(watch) => {
                         drop(turn);
-                        if request.handle.is_none()
-                            && let Some(watch) = watch
-                        {
-                            Box::pin(page.settle_gesture(*watch)).await;
-                        }
-                        return Ok(Acted::default());
+                        let settle = if request.handle.is_none() {
+                            watch
+                        } else {
+                            None
+                        };
+                        return Ok((Acted::default(), settle));
                     }
                     PointerOutcome::Suppressed(observed) => {
                         dispatched.store(false, Ordering::Release);
@@ -967,19 +1030,18 @@ async fn attempt(
                     }
                 };
                 match outcome {
-                    FocusedOutcome::Done(acted) => return Ok(acted),
+                    FocusedOutcome::Done(acted) => return Ok((acted, None)),
                     FocusedOutcome::Retry => {
                         dispatched.store(false, Ordering::Release);
                     }
                     FocusedOutcome::Settle(watch) => {
                         drop(turn);
-                        Box::pin(page.settle_gesture(*watch)).await;
-                        return Ok(Acted::default());
+                        return Ok((Acted::default(), Some(watch)));
                     }
                 }
             }
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
-                return Ok(Acted::default());
+                return Ok((Acted::default(), None));
             }
             Seen::Ready { .. } | Seen::Answer { .. } | Seen::Count { .. } | Seen::Scrolled => {
                 return Err(mismatched(&seen));
@@ -1167,6 +1229,7 @@ async fn perform_focused(
         } => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(request.force);
             let mut watch = page.watch_gesture();
             let call = Call::Action {
                 operation: request.operation,
@@ -1241,6 +1304,7 @@ async fn type_sequentially(
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
     dispatched.store(true, Ordering::Release);
+    mark_forced_dispatch(request.force);
     if delay.is_zero()
         && !request.force
         && let Some(input) = &request.human_input
@@ -1311,6 +1375,7 @@ async fn perform_fill(
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
     dispatched.store(true, Ordering::Release);
+    mark_forced_dispatch(request.force);
     if set_value {
         if set_picked(turn, value).await? {
             return Ok(FocusedOutcome::Done(Acted::default()));
@@ -1375,6 +1440,7 @@ async fn perform_pointer(
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
             let outcome = if single_left
@@ -1410,6 +1476,7 @@ async fn perform_pointer(
         Action::Check(_) => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
             let clicked = dispatch_click(
                 page,
@@ -1426,6 +1493,7 @@ async fn perform_pointer(
         Action::Tap => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(forced);
             let contact = if !forced && let Some(input) = &request.human_input {
                 input
                     .touch_contact()
@@ -1456,6 +1524,7 @@ async fn perform_pointer(
         Action::Hover => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
             let hovered = async {
                 CdpPage::of(page)
@@ -1474,6 +1543,7 @@ async fn perform_pointer(
         Action::PressAndHold(hold) => {
             request.sent.mark(request.operation).await?;
             dispatched.store(true, Ordering::Release);
+            mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
                 turn,

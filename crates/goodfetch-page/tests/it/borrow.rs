@@ -963,3 +963,98 @@ fn run_borrow_refuses_firefox_and_webkit_and_holds_stream_without_credits() {
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
 }
+
+/// On a Borrowed pre-loaded page whose scripts ran before Goodfetch attached
+/// (`early === false`), an intercepted gesture fails closed with a
+/// non-retryable `deadline_exceeded` carrying `observed` and never retries
+/// automatically (#4783).
+/// Covers: story:5-70, operation:run.borrow, operation:locator.click, error:deadline_exceeded
+#[test]
+fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let profile_dir = env.home().join("borrow-preloaded-profile");
+    std::fs::create_dir_all(&profile_dir).expect("borrow profile dir");
+    let debugged = chrome_for_testing_debugged(&env, &cache, &profile_dir, &[] as &[&str])
+        .expect("debugged Chrome for Testing starts");
+    let chrome_url = debugged.url.clone();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    let preloaded_url = "data:text/html,%3C!doctype%20html%3E%3Cbody%3E%3Cbutton%20id%3D%22btn%22%20style%3D%22position%3Afixed%3Bleft%3A40px%3Btop%3A40px%3Bwidth%3A160px%3Bheight%3A48px%22%3ESave%3C%2Fbutton%3E%3Cscript%3Ewindow.earlyDowns%3D0%3Bwindow.addEventListener(%27pointerdown%27%2C()%3D%3E%7Bwindow.earlyDowns%2B%3D1%3B%7D%2Ctrue)%3Bdocument.getElementById(%27btn%27).addEventListener(%27pointerover%27%2C()%3D%3E%7Bconst%20c%3Ddocument.createElement(%27div%27)%3Bc.style%3D%27position%3Afixed%3Bleft%3A0%3Btop%3A0%3Bwidth%3A300px%3Bheight%3A200px%3Bz-index%3A9999%27%3Bdocument.body.appendChild(c)%3BsetTimeout(()%3D%3Ec.remove()%2C120)%3B%7D%2C%7Bonce%3Atrue%7D)%3B%3C%2Fscript%3E%3C%2Fbody%3E";
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": { "timeout.action": 1_200 },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = RealChromeBrowser::connect(&chrome_url).await;
+            let created = browser
+                .send_setup("Target.createTarget", json!({ "url": preloaded_url }))
+                .await;
+            let target_id = created["result"]["targetId"].as_str().unwrap().to_owned();
+            // Let the pre-loaded page finish parsing and installing its earlier
+            // capture listener before Goodfetch borrows it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let (borrow_id, ready) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "browser": "chromium",
+                        "target_id": target_id,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            let page_id = ready["page_id"].as_str().unwrap().to_owned();
+
+            let clicked = client
+                .call(
+                    "locator.click",
+                    json!({ "locator": { "page_id": page_id, "selector": "#btn" } }),
+                )
+                .await;
+            let downs = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_id, "function": "() => window.earlyDowns" }),
+                )
+                .await;
+            assert_eq!(
+                (
+                    clicked["error"]["data"]["code"].as_str(),
+                    clicked["error"]["data"]["retryable"].as_bool(),
+                    clicked["error"]["data"]["observed"].is_string(),
+                ),
+                (Some("deadline_exceeded"), Some(false), true),
+                "pre-loaded borrowed page must fail closed without retrying: {clicked} {downs}"
+            );
+            assert!(
+                downs["result"]["value"].as_u64().unwrap_or(99) <= 1,
+                "must never replay after possible earlier-listener delivery: {downs}"
+            );
+
+            client.cancel(borrow_id).await;
+            let _ = client.wait_reply(borrow_id).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(env.home())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    let _ = debugged.process.stop();
+}

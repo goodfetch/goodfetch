@@ -523,3 +523,347 @@ fn scroll_reobservation_and_late_iframe_stabilize_within_original_deadline() {
         );
     });
 }
+
+/// Reads `trace/provenance.jsonl` entries for the handler-page Run.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads its own Run trace provenance.jsonl from a tempdir"
+)]
+fn read_forced_provenance(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let path = goodfetch_test_client::HomeLayout::of(home).run_trace(
+        crate::handler_page::RUN,
+        goodfetch_protocol::home::RUN_TRACE_PROVENANCE,
+    );
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| entry["action"] == "forced_action")
+        .collect()
+}
+
+/// Saving on `pointerdown` and replacing/covering the target before `pointerup`
+/// stops with a non-retryable `deadline_exceeded` carrying `observed` and at
+/// most one submission, whereas an early cover neutralized before reaching the
+/// site retries safely within the original deadline and succeeds once (#4783).
+/// Covers: operation:locator.click, error:deadline_exceeded
+#[test]
+fn delivered_press_with_intercepted_release_stops_non_retryably_while_early_suppression_retries() {
+    let gate = RecordingGate::new();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 1_200 }));
+    with_handler_page(&gate, settings, async |program| {
+        program.goto(HISTORY, "/").await;
+        let page = program.page.clone();
+
+        // 1. Delivered pointerdown submits once, then swaps a cover over the
+        //    button before pointerup -> release intercepted after press:
+        //    must stop without retry (submissions == 1), retryable == false,
+        //    and expose delivery uncertainty in `observed`.
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '<button id=\"save\" style=\"position:fixed;left:40px;top:40px;width:160px;height:48px\">Save</button>';
+                        globalThis.submissions = 0;
+                        const btn = document.getElementById('save');
+                        btn.addEventListener('pointerdown', () => {
+                            globalThis.submissions += 1;
+                            const cover = document.createElement('div');
+                            cover.id = 'swap-cover';
+                            cover.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999;background:rgba(0,0,0,0.2)';
+                            document.body.appendChild(cover);
+                        });
+                    }",
+                }),
+            )
+            .await;
+
+        let uncertain = program
+            .call(
+                "locator.click",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#save" },
+                    "delay": 40,
+                }),
+            )
+            .await;
+        let submissions = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => globalThis.submissions" }),
+            )
+            .await;
+        assert_eq!(
+            (
+                uncertain["error"]["data"]["code"].as_str(),
+                uncertain["error"]["data"]["retryable"].as_bool(),
+                uncertain["error"]["data"]["observed"].is_string(),
+                &submissions["result"]["value"],
+            ),
+            (Some("deadline_exceeded"), Some(false), true, &json!(1)),
+            "delivered press + intercepted release must fail non-retryably with 1 submission: {uncertain} {submissions}"
+        );
+
+        // 2. Proved early suppression: transient cover drops in on pointerover
+        //    before pointerdown (site listener never sees press), then clears ->
+        //    guard retries safely within the original deadline and clicks once.
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '<button id=\"retry-btn\" style=\"position:fixed;left:40px;top:40px;width:160px;height:48px\">Go</button>';
+                        globalThis.retryDowns = 0;
+                        globalThis.retryClicks = 0;
+                        let coveredOnce = false;
+                        const btn = document.getElementById('retry-btn');
+                        btn.addEventListener('pointerover', () => {
+                            if (coveredOnce) return;
+                            coveredOnce = true;
+                            const cover = document.createElement('div');
+                            cover.id = 'transient-cover';
+                            cover.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999';
+                            document.body.appendChild(cover);
+                            setTimeout(() => cover.remove(), 120);
+                        });
+                        btn.addEventListener('pointerdown', () => { globalThis.retryDowns += 1; });
+                        btn.addEventListener('click', () => { globalThis.retryClicks += 1; });
+                    }",
+                }),
+            )
+            .await;
+
+        let retried = program
+            .call(
+                "locator.click",
+                &json!({ "locator": { "page_id": page, "selector": "#retry-btn" } }),
+            )
+            .await;
+        let retry_counts = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => [globalThis.retryDowns, globalThis.retryClicks]" }),
+            )
+            .await;
+        assert_eq!(
+            (
+                retried.get("result").is_some(),
+                &retry_counts["result"]["value"]
+            ),
+            (true, &json!([1, 1])),
+            "proved early suppression must retry within deadline and land once: {retried} {retry_counts}"
+        );
+    });
+}
+
+/// `locator.dblclick` whose first click landed and second click is intercepted,
+/// and `locator.drag_to` whose Phase 1 press landed before Phase 2 times out,
+/// both fail non-retryably with `observed` and never replay the delivered
+/// first input (#4783).
+/// Covers: operation:locator.dblclick, operation:locator.drag_to, error:deadline_exceeded
+#[test]
+fn dblclick_second_intercepted_and_drag_phase2_timeout_stop_without_replay() {
+    let gate = RecordingGate::new();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 700 }));
+    with_handler_page(&gate, settings, async |program| {
+        program.goto(HISTORY, "/").await;
+        let page = program.page.clone();
+
+        // 1. dblclick: 1st click lands, covers button before 2nd click.
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '<button id=\"dbl\" style=\"position:fixed;left:40px;top:40px;width:160px;height:48px\">Double</button>';
+                        globalThis.dblClicks = 0;
+                        const btn = document.getElementById('dbl');
+                        btn.addEventListener('click', () => {
+                            globalThis.dblClicks += 1;
+                            const cover = document.createElement('div');
+                            cover.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999';
+                            document.body.appendChild(cover);
+                        });
+                    }",
+                }),
+            )
+            .await;
+
+        let dbl = program
+            .call(
+                "locator.dblclick",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#dbl" },
+                    "delay": 40,
+                }),
+            )
+            .await;
+        let dbl_count = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => globalThis.dblClicks" }),
+            )
+            .await;
+        assert_eq!(
+            (
+                dbl["error"]["data"]["code"].as_str(),
+                dbl["error"]["data"]["retryable"].as_bool(),
+                dbl["error"]["data"]["observed"].is_string(),
+                &dbl_count["result"]["value"],
+            ),
+            (Some("deadline_exceeded"), Some(false), true, &json!(1)),
+            "dblclick with 2nd click intercepted must fail non-retryably with 1 click: {dbl} {dbl_count}"
+        );
+
+        // 2. drag_to: Phase 1 press lands on #src, #missing-drop never attaches.
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '<div id=\"src\" style=\"position:fixed;left:40px;top:40px;width:80px;height:40px;background:#ccc\">Drag</div>';
+                        globalThis.dragDowns = 0;
+                        globalThis.dragUps = 0;
+                        document.getElementById('src').addEventListener('pointerdown', () => { globalThis.dragDowns += 1; });
+                        window.addEventListener('pointerup', () => { globalThis.dragUps += 1; });
+                    }",
+                }),
+            )
+            .await;
+
+        let dragged = program
+            .call(
+                "locator.drag_to",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#src" },
+                    "target": { "page_id": page, "selector": "#missing-drop" },
+                }),
+            )
+            .await;
+        let drag_counts = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => [globalThis.dragDowns, globalThis.dragUps]" }),
+            )
+            .await;
+        assert_eq!(
+            (
+                dragged["error"]["data"]["code"].as_str(),
+                dragged["error"]["data"]["retryable"].as_bool(),
+                dragged["error"]["data"]["observed"].is_string(),
+                &drag_counts["result"]["value"],
+            ),
+            (Some("deadline_exceeded"), Some(false), true, &json!([1, 1])),
+            "drag Phase 2 timeout must fail non-retryably, press once, and release pointer: {dragged} {drag_counts}"
+        );
+    });
+}
+
+/// Forced actions record `forced_action` (`"unguarded": true`) in Provenance
+/// only once input is actually dispatched — never on pre-dispatch refusals
+/// (`target_unsupported`, `target_not_unique`, pre-dispatch timeout), and even
+/// when the call fails after dispatch (#4783).
+/// Covers: operation:locator.click, operation:locator.fill, operation:locator.drag_to
+#[test]
+fn forced_provenance_records_post_dispatch_failure_and_skips_pre_dispatch_refusals() {
+    let gate = RecordingGate::new();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 400 }));
+    with_handler_page(&gate, settings, async |program| {
+        program.goto(HISTORY, "/").await;
+        let page = program.page.clone();
+
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML =
+                            '<div id=\"not-input\">Text</div>'
+                            + '<button class=\"dup\">A</button><button class=\"dup\">B</button>'
+                            + '<div id=\"src\" style=\"position:fixed;left:40px;top:40px;width:80px;height:40px\">Src</div>';
+                    }",
+                }),
+            )
+            .await;
+
+        // Pre-dispatch refusals under force: true -> ZERO forced_action entries.
+        let wrong_kind = program
+            .call(
+                "locator.fill",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#not-input" },
+                    "value": "x",
+                    "force": true,
+                }),
+            )
+            .await;
+        assert_eq!(
+            wrong_kind["error"]["data"]["code"].as_str(),
+            Some("target_unsupported")
+        );
+
+        let not_unique = program
+            .call(
+                "locator.click",
+                &json!({
+                    "locator": { "page_id": page, "selector": ".dup" },
+                    "force": true,
+                }),
+            )
+            .await;
+        assert_eq!(
+            not_unique["error"]["data"]["code"].as_str(),
+            Some("target_not_unique")
+        );
+
+        let missing = program
+            .call(
+                "locator.click",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#does-not-exist" },
+                    "force": true,
+                }),
+            )
+            .await;
+        assert_eq!(
+            missing["error"]["data"]["code"].as_str(),
+            Some("deadline_exceeded")
+        );
+
+        assert!(
+            read_forced_provenance(&program.home).is_empty(),
+            "pre-dispatch forced refusals must write zero forced_action Provenance entries"
+        );
+
+        // Post-dispatch failure under force: true (drag Phase 1 dispatched,
+        // Phase 2 times out) -> MUST record forced_action unguarded: true.
+        let failed_after_dispatch = program
+            .call(
+                "locator.drag_to",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#src" },
+                    "target": { "page_id": page, "selector": "#missing-drop" },
+                    "force": true,
+                }),
+            )
+            .await;
+        assert_eq!(
+            failed_after_dispatch["error"]["data"]["code"].as_str(),
+            Some("deadline_exceeded")
+        );
+        let entries = read_forced_provenance(&program.home);
+        assert!(
+            entries.iter().any(|entry| {
+                entry["operation"] == "locator.drag_to" && entry["unguarded"] == json!(true)
+            }),
+            "post-dispatch forced failure must record forced_action unguarded: {entries:?}"
+        );
+    });
+}

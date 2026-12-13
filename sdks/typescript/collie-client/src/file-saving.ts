@@ -509,13 +509,21 @@ export interface Saved {
   readonly written: boolean;
 }
 
+/**
+ * Decodes a base64 `$/chunk` payload into a `Uint8Array` in a single allocation
+ * (`Buffer` is a `Uint8Array` subclass; avoids copying into a second `Uint8Array`).
+ */
+export function decodeBase64Chunk(data: string): Uint8Array {
+  return Buffer.from(data, "base64");
+}
+
 /** One `$/chunk` notification's bytes, or none when the params are no chunk. */
 function chunkOf(params: unknown): Uint8Array | undefined {
   if (typeof params !== "object" || params === null || !("data" in params)) {
     return undefined;
   }
   const { data } = params;
-  return typeof data === "string" ? new Uint8Array(Buffer.from(data, "base64")) : undefined;
+  return typeof data === "string" ? decodeBase64Chunk(data) : undefined;
 }
 
 /**
@@ -540,6 +548,54 @@ export async function saveFile<Result extends Saved>(
   return saveFileOver(connection, method, params, path, options);
 }
 
+/**
+ * Bounded-overhead FIFO ring buffer for incoming `$/chunk` payloads.
+ * Under credit-paced streaming (up to `CHUNKS_AHEAD` chunks in flight),
+ * its backing array stays fixed at `CHUNKS_AHEAD` slots with O(1) push/shift;
+ * if an engine bursts past credits, it grows geometrically in FIFO order.
+ */
+export class ChunkQueue {
+  private slots: (Uint8Array | undefined)[];
+  private head = 0;
+  private count = 0;
+
+  constructor(initialCapacity: number = CHUNKS_AHEAD) {
+    this.slots = Array.from<Uint8Array | undefined>({ length: Math.max(1, initialCapacity) });
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  get capacity(): number {
+    return this.slots.length;
+  }
+
+  push(chunk: Uint8Array): void {
+    if (this.count === this.slots.length) {
+      const next = Array.from<Uint8Array | undefined>({ length: this.slots.length * 2 });
+      for (let i = 0; i < this.count; i += 1) {
+        next[i] = this.slots[(this.head + i) % this.slots.length];
+      }
+      this.slots = next;
+      this.head = 0;
+    }
+    this.slots[(this.head + this.count) % this.slots.length] = chunk;
+    this.count += 1;
+  }
+
+  shift(): Uint8Array | undefined {
+    if (this.count === 0) {
+      return undefined;
+    }
+    const item = this.slots[this.head];
+    this.slots[this.head] = undefined;
+    this.head = (this.head + 1) % this.slots.length;
+    this.count -= 1;
+    return item;
+  }
+}
+
 /** Internal file-saving helper accepting the narrow `RunCopyConnection` interface. */
 export async function saveFileOver<Result extends Saved>(
   connection: RunCopyConnection,
@@ -551,7 +607,7 @@ export async function saveFileOver<Result extends Saved>(
   throwIfAborted(options.signal);
   assertSavePath(path, options.call);
   const local = connection.engine().kind !== "remote";
-  const parts: Uint8Array[] = [];
+  const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;
   let saving: FileSaving | undefined;
   let draining: Promise<void> | undefined;

@@ -23,6 +23,11 @@ expression: "serde_json::to_string_pretty(&Value::Object(workload_sizes)).unwrap
     "is_error": false,
     "wire_bytes": 246
   },
+  "page_screenshot": {
+    "content_blocks": 2,
+    "is_error": false,
+    "wire_bytes": 578
+  },
   "run_start": {
     "content_blocks": 1,
     "is_error": false,

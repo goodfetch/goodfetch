@@ -31,6 +31,9 @@ pub struct ResolvedProfile {
     pub name: String,
     /// Projected tools sorted by tool name for deterministic snapshots.
     tools: Vec<ProjectedTool>,
+    /// Pre-built MCP tool descriptors cached in sorted order so `list_tools`
+    /// serves a shared slice instead of cloning every `Tool` on every request.
+    cached_tools: Arc<[Tool]>,
     /// Lookup from MCP tool name to index in `tools`.
     index: BTreeMap<String, usize>,
     /// Catalog operation names permitted to `code_mode_run` when `--code-mode`
@@ -59,6 +62,11 @@ impl ResolvedProfile {
         if !self.index.contains_key(CODE_MODE_TOOL_NAME) {
             self.tools.push(code_mode_projected_tool());
             self.tools.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+            self.cached_tools = self
+                .tools
+                .iter()
+                .map(|projected| projected.tool.clone())
+                .collect();
             self.index = self
                 .tools
                 .iter()
@@ -75,6 +83,10 @@ impl ResolvedProfile {
     pub fn from_operations(name: String, operations: Vec<&'static Operation>) -> Self {
         let mut tools: Vec<ProjectedTool> = operations.into_iter().map(project_operation).collect();
         tools.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+        let cached_tools: Arc<[Tool]> = tools
+            .iter()
+            .map(|projected| projected.tool.clone())
+            .collect();
         let index = tools
             .iter()
             .enumerate()
@@ -83,6 +95,7 @@ impl ResolvedProfile {
         Self {
             name,
             tools,
+            cached_tools,
             index,
             code_mode_allowed: None,
         }
@@ -95,13 +108,11 @@ impl ResolvedProfile {
         self.code_mode_allowed.as_deref()
     }
 
-    /// Returns the MCP tool descriptors exposed by this profile in sorted order.
+    /// Returns the cached shared MCP tool descriptors exposed by this profile
+    /// in sorted order without cloning every [`Tool`] per call.
     #[must_use]
-    pub fn list_tools(&self) -> Vec<Tool> {
-        self.tools
-            .iter()
-            .map(|projected| projected.tool.clone())
-            .collect()
+    pub fn list_tools(&self) -> Arc<[Tool]> {
+        Arc::clone(&self.cached_tools)
     }
 
     /// Looks up a projected tool by its MCP tool name.

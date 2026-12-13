@@ -14,12 +14,12 @@
 //! - On join or restart, a non-lead Group member asks the Lead Daemon for any
 //!   snapshots newer than its persisted versions (`group.control_state.sync`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateSnapshot, PEER_PROTOCOL_VERSION,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateSnapshot, LeadEpoch, PEER_PROTOCOL_VERSION,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
     PeerControlStateSyncResult,
 };
@@ -27,11 +27,15 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::settings::SettingsLayer;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::control_state::{ApplyOutcome, STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
 use crate::group::errors::{internal, store_failed};
+use crate::group::identity::KeptIdentity;
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
 
@@ -41,6 +45,30 @@ const SETTINGS_STORES: [(&str, SettingsLayer); 2] = [
     (STORE_OPERATOR_POLICY, SettingsLayer::OperatorPolicy),
     (STORE_USER_CONFIGURATION, SettingsLayer::UserConfiguration),
 ];
+
+/// Maximum number of concurrent outbound `group.control_state.push` RPCs
+/// in flight from the Lead Daemon at once.
+const MAX_CONCURRENT_CONTROL_PUSHES: usize = 16;
+
+#[derive(Default)]
+struct PushState {
+    acked: BTreeMap<String, BTreeMap<String, u64>>,
+    in_flight: BTreeSet<String>,
+    retry_after: BTreeMap<String, Instant>,
+}
+
+struct PushOutcome {
+    member: String,
+    lead_epoch: LeadEpoch,
+    result: Result<PeerControlStatePushResult, CallError>,
+}
+
+struct PendingPush {
+    member_name: String,
+    peer_address: String,
+    snapshots: Vec<ControlStateSnapshot>,
+    retrying: bool,
+}
 
 /// Runs on the Lead Daemon until `owner` stops: watches settings file changes
 /// and newly admitted Group members, publishes versioned snapshots for
@@ -69,67 +97,96 @@ pub(super) async fn sync_control_state(peering: Arc<Peering>, owner: TaskOwner) 
 
 impl Peering {
     async fn run_replicate_control_state(self: Arc<Self>, owner: TaskOwner) {
-        let mut changes = self
+        let changes = self
             .services
             .settings
             .as_ref()
             .map(crate::settings::Settings::subscribe_changes);
-        let mut ledger_changes = self
+        let ledger_changes = self
             .services
             .ledger
             .as_ref()
             .map(crate::ledger::Ledger::subscribe_changes);
-        let mut acked: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        owner.spawn(Arc::clone(&self).run_publish_control_state(
+            owner.child_token(),
+            changes,
+            ledger_changes,
+        ));
+        let (done_tx, mut done_rx) = mpsc::channel(MAX_CONCURRENT_CONTROL_PUSHES);
+        let mut state = PushState::default();
         loop {
             if owner.token().is_cancelled() {
+                break;
+            }
+            while let Ok(outcome) = done_rx.try_recv() {
+                self.handle_push_outcome(outcome, &mut state).await;
+            }
+            let next_retry = self.dispatch_pushes(&owner, &done_tx, &mut state).await;
+            let retry_sleep = async {
+                match next_retry {
+                    Some(deadline) => self.clock.sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = owner.token().cancelled() => break,
+                Some(outcome) = done_rx.recv() => {
+                    self.handle_push_outcome(outcome, &mut state).await;
+                }
+                () = self.control_wake.notified() => {}
+                () = retry_sleep => {}
+            }
+        }
+        owner.stop().await;
+    }
+
+    async fn run_publish_control_state(
+        self: Arc<Self>,
+        cancel: CancellationToken,
+        mut changes: Option<tokio::sync::broadcast::Receiver<()>>,
+        mut ledger_changes: Option<tokio::sync::broadcast::Receiver<()>>,
+    ) {
+        loop {
+            if cancel.is_cancelled() {
                 return;
             }
             self.sync_settings_from_disk().await;
             self.sync_usage_limits().await;
-            let pending = self.push_round(&mut acked).await;
-            self.wait_next_control_change(&owner, &mut changes, &mut ledger_changes, pending)
-                .await;
+            let recv_change = recv_broadcast(&mut changes);
+            let recv_ledger = recv_broadcast(&mut ledger_changes);
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = recv_change => {}
+                () = recv_ledger => {}
+            }
         }
     }
 
-    async fn wait_next_control_change(
-        &self,
-        owner: &TaskOwner,
-        changes: &mut Option<tokio::sync::broadcast::Receiver<()>>,
-        ledger_changes: &mut Option<tokio::sync::broadcast::Receiver<()>>,
-        pending: bool,
-    ) {
-        let recv_change = async {
-            match changes.as_mut() {
-                Some(rx) => match rx.recv().await {
-                    Ok(()) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => std::future::pending::<()>().await,
-                },
-                None => std::future::pending::<()>().await,
+    async fn handle_push_outcome(&self, outcome: PushOutcome, state: &mut PushState) {
+        state.in_flight.remove(&outcome.member);
+        match outcome.result {
+            Ok(answered) => {
+                if answered.lead_epoch > outcome.lead_epoch {
+                    let _ = self.admit_epoch(answered.lead_epoch).await;
+                }
+                state.retry_after.remove(&outcome.member);
+                let member_acked = state.acked.entry(outcome.member).or_default();
+                for (store_name, version) in answered.versions {
+                    let slot = member_acked.entry(store_name).or_insert(0);
+                    if version > *slot {
+                        *slot = version;
+                    }
+                }
             }
-        };
-        let recv_ledger = async {
-            match ledger_changes.as_mut() {
-                Some(rx) => match rx.recv().await {
-                    Ok(()) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => std::future::pending::<()>().await,
-                },
-                None => std::future::pending::<()>().await,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    member = %outcome.member,
+                    "control-state push to Group member failed; will retry"
+                );
+                let retry_at = self.clock.now() + self.waits().peer_control_retry;
+                state.retry_after.insert(outcome.member, retry_at);
             }
-        };
-        let retry = async {
-            if pending {
-                self.clock.sleep(self.waits().peer_control_retry).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            () = owner.token().cancelled() => {}
-            () = self.control_wake.notified() => {}
-            () = recv_change => {}
-            () = recv_ledger => {}
-            () = retry => {}
         }
     }
 
@@ -226,75 +283,124 @@ impl Peering {
         }
     }
 
-    /// Pushes unacknowledged snapshots to every non-lead Group member. Returns
-    /// `true` if any member remains behind or the Lead Daemon is still
-    /// unconfirmed and needs a retry.
-    async fn push_round(&self, acked: &mut BTreeMap<String, BTreeMap<String, u64>>) -> bool {
+    /// Dispatches unacknowledged control-state pushes to eligible non-lead
+    /// Group members with bounded concurrency via `owner`. Returns the earliest
+    /// retry deadline if the Lead Daemon is still unconfirmed or any member
+    /// awaits retry backoff.
+    async fn dispatch_pushes(
+        self: &Arc<Self>,
+        owner: &TaskOwner,
+        done_tx: &mpsc::Sender<PushOutcome>,
+        state: &mut PushState,
+    ) -> Option<Instant> {
         let Ok(lead_epoch) = self.require_confirmed_lead() else {
-            return true;
+            return Some(self.clock.now() + self.waits().peer_control_retry);
         };
         let Ok(Some((kept, _))) = store::identity(&self.store).await else {
-            return false;
+            return None;
         };
         if !kept.is_lead() {
-            return false;
+            return None;
         }
         let Ok(members) = store::members(&self.store).await else {
-            return true;
+            return Some(self.clock.now() + self.waits().peer_control_retry);
         };
-        let mut any_pending = false;
+
+        prune_departed_members(&members, &self.name, state);
+        let now = self.clock.now();
+        let (mut ready, next_retry) = self.collect_ready_pushes(members, state, now).await;
+        // Prioritize peers without a recent failure so healthy peers never
+        // starve behind retrying dead peers when at the concurrency cap.
+        ready.sort_by_key(|push| push.retrying);
+
+        let kept = Arc::new(kept);
+        for push in ready {
+            if state.in_flight.len() >= MAX_CONCURRENT_CONTROL_PUSHES {
+                break;
+            }
+            state.in_flight.insert(push.member_name.clone());
+            self.spawn_peer_push(owner, Arc::clone(&kept), lead_epoch, push, done_tx.clone());
+        }
+        next_retry
+    }
+
+    async fn collect_ready_pushes(
+        &self,
+        members: Vec<store::Member>,
+        state: &mut PushState,
+        now: Instant,
+    ) -> (Vec<PendingPush>, Option<Instant>) {
+        let mut next_retry: Option<Instant> = None;
+        let mut ready = Vec::new();
+        let replicated = self.control_state.lock().await;
         for member in members {
-            if member.name == self.name {
+            if member.name == self.name || state.in_flight.contains(&member.name) {
                 continue;
             }
-            let snapshots = {
-                let state = self.control_state.lock().await;
-                let member_acked = acked.entry(member.name.clone()).or_default();
-                state.snapshots_newer_than(member_acked)
-            };
+            let member_acked = state.acked.entry(member.name.clone()).or_default();
+            let snapshots = replicated.snapshots_newer_than(member_acked);
             if snapshots.is_empty() {
+                state.retry_after.remove(&member.name);
                 continue;
             }
-            let params = PeerControlStatePushParams {
-                protocol_version: PEER_PROTOCOL_VERSION,
-                product: self.identity.product,
-                product_version: self.identity.product_version.clone(),
-                lead_epoch,
+            if let Some(&deadline) = state.retry_after.get(&member.name)
+                && deadline > now
+            {
+                next_retry = Some(match next_retry {
+                    Some(current) => current.min(deadline),
+                    None => deadline,
+                });
+                continue;
+            }
+            let retrying = state.retry_after.contains_key(&member.name);
+            ready.push(PendingPush {
+                member_name: member.name,
+                peer_address: member.peer_address,
                 snapshots,
-            };
-            match self
-                .ask_peer::<PeerControlStatePushResult>(
+                retrying,
+            });
+        }
+        (ready, next_retry)
+    }
+
+    fn spawn_peer_push(
+        self: &Arc<Self>,
+        owner: &TaskOwner,
+        kept: Arc<KeptIdentity>,
+        lead_epoch: LeadEpoch,
+        push: PendingPush,
+        done_tx: mpsc::Sender<PushOutcome>,
+    ) {
+        let params = PeerControlStatePushParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: self.identity.product,
+            product_version: self.identity.product_version.clone(),
+            lead_epoch,
+            snapshots: push.snapshots,
+        };
+        let peering = Arc::clone(self);
+        let cancel = owner.child_token();
+        let member_name = push.member_name;
+        let peer_address = push.peer_address;
+        owner.spawn(async move {
+            let result = tokio::select! {
+                () = cancel.cancelled() => return,
+                result = peering.ask_peer::<PeerControlStatePushResult>(
                     &kept,
-                    &member.name,
-                    &member.peer_address,
+                    &member_name,
+                    &peer_address,
                     CONTROL_STATE_PUSH,
                     &params,
-                )
-                .await
-            {
-                Ok(answered) => {
-                    if answered.lead_epoch > lead_epoch {
-                        let _ = self.admit_epoch(answered.lead_epoch).await;
-                    }
-                    let member_acked = acked.entry(member.name.clone()).or_default();
-                    for (store_name, version) in answered.versions {
-                        let slot = member_acked.entry(store_name).or_insert(0);
-                        if version > *slot {
-                            *slot = version;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        member = %member.name,
-                        "control-state push to Group member failed; will retry"
-                    );
-                    any_pending = true;
-                }
-            }
-        }
-        any_pending
+                ) => result,
+            };
+            let _ = done_tx
+                .send(PushOutcome {
+                    member: member_name,
+                    lead_epoch,
+                    result,
+                })
+                .await;
+        });
     }
 
     /// Applies `snapshots` monotonically while holding the control-state lock
@@ -392,6 +498,7 @@ impl Peering {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
         let _ = self.require_confirmed_lead()?;
         self.sync_settings_from_disk().await;
+        self.sync_usage_limits().await;
         let snapshots = self
             .control_state
             .lock()
@@ -402,6 +509,30 @@ impl Peering {
             lead_epoch,
             snapshots,
         })
+    }
+}
+
+fn prune_departed_members(members: &[store::Member], own_name: &str, state: &mut PushState) {
+    let active_names: BTreeSet<&str> = members
+        .iter()
+        .filter(|member| member.name != own_name)
+        .map(|member| member.name.as_str())
+        .collect();
+    state
+        .acked
+        .retain(|name, _| active_names.contains(name.as_str()) || state.in_flight.contains(name));
+    state
+        .retry_after
+        .retain(|name, _| active_names.contains(name.as_str()) || state.in_flight.contains(name));
+}
+
+async fn recv_broadcast(receiver: &mut Option<tokio::sync::broadcast::Receiver<()>>) {
+    match receiver.as_mut() {
+        Some(rx) => match rx.recv().await {
+            Ok(()) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => std::future::pending::<()>().await,
+        },
+        None => std::future::pending::<()>().await,
     }
 }
 

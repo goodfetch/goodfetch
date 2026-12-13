@@ -28,20 +28,238 @@
 //! capture lists every origin the browser reported before an answer the
 //! capture already holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
-use goodfetch_cdp::generated::{page, target};
+use goodfetch_cdp::generated::{dom, page, target};
 use goodfetch_cdp::{
-    Connection, Handing, Handout, MoreSessions, RawEvent, SessionId as TargetSession, Subscription,
-    SubscriptionEnd,
+    Connection, Event as _, Handing, Handout, MoreSessions, RawEvent, SessionId as TargetSession,
+    Subscription, SubscriptionEnd,
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::carry::Watcher;
 use crate::page_worlds::PageWorlds;
+
+/// Initial exponential backoff before a post-miss closed-shadow re-sync when no
+/// invalidating CDP DOM event arrived.
+const INITIAL_MISS_BACKOFF: Duration = Duration::from_millis(150);
+
+/// Maximum exponential backoff between post-miss closed-shadow re-syncs.
+const MAX_MISS_BACKOFF: Duration = Duration::from_millis(2_400);
+
+/// Maximum number of `(session, context)` entries retained in a page's
+/// closed-shadow cache.
+const MAX_CLOSED_SHADOW_ENTRIES: usize = 256;
+
+/// Whether a closed-shadow sync is a normal cached check or a retry after a
+/// locator probe missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    /// Reuse cached discovery for the same `(session, context)` unless a CDP
+    /// invalidation event arrived.
+    Cached,
+    /// Caller missed after probing the DOM: immediately re-sync if a CDP
+    /// invalidation event arrived, else respect exponential backoff.
+    AfterMiss,
+}
+
+impl SyncMode {
+    /// First probe uses [`Self::Cached`]; subsequent post-miss retries use
+    /// [`Self::AfterMiss`].
+    pub(crate) const fn from_probed(already_probed: bool) -> Self {
+        if already_probed {
+            Self::AfterMiss
+        } else {
+            Self::Cached
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ClosedShadowKey {
+    pub(super) session: String,
+    pub(super) context: i64,
+}
+
+#[derive(Debug)]
+struct ClosedShadowEntry {
+    pairs: BTreeSet<(i64, i64)>,
+    found_roots: bool,
+    miss_resyncs: u32,
+    next_resync_at: Instant,
+    last_used: Instant,
+}
+
+#[derive(Debug, Default)]
+struct ClosedShadowState {
+    all_epoch: u64,
+    next_epoch: u64,
+    session_epochs: BTreeMap<String, u64>,
+    entries: BTreeMap<ClosedShadowKey, ClosedShadowEntry>,
+}
+
+impl ClosedShadowState {
+    fn epoch_for(&self, session: &str) -> (u64, u64) {
+        (
+            self.all_epoch,
+            self.session_epochs.get(session).copied().unwrap_or(0),
+        )
+    }
+}
+
+/// Token carried across an in-flight `DOM.getDocument` closed-shadow discovery
+/// so [`ClosedShadowCache::record`] can preserve exponential backoff across
+/// unchanged pair sets and discard stale writes if a CDP invalidation arrived.
+#[derive(Debug)]
+pub(crate) struct ClosedShadowResync {
+    prior_miss_resyncs: u32,
+    prior_pairs: Option<BTreeSet<(i64, i64)>>,
+    start_epoch: (u64, u64),
+}
+
+/// Outcome of checking a page's [`ClosedShadowCache`].
+#[derive(Debug)]
+pub(crate) enum ClosedShadowDecision {
+    /// Cached discovery is still valid; carries whether closed roots exist.
+    Hit(bool),
+    /// Caller must run `DOM.getDocument(depth: -1, pierce: true)` and pass this
+    /// token back to [`ClosedShadowCache::record`].
+    Resync(ClosedShadowResync),
+}
+
+/// Per-page cache of closed author shadow-root discovery keyed by
+/// `(session, execution_context_id)` and invalidated directly from [`read`].
+#[derive(Debug, Default)]
+pub(super) struct ClosedShadowCache {
+    state: Mutex<ClosedShadowState>,
+}
+
+impl ClosedShadowCache {
+    /// Invalidates all cached entries for `session` and advances its epoch so
+    /// any in-flight `DOM.getDocument` does not write stale state back.
+    pub(super) fn invalidate_session(&self, session: &str) {
+        let mut state = lock(&self.state);
+        state.entries.retain(|key, _| key.session != session);
+        if state.session_epochs.len() >= MAX_CLOSED_SHADOW_ENTRIES
+            && !state.session_epochs.contains_key(session)
+        {
+            state.session_epochs.clear();
+            state.all_epoch = state.all_epoch.wrapping_add(1);
+        } else {
+            state.next_epoch = state.next_epoch.wrapping_add(1);
+            let epoch = state.next_epoch;
+            state.session_epochs.insert(session.to_owned(), epoch);
+        }
+    }
+
+    /// Clears all entries and advances the global epoch when the page's event
+    /// reader exits.
+    pub(super) fn invalidate_all(&self) {
+        let mut state = lock(&self.state);
+        state.entries.clear();
+        state.session_epochs.clear();
+        state.all_epoch = state.all_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn check(
+        &self,
+        key: &ClosedShadowKey,
+        mode: SyncMode,
+        now: Instant,
+    ) -> ClosedShadowDecision {
+        let mut state = lock(&self.state);
+        let start_epoch = state.epoch_for(&key.session);
+        let Some(entry) = state.entries.get_mut(key) else {
+            return ClosedShadowDecision::Resync(ClosedShadowResync {
+                prior_miss_resyncs: 0,
+                prior_pairs: None,
+                start_epoch,
+            });
+        };
+        entry.last_used = now;
+
+        match mode {
+            SyncMode::Cached => ClosedShadowDecision::Hit(entry.found_roots),
+            SyncMode::AfterMiss => {
+                if now < entry.next_resync_at {
+                    ClosedShadowDecision::Hit(entry.found_roots)
+                } else {
+                    let prior = entry.miss_resyncs;
+                    let prior_pairs = Some(entry.pairs.clone());
+                    ClosedShadowDecision::Resync(ClosedShadowResync {
+                        prior_miss_resyncs: prior.saturating_add(1),
+                        prior_pairs,
+                        start_epoch,
+                    })
+                }
+            }
+        }
+    }
+
+    pub(super) fn record(
+        &self,
+        key: ClosedShadowKey,
+        pairs: BTreeSet<(i64, i64)>,
+        resync: &ClosedShadowResync,
+        now: Instant,
+    ) {
+        let mut state = lock(&self.state);
+        if state.epoch_for(&key.session) != resync.start_epoch {
+            return;
+        }
+
+        // Evict stale navigation generations for the same session.
+        state.entries.retain(|existing, _| {
+            existing.session != key.session || existing.context == key.context
+        });
+
+        if state.entries.len() >= MAX_CLOSED_SHADOW_ENTRIES
+            && !state.entries.contains_key(&key)
+            && let Some(oldest_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            state.entries.remove(&oldest_key);
+        }
+
+        let pairs_changed = resync
+            .prior_pairs
+            .as_ref()
+            .is_some_and(|prev| prev != &pairs);
+        let miss_resyncs = if pairs_changed {
+            0
+        } else {
+            resync.prior_miss_resyncs
+        };
+        let found_roots = !pairs.is_empty();
+        let delay = backoff_delay(miss_resyncs);
+        state.entries.insert(
+            key,
+            ClosedShadowEntry {
+                pairs,
+                found_roots,
+                miss_resyncs,
+                next_resync_at: now + delay,
+                last_used: now,
+            },
+        );
+    }
+}
+
+fn backoff_delay(miss_resyncs: u32) -> Duration {
+    let shift = miss_resyncs.min(4);
+    let factor = 1u32 << shift;
+    INITIAL_MISS_BACKOFF
+        .saturating_mul(factor)
+        .min(MAX_MISS_BACKOFF)
+}
 
 /// How many asks a reader holds unread: a page's parts ask one at a time
 /// each, a few at once.
@@ -79,6 +297,10 @@ struct Shared {
     /// out-of-process frames, dropped on `Page.frameNavigated`,
     /// `Page.frameDetached` and `Target.detachedFromTarget`.
     worlds: PageWorlds,
+    /// Per-page closed author shadow-root discovery cache, invalidated directly
+    /// from [`read`] on DOM mutations, shadow-root pushes, frame navigations,
+    /// frame detaches, and target detaches.
+    closed_shadow: ClosedShadowCache,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -100,6 +322,7 @@ impl PageReader {
             asks,
             reading: Mutex::new(Some((events, handing, asked))),
             worlds: PageWorlds::for_page(page.0.clone()),
+            closed_shadow: ClosedShadowCache::default(),
         }))
     }
 
@@ -107,6 +330,12 @@ impl PageReader {
     /// frames.
     pub(super) fn worlds(&self) -> &PageWorlds {
         &self.0.worlds
+    }
+
+    /// The closed author shadow-root discovery cache for this page and its
+    /// out-of-process frames.
+    pub(super) fn closed_shadow(&self) -> &ClosedShadowCache {
+        &self.0.closed_shadow
     }
 
     /// Whether the page's event reader has already stopped (target detached,
@@ -197,17 +426,26 @@ async fn read(
             let gone = TargetSession(detached.session_id);
             lock(&shared.listed).remove(&gone);
             shared.worlds.session_detached(&gone.0);
+            shared.closed_shadow.invalidate_session(&gone.0);
             handing.detached(&gone);
         } else if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
             if let Some(session) = session_of(shared, &event) {
                 shared
                     .worlds
                     .frame_navigated(&session.0, &navigated.frame.id);
+                shared.closed_shadow.invalidate_session(&session.0);
             }
         } else if let Some(detached) = event.read::<page::FrameDetachedEvent>()
             && let Some(session) = session_of(shared, &event)
         {
             shared.worlds.frame_detached(&session.0, &detached.frame_id);
+            shared.closed_shadow.invalidate_session(&session.0);
+        } else if event.is_any(&[
+            dom::DocumentUpdatedEvent::METHOD,
+            dom::ShadowRootPushedEvent::METHOD,
+        ]) && let Some(session) = session_of(shared, &event)
+        {
+            shared.closed_shadow.invalidate_session(&session.0);
         }
         handing.hand(&event);
         if let Some(watcher) = &origins
@@ -216,6 +454,7 @@ async fn read(
             watcher.read(&event);
         }
     }
+    shared.closed_shadow.invalidate_all();
     handing.end(events.ended().unwrap_or(SubscriptionEnd::Disconnected));
     asked.close();
     while let Some(answer) = asked.recv().await {

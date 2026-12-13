@@ -135,7 +135,7 @@ impl Primitives for Logged {
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
         let run_epoch = batch.run.run_epoch;
-        for record in &batch.records {
+        for record in batch.records.iter() {
             self.log.borrow_mut().push(Record::new(
                 format!("copy-{run_epoch}"),
                 Operation::Write {
@@ -149,7 +149,7 @@ impl Primitives for Logged {
             Handle::Sqlite(sink) => sink.write(batch),
             Handle::Model(class, held) => {
                 let mut held = held.borrow_mut();
-                for record in &batch.records {
+                for record in batch.records.iter() {
                     let row = Row {
                         run_epoch,
                         key: record.delivery_id.as_str().to_owned(),

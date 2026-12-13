@@ -1,0 +1,80 @@
+# Single compiled xcaddy bundle (#4638, #4639): coraza-caddy@v2.6.2 + OWASP CRS
+# v4.31.0, Cerberus@v0.5.0, caddy-defender@v0.10.2, and an internal loopback
+# GoAway header-injector (`127.0.0.1:8929`), forwarding fail-closed `[edge]`
+# headers (`X-Proving-Ground-Edge`) plus service-specific verdict headers to the
+# online Proving ground (`127.0.0.1:8920`).
+#
+# CrowdSec's global `crowdsec { ... }` app and `/crowdsec*` handler are injected
+# by `deploy.sh` (`render_caddyfile`) ONLY when `[crowdsec]` is enabled so
+# non-CrowdSec xcaddy deployments never fail startup on an empty bouncer key.
+{
+	auto_https off
+	admin off
+	order coraza_waf first
+	order cerberus before reverse_proxy
+	order defender before reverse_proxy
+	# __GOODFETCH_CROWDSEC_GLOBAL__
+}
+
+http://127.0.0.1:8926 {
+	handle /coraza* {
+		coraza_waf {
+			directives `
+				SecRuleEngine On
+				Include /opt/goodfetch-proving-ground/owasp-crs/crs-setup.conf
+				Include /opt/goodfetch-proving-ground/owasp-crs/rules/*.conf
+			`
+		}
+		reverse_proxy http://127.0.0.1:8920 {
+			header_up Host challenges.test
+			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
+			header_up X-Proving-Ground-Coraza passed
+		}
+	}
+
+	handle /cerberus* {
+		cerberus {
+			difficulty 4
+			header_name X-Cerberus-Status
+		}
+		reverse_proxy http://127.0.0.1:8920 {
+			header_up Host challenges.test
+			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
+			header_up X-Proving-Ground-Cerberus passed
+		}
+	}
+
+	handle /caddy_defender* {
+		defender block {
+			ranges aws gcloud azurepubliccloud openai deepseek githubcopilot
+		}
+		reverse_proxy http://127.0.0.1:8920 {
+			header_up Host challenges.test
+			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
+			header_up X-Proving-Ground-Caddy-Defender passed
+		}
+	}
+
+	# __GOODFETCH_CROWDSEC_HANDLE__
+
+	handle {
+		respond 404
+	}
+}
+
+# Internal loopback-only header-injector for GoAway v0.7.0 (`127.0.0.1:8925`),
+# whose `settings.Backend` cannot inject custom headers directly. Not exposed in
+# `cloudflared.yml`; reachable only after GoAway clears a client on `/goaway`.
+http://127.0.0.1:8929 {
+	handle /goaway* {
+		reverse_proxy http://127.0.0.1:8920 {
+			header_up Host challenges.test
+			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
+			header_up X-Proving-Ground-Goaway passed
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

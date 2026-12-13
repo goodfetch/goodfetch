@@ -6,7 +6,7 @@ The Kennel is the tool that ADR 0137 left to a decision of its own. It is a menu
 
 On 2026-10-29 the owner asked for « a lightweight, best practice, performant tool to monitor all what's going on … when requested, it opens a tray icon that when clicking allows to control runs, monitor them with relevant data … it shall be in Rust obviously ». On 2026-11-02 they added that it lives in neither the engine nor Collie nor Foxhound and is downloaded apart (« ni foxhound, ni collie. mais telechargeable a part »), and that others download it as well (« D'autres aussi »).
 
-The research behind the choices is kept in `rnd/research/2026-11-01-kennel-toolkits.md`, `rnd/research/2026-11-01-kennel-competitors.md` and `rnd/research/2026-11-01-kennel-macos.md`.
+The research behind the choices is kept in `rnd/research/architecture-and-engines/kennel/2026-11-01-kennel-toolkits.md`, `rnd/research/competition/2026-11-01-kennel-competitors.md` and `rnd/research/architecture-and-engines/kennel/2026-11-01-kennel-macos.md`.
 
 ## Decision
 
@@ -108,6 +108,8 @@ The targets are measured on the owner's Mac, not used as a gate, and kept in the
 | At most one redraw a second, none while hidden | about one a second; the redraw count is checked in tests |
 
 The 3 MB "tray binary" target of the grilling assumed a binary holding only the tray. The window is a second process of the same executable, so the target counts the whole executable.
+
+> Amendment (2026-12-13, Spec `#4669` / PR `#4952`): `kennel/crates/goodfetch-kennel` now also ships the `goodfetch-kennel-measure` measurement binary (`--mode standard|busy-crawl|rehearsal`), and `xtask/src/size/budget.rs` enforces a hard **4 MB** release ceiling (`KENNEL_ARCHIVE_CEILING`) on the compressed Kennel `.zip` release archive alongside the 6 MB raw executable ceiling.
 
 ### Tests
 

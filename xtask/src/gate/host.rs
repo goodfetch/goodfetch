@@ -356,7 +356,7 @@ pub(super) fn render_host_explain(
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 49] = [
+const LAUNCHER_VARIABLES: [&str; 50] = [
     "GOODFETCH_DOCS_SAMPLES_EXTRACTED",
     "GOODFETCH_EVIDENCE_CHUNK",
     "GOODFETCH_EVIDENCE_DIR",
@@ -392,6 +392,7 @@ const LAUNCHER_VARIABLES: [&str; 49] = [
     "GOODFETCH_QUICK_BASE",
     "GOODFETCH_QUIET_SHARE_LOCK",
     "GOODFETCH_QUIET_SHARE_LOCK_HELD",
+    "GOODFETCH_RELAY_PUSH",
     "GOODFETCH_RESULTS_DIR",
     "GOODFETCH_T3_CORES",
     "GOODFETCH_T3_MEMORY_HIGH_GB",
@@ -1109,6 +1110,66 @@ mod tests {
             ("NEXTEST_NO_PAGER", "1"),
         ]);
         assert_eq!(baseline, with_excluded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_cargo_incremental_zero_and_unset_sccache_incremental_match_tracked_default() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let build_env_script = repo_root.join("ci/gate-build-env.sh");
+        let gate_vars_script = repo_root.join("ci/gate-variables.sh");
+
+        let run_vars = |cmd_prefix: &str, extra: &[(&str, &str)]| -> String {
+            let mut cmd = Process::new("bash");
+            cmd.args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &format!("{cmd_prefix} bash '{}'", gate_vars_script.display()),
+            ])
+            .current_dir(repo_root)
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("SCCACHE_ALLOW_INCREMENTAL");
+            for &(k, v) in extra {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("run ci/gate-variables.sh");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let from_build_env = run_vars(&format!("source '{}';", build_env_script.display()), &[]);
+        let forced_zero = run_vars(
+            &format!(
+                "export CARGO_INCREMENTAL=0; unset SCCACHE_ALLOW_INCREMENTAL; source '{}';",
+                build_env_script.display()
+            ),
+            &[
+                ("CARGO_INCREMENTAL", "1"),
+                ("SCCACHE_ALLOW_INCREMENTAL", "1"),
+            ],
+        );
+        let leaky_one = run_vars(
+            &format!("source '{}';", build_env_script.display()),
+            &[("CARGO_INCREMENTAL", "1")],
+        );
+
+        assert_eq!(
+            step_variables(&from_build_env, Path::new("/worktree")),
+            step_variables(&forced_zero, Path::new("/worktree")),
+            "forcing CARGO_INCREMENTAL=0 and unsetting SCCACHE_ALLOW_INCREMENTAL must keep host fingerprint identical to tracked default"
+        );
+        assert_ne!(
+            step_variables(&from_build_env, Path::new("/worktree")),
+            step_variables(&leaky_one, Path::new("/worktree")),
+            "CARGO_INCREMENTAL=1 must still differ from tracked default CARGO_INCREMENTAL=0"
+        );
     }
 
     #[cfg(unix)]

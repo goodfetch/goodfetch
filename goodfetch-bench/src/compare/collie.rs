@@ -14,10 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::ablation::{AblationProduct, AblationReport};
 pub use crate::collie_actions::{
-    ActionabilityPageResult, ActionabilityTaskPlan, COLLIE_ACTION_TIMEOUT_MS, CollieActionSummary,
-    CollieGuardMode, CollieSameWorkVerdict, CollieStep, ProvenanceGuardAudit,
-    audit_provenance_unguarded, collie_actionability_tasks, collie_smoke_actionability_tasks,
-    total_planned_actions, verify_collie_same_work,
+    ActionOutcomeTotals, ActionTaskExpectation, ActionTaskOutcome, ActionTaskOutcomeKind,
+    ActionTrialVerdict, ActionabilityPageResult, ActionabilityTaskPlan, COLLIE_ACTION_TIMEOUT_MS,
+    CollieActionSummary, CollieGuardMode, CollieSameWorkVerdict, CollieStep,
+    ForcedDispatchGuarantee, ForcedDispatchViolation, PlannedActionTask, ProvenanceGuardAudit,
+    ToolActionReply, audit_provenance_unguarded, canonical_actionability_expectation,
+    collie_actionability_tasks, collie_smoke_actionability_tasks, total_planned_actions,
+    verify_collie_same_work,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::schema::MicroError;
@@ -135,8 +138,16 @@ pub enum CollieRowPlacement {
     },
 }
 
+fn default_forced_dispatch_contract_ok() -> bool {
+    true
+}
+
 /// Per-row aggregated summary in a [`CollieScenarioReport`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serializable comparison row summary exposes independent boolean flags (force_every_action, same_work_ok, forced_dispatch_contract_ok, can_win)"
+)]
 pub struct CollieRowSummary {
     /// Arm identifier (`collie`, `collie-guard-off`, `playwright`, `playwright-guard-off`, etc.).
     pub arm: String,
@@ -171,6 +182,23 @@ pub struct CollieRowSummary {
     pub provenance_unguarded_actions: Option<u64>,
     /// Whether every active trial of this arm passed the same-work (including Provenance) check.
     pub same_work_ok: bool,
+    /// Aggregated independent action witness totals separating expected successes,
+    /// persistent-duplicate refusals, other refusals, tool failures, site-contradicted
+    /// successes, and invalid observations (`#4779`).
+    #[serde(default)]
+    pub action_totals: ActionOutcomeTotals,
+    /// Whether every active trial of this arm upheld all applicable forced-dispatch guarantees (`#4779`).
+    #[serde(default = "default_forced_dispatch_contract_ok")]
+    pub forced_dispatch_contract_ok: bool,
+    /// Whether this arm is eligible to win comparison rows (`false` whenever any forced
+    /// dispatch lacked an intended effect, any task failed/was contradicted, or any
+    /// observation was invalid; `#4779`).
+    #[serde(default)]
+    pub can_win: bool,
+    /// Representative per-task outcomes from the independent action witness preserving
+    /// the responsible arm (`#4779`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_outcomes: Vec<ActionTaskOutcome>,
     /// Which Collie row this tool is placed against (`GuardOn` vs `GuardOff`).
     pub placement: CollieRowPlacement,
 }
@@ -544,10 +572,144 @@ fn verified_pages_in_all_trials(recs: &[&Layer3TrialRecord]) -> BTreeSet<String>
     all_pages.difference(&missed_any).cloned().collect()
 }
 
+fn resolve_trial_action_witness(arm: &str, rec: &Layer3TrialRecord) -> Option<ActionTrialVerdict> {
+    if let Some(witness) = &rec.action_witness {
+        return Some(witness.clone());
+    }
+    let summary = rec
+        .collie_actions
+        .as_ref()
+        .filter(|s| !s.actionability_results.is_empty())?;
+    let canonical = collie_actionability_tasks();
+    let expected_count = usize::try_from(summary.actionability_pages_ran)
+        .ok()
+        .filter(|&n| n > 0 && n <= canonical.len())
+        .unwrap_or(canonical.len());
+    let planned_tasks = canonical
+        .into_iter()
+        .take(expected_count)
+        .map(|p| PlannedActionTask::from_task_plan(&p))
+        .collect();
+    Some(crate::witness::action::evaluate_action_trial(
+        &crate::witness::action::ActionTrialInput {
+            arm: arm.to_owned(),
+            expected_mode: summary.guard_mode,
+            planned_tasks,
+            adapter_ok: rec.failed_reason.is_none() && !rec.timed_out,
+            summary: Some(summary.clone()),
+            enforce_collie_provenance: matches!(arm, COLLIE_GUARD_ON_ARM | COLLIE_GUARD_OFF_ARM),
+        },
+    ))
+}
+
+const fn task_outcome_severity(outcome: &ActionTaskOutcome) -> u8 {
+    let kind_rank = match outcome.kind {
+        ActionTaskOutcomeKind::ExpectedSuccessVerified
+        | ActionTaskOutcomeKind::CorrectlyRefusedPersistentDuplicate
+        | ActionTaskOutcomeKind::CorrectlyRefusedOther => 0,
+        ActionTaskOutcomeKind::ToolFailed => 2,
+        ActionTaskOutcomeKind::InvalidObservation => 3,
+        ActionTaskOutcomeKind::ReportedSuccessContradictedBySite => 4,
+    };
+    if kind_rank == 0 && (outcome.forced_dispatch_no_intended_effect || !outcome.can_win_task) {
+        1
+    } else {
+        kind_rank
+    }
+}
+
+fn merge_task_outcomes(
+    by_task: &mut BTreeMap<String, ActionTaskOutcome>,
+    order: &mut Vec<String>,
+    incoming: Vec<ActionTaskOutcome>,
+) {
+    for outcome in incoming {
+        if let Some(existing) = by_task.get_mut(&outcome.task) {
+            if task_outcome_severity(&outcome) > task_outcome_severity(existing) {
+                *existing = outcome;
+            }
+        } else {
+            order.push(outcome.task.clone());
+            by_task.insert(outcome.task.clone(), outcome);
+        }
+    }
+}
+
+fn add_action_totals(dst: &mut ActionOutcomeTotals, src: &ActionOutcomeTotals) {
+    dst.planned_tasks = dst.planned_tasks.saturating_add(src.planned_tasks);
+    dst.expected_success_verified = dst
+        .expected_success_verified
+        .saturating_add(src.expected_success_verified);
+    dst.correctly_refused_persistent_duplicate = dst
+        .correctly_refused_persistent_duplicate
+        .saturating_add(src.correctly_refused_persistent_duplicate);
+    dst.correctly_refused_other = dst
+        .correctly_refused_other
+        .saturating_add(src.correctly_refused_other);
+    dst.tool_failed = dst.tool_failed.saturating_add(src.tool_failed);
+    dst.reported_success_contradicted_by_site = dst
+        .reported_success_contradicted_by_site
+        .saturating_add(src.reported_success_contradicted_by_site);
+    dst.invalid_observation = dst
+        .invalid_observation
+        .saturating_add(src.invalid_observation);
+    dst.forced_dispatch_without_intended_effect = dst
+        .forced_dispatch_without_intended_effect
+        .saturating_add(src.forced_dispatch_without_intended_effect);
+}
+
+#[derive(Default)]
+struct CollieArmActionAcc {
+    wall_per_action: Vec<f64>,
+    cpu_per_action: Vec<f64>,
+    cdp_per_action: Vec<f64>,
+    actions_attempted: u64,
+    actions_succeeded: u64,
+    provenance_sum: Option<u64>,
+    all_tasks: BTreeSet<String>,
+    missed_tasks: BTreeSet<String>,
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "action counts in Collie scenario trials fit cleanly in f64"
 )]
+fn accumulate_collie_summary(
+    acc: &mut CollieArmActionAcc,
+    rec: &Layer3TrialRecord,
+    summary: &CollieActionSummary,
+) {
+    acc.actions_attempted = acc
+        .actions_attempted
+        .saturating_add(summary.actions_attempted);
+    acc.actions_succeeded = acc
+        .actions_succeeded
+        .saturating_add(summary.actions_succeeded);
+    if summary.actions_attempted > 0 {
+        let denom = summary.actions_attempted as f64;
+        acc.wall_per_action.push(rec.wall_ms / denom);
+        if let Some(cpu) = rec.usage.cpu.copied_value() {
+            acc.cpu_per_action
+                .push((cpu.total_seconds() * 1_000.0) / denom);
+        }
+        if let Some(cdp) = summary.cdp_commands {
+            acc.cdp_per_action.push(cdp as f64 / denom);
+        }
+    }
+    if let Some(unguarded) = summary.provenance_unguarded_actions {
+        acc.provenance_sum = Some(acc.provenance_sum.unwrap_or(0).saturating_add(unguarded));
+    }
+    for page in &summary.actionability_results {
+        if !page.task.starts_with("actionability/") {
+            continue;
+        }
+        acc.all_tasks.insert(page.task.clone());
+        if !page.verified {
+            acc.missed_tasks.insert(page.task.clone());
+        }
+    }
+}
+
 fn summarize_arm(
     arm: &str,
     recs: &[&Layer3TrialRecord],
@@ -557,17 +719,14 @@ fn summarize_arm(
     let guard_mode = first_summary.map_or_else(|| infer_guard_mode_from_arm(arm), |s| s.guard_mode);
     let force_every_action = first_summary.map_or_else(|| guard_mode.force(), |s| s.force);
 
-    let mut wall_per_action = Vec::new();
-    let mut cpu_per_action = Vec::new();
-    let mut cdp_per_action = Vec::new();
-    let mut actions_attempted = 0_u64;
-    let mut actions_succeeded = 0_u64;
+    let mut acc = CollieArmActionAcc::default();
     let mut peak_memory_bytes = 0_u64;
     let mut same_work_ok = !recs.is_empty();
-    let mut provenance_sum: Option<u64> = None;
-
-    let mut all_tasks: BTreeSet<String> = BTreeSet::new();
-    let mut missed_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut action_totals = ActionOutcomeTotals::default();
+    let mut forced_dispatch_contract_ok = !recs.is_empty();
+    let mut can_win = !recs.is_empty();
+    let mut task_outcomes_by_task: BTreeMap<String, ActionTaskOutcome> = BTreeMap::new();
+    let mut task_outcome_order: Vec<String> = Vec::new();
 
     for rec in recs {
         if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
@@ -576,56 +735,67 @@ fn summarize_arm(
         if !rec.same_work_ok {
             same_work_ok = false;
         }
+        if let Some(witness) = resolve_trial_action_witness(arm, rec) {
+            add_action_totals(&mut action_totals, &witness.totals);
+            if !witness.forced_dispatch_contract_ok {
+                forced_dispatch_contract_ok = false;
+            }
+            if !witness.can_win {
+                can_win = false;
+            }
+            merge_task_outcomes(
+                &mut task_outcomes_by_task,
+                &mut task_outcome_order,
+                witness.task_outcomes,
+            );
+        }
         if let Some(summary) = &rec.collie_actions {
-            actions_attempted = actions_attempted.saturating_add(summary.actions_attempted);
-            actions_succeeded = actions_succeeded.saturating_add(summary.actions_succeeded);
-            if summary.actions_attempted > 0 {
-                let denom = summary.actions_attempted as f64;
-                wall_per_action.push(rec.wall_ms / denom);
-                if let Some(cpu) = rec.usage.cpu.copied_value() {
-                    cpu_per_action.push((cpu.total_seconds() * 1_000.0) / denom);
-                }
-                if let Some(cdp) = summary.cdp_commands {
-                    cdp_per_action.push(cdp as f64 / denom);
-                }
-            }
-            if let Some(unguarded) = summary.provenance_unguarded_actions {
-                provenance_sum = Some(provenance_sum.unwrap_or(0).saturating_add(unguarded));
-            }
-            for page in &summary.actionability_results {
-                if !page.task.starts_with("actionability/") {
-                    continue;
-                }
-                all_tasks.insert(page.task.clone());
-                if !page.verified {
-                    missed_tasks.insert(page.task.clone());
-                }
-            }
+            accumulate_collie_summary(&mut acc, rec, summary);
         }
     }
 
-    let verified_set: BTreeSet<String> = all_tasks.difference(&missed_tasks).cloned().collect();
-    let actionability_pages_ran = all_tasks.len() as u64;
-    let actionability_pages_right = verified_set.len() as u64;
-    let missed_pages = sort_actionability_tasks(missed_tasks.into_iter().collect());
+    let task_outcomes: Vec<ActionTaskOutcome> = task_outcome_order
+        .into_iter()
+        .filter_map(|task| task_outcomes_by_task.remove(&task))
+        .collect();
 
-    let placement = classify_placement(arm, &all_tasks, &verified_set, playwright_verified);
+    let verified_set: BTreeSet<String> = acc
+        .all_tasks
+        .difference(&acc.missed_tasks)
+        .cloned()
+        .collect();
+    let actionability_pages_ran = acc.all_tasks.len() as u64;
+    let actionability_pages_right = verified_set.len() as u64;
+    let missed_pages = sort_actionability_tasks(acc.missed_tasks.into_iter().collect());
+
+    let placement = classify_placement(
+        arm,
+        &acc.all_tasks,
+        &verified_set,
+        playwright_verified,
+        action_totals,
+        forced_dispatch_contract_ok,
+    );
 
     CollieRowSummary {
         arm: arm.to_owned(),
         guard_mode,
         force_every_action,
-        actions_attempted,
-        actions_succeeded,
-        wall_ms_per_action: median(&mut wall_per_action),
-        cpu_ms_per_action: median(&mut cpu_per_action),
-        cdp_commands_per_action: median(&mut cdp_per_action),
+        actions_attempted: acc.actions_attempted,
+        actions_succeeded: acc.actions_succeeded,
+        wall_ms_per_action: median(&mut acc.wall_per_action),
+        cpu_ms_per_action: median(&mut acc.cpu_per_action),
+        cdp_commands_per_action: median(&mut acc.cdp_per_action),
         peak_memory_bytes,
         actionability_pages_right,
         actionability_pages_ran,
         missed_pages,
-        provenance_unguarded_actions: provenance_sum,
+        provenance_unguarded_actions: acc.provenance_sum,
         same_work_ok,
+        action_totals,
+        forced_dispatch_contract_ok,
+        can_win: can_win && same_work_ok,
+        task_outcomes,
         placement,
     }
 }
@@ -643,6 +813,8 @@ fn classify_placement(
     ran_pages: &BTreeSet<String>,
     verified_pages: &BTreeSet<String>,
     playwright_verified: Option<&BTreeSet<String>>,
+    action_totals: ActionOutcomeTotals,
+    forced_dispatch_contract_ok: bool,
 ) -> CollieRowPlacement {
     if arm == COLLIE_GUARD_ON_ARM {
         return CollieRowPlacement::GuardOn;
@@ -653,6 +825,19 @@ fn classify_placement(
         });
         return CollieRowPlacement::GuardOff {
             missed_pages: missed,
+        };
+    }
+    if !forced_dispatch_contract_ok {
+        return CollieRowPlacement::NotPlaced {
+            reason: "forced-dispatch contract violated".to_owned(),
+        };
+    }
+    if action_totals.invalid_observation > 0 {
+        return CollieRowPlacement::NotPlaced {
+            reason: format!(
+                "{} invalid site oracle observation(s)",
+                action_totals.invalid_observation
+            ),
         };
     }
     if ran_pages.is_empty() {
@@ -672,7 +857,7 @@ fn classify_placement(
     }
     let missed: Vec<String> =
         sort_actionability_tasks(pw.difference(verified_pages).cloned().collect());
-    if missed.is_empty() {
+    if missed.is_empty() && action_totals.forced_dispatch_without_intended_effect == 0 {
         CollieRowPlacement::GuardOn
     } else {
         CollieRowPlacement::GuardOff {
@@ -964,6 +1149,8 @@ fn write_cell_markdown(out: &mut String, cell: &CollieCellReport) {
         );
     }
 
+    write_action_witness_markdown(out, &cell.rows);
+
     out.push_str("\n#### Guard Price (Collie Guard-on minus Guard-off per action)\n\n");
     if let Some(gap) = &cell.guard_gap {
         let pct = gap
@@ -1002,6 +1189,34 @@ fn write_cell_markdown(out: &mut String, cell: &CollieCellReport) {
     out.push('\n');
 }
 
+fn write_action_witness_markdown(out: &mut String, rows: &[CollieRowSummary]) {
+    out.push_str("\n#### Action Witness Breakdown (`#4779`)\n\n");
+    out.push_str("| Arm | Planned | Expected success | Refused duplicate | Refused other | Tool failed | Site-contradicted | Invalid obs | Forced no-effect | Forced contract | Eligible to win |\n");
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
+    for row in rows {
+        let t = &row.action_totals;
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            row.arm,
+            t.planned_tasks,
+            t.expected_success_verified,
+            t.correctly_refused_persistent_duplicate,
+            t.correctly_refused_other,
+            t.tool_failed,
+            t.reported_success_contradicted_by_site,
+            t.invalid_observation,
+            t.forced_dispatch_without_intended_effect,
+            if row.forced_dispatch_contract_ok {
+                "pass"
+            } else {
+                "fail"
+            },
+            if row.can_win { "yes" } else { "no" },
+        );
+    }
+}
+
 fn write_target_line(out: &mut String, target: &CollieTargetReading) {
     let tool = target
         .target_tool
@@ -1015,4 +1230,214 @@ fn write_target_line(out: &mut String, target: &CollieTargetReading) {
         "- `{}` target read against `{}` (gap: `{gap}`, blocks: `{}`): {}",
         target.collie_row, tool, target.blocks, target.target_rule
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::competitor::LifecycleKind;
+    use crate::trial_schema::{InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
+    use crate::types::{NetworkLatencyProfile, ProcessTreeUsage};
+
+    fn make_collie_trial(
+        block: u32,
+        results: Vec<ActionabilityPageResult>,
+        witness: Option<ActionTrialVerdict>,
+        failed_reason: Option<String>,
+    ) -> Layer3TrialRecord {
+        let pages = results.len() as u64;
+        let right = results.iter().filter(|r| r.verified).count() as u64;
+        Layer3TrialRecord {
+            schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "test".to_owned(),
+                product_version: "0.0.0".to_owned(),
+                commit: "abc".to_owned(),
+                run_id: "run-1".to_owned(),
+                host_id: "host-1".to_owned(),
+                workload_digest: "wl".to_owned(),
+                workload_size: Some(pages),
+                allocator: None,
+                settings_profile: None,
+                compile_axis: CompileAxis::Base,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 1,
+                block,
+                task: "primary".to_owned(),
+                arm: COLLIE_GUARD_ON_ARM.to_owned(),
+                attempt_id: format!("att-{block}"),
+            },
+            family: COLLIE_SCENARIO_NAME.to_owned(),
+            product: "collie".to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            network_profile: NetworkLatencyProfile::None,
+            window_ms: 100.0,
+            wall_ms: 100.0,
+            verified_results: right,
+            false_success_count: 0,
+            same_work_ok: failed_reason.is_none(),
+            oracle_ok: failed_reason.is_none(),
+            timed_out: false,
+            failed_reason,
+            usage: ProcessTreeUsage::default(),
+            client_usage: None,
+            external_service_charge_usd: None,
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            redo_reason: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+            collie_actions: Some(CollieActionSummary {
+                guard_mode: CollieGuardMode::GuardOn,
+                force: false,
+                actions_attempted: pages,
+                actions_succeeded: right,
+                actionability_pages_ran: pages,
+                actionability_pages_right: right,
+                actionability_results: results,
+                provenance_unguarded_actions: Some(0),
+                provenance_forced_missing_unguarded: 0,
+                cdp_commands: Some(10),
+            }),
+            delivery_timing: None,
+            witness_eligibility: crate::types::WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: witness,
+            provenance: None,
+        }
+    }
+
+    fn page_res(
+        task: &str,
+        tool_succeeded: bool,
+        oracle_outcome: &str,
+        verified: bool,
+    ) -> ActionabilityPageResult {
+        ActionabilityPageResult {
+            task: task.to_owned(),
+            tool_succeeded,
+            oracle_outcome: oracle_outcome.to_owned(),
+            verified,
+            actions_attempted: 1,
+            actions_succeeded: u64::from(tool_succeeded),
+            tool_error_code: (!tool_succeeded).then(|| "deadline_exceeded".to_owned()),
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: u64::from(!verified),
+            oracle_extra_effects: 0,
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
+        }
+    }
+
+    #[test]
+    fn summarize_arm_preserves_earlier_block_task_failures_across_multi_block_trials() {
+        let planned = vec![
+            PlannedActionTask::from_task_plan(&collie_actionability_tasks()[0]),
+            PlannedActionTask::from_task_plan(&collie_actionability_tasks()[1]),
+        ];
+        // Block 0: actionability/2 fails with site-contradicted false success.
+        let r0_results = vec![
+            page_res("actionability/1", true, "verified", true),
+            page_res("actionability/2", true, "false_success", false),
+        ];
+        let w0 = crate::witness::action::evaluate_action_trial(
+            &crate::witness::action::ActionTrialInput {
+                arm: COLLIE_GUARD_ON_ARM.to_owned(),
+                expected_mode: CollieGuardMode::GuardOn,
+                planned_tasks: planned.clone(),
+                adapter_ok: true,
+                summary: Some(CollieActionSummary {
+                    guard_mode: CollieGuardMode::GuardOn,
+                    force: false,
+                    actions_attempted: 2,
+                    actions_succeeded: 2,
+                    actionability_pages_ran: 2,
+                    actionability_pages_right: 1,
+                    actionability_results: r0_results.clone(),
+                    provenance_unguarded_actions: Some(0),
+                    provenance_forced_missing_unguarded: 0,
+                    cdp_commands: Some(10),
+                }),
+                enforce_collie_provenance: true,
+            },
+        );
+        // Block 1: both tasks pass cleanly.
+        let r1_results = vec![
+            page_res("actionability/1", true, "verified", true),
+            page_res("actionability/2", true, "verified", true),
+        ];
+        let w1 = crate::witness::action::evaluate_action_trial(
+            &crate::witness::action::ActionTrialInput {
+                arm: COLLIE_GUARD_ON_ARM.to_owned(),
+                expected_mode: CollieGuardMode::GuardOn,
+                planned_tasks: planned,
+                adapter_ok: true,
+                summary: Some(CollieActionSummary {
+                    guard_mode: CollieGuardMode::GuardOn,
+                    force: false,
+                    actions_attempted: 2,
+                    actions_succeeded: 2,
+                    actionability_pages_ran: 2,
+                    actionability_pages_right: 2,
+                    actionability_results: r1_results.clone(),
+                    provenance_unguarded_actions: Some(0),
+                    provenance_forced_missing_unguarded: 0,
+                    cdp_commands: Some(10),
+                }),
+                enforce_collie_provenance: true,
+            },
+        );
+
+        let rec0 = make_collie_trial(0, r0_results, Some(w0), None);
+        let rec1 = make_collie_trial(1, r1_results, Some(w1), None);
+        let report = build_collie_scenario_report(&[rec0, rec1], None).expect("report");
+        let row = &report.cells[0].rows[0];
+        assert_eq!(row.action_totals.reported_success_contradicted_by_site, 1);
+        let t2 = row
+            .task_outcomes
+            .iter()
+            .find(|o| o.task == "actionability/2")
+            .expect("actionability/2 outcome present");
+        assert_eq!(
+            t2.kind,
+            ActionTaskOutcomeKind::ReportedSuccessContradictedBySite,
+            "later passing trial must not overwrite earlier block task failure"
+        );
+    }
+
+    #[test]
+    fn fallback_action_witness_uses_canonical_plan_and_real_adapter_ok() {
+        // Adapter omits actionability/2 and reports bogus task name while failed_reason is set.
+        let bogus_results = vec![
+            page_res("actionability/1", true, "verified", true),
+            page_res("actionability/999", true, "verified", true),
+        ];
+        let rec = make_collie_trial(
+            0,
+            bogus_results,
+            None,
+            Some("adapter crashed mid-run".to_owned()),
+        );
+        let witness =
+            resolve_trial_action_witness(COLLIE_GUARD_ON_ARM, &rec).expect("fallback witness");
+        assert!(!witness.ok, "failed_reason must propagate adapter_ok=false");
+        assert!(
+            witness
+                .task_outcomes
+                .iter()
+                .any(|o| o.task == "actionability/2"
+                    && o.kind == ActionTaskOutcomeKind::InvalidObservation),
+            "canonical plan must detect missing actionability/2 instead of trusting adapter results: {:?}",
+            witness.task_outcomes
+        );
+    }
 }

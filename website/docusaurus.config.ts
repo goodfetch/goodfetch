@@ -13,7 +13,7 @@ import { createLanguageCheck } from "./src/language-check.ts";
 import llmsPlugin from "./src/llms-plugin.ts";
 import { searchOptions } from "./src/search.ts";
 import { directivesUsed } from "./src/strict-markdown.ts";
-import { createTwoslashCheck } from "./src/twoslash-check.ts";
+import { createTwoslashCheckController } from "./src/twoslash-check.ts";
 import { readVersions, versionsConfig } from "./src/versions.ts";
 
 // The rendered tree, by its real path: webpack hands the Markdown loader each
@@ -32,13 +32,19 @@ const languageCheck = createLanguageCheck({
   repoRoot,
   outputPath: fileURLToPath(new URL("../target/docs-site/language-check.json", import.meta.url)),
 });
-const twoslashCheck = createTwoslashCheck({ docsDir, repoRoot });
+const twoslashCheck = createTwoslashCheckController({
+  docsDir,
+  repoRoot,
+  cachePath: fileURLToPath(new URL("../target/docs-site/twoslash-cache.json", import.meta.url)),
+  timingsPath: fileURLToPath(new URL("../target/docs-site/twoslash-timings.json", import.meta.url)),
+});
 
 function languageCheckWritePlugin() {
   return {
     name: "goodfetch-language-check",
     postBuild(): void {
       languageCheck.write();
+      twoslashCheck.write();
     },
   };
 }
@@ -67,7 +73,7 @@ const config: Config = {
         sidebarPath: `${source}/sidebars.json`,
         routeBasePath: "/",
         ...versionsConfig(readVersions(fileURLToPath(new URL("versions.json", import.meta.url)))),
-        beforeDefaultRemarkPlugins: [languageCheck.remarkPlugin, twoslashCheck],
+        beforeDefaultRemarkPlugins: [languageCheck.remarkPlugin, twoslashCheck.remarkPlugin],
         remarkPlugins: [directivesUsed],
       } satisfies DocsOptions,
     ],

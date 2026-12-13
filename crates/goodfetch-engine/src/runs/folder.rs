@@ -41,6 +41,7 @@ pub(super) struct RunRow {
     /// What binds it, as JSON.
     pub(super) binding: Option<String>,
     pub(super) clean_up_digest: Option<String>,
+    pub(super) clean_up_published_at: Option<SystemTime>,
     /// The settings fixed for its life, as [`FixedSettings::kept`] writes
     /// them.
     pub(super) fixed_settings: String,
@@ -54,9 +55,9 @@ impl RunRow {
         connection
             .prepare_cached(
                 "INSERT INTO run (run_id, kind, needs, caller, epoch, inputs, lifecycle, started_at, \
-                 policy_version, weakened, binding, clean_up_digest, fixed_settings, \
-                 setting_digests) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 policy_version, weakened, binding, clean_up_digest, clean_up_published_at, \
+                 fixed_settings, setting_digests) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?
             .execute((
                 self.run_id.as_str(),
@@ -72,6 +73,7 @@ impl RunRow {
                     .expect("invariant: setting limits encode"),
                 self.binding.as_deref(),
                 self.clean_up_digest.as_deref(),
+                self.clean_up_published_at.map(StoredTime),
                 &self.fixed_settings,
                 &self.setting_digests,
             ))?;

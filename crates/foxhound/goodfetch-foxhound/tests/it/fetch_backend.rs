@@ -52,7 +52,7 @@ struct FetchPluginSpec<'a> {
     endpoint: Option<&'a str>,
     grants: &'a [&'a str],
     approved_target_connections: bool,
-    approved_unblocker: bool,
+    approved_remote_fetch_vendor: bool,
     spend: Option<&'a Value>,
 }
 
@@ -62,7 +62,7 @@ impl Default for FetchPluginSpec<'_> {
             endpoint: None,
             grants: &[],
             approved_target_connections: false,
-            approved_unblocker: true,
+            approved_remote_fetch_vendor: true,
             spend: None,
         }
     }
@@ -79,8 +79,8 @@ fn install_fetch_plugin_with(home: &Path, name: &str, answer: &Value, spec: &Fet
     if spec.approved_target_connections {
         approved_lines.push_str("target_connections = true\n");
     }
-    if spec.approved_unblocker {
-        approved_lines.push_str("unblocker = true\n");
+    if spec.approved_remote_fetch_vendor {
+        approved_lines.push_str("remote_fetch_vendor = true\n");
     }
     let approved_section = if approved_lines.is_empty() {
         String::new()
@@ -646,7 +646,7 @@ fn install_target_connect_suite(
         endpoint,
         grants: &["target_connections"],
         approved_target_connections: approved,
-        approved_unblocker: false,
+        approved_remote_fetch_vendor: false,
         spend: None,
     };
     install_fetch_plugin_with(home, "unapproved-tls", ok_html, &spec(None, false));
@@ -875,7 +875,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
     let spend = json!({ "pages": { "max_per_call": 2, "price": "0.01 USD" } });
     install_fetch_plugin_with(
         env.home(),
-        "unblocker",
+        "remote-vendor",
         &json!({
             "call_back": {
                 "method": "usage.report",
@@ -885,7 +885,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
         }),
         &FetchPluginSpec {
             spend: Some(&spend),
-            approved_unblocker: true,
+            approved_remote_fetch_vendor: true,
             ..FetchPluginSpec::default()
         },
     );
@@ -903,7 +903,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
     let run_settings = settings(
         &proving_ground,
         &json!({
-            "fetch": { "tier": "http", "backend": "unblocker" },
+            "fetch": { "tier": "http", "backend": "remote-vendor" },
             "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
             "crawl": { "handler": { "concurrency": 1 }, "retry": { "max": 0 } },
             "site_preferences": { "respect_robots_txt": false },
@@ -939,7 +939,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
     assert_eq!(
         report["result"]["usage"]["plugin_units"],
         json!([{
-            "plugin": "unblocker",
+            "plugin": "remote-vendor",
             "unit": "pages",
             "quantity": 2,
             "price": { "currency": "USD", "amount": 20_000 },
@@ -1406,12 +1406,12 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
     );
 }
 
-/// A third-party Fetch backend whose manifest needs `Permission::Unblocker`
+/// A third-party Fetch backend whose manifest needs `Permission::RemoteFetchVendor`
 /// (declaring `spend` or omitting `Grant::TargetConnections`) is refused with
 /// `plugin_permission_denied` when Operator policy does not approve
-/// `approved.unblocker = true` (ADR 0033, issue 1108).
+/// `approved.remote_fetch_vendor = true` (ADR 0033, issue 1108).
 #[test]
-fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied() {
+fn unapproved_remote_fetch_vendor_backend_is_refused_with_plugin_permission_denied() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let port = proving_ground.address().port();
@@ -1427,11 +1427,11 @@ fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied()
 
     install_fetch_plugin_with(
         env.home(),
-        "unapproved-unblocker",
+        "unapproved-vendor-spend",
         &ok_html,
         &FetchPluginSpec {
             spend: Some(&spend),
-            approved_unblocker: false,
+            approved_remote_fetch_vendor: false,
             ..FetchPluginSpec::default()
         },
     );
@@ -1440,15 +1440,15 @@ fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied()
         "unapproved-vendor",
         &ok_html,
         &FetchPluginSpec {
-            approved_unblocker: false,
+            approved_remote_fetch_vendor: false,
             ..FetchPluginSpec::default()
         },
     );
 
     let mut engine = attached(&env);
     for (run_id, plugin_name) in [
-        ("deny-unblocker-spend", "unapproved-unblocker"),
-        ("deny-unblocker-no-target", "unapproved-vendor"),
+        ("deny-remote-vendor-spend", "unapproved-vendor-spend"),
+        ("deny-remote-vendor-no-target", "unapproved-vendor"),
     ] {
         let finished = crawl_declaring(
             &mut engine,
@@ -1463,7 +1463,9 @@ fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied()
                     "site_preferences": { "respect_robots_txt": false },
                 }),
             ),
-            &mut |_, _| panic!("unapproved unblocker must be refused before handler runs"),
+            &mut |_, _| {
+                panic!("unapproved remote fetch vendor must be refused before handler runs")
+            },
         );
         assert_eq!(finished["result"]["lifecycle"], json!("finished"));
         let ran = full_outcomes(&mut engine, run_id);
@@ -1476,7 +1478,7 @@ fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied()
         );
         assert_eq!(
             ran[0]["error"]["details"]["permission"]["permission"],
-            json!("unblocker"),
+            json!("remote_fetch_vendor"),
             "{ran:?}"
         );
         assert_eq!(plugin_calls(&env, run_id), Vec::<Value>::new());

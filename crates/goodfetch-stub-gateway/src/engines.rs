@@ -295,7 +295,7 @@ impl Engine {
 
 /// A call of the gateway's own that waits for its answer.
 struct Waiting {
-    id: String,
+    id_key: String,
     answer: oneshot::Sender<Value>,
 }
 
@@ -343,10 +343,25 @@ impl Line {
             *calls += 1;
             format!("{CALL_ID}{}", *calls)
         };
+        self.call_with_id(Value::String(id), method, params).await
+    }
+
+    /// Sends a JSON-RPC request under the caller's exact `id` and awaits its
+    /// matching response so verbatim `$/cancel` for `id` reaches the engine.
+    ///
+    /// # Errors
+    ///
+    /// When the engine's side has ended, or ends before it answers.
+    pub(crate) async fn call_with_id(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+    ) -> io::Result<Value> {
         let (answer, answered) = oneshot::channel();
         self.waits
             .send(Waiting {
-                id: id.clone(),
+                id_key: id.to_string(),
                 answer,
             })
             .await
@@ -423,8 +438,8 @@ async fn read<R: AsyncBufRead + Unpin>(
             // registration is taken before its answer can be read.
             biased;
             registered = waiting.recv() => match registered {
-                Some(Waiting { id, answer }) => {
-                    calls.insert(id, answer);
+                Some(Waiting { id_key, answer }) => {
+                    calls.insert(id_key, answer);
                 }
                 None => return,
             },
@@ -433,8 +448,9 @@ async fn read<R: AsyncBufRead + Unpin>(
                 let message = serde_json::from_str::<Value>(&line).ok();
                 let call = message
                     .as_ref()
-                    .and_then(|message| message["id"].as_str())
-                    .and_then(|id| calls.remove(id));
+                    .filter(|message| message.get("method").is_none())
+                    .and_then(|message| message.get("id"))
+                    .and_then(|id| calls.remove(&id.to_string()));
                 match (call, message) {
                     (Some(call), Some(message)) => {
                         let _ = call.send(message);

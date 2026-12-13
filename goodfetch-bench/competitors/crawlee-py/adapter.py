@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -30,8 +31,6 @@ from lxml import etree
 from lxml import html as lxml_html
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from crawlee.crawlers import HttpCrawlingContext, PlaywrightCrawlingContext
 
 
@@ -200,6 +199,69 @@ def _extract_links_lxml(body: bytes) -> list[str]:
     return [str(href) for href in doc.xpath("//a[@href]/@href")]
 
 
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+_ARTICLE_ITEM_XPATH = (
+    "//article[contains(concat(' ', normalize-space(@class), ' '), ' item ')]"
+)
+_PAGES_LIST_XPATH = (
+    "//ul[contains(concat(' ', normalize-space(@class), ' '), ' pages ')]"
+)
+
+_NAME_HEADING_XPATH = (
+    f"{_ARTICLE_ITEM_XPATH}"
+    "/h1[contains(concat(' ', normalize-space(@class), ' '), ' name ')]"
+)
+
+_HANDLED_FIELD_XPATHS: tuple[tuple[str, str, str | None], ...] = (
+    ("title", "//title", None),
+    ("name", _NAME_HEADING_XPATH, None),
+    ("id", _ARTICLE_ITEM_XPATH, "data-id"),
+    ("home", "//nav/a", "href"),
+    ("home_label", "//nav/a", None),
+    ("header", "//header/p", None),
+    ("nav", "//nav/p", None),
+    ("footer", "//footer/p", None),
+    ("first_child", f"{_PAGES_LIST_XPATH}/li[1]/a", "href"),
+    ("first_child_name", f"{_PAGES_LIST_XPATH}/li[1]/a", None),
+    ("second_child", f"{_PAGES_LIST_XPATH}/li[2]/a", "href"),
+    ("second_child_name", f"{_PAGES_LIST_XPATH}/li[2]/a", None),
+    ("paragraph_1", f"{_ARTICLE_ITEM_XPATH}/p[1]", None),
+    ("paragraph_2", f"{_ARTICLE_ITEM_XPATH}/p[2]", None),
+    ("paragraph_3", f"{_ARTICLE_ITEM_XPATH}/p[3]", None),
+    ("paragraph_4", f"{_ARTICLE_ITEM_XPATH}/p[4]", None),
+    ("paragraph_5", f"{_ARTICLE_ITEM_XPATH}/p[5]", None),
+    ("paragraph_6", f"{_ARTICLE_ITEM_XPATH}/p[6]", None),
+    ("paragraph_7", f"{_ARTICLE_ITEM_XPATH}/p[7]", None),
+    ("paragraph_8", f"{_ARTICLE_ITEM_XPATH}/p[8]", None),
+)
+
+
+def extract_handled_fields_lxml(body: bytes) -> dict[str, str | None]:
+    """Extract all 20 handled fields from an `article.localhost` page via `lxml`."""
+    if not body or not body.strip():
+        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+    try:
+        doc = lxml_html.fromstring(body)
+    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+    fields: dict[str, str | None] = {}
+    for name, expr, attr in _HANDLED_FIELD_XPATHS:
+        matches = doc.xpath(expr)
+        if not matches:
+            fields[name] = None
+            continue
+        el = matches[0]
+        if attr is not None:
+            raw = el.get(attr)
+            fields[name] = _collapse_ws(str(raw)) if raw is not None else None
+        else:
+            fields[name] = _collapse_ws(el.text_content())
+    return fields
+
+
 async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, Any]:
     """Run a browser-backed Crawlee trial with canonical `CHROME_BIN` parity."""
     chrome_info = resolve_canonical_chrome(spec)
@@ -215,16 +277,25 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
     seed_url = str(spec["seed_url"])
     target = max(1, int(spec.get("expected_pages", 1)))
     concurrency = max(1, int(spec.get("concurrency", 4)))
+    raw_extra = spec.get("extra")
+    extra = raw_extra if isinstance(raw_extra, Mapping) else {}
+    raw_account = extra.get("account")
+    account = raw_account if isinstance(raw_account, str) else "public"
     pg_addr = str(spec.get("proving_ground_addr", ""))
     launch_args: list[str] = []
+    if extra.get("require_sandbox") is False:
+        launch_args.append("--no-sandbox")
     if ":" in pg_addr:
         host_ip = pg_addr.rsplit(":", 1)[0]
         launch_args.append(
             f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}",
         )
+    sandbox = {"state": "disabled" if "--no-sandbox" in launch_args else "full"}
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
     service_locator.storage_instance_manager.clear_cache()
     config = Configuration(purge_on_start=True)
     storage_client = MemoryStorageClient()
@@ -254,17 +325,46 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
 
     @crawler.router.default_handler
     async def handle_rendered(context: PlaywrightCrawlingContext) -> None:
-        url = context.request.url
-        if url in seen or len(items) >= target:
+        nonlocal first_result_ms, last_consumed_ms
+        url = context.request.loaded_url or context.request.url
+        if len(items) >= target:
             return
         status = int(context.response.status) if context.response else 0
         html_text = await context.page.content()
-        if status == 200:
+        if status == 200 or status >= 400:
+            seen.add(context.request.url)
             seen.add(url)
+            page_evidence = await context.page.evaluate(
+                "() => ({"
+                " scriptMarker: document.querySelector('ul.pages')"
+                "?.dataset?.renderedMarker ?? null,"
+                " width: window.innerWidth,"
+                " height: window.innerHeight"
+                "})",
+            )
+            now_ms = (time.perf_counter() - started) * 1000.0
+            if first_result_ms is None:
+                first_result_ms = now_ms
+            last_consumed_ms = now_ms
+            rendered_page: dict[str, Any] = {
+                "account": account,
+                "sandbox": sandbox,
+            }
+            obs_w = page_evidence.get("width")
+            obs_h = page_evidence.get("height")
+            if (
+                isinstance(obs_w, int)
+                and obs_w > 0
+                and isinstance(obs_h, int)
+                and obs_h > 0
+            ):
+                rendered_page["viewport"] = {"width": obs_w, "height": obs_h}
             items.append(
                 {
                     "url": url,
                     "status": status,
+                    "script_marker": page_evidence.get("scriptMarker"),
+                    "rendered_page": rendered_page,
                     "bytes": len(html_text.encode("utf-8")),
                 },
             )
@@ -284,8 +384,9 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
             await context.add_requests(next_urls)
 
     await crawler.run([seed_url])
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
+    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -293,8 +394,29 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": True,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     }
+
+
+def _steady_rate(
+    fetched: int,
+    first_result_ms: float | None,
+    last_consumed_ms: float | None,
+) -> float | None:
+    if (
+        fetched < 2
+        or first_result_ms is None
+        or last_consumed_ms is None
+        or last_consumed_ms <= first_result_ms
+    ):
+        return None
+    return (fetched - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
@@ -327,6 +449,8 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
 
     service_locator.storage_instance_manager.clear_cache()
     config = Configuration(purge_on_start=True)
@@ -349,14 +473,33 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     @crawler.router.default_handler
     async def handle_page(context: HttpCrawlingContext) -> None:
-        url = context.request.url
-        if url in seen or len(items) >= target:
+        nonlocal first_result_ms, last_consumed_ms
+        url = context.request.loaded_url or context.request.url
+        if len(items) >= target:
             return
         status = int(context.http_response.status_code)
         body = await context.http_response.read()
-        if status == 200:
+        if status == 200 or status >= 400:
+            seen.add(context.request.url)
             seen.add(url)
-            items.append({"url": url, "status": status, "bytes": len(body)})
+            now_ms = (time.perf_counter() - started) * 1000.0
+            if first_result_ms is None:
+                first_result_ms = now_ms
+            last_consumed_ms = now_ms
+            if scenario == "handled" and status == 200:
+                fields = extract_handled_fields_lxml(body)
+                items.append(
+                    {
+                        "url": url,
+                        "status": status,
+                        "title": fields.get("title"),
+                        "format": "fields",
+                        "fields": fields,
+                        "bytes": len(body),
+                    },
+                )
+            else:
+                items.append({"url": url, "status": status, "bytes": len(body)})
 
         if len(items) >= target:
             return
@@ -383,8 +526,9 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     await crawler.run([seed_url])
 
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
+    steady_rate_per_sec = _steady_rate(fetched, first_result_ms, last_consumed_ms)
     ok = fetched >= target
     return {
         "ok": ok,
@@ -392,7 +536,13 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": False,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     }
 
 

@@ -1,7 +1,10 @@
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   createTwoslashCheck,
+  createTwoslashCheckController,
   parseTwoslashHovers,
   type TwoslashCodeNode,
 } from "./twoslash-check.ts";
@@ -180,5 +183,127 @@ describe("twoslashCheck", () => {
     ]);
     expect(parseTwoslashHovers("not-json")).toEqual([]);
     expect(parseTwoslashHovers(undefined)).toEqual([]);
+  });
+
+  test("caches compiled outputs by content hash across builds and records build timings", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "goodfetch-twoslash-cache-"));
+    try {
+      const cachePath = join(workDir, "twoslash-cache.json");
+      const timingsPath = join(workDir, "twoslash-timings.json");
+      const sample = [
+        'import { Collie } from "@goodfetch/collie";',
+        "// ---cut---",
+        "export function count(c: Collie): Collie { return c; }",
+      ].join("\n");
+
+      const first = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        timingsPath,
+      });
+      const firstRun = first.remarkPlugin();
+      const firstNode = tsNode(sample, "ts", 5);
+      const duplicateNode = tsNode(sample, "ts", 18);
+      firstRun(
+        { type: "root", children: [firstNode, duplicateNode] },
+        { path: `${docsDir}/collie/cached.md` },
+      );
+      first.write();
+
+      const firstReport = first.report();
+      expect(firstReport.totalBlocks).toBe(2);
+      expect(firstReport.cacheMisses).toBe(1);
+      expect(firstReport.cacheHits).toBe(1);
+      expect(firstReport.totalCompileMs).toBeGreaterThanOrEqual(0);
+      expect(firstReport.byProduct.collie.blocks).toBe(2);
+      expect(duplicateNode.value).toBe(firstNode.value);
+      expect(duplicateNode.data?.twoslashHovers).toEqual(firstNode.data?.twoslashHovers);
+
+      const persistedTimings: unknown = JSON.parse(readFileSync(timingsPath, "utf8"));
+      expect(persistedTimings).toMatchObject({
+        totalBlocks: 2,
+        cacheHits: 1,
+        cacheMisses: 1,
+      });
+
+      const second = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        timingsPath,
+      });
+      const secondRun = second.remarkPlugin();
+      const secondNode = tsNode(sample, "ts", 5);
+      secondRun({ type: "root", children: [secondNode] }, { path: `${docsDir}/collie/cached.md` });
+      second.write();
+
+      const secondReport = second.report();
+      expect(secondReport.totalBlocks).toBe(1);
+      expect(secondReport.cacheHits).toBe(1);
+      expect(secondReport.cacheMisses).toBe(0);
+      expect(secondNode.value).toBe(firstNode.value);
+      expect(secondNode.data?.twoslashHovers).toEqual(firstNode.data?.twoslashHovers);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("invalidates cached Twoslash output when content or context fingerprint changes and never caches errors", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "goodfetch-twoslash-invalidate-"));
+    try {
+      const cachePath = join(workDir, "twoslash-cache.json");
+      const sample = "export const answer: number = 42;";
+
+      const cold = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "v1",
+      });
+      cold.remarkPlugin()(
+        { type: "root", children: [tsNode(sample)] },
+        { path: `${docsDir}/collie/page.md` },
+      );
+      cold.write();
+      expect(cold.report().cacheMisses).toBe(1);
+
+      const changedContext = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "v2",
+      });
+      changedContext.remarkPlugin()(
+        { type: "root", children: [tsNode(sample)] },
+        { path: `${docsDir}/collie/page.md` },
+      );
+      expect(changedContext.report().cacheMisses).toBe(1);
+      expect(changedContext.report().cacheHits).toBe(0);
+
+      const broken = tsNode("const nope: number = 'bad';", "ts", 3);
+      expect(() =>
+        changedContext.remarkPlugin()(
+          { type: "root", children: [broken] },
+          { path: `${docsDir}/collie/bad.md` },
+        ),
+      ).toThrow(/bad\.md:3/);
+      changedContext.write();
+
+      const afterError = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "v2",
+      });
+      expect(() =>
+        afterError.remarkPlugin()(
+          { type: "root", children: [tsNode("const nope: number = 'bad';", "ts", 3)] },
+          { path: `${docsDir}/collie/bad.md` },
+        ),
+      ).toThrow(/bad\.md:3/);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 });

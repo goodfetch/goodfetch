@@ -98,7 +98,7 @@ impl WholeRevisits {
 
     fn within(&self, beside: u64) -> bool {
         let cap = self.budget.bytes();
-        cap > 0 && self.bytes.saturating_add(beside) <= cap
+        cap > 0 && !self.budget.under_pressure() && self.bytes.saturating_add(beside) <= cap
     }
 
     fn remove_due(&mut self, row: &RevisitRow) {
@@ -262,6 +262,27 @@ impl RevisitTracker {
     /// Drops all unwritten-batch overlay entries after `seal()`.
     pub(super) fn sealed(&mut self) {
         self.unwritten.clear();
+    }
+
+    /// Spills the cached in-memory revisit schedule under memory pressure or
+    /// budget exhaustion, keeping the unwritten-batch overlay until sealed.
+    pub(super) fn spill(&mut self) {
+        self.whole = None;
+        self.templates.clear();
+        self.last_outcomes.clear();
+    }
+
+    /// Approximate bytes retained by the in-memory revisit schedule and
+    /// unwritten-batch overlay.
+    pub(super) fn bytes(&self) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        let whole = self.whole.as_ref().map_or(0, |whole| whole.bytes);
+        let unwritten = u64::try_from(self.unwritten.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(ENTRY_BYTES);
+        whole.saturating_add(unwritten)
     }
 
     /// Returns the previous [`RevisitRow`] for `work_item` from memory if known.

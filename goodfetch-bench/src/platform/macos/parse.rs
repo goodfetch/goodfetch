@@ -163,6 +163,7 @@ impl MacOsTreeAccumulator {
                 phys_footprint_bytes,
                 private_working_set_bytes: Metric::Unsupported,
                 max_rss_bytes: Metric::NotApplicable,
+                idle_memory_bytes: Metric::NotApplicable,
             },
             processes_observed: self.max_processes.max(1),
             wall_seconds,

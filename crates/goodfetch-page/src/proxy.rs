@@ -53,6 +53,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::ReportWarnings;
 use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tls::Trust;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::WaitedFor;
@@ -77,7 +78,7 @@ use self::limits::{Account, ProxyLimits};
 pub(crate) use self::limits::{ProxyPermit, TABLES, taken as take_politeness_permit};
 pub use self::party::{Answer, Party, party};
 pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
-use self::relay::{Credentials, Mode, Relay, basic};
+use self::relay::{Credentials, Mode, Relay, UpstreamTls, basic};
 use crate::egress_relay::serve::{Met, Upstream};
 use crate::egress_relay::{Chain, Outcomes};
 use crate::proxy_provider::{
@@ -342,8 +343,9 @@ fn wanted(settings: &Resolved) -> Wanted {
 /// # Errors
 ///
 /// `setting_invalid` for a name no built-in provider has, an account its
-/// adapter cannot build on, or `zones` beside a provider other than
-/// `bright_data`, which names no zone.
+/// adapter cannot build on, `zones` beside a provider other than
+/// `bright_data`, which names no zone, or `sticky_ip_lock` beside a provider
+/// other than `oxylabs`, which offers no hard IP-lock.
 fn configured_driver(
     settings: &Resolved,
     name: &str,
@@ -363,6 +365,13 @@ fn configured_driver(
                 "`proxy.providers.{name}.zones` names zones, which only `bright_data` has: leave it out"
             ),
         ),
+        OpenError::StickyIpLockNotSupported => invalid(
+            settings,
+            &PROXY_PROVIDERS,
+            format!(
+                "`proxy.providers.{name}.sticky_ip_lock` requests hard IP-lock, which only `oxylabs` offers: leave it out or set it to `false`"
+            ),
+        ),
         OpenError::Account(reason) => invalid(settings, &PROXY_PROVIDERS, reason),
         OpenError::UnknownProvider => invalid(
             settings,
@@ -375,37 +384,29 @@ fn configured_driver(
     Ok((configuration, driver))
 }
 
-/// Parses and validates an SDK Proxy provider's `server` URL, refusing
-/// `https://` because the Session's loopback relay speaks no TLS to it.
+/// Parses and validates an SDK Proxy provider's `server` URL (`http://`,
+/// `https://`, `socks5://` or `socks5h://`).
 fn parse_sdk_proxy_server(
     name: &str,
     raw: &str,
     handler_failed: &impl Fn(&str) -> CallError,
 ) -> Result<ProxyServer, CallError> {
-    let server = ProxyServer::parse(raw).map_err(|error| {
+    ProxyServer::parse(raw).map_err(|error| {
         tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid server URL");
         handler_failed(&format!("invalid proxy server URL: {error}"))
-    })?;
-    if server.scheme == ProxyScheme::Https {
-        tracing::warn!(
-            provider = name,
-            "SDK proxy.acquire returned an https:// server, which the loopback relay cannot speak TLS to"
-        );
-        return Err(handler_failed(
-            "an SDK Proxy provider's `server` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear",
-        ));
-    }
-    Ok(server)
+    })
 }
 
-/// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP,
-/// with its optional credentials.
+/// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP
+/// (inside TLS when `server` is `https://`, verified against the Run's `Trust`
+/// built once at Session open per ADR 0042), with its optional credentials.
 ///
 /// # Errors
 ///
 /// `setting_invalid` for credentials too long for a SOCKS5 proxy.
-fn relay_mode(
+async fn relay_mode(
     settings: &Resolved,
+    run: &RunPowers,
     setting: &Setting,
     server: &ProxyServer,
     username: Option<&str>,
@@ -422,12 +423,25 @@ fn relay_mode(
             }
         }
         (None, true) => Mode::Socks5 { credentials: None },
-        (username, false) => Mode::Http {
-            authorization: username.map(|username| {
-                let secret = password.map_or("", SecretString::expose_secret);
-                SecretString::from(basic(username, secret))
-            }),
-        },
+        (username, false) => {
+            let tls = if server.scheme == ProxyScheme::Https {
+                let trust = Trust::of(settings, run.identity.owner()).await;
+                let config = Arc::new(trust.client_config(run.identity.clock(), None));
+                Some(UpstreamTls {
+                    host: server.host.clone(),
+                    config,
+                })
+            } else {
+                None
+            };
+            Mode::Http {
+                authorization: username.map(|username| {
+                    let secret = password.map_or("", SecretString::expose_secret);
+                    SecretString::from(basic(username, secret))
+                }),
+                tls,
+            }
+        }
     })
 }
 
@@ -616,11 +630,13 @@ impl SessionProxy {
         .await?;
         let mode = relay_mode(
             settings,
+            run,
             &PROXY_PROVIDERS,
             &chosen.server,
             chosen.username.as_deref(),
             password.as_ref(),
-        )?;
+        )
+        .await?;
         let usage = Arc::new(ProxyUsage::new(
             run.identity.clone(),
             run.charging.clone(),
@@ -745,11 +761,13 @@ impl SessionProxy {
             proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;
         let mode = relay_mode(
             settings,
+            run,
             &PROXY_PROVIDER,
             &server,
             acquired.username.as_deref(),
             password.as_ref(),
-        )?;
+        )
+        .await?;
         let relay = Relay::open(run, addresses, mode, None, false)
             .await
             .map_err(|error| relay_unavailable(&server, &error))?;

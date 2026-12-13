@@ -124,6 +124,7 @@ mod script;
 mod sdk_items;
 mod seeded;
 mod snapshot;
+mod soak;
 mod special_purpose;
 mod sql_dump;
 mod sqlite_files;
@@ -319,6 +320,12 @@ pub use script::{
 };
 pub use sdk_items::{public_methods, public_types_with_lifetimes, re_exports, sdk_sources};
 pub use snapshot::{SnapshotValues, redact, snapshot_settings};
+pub use soak::{
+    LeakThresholds, SoakEvaluation, SoakEvaluationError, SoakSample, SurvivingProcess,
+    TrendMetrics, evaluate_series, evaluate_soak, parse_proc_stat_ppid_and_state,
+    parse_smaps_pss_bytes, process_tree_open_fds, process_tree_pids, process_tree_sum_pss_bytes,
+    sqlite_wal_bytes, surviving_descendants,
+};
 pub use special_purpose::{
     Cidr, Reachability, RegistryError, SpecialPurposeBlock, SpecialPurposeRegistries,
 };

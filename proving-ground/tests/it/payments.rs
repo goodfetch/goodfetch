@@ -1067,15 +1067,8 @@ fn observations_reset_clears_paid_summaries_faults_and_chain_state() {
     assert_eq!(before["payments"]["paid_count"], 1, "{before}");
 
     // Reset via POST /observations/reset.
-    let reset = crate::clients::raw(
-        ground.address(),
-        format!(
-            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ground.address()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(reset.status(), 204);
+    let reset = ground.reset_observations();
+    assert_eq!(reset.status, 204, "{}", reset.body);
 
     // Paid summary is cleared.
     let after = oracle_judge(&ground, &json!({"task": "paid/2", "status": "failure"}));

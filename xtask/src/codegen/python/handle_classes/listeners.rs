@@ -65,23 +65,24 @@ pub(super) fn declarations(
     }
     if mode.prefix == ASYNC.prefix {
         imports.base_model = true;
+        imports.models = true;
         let _ = write!(
             text,
-            "\n\n{}: dict[str, tuple[str, type[BaseModel]]] = {{\n",
+            "\n\n{}: dict[str, tuple[str, str]] = {{\n",
             events_constant(handle.namespace)
         );
         for listened in &listener.events {
             let _ = writeln!(
                 text,
-                "    {:?}: ({:?}, {}),",
+                "    {:?}: ({:?}, {:?}),",
                 listened.spelled(Form::Python),
                 listened.wire,
-                imports.model(&listened.payload)
+                listened.payload
             );
         }
         let _ = writeln!(
             text,
-            "}}\n\"\"\"Each event `{}` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets.\"\"\"",
+            "}}\n\"\"\"Each event `{}` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model name of what its listener gets.\"\"\"",
             listener.operation.name
         );
     }
@@ -93,22 +94,23 @@ pub(super) fn declarations(
 /// each entry maps to the full wire event name and its payload model.
 fn opened_events_map(opens: &Opens, imports: &mut Imports) -> String {
     imports.base_model = true;
+    imports.models = true;
     let value = pascal(&opens.namespace);
     let constant = events_constant(&opens.namespace);
-    let mut text = format!("\n\n{constant}: dict[str, tuple[str, type[BaseModel]]] = {{\n");
+    let mut text = format!("\n\n{constant}: dict[str, tuple[str, str]] = {{\n");
     for own in &opens.events {
         let _ = writeln!(
             text,
-            "    {:?}: (\"{}.{}\", {}),",
+            "    {:?}: (\"{}.{}\", {:?}),",
             own.spelled(Form::Python),
             opens.namespace,
             own.wire,
-            imports.model(&own.payload)
+            own.payload
         );
     }
     let _ = writeln!(
         text,
-        "}}\n\"\"\"Each event a `{value}` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model of what its listener gets.\"\"\""
+        "}}\n\"\"\"Each event a `{value}` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model name of what its listener gets.\"\"\""
     );
     text
 }
@@ -209,7 +211,7 @@ fn opened_class(
     ));
     let _ = writeln!(
         text,
-        "        listened, payload = {}[event]\n        warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._events.listen(listened, payload, listener)",
+        "        listened, payload_name = {}[event]\n        payload: type[BaseModel] = getattr(models, payload_name)\n        warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._events.listen(listened, payload, listener)",
         events_constant(&opens.namespace),
     );
     Ok(text)
@@ -284,7 +286,7 @@ pub(super) fn member(
         };
         let _ = writeln!(
             text,
-            "        listened, payload = {}[event]\n        warn_entry(f\"{namespace}.{{listened}}\", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._host.listen({:?}, {}({}=self._host.id, {}={event}(listened)), f\"{}.{{listened}}\", payload, listener{opens})",
+            "        listened, payload_name = {}[event]\n        payload: type[BaseModel] = getattr(models, payload_name)\n        warn_entry(f\"{namespace}.{{listened}}\", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._host.listen({:?}, {}({}=self._host.id, {}={event}(listened)), f\"{}.{{listened}}\", payload, listener{opens})",
             events_constant(handle.namespace),
             listener.operation.name,
             imports.model(&listener.operation.params.0),

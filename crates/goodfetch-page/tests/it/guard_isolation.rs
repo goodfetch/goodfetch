@@ -233,3 +233,85 @@ fn guard_wait_for_hidden_and_detached_do_not_false_ready_on_isolated_targets() {
         }
     });
 }
+
+/// Even with navigation-generation closed-shadow caching active, a closed
+/// author shadow root attached dynamically *after* navigation via
+/// `element.attachShadow({ mode: "closed" })` is still discovered and acted on
+/// by `locator.click` and `locator.aria_snapshot` (spec #4662, #4698).
+#[test]
+fn guard_discovers_dynamically_attached_closed_shadow_root_after_navigation() {
+    let gate = RecordingGate::new();
+    with_handler_page(&gate, Map::new(), async |program| {
+        program.goto(CLEAN_UP_HOST, "/guard-closed-shadow").await;
+        let page = program.page.clone();
+
+        // Warm the closed-shadow cache on the initial document first.
+        let initial = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#closed-btn" } }),
+            )
+            .await;
+        assert!(
+            initial.get("result").is_some(),
+            "initial closed-shadow aria_snapshot failed: {initial}"
+        );
+
+        // Schedule a dynamically attached closed shadow root after navigation.
+        let scheduled = program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        window.__dynClosedClicks = 0;
+                        setTimeout(() => {
+                            const host = document.createElement('div');
+                            host.id = 'dyn-closed-host';
+                            document.body.appendChild(host);
+                            const root = host.attachShadow({ mode: 'closed' });
+                            const btn = document.createElement('button');
+                            btn.id = 'dyn-closed-btn';
+                            btn.textContent = 'Dynamic Closed Button';
+                            btn.addEventListener('click', () => { window.__dynClosedClicks += 1; });
+                            root.appendChild(btn);
+                        }, 80);
+                        return true;
+                    }"
+                }),
+            )
+            .await;
+        assert_eq!(scheduled["result"]["value"], json!(true));
+
+        let clicked = program
+            .call(
+                "locator.click",
+                &json!({ "locator": { "page_id": page, "selector": "#dyn-closed-btn" } }),
+            )
+            .await;
+        assert!(
+            clicked.get("result").is_some(),
+            "click inside dynamically attached closed shadow root failed: {clicked}"
+        );
+
+        let snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#dyn-closed-btn" } }),
+            )
+            .await;
+        assert!(
+            snap["result"]["snapshot"]
+                .as_str()
+                .is_some_and(|s| s.contains("Dynamic Closed Button")),
+            "aria_snapshot inside dynamically attached closed shadow root failed: {snap}"
+        );
+
+        let clicks = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => window.__dynClosedClicks" }),
+            )
+            .await;
+        assert_eq!(clicks["result"]["value"], json!(1));
+    });
+}

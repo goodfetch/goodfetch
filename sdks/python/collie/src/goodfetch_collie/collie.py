@@ -28,7 +28,6 @@ from goodfetch_collie_client.generated.connection import (
     COLLIE_EXECUTABLE,
 )
 from goodfetch_collie_client.generated.errors import ERROR_CLASSES
-from goodfetch_collie_client.generated.models import Product
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -78,7 +77,7 @@ if TYPE_CHECKING:
 __all__ = ["AsyncCollie", "Collie", "Connecting", "async_connect_over", "connect_over"]
 
 _COLLIE = ProductPackage(
-    needs=Product.collie,
+    needs="collie",
     name="Collie",
     package="goodfetch-collie",
     executable=COLLIE_EXECUTABLE,

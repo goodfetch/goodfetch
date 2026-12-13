@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use goodfetch_protocol::cli::{CommandError, CommandFailed};
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -265,10 +266,12 @@ impl Style {
     }
 }
 
-/// How human output shows here: the local zone, and whether stdout and
-/// stderr are coloured and progress shown.
+/// How human output shows here: the local zone (resolved lazily on first
+/// timestamp format), and whether stdout and stderr are coloured and
+/// progress shown.
 pub struct Human {
-    zone: TimeZone,
+    tz: Option<OsString>,
+    zone: OnceLock<TimeZone>,
     colour_stdout: bool,
     colour_stderr: bool,
     progress: bool,
@@ -278,7 +281,8 @@ impl Human {
     /// Human output under `choice`, the executable's `environment` and its
     /// streams: each stream coloured on its own terminal (or always under
     /// `--color always`), progress on stderr only when it is a terminal,
-    /// and times in the zone `TZ` names, else the system's.
+    /// and times in the zone `TZ` names, else the system's (resolved lazily
+    /// when a timestamp is first formatted).
     pub fn new(choice: ColourChoice, environment: &BTreeMap<OsString, OsString>) -> Self {
         #[expect(
             clippy::disallowed_methods,
@@ -297,7 +301,8 @@ impl Human {
             ColourChoice::Auto => terminal && !no_color,
         };
         Self {
-            zone: local_zone(environment),
+            tz: environment.get(OsStr::new(TZ)).cloned(),
+            zone: OnceLock::new(),
             colour_stdout: coloured(stdout_terminal),
             colour_stderr: coloured(stderr_terminal),
             progress: stderr_terminal,
@@ -361,9 +366,10 @@ impl Human {
     /// offset; `None` when it is no point in time.
     pub fn time(&self, rfc3339: &str) -> Option<String> {
         let instant: Timestamp = rfc3339.parse().ok()?;
+        let zone = self.zone.get_or_init(|| local_zone(self.tz.as_deref()));
         Some(
             instant
-                .display_with_offset(self.zone.to_offset(instant))
+                .display_with_offset(zone.to_offset(instant))
                 .to_string(),
         )
     }
@@ -420,8 +426,8 @@ fn styled(coloured: bool, style: Style, text: &str) -> String {
 /// The zone `TZ` names (an IANA name, with or without a leading `:`, or a
 /// POSIX rule), UTC when it is empty or names none, as the C library
 /// reads it, and the system's when `TZ` is unset.
-fn local_zone(environment: &BTreeMap<OsString, OsString>) -> TimeZone {
-    let Some(value) = environment.get(OsStr::new(TZ)) else {
+fn local_zone(tz: Option<&OsStr>) -> TimeZone {
+    let Some(value) = tz else {
         return TimeZone::try_system().unwrap_or(TimeZone::UTC);
     };
     let Some(value) = value.to_str() else {
@@ -470,5 +476,84 @@ mod tests {
         let time = human.time("first");
 
         assert_eq!(time, None);
+    }
+
+    #[test]
+    fn constructing_human_defers_time_zone_resolution_until_formatting_a_timestamp() {
+        use std::sync::Arc;
+
+        use goodfetch_engine::sync::{AtomicU64, Ordering};
+
+        struct CountWarnings(Arc<AtomicU64>);
+
+        impl tracing::Subscriber for CountWarnings {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let warnings = Arc::new(AtomicU64::new(0));
+        let subscriber = CountWarnings(Arc::clone(&warnings));
+        tracing::subscriber::with_default(subscriber, || {
+            let human = Human::new(
+                ColourChoice::Never,
+                &[("TZ".into(), "Nowhere/Atlantis".into())].into(),
+            );
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                0,
+                "Human::new must not resolve TZ eagerly"
+            );
+            assert_eq!(human.time("not-a-timestamp"), None);
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                0,
+                "invalid timestamps must not resolve TZ"
+            );
+
+            let first = human.time("2026-01-05T09:00:00Z");
+            assert_eq!(first.as_deref(), Some("2026-01-05T09:00:00+00:00"));
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                1,
+                "first formatted timestamp resolves TZ once"
+            );
+
+            let second = human.time("2026-01-05T10:30:00Z");
+            assert_eq!(second.as_deref(), Some("2026-01-05T10:30:00+00:00"));
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                1,
+                "subsequent formatted timestamps reuse the cached TimeZone"
+            );
+        });
+    }
+
+    #[test]
+    fn unset_tz_formats_consistently_across_repeated_calls() {
+        let human = Human::new(ColourChoice::Never, &std::collections::BTreeMap::new());
+        let first = human.time("2026-01-05T09:00:00Z");
+        let second = human.time("2026-01-05T09:00:00Z");
+        assert!(first.is_some());
+        assert_eq!(first, second);
     }
 }

@@ -1,0 +1,232 @@
+{
+  "runs": [
+    {
+      "tool": "crawlee-js",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0003",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0004",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0005",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0006",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0007",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0008",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0009",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0010",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0011",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0012",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0013",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0014",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0015",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0016",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0017",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0018",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0019",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0020",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0021",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0022",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0023",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0024",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0025",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0026",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0027",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0028",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0029",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0030",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [
+            { "identity": "I-0001" },
+            { "identity": "I-0001" },
+            { "identity": "I-0002" },
+            { "identity": "I-0003" },
+            { "identity": "I-0004" },
+            { "identity": "I-0005" },
+            { "identity": "I-0006" },
+            { "identity": "I-0007" },
+            { "identity": "I-0008" },
+            { "identity": "I-0009" },
+            { "identity": "I-0010" },
+            { "identity": "I-0011" },
+            { "identity": "I-0012" },
+            { "identity": "I-0013" },
+            { "identity": "I-0014" },
+            { "identity": "I-0016" },
+            { "identity": "I-0017" },
+            { "identity": "I-0018" },
+            { "identity": "I-0019" },
+            { "identity": "I-0020" },
+            { "identity": "I-0021" },
+            { "identity": "I-0022" },
+            { "identity": "I-0023" },
+            { "identity": "I-0024" },
+            { "identity": "I-0025" },
+            { "identity": "I-0026" },
+            { "identity": "I-0027" },
+            { "identity": "I-0028" },
+            { "identity": "I-0029" },
+            { "identity": "I-0030" }
+          ]
+        }
+      ]
+    }
+  ]
+}

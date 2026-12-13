@@ -194,6 +194,16 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
         "LoadComplete",
         `${arm} must wait for load event (got title=${result.items[0]?.title})`,
       );
+      assert.ok(result.delivery_timing, `${arm} must emit delivery_timing`);
+      assert.ok(result.rendered_lifetime, `${arm} must emit rendered_lifetime`);
+      assert.equal(
+        result.rendered_lifetime.sandbox?.state,
+        "full",
+        `${arm} must launch with sandbox enabled by default`,
+      );
+      assert.equal(result.items[0]?.rendered_page?.sandbox?.state, "full");
+      assert.equal(result.items[0]?.rendered_page?.viewport?.width, 1280);
+      assert.equal(result.items[0]?.rendered_page?.viewport?.height, 720);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

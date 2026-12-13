@@ -344,7 +344,7 @@ fn render_release_sizes(environment: &Environment, product: Product) -> Result<S
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let report: Report =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    let target_product = protocol_product(product);
+    let target_product = crate::size::Subject::from(protocol_product(product));
     let mut rows: Vec<&Measured> = report
         .files
         .iter()

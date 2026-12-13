@@ -312,7 +312,7 @@ All durations come from a Mac M3 Max (macOS 27). None is publishable as is.
 | Extraction by blocks | 7 page types = 7 blocks | Decided by the per-page analysis | Already done |
 | All durations | Mac, not bare-metal Linux | Design decisions only | Reference host ([preparation](plan/reference-host.md)) |
 | Firecracker | No KVM | Container pool | Linux with KVM |
-| Requested segment, pricing, priorities, sinks | Desk research only | None | Interviews ([kit](research/market/)) |
+| Requested segment, pricing, priorities, sinks | Desk research only | None | Interviews ([kit](research/market-and-cloud/)) |
 | Stealth profile | Out of scope | None | Owner's decision and work |
 
 ---
@@ -339,5 +339,5 @@ These are lab defects found along the way, all fixed. To keep in mind going forw
 | [`proposals/`](proposals/) | Pre-test proposals: [proposal](proposals/proposition-goodfetch.md), [architecture](proposals/architecture.md), [API](proposals/api.md), [product design](proposals/product-design.md), [documentation plan](proposals/documentation-plan.md), [console mockup](proposals/design/goodfetch-console.html) | Historical, written before the tests |
 | [`plan/`](plan/) | [R&D plan](plan/rd-plan.md), [reference host](plan/reference-host.md) | Phases P0 to P9 |
 | [`adr/`](adr/) | **Proposed** ADRs: [0001 language](adr/0001-runtime-language.md), [0002 access and identity](adr/0002-access-identity-stealth.md), [0003 sessions](adr/0003-session-model.md) | R&D drafts, not adopted |
-| [`research/`](research/) | Sourced research ([index](research/README.md)) and [market track](research/market/) | Dated sources |
+| [`research/`](research/) | Sourced research ([index](research/README.md)) and [market track](research/market-and-cloud/) | Dated sources |
 | [`lab/`](lab/) | Test harness: engine, lanes, fixtures and oracles, [decisions](lab/decisions/), [ledger](lab/ledger/), [verdicts](lab/verdicts/), [reports](lab/reports/); usage guide in [`lab/README.md`](lab/README.md) | Executable from `rnd/lab` |

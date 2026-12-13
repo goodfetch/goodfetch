@@ -163,6 +163,7 @@ class CollieTool(BaseTool):
 
     operation: str
     _connection: Any = PrivateAttr()
+    _spec: McpToolSpec | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -171,12 +172,9 @@ class CollieTool(BaseTool):
         spec: McpToolSpec,
     ) -> None:
         """Builds a LangChain tool backed by `connection` for `spec`."""
-        schema_json = json.dumps(spec.input_schema, sort_keys=True)
-        model = _input_model_for(spec.name, schema_json)
         super().__init__(
             name=spec.name,
             description=spec.description,
-            args_schema=model,
             operation=spec.operation,
             metadata={
                 "read_only": spec.read_only,
@@ -187,6 +185,24 @@ class CollieTool(BaseTool):
             },
         )
         self._connection = connection
+        self._spec = spec
+
+    def __getattribute__(self, name: str) -> object:
+        """Lazily builds and caches the Pydantic `args_schema` model on first access."""
+        value: object = super().__getattribute__(name)
+        if name == "args_schema" and value is None:
+            private: object = super().__getattribute__("__pydantic_private__")
+            spec: object = (
+                cast("dict[str, object]", private).get("_spec")
+                if isinstance(private, dict)
+                else None
+            )
+            if isinstance(spec, McpToolSpec):
+                schema_json = json.dumps(spec.input_schema, sort_keys=True)
+                model = _input_model_for(spec.name, schema_json)
+                super().__setattr__("args_schema", model)
+                return model
+        return value
 
     def _run(
         self,

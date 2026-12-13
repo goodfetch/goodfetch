@@ -66,7 +66,7 @@ fn a_stop_before_the_requested_navigation_started_does_not_end_it(#[case] events
         .iter()
         .map(|event| {
             navigation.feed(event);
-            navigation.requested_ended()
+            navigation.requested_end(false, false).is_some()
         })
         .collect();
 
@@ -82,7 +82,7 @@ fn a_stop_after_the_requested_navigation_started_ends_it() {
         navigation.feed(&event);
     }
 
-    assert!(navigation.requested_ended());
+    assert!(navigation.requested_end(false, false).is_some());
 }
 
 /// The main frame's `beforeunload` dialog, as the browser opens it before
@@ -125,7 +125,7 @@ fn a_before_unload_dialog_dismissed_ends_the_requested_navigation(
         navigation.feed(&event);
     }
 
-    assert_eq!(navigation.requested_ended(), ended);
+    assert_eq!(navigation.requested_end(false, false).is_some(), ended);
 }
 
 /// A cross-document navigation (`<a href="/b" onclick="history.pushState(...)">`)

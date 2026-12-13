@@ -84,48 +84,88 @@ tokio::task_local! {
 /// Marks that the current forced action has actually dispatched input to the
 /// page (ADR 0085, #4783).
 pub(super) fn mark_forced_dispatch(forced: bool) {
+    set_forced_dispatch(forced, true);
+}
+
+/// Sets whether the current forced action has dispatched input or page
+/// mutation (ADR 0085, #4783).
+pub(super) fn set_forced_dispatch(forced: bool, dispatched: bool) {
     if forced {
-        let _ = FORCED_DISPATCHED.try_with(|flag| flag.store(true, Ordering::Release));
+        let _ = FORCED_DISPATCHED.try_with(|flag| flag.store(dispatched, Ordering::Release));
+    }
+}
+
+/// Cancel-safe guard returned by [`track_forced_dispatch`] that runs its
+/// `on_cancel` callback if dropped after forced input/mutation was dispatched
+/// (including while awaiting `trace::provenance`), and stops doing so once
+/// [`Self::disarm`] is called after provenance has finished recording (#4783).
+pub(crate) struct ForcedDispatchGuard<C: FnOnce()> {
+    flag: Option<Arc<AtomicBool>>,
+    on_cancel: Option<C>,
+}
+
+impl<C: FnOnce()> ForcedDispatchGuard<C> {
+    /// Returns whether forced input or page mutation was marked dispatched.
+    pub(crate) fn dispatched(&self) -> bool {
+        self.flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Marks the guard as dispatched so cancellation while recording
+    /// provenance still runs `on_cancel`.
+    pub(crate) fn mark_dispatched(&self) {
+        if let Some(flag) = &self.flag {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Disarms the cancel callback once provenance has finished recording.
+    pub(crate) fn disarm(mut self) {
+        self.on_cancel = None;
+    }
+}
+
+impl<C: FnOnce()> Drop for ForcedDispatchGuard<C> {
+    fn drop(&mut self) {
+        if self.dispatched()
+            && let Some(on_cancel) = self.on_cancel.take()
+        {
+            on_cancel();
+        }
     }
 }
 
 /// Runs `future` while tracking whether a forced gesture actually dispatched
-/// input; if the future is dropped (cancelled) after forced dispatch,
-/// `on_cancel` runs synchronously on drop so Provenance is still recorded
-/// (#4783).
+/// input or page mutation; returns the output alongside a
+/// [`ForcedDispatchGuard`] that stays armed until the caller calls
+/// [`ForcedDispatchGuard::disarm`] after Provenance has been recorded (#4783).
 pub(crate) async fn track_forced_dispatch<F, T, C>(
     forced: bool,
     future: F,
     on_cancel: C,
-) -> (T, bool)
+) -> (T, ForcedDispatchGuard<C>)
 where
     F: Future<Output = T>,
     C: FnOnce(),
 {
-    struct CancelGuard<C: FnOnce()> {
-        flag: Arc<AtomicBool>,
-        on_cancel: Option<C>,
-    }
-    impl<C: FnOnce()> Drop for CancelGuard<C> {
-        fn drop(&mut self) {
-            if self.flag.load(Ordering::Acquire)
-                && let Some(on_cancel) = self.on_cancel.take()
-            {
-                on_cancel();
-            }
-        }
-    }
     if !forced {
-        return (future.await, false);
+        let output = future.await;
+        return (
+            output,
+            ForcedDispatchGuard {
+                flag: None,
+                on_cancel: None,
+            },
+        );
     }
     let flag = Arc::new(AtomicBool::new(false));
-    let mut guard = CancelGuard {
-        flag: Arc::clone(&flag),
+    let guard = ForcedDispatchGuard {
+        flag: Some(Arc::clone(&flag)),
         on_cancel: Some(on_cancel),
     };
-    let output = FORCED_DISPATCHED.scope(Arc::clone(&flag), future).await;
-    guard.on_cancel = None;
-    (output, flag.load(Ordering::Acquire))
+    let output = FORCED_DISPATCHED.scope(flag, future).await;
+    (output, guard)
 }
 
 /// Standalone check function used strictly on fallback isolated-frame probes
@@ -943,12 +983,14 @@ async fn attempt(
     } else {
         None
     };
+    let mutates_in_check = request.action.mutates_in_check();
     // Actions whose `check.js` mutates the page directly mark the send window
     // before the first check can mutate it.
-    if request.action.mutates_in_check() {
+    if mutates_in_check {
         request.sent.mark(request.operation).await?;
     }
     let mut isolated_probed = false;
+    let mut mutating_world_gone = false;
     let mut verified_identity: Option<TargetIdentity> = None;
     loop {
         // The pointer is the turn's from the check that arms the listener
@@ -959,11 +1001,21 @@ async fn attempt(
             .await
             .is_none()
         {
-            return Err(deadline_error(&request, last, budget.spent()));
+            return Err(check_deadline_error(
+                &request,
+                last,
+                budget.spent(),
+                dispatched,
+            ));
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
-            return Err(deadline_error(&request, last, budget.spent()));
+            return Err(check_deadline_error(
+                &request,
+                last,
+                budget.spent(),
+                dispatched,
+            ));
         }
         let target = request.handle.map_or_else(
             || {
@@ -978,8 +1030,7 @@ async fn attempt(
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !request.force
-            && (!request.action.mutates_in_check()
-                || matches!(request.action, Action::ScrollIntoViewIfNeeded));
+            && (!mutates_in_check || matches!(request.action, Action::ScrollIntoViewIfNeeded));
         let slice = remaining.min(SLICE);
         let extras = CheckExtras {
             force: request.force,
@@ -1006,19 +1057,47 @@ async fn attempt(
             request.test_id_attribute,
             extras,
         );
-        let mut seen = match check_once(
+        if mutates_in_check {
+            dispatched.store(true, Ordering::Release);
+            set_forced_dispatch(request.force, true);
+        }
+        let check_outcome = match check_once(
             &mut turn,
             &argument,
             &mut budget,
             (clock, progress.as_ref(), remaining),
             &mut answered_any,
         )
-        .await?
+        .await
         {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(if dispatched.load(Ordering::Acquire) {
+                    post_dispatch_error(
+                        error,
+                        asked_of(&request),
+                        budget.spent() + request.window.spent,
+                    )
+                } else {
+                    error
+                });
+            }
+        };
+        let mut seen = match check_outcome {
             CheckOutcome::Seen(seen) => seen,
-            CheckOutcome::WorldGone => continue,
+            CheckOutcome::WorldGone => {
+                if mutates_in_check {
+                    mutating_world_gone = true;
+                }
+                continue;
+            }
             CheckOutcome::TimedOut => {
-                return Err(deadline_error(&request, last, budget.spent()));
+                return Err(check_deadline_error(
+                    &request,
+                    last,
+                    budget.spent(),
+                    dispatched,
+                ));
             }
         };
         if request.handle.is_none()
@@ -1045,11 +1124,46 @@ async fn attempt(
                 )))
                 .await
             else {
-                return Err(deadline_error(&request, seen, budget.spent()));
+                return Err(check_deadline_error(
+                    &request,
+                    seen,
+                    budget.spent(),
+                    dispatched,
+                ));
             };
-            if let Some(isolated) = isolated {
-                seen = isolated;
+            let isolated = match isolated {
+                Ok(isolated) => isolated,
+                Err(error) => {
+                    return Err(if dispatched.load(Ordering::Acquire) {
+                        post_dispatch_error(
+                            error,
+                            asked_of(&request),
+                            budget.spent() + request.window.spent,
+                        )
+                    } else {
+                        error
+                    });
+                }
+            };
+            if isolated.world_gone && mutates_in_check {
+                mutating_world_gone = true;
             }
+            if let Some(found) = isolated.seen {
+                seen = found;
+            }
+        }
+        if mutates_in_check
+            && !mutating_world_gone
+            && matches!(
+                seen,
+                Seen::Waiting { .. }
+                    | Seen::Unsupported { .. }
+                    | Seen::Invalid { .. }
+                    | Seen::Scroll { .. }
+            )
+        {
+            dispatched.store(false, Ordering::Release);
+            set_forced_dispatch(request.force, false);
         }
         match seen {
             Seen::Unsupported { accepts, found } => {
@@ -1073,7 +1187,12 @@ async fn attempt(
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(check_deadline_error(
+                        &request,
+                        last,
+                        budget.spent(),
+                        dispatched,
+                    ));
                 }
                 let step_end = clock.now() + remaining_after;
                 human_scrolled = true;
@@ -1217,14 +1336,24 @@ async fn attempt(
             } => {
                 last = seen;
                 if budget.remaining().is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(check_deadline_error(
+                        &request,
+                        last,
+                        budget.spent(),
+                        dispatched,
+                    ));
                 }
                 budget.track(lift_hiding(&request, &mut turn)).await?;
             }
             waiting @ Seen::Waiting { .. } => {
                 last = waiting;
                 if budget.remaining().is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(check_deadline_error(
+                        &request,
+                        last,
+                        budget.spent(),
+                        dispatched,
+                    ));
                 }
             }
         }
@@ -1290,6 +1419,27 @@ pub(super) async fn check_once<A: Serialize + Sync>(
         Ok(None) => Err(no_value()),
         Err(Unanswered::WorldGone) => Ok(CheckOutcome::WorldGone),
         Err(Unanswered::Failed(error)) => Err(error),
+    }
+}
+
+/// Builds the deadline-exceeded error for `request` once its window expires,
+/// upgrading to non-retryable uncertain delivery with `observed` if a mutating
+/// check or input dispatch has already run (#4783).
+fn check_deadline_error(
+    request: &Request<'_>,
+    last: Seen,
+    spent: Duration,
+    dispatched: &AtomicBool,
+) -> CallError {
+    if dispatched.load(Ordering::Acquire) {
+        uncertain_at(
+            asked_of(request),
+            WaitedFor::BROWSER_ANSWER,
+            "the page mutation may already have run before the action's deadline passed without confirming whether it completed".to_owned(),
+            spent + request.window.spent,
+        )
+    } else {
+        deadline_error(request, last, spent)
     }
 }
 
@@ -2334,6 +2484,113 @@ fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
     at_deadline(asked, last, window.duration)
 }
 
+/// Result of probing closed shadow roots and child/OOPIF frames for an action.
+struct IsolatedProbe {
+    seen: Option<Seen>,
+    world_gone: bool,
+}
+
+/// Probes one child frame (and its closed author shadow roots) for an action,
+/// returning any matched [`Seen`] (with viewport offset applied for `Armed`)
+/// and whether `Unanswered::WorldGone` occurred.
+async fn probe_child_frame_action<A: Serialize + Sync>(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    (session, frame_id, owner_chain): (TargetSession, String, &[(TargetSession, String)]),
+    turn: &mut Turn,
+    probe_arg: &A,
+    sync_mode: SyncMode,
+) -> IsolatedProbe {
+    let Ok(ctx) = cdp.guard_world_on((&session, &frame_id)).await else {
+        return IsolatedProbe {
+            seen: None,
+            world_gone: false,
+        };
+    };
+    let mut world_gone = false;
+    let mut child_seen = match page
+        .call_in_typed::<_, Seen>(&session, ctx, &CHECK_SCRIPT, probe_arg)
+        .await
+    {
+        Ok(seen) => seen,
+        Err(Unanswered::WorldGone) => {
+            cdp.forget_guard_world_on((&session, &frame_id), ctx);
+            return IsolatedProbe {
+                seen: None,
+                world_gone: true,
+            };
+        }
+        Err(Unanswered::Failed(_)) => {
+            return IsolatedProbe {
+                seen: None,
+                world_gone: false,
+            };
+        }
+    };
+    if matches!(
+        child_seen,
+        Some(Seen::Waiting {
+            step: Step::Attached,
+            ..
+        })
+    ) && cdp.sync_closed_shadow_roots(&session, ctx, sync_mode).await
+    {
+        child_seen = match page
+            .call_in_typed::<_, Seen>(&session, ctx, &CHECK_SCRIPT, probe_arg)
+            .await
+        {
+            Ok(seen) => seen,
+            Err(Unanswered::WorldGone) => {
+                cdp.forget_guard_world_on((&session, &frame_id), ctx);
+                world_gone = true;
+                None
+            }
+            Err(Unanswered::Failed(_)) => None,
+        };
+    }
+    let Some(mut seen) = child_seen else {
+        return IsolatedProbe {
+            seen: None,
+            world_gone,
+        };
+    };
+    if matches!(
+        seen,
+        Seen::Waiting {
+            step: Step::Attached,
+            ..
+        }
+    ) {
+        return IsolatedProbe {
+            seen: None,
+            world_gone,
+        };
+    }
+    if let Seen::Armed {
+        ref mut x,
+        ref mut y,
+        ..
+    } = seen
+    {
+        let Some((ox, oy)) = cdp.child_frame_offset(owner_chain).await else {
+            let _ = page
+                .call_in_typed::<_, DisarmOutcome>(&session, ctx, DISARM, &())
+                .await;
+            return IsolatedProbe {
+                seen: None,
+                world_gone,
+            };
+        };
+        *x += ox;
+        *y += oy;
+    }
+    turn.focus_child_frame(session, frame_id, ctx);
+    IsolatedProbe {
+        seen: Some(seen),
+        world_gone,
+    }
+}
+
 /// Fallback probe when the main frame's light DOM and open shadow roots found
 /// no match for an action: resolves closed author shadow roots in the main
 /// frame, then probes same-origin iframes and cross-origin OOPIFs (including
@@ -2347,7 +2604,7 @@ async fn probe_isolated_action(
     mut extras: CheckExtras<'_>,
     slice: Duration,
     sync_mode: SyncMode,
-) -> Option<Seen> {
+) -> Result<IsolatedProbe, CallError> {
     let cdp = CdpPage::of(page);
     let target = Target::Locator(
         request.locator.selector,
@@ -2367,88 +2624,58 @@ async fn probe_isolated_action(
     // 1. Closed author shadow roots in the main frame.
     if let Ok(main_ctx) = turn.main_guard_world().await
         && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
-        && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
-        && !matches!(
-            seen,
-            Seen::Waiting {
-                step: Step::Attached,
-                ..
-            }
-        )
     {
-        return Some(seen);
+        match turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await {
+            Ok(Some(seen))
+                if !matches!(
+                    seen,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        ..
+                    }
+                ) =>
+            {
+                return Ok(IsolatedProbe {
+                    seen: Some(seen),
+                    world_gone: false,
+                });
+            }
+            Err(Unanswered::WorldGone) => {
+                return Ok(IsolatedProbe {
+                    seen: None,
+                    world_gone: true,
+                });
+            }
+            Err(Unanswered::Failed(error)) => return Err(error),
+            Ok(_) => {}
+        }
     }
 
     // 2. Child frames (same-origin iframes and cross-origin OOPIFs) and any
     //    closed author shadow roots inside them.
+    let mut world_gone = false;
     for child in cdp.child_frames().await {
-        let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
-            continue;
-        };
-        let mut child_seen = match page
-            .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
-            .await
-        {
-            Ok(seen) => seen,
-            Err(Unanswered::WorldGone) => {
-                cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
-                continue;
-            }
-            Err(Unanswered::Failed(_)) => continue,
-        };
-        if matches!(
-            child_seen,
-            Some(Seen::Waiting {
-                step: Step::Attached,
-                ..
-            })
-        ) && cdp
-            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
-            .await
-        {
-            child_seen = match page
-                .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
-                .await
-            {
-                Ok(seen) => seen,
-                Err(Unanswered::WorldGone) => {
-                    cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
-                    continue;
-                }
-                Err(Unanswered::Failed(_)) => continue,
-            };
+        let probed = probe_child_frame_action(
+            page,
+            &cdp,
+            (child.session, child.frame_id, &child.owner_chain),
+            turn,
+            &probe_arg,
+            sync_mode,
+        )
+        .await;
+        world_gone |= probed.world_gone;
+        if let Some(seen) = probed.seen {
+            return Ok(IsolatedProbe {
+                seen: Some(seen),
+                world_gone,
+            });
         }
-        let Some(mut seen) = child_seen else {
-            continue;
-        };
-        if matches!(
-            seen,
-            Seen::Waiting {
-                step: Step::Attached,
-                ..
-            }
-        ) {
-            continue;
-        }
-        if let Seen::Armed {
-            ref mut x,
-            ref mut y,
-            ..
-        } = seen
-        {
-            let Some((ox, oy)) = cdp.child_frame_offset(&child.owner_chain).await else {
-                let _ = page
-                    .call_in_typed::<_, DisarmOutcome>(&child.session, ctx, DISARM, &())
-                    .await;
-                continue;
-            };
-            *x += ox;
-            *y += oy;
-        }
-        turn.focus_child_frame(child.session, child.frame_id, ctx);
-        return Some(seen);
     }
-    None
+    Ok(IsolatedProbe {
+        seen: None,
+        world_gone,
+    })
 }
 
 /// Calls `CHECK_SCRIPT` on the page's main frame for an isolated wait probe,

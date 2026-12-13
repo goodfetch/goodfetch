@@ -2139,10 +2139,11 @@ fn drag_phase2_timeout_is_non_retryable_with_observed() {
     assert_eq!(presses, 1);
 }
 
-/// `track_forced_dispatch` reports dispatched only when `mark_forced_dispatch`
-/// ran under `forced: true`, fires `on_cancel` when dropped after forced
-/// dispatch, and skips `on_cancel` on pre-dispatch drop or non-forced calls
-/// (#4783).
+/// `track_forced_dispatch` returns a [`ForcedDispatchGuard`] that reports
+/// dispatched only when `mark_forced_dispatch` ran under `forced: true`, stays
+/// armed across the post-action provenance await until `.disarm()`, fires
+/// `on_cancel` on drop whenever dispatched (including after `mark_dispatched()`),
+/// and skips `on_cancel` once disarmed or on pre-dispatch drop (#4783).
 #[test]
 fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch() {
     use goodfetch_engine::sync::{AtomicU64, Ordering};
@@ -2151,7 +2152,8 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
     runtime.block_on(async {
         let cancel_calls = Arc::new(AtomicU64::new(0));
 
-        let (res, dispatched) = super::track_forced_dispatch(
+        // 1. Pre-dispatch failure: `dispatched() == false`, drop before disarm does NOT fire.
+        let (res, guard) = super::track_forced_dispatch(
             true,
             async { Err::<(), &str>("target_unsupported") },
             || {
@@ -2159,12 +2161,15 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
             },
         )
         .await;
+        let dispatched = guard.dispatched();
+        drop(guard);
         assert_eq!(
             (res, dispatched, cancel_calls.load(Ordering::SeqCst)),
             (Err("target_unsupported"), false, 0)
         );
 
-        let (res, dispatched) = super::track_forced_dispatch(
+        // 2. Post-dispatch failure disarmed after provenance finishes: `on_cancel` does NOT fire.
+        let (res, guard) = super::track_forced_dispatch(
             true,
             async {
                 super::mark_forced_dispatch(true);
@@ -2175,11 +2180,43 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
             },
         )
         .await;
+        let dispatched = guard.dispatched();
+        guard.disarm();
         assert_eq!(
             (res, dispatched, cancel_calls.load(Ordering::SeqCst)),
             (Err("post_dispatch_err"), true, 0)
         );
 
+        // 3. Cancelled during the post-action provenance await (dropped before `disarm()`):
+        //    `on_cancel` MUST fire so provenance is never lost.
+        let (res, guard) = super::track_forced_dispatch(
+            true,
+            async {
+                super::mark_forced_dispatch(true);
+                Err::<(), &str>("post_dispatch_err")
+            },
+            || {
+                cancel_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!((res, guard.dispatched()), (Err("post_dispatch_err"), true));
+        drop(guard);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+
+        // 4. `outcome.is_ok()` path: `guard.mark_dispatched()` arms cancellation
+        //    during `trace::provenance(...).await` even if the inner future did not
+        //    call `mark_forced_dispatch`; dropping before `disarm()` fires `on_cancel`.
+        let (res, guard) = super::track_forced_dispatch(true, async { Ok::<(), &str>(()) }, || {
+            cancel_calls.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!((res, guard.dispatched()), (Ok(()), false));
+        guard.mark_dispatched();
+        drop(guard);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 2);
+
+        // 5. Cancelled mid-future after `mark_forced_dispatch(true)`: fires `on_cancel`.
         let counter = Arc::clone(&cancel_calls);
         {
             let fut = super::track_forced_dispatch(
@@ -2195,8 +2232,9 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
             tokio::pin!(fut);
             let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
         }
-        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 3);
 
+        // 6. Cancelled mid-future BEFORE dispatch: does NOT fire `on_cancel`.
         let counter = Arc::clone(&cancel_calls);
         {
             let fut = super::track_forced_dispatch(
@@ -2211,7 +2249,7 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
             tokio::pin!(fut);
             let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
         }
-        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 3);
     });
 }
 
@@ -2231,11 +2269,12 @@ fn click_events_includes_auxclick() {
 /// document (e.g. aborted/stopped load or download), `guard::act` disarms the
 /// armed guard bundle so subsequent non-guard input is never cancelled; when a
 /// new document commits instead, no extra `disarm()` is sent (#4783).
-#[test]
-fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit() {
+#[rstest::rstest]
+#[case::same_document(false)]
+#[case::committed(true)]
+fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit(#[case] committed: bool) {
     let runtime = goodfetch_test_support::runtime();
-    for committed in [false, true] {
-        runtime.block_on(async {
+    runtime.block_on(async {
             let clock = Clock::paused(SystemTime::UNIX_EPOCH);
             let env = TestEnv::new();
             let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
@@ -2403,7 +2442,6 @@ fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit() {
             drop((owner, live, driver, played));
             tokio::join!(engine, connection);
         });
-    }
 }
 
 /// Dropping a `locator.drag_to` future mid-Phase 2 (while the left button is
@@ -2411,6 +2449,10 @@ fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit() {
 /// `mouseReleased` at the last drag coordinate with zero `CdpPendingOrphans`
 /// (#4783).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "scripted CDP test drives two-phase drag through Phase 2 cancellation and verifies HeldPointer release"
+)]
 fn drag_to_dropped_mid_phase2_releases_held_pointer_without_pending_orphans() {
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
@@ -2557,4 +2599,199 @@ fn drag_to_dropped_mid_phase2_releases_held_pointer_without_pending_orphans() {
         tokio::join!(engine, connection);
         assert_eq!(work.read(Row::CdpPendingOrphans), 0);
     });
+}
+
+#[derive(Clone, Copy)]
+enum ForcedMutateMode {
+    WorldGoneThenWait,
+    CrashError,
+    Unsupported,
+    HangUntilDeadline,
+}
+
+/// Forced `mutates_in_check` actions (such as `SelectOption`) mark both
+/// `dispatched` and `FORCED_DISPATCHED` before running `check_once`, keep them
+/// across `WorldGone`, CDP errors, and hangs (producing non-retryable errors
+/// with `observed` on timeout), and clear them on pre-mutation `Unsupported`
+/// (#4783).
+#[rstest::rstest]
+#[case::world_gone_then_wait(ForcedMutateMode::WorldGoneThenWait)]
+#[case::crash_error(ForcedMutateMode::CrashError)]
+#[case::unsupported(ForcedMutateMode::Unsupported)]
+#[case::hang_until_deadline(ForcedMutateMode::HangUntilDeadline)]
+fn forced_mutates_in_check_tracks_dispatch_across_world_gone_error_hang_and_clears_on_unsupported(
+    #[case] mode: ForcedMutateMode,
+) {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let env = TestEnv::new();
+            let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+            let (driver, mut played, mut connection) = played_page();
+            let page_id = PageId("page-1".to_owned());
+            let session_id = SessionId("s-1".to_owned());
+            let cell = Arc::new(watch::Sender::new(page_id.clone()));
+            let parts = page_owner_tests::parts(
+                (&cell, &driver, &live),
+                &Dialogs::default(),
+                (
+                    started(cell.subscribe(), &driver, &live),
+                    hold_serving(&cell.subscribe(), &session_side()),
+                ),
+            );
+            let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session_tasks, session_tasks.child()),
+                &tracing::Span::none(),
+                (parts, GestureOrder::new().0),
+                CallError::new(
+                    &CLOSED,
+                    "the page is closed",
+                    &json!({ "page_id": page_id }),
+                ),
+                &Metrics::default(),
+            );
+            let mut request = click_request(
+                Duration::from_millis(200),
+                &live,
+                &owner,
+                &page_id,
+                &session_id,
+            );
+            request.operation = "locator.select_option";
+            request.force = true;
+            request.action = Action::SelectOption(vec![SelectOption {
+                value: Some("fr".to_owned()),
+                label: None,
+                index: None,
+            }]);
+
+            let mut check_calls = 0usize;
+            let (outcome, forced_guard) = {
+                let tracked = super::track_forced_dispatch(
+                    true,
+                    act(&driver, request, &clock),
+                    || {},
+                );
+                tokio::pin!(tracked);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut tracked => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("connection ended early"),
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default();
+                            match method {
+                                "Page.createIsolatedWorld" => {
+                                    played
+                                        .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                        .await;
+                                }
+                                "Runtime.evaluate" => {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                        )])
+                                        .await;
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    check_calls += 1;
+                                    match mode {
+                                        ForcedMutateMode::WorldGoneThenWait if check_calls == 1 => {
+                                            played
+                                                .send(&[json!({
+                                                    "id": command["id"],
+                                                    "sessionId": replay::SESSION,
+                                                    "error": {
+                                                        "code": -32000,
+                                                        "message": "Cannot find context with specified id",
+                                                    },
+                                                })])
+                                                .await;
+                                        }
+                                        ForcedMutateMode::WorldGoneThenWait => {
+                                            clock.sleep(Duration::from_millis(250)).await;
+                                            let value = json!({
+                                                "state": "waiting",
+                                                "step": "attached",
+                                                "observed": "no element matches",
+                                            });
+                                            played
+                                                .send(&[replay::answer(
+                                                    &command,
+                                                    json!({ "result": { "type": "object", "value": value } }),
+                                                )])
+                                                .await;
+                                        }
+                                        ForcedMutateMode::CrashError => {
+                                            played
+                                                .send(&[json!({
+                                                    "id": command["id"],
+                                                    "sessionId": replay::SESSION,
+                                                    "error": {
+                                                        "code": -32000,
+                                                        "message": "Target crashed",
+                                                    },
+                                                })])
+                                                .await;
+                                        }
+                                        ForcedMutateMode::Unsupported => {
+                                            let value = json!({
+                                                "state": "unsupported",
+                                                "accepts": "a <select> element",
+                                                "found": "<div>",
+                                            });
+                                            played
+                                                .send(&[replay::answer(
+                                                    &command,
+                                                    json!({ "result": { "type": "object", "value": value } }),
+                                                )])
+                                                .await;
+                                        }
+                                        ForcedMutateMode::HangUntilDeadline => {
+                                            // Hold the reply; paused clock auto-advances to `left + SLICE`.
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let forced_dispatched = forced_guard.dispatched();
+            forced_guard.disarm();
+            let error = outcome.expect_err("expected forced mutates_in_check scenario to fail");
+            match mode {
+                ForcedMutateMode::WorldGoneThenWait | ForcedMutateMode::HangUntilDeadline => {
+                    assert_eq!(error.code(), "deadline_exceeded");
+                    assert!(!error.retryable(), "must not be retryable: {error:?}");
+                    assert!(
+                        error.details().and_then(|d| d.get("observed")).is_some(),
+                        "expected observed detail: {:?}",
+                        error.details()
+                    );
+                    assert!(forced_dispatched, "expected forced_dispatched=true");
+                }
+                ForcedMutateMode::CrashError => {
+                    assert!(!error.retryable(), "crash after dispatch must not be retryable");
+                    assert!(forced_dispatched, "expected forced_dispatched=true on crash");
+                }
+                ForcedMutateMode::Unsupported => {
+                    assert_eq!(error.code(), "target_unsupported");
+                    assert!(
+                        !forced_dispatched,
+                        "pre-mutation target_unsupported must clear forced_dispatched"
+                    );
+                }
+            }
+            session_tasks.cancel();
+            session_tasks.stop().await;
+            drop((owner, live, driver, played));
+            tokio::join!(engine, connection);
+        });
 }

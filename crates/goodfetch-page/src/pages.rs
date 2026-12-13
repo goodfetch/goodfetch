@@ -2734,7 +2734,7 @@ impl Pages {
                 "unguarded": true,
             })
         });
-        let (outcome, forced_dispatched) = guard::track_forced_dispatch(
+        let (outcome, forced_guard) = Box::pin(guard::track_forced_dispatch(
             forced,
             gesture(
                 &page,
@@ -2753,13 +2753,15 @@ impl Pages {
                     });
                 }
             },
-        )
+        ))
         .await;
-        if let Some(entry) = entry
-            && (outcome.is_ok() || forced_dispatched)
+        if let Some(entry) = entry.as_ref()
+            && (outcome.is_ok() || forced_guard.dispatched())
         {
-            trace::provenance(&page.run.trace, entry).await;
+            forced_guard.mark_dispatched();
+            trace::provenance(&page.run.trace, entry.clone()).await;
         }
+        forced_guard.disarm();
         let outcome = outcome?;
         if let Some(pending) = outcome.needs_human_pause.clone() {
             let pause_params = goodfetch_protocol::page::pause::PagePauseParams {

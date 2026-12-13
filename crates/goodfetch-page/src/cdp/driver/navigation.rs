@@ -552,12 +552,6 @@ impl Navigation {
         None
     }
 
-    /// Whether the navigation the main frame was asked for ended (#1766).
-    #[cfg(test)]
-    pub(super) fn requested_ended(&self) -> bool {
-        self.requested_end(false, false).is_some()
-    }
-
     /// How the `expected` navigation ended, once it did: where it arrived,
     /// once its document reached the state `wait_until` names, or why it
     /// reached no document; `superseded` says the engine started another

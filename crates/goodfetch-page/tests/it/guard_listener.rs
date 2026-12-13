@@ -551,6 +551,10 @@ fn read_forced_provenance(home: &std::path::Path) -> Vec<serde_json::Value> {
 /// site retries safely within the original deadline and succeeds once (#4783).
 /// Covers: operation:locator.click, error:deadline_exceeded
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end IT exercises delivered-press uncertainty, early suppression retry, and middle-click auxclick in one browser session"
+)]
 fn delivered_press_with_intercepted_release_stops_non_retryably_while_early_suppression_retries() {
     let gate = RecordingGate::new();
     let mut settings = Map::new();

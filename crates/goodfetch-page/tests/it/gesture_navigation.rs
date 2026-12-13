@@ -384,15 +384,23 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
 fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_cleanly() {
     let gate = RecordingGate::new();
     let mut settings = Map::new();
-    // `timeout.navigation` (1800 ms) exceeds `timeout.action + SLICE` (1300 ms)
-    // so only a settlement running outside the action deadline can report
-    // `waited_for: navigation` under `timeout.navigation`.
+    // `timeout.navigation` (3500 ms) exceeds `timeout.action + SLICE` (1300 ms)
+    // and stays well below `/catalog/2`'s 8 s server delay so only a settlement
+    // running outside the action deadline can report `waited_for: navigation`
+    // under `timeout.navigation`.
     settings.insert(
         "timeout".to_owned(),
-        json!({ "action": 300, "navigation": 1800 }),
+        json!({ "action": 300, "navigation": 3_500 }),
     );
     with_handler_page(&gate, settings, async |program| {
-        program.goto(SLOW, "/catalog/1").await;
+        let start_url = program.proving_ground.url(SLOW, "/catalog/1");
+        let went = program
+            .on_page("page.goto", json!({ "url": start_url, "timeout": 30_000 }))
+            .await;
+        assert!(
+            went.get("result").is_some(),
+            "`page.goto` to {start_url} failed: {went}"
+        );
         let page = program.page.clone();
 
         // 1. Same-document `#section` navigation ends cleanly without timeout.

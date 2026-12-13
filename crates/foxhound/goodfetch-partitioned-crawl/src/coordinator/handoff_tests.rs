@@ -42,13 +42,16 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-use super::handoff::{ListDomainsHandler, PartitionMembershipHook, ResolveForwardOwnerHandler};
-use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
+use super::handoff::{
+    ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
+};
+use super::{HOST_HANDLES_UNINITIALIZED, PendingAddedHandoff, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
     PEER_ACTIVATE_DOMAIN, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS,
-    PEER_PUBLISH_MAP, PublishMapRequest, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
+    PEER_PUBLISH_MAP, PublishMapRequest, RemoveMemberMapRequest, ResolveForwardOwnerRequest,
+    ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord, STORE_STATEMENTS};
@@ -758,6 +761,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         Some(&peer),
         || run_index,
         Clock::system,
+        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
     );
 
     let crawl_id = RunId::parse("h3-epoch-crawl").unwrap();
@@ -865,6 +869,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         Some(&peer),
         || run_index_2,
         Clock::system,
+        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
     );
     fresh_state.persist_record_async(record_e3).await;
     assert_eq!(
@@ -1643,6 +1648,7 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         Some(&peer),
         || run_index.clone(),
         || clock,
+        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
     );
     EndedOwnerResolveFixture {
         _env: env,
@@ -1870,4 +1876,252 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
         },
     )
     .await;
+}
+
+/// Regression for #4512 (Review #207 #1, Disprove #208 #4): once the bounded
+/// member-addition reconciler exhausts `RECONCILE_MAX_ATTEMPTS` and exits while
+/// `pending_added_handoffs` remains non-empty, a subsequent peer withdrawal via
+/// `RemoveMemberMapHandler` or `on_member_removed` MUST respawn reconciliation
+/// and clear the withdrawn-target pending handoff instead of stalling forever.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises both on_member_removed and RemoveMemberMapHandler respawn paths after RECONCILE_MAX_ATTEMPTS exhaustion"
+)]
+async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler() {
+    for use_remove_handler in [false, true] {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let version = ProductVersion::parse("0.1.0").unwrap();
+        let clock = Clock::system();
+        let crawl_id = RunId::parse(if use_remove_handler {
+            "reconcile-respawn-handler"
+        } else {
+            "reconcile-respawn-hook"
+        })
+        .unwrap();
+        let p0 = RunId::parse(&format!("{crawl_id}-p0")).unwrap();
+        let p1 = RunId::parse(&format!("{crawl_id}-p1")).unwrap();
+        let map_e2 = PartitionMap::new(
+            2,
+            vec![
+                PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: p0.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                },
+                PartitionSlot {
+                    partition: 1,
+                    member: "worker-b".to_owned(),
+                    run_id: p1.clone(),
+                    peer_address: "worker-b:9672".to_owned(),
+                },
+            ],
+        );
+
+        let withdrawn_drain_seen = Arc::new(Mutex::new(false));
+        let withdrawn_drain_for_peer = Arc::clone(&withdrawn_drain_seen);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            move |method, payload| {
+                if method == PEER_DRAIN_DOMAINS {
+                    let req: DrainDomainsRequest = serde_json::from_value(payload.clone()).unwrap();
+                    if req.reconcile_withdrawn_target {
+                        *withdrawn_drain_for_peer.lock() = true;
+                        let domains: Vec<String> =
+                            req.moves.into_iter().map(|m| m.domain_key).collect();
+                        return Ok(serde_json::to_value(DrainDomainsResponse {
+                            handed_off: domains,
+                        })
+                        .unwrap());
+                    }
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "transient drain failure",
+                    ));
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |method, params| {
+                if method == RUN_PROGRESS_READ.name {
+                    let run_id = params["run_id"].as_str().unwrap_or_default();
+                    return Ok(running_progress_json(run_id));
+                }
+                Ok(json!({ "ok": true }))
+            },
+        ));
+
+        let run_index = RunIndex::of(
+            env.home().join("0.1").join("run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let ctx = GroupMembershipContext {
+            peer: Arc::clone(&peer),
+            home: Home::new(env.home().to_path_buf()),
+            product_version: version.clone(),
+            task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+            run_index: run_index.clone(),
+            clock,
+        };
+        state.remember_membership_context(&ctx);
+        state.cache_record(PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: map_e2,
+            created_at: 100,
+            domain_keys: BTreeMap::new(),
+            start_params: None,
+            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        });
+        let pending_item = PendingAddedHandoff {
+            map_epoch: 2,
+            source_peer_address: "lead:9671".to_owned(),
+            mv: DomainMove {
+                domain_key: "alpha.test".to_owned(),
+                from_partition: 0,
+                from_member: "lead".to_owned(),
+                from_run_id: p0.clone(),
+                to_partition: 1,
+                to_member: "worker-b".to_owned(),
+                to_run_id: p1.clone(),
+                to_peer_address: "worker-b:9672".to_owned(),
+                map_epoch: 2,
+            },
+        };
+        state.record_pending_added_handoffs(&crawl_id, vec![pending_item]);
+        super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
+
+        // Advance paused virtual time long enough for all 40 attempts to exhaust.
+        for _ in 0..80 {
+            tokio::time::advance(Duration::from_millis(300)).await;
+            tokio::task::yield_now().await;
+            if !state.reconcilers.lock().active.contains_key(&crawl_id) {
+                break;
+            }
+        }
+        assert!(
+            !state.reconcilers.lock().active.contains_key(&crawl_id),
+            "reconciler should have exited after exhausting RECONCILE_MAX_ATTEMPTS"
+        );
+        assert_eq!(
+            state.pending_added_handoffs(&crawl_id).len(),
+            1,
+            "exhausted pending handoff remains fenced until membership changes"
+        );
+
+        // Now withdraw `worker-b` via either `RemoveMemberMapHandler` or `on_member_removed`.
+        if use_remove_handler {
+            let handler = RemoveMemberMapHandler(Arc::clone(&state));
+            handler
+                .handle(
+                    "worker-b".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(RemoveMemberMapRequest {
+                        crawl_id: crawl_id.clone(),
+                        member: "worker-b".to_owned(),
+                        moving_domains: vec!["alpha.test".to_owned()],
+                        hold_by_member: BTreeMap::new(),
+                        confirm_fenced: Vec::new(),
+                        from_removal_drain: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        } else {
+            let hook = PartitionMembershipHook(Arc::clone(&state));
+            hook.on_member_removed("worker-b".to_owned(), ctx).await;
+        }
+
+        // Advance virtual time so the respawned reconciler runs.
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            if state.pending_added_handoffs(&crawl_id).is_empty() {
+                break;
+            }
+        }
+        assert!(
+            *withdrawn_drain_seen.lock(),
+            "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must trigger withdrawn-target drain"
+        );
+        assert!(
+            state.pending_added_handoffs(&crawl_id).is_empty(),
+            "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must clear pending_added_handoffs"
+        );
+
+        owner.stop().await;
+    }
+}
+
+/// Regression for #4512 (Disprove #208 #4): `try_finish_reconciler` must refuse
+/// to retire an active reconciler when a concurrent wake bumped `seq` OR when
+/// new `pending_added_handoffs` arrived between the sweep and retirement, so
+/// newly queued handoffs are never stranded without a running reconciler.
+#[tokio::test]
+async fn try_finish_reconciler_refuses_retire_when_new_work_or_wake_arrives() {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl_id = RunId::parse("reconcile-race-crawl").unwrap();
+    let p0 = RunId::parse("reconcile-race-crawl-p0").unwrap();
+    let p1 = RunId::parse("reconcile-race-crawl-p1").unwrap();
+    let pending = PendingAddedHandoff {
+        map_epoch: 2,
+        source_peer_address: "lead:9671".to_owned(),
+        mv: DomainMove {
+            domain_key: "beta.test".to_owned(),
+            from_partition: 0,
+            from_member: "lead".to_owned(),
+            from_run_id: p0,
+            to_partition: 1,
+            to_member: "worker-b".to_owned(),
+            to_run_id: p1,
+            to_peer_address: "worker-b:9672".to_owned(),
+            map_epoch: 2,
+        },
+    };
+
+    let (reconciler_id, rx) = state
+        .ensure_reconciler_channel(&crawl_id)
+        .expect("initial reconciler channel created");
+    let super::ReconcileControl::Active(seq1) = *rx.borrow() else {
+        panic!("expected Active initial state");
+    };
+
+    // Case 1: New pending handoff recorded BEFORE `ensure_reconciler_channel`
+    // wakes the channel (`seq` is still `seq1`), non-exhausted retire MUST NOT
+    // remove the active reconciler.
+    state.record_pending_added_handoffs(&crawl_id, vec![pending.clone()]);
+    assert!(
+        !state.try_finish_reconciler(&crawl_id, reconciler_id, seq1, false),
+        "must not retire while new pending_added_handoffs exist"
+    );
+    assert!(state.reconcilers.lock().active.contains_key(&crawl_id));
+
+    // Case 2: Concurrent `ensure_reconciler_channel` wakes the channel (`seq`
+    // advances past `seq1`), both non-exhausted and exhausted retires at `seq1`
+    // MUST return false so the running task loops again.
+    assert!(state.ensure_reconciler_channel(&crawl_id).is_none());
+    state.clear_pending_added_handoffs(&crawl_id);
+    assert!(
+        !state.try_finish_reconciler(&crawl_id, reconciler_id, seq1, false),
+        "must not retire when seq advanced past observed_seq"
+    );
+    assert!(
+        !state.try_finish_reconciler(&crawl_id, reconciler_id, seq1, true),
+        "exhausted retire must also yield when concurrent wake advanced seq"
+    );
+
+    // Case 3: Once the reconciler observes the latest seq and pending is empty,
+    // retirement succeeds cleanly and frees the slot for future spawns.
+    let super::ReconcileControl::Active(seq2) = *rx.borrow() else {
+        panic!("expected Active woken state");
+    };
+    assert_ne!(seq2, seq1);
+    assert!(state.try_finish_reconciler(&crawl_id, reconciler_id, seq2, false));
+    assert!(!state.reconcilers.lock().active.contains_key(&crawl_id));
 }

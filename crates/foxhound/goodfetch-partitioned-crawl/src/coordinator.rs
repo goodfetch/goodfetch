@@ -26,7 +26,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
 use goodfetch_engine::settings::Opening;
-use goodfetch_engine::tasks::BlockingThreads;
+use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_engine::{
     Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
@@ -270,6 +270,10 @@ struct HostHandles {
     run_index: Option<RunIndex>,
     /// Engine clock for deterministic retry and commit-wait sleeps (ADR 0059).
     clock: Option<Clock>,
+    /// Tracked task starter from the engine's task owner so peer-extension
+    /// handlers (`RemoveMemberMapHandler`) can respawn the member-addition
+    /// handoff reconciler without holding `EngineContext` or `Runs` (#4512).
+    task_starter: Option<TaskStarter>,
 }
 
 /// Identity of one source-to-target domain handoff activation on a receiver,
@@ -868,6 +872,14 @@ impl State {
             .remove(crawl_id);
     }
 
+    fn has_pending_added_handoffs(&self, crawl_id: &RunId) -> bool {
+        self.registry
+            .read()
+            .pending_added_handoffs
+            .get(crawl_id)
+            .is_some_and(|items| !items.is_empty())
+    }
+
     fn ensure_reconciler_channel(
         &self,
         crawl_id: &RunId,
@@ -911,7 +923,44 @@ impl State {
         }
     }
 
-    fn finish_reconciler(&self, crawl_id: &RunId, reconciler_id: u64) {
+    /// Atomically retires `reconciler_id` for `crawl_id` only when no
+    /// concurrent wake bumped `ReconcileControl::Active(seq)` past
+    /// `observed_seq` and (unless `exhausted`) no new `pending_added_handoffs`
+    /// were recorded after the last sweep (#4512).
+    fn try_finish_reconciler(
+        &self,
+        crawl_id: &RunId,
+        reconciler_id: u64,
+        observed_seq: u64,
+        exhausted: bool,
+    ) -> bool {
+        let mut table = self.reconcilers.lock();
+        let Some((id, tx)) = table.active.get(crawl_id) else {
+            return true;
+        };
+        if *id != reconciler_id {
+            return true;
+        }
+        let current = *tx.borrow();
+        match current {
+            ReconcileControl::Cancelled => {
+                table.active.remove(crawl_id);
+                true
+            }
+            ReconcileControl::Active(current_seq) => {
+                if current_seq != observed_seq {
+                    return false;
+                }
+                if !exhausted && self.has_pending_added_handoffs(crawl_id) {
+                    return false;
+                }
+                table.active.remove(crawl_id);
+                true
+            }
+        }
+    }
+
+    fn finish_cancelled_reconciler(&self, crawl_id: &RunId, reconciler_id: u64) {
         let mut table = self.reconcilers.lock();
         if table
             .active
@@ -1112,6 +1161,14 @@ impl State {
         let run_index = host.run_index.clone()?;
         let clock = host.clock?;
         Some((peer, run_index, clock))
+    }
+
+    fn reconciler_handles(&self) -> Option<(Arc<dyn GroupPeer>, Clock, TaskStarter)> {
+        let host = self.host.lock();
+        let peer = host.peer_weak.as_ref().and_then(Weak::upgrade)?;
+        let clock = host.clock?;
+        let task_starter = host.task_starter.clone()?;
+        Some((peer, clock, task_starter))
     }
 
     fn active_protected_crawls(&self) -> BTreeSet<RunId> {
@@ -1365,6 +1422,7 @@ impl State {
         peer: Option<&Arc<dyn GroupPeer>>,
         run_index: impl FnOnce() -> RunIndex,
         clock: impl FnOnce() -> Clock,
+        task_starter: impl FnOnce() -> TaskStarter,
     ) -> Option<PathBuf> {
         let mut host = self.host.lock();
         if host.store_path.is_none() {
@@ -1381,6 +1439,9 @@ impl State {
         }
         if host.clock.is_none() {
             host.clock = Some(clock());
+        }
+        if host.task_starter.is_none() {
+            host.task_starter = Some(task_starter());
         }
         host.store_path.clone()
     }
@@ -1399,6 +1460,7 @@ impl State {
             peer.as_ref(),
             || context.engine().run_index().clone(),
             || context.engine().clock(),
+            || context.engine().task_starter().clone(),
         )
     }
 
@@ -1409,6 +1471,7 @@ impl State {
             Some(&ctx.peer),
             || ctx.run_index.clone(),
             || ctx.clock,
+            || ctx.task_starter.clone(),
         );
         self.hydrate_from_path_if_needed(path);
     }
@@ -4267,6 +4330,7 @@ mod tests {
             Some(&peer),
             || run_index,
             Clock::system,
+            || goodfetch_engine::tasks::TaskStarter::clone(&owner),
         );
 
         let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
@@ -4714,6 +4778,7 @@ mod tests {
             None,
             || run_index,
             Clock::system,
+            || goodfetch_engine::tasks::TaskStarter::clone(&owner),
         );
 
         let register = RegisterHandler(Arc::clone(&state));

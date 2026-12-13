@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use goodfetch_crawl::partition::DomainHandoffSnapshot;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{
     CallError, GroupMembershipContext, GroupMembershipHook, GroupPeer, PeerExtensionAnswer,
     PeerExtensionHandler, RunIndex,
@@ -561,7 +562,7 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
                 if let Some(peer) = state.peer() {
                     broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
                 }
-                state.wake_reconciler(&req.crawl_id);
+                wake_or_spawn_added_handoff_reconciler(&state, &req.crawl_id, None);
             }
             if !req.from_removal_drain
                 && let Some(peer) = state.peer()
@@ -2534,31 +2535,99 @@ async fn drain_and_activate_added_domains(
     ensure_added_handoff_reconciler(Arc::clone(state), crawl_id.clone(), ctx);
 }
 
-fn ensure_added_handoff_reconciler(
+pub(super) fn ensure_added_handoff_reconciler(
     state: Arc<State>,
     crawl_id: RunId,
     ctx: &GroupMembershipContext,
 ) {
+    ensure_added_handoff_reconciler_with_handles(
+        state,
+        crawl_id,
+        Arc::clone(&ctx.peer),
+        ctx.clock,
+        &ctx.task_starter,
+        false,
+    );
+}
+
+fn wake_or_spawn_added_handoff_reconciler(
+    state: &Arc<State>,
+    crawl_id: &RunId,
+    ctx: Option<&GroupMembershipContext>,
+) {
+    if !state.has_pending_added_handoffs(crawl_id) {
+        state.wake_reconciler(crawl_id);
+        return;
+    }
+    if let Some(ctx) = ctx {
+        ensure_added_handoff_reconciler_with_handles(
+            Arc::clone(state),
+            crawl_id.clone(),
+            Arc::clone(&ctx.peer),
+            ctx.clock,
+            &ctx.task_starter,
+            true,
+        );
+    } else if let Some((peer, clock, starter)) = state.reconciler_handles() {
+        ensure_added_handoff_reconciler_with_handles(
+            Arc::clone(state),
+            crawl_id.clone(),
+            peer,
+            clock,
+            &starter,
+            true,
+        );
+    } else {
+        state.wake_reconciler(crawl_id);
+    }
+}
+
+fn ensure_added_handoff_reconciler_with_handles(
+    state: Arc<State>,
+    crawl_id: RunId,
+    peer: Arc<dyn GroupPeer>,
+    clock: Clock,
+    starter: &TaskStarter,
+    run_immediately: bool,
+) {
     let Some((reconciler_id, mut control_rx)) = state.ensure_reconciler_channel(&crawl_id) else {
         return;
     };
-    let peer = Arc::clone(&ctx.peer);
-    let clock = ctx.clock;
-    let starter = ctx.task_starter.clone();
     let task_starter = starter.clone();
     starter.spawn(async move {
         let mut attempts = 0_u32;
         let mut backoff = RECONCILE_INITIAL_BACKOFF;
+        let mut run_now = run_immediately;
         loop {
-            let woken_by_change = tokio::select! {
-                () = task_starter.cancelled() => break,
-                changed = control_rx.changed() => {
-                    if changed.is_err() || *control_rx.borrow() == ReconcileControl::Cancelled {
+            let woken_by_change = if run_now {
+                run_now = false;
+                if task_starter.is_cancelled() {
+                    state.finish_cancelled_reconciler(&crawl_id, reconciler_id);
+                    break;
+                }
+                true
+            } else {
+                tokio::select! {
+                    () = task_starter.cancelled() => {
+                        state.finish_cancelled_reconciler(&crawl_id, reconciler_id);
                         break;
                     }
-                    true
+                    changed = control_rx.changed() => {
+                        if changed.is_err() || *control_rx.borrow() == ReconcileControl::Cancelled {
+                            state.finish_cancelled_reconciler(&crawl_id, reconciler_id);
+                            break;
+                        }
+                        true
+                    }
+                    () = clock.sleep(backoff) => false,
                 }
-                () = clock.sleep(backoff) => false,
+            };
+            let observed_seq = match *control_rx.borrow_and_update() {
+                ReconcileControl::Active(seq) => seq,
+                ReconcileControl::Cancelled => {
+                    state.finish_cancelled_reconciler(&crawl_id, reconciler_id);
+                    break;
+                }
             };
             if woken_by_change {
                 backoff = RECONCILE_INITIAL_BACKOFF;
@@ -2566,7 +2635,13 @@ fn ensure_added_handoff_reconciler(
             let (has_remaining, made_progress) =
                 reconcile_added_handoffs_once(&state, &peer, &crawl_id).await;
             if !has_remaining {
-                break;
+                if state.try_finish_reconciler(&crawl_id, reconciler_id, observed_seq, false) {
+                    break;
+                }
+                attempts = 0;
+                backoff = RECONCILE_INITIAL_BACKOFF;
+                run_now = true;
+                continue;
             }
             if made_progress {
                 attempts = 0;
@@ -2575,18 +2650,24 @@ fn ensure_added_handoff_reconciler(
                 if !woken_by_change {
                     attempts = attempts.saturating_add(1);
                     if attempts >= RECONCILE_MAX_ATTEMPTS {
-                        tracing::warn!(
-                            crawl_id = %crawl_id,
-                            attempts,
-                            "member-addition handoff reconciliation exhausted bounded retries; leaving un-drained domains fenced"
-                        );
-                        break;
+                        if state.try_finish_reconciler(&crawl_id, reconciler_id, observed_seq, true)
+                        {
+                            tracing::warn!(
+                                crawl_id = %crawl_id,
+                                attempts,
+                                "member-addition handoff reconciliation exhausted bounded retries; leaving un-drained domains fenced"
+                            );
+                            break;
+                        }
+                        attempts = 0;
+                        backoff = RECONCILE_INITIAL_BACKOFF;
+                        run_now = true;
+                        continue;
                     }
                 }
                 backoff = backoff.saturating_mul(2).min(RECONCILE_MAX_BACKOFF);
             }
         }
-        state.finish_reconciler(&crawl_id, reconciler_id);
     });
 }
 
@@ -2809,12 +2890,19 @@ impl GroupMembershipHook for PartitionMembershipHook {
                         Some((new_map, hold_by_member))
                     })
                 else {
+                    if state.has_pending_added_handoffs(&record.crawl_id) {
+                        wake_or_spawn_added_handoff_reconciler(
+                            &state,
+                            &record.crawl_id,
+                            Some(&ctx),
+                        );
+                    }
                     continue;
                 };
                 trace_publish_map(new_map.map_epoch);
                 state.persist_record_async(updated).await;
                 broadcast_publish_map(&ctx.peer, &record.crawl_id, &new_map, &hold_by_member).await;
-                state.wake_reconciler(&record.crawl_id);
+                wake_or_spawn_added_handoff_reconciler(&state, &record.crawl_id, Some(&ctx));
             }
         })
     }

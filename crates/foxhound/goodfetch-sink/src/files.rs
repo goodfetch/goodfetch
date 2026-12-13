@@ -161,7 +161,9 @@ pub trait FileDestination: Send {
         key: &str,
         bytes: Vec<u8>,
         run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error>;
+    ) -> Result<PutOutcome, Self::Error> {
+        self.put_part_chunks(key, vec![Bytes::from(bytes)], run)
+    }
 
     /// Atomically publishes one complete Export part at `key` from streamed,
     /// non-contiguous compressed chunks so destinations that support chunked

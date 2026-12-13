@@ -2,8 +2,15 @@
 //! issue 1162): delivers committed Records to PostgreSQL or Supabase (direct
 //! PostgreSQL connection) in every write mode (`append`, `upsert`,
 //! `insert_only`, `replace`, `history`) with transactional epoch fencing
-//! (`GuaranteeClass::Fenced`), native `ON CONFLICT` handling, schema evolution
+//! (`GuaranteeClass::Fenced`), batched `UNNEST` writes (`<= 3` SQL round trips
+//! per batch), intra-batch Upsert conflict-key deduplication, schema evolution
 //! via [`TableSchema`], and `SqlState` failure translation.
+//!
+//! Size: one concern, the PostgreSQL/Supabase transactional sink boundary
+//! (connection/TLS setup, epoch fence, coalesced schema evolution, batched
+//! `UNNEST` SQL planner and executor, prepared-statement cache, and error
+//! translation) kept together so the steady-state planner and live executor
+//! share one SQL shape and round-trip invariant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};

@@ -31,13 +31,16 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
+#[path = "bench_harness/mod.rs"]
+mod bench_harness;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bench_harness::{hello_line, send_line, sent_html};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
@@ -49,11 +52,10 @@ use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
-use goodfetch_fetch_tier::{Body, FetchTiers, Headers, Hop, Reuse, Sending, Sent, Transport};
+use goodfetch_fetch_tier::{FetchTiers, Hop, Reuse, Sending, Sent, Transport};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::home::RUN_FILE;
-use goodfetch_test_client::Hello;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -64,14 +66,6 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const HOST: &str = "adr0103.test";
 const SESOI_MARGIN_PCT: f64 = 5.0;
 
-struct FixedBody(Option<Bytes>);
-
-impl Body for FixedBody {
-    fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
-        Box::pin(std::future::ready(Ok(self.0.take())))
-    }
-}
-
 struct SyntheticSite;
 
 impl Transport for SyntheticSite {
@@ -81,20 +75,7 @@ impl Transport for SyntheticSite {
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>\
              <body><h1>Page {path}</h1><p>Committed snapshot record for {path}.</p></body></html>"
         );
-        let headers: Headers = [("content-type", "text/html; charset=utf-8".to_owned())]
-            .into_iter()
-            .collect();
-        Box::pin(std::future::ready(Ok(Sent {
-            status: 200,
-            headers,
-            body: Box::new(FixedBody(Some(Bytes::from(body)))),
-            reused: true,
-            decoded: false,
-            certificate_exception: None,
-            custom_tls: false,
-            origin: None,
-            forwarded: false,
-        })))
+        Box::pin(std::future::ready(Ok(sent_html(200, body))))
     }
 }
 
@@ -111,15 +92,6 @@ struct RunMeasurement {
     max_cursor_during_crawl: u64,
     paused_held_cursor: Option<u64>,
     final_cursor_after_resume: u64,
-}
-
-async fn send_line(writer: &mut transport::ConnectionWriter, msg: &str) {
-    writer
-        .write_all(msg.as_bytes())
-        .await
-        .expect("invariant: write line");
-    writer.write_all(b"\n").await.expect("invariant: newline");
-    writer.flush().await.expect("invariant: flush");
 }
 
 fn spawn_dataset_readers(
@@ -208,15 +180,7 @@ async fn drive_reader_client(
 ) -> (f64, f64, u64, Option<u64>) {
     let (reader, mut writer) = dialer.connect().await.expect("invariant: connect").split();
     let mut lines = BufReader::new(reader).lines();
-    let hello = Hello::needing(Product::Foxhound)
-        .id("hello")
-        .surface(Surface::Rust)
-        .with(|p| {
-            p.product_version = ProductVersion::parse("1.4.0").expect("invariant: 1.4.0");
-        })
-        .message()
-        .to_string();
-    send_line(&mut writer, &hello).await;
+    send_line(&mut writer, &hello_line()).await;
     let _ = lines.next_line().await.expect("invariant: hello reply");
 
     let t0 = Instant::now();

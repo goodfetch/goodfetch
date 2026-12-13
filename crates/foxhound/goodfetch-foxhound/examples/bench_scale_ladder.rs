@@ -15,12 +15,15 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
+#[path = "bench_harness/mod.rs"]
+mod bench_harness;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use bytes::Bytes;
+use bench_harness::{hello_line, send_line, sent_html};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -31,10 +34,9 @@ use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
-use goodfetch_fetch_tier::{Body, FetchTiers, Headers, Hop, Reuse, Sending, Sent, Transport};
+use goodfetch_fetch_tier::{FetchTiers, Hop, Reuse, Sending, Sent, Transport};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{ProductVersion, Surface};
-use goodfetch_test_client::Hello;
+use goodfetch_protocol::connection::ProductVersion;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -43,14 +45,6 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const HOST: &str = "scale-ladder.test";
 const ADR0025_SCALES: [usize; 4] = [1, 8, 64, 256];
-
-struct FixedBody(Option<Bytes>);
-
-impl Body for FixedBody {
-    fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
-        Box::pin(std::future::ready(Ok(self.0.take())))
-    }
-}
 
 struct ScaleSite {
     pages: usize,
@@ -74,30 +68,8 @@ impl Transport for ScaleSite {
                  <body><h1>Page {path}</h1><p>Scale ladder content for {path}.</p></body></html>"
             )
         };
-        let headers: Headers = [("content-type", "text/html; charset=utf-8".to_owned())]
-            .into_iter()
-            .collect();
-        Box::pin(std::future::ready(Ok(Sent {
-            status: 200,
-            headers,
-            body: Box::new(FixedBody(Some(Bytes::from(body)))),
-            reused: true,
-            decoded: false,
-            certificate_exception: None,
-            custom_tls: false,
-            origin: None,
-            forwarded: false,
-        })))
+        Box::pin(std::future::ready(Ok(sent_html(200, body))))
     }
-}
-
-async fn send_line(writer: &mut transport::ConnectionWriter, msg: &str) {
-    writer
-        .write_all(msg.as_bytes())
-        .await
-        .expect("invariant: write line");
-    writer.write_all(b"\n").await.expect("invariant: newline");
-    writer.flush().await.expect("invariant: flush");
 }
 
 async fn drive_scale_client(
@@ -107,15 +79,7 @@ async fn drive_scale_client(
 ) -> u64 {
     let (reader, mut writer) = dialer.connect().await.expect("invariant: connect").split();
     let mut lines = BufReader::new(reader).lines();
-    let hello = Hello::needing(Product::Foxhound)
-        .id("hello")
-        .surface(Surface::Rust)
-        .with(|params| {
-            params.product_version = ProductVersion::parse("1.4.0").expect("invariant: 1.4.0");
-        })
-        .message()
-        .to_string();
-    send_line(&mut writer, &hello).await;
+    send_line(&mut writer, &hello_line()).await;
     let _ = lines.next_line().await.expect("invariant: hello reply");
     send_line(&mut writer, &start_req.to_string()).await;
 

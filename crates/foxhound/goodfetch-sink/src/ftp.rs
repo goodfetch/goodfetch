@@ -304,15 +304,6 @@ impl FileDestination for FtpDestination {
         Ok(probe_from_keys(&self.prefix, run, &self.sink_name, files))
     }
 
-    fn put_part(
-        &mut self,
-        key: &str,
-        bytes: Vec<u8>,
-        run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        self.put_part_chunks(key, vec![bytes::Bytes::from(bytes)], run)
-    }
-
     fn put_part_chunks(
         &mut self,
         key: &str,

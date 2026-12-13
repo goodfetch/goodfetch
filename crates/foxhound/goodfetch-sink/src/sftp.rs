@@ -331,15 +331,6 @@ impl FileDestination for SftpDestination {
         handle.block_on(self.probe_async(run))
     }
 
-    fn put_part(
-        &mut self,
-        key: &str,
-        bytes: Vec<u8>,
-        run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        self.put_part_chunks(key, vec![bytes::Bytes::from(bytes)], run)
-    }
-
     fn put_part_chunks(
         &mut self,
         key: &str,

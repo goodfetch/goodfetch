@@ -29,13 +29,16 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
+#[path = "bench_harness/mod.rs"]
+mod bench_harness;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use bytes::Bytes;
+use bench_harness::{hello_line, send_line, sent_html};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -49,7 +52,7 @@ use goodfetch_engine::tls::ExceptionUsed;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{CallContext, CallError, Channel, Dependencies, Engine, Identity};
 use goodfetch_fetch_tier::{
-    Body, BuiltIn, FetchTiers, Headers, Hop, PooledSession, Reuse, Sending, Sent, Transport,
+    BuiltIn, FetchTiers, Hop, PooledSession, Reuse, Sending, Sent, Transport,
 };
 use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
@@ -59,13 +62,12 @@ use goodfetch_page::page_value::{
     Opening, OwnFetch, PageValue, ServedFormatsAhead,
 };
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
 };
 use goodfetch_protocol::run::RunId;
-use goodfetch_test_client::Hello;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -73,14 +75,6 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const HOST: &str = "auto-ladder.test";
-
-struct FixedBody(Option<Bytes>);
-
-impl Body for FixedBody {
-    fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
-        Box::pin(std::future::ready(Ok(self.0.take())))
-    }
-}
 
 struct MixedSite {
     http_static_hits: Arc<AtomicU64>,
@@ -120,20 +114,7 @@ impl Transport for MixedSite {
             self.http_js_hits.fetch_add(1, Ordering::Relaxed);
         }
         let (status, body) = Self::html_for_http(&path);
-        let headers: Headers = [("content-type", "text/html; charset=utf-8".to_owned())]
-            .into_iter()
-            .collect();
-        Box::pin(std::future::ready(Ok(Sent {
-            status,
-            headers,
-            body: Box::new(FixedBody(Some(Bytes::from(body)))),
-            reused: true,
-            decoded: false,
-            certificate_exception: None,
-            custom_tls: false,
-            origin: None,
-            forwarded: false,
-        })))
+        Box::pin(std::future::ready(Ok(sent_html(status, body))))
     }
 }
 
@@ -419,15 +400,6 @@ fn provenance_counts(home: &Path) -> BTreeMap<String, u64> {
     counts
 }
 
-async fn send_line(writer: &mut transport::ConnectionWriter, msg: &str) {
-    writer
-        .write_all(msg.as_bytes())
-        .await
-        .expect("invariant: write line");
-    writer.write_all(b"\n").await.expect("invariant: newline");
-    writer.flush().await.expect("invariant: flush");
-}
-
 fn parse_pages_per_rung() -> usize {
     let mut args = std::env::args().skip(1);
     let mut per_rung = 260_usize; // 520 total pages default (500+-page mixed route)
@@ -498,15 +470,7 @@ async fn drive_auto_ladder_client(
 ) -> Vec<Value> {
     let (reader, mut writer) = dialer.connect().await.expect("invariant: connect").split();
     let mut lines = BufReader::new(reader).lines();
-    let hello = Hello::needing(Product::Foxhound)
-        .id("hello")
-        .surface(Surface::Rust)
-        .with(|params| {
-            params.product_version = ProductVersion::parse("1.4.0").expect("invariant: 1.4.0");
-        })
-        .message()
-        .to_string();
-    send_line(&mut writer, &hello).await;
+    send_line(&mut writer, &hello_line()).await;
     let _ = lines.next_line().await.expect("invariant: hello reply");
     send_line(&mut writer, &start_req.to_string()).await;
 

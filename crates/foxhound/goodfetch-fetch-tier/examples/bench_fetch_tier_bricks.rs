@@ -85,20 +85,21 @@ impl Specimens {
             zstd::stream::encode_all(plain_bytes.as_slice(), 3).expect("invariant: zstd encode"),
         );
 
-        // Windows-1252 encoded HTML with accented characters (0xE9 = é, 0x80 = €).
-        let mut win1252 =
-            b"<!DOCTYPE html><html><head><title>Prix</title></head><body><h1>Caf\xe9 12\x80</h1>"
-                .to_vec();
+        // Windows-1252 encoded HTML with accented characters (é = 0xE9, € = 0x80).
+        let mut win1252_text = String::from(
+            "<!DOCTYPE html><html><head><title>Prix</title></head><body><h1>Café 12€</h1>",
+        );
         for _ in 0..64 {
-            win1252.extend_from_slice(b"<p>Cr\xe8me br\xfbl\xe9e \xe0 9\x80.</p>");
+            win1252_text.push_str("<p>Crème brûlée à 9€.</p>");
         }
-        win1252.extend_from_slice(b"</body></html>");
+        win1252_text.push_str("</body></html>");
+        let (win1252, _, _) = encoding_rs::WINDOWS_1252.encode(&win1252_text);
 
         Self {
             plain_utf8: Bytes::from(plain_bytes),
             gzip_utf8,
             zstd_utf8,
-            win1252_html: Bytes::from(win1252),
+            win1252_html: Bytes::from(win1252.into_owned()),
         }
     }
 }

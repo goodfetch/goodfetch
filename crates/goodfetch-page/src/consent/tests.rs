@@ -154,6 +154,7 @@ impl Harness {
                     run_index: live.run.engine.run_index().clone(),
                     audit: live.run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&accepted_consent),
+                    navigation_provenance: live.run.navigation_provenance.clone(),
                 },
                 &sheets,
                 &walls,
@@ -362,6 +363,7 @@ fn page_check_waits_for_consent_start_over_cdp_and_counts_two_reads() {
                         wait_limit: Duration::from_secs(30),
                     },
                     read_encoding: false,
+                    loader: Some("loader-1"),
                 },
             );
             tokio::pin!(detect_fut);

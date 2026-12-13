@@ -11,7 +11,6 @@
 //! judged the same way, so no document is read twice for it. A page later
 //! loaded on a domain blocking was learned off for is recorded too.
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
 use goodfetch_protocol::page::PageResponse;
@@ -24,6 +23,8 @@ use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
 use crate::interception::{self, Lists};
+use crate::navigation_provenance::NavigationKey;
+use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination, NavigationArrived};
 use crate::recovery;
 use crate::sessions::{OpenPage, PageEvent};
@@ -77,8 +78,10 @@ impl Pages {
             touched,
             ..
         } = &first;
+        let loader_id = PageEvents::loader_of(&response.request_id);
         let loaded = |domain| Loaded {
             page_id,
+            loader_id,
             session: &page.session,
             url: &response.url,
             domain,
@@ -92,12 +95,11 @@ impl Pages {
                 }
             }
             Lists::LearnedOff(domain) => {
-                trace::counted_provenance(
-                    &page.run,
-                    Row::NavigationProvenanceEntries,
-                    loaded(Some(&domain)).learned(),
-                )
-                .await;
+                let key = NavigationKey::new(page_id.clone(), loader_id);
+                page.run
+                    .navigation_provenance
+                    .record_filter_list_learned(&key);
+                trace::provenance_with(&page.run.trace, || loaded(Some(&domain)).learned()).await;
             }
             Lists::Off => {}
         }
@@ -161,7 +163,17 @@ impl Pages {
             }
             _ => false,
         };
-        self.retried(page_id, page, first_url, reason, passed).await;
+        let retry_loader = match &loaded {
+            Ok(Some((response, _, _, _))) => PageEvents::loader_of(&response.request_id).to_owned(),
+            _ => page
+                .owner
+                .events()
+                .document()
+                .map(|(loader, _, _)| loader)
+                .unwrap_or_default(),
+        };
+        self.retried(page_id, page, &retry_loader, first_url, reason, passed)
+            .await;
         match loaded {
             Ok(Some((response, judged, retry_block, consent_observed))) => {
                 if passed {
@@ -170,6 +182,8 @@ impl Pages {
                         consent_observed,
                     })
                 } else {
+                    recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader))
+                        .await;
                     Ok(ChallengeRetryResult::NotCleared {
                         response,
                         judged,
@@ -287,8 +301,19 @@ impl Pages {
             Ok(Some((_, judged, block, _))) => passed(&reason, judged, block.as_ref()),
             _ => false,
         };
-        self.retried(page_id, page, &first.response.url, reason, passed)
-            .await;
+        let retry_loader = match &loaded {
+            Ok(Some((response, _, _, _))) => PageEvents::loader_of(&response.request_id).to_owned(),
+            _ => PageEvents::loader_of(&first.response.request_id).to_owned(),
+        };
+        self.retried(
+            page_id,
+            page,
+            &retry_loader,
+            &first.response.url,
+            reason,
+            passed,
+        )
+        .await;
         let Some((response, judged, block, consent_observed)) = loaded? else {
             return Ok((Navigated { response: None }, ConsentObserved::None));
         };
@@ -334,11 +359,14 @@ impl Pages {
 
     /// Records in Provenance that the page `page_id`'s document at `url`
     /// was loaded once more with blocking off for `reason`, and whether that
-    /// load `passed`, which learns blocking off for its domain.
+    /// load `passed`, which learns blocking off for its domain. Accounted
+    /// separately from C4's ordinary and consent Provenance bounds (ADR 0047,
+    /// ADR 0140 Q4).
     async fn retried(
         &self,
         page_id: &PageId,
         page: &OpenPage,
+        loader_id: &str,
         url: &str,
         reason: Reason,
         passed: bool,
@@ -348,18 +376,18 @@ impl Pages {
         } else {
             interception::domain_key(url)
         };
+        let key = NavigationKey::new(page_id.clone(), loader_id);
+        page.run
+            .navigation_provenance
+            .record_filter_list_retry(&key);
         let loaded = Loaded {
             page_id,
+            loader_id,
             session: &page.session,
             url,
             domain: domain.as_deref(),
         };
-        trace::counted_provenance(
-            &page.run,
-            Row::NavigationProvenanceEntries,
-            loaded.retried(&reason, passed),
-        )
-        .await;
+        trace::provenance_with(&page.run.trace, || loaded.retried(&reason, passed)).await;
     }
 }
 
@@ -436,6 +464,7 @@ fn passed(reason: &Reason, judged: &Result<(), CallError>, block: Option<&Block>
 /// The page whose document a Provenance entry names.
 struct Loaded<'a> {
     page_id: &'a PageId,
+    loader_id: &'a str,
     session: &'a SessionId,
     /// Its document's URL.
     url: &'a str,
@@ -465,6 +494,7 @@ impl Loaded<'_> {
         json!({
             "action": BLOCKING_OFF,
             "page_id": self.page_id,
+            "loader_id": self.loader_id,
             "session_id": self.session,
             "url": self.url,
             "domain": self.domain,

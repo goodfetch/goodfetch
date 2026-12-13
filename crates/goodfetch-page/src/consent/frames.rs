@@ -6,12 +6,16 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_protocol::page::PageId;
+
 use crate::cdp::{ExecutionContextId, FrameId, TargetSession};
+use crate::navigation_provenance::NavigationKey;
 
 /// The browser's ID of a document's load.
 type LoaderId = String;
 
-/// One frame's document, by the guard's world in it.
+/// One frame's document, by the guard's world in it, pinned to the owning
+/// main-frame navigation across frames and Page reuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
     /// The session of its target.
@@ -20,10 +24,18 @@ pub(super) struct Frame {
     pub(super) id: FrameId,
     /// The guard's world in its current document.
     pub(super) context: ExecutionContextId,
+    /// The owning main-frame navigation key (`page_id`, main `loader_id`)
+    /// snapshotted when this frame's document committed, so reusing a Page
+    /// cannot move a frame's evidence to the next document (ADR 0140 Q4).
+    pub(super) navigation: NavigationKey,
 }
 
 /// The page's frames.
 pub(super) struct Frames {
+    /// The page's own root target session.
+    page_session: TargetSession,
+    /// The page's own root main frame ID.
+    page_main_frame: FrameId,
     /// Each target's main frame: the page's own, and an iframe target's,
     /// whose ID is its target's.
     mains: BTreeMap<TargetSession, FrameId>,
@@ -33,6 +45,9 @@ pub(super) struct Frames {
     contexts: BTreeMap<(TargetSession, FrameId), ExecutionContextId>,
     /// The browser's ID of each frame's current document's load.
     loaders: BTreeMap<(TargetSession, FrameId), LoaderId>,
+    /// The owning main-frame navigation key snapshotted for each frame's
+    /// current document when it committed.
+    owning_navigations: BTreeMap<(TargetSession, FrameId), NavigationKey>,
 }
 
 impl Frames {
@@ -40,10 +55,13 @@ impl Frames {
     /// `main`.
     pub(super) fn new(page: TargetSession, main: FrameId) -> Self {
         Self {
+            page_session: page.clone(),
+            page_main_frame: main.clone(),
             mains: BTreeMap::from([(page, main)]),
             parents: BTreeMap::new(),
             contexts: BTreeMap::new(),
             loaders: BTreeMap::new(),
+            owning_navigations: BTreeMap::new(),
         }
     }
 
@@ -54,18 +72,37 @@ impl Frames {
         self.parents.insert(child.clone(), parent.clone());
     }
 
-    /// Records that `frame` of `session` committed `loader`, dropping any
-    /// prior document's guard world when `loader` differs from the current
-    /// one so late events and slower `begin` tasks cannot act on a stale load.
-    /// Returns `true` when `loader` is a new load for this frame and `false`
-    /// when it duplicates the frame's current loader.
-    pub(super) fn navigated(&mut self, session: &TargetSession, frame: &str, loader: &str) -> bool {
+    /// Records that `frame` of `session` committed `loader` under `page_id`,
+    /// dropping any prior document's guard world when `loader` differs from
+    /// the current one so late events and slower `begin` tasks cannot act on a
+    /// stale load. Pins subframes and out-of-process iframes to the page's
+    /// current main-frame navigation key so Page reuse never moves their
+    /// evidence to a subsequent navigation. Returns `true` when `loader` is a
+    /// new load for this frame and `false` when it duplicates the frame's
+    /// current loader.
+    pub(super) fn navigated(
+        &mut self,
+        session: &TargetSession,
+        frame: &str,
+        loader: &str,
+        page_id: &PageId,
+    ) -> bool {
         let key = (session.clone(), frame.to_owned());
         if self.loaders.get(&key).map(String::as_str) == Some(loader) {
             false
         } else {
             self.contexts.remove(&key);
-            self.loaders.insert(key, loader.to_owned());
+            self.loaders.insert(key.clone(), loader.to_owned());
+            let is_page_main = session == &self.page_session && frame == self.page_main_frame;
+            let navigation = if is_page_main {
+                NavigationKey::new(page_id.clone(), loader)
+            } else {
+                self.owning_navigations
+                    .get(&(self.page_session.clone(), self.page_main_frame.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| NavigationKey::new(page_id.clone(), loader))
+            };
+            self.owning_navigations.insert(key, navigation);
             true
         }
     }
@@ -127,10 +164,22 @@ impl Frames {
         self.contexts
             .iter()
             .find(|((owner, _), world)| owner == session && **world == context)
-            .map(|((session, frame), context)| Frame {
-                session: session.clone(),
-                id: frame.clone(),
-                context: *context,
+            .map(|((session, frame), context)| {
+                let key = (session.clone(), frame.clone());
+                let navigation = self
+                    .owning_navigations
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let fallback_loader = self.loaders.get(&key).cloned().unwrap_or_default();
+                        NavigationKey::new(PageId(String::new()), fallback_loader)
+                    });
+                Frame {
+                    session: session.clone(),
+                    id: frame.clone(),
+                    context: *context,
+                    navigation,
+                }
             })
     }
 
@@ -140,12 +189,16 @@ impl Frames {
         self.parents.remove(session);
         self.contexts.retain(|(owner, _), _| owner != session);
         self.loaders.retain(|(owner, _), _| owner != session);
+        self.owning_navigations
+            .retain(|(owner, _), _| owner != session);
     }
 
     /// `frame` of `session` detached.
     pub(super) fn forget_frame(&mut self, session: &TargetSession, frame: &FrameId) {
-        self.contexts.remove(&(session.clone(), frame.clone()));
-        self.loaders.remove(&(session.clone(), frame.clone()));
+        let key = (session.clone(), frame.clone());
+        self.contexts.remove(&key);
+        self.loaders.remove(&key);
+        self.owning_navigations.remove(&key);
     }
 
     /// The owners between `frame` and the page, innermost first: each

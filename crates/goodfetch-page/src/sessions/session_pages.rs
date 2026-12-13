@@ -604,6 +604,7 @@ impl Sessions {
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,
                 &taken_in.walls,

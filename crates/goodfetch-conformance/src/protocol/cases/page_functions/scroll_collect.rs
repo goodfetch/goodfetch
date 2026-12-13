@@ -14,7 +14,8 @@
 
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, WaitedFor};
 use goodfetch_protocol::page::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_FUNCTION_FAILED, PageFunctionFailedDetails,
+    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID,
+    PageFunctionFailedDetails, PageValueDirection, PageValueInvalidDetails, PageValueKind,
 };
 use goodfetch_protocol::page::read::PAGE_READ;
 use goodfetch_protocol::page::waits::LOCATOR_WAIT_FOR;
@@ -102,6 +103,7 @@ pub(crate) enum Case {
     Feed,
     StoppedShort,
     UnknownSize,
+    ArgumentAndNonJson,
     TimeoutAndThrow,
     Guard,
 }
@@ -119,6 +121,9 @@ impl Case {
             }
             "a-main-world-function-skips-the-rows-it-answers-null-for-on-a-list-of-unknown-size" => {
                 Self::UnknownSize
+            }
+            "a-scroll-collection-passes-its-one-json-argument-and-refuses-a-non-json-value" => {
+                Self::ArgumentAndNonJson
             }
             "a-scroll-collection-past-its-timeout-names-what-it-kept-and-a-throw-fails-as-evaluate-fails" => {
                 Self::TimeoutAndThrow
@@ -140,6 +145,7 @@ impl Case {
             Self::Feed => feed(connection, site, checks),
             Self::StoppedShort => stopped_short(connection, site, checks),
             Self::UnknownSize => unknown_size(connection, site, checks),
+            Self::ArgumentAndNonJson => argument_and_non_json(connection, site, checks),
             Self::TimeoutAndThrow => timeout_and_throw(connection, site, checks),
             Self::Guard => guard(connection, site, checks),
         }
@@ -339,6 +345,52 @@ fn unknown_size(connection: &mut Connection, site: &Site, checks: &mut Checks) -
                 "ended": "end_of_list",
                 "declared": "unknown",
             }),
+    );
+    finish_run(connection, run_id)
+}
+
+/// A scroll collection passes its one JSON argument to the page function on
+/// every step in the default isolated world, and refuses a row value outside
+/// JSON with `page_value_invalid` naming its path and kind (ADR 0085).
+fn argument_and_non_json(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-scroll-collect-arg";
+    let list = json!({ "declared": 80, "total": 80, "first": 40, "batch": 40 });
+    let Some(page) = on_a_list(connection, site, (run_id, &json!({})), &list, checks)? else {
+        return Ok(());
+    };
+    let answer = scroll_collected(
+        connection,
+        (&page, ROWS),
+        "(row, arg) => { const n = Number(row.getAttribute('aria-rowindex')); return { key: `${arg.prefix}${n}`, value: `${arg.prefix}${n * arg.scale}` }; }",
+        &json!({ "arg": { "prefix": "item:", "scale": 10 }, "idle_steps": 1 }),
+    )?;
+    let expected: Vec<String> = (1_u64..=80).map(|n| format!("item:{}", n * 10)).collect();
+    checks.check(
+        format!("the one JSON argument reaches every row across scroll steps ({answer})"),
+        answer["result"] == json!({ "rows": expected, "ended": "end_of_list", "declared": 80 }),
+    );
+    let invalid = scroll_collected(
+        connection,
+        (&page, ROWS),
+        "(row) => ({ key: row.dataset.key, value: row })",
+        &json!({ "idle_steps": 1 }),
+    )?;
+    checks.check(
+        format!(
+            "a row value holding a DOM node raises `{}` naming its path and kind ({invalid})",
+            PAGE_VALUE_INVALID.name
+        ),
+        details::<PageValueInvalidDetails>(&invalid, PAGE_VALUE_INVALID.name).is_some_and(
+            |details| {
+                details.direction == PageValueDirection::Result
+                    && details.kind == PageValueKind::Node
+                    && details.path == "$.rows[0].value"
+            },
+        ),
     );
     finish_run(connection, run_id)
 }

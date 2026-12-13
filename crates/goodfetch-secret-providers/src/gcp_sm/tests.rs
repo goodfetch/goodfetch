@@ -116,6 +116,10 @@ fn the_key_file_signs_an_rs256_jwt_for_its_token_endpoint() {
     let decoded = |part: &str| -> serde_json::Value {
         serde_json::from_slice(&BASE64URL_NOPAD.decode(part.as_bytes()).unwrap()).unwrap()
     };
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let rs256 = rustls::crypto::ring::default_provider()
         .signature_verification_algorithms
         .mapping

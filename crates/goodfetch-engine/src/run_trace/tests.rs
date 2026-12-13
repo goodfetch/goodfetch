@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use goodfetch_protocol::home::{RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS};
+use goodfetch_protocol::home::{
+    RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
+};
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
@@ -18,7 +20,7 @@ use serde_json::json;
 
 use goodfetch_counted_work::{CountedWork, Row};
 
-use super::{RequestLog, RunTrace};
+use super::{NotificationFailure, RequestLog, RunTrace};
 use crate::mask::{Mask, Masks, Reach, Redaction};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
@@ -104,6 +106,55 @@ fn the_provenance_log_writes_a_resolved_value_only_when_its_runs_redaction_is_of
         std::fs::read_to_string(env.folder().join(RUN_TRACE_PROVENANCE)).unwrap(),
         written
     );
+}
+
+#[rstest]
+#[case::redaction_on(Redaction::On, "ops-%proxy.password%")]
+#[case::redaction_off(Redaction::Off, "ops-pa ss\"w/rd>?9~")]
+fn the_notification_failure_log_masks_secrets_and_round_trips(
+    #[case] redaction: Redaction,
+    #[case] expected_channel: &str,
+) {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace = trace(&owner, &env, redaction, &CountedWork::default());
+    let failure = NotificationFailure {
+        channel: "ops-pa ss\"w/rd>?9~".to_owned(),
+        failure: "server_error".to_owned(),
+        event_id: "run_r1_run_failed".to_owned(),
+        event: "run_failed".to_owned(),
+        attempt: 0,
+        transient: true,
+        occurred_at: std::time::SystemTime::UNIX_EPOCH,
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace.notification_failure(&failure).await.unwrap();
+        trace
+            .stop_for_storage(
+                env.folder().to_path_buf(),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        // Entries after storage-critical stop are ignored.
+        trace.notification_failure(&failure).await.unwrap();
+    });
+
+    let raw = std::fs::read_to_string(env.folder().join(RUN_TRACE_NOTIFICATIONS)).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected 1 failure line + 1 stop mark: {raw}"
+    );
+    let parsed: NotificationFailure = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parsed.channel, expected_channel);
+    assert_eq!(parsed.failure, "server_error");
+    assert_eq!(parsed.event_id, "run_r1_run_failed");
+    assert_eq!(parsed.event, "run_failed");
+    assert_eq!(parsed.attempt, 0);
+    assert!(parsed.transient);
+    assert_eq!(parsed.occurred_at, std::time::SystemTime::UNIX_EPOCH);
 }
 
 /// The Run's one writer holds its Provenance log's file (ADR 0140's E5):

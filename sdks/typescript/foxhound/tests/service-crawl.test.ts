@@ -76,7 +76,10 @@ serviceCrawl.handle(cookieLabel, async (context) => {
 /** Browser processes tied to this test's `GOODFETCH_HOME` via `--user-data-dir=`. */
 function browserProcesses(home: string): string[] {
   if (process.platform === "win32") return [];
-  const listed = execFileSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" });
+  const listed = execFileSync("ps", ["-axww", "-o", "pid=,args="], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   return listed
     .split("\n")
     .filter((line) => line.includes(home) && line.includes("--user-data-dir="));

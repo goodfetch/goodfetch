@@ -650,6 +650,16 @@ export class Page extends PageLocators implements AsyncDisposable {
   }
 
   /**
+   * Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+   *
+   * @experimental
+   */
+  async ariaSnapshot(options: { readonly boxes?: types.PageAriaSnapshotParams["boxes"] | undefined; readonly depth?: types.PageAriaSnapshotParams["depth"] | undefined; readonly mode?: types.PageAriaSnapshotParams["mode"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.AriaSnapshot["snapshot"]> {
+    warnExperimental("page.aria_snapshot");
+    return (await this.#host.call("page.aria_snapshot", defined({ pageId: this.#host.id, boxes: options.boxes, depth: options.depth, mode: options.mode }), { signal: options.signal })).snapshot;
+  }
+
+  /**
    * Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.
    *
    * @experimental
@@ -927,6 +937,16 @@ export class Locator extends LocatorMethods {
   constructor(host: HandleHost<types.Locator, CollieOperationTypes>) {
     super(host, "locator", "locator", { type: "Locator" });
     this.#host = host;
+  }
+
+  /**
+   * Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+   *
+   * @experimental
+   */
+  async ariaSnapshot(options: { readonly boxes?: types.LocatorAriaSnapshotParams["boxes"] | undefined; readonly depth?: types.LocatorAriaSnapshotParams["depth"] | undefined; readonly mode?: types.LocatorAriaSnapshotParams["mode"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.AriaSnapshot["snapshot"]> {
+    warnExperimental("locator.aria_snapshot");
+    return (await this.#host.call("locator.aria_snapshot", defined({ locator: this.#host.id, boxes: options.boxes, depth: options.depth, mode: options.mode }), { signal: options.signal })).snapshot;
   }
 
   /**

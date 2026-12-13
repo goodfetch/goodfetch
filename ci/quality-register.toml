@@ -132,9 +132,9 @@ removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#32
 
 [[exception]]
 id = "X20"
-rules = ["ADR 0071's +5 % comparison and ADR 0134's ceilings"]
+rules = ["ADR 0071's +5 % comparison, ADR 0134's ceilings, and ADR 0140's `drift.reference`"]
 path = "all"
-reason = "`GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164)"
+reason = "`GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc; extended to `drift.reference` on 2026-12-09, ADR 0140, while `drift-reference-not-measured` always fails). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164)"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
 removed_by = "#1933"
@@ -461,7 +461,7 @@ id = "F2.batches"
 path = "F2"
 family = "B1"
 unit = "runs"
-metric = "batches sealed early per Run, before their pages or their interval, beyond those of the calls no page makes again (0 at the per-attempt levels, where each write is its own batch)"
+metric = "batches sealed early per Run, before their planned pages, bytes or interval triggers, excluding explicit one-off calls classified separately (simultaneous planned triggers count once; 0 at the per-attempt levels, where each write is its own batch)"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
@@ -1278,7 +1278,7 @@ tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { text = "no cap yet (ADR 0140, open question 2)" }
-today = { by_kind = { click = 5, fill = 2, press = 4, human_input = 9.945 }, note = "a scroll collection's scroll and a separate human-like typing kind not run yet (#807, #1022)" }
+today = { by_kind = { click = 5, fill = 2, human_input = 9.945, press = 4, scroll_collect = 1 }, note = "a separate human-like typing kind not run yet (#1022)" }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2307,7 +2307,7 @@ today = { value = 234.45 }
 tolerance = 0
 exception = "X3"
 benchmark = "heap::crawl::in_memory_pages"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "F1.analysis_handoffs.handler"
@@ -2752,11 +2752,11 @@ metric = "every counted figure over the pinned reference build"
 tier = "telemetry"
 runs_at = "perf"
 scaling = "marginal_slope"
-contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13)" }
+contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13 and 2026-12-09)" }
 today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
 tolerance = 0
 benchmark = "xtask perf"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_per_url"
@@ -2771,7 +2771,7 @@ contract = { max = 8, text = "≤ 8 (ADR 0134)" }
 today = { value = 5.24, note = "(#2169, with the batch's visits memory holds until they are written; 4.14 without memory)" }
 tolerance = 0
 benchmark = "heap::frontier::enqueue"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_growth_per_url"
@@ -2786,7 +2786,7 @@ contract = { max = 8, text = "≤ 8 (ADR 0142)" }
 today = { value = 0.02, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::grow"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.heap_before_spill"
@@ -2801,7 +2801,7 @@ contract = { max = 95, text = "≤ 95 (ADR 0142)" }
 today = { value = 85.89, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::hold"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "run_state.heap_past_spill"
@@ -2816,7 +2816,7 @@ contract = { max = 110, text = "≤ 110 (ADR 0142: the budget + 10 %)" }
 today = { value = 101.49, note = "(#2169)" }
 tolerance = 0
 benchmark = "heap::frontier::spill"
-checked_by = "`xtask perf`"
+checked_by = "`just perf`"
 
 [[row]]
 id = "frontier.admission_ns_per_url"
@@ -2847,3 +2847,4 @@ contract = { text = "none: a ratchet (ADR 0072)" }
 today = { value = 88.61, note = "%" }
 tolerance = 0.005
 benchmark = "just coverage all"
+checked_by = "`just coverage all`"

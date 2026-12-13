@@ -1,0 +1,5 @@
+# Which of goodfetch-plugin-sink-mongodb's top-level modules may import which (ADR 0126).
+[modules]
+error = []
+mongo = ["error"]
+protocol = ["error", "mongo"]

@@ -441,9 +441,11 @@ async fn report_member_b_headroom(member_b: &PeerNode, clock: crate::clock::Cloc
             product_version: identity().product_version,
         },
     };
-    let _: PeerHeadroomReportResult = ask_lead(&kept_b, clock, GROUP_HEADROOM_REPORT, &report_b)
-        .await
-        .unwrap();
+    let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+    let _: PeerHeadroomReportResult =
+        ask_lead(&kept_b, clock, timeout, GROUP_HEADROOM_REPORT, &report_b)
+            .await
+            .unwrap();
 }
 
 async fn assert_live_view_redirect_and_relay(
@@ -547,9 +549,11 @@ async fn assert_peer_placement_and_zero_encode(
             ..MemberCapabilities::default()
         },
     };
-    let _: PeerHeadroomReportResult = ask_lead(&kept_c, clock, GROUP_HEADROOM_REPORT, &report_c)
-        .await
-        .unwrap();
+    let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+    let _: PeerHeadroomReportResult =
+        ask_lead(&kept_c, clock, timeout, GROUP_HEADROOM_REPORT, &report_c)
+            .await
+            .unwrap();
     let placed = member_a
         .peering
         .place_run(&PlacementRequest {

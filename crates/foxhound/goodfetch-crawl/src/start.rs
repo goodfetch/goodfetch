@@ -1,8 +1,5 @@
 //! `crawl.start` and Foxhound's crawl contribution (ADRs 0028, 0087, 0093
 //! and 0102): the start resolves the Run's settings, refused before the Run
-//!
-//! Size: one concern, wiring `crawl.start` (both standalone and Partitioned
-//! crawl member starts) into Foxhound's crawl contribution and `CrawlRuntime`.
 //! begins, begins a crawl's Run through the engine's Runs, its scope and
 //! bounds recorded and each seed admitted by the Frontier, under the Run's
 //! domain policy (`setting_invalid` for an entry that is no host), as its first work items,
@@ -110,6 +107,11 @@ use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
+/// Callback invoked when a crawl starts or resumes with its [`CallContext`] so
+/// sibling contributions (such as `goodfetch-partitioned-crawl`) can capture
+/// host engine handles during auto-resume on Daemon restart (#4504).
+pub type CallContextObserver = Arc<dyn Fn(&RunId, &CallContext) + Send + Sync>;
+
 /// Shared runtime handle for Foxhound's crawl contribution, allowing
 /// `goodfetch-partitioned-crawl` to start Partition Runs, route forwarded links
 /// through Run-state admission, flush Run-state batches before handoff, and
@@ -121,6 +123,7 @@ pub struct CrawlRuntime {
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
+    context_observer: Arc<OnceLock<CallContextObserver>>,
 }
 
 impl Default for CrawlRuntime {
@@ -139,7 +142,15 @@ impl CrawlRuntime {
             sinks,
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
+            context_observer: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Registers a [`CallContextObserver`] notified whenever a crawl resumes
+    /// through the engine's driver (including automatic group Run resume on
+    /// Worker Daemon restart before any local RPC arrives, #4504).
+    pub fn on_call_context(&self, observer: CallContextObserver) {
+        let _ = self.context_observer.set(observer);
     }
 
     /// Starts one Partition Run of a Partitioned crawl with its own
@@ -296,9 +307,10 @@ impl CrawlRuntime {
     }
 
     /// Fences `domains` on live Partition `run_id`, waits for their in-flight
-    /// requests to end, seals the current Run-state batch, extracts their
-    /// pending URLs, seen fingerprints and per-domain state, and removes them
-    /// from `run_id` (ADR 0054 and ADR 0142).
+    /// requests to end, seals the current Run-state batch, and exports their
+    /// pending URLs, seen fingerprints and per-domain state without deleting
+    /// source rows until [`Self::commit_drained_domain`] runs post-ack (ADR
+    /// 0054, ADR 0142, #4475).
     ///
     /// # Errors
     ///
@@ -307,7 +319,7 @@ impl CrawlRuntime {
     /// # Cancel safety
     ///
     /// Not cancel-safe: dropping the future after the command is sent may
-    /// leave the domains fenced or already drained without returning their
+    /// leave the domains fenced or draining out without returning their
     /// handoff snapshots to the caller.
     pub async fn fence_and_drain_domains(
         &self,
@@ -405,8 +417,13 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; the queued
-    /// unfence command may still lift the fence on the Partition actor.
+    /// Not cancel-safe once `clear_held_incoming_domains` commits in SQLite:
+    /// dropping the future after the SQLite write commits and before in-memory
+    /// `held_incoming` or the Partition actor unfence completes can leave the
+    /// durable sentinel cleared while the live actor still holds the domain
+    /// fenced until re-called or resumed. Dropping before the write commits
+    /// leaves both SQLite and in-memory fences intact; a queued unfence command
+    /// on the Partition actor may still lift the fence.
     pub async fn unfence_domains(
         &self,
         run_id: &RunId,
@@ -415,10 +432,178 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
+        if !domains.is_empty() {
+            let domains_for_write = domains.clone();
+            live.run
+                .state()
+                .write(move |connection| {
+                    crate::partition::clear_held_incoming_domains(connection, &domains_for_write)
+                })
+                .await
+                .map_err(|error| {
+                    CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        format!(
+                            "failed clearing durable held_incoming fence on `{run_id}`: {error}"
+                        ),
+                    )
+                })?;
+            live.invariants.clear_held_incoming(&domains);
+        }
         live.asking
             .unfence_domains(domains)
             .await
             .map_err(|error| map_handoff_state_error(run_id, "unfence domains", &error))
+    }
+
+    /// Persists the durable `__goodfetch_draining_out` sentinel in
+    /// `partition_domain_state` on live source Partition `run_id` before the
+    /// receiving Partition activates `domain_key`, closing the crash/resume
+    /// `NoConcurrentFetch` window between receiver activation and source row
+    /// cleanup (#4475, #4502).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; a queued write on
+    /// the Run-state writer may still commit the durable sentinel.
+    pub async fn mark_draining_out_durable(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(partition_not_live(run_id));
+        };
+        let domain_for_write = domain_key.clone();
+        live.run
+            .state()
+            .write(move |connection| {
+                crate::partition::mark_draining_out_domain(connection, &domain_for_write)
+            })
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!(
+                        "failed persisting durable draining_out fence for `{domain_key}` on `{run_id}`: {error}"
+                    ),
+                )
+            })?;
+        live.invariants.mark_draining_out(&[domain_key]);
+        Ok(())
+    }
+
+    /// Rolls back `draining_out` on surviving live source Partition `run_id`
+    /// when a live handoff fails pre-activation or returns `acked: false`:
+    /// clears any durable `__goodfetch_draining_out` sentinel, clears
+    /// in-memory `draining_out`, and unfences `domains` in the delivery loop
+    /// (even if clearing the SQLite sentinel fails after a failed pre-activation
+    /// write) so the surviving Partition resumes crawling them instead of
+    /// deadlocking in `Lifecycle::Running` (#4475).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe after the SQLite sentinel delete commits: dropping the
+    /// future between the SQLite delete and the actor unfence may leave the
+    /// live actor fenced until re-called or resumed.
+    pub async fn rollback_drained_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<(), CallError> {
+        if domains.is_empty() {
+            return Ok(());
+        }
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(partition_not_live(run_id));
+        };
+        let domains_for_write = domains.clone();
+        let sqlite_error = live
+            .run
+            .state()
+            .write(move |connection| {
+                crate::partition::clear_draining_out_domains(connection, &domains_for_write)
+            })
+            .await
+            .err();
+        live.invariants.clear_draining_out(&domains);
+        let unfence_result =
+            live.asking.unfence_domains(domains).await.map_err(|error| {
+                map_handoff_state_error(run_id, "rollback drained domains", &error)
+            });
+        if let Some(error) = sqlite_error {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed clearing durable draining_out fence on `{run_id}`: {error}"),
+            ));
+        }
+        unfence_result
+    }
+
+    /// Commits a previously drained domain's source-side deletion on live
+    /// Partition `run_id` after the receiving Partition durably acknowledged
+    /// and activated the handoff (#4475): deletes pending `work_items`,
+    /// `payloads`, pending `visited`, and `partition_domain_state` (including
+    /// `__goodfetch_draining_out`), updates `request_counts`, evicts deleted
+    /// pending visits from in-memory `UnwrittenVisits`, lifts the draining-out
+    /// fence, drops the domain from `Admission` and pending caches, and wakes
+    /// the delivery loop so an emptied Partition can finish.
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; a queued delete
+    /// on the Run-state writer may still commit.
+    pub async fn commit_drained_domain(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(partition_not_live(run_id));
+        };
+        let domain_for_write = domain_key.clone();
+        let drained = live
+            .run
+            .state()
+            .write(move |connection| {
+                work_items::remove_drained_domain(connection, &domain_for_write)
+            })
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!(
+                        "failed committing drained domain `{domain_key}` on `{run_id}`: {error}"
+                    ),
+                )
+            })?;
+        live.invariants
+            .frontier()
+            .forget_visited(&drained.deleted_pending_visits);
+        live.invariants
+            .commit_draining_out(&domain_key, drained.tally_delta);
+        live.invariants
+            .clear_held_incoming(std::slice::from_ref(&domain_key));
+        if let Err(error) = live.asking.finish_drained_domain(domain_key).await {
+            tracing::debug!(
+                %error,
+                run_id = %run_id,
+                "delivery loop closed before commit_drained_domain wake arrived"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -500,15 +685,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
     let sinks = runtime.sinks;
-    let starting = tiers.clone();
-    let serving = crawls.clone();
-    let run_handler_crawls = crawls.clone();
-    let run_hook_crawls = crawls.clone();
-    let enqueuing = crawls.clone();
-    let pushing = crawls.clone();
-    let retrying = crawls.clone();
-    let resuming = crawls.clone();
-    let staging = crawls.clone();
+    let (starting, serving, resuming) = (tiers.clone(), crawls.clone(), crawls.clone());
+    let context_observer = Arc::clone(&runtime.context_observer);
     let redeclared = runtime.redeclared.clone();
     let (redeclaring, redeclared_retry) = (redeclared.clone(), redeclared.clone());
     let pages = runtime.pages.clone();
@@ -525,26 +703,26 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         },
     );
     contribution
-        .with_handler(Handler::new(&CRAWL_START, move |params, context| {
-            start(
-                params,
-                context,
-                crawls.clone(),
-                (starting.clone(), sinks),
-                redeclared.clone(),
-                pages.clone(),
-            )
+        .with_handler(Handler::new(&CRAWL_START, {
+            let crawls = crawls.clone();
+            move |params, context| {
+                start(
+                    params,
+                    context,
+                    crawls.clone(),
+                    (starting.clone(), sinks),
+                    redeclared.clone(),
+                    pages.clone(),
+                )
+            }
         }))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
-        .with_handler(crate::run_handler::handler(
-            run_handler_crawls,
-            tiers.clone(),
-        ))
-        .with_handler(crate::run_hook::handler(run_hook_crawls, tiers.clone()))
-        .with_handler(enqueue::handler(enqueuing, tiers.clone()))
-        .with_handler(push::handler(pushing))
+        .with_handler(crate::run_handler::handler(crawls.clone(), tiers.clone()))
+        .with_handler(crate::run_hook::handler(crawls.clone(), tiers.clone()))
+        .with_handler(enqueue::handler(crawls.clone(), tiers.clone()))
+        .with_handler(push::handler(crawls.clone()))
         .with_handler(read_links)
         .with_handler(enqueue_links)
         .with_handler(enqueue_links_by_clicking)
@@ -554,7 +732,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
         .with_handler(read_failed_requests)
-        .with_handler(retry::handler(retrying, redeclared_retry))
+        .with_handler(retry::handler(crawls.clone(), redeclared_retry))
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
@@ -567,7 +745,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_report_part(Arc::new(crate::completeness::StoppedParts))
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
         .with_run_of_call(Arc::new(tiers.clone()))
-        .with_attempt_staging(Arc::new(staging))
+        .with_attempt_staging(Arc::new(crawls))
         .with_sampled_folder(
             goodfetch_engine::StorageHolds::from_shared_type(
                 &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
@@ -582,6 +760,9 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {
+                if let Some(observer) = context_observer.get() {
+                    observer(run.identity.id(), &context);
+                }
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
                 let opening = crawls.begin_opening(run.identity.id().clone());

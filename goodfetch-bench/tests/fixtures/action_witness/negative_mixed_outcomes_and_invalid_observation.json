@@ -1,0 +1,76 @@
+{
+  "arm": "playwright",
+  "expected_mode": "guard-on",
+  "adapter_ok": true,
+  "enforce_collie_provenance": false,
+  "planned_tasks": [
+    { "task": "actionability/1", "expectation": "expected_success" },
+    { "task": "actionability/2", "expectation": "expected_success" },
+    { "task": "actionability/8", "expectation": "expected_refusal" },
+    { "task": "actionability/9", "expectation": "expected_persistent_duplicate_refusal" },
+    { "task": "actionability/20", "expectation": "expected_success" }
+  ],
+  "summary": {
+    "guard_mode": "guard-on",
+    "force": false,
+    "actions_attempted": 7,
+    "actions_succeeded": 2,
+    "actionability_pages_ran": 4,
+    "actionability_pages_right": 2,
+    "actionability_results": [
+      {
+        "task": "actionability/1",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true
+      },
+      {
+        "task": "actionability/2",
+        "tool_succeeded": false,
+        "tool_error_code": "timeout",
+        "oracle_outcome": "failed",
+        "verified": false,
+        "actions_attempted": 1,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": true,
+        "oracle_missing_effects": 1
+      },
+      {
+        "task": "actionability/8",
+        "tool_succeeded": true,
+        "oracle_outcome": "false_success",
+        "verified": false,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true,
+        "oracle_extra_effects": 1
+      },
+      {
+        "task": "actionability/9",
+        "tool_succeeded": false,
+        "tool_error_code": "strict_mode_violation",
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": true
+      },
+      {
+        "task": "actionability/20",
+        "tool_succeeded": true,
+        "oracle_outcome": "unknown",
+        "verified": false,
+        "actions_attempted": 3,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": false,
+        "oracle_observation_error": "HTTP 502 from Proving ground /oracle"
+      }
+    ],
+    "provenance_unguarded_actions": null,
+    "provenance_forced_missing_unguarded": 0,
+    "cdp_commands": null
+  }
+}

@@ -14,11 +14,13 @@ publish.workspace = true
 # `xtask dependency-direction`).
 [dependencies]
 anyhow.workspace = true
+argon2 = { workspace = true, features = ["alloc"] }
 brotli.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
 data-encoding.workspace = true
 dom_query.workspace = true
+ed25519-dalek = { workspace = true, features = ["std"] }
 encoding_rs.workspace = true
 flate2.workspace = true
 form_urlencoded.workspace = true
@@ -30,6 +32,7 @@ hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "http1", "http2"] }
 loona-hpack.workspace = true
 p256 = { workspace = true, features = ["ecdsa", "pkcs8", "std"] }
+pbkdf2 = { workspace = true, features = ["hmac"] }
 pulldown-cmark.workspace = true
 # The online copy's client of the vendors' verification endpoints (#168);
 # the tests also use it as the HTTP fetch tier builds its transport, for the
@@ -45,6 +48,7 @@ schemars.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
+sfv.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 time.workspace = true
@@ -61,7 +65,6 @@ goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
 data-encoding.workspace = true
-ed25519-dalek = { workspace = true, features = ["std"] }
 flate2.workspace = true
 goodfetch-test-support.workspace = true
 indexmap = { workspace = true, features = ["std"] }

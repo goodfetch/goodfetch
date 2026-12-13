@@ -28,6 +28,7 @@ mod run;
 pub mod schedule;
 pub mod schema;
 pub mod sftp;
+pub mod sink_process;
 pub mod smtp_sink;
 mod sqlite;
 mod sync;
@@ -54,7 +55,7 @@ pub use ftp::{FtpDestination, FtpSinkError, map_ftp_error};
 pub use guarantee::{meets, require};
 pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
-pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts};
+pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
 pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
 pub use report::{SinkReportPart, SinkStateRow};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};
@@ -63,6 +64,11 @@ pub use schedule::{
     SinkNotificationEvent, next_retry,
 };
 pub use sftp::{SftpDestination, SftpError, map_sftp_error};
+pub use sink_process::{
+    CachedSinkProcess, ENGINE_VERSION, ENV_DATABASE, ENV_DESTINATION, ENV_PROCESS_DIR, ENV_TARGET,
+    Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink,
+    SinkProcessSpec, default_search_dirs, first_party_sink_process, map_sink_process_failure,
+};
 pub use smtp_sink::{SmtpError, SmtpSink, map_smtp_error};
 pub use sqlite::{SqliteError, SqliteSink};
 pub use throughput::{

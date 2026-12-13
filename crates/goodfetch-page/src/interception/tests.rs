@@ -14,7 +14,7 @@ use goodfetch_clean_up_rules::never_block::NeverBlock;
 use goodfetch_engine::CallError;
 use goodfetch_engine::egress::{Policy, RequestKind};
 use goodfetch_engine::entropy::Entropy;
-use goodfetch_engine::request_signing::RequestSigner;
+use goodfetch_engine::request_signing::{RequestSigner, SignatureProfile};
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::route::{RouteEnded, UrlMatcher};
@@ -281,6 +281,7 @@ fn signer() -> RequestSigner {
     RequestSigner::new(
         &SecretString::from(RFC_KEY.to_owned()),
         "https://bot.example",
+        SignatureProfile::Cloudflare,
         Entropy::seeded(1551),
     )
     .expect("the key signs")

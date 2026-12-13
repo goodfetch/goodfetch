@@ -36,12 +36,15 @@
 //! Size: one concern, the Proving ground's server-side observation store and
 //! its per-connection recorder, byte accounting, and `/observations` document.
 
+mod benchmark;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use self::benchmark::BenchmarkCounters;
 use crate::client_hello::ClientHello;
 use crate::clock::Stopwatch;
 use crate::connection_record::{
@@ -49,7 +52,7 @@ use crate::connection_record::{
 };
 use crate::interface::OWN_TARGETS;
 use crate::online::Verdict;
-use crate::sync::Mutex;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 use crate::task::{Effect, Finding};
 
 /// The most reports and TLS handshakes kept (STYLE.md: every buffer is bounded).
@@ -64,20 +67,39 @@ const RECORDED_REQUEST_LIMIT: usize = 200_000;
 /// The most findings kept (STYLE.md: every buffer is bounded).
 const FINDING_LIMIT: usize = 10_000;
 
+/// How the Proving ground records server-side observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ObservationMode {
+    /// Full wire-level `Wire`/`Tap` capture and per-request `/observations`
+    /// arrays (the untouched default for conformance and validation).
+    #[default]
+    Full,
+    /// Opt-in lock-free per-host atomic request, status, and byte counters
+    /// plus a streaming rolling digest (`--benchmark-observations`, #4689).
+    BenchmarkCounters,
+}
+
 /// The observations of one `serve`.
 pub(crate) struct Observations {
     /// Each host name served, with the task it belongs to, if any.
     hosts: BTreeMap<String, Option<String>>,
     stopwatch: Stopwatch,
     /// The Proving ground's time step, as `PUT /time-step` sets it.
-    time_step: Mutex<u64>,
-    state: Mutex<State>,
-    record: ConnectionRecord,
+    time_step: AtomicU64,
+    recorder: Recorder,
     /// What `serve` reported of its network fixtures, once bound.
     network_fixtures: Mutex<Option<serde_json::Value>>,
     /// Whether the `limited` proxy holds each request it counts until a
     /// harness releases it (`PUT /limited-proxy-hold`).
     limited_hold: tokio::sync::watch::Sender<bool>,
+}
+
+enum Recorder {
+    Full {
+        state: Box<Mutex<State>>,
+        record: ConnectionRecord,
+    },
+    Benchmark(BenchmarkCounters),
 }
 
 #[derive(Default)]
@@ -315,6 +337,35 @@ pub(crate) struct Seen {
     pub(crate) signature: Option<bool>,
 }
 
+/// Stateful and hop-by-hop framing headers excluded from
+/// [`Fingerprint::headers`] and header-order consistency comparisons: they
+/// vary with transport framing, request payload, or Session state rather
+/// than the client's HTTP identity.
+pub(crate) const EXCLUDED_FINGERPRINT_HEADERS: [&str; 16] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "cookie",
+    "referer",
+    "content-length",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+    "cache-control",
+    "pragma",
+];
+
+/// Whether an ASCII-lowercased header `name` is a stateful or hop-by-hop
+/// framing header excluded from fingerprint header comparisons.
+pub(crate) fn is_excluded_fingerprint_header(name: &str) -> bool {
+    EXCLUDED_FINGERPRINT_HEADERS.contains(&name)
+}
+
 /// What a request shows of the client that sent it, beyond its content:
 /// what a site's bot protection compares between requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -331,6 +382,10 @@ pub(crate) struct Fingerprint {
     /// The `Sec-CH-UA` headers (client hints), names in lowercase, in the
     /// order sent.
     pub(crate) client_hints: Vec<(String, String)>,
+    /// Normalized non-stateful request header key-value pairs (lowercase
+    /// names, trimmed values, arrival order), excluding
+    /// [`EXCLUDED_FINGERPRINT_HEADERS`].
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 /// What an HTTP/2 request shows of its client.
@@ -372,6 +427,15 @@ impl Request {
                     .iter()
                     .filter(|(name, _)| name.to_ascii_lowercase().starts_with("sec-ch-ua"))
                     .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+                headers: self
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let lower = name.to_ascii_lowercase();
+                        (!is_excluded_fingerprint_header(&lower))
+                            .then(|| (lower, value.trim().to_owned()))
+                    })
                     .collect(),
             },
             signature: self.message_signature.as_ref().map(|signature| {
@@ -430,18 +494,25 @@ pub(crate) struct Report {
 /// The `check` of a [`Report`] that says only that the page's script ran.
 pub(crate) const RAN: &str = "ran";
 
-/// The longest field of a [`Report`] the site records, in bytes.
+/// The longest `page` or `check` field of a [`Report`] the site records, in bytes.
 const REPORT_FIELD_LIMIT: usize = 256;
+
+/// The longest `observed` field of a [`Report`] the site records, in bytes,
+/// allowing structured JSON detector reports while keeping memory bounded.
+const REPORT_OBSERVED_LIMIT: usize = 16 * 1024;
 
 impl Report {
     /// The report a page's script posted, from its JSON body; `None` when it
-    /// is not one or a field is empty or longer than 256 bytes.
+    /// is not one or a field is empty or exceeds its size limit.
     pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let report = serde_json::from_slice::<Self>(body).ok()?;
-        [&report.page, &report.check, &report.observed]
-            .iter()
-            .all(|field| !field.is_empty() && field.len() <= REPORT_FIELD_LIMIT)
-            .then_some(report)
+        let valid = !report.page.is_empty()
+            && report.page.len() <= REPORT_FIELD_LIMIT
+            && !report.check.is_empty()
+            && report.check.len() <= REPORT_FIELD_LIMIT
+            && !report.observed.is_empty()
+            && report.observed.len() <= REPORT_OBSERVED_LIMIT;
+        valid.then_some(report)
     }
 }
 
@@ -476,16 +547,56 @@ struct Document<'a> {
 }
 
 impl Observations {
-    /// Observes the host names in `hosts`, each with its task.
-    pub(crate) fn new(hosts: BTreeMap<String, Option<String>>) -> Self {
+    /// Observes the host names in `hosts`, each with its task, using `mode`.
+    pub(crate) fn with_mode(
+        hosts: BTreeMap<String, Option<String>>,
+        mode: ObservationMode,
+    ) -> Self {
+        let recorder = match mode {
+            ObservationMode::Full => Recorder::Full {
+                state: Box::default(),
+                record: ConnectionRecord::default(),
+            },
+            ObservationMode::BenchmarkCounters => {
+                Recorder::Benchmark(BenchmarkCounters::new(&hosts))
+            }
+        };
         Self {
             hosts,
             stopwatch: Stopwatch::start(),
-            time_step: Mutex::new(0),
-            state: Mutex::default(),
-            record: ConnectionRecord::default(),
+            time_step: AtomicU64::new(0),
+            recorder,
             network_fixtures: Mutex::new(None),
             limited_hold: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    /// Whether the Proving ground is running in opt-in lock-free
+    /// `--benchmark-observations` mode.
+    pub(crate) fn is_benchmark_mode(&self) -> bool {
+        matches!(self.recorder, Recorder::Benchmark(_))
+    }
+
+    /// Records one completed HTTP request into the lock-free benchmark
+    /// counters when running in [`ObservationMode::BenchmarkCounters`].
+    pub(crate) fn record_benchmark_request(
+        &self,
+        authority: &str,
+        method: &str,
+        target: &str,
+        status: u16,
+        bytes_received: u64,
+        bytes_sent: u64,
+    ) {
+        if let Recorder::Benchmark(counters) = &self.recorder {
+            counters.record(
+                authority,
+                method,
+                target,
+                status,
+                bytes_received,
+                bytes_sent,
+            );
         }
     }
 
@@ -493,9 +604,14 @@ impl Observations {
     /// handshakes, and connection records for a fresh attempt while keeping
     /// the served host table and bound network fixture addresses intact.
     pub(crate) fn reset(&self) {
-        *self.state() = State::default();
-        self.record.reset();
-        *self.time_step.lock() = 0;
+        match &self.recorder {
+            Recorder::Full { state, record } => {
+                *state.lock() = State::default();
+                record.reset();
+            }
+            Recorder::Benchmark(counters) => counters.reset(),
+        }
+        self.time_step.store(0, Ordering::Relaxed);
         self.limited_hold.send_replace(false);
     }
 
@@ -534,8 +650,13 @@ impl Observations {
     /// not: what a harness polls during a crawl, at the cost of one count
     /// instead of the whole record.
     pub(crate) fn request_count(&self) -> u64 {
-        let state = self.state();
-        state.requests.len() as u64 + state.unrecorded_requests
+        match &self.recorder {
+            Recorder::Full { state, .. } => {
+                let state = state.lock();
+                state.requests.len() as u64 + state.unrecorded_requests
+            }
+            Recorder::Benchmark(counters) => counters.total_requests(),
+        }
     }
 
     /// The recorded requests to `host` a case is about, those for
@@ -543,14 +664,19 @@ impl Observations {
     /// `ReceivedRequests::of_the_case` counts them from the whole record: a
     /// count for a test whose record is too large to read whole.
     pub(crate) fn requests_of_the_case(&self, host: &str) -> u64 {
-        let state = self.state();
-        state
-            .requests
-            .iter()
-            .filter(|request| {
-                request.host == host && !OWN_TARGETS.contains(&request.target.as_str())
-            })
-            .count() as u64
+        match &self.recorder {
+            Recorder::Full { state, .. } => {
+                let state = state.lock();
+                state
+                    .requests
+                    .iter()
+                    .filter(|request| {
+                        request.host == host && !OWN_TARGETS.contains(&request.target.as_str())
+                    })
+                    .count() as u64
+            }
+            Recorder::Benchmark(counters) => counters.case_requests(host),
+        }
     }
 
     /// The host names observed, in order.
@@ -567,12 +693,12 @@ impl Observations {
     /// Sets the Proving ground's time step, which scheduled content follows
     /// and every later entry of the connection record is stamped with.
     pub(crate) fn set_time_step(&self, step: u64) {
-        *self.time_step.lock() = step;
+        self.time_step.store(step, Ordering::Relaxed);
     }
 
     /// The Proving ground's time step.
     pub(crate) fn time_step(&self) -> u64 {
-        *self.time_step.lock()
+        self.time_step.load(Ordering::Relaxed)
     }
 
     /// The time step and the time now.
@@ -590,8 +716,12 @@ impl Observations {
         source: SocketAddr,
         destination: SocketAddr,
     ) -> u64 {
-        self.record
-            .accepted(self.stamp(), listener, source, destination)
+        match &self.recorder {
+            Recorder::Full { record, .. } => {
+                record.accepted(self.stamp(), listener, source, destination)
+            }
+            Recorder::Benchmark(_) => 0,
+        }
     }
 
     /// Records a forward-proxy relay, stamped with the current time step.
@@ -602,8 +732,12 @@ impl Observations {
         source: Option<SocketAddr>,
         outcome: Outcome,
     ) -> Option<RelayId> {
-        self.record
-            .relay(self.stamp(), request, destination, source, outcome)
+        match &self.recorder {
+            Recorder::Full { record, .. } => {
+                record.relay(self.stamp(), request, destination, source, outcome)
+            }
+            Recorder::Benchmark(_) => None,
+        }
     }
 
     /// Records how a forward-proxy relay ended and the bytes it carried.
@@ -613,13 +747,16 @@ impl Observations {
         outcome: Outcome,
         bytes: Carried,
     ) {
-        self.record.ended(relay, outcome, bytes);
+        if let Recorder::Full { record, .. } = &self.recorder {
+            record.ended(relay, outcome, bytes);
+        }
     }
 
     /// Records a query the DNS fixture received.
     pub(crate) fn record_dns_query(&self, source: SocketAddr, name: &str, record_type: &str) {
-        self.record
-            .dns_query(self.stamp(), source, name, record_type);
+        if let Recorder::Full { record, .. } = &self.recorder {
+            record.dns_query(self.stamp(), source, name, record_type);
+        }
     }
 
     /// Records a datagram the UDP fixture received.
@@ -629,18 +766,24 @@ impl Observations {
         destination: SocketAddr,
         length: usize,
     ) {
-        self.record
-            .udp_datagram(self.stamp(), source, destination, length);
+        if let Recorder::Full { record, .. } = &self.recorder {
+            record.udp_datagram(self.stamp(), source, destination, length);
+        }
     }
 
-    fn state(&self) -> crate::sync::MutexGuard<'_, State> {
-        self.state.lock()
+    fn full_state(&self) -> Option<crate::sync::MutexGuard<'_, State>> {
+        match &self.recorder {
+            Recorder::Full { state, .. } => Some(state.lock()),
+            Recorder::Benchmark(_) => None,
+        }
     }
 
     /// Records that a handshake for the host name `host` presented a client
     /// certificate the host accepted.
     pub(crate) fn client_certificate(&self, host: &str) {
-        let mut state = self.state();
+        let Some(mut state) = self.full_state() else {
+            return;
+        };
         if state.client_certificates.len() < CLIENT_CERTIFICATE_LIMIT {
             state.client_certificates.push(host.to_owned());
         }
@@ -653,9 +796,7 @@ impl Observations {
         source: SocketAddr,
         destination: SocketAddr,
     ) -> Arc<Connection> {
-        let id = self
-            .record
-            .accepted(self.stamp(), "site", source, destination);
+        let id = self.record_accepted("site", source, destination);
         Arc::new(Connection {
             id,
             observations: Arc::clone(self),
@@ -671,23 +812,28 @@ impl Observations {
     }
 
     fn count(&self, host: &Arc<str>, bytes: ByteCount) {
-        self.state()
-            .hosts
-            .entry(Arc::clone(host))
-            .or_default()
-            .add(bytes);
+        let Some(mut state) = self.full_state() else {
+            return;
+        };
+        state.hosts.entry(Arc::clone(host)).or_default().add(bytes);
     }
 
     /// Records that the site carried out `effect` on a request to
     /// `authority`.
     pub(crate) fn effect(&self, authority: &str, effect: Effect) {
+        let Some(mut state) = self.full_state() else {
+            return;
+        };
         let task = self.served(authority).and_then(|(_, task)| task.clone());
-        self.state().effects.push(OfTask { task, item: effect });
+        state.effects.push(OfTask { task, item: effect });
     }
 
     /// The Effects carried out for `task`, in order.
     pub(crate) fn effects_of(&self, task: &str) -> Vec<Effect> {
-        self.state()
+        let Some(state) = self.full_state() else {
+            return Vec::new();
+        };
+        state
             .effects
             .iter()
             .filter(|record| record.task.as_deref() == Some(task))
@@ -700,19 +846,26 @@ impl Observations {
     /// vendor's verdict. At most [`REQUEST_LIMIT`] reports and as many
     /// verdicts are kept.
     pub(crate) fn record(&self, authority: &str, recorded: Recorded) {
+        if self.is_benchmark_mode() {
+            return;
+        }
         let task = || self.served(authority).and_then(|(_, task)| task.clone());
         match recorded {
             Recorded::Effect(effect) => self.effect(authority, effect),
             Recorded::Report(item) => {
                 let task = task();
-                let mut state = self.state();
+                let Some(mut state) = self.full_state() else {
+                    return;
+                };
                 if state.reports.len() < REQUEST_LIMIT {
                     state.reports.push(OfTask { task, item });
                 }
             }
             Recorded::Verdict(item) => {
                 let task = task();
-                let mut state = self.state();
+                let Some(mut state) = self.full_state() else {
+                    return;
+                };
                 if state.verdicts.len() < REQUEST_LIMIT {
                     state.verdicts.push(OfTask { task, item });
                 }
@@ -722,7 +875,10 @@ impl Observations {
 
     /// The reports the pages of `task` sent, in order.
     pub(crate) fn reports_of(&self, task: &str) -> Vec<Report> {
-        self.state()
+        let Some(state) = self.full_state() else {
+            return Vec::new();
+        };
+        state
             .reports
             .iter()
             .filter(|record| record.task.as_deref() == Some(task))
@@ -732,8 +888,10 @@ impl Observations {
 
     /// Records a finding of a Crawl family on a request to `authority`.
     pub(crate) fn finding(&self, authority: &str, finding: Finding) {
+        let Some(mut state) = self.full_state() else {
+            return;
+        };
         let task = self.served(authority).and_then(|(_, task)| task.clone());
-        let mut state = self.state();
         if state.findings.len() >= FINDING_LIMIT {
             state.unrecorded_findings += 1;
         } else {
@@ -746,7 +904,10 @@ impl Observations {
 
     /// The findings recorded for `task`, in order.
     pub(crate) fn findings_of(&self, task: &str) -> Vec<Finding> {
-        self.state()
+        let Some(state) = self.full_state() else {
+            return Vec::new();
+        };
+        state
             .findings
             .iter()
             .filter(|record| record.task.as_deref() == Some(task))
@@ -754,43 +915,51 @@ impl Observations {
             .collect()
     }
 
-    /// The record as JSON: the requests, the Effects, the reports, the
-    /// vendors' verdicts, the findings, the bytes per task and per host,
-    /// and the connection record.
+    /// The record as JSON: the full observation document in default mode, or
+    /// the lock-free `benchmark_counters` document when
+    /// `--benchmark-observations` is active.
     pub(crate) fn document(&self) -> Vec<u8> {
-        let state = self.state();
-        let mut tasks = BTreeMap::new();
-        for (host, bytes) in &state.hosts {
-            if let Some(Some(task)) = self.hosts.get(&**host) {
-                tasks
-                    .entry(task.as_str())
-                    .or_insert_with(ByteCount::default)
-                    .add(*bytes);
+        match &self.recorder {
+            Recorder::Full { state, record } => {
+                let state = state.lock();
+                let mut tasks = BTreeMap::new();
+                for (host, bytes) in &state.hosts {
+                    if let Some(Some(task)) = self.hosts.get(&**host) {
+                        tasks
+                            .entry(task.as_str())
+                            .or_insert_with(ByteCount::default)
+                            .add(*bytes);
+                    }
+                }
+                record.with_document(|record| {
+                    serde_json::to_vec(&Document {
+                        requests: &state.requests,
+                        unrecorded_requests: state.unrecorded_requests,
+                        effects: &state.effects,
+                        reports: &state.reports,
+                        verdicts: &state.verdicts,
+                        findings: &state.findings,
+                        unrecorded_findings: state.unrecorded_findings,
+                        client_certificates: &state.client_certificates,
+                        tls_handshakes: &state.tls_handshakes,
+                        tasks,
+                        hosts: &state.hosts,
+                        record,
+                    })
+                    .expect("invariant: the observations serialize")
+                })
             }
+            Recorder::Benchmark(counters) => counters.document(),
         }
-        self.record.with_document(|record| {
-            serde_json::to_vec(&Document {
-                requests: &state.requests,
-                unrecorded_requests: state.unrecorded_requests,
-                effects: &state.effects,
-                reports: &state.reports,
-                verdicts: &state.verdicts,
-                findings: &state.findings,
-                unrecorded_findings: state.unrecorded_findings,
-                client_certificates: &state.client_certificates,
-                tls_handshakes: &state.tls_handshakes,
-                tasks,
-                hosts: &state.hosts,
-                record,
-            })
-            .expect("invariant: the observations serialize")
-        })
     }
 
     /// What the Proving ground saw of each request to `task`'s host, in
     /// arrival order: its target, status and fingerprint.
     pub(crate) fn requests_of(&self, task: &str) -> Vec<Seen> {
-        self.state()
+        let Some(state) = self.full_state() else {
+            return Vec::new();
+        };
+        state
             .requests
             .iter()
             .filter(|request| request.task.as_deref() == Some(task))
@@ -799,7 +968,10 @@ impl Observations {
     }
 
     fn update(&self, request: RequestId, change: impl FnOnce(&mut Request)) {
-        if let Some(record) = self.state().requests.get_mut(request.0) {
+        let Some(mut state) = self.full_state() else {
+            return;
+        };
+        if let Some(record) = state.requests.get_mut(request.0) {
             change(record);
         }
     }
@@ -908,7 +1080,9 @@ impl Connection {
         let hello = Arc::new(hello);
         state.tls = Some(Arc::clone(&hello));
         drop(state);
-        let mut observations = self.observations.state();
+        let Some(mut observations) = self.observations.full_state() else {
+            return;
+        };
         if observations.tls_handshakes.len() < REQUEST_LIMIT {
             observations.tls_handshakes.push(Handshake {
                 connection: self.id,
@@ -941,7 +1115,7 @@ impl Connection {
         };
         let stream = head.http2.as_ref().map_or(0, |http2| http2.stream);
         let arrived = self.observations.stopwatch.microseconds();
-        let mut state = self.observations.state();
+        let mut state = self.observations.full_state()?;
         if state.requests.len() >= RECORDED_REQUEST_LIMIT {
             state.unrecorded_requests += 1;
             return None;

@@ -17,48 +17,58 @@ use serde_json::Value;
 
 use super::admission::{Adding, Positions, add};
 use super::{Changed, Leased, counted_as, leasable_added};
-use crate::invariants::Invariants;
+use crate::invariants::{DrainedTallyDelta, Invariants};
+use crate::partition::{HELD_INCOMING_DOMAIN_STATE_AREA, has_partition_domain_state_table};
 
-/// Checks whether the `partition_domain_state` table exists in `connection`
-/// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
-fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partition_domain_state'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some())
+/// Source-side deletions performed after a drained domain is acknowledged by
+/// its receiving Partition (#4475).
+pub(crate) struct DrainedDomain {
+    /// Pending `visited` identities deleted from SQLite, to be evicted from
+    /// in-memory `UnwrittenVisits`.
+    pub(crate) deleted_pending_visits: Vec<String>,
+    /// Tally decrements for deleted pending work items and `request_counts`.
+    pub(crate) tally_delta: DrainedTallyDelta,
 }
 
-/// Exports and removes every pending work item, seen fingerprint (for already
-/// handled URLs), and attached per-domain state for each domain key in
-/// `domains`, and excludes handed-off domains' non-succeeded outcomes from
-/// `request_counts` so this Partition's Completeness counts only the domains it
-/// still owned at its end (ADR 0054).
+/// Exports every pending work item, seen fingerprint (for already handled
+/// URLs), and attached per-domain state for each domain key in `domains`
+/// without deleting any rows from SQLite (#4475). Source rows remain intact
+/// until [`remove_drained_domain`] runs after receiver acknowledgement.
 ///
 /// Must run after the crawl's open Run-state batch has been sealed (ADR 0142).
-pub(crate) fn export_and_remove_domains(
+pub(crate) fn export_domains(
     connection: &Connection,
-    invariants: &Invariants,
     domains: &[String],
 ) -> rusqlite::Result<Vec<crate::partition::DomainHandoffSnapshot>> {
     let has_state_table = has_partition_domain_state_table(connection)?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
-        let (snapshot, deleted_pending_visits) =
-            export_and_remove_one_domain(connection, domain_key, has_state_table)?;
-        invariants
-            .frontier()
-            .forget_visited(&deleted_pending_visits);
-        snapshots.push(snapshot);
+        snapshots.push(export_one_domain(connection, domain_key, has_state_table)?);
     }
     Ok(snapshots)
 }
 
-/// Lists every distinct domain key currently stored in `work_items` or
-/// `partition_domain_state` (after the open Run-state batch has been sealed,
-/// ADR 0054 and ADR 0142).
+/// Deletes pending `work_items`, `payloads`, pending `visited`, and
+/// `partition_domain_state` for `domain_key`, and excludes handed-off
+/// non-succeeded outcomes from `request_counts` so this Partition's
+/// Completeness counts only the domains it still owned at its end (ADR 0054,
+/// #4475). Called only after the receiving Partition durably acknowledges the
+/// handoff.
+pub(crate) fn remove_drained_domain(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<DrainedDomain> {
+    if has_partition_domain_state_table(connection)? {
+        connection
+            .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
+            .execute([domain_key])?;
+    }
+    remove_domain_pending_and_counts(connection, domain_key)
+}
+
+/// Lists every distinct domain key currently stored in `work_items`,
+/// `partition_domain_state`, or transferred `visited` rows (after the open
+/// Run-state batch has been sealed, ADR 0054, ADR 0142, #4500).
 pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut domains: BTreeSet<String> = connection
         .prepare_cached(
@@ -69,11 +79,17 @@ pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     if has_partition_domain_state_table(connection)? {
         let state_domains = connection
-            .prepare_cached("SELECT DISTINCT domain_key FROM partition_domain_state")?
+            .prepare_cached(
+                "SELECT DISTINCT domain_key FROM partition_domain_state
+                 WHERE substr(area, 1, 12) <> '__goodfetch_'",
+            )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         domains.extend(state_domains);
     }
+    domains.extend(crate::partition::distinct_handoff_visited_domains(
+        connection,
+    )?);
     Ok(domains.into_iter().collect())
 }
 
@@ -89,11 +105,11 @@ struct PendingHandoffRow {
     visited_identity: Option<String>,
 }
 
-fn export_and_remove_one_domain(
+fn export_one_domain(
     connection: &Connection,
     domain_key: &str,
     has_state_table: bool,
-) -> rusqlite::Result<(crate::partition::DomainHandoffSnapshot, Vec<String>)> {
+) -> rusqlite::Result<crate::partition::DomainHandoffSnapshot> {
     let pending_rows: Vec<PendingHandoffRow> = connection
         .prepare_cached(
             "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
@@ -141,47 +157,18 @@ fn export_and_remove_one_domain(
         });
     }
 
-    let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
-    let domain_state = take_domain_attached_state(connection, domain_key, has_state_table)?;
-    let deleted_pending_visits = remove_domain_pending_and_counts(connection, domain_key)?;
+    let seen = crate::partition::collect_domain_seen_fingerprints(connection, domain_key)?;
+    let domain_state = read_domain_attached_state(connection, domain_key, has_state_table)?;
 
-    Ok((
-        crate::partition::DomainHandoffSnapshot {
-            domain_key: domain_key.to_owned(),
-            pending,
-            seen_fingerprints: seen.into_iter().collect(),
-            domain_state,
-        },
-        deleted_pending_visits,
-    ))
+    Ok(crate::partition::DomainHandoffSnapshot {
+        domain_key: domain_key.to_owned(),
+        pending,
+        seen_fingerprints: seen.into_iter().collect(),
+        domain_state,
+    })
 }
 
-fn collect_domain_seen_fingerprints(
-    connection: &Connection,
-    domain_key: &str,
-) -> rusqlite::Result<BTreeSet<String>> {
-    let mut seen: BTreeSet<String> = connection
-        .prepare_cached(
-            "SELECT v.identity
-             FROM visited AS v
-             INNER JOIN work_items AS w ON w.id = v.crawl_request
-             WHERE w.domain_key = ?1 AND w.status <> 'pending'",
-        )?
-        .query_map([domain_key], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let handoff_visits: Vec<String> = connection
-        .prepare_cached("SELECT identity FROM visited WHERE crawl_request = 'handoff'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for identity in handoff_visits {
-        if identity.contains(domain_key) {
-            seen.insert(identity);
-        }
-    }
-    Ok(seen)
-}
-
-fn take_domain_attached_state(
+fn read_domain_attached_state(
     connection: &Connection,
     domain_key: &str,
     has_state_table: bool,
@@ -192,7 +179,8 @@ fn take_domain_attached_state(
     }
     let rows: Vec<(String, String)> = connection
         .prepare_cached(
-            "SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1",
+            "SELECT area, state_json FROM partition_domain_state
+             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
         )?
         .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -201,16 +189,13 @@ fn take_domain_attached_state(
             domain_state.insert(area, value);
         }
     }
-    connection
-        .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
-        .execute([domain_key])?;
     Ok(domain_state)
 }
 
 fn remove_domain_pending_and_counts(
     connection: &Connection,
     domain_key: &str,
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<DrainedDomain> {
     let deleted_pending_visits: Vec<String> = connection
         .prepare_cached(
             "SELECT identity FROM visited WHERE crawl_request IN (
@@ -233,7 +218,7 @@ fn remove_domain_pending_and_counts(
              )",
         )?
         .execute([domain_key])?;
-    connection
+    let deleted_pending = connection
         .prepare_cached("DELETE FROM work_items WHERE domain_key = ?1 AND status = 'pending'")?
         .execute([domain_key])?;
 
@@ -259,6 +244,7 @@ fn remove_domain_pending_and_counts(
                 .or_insert(0) += 1;
         }
     }
+    let mut outcome_decrements = Vec::with_capacity(decrements.len());
     for ((kind, name), count) in decrements {
         connection
             .prepare_cached(
@@ -267,11 +253,18 @@ fn remove_domain_pending_and_counts(
                  WHERE kind = ?2 AND name = ?3",
             )?
             .execute((count, kind.as_str(), name.as_str()))?;
+        outcome_decrements.push((kind, name, count));
     }
     connection
         .prepare_cached("DELETE FROM request_counts WHERE count <= 0")?
         .execute([])?;
-    Ok(deleted_pending_visits)
+    Ok(DrainedDomain {
+        deleted_pending_visits,
+        tally_delta: DrainedTallyDelta {
+            deleted_pending: i64::try_from(deleted_pending).unwrap_or(i64::MAX),
+            outcome_decrements,
+        },
+    })
 }
 
 /// Installs one handed-off domain's seen fingerprints, pending work items, and
@@ -282,20 +275,45 @@ pub(crate) fn install_domain_handoff(
     invariants: &Invariants,
     snapshot: &crate::partition::DomainHandoffSnapshot,
 ) -> rusqlite::Result<(Vec<Leased>, Changed)> {
-    invariants
-        .frontier()
-        .install_transferred_visits(connection, &snapshot.seen_fingerprints)?;
-
-    if !snapshot.domain_state.is_empty() && has_partition_domain_state_table(connection)? {
+    if !snapshot.seen_fingerprints.is_empty() {
+        crate::partition::ensure_handoff_visit_index(connection)?;
+        let tag = crate::partition::handoff_visit_tag(&snapshot.domain_key);
         let mut stmt = connection.prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
         )?;
-        for (area, val) in &snapshot.domain_state {
-            let encoded =
-                serde_json::to_string(val).expect("invariant: domain state value encodes as JSON");
-            stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+        for identity in &snapshot.seen_fingerprints {
+            stmt.execute((identity.as_str(), tag.as_str()))?;
+        }
+        if let Some(unwritten) = invariants.frontier().unwritten() {
+            unwritten.note_transferred_visits(&snapshot.seen_fingerprints);
+        }
+    }
+
+    if has_partition_domain_state_table(connection)? {
+        // Persist durable `held_incoming` sentinel in the same SQLite
+        // transaction as the snapshot install so receiver crash + `run.resume`
+        // before `activate_domain` keeps the domain fenced (#4502).
+        connection
+            .prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, 'true')
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?
+            .execute((
+                snapshot.domain_key.as_str(),
+                HELD_INCOMING_DOMAIN_STATE_AREA,
+            ))?;
+        if !snapshot.domain_state.is_empty() {
+            let mut stmt = connection.prepare_cached(
+                "INSERT INTO partition_domain_state (domain_key, area, state_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+            )?;
+            for (area, val) in &snapshot.domain_state {
+                let encoded = serde_json::to_string(val)
+                    .expect("invariant: domain state value encodes as JSON");
+                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+            }
         }
     }
 
@@ -352,5 +370,7 @@ pub(crate) fn install_domain_handoff(
     }
     let mut changed = Changed::default();
     let added = leasable_added(connection, &changed.adds(positions))?;
-    Ok((added, changed.with_sitemaps(connection)?))
+    let changed = changed.with_sitemaps(connection)?;
+    invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
+    Ok((added, changed))
 }

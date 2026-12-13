@@ -354,6 +354,7 @@ const SPELLING: Spelling = {
   identified: ["identified", {
     contact: "contact",
     signatureAgent: "signature_agent",
+    signatureProfile: "signature_profile",
     signingKey: "signing_key",
   }],
   liveView: ["live_view", {
@@ -412,7 +413,7 @@ const SPELLING: Spelling = {
       url: "url",
     }],
   }],
-  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "remote_fetch_vendor": "remoteFetchVendor", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     backoff: ["backoff", {
       enabled: "enabled",

@@ -12,9 +12,6 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
-/// How long a switch refused as busy waits before it asks again.
-const PAUSE: Duration = Duration::from_millis(5);
-
 /// Puts the file `connection` opened in WAL mode, waiting up to `timeout`
 /// while another connection switches it.
 ///
@@ -29,6 +26,7 @@ const PAUSE: Duration = Duration::from_millis(5);
 ///
 /// SQLite's error, `SQLITE_BUSY` once `timeout` passed.
 pub(crate) fn enter(connection: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    let pause = crate::waits::wal_switch_pause(timeout);
     let mut waited = Duration::ZERO;
     loop {
         match switch(connection) {
@@ -39,8 +37,8 @@ pub(crate) fn enter(connection: &Connection, timeout: Duration) -> rusqlite::Res
                     clippy::disallowed_methods,
                     reason = "the callers' SQLite calls run under their blocking policy"
                 )]
-                std::thread::sleep(PAUSE);
-                waited += PAUSE;
+                std::thread::sleep(pause);
+                waited += pause;
             }
             other => return other,
         }

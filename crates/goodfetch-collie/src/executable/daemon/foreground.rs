@@ -228,15 +228,11 @@ fn run_inner(
             live_view,
             http_listener,
         };
-        announce_serving(
-            json,
-            machine,
-            identity,
-            pid,
-            &endpoint,
-            &files,
-            configured.drain_grace,
-        );
+        let major = machine.major();
+        let token_file = files.token_file();
+        let identity = identity.clone();
+        let drain_grace = configured.drain_grace;
+        let asked_for_ready = asked.clone();
         Box::pin(run_until_drained(
             engine,
             listener,
@@ -244,7 +240,21 @@ fn run_inner(
             options,
             signalled,
             asked,
-            configured.drain_grace,
+            move || {
+                if asked_for_ready.is_cancelled() {
+                    return Err(());
+                }
+                announce_serving(
+                    json,
+                    major,
+                    &identity,
+                    pid,
+                    &endpoint,
+                    &token_file,
+                    drain_grace,
+                );
+                Ok(())
+            },
         ))
         .await
     });
@@ -261,8 +271,9 @@ async fn run_until_drained(
     options: DaemonOptions,
     signalled: Signals,
     asked: CancellationToken,
-    grace: Duration,
+    on_ready: impl FnOnce() -> Result<(), ()> + Send,
 ) -> Result<Option<DaemonEnd>, ExitCode> {
+    let grace = options.drain.grace;
     let deadline = async move {
         let signal = signalled.received().await;
         tracing::info!(signal, "the foreground Daemon was asked to drain");
@@ -272,7 +283,9 @@ async fn run_until_drained(
         tokio::time::sleep(grace).await;
     };
     tokio::select! {
-        ended = engine.run_daemon(listener, dependencies, options) => Ok(Some(ended)),
+        ended = engine.run_daemon_announcing(listener, dependencies, options, on_ready) => {
+            Ok(Some(ended.unwrap_or(DaemonEnd::Drained)))
+        }
         () = deadline => Ok(None),
     }
 }
@@ -327,20 +340,20 @@ fn exit_code_for(ended: &Result<Option<DaemonEnd>, ExitCode>) -> ExitCode {
 
 fn announce_serving(
     json: bool,
-    machine: &Machine<'_>,
+    major: String,
     identity: &Identity,
     pid: u32,
     endpoint: &DaemonEndpoint,
-    files: &DaemonFiles,
+    token_file: &Path,
     drain_grace: Duration,
 ) {
-    announce(json, machine, identity, pid, endpoint);
+    announce(json, major, identity, pid, endpoint);
     tracing::info!(
         %endpoint,
         pid,
         product = identity.product.as_str(),
         version = %identity.product_version,
-        token_file = %files.token_file().display(),
+        token_file = %token_file.display(),
         drain_grace = u64::try_from(drain_grace.as_millis()).unwrap_or(u64::MAX),
         "the foreground Daemon serves"
     );
@@ -369,19 +382,13 @@ fn exposure(endpoint: &DaemonEndpoint, termination: Termination) -> Option<Expos
 /// Under `--json`, prints the Daemon's `DaemonStatus` once it listens at
 /// `endpoint`, before its first log line, as a container's tooling reads
 /// it: no service, which a foreground Daemon never has.
-fn announce(
-    json: bool,
-    machine: &Machine<'_>,
-    identity: &Identity,
-    pid: u32,
-    endpoint: &DaemonEndpoint,
-) {
+fn announce(json: bool, major: String, identity: &Identity, pid: u32, endpoint: &DaemonEndpoint) {
     if !json {
         return;
     }
     output::json(&DaemonStatus {
         pid: Some(pid),
-        major: machine.major(),
+        major,
         product: Some(identity.product),
         version: Some(identity.product_version.clone()),
         address: Some(endpoint.to_string()),

@@ -131,6 +131,10 @@ pub struct SigningKeyDirectory {
     /// The response's body, the JSON key set, byte for byte.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub body: String,
+    /// The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)
+    /// over `body`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_digest: String,
     /// The response's `Signature-Input` field, one label per key.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub signature_input: String,
@@ -149,7 +153,7 @@ pub struct SigningKeyDirectory {
 /// `signing_key.directory` (ADR 0045).
 pub const SIGNING_KEY_DIRECTORY: Operation = Operation {
     name: "signing_key.directory",
-    description: "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
+    description: "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `(\"@authority\";req \"content-digest\")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
     class: OperationClass::Read,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,

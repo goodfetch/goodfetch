@@ -364,6 +364,91 @@ fn collie_run_asking_for_sink_or_fetch_backend_plugin_fails_with_not_in_product(
     assert!(env.home().join("plugins").join("edge-fetch").exists());
 }
 
+/// On a Foxhound engine, a Collie-named Recipe run refuses Foxhound-only
+/// installed Plugins named explicitly in `hello.settings` (connection settings)
+/// or `recipe.settings` (Recipe manifest; ADR 0096).
+#[test]
+fn collie_recipe_run_refuses_foxhound_plugin_from_hello_or_recipe_settings() {
+    let env = TestEnv::new();
+    place_plugin(&env, "lake-sink", &["sink"], DIGEST_SINK, "direct", None);
+    let recipe = json!({
+        "version": "0.1",
+        "name": "prices",
+        "product": "collie",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    });
+
+    // Case 1: Foxhound-only plugin set in connection `hello.settings`.
+    let from_hello = attached_on(&engine_with(Product::Foxhound, None), &env, |mut client| {
+        let recipe = recipe.clone();
+        async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1",
+                        "surface": "sdk_typescript",
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                        "settings": { "plugins": { "lake-sink": { "settings": {} } } },
+                    },
+                })])
+                .await;
+            client.next().await.unwrap();
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "recipe": recipe, "settings": {} }),
+            )
+            .await
+        }
+    });
+
+    // Case 2: Foxhound-only plugin set in `recipe.settings` (Recipe layer).
+    let mut recipe_with_plugin = recipe;
+    recipe_with_plugin["settings"] = json!({ "plugins": { "lake-sink": { "settings": {} } } });
+    let from_recipe = attached_on(
+        &engine_with(Product::Foxhound, None),
+        &env,
+        |mut client| async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1",
+                        "surface": "sdk_typescript",
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                    },
+                })])
+                .await;
+            client.next().await.unwrap();
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "recipe": recipe_with_plugin,
+                    "settings": {},
+                }),
+            )
+            .await
+        },
+    );
+
+    for (label, reply) in [
+        ("hello.settings", &from_hello),
+        ("recipe.settings", &from_recipe),
+    ] {
+        let data = &reply["error"]["data"];
+        assert_eq!(data["code"], json!("not_in_product"), "{label}: {reply}");
+        assert_eq!(data["needs"], json!("foxhound"), "{label}: {reply}");
+        assert_eq!(data["recipe"], json!("prices"), "{label}: {reply}");
+    }
+}
+
 /// `plugin.remove` deletes the Plugin from the store, its lockfile entry and
 /// its Operator policy approvals (audited as `plugin_removed`), refuses
 /// non-person surfaces with `person_required`, and is refused with `run_live`
@@ -470,4 +555,348 @@ fn plugin_remove_deletes_store_lockfile_and_approvals_and_refuses_while_live_run
         .collect();
     assert_eq!(removed_audits.len(), 1);
     assert_eq!(removed_audits[0]["details"]["plugin"], json!("kettle"));
+}
+
+fn check_sink_contribution() -> crate::composition::Contribution {
+    let check_op: &'static goodfetch_protocol::catalog::Operation =
+        Box::leak(Box::new(goodfetch_protocol::catalog::Operation {
+            name: "test.check_sink",
+            description: "Checks whether a live Run's RunPlugins allows `lake-sink` (kind `sink`).",
+            class: goodfetch_protocol::catalog::OperationClass::Read,
+            kind: goodfetch_protocol::catalog::OperationKind::RoundTrip,
+            reach: goodfetch_protocol::catalog::Reach::AllSurfaces,
+            params: goodfetch_protocol::catalog::schema_of::<Value>,
+            result: goodfetch_protocol::catalog::schema_of::<Value>,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: goodfetch_protocol::catalog::Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::ProtocolVersion { major: 0, minor: 1 },
+        }));
+    crate::composition::Contribution::new("test-check-sink").with_handler(
+        crate::composition::Handler::new(check_op, |params: Value, context| async move {
+            let id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
+            let parts = context.runs().live(id).await.unwrap();
+            parts
+                .plugins
+                .check_product_kind(
+                    "lake-sink",
+                    &PluginKindName::from_static("sink"),
+                    &context.identity().product_version,
+                )
+                .await?;
+            Ok(json!({ "ok": true }))
+        }),
+    )
+}
+
+/// A live Collie-named Recipe run on Foxhound's engine initializes its
+/// `RunPlugins` with the Recipe's effective Product (`collie`) and Recipe
+/// identity so runtime `check_product_kind` refuses Foxhound-only Plugins
+/// with Recipe-worded `not_in_product` while normal Foxhound runs allow them
+/// (ADR 0096).
+#[test]
+fn live_collie_recipe_run_plugins_enforce_recipe_product_on_foxhound_engine() {
+    let env = TestEnv::new();
+    place_plugin(&env, "lake-sink", &["sink"], DIGEST_SINK, "direct", None);
+
+    let (recipe_refused, normal_allowed) = attached_on(
+        &engine_with(Product::Foxhound, Some(check_sink_contribution())),
+        &env,
+        |mut client| async move {
+            client
+                .send(&[hello_for("sdk_typescript", "foxhound")])
+                .await;
+            client.next().await.unwrap();
+
+            let recipe_started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "r-collie-plugins",
+                    "recipe": {
+                        "version": "0.1",
+                        "name": "prices",
+                        "product": "collie",
+                        "entry": { "program": "index.js" },
+                        "runtime": { "language": "node", "version": "24" },
+                    },
+                }),
+            )
+            .await;
+            assert!(recipe_started.get("result").is_some(), "{recipe_started}");
+
+            let recipe_refused = call(
+                &mut client,
+                2,
+                "test.check_sink",
+                json!({ "run_id": "r-collie-plugins" }),
+            )
+            .await;
+
+            let normal_started = call(
+                &mut client,
+                3,
+                "run.start",
+                json!({ "run_id": "r-normal-plugins" }),
+            )
+            .await;
+            assert!(normal_started.get("result").is_some(), "{normal_started}");
+
+            let normal_allowed = call(
+                &mut client,
+                4,
+                "test.check_sink",
+                json!({ "run_id": "r-normal-plugins" }),
+            )
+            .await;
+
+            for (id, run_id) in [(5, "r-collie-plugins"), (6, "r-normal-plugins")] {
+                let _ = call(&mut client, id, "run.finish", json!({ "run_id": run_id })).await;
+            }
+            (recipe_refused, normal_allowed)
+        },
+    );
+
+    let data = &recipe_refused["error"]["data"];
+    assert_eq!(data["code"], json!("not_in_product"), "{recipe_refused}");
+    assert_eq!(data["product"], json!("collie"), "{recipe_refused}");
+    assert_eq!(data["needs"], json!("foxhound"), "{recipe_refused}");
+    assert_eq!(data["recipe"], json!("prices"), "{recipe_refused}");
+    assert!(
+        data["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("product = \"foxhound\"")),
+        "{recipe_refused}"
+    );
+    assert_eq!(
+        normal_allowed["result"]["ok"],
+        json!(true),
+        "{normal_allowed}"
+    );
+}
+
+fn assert_shared_policy_run_start_for_collie_engine(env: &TestEnv, recipe: &Value, allow: bool) {
+    let project = json!({
+        "path": "goodfetch.toml",
+        "settings": { "plugins": { "lake-sink": { "settings": {} } } },
+    });
+    let (collie_plain, collie_recipe, collie_explicit_refused) = attached_on(
+        &engine_with(Product::Collie, None),
+        env,
+        |mut client| {
+            let recipe = recipe.clone();
+            let project = project.clone();
+            async move {
+                client.send(&[hello_for("sdk_typescript", "collie")]).await;
+                client.next().await.unwrap();
+                let plain = call(
+                    &mut client,
+                    1,
+                    "run.start",
+                    json!({ "run_id": "r-collie-plain", "project": project.clone() }),
+                )
+                .await;
+                let with_recipe = call(
+                    &mut client,
+                    2,
+                    "run.start",
+                    json!({ "run_id": "r-collie-recipe", "recipe": recipe.clone(), "project": project }),
+                )
+                .await;
+                let explicit_refused = call(
+                    &mut client,
+                    3,
+                    "run.start",
+                    json!({
+                        "run_id": "r-collie-explicit",
+                        "recipe": recipe,
+                        "settings": { "plugins": { "lake-sink": { "settings": {} } } },
+                    }),
+                )
+                .await;
+                (plain, with_recipe, explicit_refused)
+            }
+        },
+    );
+    assert!(
+        collie_plain.get("result").is_some(),
+        "allow={allow} plain Collie run.start: {collie_plain}"
+    );
+    assert!(
+        collie_recipe.get("result").is_some(),
+        "allow={allow} Collie-Recipe run.start on Collie: {collie_recipe}"
+    );
+    assert_eq!(
+        collie_explicit_refused["error"]["data"]["code"],
+        json!("not_in_product"),
+        "allow={allow} explicit run setting must still be refused: {collie_explicit_refused}"
+    );
+}
+
+/// On a shared `GOODFETCH_HOME` (ADRs 0087 and 0098), approving (`allow = true`)
+/// or denying (`allow = false`) a Foxhound-only Plugin in `operator-policy.toml`,
+/// or configuring it in shared `configuration.toml` / `goodfetch.toml`, must
+/// NOT break Collie or Collie-named Recipe `run.start`, while explicit
+/// Recipe-layer or Run-layer `plugins` entries naming it are still refused.
+#[test]
+fn collie_and_collie_recipe_run_start_succeed_when_shared_policy_approves_or_denies_foxhound_plugin()
+ {
+    let recipe = json!({
+        "version": "0.1",
+        "name": "prices",
+        "product": "collie",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    });
+
+    for allow in [true, false] {
+        let env = TestEnv::new();
+        place_plugin(&env, "lake-sink", &["sink"], DIGEST_SINK, "direct", None);
+        let major = per_major(&env);
+        std::fs::create_dir_all(&major).unwrap();
+        std::fs::write(
+            major.join(OPERATOR_POLICY_FILE),
+            format!(
+                "version = \"0.1\"\n\n[settings.plugins.lake-sink]\nallow = {allow}\ndigest = \"{DIGEST_SINK}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            major.join("configuration.toml"),
+            "version = \"0.1\"\n\n[settings.plugins.lake-sink.settings]\n",
+        )
+        .unwrap();
+
+        assert_shared_policy_run_start_for_collie_engine(&env, &recipe, allow);
+
+        let mut recipe_with_plugin = recipe.clone();
+        recipe_with_plugin["settings"] = json!({ "plugins": { "lake-sink": { "settings": {} } } });
+        let (foxhound_recipe, foxhound_recipe_explicit) =
+            attached_on(&engine_with(Product::Foxhound, None), &env, |mut client| {
+                let recipe = recipe.clone();
+                let recipe_with_plugin = recipe_with_plugin.clone();
+                async move {
+                    client
+                        .send(&[hello_for("sdk_typescript", "foxhound")])
+                        .await;
+                    client.next().await.unwrap();
+                    let ok = call(
+                        &mut client,
+                        1,
+                        "run.start",
+                        json!({ "run_id": "r-foxhound-recipe", "recipe": recipe }),
+                    )
+                    .await;
+                    let refused = call(
+                        &mut client,
+                        2,
+                        "run.start",
+                        json!({ "run_id": "r-foxhound-explicit", "recipe": recipe_with_plugin }),
+                    )
+                    .await;
+                    (ok, refused)
+                }
+            });
+        assert!(
+            foxhound_recipe.get("result").is_some(),
+            "allow={allow} Collie-Recipe run.start on Foxhound: {foxhound_recipe}"
+        );
+        assert_eq!(
+            foxhound_recipe_explicit["error"]["data"]["code"],
+            json!("not_in_product"),
+            "allow={allow} explicit Recipe manifest plugin must be refused: {foxhound_recipe_explicit}"
+        );
+        assert_eq!(
+            foxhound_recipe_explicit["error"]["data"]["recipe"],
+            json!("prices")
+        );
+    }
+}
+
+/// On a local Collie engine (`!behind_gateway`), runtime `RunPlugins` refusals
+/// for a Collie-named Recipe include both manifest guidance (`product =
+/// "foxhound"`), `"and run it with Foxhound"`, and the channel's `install`
+/// command; behind a gateway or on Foxhound's engine they omit `install`
+/// (AC 4; ADR 0096).
+#[test]
+fn runtime_collie_recipe_plugin_refusal_includes_install_only_on_local_collie_engine() {
+    let cases = [
+        (Product::Collie, false, true),
+        (Product::Collie, true, false),
+        (Product::Foxhound, false, false),
+        (Product::Foxhound, true, false),
+    ];
+    for (engine_product, behind_gateway, expect_install) in cases {
+        let env = TestEnv::new();
+        place_plugin(&env, "lake-sink", &["sink"], DIGEST_SINK, "direct", None);
+        let surface = if behind_gateway {
+            "cloud"
+        } else {
+            "sdk_typescript"
+        };
+        let refused = attached_on(
+            &engine_with(engine_product, Some(check_sink_contribution())),
+            &env,
+            |mut client| async move {
+                client
+                    .send(&[hello_for(surface, engine_product.as_str())])
+                    .await;
+                client.next().await.unwrap();
+                let started = call(
+                    &mut client,
+                    1,
+                    "run.start",
+                    json!({
+                        "run_id": "r-recipe-runtime",
+                        "recipe": {
+                            "version": "0.1",
+                            "name": "prices",
+                            "product": "collie",
+                            "entry": { "program": "index.js" },
+                            "runtime": { "language": "node", "version": "24" },
+                        },
+                    }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let refused = call(
+                    &mut client,
+                    2,
+                    "test.check_sink",
+                    json!({ "run_id": "r-recipe-runtime" }),
+                )
+                .await;
+                let _ = call(
+                    &mut client,
+                    3,
+                    "run.finish",
+                    json!({ "run_id": "r-recipe-runtime" }),
+                )
+                .await;
+                refused
+            },
+        );
+        let data = &refused["error"]["data"];
+        let label = format!("engine={engine_product:?}, behind_gateway={behind_gateway}");
+        assert_eq!(data["code"], json!("not_in_product"), "{label}: {refused}");
+        assert_eq!(data["product"], json!("collie"), "{label}: {refused}");
+        assert_eq!(data["needs"], json!("foxhound"), "{label}: {refused}");
+        assert_eq!(data["recipe"], json!("prices"), "{label}: {refused}");
+        let fix = data["fix"].as_str().unwrap_or("");
+        assert!(fix.contains("product = \"foxhound\""), "{label}: {refused}");
+        assert_eq!(
+            fix.contains("and run it with Foxhound"),
+            expect_install,
+            "{label}: {refused}"
+        );
+        assert_eq!(
+            data.get("install").is_some(),
+            expect_install,
+            "{label}: {refused}"
+        );
+    }
 }

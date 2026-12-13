@@ -8,11 +8,13 @@
 //!   packed;
 //! - published crate tarballs (`*.crate`) when present under `crates/`.
 //!
-//! Goodfetch Chromium (`goodfetch-chromium-*`) and split debug symbols
-//! (`*-debug.tar.xz`) are intentionally excluded: Chromium has no size ceiling
-//! (its +5 MB increase threshold is the Chromium build gate's, ADR 0074), and
-//! debug symbols are published beside the executables without counting against
-//! the executable or archive ceilings (ADR 0094).
+//! Goodfetch Chromium (`goodfetch-chromium-*`) archives are included when
+//! `--include-browser` is passed (enforced against the hard Chromium archive
+//! ceiling in `xtask size ceilings` alongside the Chromium build gate's +5 MB
+//! increase threshold, ADR 0074 / Spec #4669). Split debug symbols
+//! (`*-debug.tar.xz`) are intentionally excluded: debug symbols are published
+//! beside the executables without counting against the executable or archive
+//! ceilings (ADR 0094).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,10 +40,21 @@ pub(crate) struct Arguments {
     /// Cargo profile name recorded in the manifest (`release` for ceilings).
     #[arg(long, default_value = "release")]
     profile: String,
-    /// Include Goodfetch Chromium archives (`browser-archive`, no ceiling) for
-    /// docs-site install page download-size tables (ADR 0097).
+    /// Include Goodfetch Chromium archives (`browser-archive`, enforced against
+    /// the Chromium archive ceiling and reported on docs-site install pages;
+    /// ADR 0097, Spec #4669).
     #[arg(long)]
     include_browser: bool,
+    /// Optional Kennel release folder holding `<target>/goodfetch-kennel` (or
+    /// `<target>/Kennel.app/Contents/MacOS/goodfetch-kennel`) and packaged
+    /// `goodfetch-kennel-<version>-<target>.zip` archives (ADR 0141, Spec #4669).
+    #[arg(long)]
+    kennel: Option<PathBuf>,
+    /// Optional OCI manifest folder holding `<target>/<product>-<tag>.manifest.json`
+    /// or `<product>-<tag>.manifest.json` for `slim`, `default`, `full`, `node`,
+    /// and `python` tags (ADR 0049, Spec #4669).
+    #[arg(long)]
+    oci: Option<PathBuf>,
 }
 
 pub(super) fn run(root: &Path, arguments: &Arguments) -> Result<ExitCode> {
@@ -59,6 +72,14 @@ pub(super) fn run(root: &Path, arguments: &Arguments) -> Result<ExitCode> {
     append_release_archives(root, &packaged.join("assets"), &mut manifest);
     if arguments.include_browser {
         append_browser_archives(root, &packaged.join("assets"), &mut manifest)?;
+    }
+    if let Some(kennel) = &arguments.kennel {
+        let kennel_dir = resolve(root, kennel);
+        append_kennel_artifacts(root, &kennel_dir, &mut manifest)?;
+    }
+    if let Some(oci) = &arguments.oci {
+        let oci_dir = resolve(root, oci);
+        append_oci_manifests(root, &oci_dir, &mut manifest)?;
     }
     append_wheels(root, &packaged.join("wheels"), &mut manifest)?;
     append_npm_tarballs(root, &packaged.join("npm"), &mut manifest)?;
@@ -96,8 +117,19 @@ fn push_entry(
     name: &str,
     path: &str,
 ) {
+    push_subject_entry(out, product.key(), kind, target, name, path);
+}
+
+fn push_subject_entry(
+    out: &mut String,
+    subject: &str,
+    kind: &str,
+    target: Option<&str>,
+    name: &str,
+    path: &str,
+) {
     let _ = writeln!(out, "\n[[file]]");
-    let _ = writeln!(out, "product = {:?}", product.key());
+    let _ = writeln!(out, "product = {subject:?}");
     let _ = writeln!(out, "kind = {kind:?}");
     if let Some(target) = target {
         let _ = writeln!(out, "target = {target:?}");
@@ -170,6 +202,129 @@ fn append_browser_archives(root: &Path, assets_dir: &Path, out: &mut String) -> 
             out,
             Product::Collie,
             "browser-archive",
+            Some(target),
+            name,
+            &display_path(root, &path),
+        );
+    }
+    Ok(())
+}
+
+const KENNEL_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
+
+fn append_kennel_artifacts(root: &Path, kennel_dir: &Path, out: &mut String) -> Result<()> {
+    if !kennel_dir.is_dir() {
+        return Ok(());
+    }
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(kennel_dir)
+        .with_context(|| format!("reading {}", kennel_dir.display()))?
+    {
+        let path = entry?.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort();
+    for dir in subdirs {
+        let Some(target) = dir.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let direct = dir.join("goodfetch-kennel");
+        let bundled = dir.join("Kennel.app/Contents/MacOS/goodfetch-kennel");
+        let binary = if direct.is_file() {
+            Some(direct)
+        } else if bundled.is_file() {
+            Some(bundled)
+        } else {
+            None
+        };
+        if let Some(binary) = binary {
+            push_subject_entry(
+                out,
+                "kennel",
+                "executable",
+                Some(target),
+                "goodfetch-kennel",
+                &display_path(root, &binary),
+            );
+        }
+    }
+    for path in sorted_files(kennel_dir)? {
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("goodfetch-kennel-")
+            .and_then(|rest| rest.strip_suffix(".zip"))
+        else {
+            continue;
+        };
+        let target = KENNEL_TARGETS
+            .iter()
+            .copied()
+            .find(|candidate| stem.ends_with(&format!("-{candidate}")))
+            .unwrap_or(stem);
+        push_subject_entry(
+            out,
+            "kennel",
+            "release-archive",
+            Some(target),
+            name,
+            &display_path(root, &path),
+        );
+    }
+    Ok(())
+}
+
+fn append_oci_manifests(root: &Path, oci_dir: &Path, out: &mut String) -> Result<()> {
+    if !oci_dir.is_dir() {
+        return Ok(());
+    }
+    append_oci_manifests_in_dir(root, oci_dir, "multi-arch", out)?;
+    let mut subdirs = Vec::new();
+    for entry in
+        std::fs::read_dir(oci_dir).with_context(|| format!("reading {}", oci_dir.display()))?
+    {
+        let path = entry?.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort();
+    for dir in subdirs {
+        let Some(target) = dir.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        append_oci_manifests_in_dir(root, &dir, target, out)?;
+    }
+    Ok(())
+}
+
+fn append_oci_manifests_in_dir(
+    root: &Path,
+    dir: &Path,
+    target: &str,
+    out: &mut String,
+) -> Result<()> {
+    for path in sorted_files(dir)? {
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(name) = file_name.strip_suffix(".manifest.json") else {
+            continue;
+        };
+        let product = if name.starts_with("collie-") {
+            Product::Collie
+        } else if name.starts_with("foxhound-") {
+            Product::Foxhound
+        } else {
+            continue;
+        };
+        push_entry(
+            out,
+            product,
+            "oci-image",
             Some(target),
             name,
             &display_path(root, &path),

@@ -205,6 +205,142 @@ fn on_sigterm_daemon_run_checkpoints_each_run_and_its_next_start_resumes_them() 
     );
 }
 
+/// Forms a single-member Daemon group in `env`, removes the persisted
+/// *group redirect* row from `usage-ledger.sqlite`, and returns the ledger
+/// handle alongside an open `BEGIN EXCLUSIVE` SQLite connection that blocks
+/// `group::resume()`'s `write_group_redirect` until released.
+pub(crate) fn form_group_and_lock_redirect_ledger(
+    env: &TestEnv,
+) -> (goodfetch_engine::ledger::Ledger, rusqlite::Connection) {
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let mut first = Foreground::start(env, COLLIE, &[]);
+    let endpoint = first.serving();
+    let mut client = opened(env, &endpoint);
+    let formed = client.call(
+        1,
+        "group.init",
+        &json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
+    );
+    assert!(formed.get("result").is_some(), "{formed}");
+    drop(client);
+    assert!(first.terminate(), "first foreground daemon must exit 0");
+
+    let ledger_path = env.home().join("usage-ledger.sqlite");
+    let ledger = goodfetch_engine::ledger::Ledger::at(ledger_path.clone(), None);
+    ledger.remove_group_redirect("lead").unwrap();
+    assert_eq!(
+        ledger.external_group_redirect().unwrap(),
+        None,
+        "redirect row must be absent before restart"
+    );
+
+    let blocker = rusqlite::Connection::open(&ledger_path).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    (ledger, blocker)
+}
+
+/// The foreground Daemon must finish `group::resume()` (renewing its *group
+/// redirect* row in `usage-ledger.sqlite`) before announcing readiness on
+/// stdout (`DaemonStatus` under `--json` and `"the foreground Daemon serves"`).
+///
+/// Covers: story:3-98, command:daemon.run
+#[test]
+fn daemon_run_announces_readiness_only_after_group_resume_completes() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let env = TestEnv::new();
+    let (ledger, blocker) = form_group_and_lock_redirect_ledger(&env);
+
+    let mut command = env.process_command(COLLIE);
+    command
+        .args(["daemon", "run", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let process = env.spawn(&mut command).unwrap();
+    let stdout = process.child().stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+
+    // While `group::resume()` is blocked on the ledger lock, `daemon run` may
+    // emit group startup logs on stdout, but must not announce readiness
+    // (`DaemonStatus` or `"the foreground Daemon serves"`).
+    let hold_until = std::time::Instant::now() + Duration::from_millis(500);
+    let mut premature_readiness = None;
+    while let Some(remaining) = hold_until.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                let parsed: Value =
+                    serde_json::from_str(&line).expect("foreground daemon stdout line is JSON");
+                let is_status = parsed.get("address").is_some() && parsed.get("pid").is_some();
+                let is_serves =
+                    parsed["fields"]["message"] == json!("the foreground Daemon serves");
+                if is_status || is_serves {
+                    premature_readiness = Some(line);
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                premature_readiness = Some("stdout closed prematurely".to_owned());
+                break;
+            }
+        }
+    }
+    let _ = blocker.execute_batch("ROLLBACK;");
+    drop(blocker);
+    assert!(
+        premature_readiness.is_none(),
+        "foreground daemon announced readiness before group::resume() completed: {premature_readiness:?}"
+    );
+
+    // Once unblocked, `daemon run --json` emits `DaemonStatus`, and by that
+    // moment the renewed group redirect row must already be in the ledger.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut saw_status = None;
+    let mut saw_serves = false;
+    while saw_status.is_none() || !saw_serves {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("foreground daemon must announce readiness after group::resume() unblocks");
+        let line = rx
+            .recv_timeout(remaining)
+            .expect("foreground daemon must emit readiness lines after group::resume() unblocks");
+        let parsed: Value = serde_json::from_str(&line).expect("valid JSON line");
+        if saw_status.is_none() && parsed.get("address").is_some() && parsed.get("pid").is_some() {
+            let observed = ledger.external_group_redirect().unwrap();
+            assert_eq!(
+                observed.as_ref().map(|row| row.member_name.as_str()),
+                Some("lead"),
+                "group::resume() must write the renewed group redirect row before DaemonStatus is printed"
+            );
+            saw_status = Some(parsed);
+        } else if parsed["fields"]["message"] == json!("the foreground Daemon serves") {
+            let observed = ledger.external_group_redirect().unwrap();
+            assert_eq!(
+                observed.as_ref().map(|row| row.member_name.as_str()),
+                Some("lead"),
+                "group::resume() must write the renewed group redirect row before logging that it serves"
+            );
+            saw_serves = true;
+        }
+    }
+    assert!(saw_status.is_some());
+    assert!(saw_serves);
+
+    let _ = process.child().kill();
+    let _ = process.child().wait();
+    let _ = reader_thread.join();
+}
+
 /// The foreground Daemon as PID 1 of a container (ADR 0049).
 #[cfg(target_os = "linux")]
 mod pid_one {

@@ -273,6 +273,10 @@ pub(crate) fn receiver(
         .unwrap()
         .signed_by(&leaf_key, &issuer)
         .unwrap();
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

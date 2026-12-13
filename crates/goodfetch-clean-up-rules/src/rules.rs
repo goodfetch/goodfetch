@@ -7,6 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use adblock::Engine;
+use adblock::resources::{InMemoryResourceStorage, ResourceImpl, ResourceStorageBackend};
 
 use crate::filter_set;
 use crate::generic::Generic;
@@ -36,11 +37,15 @@ include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 /// pay neither its memory nor its load time (ADR 0047, issue 2379).
 struct RemovalOnly {
     engines: [Option<Engine>; 3],
+    generic_hide: [Option<Engine>; 3],
 }
 
 impl RemovalOnly {
-    fn of(engines: [Option<Engine>; 3]) -> Self {
-        Self { engines }
+    fn of(engines: [Option<Engine>; 3], generic_hide: [Option<Engine>; 3]) -> Self {
+        Self {
+            engines,
+            generic_hide,
+        }
     }
 
     fn load_embedded() -> Self {
@@ -51,20 +56,34 @@ impl RemovalOnly {
             .max()
             .unwrap_or_default();
         let mut buffer = Vec::with_capacity(largest);
+        let mut decompressor = zstd::bulk::Decompressor::new()
+            .expect("invariant: zstd initializes a decompressor in memory");
         let engines = LISTS.map(|list| {
             removal_compressed(list).map(|extra| {
-                load_cosmetic(list.name(), extra, &mut buffer).expect(
+                load_cosmetic(list.name(), extra, &mut decompressor, &mut buffer).expect(
                     "invariant: the build compiled the embedded removal-only cookie engine with this binary",
                 )
             })
         });
+        drop(decompressor);
         drop(buffer);
-        Self::of(engines)
+        let generic_hide = [
+            ADS_REMOVAL_GENERIC_HIDE,
+            TRACKERS_REMOVAL_GENERIC_HIDE,
+            ANNOYANCES_REMOVAL_GENERIC_HIDE,
+        ]
+        .map(optional_generic_hide);
+        Self::of(engines, generic_hide)
     }
 
     /// The removal-only engine of `list`, when it has one.
     fn engine(&self, list: List) -> Option<&Engine> {
         self.engines[at(list)].as_ref()
+    }
+
+    /// The cookie-section `$generichide` engine of `list`, when it has one.
+    fn generic_hide(&self, list: List) -> Option<&Engine> {
+        self.generic_hide[at(list)].as_ref()
     }
 
     /// Builds the generic set of its engines.
@@ -92,9 +111,6 @@ struct BaseLists {
     removal_generic: OnceLock<Generic>,
     /// The `$generichide` exceptions of each list, in [`List`] order.
     generic_hide: [Engine; 3],
-    /// The `$generichide` exceptions of each list's cookie sections, in
-    /// [`List`] order, when any exist.
-    removal_generic_hide: [Option<Engine>; 3],
     generic: Generic,
 }
 
@@ -194,12 +210,25 @@ impl EmbeddedList {
     ///
     /// The list does not decompress or deserialize: a broken build.
     pub fn load(list: List) -> Result<Self, LoadError> {
-        Self::load_into(list, &mut Vec::with_capacity(compressed(list).size))
+        let mut decompressor =
+            zstd::bulk::Decompressor::new().map_err(|source| LoadError::Decompress {
+                list: list.name(),
+                source,
+            })?;
+        Self::load_into(
+            list,
+            &mut decompressor,
+            &mut Vec::with_capacity(compressed(list).size),
+        )
     }
 
     /// Loads the engine of `list`, decompressed into `buffer`.
-    fn load_into(list: List, buffer: &mut Vec<u8>) -> Result<Self, LoadError> {
-        let engine = load(list.name(), compressed(list), buffer)?;
+    fn load_into(
+        list: List,
+        decompressor: &mut zstd::bulk::Decompressor<'_>,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Self, LoadError> {
+        let engine = load_cosmetic(list.name(), compressed(list), decompressor, buffer)?;
         Ok(Self { list, engine })
     }
 
@@ -228,11 +257,22 @@ impl FilterLists {
             .max()
             .unwrap_or_default();
         let mut buffer = Vec::with_capacity(largest);
+        let mut decompressor =
+            zstd::bulk::Decompressor::new().map_err(|source| LoadError::Decompress {
+                list: LISTS[0].name(),
+                source,
+            })?;
         let mut loaded = Vec::with_capacity(LISTS.len());
         for list in LISTS {
-            loaded.push(EmbeddedList::load_into(list, &mut buffer)?);
+            loaded.push(EmbeddedList::load_into(
+                list,
+                &mut decompressor,
+                &mut buffer,
+            )?);
         }
-        // Each engine holds its own copy: the decompressed bytes go now.
+        // Each engine holds its own copy: the decompressor and decompressed
+        // bytes go now.
+        drop(decompressor);
         drop(buffer);
         Self::of_embedded(loaded)
     }
@@ -267,12 +307,6 @@ impl FilterLists {
                 ANNOYANCES_GENERIC_HIDE,
             ]
             .map(|lines| generic_hide(lines.to_owned(), UNBREAK_GENERIC_HIDE.to_owned())),
-            [
-                ADS_REMOVAL_GENERIC_HIDE,
-                TRACKERS_REMOVAL_GENERIC_HIDE,
-                ANNOYANCES_REMOVAL_GENERIC_HIDE,
-            ]
-            .map(optional_generic_hide),
         ))
     }
 
@@ -294,16 +328,18 @@ impl FilterLists {
             let lines = filter_set::generic_hide_lines(&split.cookies);
             optional_generic_hide(&lines)
         });
-        let removal_only = OnceLock::from(RemovalOnly::of(splits.each_ref().map(|split| {
-            filter_set::removal_only(&split.cookies, texts.unbreak).map(Engine::new_with_filter_set)
-        })));
+        let removal_only = OnceLock::from(RemovalOnly::of(
+            splits.each_ref().map(|split| {
+                filter_set::removal_only(&split.cookies, texts.unbreak)
+                    .map(Engine::new_with_filter_set)
+            }),
+            removal_generic,
+        ));
         let live = splits.map(|split| {
             let set = filter_set::of(split.live, texts.unbreak.to_owned());
-            let mut engine = Engine::new_with_filter_set(set);
-            engine.use_resources(all_resources());
-            engine
+            Engine::new_with_filter_set(set)
         });
-        Self::of(live, removal_only, live_generic, removal_generic)
+        Self::of(live, removal_only, live_generic)
     }
 
     /// Shares these base Filter lists and attaches `extra` (`filter_lists.extra`),
@@ -326,11 +362,14 @@ impl FilterLists {
     /// removal-only cookie-section engines, and their `$generichide`
     /// engines, in [`List`] order, with their generic set.
     fn of(
-        [ads, trackers, annoyances]: [Engine; 3],
+        [mut ads, mut trackers, mut annoyances]: [Engine; 3],
         removal_only: OnceLock<RemovalOnly>,
         generic_hide: [Engine; 3],
-        removal_generic_hide: [Option<Engine>; 3],
     ) -> Self {
+        let resources = SharedResources::built_in();
+        ads.use_resource_storage(resources.clone());
+        trackers.use_resource_storage(resources.clone());
+        annoyances.use_resource_storage(resources);
         let generic = Generic::of([
             (List::Ads, &ads),
             (List::Trackers, &trackers),
@@ -344,7 +383,6 @@ impl FilterLists {
                 removal_only,
                 removal_generic: OnceLock::new(),
                 generic_hide,
-                removal_generic_hide,
                 generic,
             }),
             extra: None,
@@ -447,8 +485,9 @@ impl FilterLists {
                 .as_deref()
                 .and_then(|extra| extra.removal_generic_hide.as_ref())
                 .is_some_and(|engine| engine.url_cosmetic_resources(url).generichide),
-            built_in => self.base.removal_generic_hide[at(built_in)]
-                .as_ref()
+            built_in => self
+                .removal()
+                .generic_hide(built_in)
                 .is_some_and(|engine| engine.url_cosmetic_resources(url).generichide),
         }
     }
@@ -471,6 +510,26 @@ fn at(list: List) -> usize {
         List::Trackers => 1,
         List::Annoyances => 2,
         List::Extra => unreachable!("invariant: built-in list arrays never index List::Extra"),
+    }
+}
+
+/// Redirect stand-ins and MIT scriptlet templates shared across the live
+/// `adblock::Engine`s of a [`FilterLists`] version so they are built and held
+/// once in resident memory rather than duplicated per list (ADR 0057).
+#[derive(Clone)]
+struct SharedResources(Arc<InMemoryResourceStorage>);
+
+impl SharedResources {
+    fn built_in() -> Self {
+        Self(Arc::new(InMemoryResourceStorage::from_resources(
+            all_resources(),
+        )))
+    }
+}
+
+impl ResourceStorageBackend for SharedResources {
+    fn get_resource(&self, resource_ident: &str) -> Option<ResourceImpl> {
+        self.0.get_resource(resource_ident)
     }
 }
 
@@ -548,28 +607,17 @@ fn removal_compressed(list: List) -> Option<&'static Compressed> {
     }
 }
 
-/// Loads the engine of `list` from `compressed`, decompressed into
-/// `buffer`, with the stand-ins and scriptlet templates.
-fn load(
-    list: &'static str,
-    compressed: &Compressed,
-    buffer: &mut Vec<u8>,
-) -> Result<Engine, LoadError> {
-    let mut engine = load_cosmetic(list, compressed, buffer)?;
-    engine.use_resources(all_resources());
-    Ok(engine)
-}
-
-/// Loads a cosmetic-only engine from `compressed`, decompressed into
-/// `buffer`, without loading redirect stand-ins.
+/// Loads a cosmetic-only or base engine from `compressed`, decompressed into
+/// `buffer`, without attaching redirect stand-ins or scriptlet templates.
 fn load_cosmetic(
     list: &'static str,
     compressed: &Compressed,
+    decompressor: &mut zstd::bulk::Decompressor<'_>,
     buffer: &mut Vec<u8>,
 ) -> Result<Engine, LoadError> {
     buffer.clear();
-    zstd::bulk::Decompressor::new()
-        .and_then(|mut decompressor| decompressor.decompress_to_buffer(compressed.bytes, buffer))
+    decompressor
+        .decompress_to_buffer(compressed.bytes, buffer)
         .map_err(|source| LoadError::Decompress { list, source })?;
     let mut engine = Engine::default();
     engine

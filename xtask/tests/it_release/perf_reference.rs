@@ -1,10 +1,13 @@
 //! `drift.reference` (ADR 0140): `xtask perf` also holds the head to a pinned
 //! reference build, #1577's tuned build and then each release tag, so that
-//! many changes under ADR 0071's +5 % cannot add up unseen. A figure over 1.10
-//! times its reference fails naming it, whatever `GATING` says and whatever
-//! the pull request accepts. With none pinned, the check says it has not run.
-//! A stand-in Cargo, a shell script, plays `cargo bench` in the last test, so
-//! this module runs on Unix only.
+//! many changes under ADR 0071's +5 % cannot add up unseen. Per ADR 0140's
+//! note of 2026-12-09, `drift.reference` follows `budget::GATING` (noted while
+//! `Informational`, failing when `Enforced`), a reference that measured none
+//! of the head's figures still fails unconditionally, accepted benchmark
+//! figures hold to +5 % (`budget::INCREASE_PERCENT`), and an unneeded
+//! acceptance is always an informational note. With none pinned, the check
+//! says it has not run. A stand-in Cargo, a shell script, plays `cargo bench`
+//! in the last test, so this module runs on Unix only.
 //! Covers: story:1-108
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -77,15 +80,15 @@ fn a_figure_over_1_10_times_its_reference_fails_naming_it(
 
     let outcome = compare_with_reference(&workspace);
 
-    let expected = if fails {
+    let expected_notes = if fails {
         let id = format!("{BENCHMARK} {figure}");
-        (vec![finding("drift-reference", &id)], 1)
+        vec![finding("drift-reference", &id)]
     } else {
-        (vec![], 0)
+        vec![]
     };
     assert_eq!(
-        (outcome.findings(), outcome.code),
-        expected,
+        (outcome.findings(), outcome.notes(), outcome.code),
+        (vec![], expected_notes, 0),
         "{}",
         outcome.stdout
     );
@@ -99,14 +102,14 @@ fn the_failure_says_the_figure_its_multiple_and_the_limit() {
 
     let outcome = compare_with_reference(&workspace);
 
-    let error = outcome
+    let note = outcome
         .stdout
         .lines()
-        .find(|line| line.starts_with("error[drift-reference]"))
+        .find(|line| line.starts_with("note[drift-reference]"))
         .unwrap_or_default();
     assert!(
-        error.contains("1250 is 1.25 times its reference's 1000, over 1.10"),
-        "{error}"
+        note.contains("1250 is 1.25 times its reference's 1000, over 1.10"),
+        "{note}"
     );
 }
 
@@ -127,10 +130,11 @@ fn a_size_limit_entry_over_1_10_times_its_reference_fails() {
     ]);
 
     assert_eq!(
-        (outcome.findings(), outcome.code),
+        (outcome.findings(), outcome.notes(), outcome.code),
         (
+            vec![],
             vec![finding("drift-reference", "size-limit/collie-sdk brotli")],
-            1
+            0
         ),
         "{}",
         outcome.stdout
@@ -202,13 +206,14 @@ fn accepting(figure: &str, up_to: u64) -> String {
 }
 
 /// A figure the owner accepted over 1.10 times its reference is held to its
-/// accepted value instead, with the 0.5 % the register gives a figure read
-/// under Valgrind: past it, it fails as any drift does.
+/// accepted value instead, with +5 % (`budget::INCREASE_PERCENT`) for a
+/// benchmark figure (ADR 0140, note of 2026-12-09): past it, it reports as
+/// any drift does (noted while `budget::GATING == Informational`).
 #[rstest]
-#[case::instructions_at_its_tolerance("Ir", "instructions", 1_206, false)]
-#[case::instructions_past_its_tolerance("Ir", "instructions", 1_207, true)]
-#[case::allocations_at_its_tolerance("TotalBlocks", "total-allocations", 1_206, false)]
-#[case::allocations_past_its_tolerance("TotalBlocks", "total-allocations", 1_207, true)]
+#[case::instructions_at_its_tolerance("Ir", "instructions", 1_260, false)]
+#[case::instructions_past_its_tolerance("Ir", "instructions", 1_261, true)]
+#[case::allocations_at_its_tolerance("TotalBlocks", "total-allocations", 1_260, false)]
+#[case::allocations_past_its_tolerance("TotalBlocks", "total-allocations", 1_261, true)]
 fn an_accepted_figure_is_held_to_its_accepted_value(
     #[case] key: &str,
     #[case] figure: &str,
@@ -223,14 +228,14 @@ fn an_accepted_figure_is_held_to_its_accepted_value(
 
     let outcome = compare_with_reference(&workspace);
 
-    let expected = if fails {
-        (vec![finding("drift-reference", &id)], 1)
+    let expected_notes = if fails {
+        vec![finding("drift-reference", &id)]
     } else {
-        (vec![], 0)
+        vec![]
     };
     assert_eq!(
-        (outcome.findings(), outcome.code),
-        expected,
+        (outcome.findings(), outcome.notes(), outcome.code),
+        (vec![], expected_notes, 0),
         "{}",
         outcome.stdout
     );
@@ -262,20 +267,21 @@ fn an_acceptance_passes_no_other_figure() {
     let outcome = compare_with_reference(&workspace);
 
     assert_eq!(
-        (outcome.findings(), outcome.code),
+        (outcome.findings(), outcome.notes(), outcome.code),
         (
+            vec![],
             vec![finding(
                 "drift-reference",
                 &format!("{BENCHMARK} instructions")
             )],
-            1
+            0
         ),
         "{}",
         outcome.stdout
     );
 }
 
-/// A size-limit entry is not read under Valgrind: its acceptance has no
+/// A size-limit entry is not a benchmark figure: its acceptance has no
 /// tolerance.
 #[rstest]
 #[case::at_its_accepted_value(115_000, vec![])]
@@ -302,13 +308,18 @@ fn a_size_limit_entry_is_held_to_its_accepted_value_without_tolerance(
         "perf/size-reference.json",
     ]);
 
-    assert_eq!(outcome.findings(), findings, "{}", outcome.stdout);
+    assert_eq!(
+        (outcome.findings(), outcome.notes(), outcome.code),
+        (vec![], findings, 0),
+        "{}",
+        outcome.stdout
+    );
 }
 
 /// An acceptance whose figure is back within 1.10 times its reference is
-/// no longer needed, and fails until it is removed, so none outlives its
-/// cause; its figure is then held to 1.10 alone, even past a value accepted
-/// under it.
+/// no longer needed, and is reported as an informational note (never failing
+/// a gate, ADR 0140 note of 2026-12-09); its figure is then held to 1.10
+/// alone, even past a value accepted under it.
 #[rstest]
 #[case::under_its_accepted_value(1_200, 1_100)]
 #[case::past_an_accepted_value_under_the_limit(1_050, 1_080)]
@@ -325,8 +336,12 @@ fn an_acceptance_whose_figure_is_back_within_the_limit_fails(
     let outcome = compare_with_reference(&workspace);
 
     assert_eq!(
-        (outcome.findings(), outcome.code),
-        (vec![finding("drift-reference-acceptance-unneeded", &id)], 1),
+        (outcome.findings(), outcome.notes(), outcome.code),
+        (
+            vec![],
+            vec![finding("drift-reference-acceptance-unneeded", &id)],
+            0
+        ),
         "{}",
         outcome.stdout
     );
@@ -544,7 +559,12 @@ fn a_run_measures_the_reference_and_holds_the_head_to_it(
 
     let outcome = workspace.xtask_with_env(&["perf", "run"], &[("CARGO", cargo.as_os_str())]);
 
-    assert_eq!(outcome.findings(), findings, "{}", outcome.stdout);
+    assert_eq!(
+        (outcome.findings(), outcome.notes(), outcome.code),
+        (vec![], findings, 0),
+        "{}",
+        outcome.stdout
+    );
     assert!(
         workspace
             .read("target/junit/perf/reference.jsonl")

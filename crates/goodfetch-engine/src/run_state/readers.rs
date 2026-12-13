@@ -20,7 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::sync::AsyncMutex as Mutex;
 
-use super::{STATEMENTS, SWITCH_TIMEOUT, run_cached};
+use super::{STATEMENTS, run_cached};
 use crate::sqlite_store::{Access, File};
 use crate::tasks::BlockingThreads;
 
@@ -34,6 +34,7 @@ pub(crate) struct RunStateReaders {
     path: PathBuf,
     vfs: Option<String>,
     threads: BlockingThreads,
+    busy_timeout: std::time::Duration,
     /// One per connection, held for the length of a read.
     permits: Arc<Semaphore>,
     idle: Mutex<Idle>,
@@ -73,11 +74,13 @@ impl RunStateReaders {
         vfs: Option<String>,
         threads: BlockingThreads,
         owner: crate::sync::StateOwner,
+        busy_timeout: std::time::Duration,
     ) -> Self {
         Self {
             path,
             vfs,
             threads,
+            busy_timeout,
             permits: Arc::new(Semaphore::new(READERS)),
             idle: Mutex::owned(Idle::default(), owner),
         }
@@ -108,7 +111,7 @@ impl RunStateReaders {
             let mut idle = self.idle.lock().await;
             (idle.connections.pop(), idle.prepared.clone())
         };
-        let (path, vfs) = (self.path.clone(), self.vfs.clone());
+        let (path, vfs, busy_timeout) = (self.path.clone(), self.vfs.clone(), self.busy_timeout);
         let (kept, answer) = self
             .threads
             .run(move || {
@@ -117,7 +120,7 @@ impl RunStateReaders {
                         connection,
                         prepared,
                     }) => (connection, prepared),
-                    None => match open(&path, vfs.as_deref()) {
+                    None => match open(&path, vfs.as_deref(), busy_timeout) {
                         Ok(connection) => (connection, 0),
                         Err(error) => return (None, Err(error)),
                     },
@@ -172,10 +175,14 @@ impl RunStateReaders {
 }
 
 /// Opens the run file at `path` read-only, through the VFS `vfs`.
-fn open(path: &Path, vfs: Option<&str>) -> rusqlite::Result<Connection> {
+fn open(
+    path: &Path,
+    vfs: Option<&str>,
+    busy_timeout: std::time::Duration,
+) -> rusqlite::Result<Connection> {
     let connection = File::new(path, vfs).connect(Access::ReadOnly)?;
     connection.set_prepared_statement_cache_capacity(STATEMENTS);
-    connection.busy_timeout(SWITCH_TIMEOUT)?;
+    connection.busy_timeout(busy_timeout)?;
     Ok(connection)
 }
 

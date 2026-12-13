@@ -308,14 +308,12 @@ fn a_connection_judges_the_servers_certificate_at_the_clocks_time(
     let trust = Trust::default_roots()
         .with_trusted_cas(DATED_HOST, vec![authority])
         .unwrap();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![leaf], key)
-    .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
 
     let shaken = goodfetch_test_support::runtime().block_on(async {
         let client = trust.client_config(paused_in_june_of(year), None);

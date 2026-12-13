@@ -225,3 +225,16 @@ fn a_kind_or_a_stage_the_program_does_not_know_stays_a_value() {
         )
     );
 }
+
+#[rstest]
+#[case::empty("")]
+#[case::upper("Hook")]
+#[case::dash("plugin-kind")]
+#[case::leading_digit("1kind")]
+#[case::leading_underscore("_kind")]
+fn empty_or_non_snake_case_plugin_kind_and_hook_stage_are_refused(#[case] raw: &str) {
+    assert_eq!(PluginKindName::new(raw), None);
+    assert!(serde_json::from_value::<PluginKindName>(json!(raw)).is_err());
+    assert_eq!(HookStageName::new(raw), None);
+    assert!(serde_json::from_value::<HookStageName>(json!(raw)).is_err());
+}

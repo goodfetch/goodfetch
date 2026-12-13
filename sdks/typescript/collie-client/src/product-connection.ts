@@ -18,7 +18,13 @@ import {
   type WorkerTarget,
 } from "./client-connection.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
-import { refuseHandlersOnEdge } from "./edge-runtime.ts";
+import {
+  detectEdgeRuntime,
+  refuseHandlersOnEdge,
+  refuseLocalEngineOnEdge,
+  type EdgeGlobals,
+  type EdgeRuntime,
+} from "./edge-runtime.ts";
 import {
   handedOverTo,
   openEndpoint,
@@ -46,7 +52,7 @@ import {
   type SdkHandlerSpec,
 } from "./generated/index.ts";
 import type { Settings } from "./generated/settings.ts";
-import { hasSdkHandlers, pickSdkHandlers } from "./sdk-handlers.ts";
+import { firstSdkHandlerSpec, pickSdkHandlers } from "./sdk-handlers.ts";
 import type { WireTypes } from "./wire.ts";
 import { timeoutOf } from "./handle.ts";
 import { readProject, TIMEOUT_CONNECT, type ProjectFile } from "./project-file.ts";
@@ -262,24 +268,35 @@ export function locateEngine<S>(
  * its fix naming this executable's `daemon restart`. A remote Daemon's
  * refusal fails unchanged.
  */
-/** Product-supplied SDK handlers beyond Collie's built-in `extract` kind (ADR 0104). */
+/** Product-supplied SDK handlers beyond Collie's built-in Plugin kinds (ADR 0104). */
 export interface ExtraHandlers {
   readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
   readonly extraServed?: Readonly<Record<string, Served>> | undefined;
+  /** Caller-spelled `connect()` option name keyed by handler kind in `extraHandlers`, e.g. `{ fetch: "fetchBackends", sink: "sinks" }`. */
+  readonly extraOptionNames?: Readonly<Record<string, string>> | undefined;
 }
 
 export async function openEngine<S>(
   product: ProductPackage<S>,
   options: ConnectOptions<S>,
   extra?: ExtraHandlers,
+  globals: EdgeGlobals = globalThis,
 ): Promise<ClientConnection> {
   options.signal?.throwIfAborted();
-  // Read before an engine starts, so a refused option leaves none behind.
-  const own = opening(product, options, extra);
-  const env = options.env ?? processEnvironment();
-  checkDeploymentVariables(env);
-  const common = { ...own, project: await readProject(options.project, () => process.cwd()) };
+  const env = options.env ?? processEnvironment(globals);
+  const edgeRuntime = detectEdgeRuntime(options.env, globals);
   const choice = options.engine ?? "auto";
+  if (edgeRuntime !== undefined) {
+    refuseLocalEngineOnEdge(choice, edgeRuntime, product.operationNames, env);
+  }
+  // Read before an engine starts, so a refused option leaves none behind.
+  const own = opening(product, options, extra, edgeRuntime);
+  checkDeploymentVariables(env);
+  const project =
+    edgeRuntime !== undefined && options.project === undefined
+      ? undefined
+      : await readProject(options.project, () => process.cwd());
+  const common = { ...own, project, edgeRuntime };
   const reach = await reachEngine(choice, {
     env,
     executable: () => locateEngine(env, product),
@@ -540,12 +557,14 @@ export function openOver<S>(
   options: ConnectOverOptions<S>,
   extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
+  const edgeRuntime = detectEdgeRuntime(undefined, globalThis);
   return ClientConnection.open({
     transport,
     needs: product.needs,
     errorClasses: product.errorClasses,
     operationNames: product.operationNames,
-    ...opening(product, options, extra),
+    edgeRuntime,
+    ...opening(product, options, extra, edgeRuntime),
   });
 }
 
@@ -565,6 +584,8 @@ interface Opening extends SdkHandlerOptions {
   readonly wireTypes: WireTypes | undefined;
   /** The project file `connect()` read, which a Connection over a transport a test holds has none of. */
   readonly project?: ProjectFile | undefined;
+  /** The edge runtime detected at `connect()`, held on the Connection (ADR 0049). */
+  readonly edgeRuntime?: EdgeRuntime | undefined;
 }
 
 /**
@@ -579,25 +600,40 @@ function opening<S>(
   product: ProductPackage<S>,
   options: ConnectOverOptions<S>,
   extra?: ExtraHandlers,
+  edgeRuntime?: EdgeRuntime,
 ): Opening {
   const { signal, logger, resolveSecret } = options;
   const specs = product.handlerSpecs;
-  const hasExtraHandlers =
-    extra?.extraHandlers !== undefined &&
-    Object.values(extra.extraHandlers).some((names) => names.length > 0);
-  if (hasSdkHandlers(options, specs) || hasExtraHandlers) {
-    refuseHandlersOnEdge({
-      operation: "connect",
-      names: product.operationNames,
-      handlers: "the Connection's SDK handlers",
-    });
-  }
-  if (resolveSecret !== undefined) {
-    refuseHandlersOnEdge({
-      operation: "hello",
-      names: product.operationNames,
-      handlers: "resolveSecret",
-    });
+  if (edgeRuntime !== undefined) {
+    const sdkHandler = firstSdkHandlerSpec(options, specs);
+    if (sdkHandler !== undefined) {
+      refuseHandlersOnEdge({
+        operation: "connect",
+        names: product.operationNames,
+        handlerKind: sdkHandler.kind === "model" ? "model_provider" : "plugin",
+        handlers: `\`${sdkHandler.option}\``,
+        runtime: edgeRuntime,
+      });
+    }
+    const extraOption = firstExtraHandlerOption(extra);
+    if (extraOption !== undefined) {
+      refuseHandlersOnEdge({
+        operation: "connect",
+        names: product.operationNames,
+        handlerKind: "plugin",
+        handlers: `\`${extraOption}\``,
+        runtime: edgeRuntime,
+      });
+    }
+    if (resolveSecret !== undefined) {
+      refuseHandlersOnEdge({
+        operation: "connect",
+        names: product.operationNames,
+        handlerKind: "resolve_secret",
+        handlers: "`resolveSecret`",
+        runtime: edgeRuntime,
+      });
+    }
   }
   const settings = product.settingsOnWire(options.settings);
   const own = clientBounds(settings);
@@ -631,11 +667,33 @@ function clientBounds(settings: SettingsOnWire | undefined): Readonly<Record<str
   return isRecord(area) ? area : {};
 }
 
-/** The process's own environment, its unset entries left out. */
-export function processEnvironment(): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(process.env).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
-  );
+/** The caller-spelled option name for the first non-empty entry in `extra.extraHandlers`. */
+function firstExtraHandlerOption(extra: ExtraHandlers | undefined): string | undefined {
+  if (extra?.extraHandlers === undefined) {
+    return undefined;
+  }
+  const populated = Object.entries(extra.extraHandlers).find(([, names]) => names.length > 0);
+  if (populated === undefined) {
+    return undefined;
+  }
+  const [kind] = populated;
+  const optionNames = extra.extraOptionNames;
+  return optionNames !== undefined && Object.hasOwn(optionNames, kind) ? optionNames[kind] : kind;
+}
+
+/** The process's own environment, its unset entries left out; empty when absent or unreadable (such as Deno without `--allow-env`). */
+export function processEnvironment(globals: EdgeGlobals = globalThis): Record<string, string> {
+  try {
+    const processEnv = globals.process?.env;
+    if (processEnv === undefined) {
+      return {};
+    }
+    return Object.fromEntries(
+      Object.entries(processEnv).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    );
+  } catch {
+    return {};
+  }
 }

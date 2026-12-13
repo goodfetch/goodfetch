@@ -21,8 +21,9 @@ use goodfetch_protocol::page::{
 };
 
 use crate::bricks::{BrickRunOptions, BrickSpec};
-use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
+use crate::schema::{MicroError, WorkerOutput};
 use crate::telemetry::snapshot_counted_work;
+use crate::types::Metric;
 use crate::workloads::{dev_url, generate_dev_html_specimen};
 
 const EXTRACTOR_TARGET: &str = "goodfetch-extractor/benches/instructions";
@@ -158,7 +159,7 @@ fn run_lol_html_stream(options: &BrickRunOptions) -> Result<WorkerOutput, MicroE
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -209,7 +210,7 @@ fn run_dom_query_tree(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -322,7 +323,7 @@ fn run_adblock_cleanup(options: &BrickRunOptions) -> Result<WorkerOutput, MicroE
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -381,8 +382,16 @@ fn run_adblock_host_cache(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
 
     let hit_counts = snapshot_counted_work(&work_hit);
     let miss_counts = snapshot_counted_work(&work_miss);
-    let hit_rule_list_builds = hit_counts.get("F1.rule_list_builds").copied().unwrap_or(0);
-    let miss_rule_list_builds = miss_counts.get("F1.rule_list_builds").copied().unwrap_or(0);
+    let hit_rule_list_builds = hit_counts
+        .value()
+        .and_then(|m| m.get("F1.rule_list_builds"))
+        .copied()
+        .unwrap_or(0);
+    let miss_rule_list_builds = miss_counts
+        .value()
+        .and_then(|m| m.get("F1.rule_list_builds"))
+        .copied()
+        .unwrap_or(0);
 
     let mut extra = BTreeMap::new();
     extra.insert("adblock_seeded".to_owned(), serde_json::json!(true));
@@ -409,7 +418,7 @@ fn run_adblock_host_cache(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
         units_completed: pages.saturating_mul(2),
         unit_label: "pages".to_owned(),
         counted_work: hit_counts,
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -468,7 +477,7 @@ fn run_extractor_builtin(
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     }
@@ -555,7 +564,7 @@ fn run_serialize_html_md(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         units_completed: pages,
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })

@@ -5,7 +5,7 @@
 //! links batch, a redirect hop and a sitemap's read, so none reads them
 //! from the run file again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,9 +24,33 @@ use rusqlite::Connection;
 
 use crate::labels::{Fragments, TrapLinksAvoidance};
 use crate::partition::PartitionRouter;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 #[cfg(test)]
 pub(crate) mod fixture;
+
+/// Post-ack tally decrements produced when a drained domain's rows are deleted
+/// from the source Partition's run file (#4475).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainedTallyDelta {
+    /// Number of pending `work_items` rows deleted for the drained domain.
+    pub(crate) deleted_pending: i64,
+    /// Per-`(kind, name)` decrements applied to `request_counts`.
+    pub(crate) outcome_decrements: Vec<(String, String, i64)>,
+}
+
+impl DrainedTallyDelta {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.deleted_pending == 0 && self.outcome_decrements.is_empty()
+    }
+}
+
+#[derive(Debug, Default)]
+struct DrainingState {
+    draining_out: BTreeSet<String>,
+    held_incoming: BTreeSet<String>,
+    pending_tally_deltas: Vec<DrainedTallyDelta>,
+}
 
 /// What every admission of a crawl reads, built once.
 #[derive(Clone, Debug)]
@@ -36,6 +60,10 @@ pub(crate) struct Invariants {
     fragments: Arc<Fragments>,
     partition_router: Option<Arc<dyn PartitionRouter>>,
     avoid_trap_links: Arc<TrapLinksAvoidance>,
+    draining_out_count: Arc<AtomicU64>,
+    held_incoming_count: Arc<AtomicU64>,
+    tally_delta_count: Arc<AtomicU64>,
+    draining: Arc<Mutex<DrainingState>>,
 }
 
 impl Invariants {
@@ -52,7 +80,151 @@ impl Invariants {
             fragments: Arc::new(fragments),
             partition_router: None,
             avoid_trap_links: Arc::new(TrapLinksAvoidance::default()),
+            draining_out_count: Arc::new(AtomicU64::new(0)),
+            held_incoming_count: Arc::new(AtomicU64::new(0)),
+            tally_delta_count: Arc::new(AtomicU64::new(0)),
+            draining: Arc::new(Mutex::new(DrainingState::default())),
         }
+    }
+
+    /// Marks `domains` as held incoming until `partition.activate_domain` /
+    /// `unfence_domains` releases them (#4502).
+    pub(crate) fn mark_held_incoming(&self, domains: &[String]) {
+        if domains.is_empty() {
+            return;
+        }
+        let mut state = self.draining.lock();
+        for domain in domains {
+            state.held_incoming.insert(domain.clone());
+        }
+        self.held_incoming_count.store(
+            u64::try_from(state.held_incoming.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    /// Clears `domains` from the held-incoming fence once activated (#4502).
+    pub(crate) fn clear_held_incoming(&self, domains: &[String]) {
+        if domains.is_empty() || !self.has_held_incoming() {
+            return;
+        }
+        let mut state = self.draining.lock();
+        for domain in domains {
+            state.held_incoming.remove(domain);
+        }
+        self.held_incoming_count.store(
+            u64::try_from(state.held_incoming.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    /// Lock-free fast-path check for whether any incoming handed-off domain is
+    /// currently held fenced awaiting activation (zero lock cost on B1 crawls).
+    pub(crate) fn has_held_incoming(&self) -> bool {
+        self.held_incoming_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether `domain_key` is currently held incoming awaiting activation.
+    pub(crate) fn is_held_incoming(&self, domain_key: &str) -> bool {
+        if !self.has_held_incoming() {
+            return false;
+        }
+        self.draining.lock().held_incoming.contains(domain_key)
+    }
+
+    /// Snapshot of all currently held-incoming domains (lock-free fast path
+    /// when empty).
+    pub(crate) fn held_incoming_domains(&self) -> Vec<String> {
+        if !self.has_held_incoming() {
+            return Vec::new();
+        }
+        self.draining.lock().held_incoming.iter().cloned().collect()
+    }
+
+    /// Marks `domains` as draining out to another Partition while awaiting
+    /// durable receiver acknowledgement (#4475).
+    pub(crate) fn mark_draining_out(&self, domains: &[String]) {
+        if domains.is_empty() {
+            return;
+        }
+        let mut state = self.draining.lock();
+        for domain in domains {
+            state.draining_out.insert(domain.clone());
+        }
+        self.draining_out_count.store(
+            u64::try_from(state.draining_out.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    /// Lock-free fast-path check for whether any domain is currently draining
+    /// out of this Partition (zero lock cost on B1 single-node crawls).
+    pub(crate) fn has_draining_out(&self) -> bool {
+        self.draining_out_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether `domain_key` is currently draining out and awaiting receiver ack.
+    pub(crate) fn is_draining_out(&self, domain_key: &str) -> bool {
+        if !self.has_draining_out() {
+            return false;
+        }
+        self.draining.lock().draining_out.contains(domain_key)
+    }
+
+    /// Snapshot of all currently draining-out domains (lock-free fast path
+    /// when empty).
+    pub(crate) fn draining_out_domains(&self) -> Vec<String> {
+        if !self.has_draining_out() {
+            return Vec::new();
+        }
+        self.draining.lock().draining_out.iter().cloned().collect()
+    }
+
+    /// Clears `domains` from the draining-out fence without applying any tally
+    /// deletion delta when a live handoff rolls back on a surviving source
+    /// (#4475).
+    pub(crate) fn clear_draining_out(&self, domains: &[String]) {
+        if domains.is_empty() || !self.has_draining_out() {
+            return;
+        }
+        let mut state = self.draining.lock();
+        for domain in domains {
+            state.draining_out.remove(domain);
+        }
+        self.draining_out_count.store(
+            u64::try_from(state.draining_out.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    /// Clears `domain_key` from the draining-out fence and queues `delta` for
+    /// the delivery loop's in-memory tally once its source rows have been
+    /// deleted post-ack (#4475).
+    pub(crate) fn commit_draining_out(&self, domain_key: &str, delta: DrainedTallyDelta) {
+        let mut state = self.draining.lock();
+        state.draining_out.remove(domain_key);
+        if !delta.is_empty() {
+            state.pending_tally_deltas.push(delta);
+        }
+        self.draining_out_count.store(
+            u64::try_from(state.draining_out.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+        self.tally_delta_count.store(
+            u64::try_from(state.pending_tally_deltas.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    /// Drains any pending post-ack tally deltas (lock-free fast path when empty).
+    pub(crate) fn take_drained_tally_deltas(&self) -> Vec<DrainedTallyDelta> {
+        if self.tally_delta_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut state = self.draining.lock();
+        let deltas = std::mem::take(&mut state.pending_tally_deltas);
+        self.tally_delta_count.store(0, Ordering::Release);
+        deltas
     }
 
     /// Attaches a Partition router built once per `partition_map_epoch`
@@ -127,11 +299,15 @@ impl Invariants {
     ///
     /// When the run file cannot be read.
     pub(crate) fn read(connection: &Connection, fragments: Fragments) -> rusqlite::Result<Self> {
-        Ok(Self::new(
+        let invariants = Self::new(
             goodfetch_frontier::Invariants::read(connection)?,
             PayloadRules::read(connection)?,
             fragments,
-        ))
+        );
+        let (held, draining) = crate::partition::read_fenced_domains(connection)?;
+        invariants.mark_held_incoming(&held);
+        invariants.mark_draining_out(&draining);
+        Ok(invariants)
     }
 
     /// Prepares the statements an admission runs on each connection of

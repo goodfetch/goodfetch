@@ -634,13 +634,13 @@ async fn hostile_header_values_in_sink_and_webhook_headers_are_refused() {
         },
         dataset: "items".to_owned(),
         declared_schema: None,
-        records: vec![Delivered {
+        records: std::sync::Arc::from([Delivered {
             delivery_id: DeliveryId::new("plain-header-run", "hooks", "items", 1),
             number: 1,
             committed_at: "2026-11-28T00:00:00Z".to_owned(),
             value: json!({ "ok": true }),
             key: None,
-        }],
+        }]),
     };
     sink.send_batch(&batch, Duration::from_secs(10))
         .await
@@ -737,13 +737,13 @@ async fn webhook_sink_signs_with_vector_keys() {
             },
             dataset: "pages".to_owned(),
             declared_schema: None,
-            records: vec![Delivered {
+            records: std::sync::Arc::from([Delivered {
                 delivery_id: DeliveryId::new(&format!("vec-{vector_name}"), "hooks", "pages", 1),
                 number: 1,
                 committed_at: "2026-11-28T00:00:00Z".to_owned(),
                 value: json!({ "vector": vector_name }),
                 key: None,
-            }],
+            }]),
         };
         sink.send_batch(&batch, Duration::from_secs(10))
             .await
@@ -793,13 +793,13 @@ async fn webhook_sink_enforces_no_private_endpoints() {
         run: run.clone(),
         dataset: "pages".to_owned(),
         declared_schema: None,
-        records: vec![Delivered {
+        records: std::sync::Arc::from([Delivered {
             delivery_id: DeliveryId::new("blocked-run", "hooks", "pages", 1),
             number: 1,
             committed_at: "2026-11-28T00:00:00Z".to_owned(),
             value: json!({ "blocked": true }),
             key: None,
-        }],
+        }]),
     };
     let send_err = blocked_sink
         .send_batch(&batch, Duration::from_secs(10))

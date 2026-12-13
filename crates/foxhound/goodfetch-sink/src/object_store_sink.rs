@@ -399,10 +399,10 @@ impl FileDestination for ObjectStoreDestination {
         })
     }
 
-    fn put_part(
+    fn put_part_chunks(
         &mut self,
         key: &str,
-        bytes: Vec<u8>,
+        chunks: Vec<Bytes>,
         run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
         let run_cloned = run.clone();
@@ -414,10 +414,9 @@ impl FileDestination for ObjectStoreDestination {
 
         let store = Arc::clone(&self.store);
         let path = ObjectPath::from(key);
+        let payload = PutPayload::from_iter(chunks);
         Self::run_async(async move {
-            store
-                .put(&path, PutPayload::from(Bytes::from(bytes)))
-                .await?;
+            store.put(&path, payload).await?;
             Ok(PutOutcome::Written)
         })
     }

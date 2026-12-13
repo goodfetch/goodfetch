@@ -216,7 +216,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::observation::Observations;
+    use crate::observation::{ObservationMode, Observations};
 
     const ORDER: &[u8] = b"POST /orders HTTP/1.1\r\nHost: catalog.test\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab=c\r\n0\r\n\r\n";
     const PAGE: &[u8] = b"GET /catalog/1 HTTP/1.1\r\nHost: catalog.test\r\n\r\n";
@@ -228,10 +228,10 @@ mod tests {
     /// The requests recorded from both requests and their answers, each
     /// direction fed in pieces of the given sizes, then the rest at once.
     fn observe(pieces: &[usize]) -> Value {
-        let observations = Arc::new(Observations::new(BTreeMap::from([(
-            "catalog.test".to_owned(),
-            None,
-        )])));
+        let observations = Arc::new(Observations::with_mode(
+            BTreeMap::from([("catalog.test".to_owned(), None)]),
+            ObservationMode::Full,
+        ));
         let connection = observations.connection(
             "127.0.0.1:50000".parse().unwrap(),
             "127.0.0.1:8080".parse().unwrap(),

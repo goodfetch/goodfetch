@@ -137,6 +137,7 @@ pub mod transport;
 pub mod upgrade;
 mod usage;
 pub mod user_store;
+pub mod waits;
 pub mod warc;
 pub mod webhook_signing;
 pub mod websub;

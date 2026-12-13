@@ -7,7 +7,8 @@
 //! it served `governor.browser.recycle_pages` requests when set, or past
 //! `governor.browser.memory_growth` percent of its warm-up size once it has
 //! served `governor.browser.warm_up_pages` requests since its open pages last
-//! reached a new high-water mark. At most `governor.browser.recycle_at_once`
+//! reached a new high-water mark and a governor sample begun afterward has
+//! settled its warm-up baseline. At most `governor.browser.recycle_at_once`
 //! browsers drain for growth or pages at once; `memory_cap` never waits. A
 //! browser holding a page under a person or a raw CDP attach is recycled only
 //! once that page is released.
@@ -58,6 +59,22 @@ impl Limits {
     }
 }
 
+/// Where a browser is in establishing its warm-up memory baseline (ADR 0143).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WarmUp {
+    /// Still serving `governor.browser.warm_up_pages` requests since the
+    /// open-page high-water mark last rose.
+    #[default]
+    Counting,
+    /// Served `warm_up_pages` requests at the current high-water mark and
+    /// waiting for one governor sample begun strictly after `after_sample` to
+    /// measure the post-warm-up footprint and settle the baseline.
+    AwaitingSample { after_sample: u64 },
+    /// Post-warm-up baseline has been measured and folded into `warm_up`;
+    /// later samples are judged against `governor.browser.memory_growth`.
+    Settled,
+}
+
 /// What the pool knows of one browser's request and memory history.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Use {
@@ -67,6 +84,8 @@ pub(crate) struct Use {
     high_water: usize,
     /// Requests served since `high_water` last rose.
     since_high_water: u64,
+    /// Where this browser is in settling its warm-up memory baseline.
+    warm_up_state: WarmUp,
     /// The memory it and its processes last used, when measured.
     footprint: Option<u64>,
     /// The highest memory read during warm-up, when measured.
@@ -90,23 +109,47 @@ impl Use {
     }
 
     /// Records one request served while `open_pages` pages are open in the
-    /// browser; a new high of open pages resets the warm-up window.
-    pub(crate) fn record_request(&mut self, open_pages: usize) {
+    /// browser, with `samples_begun` browser footprint samples already begun
+    /// by the governor; a new high of open pages resets the warm-up window.
+    pub(crate) fn record_request(
+        &mut self,
+        open_pages: usize,
+        samples_begun: u64,
+        limits: &Limits,
+    ) {
         self.served = self.served.saturating_add(1);
         if open_pages > self.high_water {
             self.high_water = open_pages;
             self.since_high_water = 0;
+            self.warm_up_state = WarmUp::Counting;
         } else {
             self.since_high_water = self.since_high_water.saturating_add(1);
+            if self.warm_up_state == WarmUp::Counting
+                && self.since_high_water >= limits.warm_up_pages.get()
+            {
+                self.warm_up_state = WarmUp::AwaitingSample {
+                    after_sample: samples_begun,
+                };
+            }
         }
     }
 
-    /// Records a measured footprint, raising the warm-up size while the
-    /// browser is still warming up.
-    pub(crate) fn record_footprint(&mut self, footprint: u64, limits: &Limits) {
+    /// Records a measured footprint from governor `sample`, raising the
+    /// warm-up size while warming up and settling the warm-up baseline once a
+    /// sample begun after warm-up finished arrives.
+    pub(crate) fn record_footprint(&mut self, sample: u64, footprint: u64) {
         self.footprint = Some(footprint);
-        if self.since_high_water < limits.warm_up_pages.get() {
-            self.warm_up = Some(self.warm_up.map_or(footprint, |prev| prev.max(footprint)));
+        match self.warm_up_state {
+            WarmUp::Counting => {
+                self.warm_up = Some(self.warm_up.map_or(footprint, |prev| prev.max(footprint)));
+            }
+            WarmUp::AwaitingSample { after_sample } => {
+                self.warm_up = Some(self.warm_up.map_or(footprint, |prev| prev.max(footprint)));
+                if sample > after_sample {
+                    self.warm_up_state = WarmUp::Settled;
+                }
+            }
+            WarmUp::Settled => {}
         }
     }
 }
@@ -179,7 +222,7 @@ pub(crate) fn recycle(
     if !may_recycle(draining, limits) {
         return None;
     }
-    if browser.since_high_water >= limits.warm_up_pages.get()
+    if browser.warm_up_state == WarmUp::Settled
         && let (Some(growth), Some(warm_up), Some(footprint)) =
             (limits.memory_growth, browser.warm_up, browser.footprint)
         && u128::from(footprint) * 100 > u128::from(warm_up) * u128::from(growth)

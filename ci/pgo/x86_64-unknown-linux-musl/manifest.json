@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "target": "x86_64-unknown-linux-musl",
+  "profdata_file": "merged.profdata.zst",
+  "profdata_sha256": "d1c34e2990ecaee16cfa8f5c08725a5ae5365d64f19d32b79f1668056155a433",
+  "training_workloads": [
+    {
+      "id": "foxhound-pgo-http-mesh",
+      "product": "foxhound",
+      "host": "mesh-http.pgo-train.invalid",
+      "path_prefix": "/pgo-train/http-mesh/",
+      "seed": 5784679107799285761,
+      "units": 1000
+    },
+    {
+      "id": "foxhound-pgo-extract-corpus",
+      "product": "foxhound",
+      "host": "extract-heldout.pgo-train.invalid",
+      "path_prefix": "/pgo-train/extract/",
+      "seed": 5784679107799285763,
+      "units": 400
+    },
+    {
+      "id": "collie-pgo-attached-session",
+      "product": "collie",
+      "host": "",
+      "path_prefix": "",
+      "seed": 5784679107799285764,
+      "units": 1
+    }
+  ],
+  "held_out_workloads": [
+    {
+      "id": "foxhound-heldout-crawl-100",
+      "product": "foxhound",
+      "host": "scale.test",
+      "path_prefix": "/sites/",
+      "seed": 1574,
+      "units": 100
+    },
+    {
+      "id": "collie-heldout-daemon-idle",
+      "product": "collie",
+      "host": "",
+      "path_prefix": "",
+      "seed": 0,
+      "units": 1
+    }
+  ]
+}

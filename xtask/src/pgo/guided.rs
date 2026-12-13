@@ -3,14 +3,12 @@
 //! `xtask pgo refresh --order-only` maps the touched pages of that build and
 //! no other (ADR 0057's note of 2026-11-14).
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
-use super::{ORDER, PROFILE};
+use super::{ORDER, PROFILE, sha256};
 
 /// The record's name in the work folder.
 const RECORD: &str = "guided.record.json";
@@ -86,23 +84,6 @@ pub(crate) fn recorded_hot(work: &Path, foxhound: &Path) -> Result<Vec<String>> 
         .lines()
         .map(str::to_owned)
         .collect())
-}
-
-/// The SHA-256 of the file at `path`, in hexadecimal.
-fn sha256(path: &Path) -> Result<String> {
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if read == 0 {
-            return Ok(format!("{:x}", digest.finalize()));
-        }
-        digest.update(&buffer[..read]);
-    }
 }
 
 #[cfg(test)]

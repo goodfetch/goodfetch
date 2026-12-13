@@ -573,6 +573,10 @@ fn live_fetch(config: &Value, params: &Value) -> Result<Value, String> {
             .add(cert)
             .map_err(|err| format!("add CA cert: {err}"))?;
     }
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

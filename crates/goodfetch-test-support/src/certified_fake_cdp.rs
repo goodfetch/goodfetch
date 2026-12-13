@@ -426,6 +426,7 @@ impl CertifiedFakeCdp {
             | "Runtime.runIfWaitingForDebugger"
             | "Network.enable"
             | "Network.disable"
+            | "Network.configureDurableMessages"
             | "Network.setBypassServiceWorker"
             | "Network.setExtraHTTPHeaders"
             | "Network.setCacheDisabled"

@@ -963,6 +963,8 @@ fn notification_subscribe_and_unsubscribe_via_cli_succeed() {
 /// `page mouse.*`, `page touchscreen.tap`) reach the CLI and fail cleanly when
 /// given an unknown page ID.
 #[rstest]
+/// Covers: command:page.aria-snapshot
+#[case::page_aria_snapshot(&["page", "aria-snapshot", "missing-page"])]
 /// Covers: command:page.pause
 #[case::page_pause(&["page", "pause", "missing-page"])]
 /// Covers: command:page.keyboard.down

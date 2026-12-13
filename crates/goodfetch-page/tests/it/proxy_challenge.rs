@@ -475,10 +475,24 @@ fn a_request_paused_at_its_request_stage_raises_the_proxy_challenge(
                 )
             })
             .collect();
-        let paused: Vec<String> = paused_events
-            .iter()
-            .map(|(resource_type, ..)| resource_type.clone())
-            .collect();
+        // Under parallel Chromium load, after `Fetch.continueResponse` on the
+        // 407 pause, Chromium can emit a follow-up Response-stage error pause
+        // (`responseErrorReason: "Failed"`) on the same `(requestId, networkId)`
+        // before `Page.navigate` returns. Drop that duplicate error pause while
+        // keeping every other pause (including any distinct `requestId`) strict.
+        let mut response_status_seen: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut paused: Vec<String> = Vec::new();
+        for (resource_type, _, request_id, network_id, status_code, error_reason) in &paused_events
+        {
+            let key = (request_id.as_str(), network_id.as_deref());
+            if error_reason.is_some() && response_status_seen.contains(&key) {
+                continue;
+            }
+            if status_code.is_some() {
+                response_status_seen.push(key);
+            }
+            paused.push(resource_type.clone());
+        }
         (enabled, navigated, challenges, paused, paused_events)
     });
 

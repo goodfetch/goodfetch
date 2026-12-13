@@ -69,6 +69,7 @@ mod skills;
 mod special_purpose;
 mod test_support;
 mod typescript;
+mod wire_vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -434,6 +435,7 @@ fn plan(
     let published = projection::published_catalog(&catalog, &bundle)?;
     files.insert(tree::PUBLISHED_CATALOG.to_owned(), json_text(&published)?);
     files.extend(error_codes::files(&catalog)?);
+    files.extend(wire_vectors::generate(root)?);
     files.extend(special_purpose::generate(root)?);
     files.extend(counted_work::generate(root)?);
     files.extend(rust_files(root, &bundle, &collie, &foxhound, &version)?);

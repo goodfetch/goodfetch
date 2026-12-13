@@ -612,11 +612,15 @@ impl State {
     }
 
     /// Takes in one text chunk, flushing the prior text node when its type
-    /// changes.
+    /// changes and at the end of each text node so text fragments separated by
+    /// an unhandled stray end tag are never stitched together.
     fn text(&mut self, chunk: &TextChunk<'_>) -> HandlerResult {
         self.flush_if(chunk.text_type())?;
         self.text.push_str(chunk.as_str());
         self.text_type = Some(chunk.text_type());
+        if chunk.last_in_text_node() {
+            self.flush()?;
+        }
         Ok(())
     }
 
@@ -658,7 +662,17 @@ impl State {
         };
         let result = (|| -> HandlerResult {
             let raw = self.text.as_str();
-            self.accounted += end_tags_in(raw);
+            // In HTML5 Data state, `</<letter>` always enters end-tag
+            // tokenization rather than character data, so only non-Data text
+            // nodes (RCDATA, RAWTEXT, script data, plaintext, CDATA) can hold
+            // raw end-tag-like spans that offset `EndTags`.
+            if kind == TextType::Data {
+                if end_tags_in(raw) > 0 {
+                    return refused();
+                }
+            } else {
+                self.accounted += end_tags_in(raw);
+            }
             let blank = raw.trim_start_matches(WHITESPACE).is_empty();
             let top = self.stack.last();
             let placed = match self.phase {

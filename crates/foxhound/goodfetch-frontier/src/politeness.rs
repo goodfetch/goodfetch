@@ -66,7 +66,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{
     Ending, Hold, KeyState, MemoryTables, PermitRule, Politeness, PolitenessError,
-    PolitenessTables, RECOVERY, Step, Verdict, milliseconds, moment,
+    PolitenessTables, SharedRule, Step, Verdict, milliseconds, moment,
 };
 use goodfetch_engine::settings::{Resolved, catalog_default};
 use goodfetch_protocol::catalog::Setting;
@@ -85,7 +85,7 @@ mod pace;
 pub use pace::Pace;
 
 /// The table the rule keeps each domain key's shared state in.
-pub(crate) const TABLES: PolitenessTables = PolitenessTables {
+pub const TABLES: PolitenessTables = PolitenessTables {
     name: "goodfetch-frontier",
     statements: &[
         "CREATE TABLE IF NOT EXISTS domain_limits (
@@ -335,7 +335,7 @@ impl Limits {
             Ending::Done => {
                 self.backoff = None;
                 if let (Some(ceiling), Some(changed_at)) = (self.ceiling, self.ceiling_changed_at)
-                    && now >= changed_at.saturating_add(duration_milliseconds(RECOVERY))
+                    && now >= changed_at.saturating_add(duration_milliseconds(waits.recovery))
                 {
                     self.ceiling = Some(ceiling.saturating_add(1));
                     self.ceiling_changed_at = Some(now);
@@ -490,6 +490,8 @@ pub(crate) struct Waits {
     backoff: Option<Backoff>,
     /// `politeness.retry_after.max`.
     retry_after_max: Duration,
+    /// Quiet recovery window before raising a 429 ceiling (`Waits::politeness_recovery`).
+    recovery: Duration,
 }
 
 impl Waits {
@@ -502,6 +504,7 @@ impl Waits {
                     max: settings.get(&POLITENESS_BACKOFF_MAX),
                 }),
             retry_after_max: settings.get(&POLITENESS_RETRY_AFTER_MAX),
+            recovery: settings.waits().politeness_recovery,
         }
     }
 
@@ -552,6 +555,7 @@ impl Default for Waits {
                 max: catalog_default(&POLITENESS_BACKOFF_MAX),
             }),
             retry_after_max: catalog_default(&POLITENESS_RETRY_AFTER_MAX),
+            recovery: goodfetch_engine::waits::Waits::catalog_defaults().politeness_recovery,
         }
     }
 }
@@ -588,6 +592,13 @@ impl DomainRule {
             entropy,
         }
     }
+}
+
+/// Builds a type-erased [`SharedRule`] backed by Foxhound's real per-domain
+/// Politeness rule (`DomainRule`) for `settings` and `entropy`.
+#[must_use]
+pub fn domain_rule(settings: &Resolved, entropy: Entropy) -> SharedRule {
+    SharedRule::new(DomainRule::of(settings, Arc::new(Mutex::new(entropy))))
 }
 
 /// The parts of a domain key's state a change reads; the others load as if

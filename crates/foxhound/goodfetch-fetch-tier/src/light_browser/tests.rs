@@ -58,23 +58,23 @@ fn each_platform_pins_its_release_executable_by_digest() {
         [
             (
                 Some(BuildPlatform::LinuxArm64),
-                "1.0.2",
-                "1.0.2/lightpanda-aarch64-linux"
+                "1.0.7",
+                "1.0.7/lightpanda-aarch64-linux"
             ),
             (
                 Some(BuildPlatform::LinuxX64),
-                "1.0.2",
-                "1.0.2/lightpanda-x86_64-linux"
+                "1.0.7",
+                "1.0.7/lightpanda-x86_64-linux"
             ),
             (
                 Some(BuildPlatform::MacArm64),
-                "1.0.2",
-                "1.0.2/lightpanda-aarch64-macos"
+                "1.0.7",
+                "1.0.7/lightpanda-aarch64-macos"
             ),
             (
                 Some(BuildPlatform::MacX64),
-                "1.0.2",
-                "1.0.2/lightpanda-x86_64-macos"
+                "1.0.7",
+                "1.0.7/lightpanda-x86_64-macos"
             ),
         ]
     );
@@ -91,10 +91,10 @@ fn each_platform_pins_its_release_executable_by_digest() {
         ),
         (
             Some(
-                "sha256:ae7d01d261efb9e480e18ce3424533332883863bcf70b12a4321b5733f37e19e"
+                "sha256:955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16"
                     .to_owned()
             ),
-            "sha256:5aed29fca09ac92f2552587cdf7292e0d692348c0a6bc5110b112af4df99a6f5".to_owned()
+            "sha256:5f3bf6c5ee8ffc382dbcb1aa7776c346b378334a4e83e3e8a8d0cabd9799c1aa".to_owned()
         )
     );
 }

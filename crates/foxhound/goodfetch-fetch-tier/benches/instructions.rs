@@ -1,13 +1,16 @@
-//! The fetch tiers' instruction counts, under gungraun's Callgrind (ADR
-//! 0071): the decoding order of ADR 0119 over a pinned corpus, held at
-//! +5 % by `xtask perf` (spec #579's performance budgets). The scenarios
-//! allocate through the system allocator.
+//! The fetch tiers' instruction counts, under gungraun's Callgrind with
+//! mimalloc as the global allocator, matching the production Foxhound
+//! executable (ADR 0071): the decoding order of ADR 0119 over a pinned
+//! corpus, held at +5 % by `xtask perf` (spec #579's performance budgets).
 
 mod scenarios;
 
 use std::hint::black_box;
 
 use gungraun::prelude::*;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[library_benchmark]
 #[bench::seven_documents(scenarios::corpus())]

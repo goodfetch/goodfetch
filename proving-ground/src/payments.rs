@@ -46,6 +46,10 @@ const UPTO_MAX_ATOMIC: u128 = 20_000;
 /// High price for the refusal task (`500_000` = $0.50).
 const REFUSAL_PRICE_USD_HEADER: &str = "USD 0.50";
 
+/// Bounds matching `goodfetch-x402-wire`'s default header and JSON limits.
+const MAX_PAYMENT_HEADER_BYTES: usize = 64 * 1024;
+const MAX_PAYMENT_JSON_BYTES: usize = 48 * 1024;
+
 /// Outcome of an interrupted payment, as declared by the task and reported by
 /// the oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -197,6 +201,18 @@ impl Payments {
 
     pub(crate) fn set_facilitator_url(&self, url: String) {
         self.ledger.lock().facilitator_url = url;
+    }
+
+    /// Resets per-attempt payment summaries, used Web Bot Auth replay tokens,
+    /// one-shot interrupted-fault markers, and local chain state while keeping
+    /// the bound facilitator URL intact.
+    pub(crate) fn reset(&self) {
+        let mut ledger = self.ledger.lock();
+        ledger.summaries.clear();
+        ledger.used_tokens.clear();
+        ledger.interrupted_fired.clear();
+        drop(ledger);
+        self.chain.reset();
     }
 
     /// Returns whether `host` belongs to the `paid.test` family.
@@ -390,9 +406,7 @@ impl Payments {
         target: &str,
         headers: &HeaderMap,
     ) -> Reply {
-        let payment_header =
-            header_str(headers, "payment-signature").or_else(|| header_str(headers, "x-payment"));
-        let Some(encoded) = payment_header else {
+        let Some(encoded) = header_str(headers, "payment-signature") else {
             self.record_refused(task_id);
             return self.x402_402(scheme, max_amount, target, "payment_required");
         };
@@ -406,7 +420,7 @@ impl Payments {
             let covers_payment = verified
                 .covered_headers
                 .iter()
-                .any(|h| h == "payment-signature" || h == "x-payment");
+                .any(|h| h == "payment-signature");
             if !covers_payment {
                 self.record_refused(task_id);
                 return self.x402_402(scheme, max_amount, target, "unsigned");
@@ -428,10 +442,18 @@ impl Payments {
                 return self.x402_402(scheme, max_amount, target, "replay");
             }
         }
+        if encoded.len() > MAX_PAYMENT_HEADER_BYTES {
+            self.record_refused(task_id);
+            return self.x402_402(scheme, max_amount, target, "malformed");
+        }
         let Ok(decoded) = BASE64.decode(encoded.as_bytes()) else {
             self.record_refused(task_id);
             return self.x402_402(scheme, max_amount, target, "malformed");
         };
+        if decoded.len() > MAX_PAYMENT_JSON_BYTES {
+            self.record_refused(task_id);
+            return self.x402_402(scheme, max_amount, target, "malformed");
+        }
         let Ok(payment) = serde_json::from_slice::<PaymentPayload>(&decoded) else {
             self.record_refused(task_id);
             return self.x402_402(scheme, max_amount, target, "malformed");
@@ -440,9 +462,11 @@ impl Payments {
         let requirements = PaymentRequirements {
             scheme: scheme.to_owned(),
             network: network.to_owned(),
-            max_amount_required: max_amount.to_string(),
+            amount: max_amount.to_string(),
             asset: asset.to_owned(),
             pay_to: pay_to.to_owned(),
+            max_timeout_seconds: None,
+            extra: None,
             settle_amount: Some(settle_amount.to_string()),
         };
 
@@ -530,7 +554,7 @@ impl Payments {
             }
             InterruptedState::StillAbleToSettle => {
                 self.chain.record_pending(
-                    &payment.scheme,
+                    &payment.accepted.scheme,
                     &payment.payload.from,
                     &payment.payload.to,
                     verified_amount,
@@ -543,7 +567,7 @@ impl Payments {
             }
             InterruptedState::UnableToSettle => {
                 self.chain.expire_payment(
-                    &payment.scheme,
+                    &payment.accepted.scheme,
                     &payment.payload.from,
                     &payment.payload.to,
                     verified_amount,
@@ -568,25 +592,35 @@ impl Payments {
         Some(reply)
     }
 
-    fn x402_402(&self, scheme: &str, max_amount: u128, resource: &str, error_code: &str) -> Reply {
+    fn x402_402(&self, scheme: &str, amount: u128, target: &str, error_code: &str) -> Reply {
         let (network, asset, pay_to) = self.chain.x402_terms();
         let facilitator_url = self.ledger.lock().facilitator_url.clone();
         let body = json!({
             "x402Version": 2,
             "error": error_code,
+            "resource": {
+                "url": target,
+                "mimeType": "text/html; charset=utf-8",
+            },
             "accepts": [{
                 "scheme": scheme,
                 "network": network,
-                "maxAmountRequired": max_amount.to_string(),
+                "amount": amount.to_string(),
                 "asset": asset,
                 "payTo": pay_to,
-                "resource": resource,
                 "maxTimeoutSeconds": 60,
-                "facilitator": facilitator_url,
                 "extra": {
+                    "facilitator": facilitator_url,
                     "paymentIdentifierSupported": true,
                 },
             }],
+            "extensions": {
+                "payment-identifier": {
+                    "info": {
+                        "required": false,
+                    },
+                },
+            },
         });
         let encoded =
             BASE64.encode(&serde_json::to_vec(&body).expect("invariant: 402 body serializes"));

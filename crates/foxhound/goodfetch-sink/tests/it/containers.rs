@@ -23,13 +23,69 @@ use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
-use goodfetch_test_support::unicode_record;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use goodfetch_protocol::foxhound::sink::SinkType;
+use goodfetch_sink::{default_search_dirs, first_party_sink_process};
 #[cfg(target_os = "linux")]
 use goodfetch_test_support::{
     ContainerStartFailure, MAX_CONTAINER_BIND_ATTEMPTS, container_engine, detached_run_args,
     force_remove_container, is_bind_conflict_text, published_port, retry_on_bind_conflict,
 };
+use goodfetch_test_support::{child_cargo, unicode_record};
 use serde_json::Value;
+
+/// Locates the built `goodfetch-plugin-sink-mongodb` executable beside the
+/// test binary (or builds it once via sanitized `child_cargo` if absent).
+pub(crate) fn mongodb_sink_binary() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
+        let filename = spec.executable_filename();
+        for dir in default_search_dirs() {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root")
+            .to_path_buf();
+        let mut cmd = child_cargo::command("cargo");
+        cmd.current_dir(&workspace_root).args([
+            "build",
+            "-p",
+            spec.binary_name(),
+            "--bin",
+            spec.binary_name(),
+        ]);
+        let output = cmd.output().expect("spawn cargo build for mongodb sink");
+        assert!(
+            output.status.success(),
+            "failed to build {}: {}",
+            spec.binary_name(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for dir in default_search_dirs() {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let fallback = workspace_root.join("target/debug").join(&filename);
+        assert!(
+            fallback.is_file(),
+            "built {} not found at {}",
+            spec.binary_name(),
+            fallback.display()
+        );
+        fallback
+    })
+    .clone()
+}
 
 /// Builds a URL with RFC 3986 percent-encoded `user` and `pass` credentials
 /// so Secret canaries containing reserved URL characters (`:`, `@`, `/`, `+`)

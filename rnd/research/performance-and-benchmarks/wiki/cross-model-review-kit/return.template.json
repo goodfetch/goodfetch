@@ -1,0 +1,38 @@
+{
+  "domain": "W01",
+  "findings": [
+    {
+      "claim_id": "W01-Q1",
+      "answer": "REPLACE",
+      "assessment": "INSUFFICIENT",
+      "scope": "REPLACE",
+      "method": "unavailable",
+      "sources": [],
+      "counterexample": "REPLACE",
+      "uncertainty": "REPLACE",
+      "proposed_wording": "REPLACE"
+    },
+    {
+      "claim_id": "W01-Q2",
+      "answer": "REPLACE",
+      "assessment": "INSUFFICIENT",
+      "scope": "REPLACE",
+      "method": "unavailable",
+      "sources": [],
+      "counterexample": "REPLACE",
+      "uncertainty": "REPLACE",
+      "proposed_wording": "REPLACE"
+    },
+    {
+      "claim_id": "W01-Q3",
+      "answer": "REPLACE",
+      "assessment": "INSUFFICIENT",
+      "scope": "REPLACE",
+      "method": "unavailable",
+      "sources": [],
+      "counterexample": "REPLACE",
+      "uncertainty": "REPLACE",
+      "proposed_wording": "REPLACE"
+    }
+  ]
+}

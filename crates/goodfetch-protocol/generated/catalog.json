@@ -667,7 +667,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
+      "description": "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
       "details": {
         "$ref": "#/$defs/EdgeHandlersUnsupportedDetails"
       },
@@ -5550,6 +5550,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.aria_snapshot",
+      "params": {
+        "$ref": "#/$defs/LocatorAriaSnapshotParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/AriaSnapshot"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
@@ -6219,6 +6238,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/InitScriptEnded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.aria_snapshot",
+      "params": {
+        "$ref": "#/$defs/PageAriaSnapshotParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/AriaSnapshot"
       },
       "stability": "experimental"
     },
@@ -8225,7 +8263,7 @@
       "cancellable": false,
       "class": "read",
       "deprecated": null,
-      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
+      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `(\"@authority\";req \"content-digest\")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
       "events": [],
       "kind": "round_trip",
       "name": "signing_key.directory",
@@ -15246,7 +15284,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
       "fixed_for_run": false,
       "name": "identified.signature_agent",
       "product": "collie",
@@ -15264,6 +15302,34 @@
         "maxLength": 4096,
         "pattern": "^(https?://|data:application/http-message-signatures-directory)[ !#-\\[\\]-~]+$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "cloudflare",
+      "deprecated": null,
+      "description": "The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`\"<url>\"`) and covering `(\"@authority\" \"signature-agent\")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1=\"<url>\"`) and covering `(\"@authority\" \"signature-agent\";key=\"sig1\")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "identified.signature_profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "enum": [
+          "cloudflare",
+          "ietf_01"
+        ]
       },
       "weakening": null,
       "weakens": false
@@ -16536,6 +16602,10 @@
                   },
                   "type": "array"
                 },
+                "remote_fetch_vendor": {
+                  "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+                  "type": "boolean"
+                },
                 "secret_values": {
                   "description": "The Secret references whose value it may receive.",
                   "items": {
@@ -16559,10 +16629,6 @@
                 },
                 "target_connections": {
                   "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-                  "type": "boolean"
-                },
-                "unblocker": {
-                  "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
                   "type": "boolean"
                 }
               },
@@ -23798,6 +23864,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+      "name": "model_provider",
+      "product": "collie",
+      "type": "edge_handler_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Model tokens a run used, input and output (ADR 0101).",
       "name": "model_tokens",
       "product": "collie",
@@ -23893,6 +23966,13 @@
       "name": "personal_data_notice",
       "product": "collie",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin kind's SDK handler map on `connect()`.",
+      "name": "plugin",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",
@@ -24117,6 +24197,13 @@
       "name": "requests",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A `resolveSecret` callback on `connect()`.",
+      "name": "resolve_secret",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",

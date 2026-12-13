@@ -6,11 +6,11 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::{
     Ending, IN_MEMORY_ENDPOINT, InTurn, KeyState, Permit, PermitRule, Step, Taken, Turn, Verdict,
-    WAKE_GRACE, Wake, milliseconds,
+    Wake, milliseconds,
 };
 
 /// The values a Politeness of one Run's own keeps for its contributions,
@@ -49,7 +49,6 @@ struct Waiter {
 
 /// The Permits and waiters of one Run's own Politeness: the file's permit and
 /// waiter tables as plain values.
-#[derive(Default)]
 pub(super) struct Store {
     /// The key of each Permit held, by its ID.
     permits: HashMap<i64, String>,
@@ -61,9 +60,28 @@ pub(super) struct Store {
     waiters: HashMap<String, Vec<Waiter>>,
     /// How many Permits under each key were given back.
     generations: HashMap<String, i64>,
+    /// How long freed room is kept for the woken waiter (ADR 0059).
+    wake_grace: Duration,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::with_wake_grace(crate::waits::Waits::catalog_defaults().politeness_wake_grace)
+    }
 }
 
 impl Store {
+    pub(super) fn with_wake_grace(wake_grace: Duration) -> Self {
+        Self {
+            permits: HashMap::new(),
+            next_permit: 0,
+            in_flight: HashMap::new(),
+            waiters: HashMap::new(),
+            generations: HashMap::new(),
+            wake_grace,
+        }
+    }
+
     pub(super) fn in_flight(&self, key: &str) -> u64 {
         self.in_flight.get(key).copied().unwrap_or_default()
     }
@@ -73,12 +91,12 @@ impl Store {
     }
 
     /// As the file's `taken_room`: the Permits held under `key`, and the
-    /// room kept for another run's waiter woken within [`WAKE_GRACE`] for
+    /// room kept for another run's waiter woken within `wake_grace` for
     /// the latest give back.
     fn taken_room(&self, key: &str, run_id: &str, now: SystemTime) -> u64 {
         let generation = self.generation(key);
-        let since =
-            milliseconds(now).saturating_sub(i64::try_from(WAKE_GRACE.as_millis()).unwrap_or(0));
+        let since = milliseconds(now)
+            .saturating_sub(i64::try_from(self.wake_grace.as_millis()).unwrap_or(0));
         let kept = self.waiters.get(key).map_or(0, |waiters| {
             waiters
                 .iter()

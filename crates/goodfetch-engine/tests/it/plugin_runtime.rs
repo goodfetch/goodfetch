@@ -161,7 +161,7 @@ fn plugin_add_downloads_verifies_and_caches_declared_runtime() {
             .clean_up(&CleanUp {
                 kept,
                 now: later,
-                max_unused_age: MaxUnusedAge::DEFAULT,
+                max_unused_age: MaxUnusedAge::default_age(),
                 dry_run: false,
             })
             .await

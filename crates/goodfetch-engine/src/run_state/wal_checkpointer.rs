@@ -34,11 +34,6 @@ use crate::tasks::TaskOwner;
 /// The run file's page size, SQLite's default, which ADR 0138 keeps.
 const PAGE_SIZE: u64 = 4096;
 
-/// How long the writer's `RESTART` checkpoint waits for the readers of an
-/// old snapshot before it gives up until the WAL grew again: the longest
-/// the writer stands still for it at each lock it waits on.
-const RESTART_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
-
 thread_local! {
     /// The pages the WAL holds after the last commit on this thread of a
     /// writer's connection, which its WAL hook notes and the writer takes
@@ -105,6 +100,8 @@ pub(super) struct WalCheckpointer {
     wal_size: Level,
     /// `goodfetch.run_state.blocked_checkpoints`.
     blocked: Counter<u64>,
+    /// How long `RESTART` waits for readers of an old snapshot.
+    restart_wait: std::time::Duration,
 }
 
 impl WalCheckpointer {
@@ -155,6 +152,7 @@ impl WalCheckpointer {
             unsynced: options.durability.synchronous() == Synchronous::Off,
             wal_size: metrics.level(&RUN_STATE_WAL_SIZE),
             blocked: blocked_checkpoints,
+            restart_wait: options.wal_restart_wait,
         })
     }
 
@@ -199,7 +197,7 @@ impl WalCheckpointer {
         if self.unsynced {
             connection.pragma_update(None, "synchronous", Synchronous::Normal.pragma())?;
         }
-        connection.busy_timeout(RESTART_WAIT)?;
+        connection.busy_timeout(self.restart_wait)?;
         let answered = blocked(connection, "RESTART");
         let waits = connection.busy_timeout(std::time::Duration::ZERO);
         let synchronous = if self.unsynced {

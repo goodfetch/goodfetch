@@ -333,3 +333,408 @@ fn rehearsal_pushes_and_pulls_both_helm_charts_on_registry_2() {
         assert!(!tgz_bytes.is_empty(), "pulled chart tarball is empty");
     }
 }
+
+#[test]
+fn containerfile_uses_zero_shell_symlink_entrypoint_and_runs_product_directly_without_sh() {
+    let text = std::fs::read_to_string(root().join("packaging/oci/Containerfile")).unwrap();
+    assert!(
+        !text.contains("#!/bin/sh"),
+        "Containerfile must not wrap the product executable in a /bin/sh script:\n{text}"
+    );
+    assert!(
+        text.contains(r#"ENTRYPOINT ["/usr/local/bin/goodfetch-entrypoint"]"#),
+        "Containerfile must preserve /usr/local/bin/goodfetch-entrypoint"
+    );
+
+    for stage in ["slim", "default", "full", "node", "python"] {
+        let marker = format!("AS {stage}\n");
+        let start = text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing stage `{stage}`"));
+        let rest = &text[start..];
+        let next_from = rest[marker.len()..]
+            .find("\nFROM ")
+            .map_or(rest.len(), |idx| marker.len() + idx);
+        let stage_body = &rest[..next_from];
+        let symlink_pos = stage_body
+            .find("ln -sf \"/usr/local/bin/${PRODUCT_EXECUTABLE}\" /usr/local/bin/goodfetch-entrypoint")
+            .unwrap_or_else(|| {
+                panic!("stage `{stage}` must create build-time symlink to PRODUCT_EXECUTABLE:\n{stage_body}")
+            });
+        let user_pos = stage_body
+            .find("USER 10001:10001")
+            .unwrap_or_else(|| panic!("stage `{stage}` missing USER 10001:10001"));
+        assert!(
+            symlink_pos < user_pos,
+            "stage `{stage}` must create entrypoint symlink before dropping privileges to USER 10001:10001"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    assert_podman_scratch_entrypoint_runs_as_pid1();
+}
+
+/// Offline podman smoke test (zero network pulls, `FROM scratch` with no `/bin/sh`
+/// in the image): proves that `ENTRYPOINT ["/usr/local/bin/goodfetch-entrypoint"]`
+/// pointing via build-time symlink to `/usr/local/bin/goodfetch-{collie,foxhound}`
+/// runs the Product binary directly as PID 1 (`ppid=0`) with zero `/bin/sh` parent.
+#[cfg(target_os = "linux")]
+fn assert_podman_scratch_entrypoint_runs_as_pid1() {
+    use std::os::unix::fs::symlink;
+
+    use goodfetch_test_support::container_engine;
+
+    struct ImageGuard {
+        engine: &'static str,
+        tag: String,
+    }
+    impl Drop for ImageGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(self.engine)
+                .args(["rmi", "-f", &self.tag])
+                .output();
+        }
+    }
+
+    let engine = container_engine();
+    let stage = tempfile::tempdir().unwrap();
+    let probe_src = stage.path().join("probe.c");
+    std::fs::write(
+        &probe_src,
+        r#"#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    char exe[512];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    exe[n > 0 ? n : 0] = '\0';
+    printf("pid=%d ppid=%d exe=%s\n", (int)getpid(), (int)getppid(), exe);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = stage.path().join("probe");
+    let cc = std::process::Command::new("cc")
+        .args(["-static", "-O2", "-o"])
+        .arg(&probe_bin)
+        .arg(&probe_src)
+        .output()
+        .expect("cc compiles static PID-1 probe binary");
+    assert!(
+        cc.status.success(),
+        "cc -static failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let pid = std::process::id();
+    for product_exe in ["goodfetch-collie", "goodfetch-foxhound"] {
+        let ctx = stage.path().join(format!("ctx-{product_exe}"));
+        let rootfs_bin = ctx.join("usr/local/bin");
+        std::fs::create_dir_all(&rootfs_bin).unwrap();
+        std::fs::copy(&probe_bin, rootfs_bin.join(product_exe)).unwrap();
+        symlink(
+            format!("/usr/local/bin/{product_exe}"),
+            rootfs_bin.join("goodfetch-entrypoint"),
+        )
+        .unwrap();
+        std::fs::write(
+            ctx.join("Containerfile"),
+            "FROM scratch\nCOPY usr/ /usr/\nUSER 10001:10001\nENTRYPOINT [\"/usr/local/bin/goodfetch-entrypoint\"]\n",
+        )
+        .unwrap();
+
+        let tag = format!("localhost/goodfetch-entrypoint-smoke-{product_exe}:{pid}");
+        let _guard = ImageGuard {
+            engine,
+            tag: tag.clone(),
+        };
+        let build = std::process::Command::new(engine)
+            .args([
+                "build",
+                "--pull=never",
+                "--no-cache",
+                "-f",
+                &ctx.join("Containerfile").display().to_string(),
+                "-t",
+                &tag,
+            ])
+            .arg(&ctx)
+            .output()
+            .expect("container engine builds scratch smoke image");
+        assert!(
+            build.status.success(),
+            "{engine} build scratch image failed for {product_exe}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let run = std::process::Command::new(engine)
+            .args(["run", "--rm", "--network=none", &tag])
+            .output()
+            .expect("container engine runs scratch smoke image");
+        assert!(
+            run.status.success(),
+            "{engine} run scratch image failed for {product_exe}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let expected = format!("pid=1 ppid=0 exe=/usr/local/bin/{product_exe}");
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "symlinked entrypoint must run {product_exe} directly as PID 1 with zero /bin/sh parent"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test loopback HTTP server for installer download smoke test"
+)]
+fn start_installer_http_server(
+    archive_route: String,
+    archive_bytes: Vec<u8>,
+    sums_bytes: Vec<u8>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/SHA256SUMS" {
+                        &sums_bytes[..]
+                    } else if path == archive_route {
+                        &archive_bytes[..]
+                    } else {
+                        b""
+                    };
+                    let status = if body.is_empty() {
+                        "404 Not Found"
+                    } else {
+                        "200 OK"
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, stop, server)
+}
+
+#[cfg(unix)]
+fn build_installer_archive(stage: &Path, bin_name: &str, archive_name: &str) -> (Vec<u8>, Vec<u8>) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(
+        stage.join(bin_name),
+        format!("#!/bin/sh\necho {bin_name}-ok\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(stage.join(bin_name), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let archive_path = stage.join(archive_name);
+    let tar_status = std::process::Command::new("tar")
+        .args(["-cJf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(stage)
+        .arg(bin_name)
+        .status()
+        .unwrap();
+    assert!(tar_status.success(), "creating test tar.xz archive failed");
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let sha = String::from_utf8(
+        std::process::Command::new("sha256sum")
+            .arg(&archive_path)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .split_whitespace()
+    .next()
+    .unwrap()
+    .to_owned();
+    let sums_bytes = format!("{sha}  {archive_name}\n").into_bytes();
+    (archive_bytes, sums_bytes)
+}
+
+#[cfg(unix)]
+fn smoke_test_shell_installer(product: &str, target: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::Ordering;
+
+    let stage = tempfile::tempdir().unwrap();
+    let bin_name = format!("goodfetch-{product}");
+    let archive_name = format!("{bin_name}-{target}.tar.xz");
+    let (archive_bytes, sums_bytes) =
+        build_installer_archive(stage.path(), &bin_name, &archive_name);
+    let (addr, stop, server) =
+        start_installer_http_server(format!("/{archive_name}"), archive_bytes, sums_bytes);
+    let base_url = format!("http://{addr}");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+
+    let real_curl = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("curl")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let bin_wrap = stage.path().join("wrap-bin");
+    std::fs::create_dir_all(&bin_wrap).unwrap();
+    let curl_log = stage.path().join("curl.args");
+    let curl_wrapper = bin_wrap.join("curl");
+    std::fs::write(
+        &curl_wrapper,
+        format!(
+            "#!/usr/bin/env sh\nprintf '%s\\n' \"$@\" >>\"{}\"\nexec \"{real_curl}\" \"$@\"\n",
+            curl_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let install_dir = stage.path().join("installed");
+    let out = std::process::Command::new("sh")
+        .arg(root().join(format!("install/{product}.sh")))
+        .env("GOODFETCH_RELEASE_BASE", &base_url)
+        .env("GOODFETCH_INSTALL_DIR", &install_dir)
+        .env("PATH", format!("{}:{orig_path}", bin_wrap.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "install/{product}.sh failed:\nstderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(install_dir.join(&bin_name).is_file());
+    let recorded_curl = std::fs::read_to_string(&curl_log).unwrap();
+    assert!(
+        recorded_curl.contains("--connect-timeout")
+            && recorded_curl.contains("--max-time")
+            && recorded_curl.contains("300"),
+        "install/{product}.sh must pass --connect-timeout and --max-time 300; got:\n{recorded_curl}"
+    );
+
+    let fallback_wrap = stage.path().join("fallback-bin");
+    std::fs::create_dir_all(&fallback_wrap).unwrap();
+    let real_xz = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("xz")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    std::fs::write(
+        fallback_wrap.join("xz"),
+        format!(
+            "#!/usr/bin/env sh\nfor a in \"$@\"; do [ \"$a\" = \"-T0\" ] && exit 1; done\nexec \"{real_xz}\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        fallback_wrap.join("xz"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let fallback_install_dir = stage.path().join("installed-fallback");
+    let out_fallback = std::process::Command::new("sh")
+        .arg(root().join(format!("install/{product}.sh")))
+        .env("GOODFETCH_RELEASE_BASE", &base_url)
+        .env("GOODFETCH_INSTALL_DIR", &fallback_install_dir)
+        .env("PATH", format!("{}:{orig_path}", fallback_wrap.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out_fallback.status.success(),
+        "install/{product}.sh fallback to tar -xJf failed:\nstderr={}",
+        String::from_utf8_lossy(&out_fallback.stderr)
+    );
+    assert!(fallback_install_dir.join(&bin_name).is_file());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompression_fallback() {
+    for product in ["collie", "foxhound"] {
+        let ps1 = std::fs::read_to_string(root().join(format!("install/{product}.ps1"))).unwrap();
+        assert!(
+            ps1.contains("--connect-timeout") && ps1.contains("--max-time") && ps1.contains("300"),
+            "install/{product}.ps1 must enforce --connect-timeout and --max-time 300"
+        );
+        assert!(
+            ps1.contains("-TimeoutSec") && ps1.contains("300"),
+            "install/{product}.ps1 must bound Invoke-WebRequest fallback with -TimeoutSec 300"
+        );
+        assert!(
+            ps1.contains("pixz") && ps1.contains("xz") && ps1.contains("tar -xJf"),
+            "install/{product}.ps1 must support parallel decompression with tar -xJf fallback"
+        );
+        assert!(
+            ps1.contains("-T0 --version"),
+            "install/{product}.ps1 must probe `xz -T0 --version` before parallel xz extraction"
+        );
+        let exit_checks = ps1.matches("$LASTEXITCODE").count();
+        assert!(
+            exit_checks >= 8,
+            "install/{product}.ps1 must check $LASTEXITCODE after curl, pixz, xz, and tar calls (found {exit_checks})"
+        );
+        assert!(
+            ps1.contains("if (-not $Extracted)") && ps1.contains("Failed to extract $Archive"),
+            "install/{product}.ps1 must fall back cleanly to tar -xJf and throw on extraction failure"
+        );
+    }
+
+    let target = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        "aarch64" => "aarch64-unknown-linux-musl",
+        other => panic!("unexpected test arch {other}"),
+    };
+    for product in ["collie", "foxhound"] {
+        smoke_test_shell_installer(product, target);
+    }
+}

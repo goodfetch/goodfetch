@@ -1556,6 +1556,90 @@ fn get_records_route_returns_500_when_handler_panics() {
     assert_eq!(body["error"]["data"]["code"], json!("engine_panicked"));
 }
 
+/// On a Foxhound engine, `GET /v1/runs/<run>/datasets/<dataset>/records`
+/// refuses a live Collie-named Recipe run with recipe-worded `not_in_product`
+/// instead of dispatching `run.records` (ADR 0096).
+#[test]
+fn get_records_route_refuses_live_collie_recipe_run_on_foxhound() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let records = Contribution::new("test-records-collie-recipe")
+        .with_http_records_operation(&TEST_RUN_RECORDS)
+        .with_handler(
+            Handler::new(
+                &TEST_RUN_RECORDS,
+                |_params: Value, _context: CallContext| async move {
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                },
+            )
+            .streaming(),
+        );
+    let test_engine = engine_with(Product::Foxhound, Some(records));
+    let (options, http_dialer) = with_http_listener();
+    let (_, (status, _, body)) = served(
+        &test_engine,
+        &TestEnv::new(),
+        options,
+        |socket_dialer| async move {
+            let (reader, writer) = socket_dialer.connect().await.unwrap().split();
+            let mut program = super::Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            program
+                .send(&[super::daemon::hello_with(
+                    "foxhound",
+                    "0.1",
+                    "sdk_typescript",
+                    Some(TOKEN),
+                )])
+                .await;
+            program.next().await.unwrap();
+            let started = super::run::call(
+                &mut program,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "r-collie-rec",
+                    "recipe": {
+                        "version": "0.1",
+                        "name": "prices",
+                        "product": "collie",
+                        "entry": { "program": "index.js" },
+                        "runtime": { "language": "node", "version": "24" },
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(started["result"]["needs"], json!("collie"), "{started}");
+
+            let answer = send_http(
+                &http_dialer,
+                valid_records_request(
+                    "/v1/runs/r-collie-rec/datasets/products/records?from=1&to=10",
+                    &[],
+                ),
+            )
+            .await;
+            let _ = super::run::call(
+                &mut program,
+                2,
+                "run.finish",
+                json!({ "run_id": "r-collie-rec" }),
+            )
+            .await;
+            drop(program);
+            drop(http_dialer);
+            answer
+        },
+    );
+    assert_eq!(status, 400, "{body}");
+    let data = &body["error"]["data"];
+    assert_eq!(data["code"], json!("not_in_product"), "{body}");
+    assert_eq!(data["recipe"], json!("prices"), "{body}");
+    assert_eq!(data["requested"], json!("run.records"), "{body}");
+}
+
 const PUBLISH_DURING_HOLD: Operation = Operation {
     name: "test.publish_during_hold",
     description: "Holds a Run scope from models, publishes telemetry, releases, and publishes again.",

@@ -372,6 +372,10 @@ async fn presented_key(proving_ground: &ProvingGround, host: &str) -> KeyHash {
             self.1.signature_verification_algorithms.supported_schemes()
         }
     }
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let keeping = Arc::new(Keeping(Mutex::new(None), Arc::clone(&provider)));
     let config = rustls::ClientConfig::builder_with_provider(provider)

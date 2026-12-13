@@ -6,7 +6,9 @@ use goodfetch_protocol::catalog::{Product, SettingScope};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::super::{SettingsError, beneath_connection, check_scope};
+use super::super::{
+    SettingsError, beneath_connection, beneath_connection_for_staging, check_scope,
+};
 
 fn map(value: Value) -> Map<String, Value> {
     match value {
@@ -178,4 +180,52 @@ fn a_run_on_a_connection_without_settings_keeps_its_own_as_given() {
         beneath_connection(&Map::new(), &run, Product::Collie).unwrap(),
         run
     );
+}
+
+#[test]
+fn staging_layer_validates_all_collie_keys_and_retains_only_download_keys() {
+    let connection = map(json!({
+        "egress": { "private_ranges": ["127.0.0.1/32"] },
+        "timeout": { "secret": 5_000 },
+        "mcp": { "profile": "crawl" },
+    }));
+    let run = map(json!({
+        "checkpoint": { "object_storage": { "s3": { "endpoint": "http://127.0.0.1:9000" } } },
+        "secrets": { "resolve_each_use": ["env:S3_KEY"] },
+        "hooks": [{
+            "name": "sample",
+            "stage": "sample_crawled_page",
+            "plugin": "sampler",
+        }],
+        "notifications": {
+            "channels": {
+                "ops": {
+                    "type": "webhook",
+                    "url": "env:WEBHOOK_URL",
+                    "webhook": { "secret": "env:HOOK_SECRET" },
+                    "events": ["sink_failed"],
+                },
+            },
+        },
+        "crawl": { "max_requests": 10 },
+    }));
+
+    let layer = beneath_connection_for_staging(&connection, &run).unwrap();
+    assert_eq!(
+        Value::Object(layer),
+        json!({
+            "egress.private_ranges": ["127.0.0.1/32"],
+            "timeout.secret": 5_000,
+            "checkpoint.object_storage.s3.endpoint": "http://127.0.0.1:9000",
+            "secrets.resolve_each_use": ["env:S3_KEY"],
+        })
+    );
+
+    let unknown = beneath_connection_for_staging(&Map::new(), &map(json!({ "no.such.key": 1 })))
+        .expect_err("unknown key must fail immediately");
+    assert_eq!(unknown.code(), "setting_unknown");
+
+    let invalid = beneath_connection_for_staging(&Map::new(), &map(json!({ "hooks": "bad" })))
+        .expect_err("malformed Collie value must fail immediately");
+    assert_eq!(invalid.code(), "setting_invalid");
 }

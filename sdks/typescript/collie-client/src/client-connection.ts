@@ -31,6 +31,7 @@ import {
   RecordingInvalidError,
   type CollieOperationTypes,
   type DaemonEndpoint,
+  type EdgeRuntime,
   type HelloParams,
   type HelloResult,
   type LogLevel,
@@ -313,6 +314,8 @@ export interface ClientConnectionOptions extends SdkHandlerOptions {
   readonly handlerSpecs?: readonly SdkHandlerSpec[] | undefined;
   /** Product-specific wire types for handler params/results (defaults to `collieWire.types`). */
   readonly wireTypes?: WireTypes | undefined;
+  /** The edge runtime detected at `connect()` and held on this Connection (ADR 0049). */
+  readonly edgeRuntime?: EdgeRuntime | undefined;
 }
 
 /** What serves one kind of the engine's requests: it answers the result, or throws the error to answer. */
@@ -344,6 +347,7 @@ export class ClientConnection implements AsyncDisposable {
   readonly #reached: Reached;
   readonly #options: ClientConnectionOptions;
   readonly #project: ProjectFile | undefined;
+  readonly #edgeRuntime: EdgeRuntime | undefined;
   readonly #operationNames: OperationNames;
   #info: EngineInfo | undefined;
   /** How an extra worker process reaches this Connection's engine (ADR 0024). */
@@ -371,6 +375,7 @@ export class ClientConnection implements AsyncDisposable {
     this.#reached = options.reached ?? { kind: "attached", home: null, url: null };
     this.#workerTarget = options.workerTarget;
     this.#project = options.project;
+    this.#edgeRuntime = options.edgeRuntime;
     this.#logger = options.logger;
     this.#logLevel = logLevelOf(options.logger);
     const { errorClasses, operationNames } = options;
@@ -554,6 +559,14 @@ export class ClientConnection implements AsyncDisposable {
    */
   project(): ProjectSettings | undefined {
     return this.#project?.carried;
+  }
+
+  /**
+   * The edge runtime detected at `connect()` and held on this Connection, or
+   * `undefined` off one (ADR 0049).
+   */
+  edgeRuntime(): EdgeRuntime | undefined {
+    return this.#edgeRuntime;
   }
 
   /**

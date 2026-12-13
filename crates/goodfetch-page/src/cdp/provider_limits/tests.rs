@@ -39,12 +39,12 @@ fn file() -> Connection {
 
 fn admit(file: &Connection, key: &str, in_flight: u64, now: SystemTime) -> Verdict {
     let state = ProviderState::load(file, key, ()).unwrap();
-    ProviderRule.admit(&state, in_flight, now)
+    ProviderRule::default().admit(&state, in_flight, now)
 }
 
 fn ended(file: &Connection, key: &str, in_flight: u64, ending: Ending, now: SystemTime) {
     let mut state = ProviderState::load(file, key, ()).unwrap();
-    let _ = ProviderRule.ended(&mut state, in_flight, ending, now);
+    let _ = ProviderRule::default().ended(&mut state, in_flight, ending, now);
     state.save(file, key, &()).unwrap();
 }
 
@@ -133,17 +133,34 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
         run_folder: PathBuf::from("run-2"),
         delegates: true,
     };
-    let rule = SharedRule::new(ProviderRule);
+    let rule = SharedRule::new(ProviderRule::default());
+    let reclaim_check = goodfetch_engine::waits::Waits::default().politeness_reclaim_check;
     let ending = CancellationToken::new();
 
     // Run 1 takes the first Permit.
-    let permit1 = taken(&politeness, KEY, &run1, &rule, &clock, &ending)
-        .await
-        .expect("run 1 gets first Permit");
+    let permit1 = taken(
+        &politeness,
+        KEY,
+        &run1,
+        &rule,
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await
+    .expect("run 1 gets first Permit");
     // Run 2 tries a second Permit and hits provider 429 -> ceiling halves to 1.
-    let permit2_refused = taken(&politeness, KEY, &run2, &rule, &clock, &ending)
-        .await
-        .expect("run 2 initially admitted before ceiling learned");
+    let permit2_refused = taken(
+        &politeness,
+        KEY,
+        &run2,
+        &rule,
+        &clock,
+        &ending,
+        reclaim_check,
+    )
+    .await
+    .expect("run 2 initially admitted before ceiling learned");
     politeness
         .give_back(
             permit2_refused,
@@ -158,7 +175,16 @@ async fn second_run_waits_for_permit_until_first_run_releases() {
     // immediately once Run 1 gives permit1 back.
     let started = clock.now();
     let run2_wait = async {
-        let permit = taken(&politeness, KEY, &run2, &rule, &clock, &ending).await;
+        let permit = taken(
+            &politeness,
+            KEY,
+            &run2,
+            &rule,
+            &clock,
+            &ending,
+            reclaim_check,
+        )
+        .await;
         (permit, clock.now())
     };
     let ((permit2, acquired_at), ()) = tokio::join!(run2_wait, async {
@@ -201,16 +227,33 @@ async fn cancelled_take_returns_cancelled_outcome() {
         run_folder: PathBuf::from("run-2"),
         delegates: true,
     };
-    let rule = SharedRule::new(ProviderRule);
+    let rule = SharedRule::new(ProviderRule::default());
+    let reclaim_check = goodfetch_engine::waits::Waits::default().politeness_reclaim_check;
     let run1_ending = CancellationToken::new();
     let run2_ending = CancellationToken::new();
 
-    let _permit1 = taken(&politeness, KEY, &run1, &rule, &clock, &run1_ending)
-        .await
-        .expect("run 1 gets first Permit");
-    let permit2_refused = taken(&politeness, KEY, &run2, &rule, &clock, &run2_ending)
-        .await
-        .expect("run 2 initially admitted before ceiling learned");
+    let _permit1 = taken(
+        &politeness,
+        KEY,
+        &run1,
+        &rule,
+        &clock,
+        &run1_ending,
+        reclaim_check,
+    )
+    .await
+    .expect("run 1 gets first Permit");
+    let permit2_refused = taken(
+        &politeness,
+        KEY,
+        &run2,
+        &rule,
+        &clock,
+        &run2_ending,
+        reclaim_check,
+    )
+    .await
+    .expect("run 2 initially admitted before ceiling learned");
     politeness
         .give_back(
             permit2_refused,
@@ -222,7 +265,15 @@ async fn cancelled_take_returns_cancelled_outcome() {
         .unwrap();
 
     let (outcome, ()) = tokio::join!(
-        take_outcome(&politeness, KEY, &run2, &rule, &clock, &run2_ending),
+        take_outcome(
+            &politeness,
+            KEY,
+            &run2,
+            &rule,
+            &clock,
+            &run2_ending,
+            reclaim_check
+        ),
         async {
             clock.sleep(Duration::from_millis(50)).await;
             run2_ending.cancel();

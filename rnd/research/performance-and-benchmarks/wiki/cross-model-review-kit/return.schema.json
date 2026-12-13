@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "domain",
+    "findings"
+  ],
+  "properties": {
+    "domain": {
+      "enum": [
+        "W01",
+        "W02",
+        "W03",
+        "W04",
+        "W05",
+        "W06",
+        "W07",
+        "W08",
+        "W09",
+        "W10",
+        "W11",
+        "W12"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "claim_id",
+          "answer",
+          "assessment",
+          "scope",
+          "method",
+          "sources",
+          "counterexample",
+          "uncertainty",
+          "proposed_wording"
+        ],
+        "properties": {
+          "claim_id": {
+            "type": "string",
+            "pattern": "^W(0[1-9]|1[0-2])-Q[123]$"
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "assessment": {
+            "enum": [
+              "ESTABLISHED",
+              "CONDITIONAL",
+              "REFUTED",
+              "INSUFFICIENT"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "method": {
+            "enum": [
+              "source-inspection",
+              "calculation",
+              "local-experiment",
+              "mixed",
+              "unavailable"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "url",
+                "locator",
+                "accessed",
+                "supports"
+              ],
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "pattern": "^https?://"
+                },
+                "locator": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "accessed": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "supports": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "counterexample": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uncertainty": {
+            "type": "string",
+            "minLength": 1
+          },
+          "proposed_wording": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

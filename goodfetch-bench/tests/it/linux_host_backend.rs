@@ -9,10 +9,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use goodfetch_bench::adapter::{AdapterError, AdapterTrialSpec, WarmAdapterSession};
+use goodfetch_bench::competitor::{
+    CompileAxis, GuaranteeAxis, LoadedCompetitor, ProfileMapping, load_competitor_dir,
+};
 use goodfetch_bench::{
-    CommandSpec, ExecutionClass, HostBackend as _, HostLockManager, IdentityContext,
-    LinuxHostBackend, NetworkShaperMode, OptimizationFlag, PageCacheMode, PgoDisclosure,
-    RunTermination,
+    CommandSpec, ExecutionClass, HostBackend, HostCapabilities, HostError, HostFailureStatus,
+    HostIdentity, HostLockManager, HostProbe, IdentityContext, LinuxHostBackend, Metric,
+    NetworkShaperMode, OptimizationFlag, OptionalCapabilityState, PageCacheMode, PgoDisclosure,
+    RunTermination, WorkloadRun,
 };
 
 fn fixture_exe() -> PathBuf {
@@ -66,18 +71,24 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
     assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
     assert_eq!(run.surviving_children, 0);
     assert!(
-        run.usage.cpu.total_seconds() > 0.01,
+        run.usage
+            .cpu
+            .copied_value()
+            .is_some_and(|c| c.total_seconds() > 0.01),
         "expected measurable CPU·s, got {:?}",
         run.usage.cpu
     );
     assert!(
-        run.usage.peak_memory_bytes >= 6 * 1024 * 1024,
-        "expected >= 6 MiB peak memory across parent+child, got {}",
+        run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024,
+        "expected >= 6 MiB peak memory across parent+child, got {:?}",
         run.usage.peak_memory_bytes
     );
     assert!(
-        run.usage.ram_gb_seconds > 0.0,
-        "expected positive RAM·GB·s, got {}",
+        run.usage
+            .ram_gb_seconds
+            .copied_value()
+            .is_some_and(|v| v > 0.0),
+        "expected positive RAM·GB·s, got {:?}",
         run.usage.ram_gb_seconds
     );
     assert!(
@@ -85,8 +96,14 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         "expected at least one memory sample"
     );
     assert!(
-        run.usage.memory_breakdown.pss_bytes.unwrap_or(0) > 0,
-        "expected smaps_rollup PSS reading"
+        run.usage
+            .memory_sample
+            .sum_pss_bytes
+            .copied_value()
+            .unwrap_or(0)
+            > 0,
+        "expected smaps_rollup sum(PSS) reading, got {:?}",
+        run.usage.memory_sample
     );
 
     let child_pid: i32 = std::fs::read_to_string(&pid_file)
@@ -120,7 +137,36 @@ fn linux_backend_measures_whole_process_tree_and_builds_identity() {
         .expect("build Linux HostIdentity");
     assert_eq!(identity.capabilities.os, "linux");
     assert!(identity.capabilities.can_evict_executable_page_cache);
-    assert!(identity.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.hard.physical_memory_bytes.unwrap_or(0) > 0);
+    assert!(identity.host_hard_hash.starts_with("sha256:"));
+    assert_eq!(identity.host_hard_hash, identity.hard.host_hard_hash());
+}
+
+#[test]
+fn linux_cold_wall_clock_is_decoupled_from_memory_sampler_interval() {
+    let backend = LinuxHostBackend::new();
+    // Run a very fast sub-25ms executable with a large 200ms memory sampler interval.
+    // Because exit detection uses blocking waitid(WNOWAIT) on a dedicated waiter thread,
+    // wall_seconds must reflect actual execution time rather than quantizing to 200ms.
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        page_cache: PageCacheMode::Cold,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(200),
+    };
+
+    let run = backend.run_workload(&spec).expect("run fast cold command");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+    assert!(
+        run.usage.wall_seconds < 0.15,
+        "sub-25ms cold workload wall_seconds ({:.4}s) must not be quantized to 200ms sample_interval",
+        run.usage.wall_seconds
+    );
 }
 
 #[test]
@@ -164,5 +210,585 @@ fn linux_backend_timeout_kills_entire_process_tree_leaving_zero_orphans() {
     assert!(
         !is_pid_alive(child_pid),
         "child PID {child_pid} must be terminated atomically with zero orphans"
+    );
+}
+
+fn load_warm_fixture_competitor(dir: &std::path::Path) -> (LoadedCompetitor, ProfileMapping) {
+    let comp_dir = dir.join("warm-fixture");
+    std::fs::create_dir_all(&comp_dir).expect("create fixture competitor dir");
+    let exe = serde_json::to_string(&fixture_exe().to_string_lossy().into_owned())
+        .expect("quote fixture path");
+    let manifest = format!(
+        r#"name = "warm-fixture"
+display_name = "Warm Fixture"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{exe}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+"#
+    );
+    std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+    let loaded = load_competitor_dir(&comp_dir, dir).expect("load fixture competitor");
+    let profile = loaded
+        .manifest
+        .profiles
+        .get(CompileAxis::Base, GuaranteeAxis::Matched)
+        .expect("base_matched profile")
+        .clone();
+    (loaded, profile)
+}
+
+fn warm_fixture_spec(extra: BTreeMap<String, serde_json::Value>) -> AdapterTrialSpec {
+    AdapterTrialSpec {
+        scenario: "raw".to_owned(),
+        seed_url: "http://127.0.0.1:8080/".to_owned(),
+        proving_ground_addr: "127.0.0.1:8080".to_owned(),
+        expected_pages: 1,
+        concurrency: 1,
+        compile_axis: CompileAxis::Base,
+        guarantee_axis: GuaranteeAxis::Matched,
+        profile_name: "base-matched".to_owned(),
+        respect_robots: false,
+        render_js: false,
+        extract_main_content: false,
+        timeout_ms: 15_000,
+        extra,
+    }
+}
+
+struct NoCgroupLinuxBackend {
+    inner: LinuxHostBackend,
+}
+
+impl HostBackend for NoCgroupLinuxBackend {
+    fn capabilities(&self) -> HostCapabilities {
+        let mut caps = self.inner.capabilities();
+        caps.optional.cgroup_v2 = OptionalCapabilityState::Unavailable {
+            reason: "simulated missing systemd-run --user".to_owned(),
+        };
+        caps
+    }
+
+    fn probe(&self) -> Result<HostProbe, HostError> {
+        self.inner.probe()
+    }
+
+    fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+        self.inner.build_identity(ctx)
+    }
+
+    fn prepare_page_cache(
+        &self,
+        executable: &std::path::Path,
+        mode: PageCacheMode,
+    ) -> Result<(), HostError> {
+        self.inner.prepare_page_cache(executable, mode)
+    }
+
+    fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        self.inner.run_workload(spec)
+    }
+}
+
+#[test]
+fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("warm-pgroup-child.pid");
+    let (comp, profile) = load_warm_fixture_competitor(dir.path());
+
+    let mut session = WarmAdapterSession::start_with_class(
+        &backend,
+        &comp,
+        &profile,
+        &[],
+        PageCacheMode::Unchanged,
+        Duration::from_secs(10),
+        ExecutionClass::StrictExclusive,
+    )
+    .expect("start warm session inside Linux cgroup v2");
+
+    let mut extra = BTreeMap::new();
+    extra.insert("child_alloc_mib".to_owned(), serde_json::json!(24));
+    extra.insert("child_cpu_ms".to_owned(), serde_json::json!(80));
+    extra.insert("child_hold_ms".to_owned(), serde_json::json!(250));
+    extra.insert("child_new_pgroup".to_owned(), serde_json::json!(true));
+    extra.insert(
+        "pid_file".to_owned(),
+        serde_json::json!(pid_file.to_string_lossy().into_owned()),
+    );
+
+    let exec = session
+        .run_trial("warm-pgroup-1", &warm_fixture_spec(extra))
+        .expect("run warm trial");
+    assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
+    assert!(
+        exec.usage.processes_observed >= 2,
+        "warm cgroup v2 must observe parent + process_group(0) child (>= 2), got {}",
+        exec.usage.processes_observed
+    );
+    let min_child_bytes = 18 * 1024 * 1024;
+    assert!(
+        matches!(exec.usage.memory_sample.sum_pss_bytes, Metric::Measured(v) if v >= min_child_bytes),
+        "expected Measured sum(PSS) >= 18 MiB capturing process_group(0) child, got {:?}",
+        exec.usage.memory_sample.sum_pss_bytes
+    );
+    assert!(
+        matches!(exec.usage.memory_sample.sum_uss_bytes, Metric::Measured(v) if v >= min_child_bytes),
+        "expected Measured sum(USS) >= 18 MiB, got {:?}",
+        exec.usage.memory_sample.sum_uss_bytes
+    );
+    assert!(
+        matches!(exec.usage.memory_sample.cgroup_working_set_bytes, Metric::Measured(v) if v >= min_child_bytes),
+        "expected Measured cgroup working set (memory.current - inactive_file) >= 18 MiB, got {:?}",
+        exec.usage.memory_sample.cgroup_working_set_bytes
+    );
+    assert!(
+        matches!(exec.usage.memory_sample.cgroup_peak_bytes, Metric::Measured(v) if v >= min_child_bytes),
+        "expected Measured memory.peak >= 18 MiB, got {:?}",
+        exec.usage.memory_sample.cgroup_peak_bytes
+    );
+    assert!(
+        matches!(exec.usage.cpu, Metric::Measured(c) if c.total_seconds() > 0.01),
+        "expected Measured cgroup cpu.stat delta > 0.01s, got {:?}",
+        exec.usage.cpu
+    );
+    assert!(
+        matches!(exec.usage.ram_gb_seconds, Metric::Measured(v) if v > 0.0),
+        "expected Measured RAM·GB·s > 0, got {:?}",
+        exec.usage.ram_gb_seconds
+    );
+
+    let survivors = session.close();
+    assert_eq!(survivors, 0, "clean warm shutdown must report 0 survivors");
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("child pid written")
+        .trim()
+        .parse()
+        .expect("valid child pid");
+    assert!(!is_pid_alive(child_pid));
+}
+
+#[test]
+fn linux_warm_absent_cgroup_v2_fails_closed_strict_and_emits_partial_dev_isolated() {
+    let backend = NoCgroupLinuxBackend {
+        inner: LinuxHostBackend::new(),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (comp, profile) = load_warm_fixture_competitor(dir.path());
+
+    // StrictExclusive must fail closed with UnsupportedOnOs when cgroup v2 is unavailable.
+    let err = match WarmAdapterSession::start_with_class(
+        &backend,
+        &comp,
+        &profile,
+        &[],
+        PageCacheMode::Unchanged,
+        Duration::from_secs(10),
+        ExecutionClass::StrictExclusive,
+    ) {
+        Ok(session) => {
+            let _ = session.close();
+            panic!("strict-exclusive warm session without cgroup v2 must fail closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            AdapterError::Host(ref host_err)
+                if host_err.failure_status() == Some(HostFailureStatus::UnsupportedOnOs)
+        ),
+        "expected Host(UnsupportedOnOs), got {err:?}"
+    );
+
+    // DevIsolated falls back to recursive /proc children traversal (never pgid-filtered)
+    // and tags emitted telemetry Metric::Partial.
+    let mut session = WarmAdapterSession::start_with_class(
+        &backend,
+        &comp,
+        &profile,
+        &[],
+        PageCacheMode::Unchanged,
+        Duration::from_secs(10),
+        ExecutionClass::DevIsolated,
+    )
+    .expect("dev-isolated warm fallback starts cleanly");
+
+    let mut extra = BTreeMap::new();
+    extra.insert("child_alloc_mib".to_owned(), serde_json::json!(24));
+    extra.insert("child_cpu_ms".to_owned(), serde_json::json!(80));
+    extra.insert("child_hold_ms".to_owned(), serde_json::json!(250));
+    extra.insert("child_new_pgroup".to_owned(), serde_json::json!(true));
+
+    let exec = session
+        .run_trial("warm-dev-fallback-1", &warm_fixture_spec(extra))
+        .expect("run dev-isolated warm trial");
+    assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
+    assert!(
+        exec.usage.processes_observed >= 2,
+        "dev-isolated recursive /proc traversal must not be pgid-filtered (>= 2), got {}",
+        exec.usage.processes_observed
+    );
+    let min_child_bytes = 18 * 1024 * 1024;
+    assert!(
+        matches!(exec.usage.peak_memory_bytes, Metric::Partial { value, .. } if value >= min_child_bytes),
+        "expected Partial peak_memory_bytes >= 18 MiB, got {:?}",
+        exec.usage.peak_memory_bytes
+    );
+    assert!(
+        matches!(exec.usage.memory_sample.sum_pss_bytes, Metric::Partial { value, .. } if value >= min_child_bytes),
+        "expected Partial sum(PSS) >= 18 MiB, got {:?}",
+        exec.usage.memory_sample.sum_pss_bytes
+    );
+    assert!(
+        matches!(exec.usage.cpu, Metric::Partial { .. }),
+        "expected Partial cpu metric in dev-isolated fallback, got {:?}",
+        exec.usage.cpu
+    );
+    assert!(
+        matches!(exec.usage.ram_gb_seconds, Metric::Partial { .. }),
+        "expected Partial ram_gb_seconds metric in dev-isolated fallback, got {:?}",
+        exec.usage.ram_gb_seconds
+    );
+    assert_eq!(session.close(), 0);
+}
+
+#[test]
+fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill() {
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("warm-leaked-child.pid");
+    let (comp, profile) = load_warm_fixture_competitor(dir.path());
+
+    let mut session = WarmAdapterSession::start_with_class(
+        &backend,
+        &comp,
+        &profile,
+        &[],
+        PageCacheMode::Unchanged,
+        Duration::from_secs(10),
+        ExecutionClass::StrictExclusive,
+    )
+    .expect("start warm session inside Linux cgroup v2");
+
+    let mut extra = BTreeMap::new();
+    extra.insert("child_alloc_mib".to_owned(), serde_json::json!(8));
+    extra.insert("child_cpu_ms".to_owned(), serde_json::json!(20));
+    extra.insert("child_hold_ms".to_owned(), serde_json::json!(30_000));
+    extra.insert("child_new_pgroup".to_owned(), serde_json::json!(true));
+    extra.insert("leak_child".to_owned(), serde_json::json!(true));
+    extra.insert(
+        "pid_file".to_owned(),
+        serde_json::json!(pid_file.to_string_lossy().into_owned()),
+    );
+
+    let exec = session
+        .run_trial("warm-leak-1", &warm_fixture_spec(extra))
+        .expect("run leaking warm trial");
+    assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
+
+    let leaked_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("leaked child pid written")
+        .trim()
+        .parse()
+        .expect("valid leaked pid");
+    assert!(
+        is_pid_alive(leaked_pid),
+        "leaked child PID {leaked_pid} must be alive before close()"
+    );
+
+    let survivors = session.close();
+    assert!(
+        survivors >= 1,
+        "close() must report non-zero surviving_children for leaked descendant, got {survivors}"
+    );
+    assert!(
+        !is_pid_alive(leaked_pid),
+        "leaked child PID {leaked_pid} must be terminated cleanly by cgroup.kill"
+    );
+}
+
+#[test]
+fn linux_three_way_core_pinning_and_bounded_proving_ground_launch_enforces_zero_smt_overlap() {
+    use goodfetch_bench::gate::plan_three_way_cores;
+    use goodfetch_bench::platform::linux::{discover_native_cpu_topology, parse_cpu_list};
+    use goodfetch_bench::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
+    use goodfetch_bench::types::CoreIsolationMode;
+
+    let topo = discover_native_cpu_topology().expect("Linux sysfs CPU topology must be readable");
+    assert!(
+        !topo.physical_cores.is_empty(),
+        "expected at least one physical core"
+    );
+
+    let assigned = plan_three_way_cores(
+        &topo,
+        CoreIsolationMode::LinuxCgroupCpuset,
+        ExecutionClass::StrictExclusive,
+        &[],
+    )
+    .expect("strict-exclusive three-way core assignment on Linux host");
+    topo.verify_three_way_disjoint(&assigned)
+        .expect("three-way assignment must have zero SMT sibling overlap");
+    assert_ne!(assigned.proving_ground_cores, [] as [u32; 0]);
+    assert_ne!(assigned.tool_cores, [] as [u32; 0]);
+    if topo.physical_cores.len() >= 3 {
+        assert_ne!(assigned.harness_cores, [] as [u32; 0]);
+    }
+
+    // Launch Proving ground pinned to its physical cores with bounded workers and
+    // lock-free `--benchmark-observations`.
+    let pg_workers = assigned
+        .proving_ground_workers()
+        .expect("non-empty proving_ground_cores yields bounded worker count");
+    let pg = ProvingGroundHandle::start_with_options(
+        4690,
+        None,
+        &ProvingGroundLaunchOptions {
+            workers: Some(pg_workers),
+            benchmark_observations: true,
+            pinned_cores: assigned.proving_ground_cores.clone(),
+            ..ProvingGroundLaunchOptions::default()
+        },
+    )
+    .expect("start pinned Proving ground with bounded workers and benchmark observations");
+    let pg_pid = pg.pid().expect("spawned Proving ground exposes PID");
+    assert_eq!(pg.workers(), Some(pg_workers));
+    assert!(pg.benchmark_observations());
+
+    let status = std::fs::read_to_string(format!("/proc/{pg_pid}/status"))
+        .expect("read Proving ground /proc/<pid>/status");
+    let allowed_raw = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .expect("Cpus_allowed_list present in /proc/<pid>/status");
+    let actual_cpus = parse_cpu_list(allowed_raw);
+    let mut expected_cpus = assigned.proving_ground_cores.clone();
+    expected_cpus.sort_unstable();
+    assert_eq!(
+        actual_cpus, expected_cpus,
+        "Proving ground must be kernel-pinned strictly to proving_ground_cores"
+    );
+
+    let bench_obs = pg
+        .observations()
+        .expect("GET /observations in benchmark mode");
+    assert_eq!(
+        bench_obs.get("mode").and_then(serde_json::Value::as_str),
+        Some("benchmark_counters"),
+        "benchmark_observations launch must tag /observations with mode=benchmark_counters"
+    );
+    drop(pg);
+
+    // Default `ProvingGroundHandle::start` (used by `validate`) must NEVER enable
+    // `--benchmark-observations`, preserving the full `requests` array.
+    let default_pg = ProvingGroundHandle::start(4690, None).expect("start default Proving ground");
+    assert!(!default_pg.benchmark_observations());
+    let default_obs = default_pg
+        .observations()
+        .expect("GET /observations in default mode");
+    assert!(
+        default_obs.get("mode").is_none(),
+        "default Proving ground observations must not set benchmark_counters mode"
+    );
+    assert!(
+        default_obs.get("requests").is_some(),
+        "default Proving ground observations must preserve full requests array"
+    );
+}
+
+struct ScriptedHeadroomTelemetry {
+    cpu_step: std::cell::Cell<u32>,
+    overflow_step: std::cell::Cell<u32>,
+    cpu_delta_seconds: f64,
+    overflow_delta: u64,
+}
+
+impl ScriptedHeadroomTelemetry {
+    fn new(cpu_delta_seconds: f64, overflow_delta: u64) -> Self {
+        Self {
+            cpu_step: std::cell::Cell::new(0),
+            overflow_step: std::cell::Cell::new(0),
+            cpu_delta_seconds,
+            overflow_delta,
+        }
+    }
+}
+
+impl goodfetch_bench::headroom::HeadroomTelemetrySource for ScriptedHeadroomTelemetry {
+    fn sample_pg_cpu_seconds(&self, _pg_pid: u32) -> Result<f64, String> {
+        let n = self.cpu_step.get();
+        self.cpu_step.set(n + 1);
+        Ok(if n == 0 {
+            1.0
+        } else {
+            1.0 + self.cpu_delta_seconds
+        })
+    }
+
+    fn sample_listen_overflows(
+        &self,
+    ) -> Result<Option<goodfetch_bench::types::ListenOverflowCounters>, String> {
+        let n = self.overflow_step.get();
+        self.overflow_step.set(n + 1);
+        Ok(Some(if n == 0 {
+            goodfetch_bench::types::ListenOverflowCounters {
+                listen_overflows: 10,
+                listen_drops: 10,
+            }
+        } else {
+            goodfetch_bench::types::ListenOverflowCounters {
+                listen_overflows: 10 + self.overflow_delta,
+                listen_drops: 10 + self.overflow_delta,
+            }
+        }))
+    }
+
+    fn require_listen_overflow_check(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn linux_headroom_certification_pins_oha_and_fails_closed_on_cpu_and_listen_overflow_breaches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use goodfetch_bench::headroom::{
+        HeadroomBreach, HeadroomRequest, certify_headroom_with_backend_and_telemetry,
+    };
+    use goodfetch_bench::platform::linux::{discover_native_cpu_topology, parse_cpu_list};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let affinity_file = dir.path().join("oha-affinity.txt");
+    let stub_oha = dir.path().join("stub-oha-linux.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo 'oha 1.4.0'; exit 0; fi\n\
+grep '^Cpus_allowed_list:' /proc/self/status > '{}' || true\n\
+cat <<'EOF'\n\
+{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.001,\"requestsPerSec\":500.0}},\"latencyPercentiles\":{{\"p95\":0.002,\"p99\":0.004}},\"statusCodeDistribution\":{{\"200\":500}},\"errorDistribution\":{{}}}}\n\
+EOF\n",
+        affinity_file.display()
+    );
+    std::fs::write(&stub_oha, script).expect("write stub oha");
+    std::fs::set_permissions(&stub_oha, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub oha");
+
+    let topo = discover_native_cpu_topology().expect("Linux topology");
+    let quiet_cores: Vec<u32> = topo
+        .physical_cores
+        .iter()
+        .take(3)
+        .map(|c| c.primary_cpu)
+        .collect();
+    assert!(quiet_cores.len() >= 3, "need at least 3 physical cores");
+
+    let backend = LinuxHostBackend::new();
+    let mut req = HeadroomRequest::for_target_rps(100.0);
+    req.duration_secs = 1;
+    req.concurrency = 4;
+    req.oha_bin = Some(stub_oha);
+    req.allow_dev_slot = true;
+    req.allow_invalidated_artifact = true;
+    req.quiet_cores = quiet_cores;
+    req.lock_path = Some(dir.path().join("linux-headroom.lock"));
+
+    // 1. Passing: 5x headroom, 20% PG CPU (< 50%), 0 listen overflows, oha pinned to harness_cores.
+    let pass_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.20, 0),
+    )
+    .expect("passing headroom run");
+    assert!(pass_report.certified);
+    pass_report.ensure_certified().expect("certified");
+    let assigned = pass_report
+        .core_assignment
+        .as_ref()
+        .expect("core assignment");
+    topo.verify_three_way_disjoint(assigned)
+        .expect("zero SMT sibling overlap");
+    let oha_affinity_raw = std::fs::read_to_string(&affinity_file).expect("read oha affinity");
+    let oha_allowed = parse_cpu_list(oha_affinity_raw.split_once(':').map_or("", |(_, v)| v));
+    assert_eq!(
+        oha_allowed, assigned.harness_cores,
+        "oha load generator must be kernel-pinned to harness_cores"
+    );
+
+    // 2. CPU ceiling breach: 0.75 CPU-s over ~1.0s on 1 PG core >= 50%.
+    let cpu_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.75, 0),
+    )
+    .expect("cpu breach report returned");
+    assert!(!cpu_report.certified);
+    assert!(
+        cpu_report
+            .breaches
+            .iter()
+            .any(|b| matches!(b, HeadroomBreach::ProvingGroundCpuCeilingExceeded { .. }))
+    );
+    assert!(
+        cpu_report
+            .ensure_certified()
+            .expect_err("CPU ceiling breach must fail closed")
+            .to_string()
+            .contains("proving_ground_cpu_ceiling_exceeded")
+    );
+
+    // 3. ListenOverflows delta breach: delta = 2 > 0.
+    let overflow_report = certify_headroom_with_backend_and_telemetry(
+        &req,
+        &backend,
+        &ScriptedHeadroomTelemetry::new(0.15, 2),
+    )
+    .expect("overflow breach report returned");
+    assert!(!overflow_report.certified);
+    assert!(overflow_report.breaches.iter().any(|b| matches!(
+        b,
+        HeadroomBreach::ListenOverflowDetected {
+            listen_overflow_delta: 2,
+            ..
+        }
+    )));
+    assert!(
+        overflow_report
+            .ensure_certified()
+            .expect_err("ListenOverflows breach must fail closed")
+            .to_string()
+            .contains("listen_overflow_detected")
     );
 }

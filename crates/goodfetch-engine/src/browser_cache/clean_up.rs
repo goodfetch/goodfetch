@@ -19,8 +19,11 @@ use super::store::{self, Locking, Read};
 pub struct MaxUnusedAge(Option<Duration>);
 
 impl MaxUnusedAge {
-    /// The default, 30 days.
-    pub const DEFAULT: Duration = Duration::from_hours(30 * 24);
+    /// The catalog default, 30 days (read from `browser_cache.max_unused_age`).
+    #[must_use]
+    pub fn default_age() -> Duration {
+        crate::waits::browser_cache_default_max_unused_age()
+    }
 
     /// The setting's value: a duration, or `None` for `null`.
     pub fn new(value: Option<Duration>) -> Self {
@@ -35,13 +38,13 @@ impl MaxUnusedAge {
     /// The age `browser clean` and the count of installed executables use:
     /// the setting's, or the default when it is `null`.
     pub fn counting(self) -> Duration {
-        self.0.unwrap_or(Self::DEFAULT)
+        self.0.unwrap_or_else(Self::default_age)
     }
 }
 
 impl Default for MaxUnusedAge {
     fn default() -> Self {
-        Self(Some(Self::DEFAULT))
+        Self(Some(Self::default_age()))
     }
 }
 
@@ -158,19 +161,20 @@ pub(super) fn run(root: &Path, request: &CleanUp) -> io::Result<CleanUpReport> {
     })
 }
 
-/// The automatic clean-up after a download: [`run`] at most once a day, and
-/// never while `max_unused_age` is `null`. `None` when it did not run.
+/// The automatic clean-up after a download: [`run`] at most once per derived
+/// cadence (24 h at the 30-day default), and never while `max_unused_age` is
+/// `null`. `None` when it did not run.
 pub(super) fn run_daily(
     root: &Path,
     kept: BTreeSet<ArtifactId>,
     now: jiff::Timestamp,
     max_unused_age: MaxUnusedAge,
 ) -> io::Result<Option<CleanUpReport>> {
-    const DAY: Duration = Duration::from_hours(24);
     let Some(age) = max_unused_age.automatic() else {
         return Ok(None);
     };
-    if store::last_clean_up(root).is_some_and(|last| within(SystemTime::from(last), now, DAY)) {
+    let cadence = crate::waits::browser_cache_clean_up_cadence(age);
+    if store::last_clean_up(root).is_some_and(|last| within(SystemTime::from(last), now, cadence)) {
         return Ok(None);
     }
     let report = run(

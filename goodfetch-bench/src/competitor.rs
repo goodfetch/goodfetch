@@ -21,6 +21,9 @@ use thiserror::Error;
 /// Canonical filename of every competitor manifest.
 pub const COMPETITOR_MANIFEST_FILE: &str = "competitor.toml";
 
+/// Canonical filename for a competitor side's license exceptions file (`xtask/src/notices.rs`).
+pub const COMPETITOR_LICENSES_FILE: &str = "licenses.toml";
+
 /// Shell binaries rejected in structured `build_cmd` and `run_cmd` argv lists
 /// so adapters stay native across Linux, macOS, and Windows with zero POSIX
 /// shell assumptions.
@@ -761,8 +764,75 @@ pub fn discover_competitors(
     Ok(loaded)
 }
 
-/// Resolves a competitor by `name` inside `registry_dir` (or checks `scaffolds_dir`
-/// when `name` matches an ecosystem scaffold).
+/// Resolved filesystem paths for a Layer 3 arm (including variant arms such as
+/// `collie-guard-off`, `playwright-guard-off`, `puppeteer`, and `stagehand`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedArmPaths {
+    /// Canonical competitor directory slug under the registry (for example `"playwright"`).
+    pub competitor_dir: String,
+    /// Full path to the resolved competitor directory.
+    pub dir: PathBuf,
+    /// Path to `<dir>/competitor.toml`.
+    pub manifest_path: PathBuf,
+    /// Path to `<dir>/licenses.toml` when present on disk.
+    pub licenses_path: Option<PathBuf>,
+}
+
+/// Maps a Layer 3 trial arm identifier (including variant arms such as
+/// `collie-guard-off`, `playwright-guard-off`, and separated `puppeteer` /
+/// `stagehand` arms) to ordered candidate competitor directory slugs under
+/// `goodfetch-bench/competitors/`.
+#[must_use]
+pub fn competitor_dir_candidates(arm: &str) -> Vec<String> {
+    let norm = arm.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "foxhound" | "goodfetch-foxhound" => vec!["foxhound".to_owned()],
+        "collie" | "goodfetch-collie" | "collie-guard-off" | "goodfetch-collie-guard-off" => {
+            vec!["collie".to_owned()]
+        }
+        "playwright" | "playwright-guard-off" => vec!["playwright".to_owned()],
+        "puppeteer" | "puppeteer-guard-off" => {
+            vec!["puppeteer".to_owned(), "puppeteer-stagehand".to_owned()]
+        }
+        "stagehand" | "stagehand-guard-off" => {
+            vec!["stagehand".to_owned(), "puppeteer-stagehand".to_owned()]
+        }
+        other => {
+            if let Some(base) = other.strip_suffix("-guard-off")
+                && !base.is_empty()
+            {
+                vec![other.to_owned(), base.to_owned()]
+            } else {
+                vec![other.to_owned()]
+            }
+        }
+    }
+}
+
+/// Resolves `arm` inside `registry_dir` to its competitor directory, manifest,
+/// and optional `licenses.toml` file without interpolating raw variant arm names
+/// directly as directory names.
+#[must_use]
+pub fn resolve_arm_paths(arm: &str, registry_dir: &Path) -> Option<ResolvedArmPaths> {
+    for slug in competitor_dir_candidates(arm) {
+        let dir = registry_dir.join(&slug);
+        let manifest_path = dir.join(COMPETITOR_MANIFEST_FILE);
+        if manifest_path.is_file() {
+            let licenses_candidate = dir.join(COMPETITOR_LICENSES_FILE);
+            let licenses_path = licenses_candidate.is_file().then_some(licenses_candidate);
+            return Some(ResolvedArmPaths {
+                competitor_dir: slug,
+                dir,
+                manifest_path,
+                licenses_path,
+            });
+        }
+    }
+    None
+}
+
+/// Resolves a competitor by `name` (or variant arm identifier) inside
+/// `registry_dir` (or checks `scaffolds_dir` when `name` matches an ecosystem scaffold).
 ///
 /// # Errors
 ///
@@ -773,9 +843,8 @@ pub fn resolve_competitor(
     scaffolds_dir: &Path,
     workspace_root: &Path,
 ) -> Result<LoadedCompetitor, ManifestError> {
-    let direct = registry_dir.join(name);
-    if direct.join(COMPETITOR_MANIFEST_FILE).is_file() {
-        return load_competitor_dir(&direct, workspace_root);
+    if let Some(resolved) = resolve_arm_paths(name, registry_dir) {
+        return load_competitor_dir(&resolved.dir, workspace_root);
     }
     let scaffold = scaffolds_dir.join(name);
     if scaffold.join(COMPETITOR_MANIFEST_FILE).is_file() {
@@ -1034,5 +1103,82 @@ mod tests {
             err.iter()
                 .any(|e| e.contains("symbol_ordering must be `false`"))
         );
+    }
+
+    #[test]
+    fn variant_arms_resolve_to_canonical_manifests_and_licenses() {
+        assert_eq!(
+            competitor_dir_candidates("collie-guard-off"),
+            vec!["collie"]
+        );
+        assert_eq!(
+            competitor_dir_candidates("playwright-guard-off"),
+            vec!["playwright"]
+        );
+        assert_eq!(
+            competitor_dir_candidates("puppeteer"),
+            vec!["puppeteer", "puppeteer-stagehand"]
+        );
+        assert_eq!(
+            competitor_dir_candidates("stagehand"),
+            vec!["stagehand", "puppeteer-stagehand"]
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg = tmp.path().join("competitors");
+        let scaffolds = tmp.path().join("scaffolds");
+        let write_comp = |slug: &str, with_licenses: bool| {
+            let dir = reg.join(slug);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let mut m = sample_manifest();
+            m.name = slug.to_owned();
+            std::fs::write(
+                dir.join(COMPETITOR_MANIFEST_FILE),
+                toml::to_string(&m).expect("toml"),
+            )
+            .expect("write manifest");
+            if with_licenses {
+                std::fs::write(dir.join(COMPETITOR_LICENSES_FILE), "# ok\n")
+                    .expect("write licenses");
+            }
+        };
+
+        write_comp("collie", false);
+        write_comp("playwright", true);
+        write_comp("puppeteer-stagehand", true);
+
+        let collie_paths =
+            resolve_arm_paths("collie-guard-off", &reg).expect("collie-guard-off resolves");
+        assert_eq!(collie_paths.competitor_dir, "collie");
+        assert!(collie_paths.licenses_path.is_none());
+
+        let pw_paths =
+            resolve_arm_paths("playwright-guard-off", &reg).expect("playwright-guard-off resolves");
+        assert_eq!(pw_paths.competitor_dir, "playwright");
+        assert_eq!(
+            pw_paths.licenses_path,
+            Some(reg.join("playwright").join(COMPETITOR_LICENSES_FILE))
+        );
+
+        let pup_shared = resolve_arm_paths("puppeteer", &reg).expect("puppeteer resolves shared");
+        assert_eq!(pup_shared.competitor_dir, "puppeteer-stagehand");
+        assert!(pup_shared.licenses_path.is_some());
+
+        let stage_shared = resolve_arm_paths("stagehand", &reg).expect("stagehand resolves shared");
+        assert_eq!(stage_shared.competitor_dir, "puppeteer-stagehand");
+
+        // Dedicated directories take precedence over shared fallback when present.
+        write_comp("puppeteer", true);
+        write_comp("stagehand", true);
+        let pup_dedicated =
+            resolve_arm_paths("puppeteer", &reg).expect("puppeteer resolves dedicated");
+        assert_eq!(pup_dedicated.competitor_dir, "puppeteer");
+        let stage_dedicated =
+            resolve_arm_paths("stagehand", &reg).expect("stagehand resolves dedicated");
+        assert_eq!(stage_dedicated.competitor_dir, "stagehand");
+
+        let loaded_pw =
+            resolve_competitor("playwright-guard-off", &reg, &scaffolds, tmp.path()).expect("pw");
+        assert_eq!(loaded_pw.manifest.name, "playwright");
     }
 }

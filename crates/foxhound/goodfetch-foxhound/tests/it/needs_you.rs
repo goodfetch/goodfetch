@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use goodfetch_collie::executable::{
-    Confirmation, ItemAnswer, ItemPrompt, OwnCommands, Start, main as start,
+    BuildInfo, Confirmation, ItemAnswer, ItemPrompt, OwnCommands, Start, main as start,
 };
 use goodfetch_engine::needs_you::{
     Answering, Changes, NeedsYouSource, Primitives, SourceContext, SourceError,
@@ -181,6 +181,10 @@ fn foxhounds_executable_with_the_toy() {
         product: Product::Foxhound,
         version: env!("CARGO_PKG_VERSION"),
         release_date: None,
+        build_info: BuildInfo::from_json(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/build_info.json"
+        ))),
         composition: with_the_toy,
         commands: OwnCommands {
             answers: ANSWERS,

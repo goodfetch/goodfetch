@@ -96,6 +96,7 @@ mod probes;
 mod product_version;
 mod products;
 mod quarantine;
+mod quiet_host;
 mod rate;
 mod received_requests;
 mod recordings;

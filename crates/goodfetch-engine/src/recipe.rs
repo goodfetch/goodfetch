@@ -19,8 +19,8 @@ use std::path::Path;
 
 use goodfetch_protocol::formats::{Compatibility, RECIPE_MANIFEST};
 use goodfetch_protocol::recipe::{
-    self, ALWAYS_IGNORED, RECIPE_IGNORE_FILE, RECIPE_INVALID, RECIPE_MANIFEST_FILE,
-    RecipeInvalidDetails, RecipeManifest,
+    self, ALWAYS_IGNORED, RECIPE_IGNORE_FILE, RECIPE_MANIFEST_FILE, RecipeInvalidDetails,
+    RecipeManifest,
 };
 use icu_normalizer::ComposingNormalizerBorrowed;
 use ignore::WalkBuilder;
@@ -30,7 +30,7 @@ use toml_edit::DocumentMut;
 use crate::browser_cache::{FILE, file_digest, tree_digest};
 use crate::call_error::CallError;
 use crate::pinned_download::Digest;
-use crate::run::format_refusal;
+use crate::run::{format_refusal, recipe_invalid, validate_recipe_manifest};
 use crate::settings::json_of_table;
 
 /// A Recipe's package: its manifest, the files it holds and its digest.
@@ -209,6 +209,19 @@ pub fn manifest(text: &str) -> Result<RecipeManifest, CallError> {
     }
 }
 
+/// Validates an already-deserialized [`RecipeManifest`] (such as one passed
+/// inline to `run.start`): checks its format version under the registry's rule
+/// for `recipe-manifest` (ADR 0030), then its name, entry, runtime, and
+/// Product invariants via [`recipe::check`].
+///
+/// # Errors
+///
+/// `format_version_unsupported` for a manifest of a version this engine does
+/// not read; `recipe_invalid` for any invalid field or cross-field rule.
+pub fn validate_manifest(manifest: &RecipeManifest) -> Result<(), CallError> {
+    validate_recipe_manifest(manifest)
+}
+
 /// The files of the package whose root is `root`, in byte order.
 fn files(root: &Path) -> Result<Vec<String>, CallError> {
     let always = always_ignored(root);
@@ -287,11 +300,7 @@ fn package_path(relative: &Path) -> Result<String, CallError> {
 }
 
 fn invalid(details: &RecipeInvalidDetails) -> CallError {
-    let message = format!(
-        "The Recipe is not valid: `{}`: {}. Fix: {}.",
-        details.field, details.reason, details.fix
-    );
-    CallError::new(&RECIPE_INVALID, message, details)
+    recipe_invalid(details)
 }
 
 #[cfg(test)]

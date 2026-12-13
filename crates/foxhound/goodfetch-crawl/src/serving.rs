@@ -200,7 +200,8 @@ impl Crawls {
         invariants: Invariants,
         datasets: Datasets,
     ) -> Opened {
-        self.open_with_held(run, egress, invariants, datasets, Vec::new())
+        let initial_held = invariants.held_incoming_domains();
+        self.open_with_held(run, egress, invariants, datasets, initial_held)
             .await
     }
 
@@ -212,6 +213,7 @@ impl Crawls {
         datasets: Datasets,
         initial_held_domains: Vec<String>,
     ) -> Opened {
+        invariants.mark_held_incoming(&initial_held_domains);
         let identity = run.identity();
         let datasets = datasets.keeping_records(keeps_records(identity), indexes_records(identity));
         let (joining, joined) = mpsc::channel(JOINING);

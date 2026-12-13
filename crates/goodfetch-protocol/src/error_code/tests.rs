@@ -1,3 +1,4 @@
+use rstest::rstest;
 use serde_json::json;
 
 use super::ErrorCode;
@@ -33,4 +34,18 @@ fn a_code_longer_than_sixty_three_bytes_is_refused() {
     assert_eq!(ErrorCode::new(&longest).unwrap().as_str(), longest);
     assert_eq!(ErrorCode::new(&longer), None);
     assert!(serde_json::from_value::<ErrorCode>(json!(longer)).is_err());
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::upper("Target")]
+#[case::camel("targetNotUnique")]
+#[case::dash("target-not-unique")]
+#[case::space("target not unique")]
+#[case::leading_digit("1code")]
+#[case::leading_underscore("_code")]
+#[case::nul("a\0b")]
+fn a_code_that_is_not_non_empty_snake_case_is_refused(#[case] raw: &str) {
+    assert_eq!(ErrorCode::new(raw), None);
+    assert!(serde_json::from_value::<ErrorCode>(json!(raw)).is_err());
 }

@@ -32,7 +32,8 @@ use tokio::task::JoinSet;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::telemetry::{TokioMetricsSnapshot, merge_counted_work, snapshot_counted_work};
+use crate::types::Metric;
 
 const COUNTS_TARGET: &str = "goodfetch-foxhound/examples/counts-foxhound";
 const DATASET_TARGET: &str = "goodfetch-dataset/benches/instructions";
@@ -257,10 +258,10 @@ fn run_real_durability(
         units_completed: written,
         unit_label: "commits".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: write_syncs,
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -306,7 +307,7 @@ fn run_batch_sizing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
     let mut total_syncs = 0u64;
     let mut total_opens = 0u64;
     let mut total_commits = 0u64;
-    let mut aggregate_work = BTreeMap::new();
+    let mut aggregate_work_samples = Vec::with_capacity(batch_sizes.len());
 
     for batch_size in batch_sizes {
         let durability = if batch_size == 1 {
@@ -332,13 +333,12 @@ fn run_batch_sizing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
             commits_per_size,
             group,
         )?;
-        syncs_by_batch.insert(batch_size.to_string(), out.counting_vfs.syncs);
-        total_syncs = total_syncs.saturating_add(out.counting_vfs.syncs);
-        total_opens = total_opens.saturating_add(out.counting_vfs.opens);
+        let vfs_metrics = out.counting_vfs.copied_value().unwrap_or_default();
+        syncs_by_batch.insert(batch_size.to_string(), vfs_metrics.syncs);
+        total_syncs = total_syncs.saturating_add(vfs_metrics.syncs);
+        total_opens = total_opens.saturating_add(vfs_metrics.opens);
         total_commits = total_commits.saturating_add(out.units_completed);
-        for (k, v) in out.counted_work {
-            *aggregate_work.entry(k).or_insert(0) += v;
-        }
+        aggregate_work_samples.push(out.counted_work);
     }
 
     let mut extra = BTreeMap::new();
@@ -353,11 +353,11 @@ fn run_batch_sizing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
         case: "batch-sizing".to_owned(),
         units_completed: total_commits,
         unit_label: "commits".to_owned(),
-        counted_work: aggregate_work,
-        counting_vfs: CountingVfsMetrics {
+        counted_work: merge_counted_work(aggregate_work_samples),
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: total_syncs,
             opens: total_opens,
-        },
+        }),
         tokio_runtime: None,
         extra,
     })
@@ -436,10 +436,10 @@ fn run_fsync_latency(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
         units_completed: samples_count,
         unit_label: "fsyncs".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: None,
         extra,
     })
@@ -590,10 +590,10 @@ fn run_concurrent_readers(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
         units_completed: writes_done.saturating_add(snapshot_reads),
         unit_label: "operations".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

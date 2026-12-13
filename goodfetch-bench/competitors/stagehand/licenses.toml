@@ -1,0 +1,6 @@
+# License exceptions for the separated Stagehand arm
+# (`@browserbasehq/stagehand@4.4.0`, MIT), which shares its locked pnpm install
+# with `goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml`. All
+# locked packages currently satisfy ADR 0018's allowlist without exceptions.
+
+package = []

@@ -13,7 +13,7 @@ ablation = [
     "types",
     "valgrind",
 ]
-adapter = ["backend", "competitor", "platform", "types"]
+adapter = ["backend", "collie_actions", "competitor", "platform", "types"]
 backend = ["identity", "types"]
 baseline = [
     "ablation",
@@ -34,15 +34,33 @@ baseline = [
     "valgrind",
     "views",
 ]
-bricks = ["schema", "telemetry", "workloads"]
-calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
+bricks = ["schema", "telemetry", "types", "workloads"]
+calibrate = [
+    "backend",
+    "bricks",
+    "calibration",
+    "competitor",
+    "identity",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+]
 calibration = []
+chrome = []
+collie_actions = ["types"]
 compare = [
+    "ablation",
     "adapter",
     "backend",
+    "chrome",
+    "collie_actions",
     "competitor",
     "extraction",
+    "gate",
     "identity",
+    "network",
     "pgo",
     "proving_ground",
     "schema",
@@ -52,6 +70,7 @@ compare = [
     "types",
     "validate",
     "views",
+    "witness",
 ]
 competitor = []
 extraction = [
@@ -65,10 +84,21 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "competitor", "proving_ground", "schema"]
+first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
 gate = ["identity", "types"]
+headroom = [
+    "backend",
+    "identity",
+    "network",
+    "platform",
+    "proving_ground",
+    "schema",
+    "session",
+    "types",
+]
 identity = ["types"]
 lock = ["types"]
+network = ["schema", "types"]
 open_loop = [
     "backend",
     "bricks",
@@ -79,12 +109,12 @@ open_loop = [
     "telemetry",
     "types",
 ]
-pgo = ["competitor", "types"]
-platform = ["backend", "identity", "types"]
+pgo = ["competitor", "types", "workloads"]
+platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
-proving_ground = ["schema", "types"]
-publish = ["compare", "competitor", "identity", "stats", "trial_schema", "views"]
-release_gate = ["calibration", "stats", "trial_schema", "views"]
+proving_ground = ["network", "platform", "schema", "types"]
+publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
+release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -97,23 +127,29 @@ runner = [
     "telemetry",
     "types",
     "valgrind",
+    "worker_freshness",
     "workloads",
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
-stats = ["calibration", "competitor", "trial_schema", "views"]
+stats = ["calibration", "competitor", "trial_schema", "types", "views"]
 telemetry = ["schema", "types"]
-trial_schema = ["competitor", "open_loop", "types"]
+trial_schema = ["collie_actions", "competitor", "open_loop", "types"]
 types = []
 validate = [
     "adapter",
     "backend",
+    "chrome",
+    "collie_actions",
     "competitor",
     "proving_ground",
     "schema",
     "session",
     "types",
+    "witness",
 ]
 valgrind = ["schema", "types"]
-views = ["competitor", "open_loop", "schema", "trial_schema"]
+views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
+witness = ["adapter", "collie_actions", "competitor", "extraction", "gate", "schema", "types"]
+worker_freshness = ["schema"]
 workloads = ["schema"]

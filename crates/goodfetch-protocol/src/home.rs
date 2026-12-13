@@ -160,6 +160,10 @@ pub const RUN_TRACE_STOPPED: &str = "trace/stopped.json";
 /// 0033, issue 833), in the run folder.
 pub const RUN_TRACE_PLUGIN_STREAMS: &str = "trace/plugin-streams.jsonl";
 
+/// The run trace's Notification delivery failures (ADRs 0027 and 0129; issue
+/// 3892), in the run folder.
+pub const RUN_TRACE_NOTIFICATIONS: &str = "trace/notifications.jsonl";
+
 /// The per-major folder of the Product version `version` in the home at
 /// `home`.
 pub fn per_major(home: &Path, version: &ProductVersion) -> PathBuf {

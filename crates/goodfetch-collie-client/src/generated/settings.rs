@@ -1296,12 +1296,25 @@ pub mod governor {
 /// The `identified.*` settings.
 pub mod identified {
 
-    /// Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    /// Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
     ///
     /// `identified.signature_agent`. `None` clears it.
     pub const SIGNATURE_AGENT: crate::settings::Setting<Option<String>> =
         crate::settings::Setting::new(
             "identified.signature_agent",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Session,
+            ],
+        );
+
+    /// The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    ///
+    /// `identified.signature_profile`.
+    pub const SIGNATURE_PROFILE: crate::settings::Setting<SignatureProfile> =
+        crate::settings::Setting::new(
+            "identified.signature_profile",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
                 ::goodfetch_protocol::catalog::SettingScope::Run,
@@ -1320,6 +1333,24 @@ pub mod identified {
             ::goodfetch_protocol::catalog::SettingScope::Session,
         ],
     );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum SignatureProfile {
+        /// `cloudflare`.
+        Cloudflare,
+        /// `ietf_01`.
+        Ietf01,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for SignatureProfile {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Cloudflare => "cloudflare",
+                Self::Ietf01 => "ietf_01",
+            }
+        }
+    }
 }
 
 /// The `live_view.*` settings.

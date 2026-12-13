@@ -40,8 +40,9 @@ fi
   exit 2
 }
 
-# The session bus of the Secret Service, once `ci/os-services.sh setup` has
-# started it in the container: every later step's tests reach it.
+# The Secret Service session bus and systemd user manager runtime directory
+# (`DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`), once `ci/os-services.sh
+# setup` has started them in the container: every later step's tests reach them.
 if [[ -f /tmp/goodfetch-os-services/env ]]; then
   set -a
   # shellcheck source=/dev/null

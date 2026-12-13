@@ -61,7 +61,7 @@ use self::check::{
     TAP_EVENTS, Target,
 };
 use crate::cdp::driver::PageDriver;
-use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, TargetSession, keys};
+use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
@@ -666,6 +666,7 @@ async fn attempt(
     if request.action.mutates_in_check() {
         request.sent.mark(request.operation).await?;
     }
+    let mut isolated_probed = false;
     loop {
         // The pointer is the turn's from the check that arms the listener
         // to the disarm, and lent between two checks to the Consent prompt
@@ -742,6 +743,8 @@ async fn attempt(
                 }
             )
         {
+            let sync_mode = SyncMode::from_probed(isolated_probed);
+            isolated_probed = true;
             let Some(isolated) = budget
                 .run_before_deadline(Box::pin(probe_isolated_action(
                     page,
@@ -749,6 +752,7 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
+                    sync_mode,
                 )))
                 .await
             else {
@@ -1668,6 +1672,7 @@ pub(crate) async fn wait(
         .await?
         .counting(Row::ActionCheckCommands);
     let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
+    let mut isolated_probed = false;
     loop {
         if window_left.is_some_and(|left| left.is_zero()) {
             return Err(wait_deadline_error(&wait, last));
@@ -1704,10 +1709,14 @@ pub(crate) async fn wait(
             }
         ) || (matches!(seen, Seen::Ready { .. })
             && matches!(step, Step::Hidden | Step::Detached | Step::Count)))
-            && let Some(isolated) = tokio::select! {
-                biased;
-                res = Box::pin(probe_isolated_wait(page, &wait, step, bounds, &seen)) => res,
-                () = &mut expired => return Err(wait_deadline_error(&wait, last)),
+            && let Some(isolated) = {
+                let sync_mode = SyncMode::from_probed(isolated_probed);
+                isolated_probed = true;
+                tokio::select! {
+                    biased;
+                    res = Box::pin(probe_isolated_wait(page, &wait, step, bounds, &seen, sync_mode)) => res,
+                    () = &mut expired => return Err(wait_deadline_error(&wait, last)),
+                }
             }
         {
             seen = isolated;
@@ -1854,7 +1863,11 @@ pub(crate) async fn count(
     }
 }
 
-fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+fn render_target_matches(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+) -> (String, Vec<TargetMatch>, String) {
     let target = locator::render(form, locator, None);
     let matches: Vec<TargetMatch> = matches
         .into_iter()
@@ -1869,6 +1882,11 @@ fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<Strin
         .map(|found| format!("{} ({})", found.element, found.locator))
         .collect::<Vec<_>>()
         .join(", ");
+    (target, matches, listed)
+}
+
+fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+    let (target, matches, listed) = render_target_matches(form, locator, matches);
     CallError::new(
         &TARGET_NOT_UNIQUE,
         format!(
@@ -1908,6 +1926,7 @@ async fn probe_isolated_action(
     request: &Request<'_>,
     human_scroll: bool,
     extras: CheckExtras<'_>,
+    sync_mode: SyncMode,
 ) -> Option<Seen> {
     let cdp = CdpPage::of(page);
     let target = Target::Locator(
@@ -1926,7 +1945,7 @@ async fn probe_isolated_action(
 
     // 1. Closed author shadow roots in the main frame.
     if let Ok(main_ctx) = turn.main_guard_world().await
-        && cdp.sync_main_closed_shadow_roots(main_ctx).await
+        && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
         && !matches!(
             seen,
@@ -1962,7 +1981,9 @@ async fn probe_isolated_action(
                 step: Step::Attached,
                 ..
             })
-        ) && cdp.sync_closed_shadow_roots(&child.session, ctx).await
+        ) && cdp
+            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+            .await
         {
             child_seen = match page
                 .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
@@ -2064,6 +2085,7 @@ async fn probe_isolated_wait(
     step: Step,
     bounds: (Option<u64>, Option<u64>),
     initial_seen: &Seen,
+    sync_mode: SyncMode,
 ) -> Option<Seen> {
     let cdp = CdpPage::of(page);
 
@@ -2076,7 +2098,7 @@ async fn probe_isolated_wait(
             wait.test_id_attribute,
         );
         let main_synced = if let Ok(main_ctx) = cdp.main_guard_world().await {
-            cdp.sync_main_closed_shadow_roots(main_ctx).await
+            cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         } else {
             false
         };
@@ -2104,7 +2126,9 @@ async fn probe_isolated_wait(
             let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
                 continue;
             };
-            let _ = cdp.sync_closed_shadow_roots(&child.session, ctx).await;
+            let _ = cdp
+                .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+                .await;
             if let Some(Seen::Ready { count: Some(count) }) =
                 call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &count_arg)
                     .await
@@ -2135,7 +2159,7 @@ async fn probe_isolated_wait(
 
     if matches!(step, Step::Hidden | Step::Detached) {
         if let Ok(main_ctx) = cdp.main_guard_world().await
-            && cdp.sync_main_closed_shadow_roots(main_ctx).await
+            && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
             && let Some(waiting @ Seen::Waiting { .. }) =
                 call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         {
@@ -2151,7 +2175,9 @@ async fn probe_isolated_wait(
             {
                 return Some(waiting);
             }
-            if cdp.sync_closed_shadow_roots(&child.session, ctx).await
+            if cdp
+                .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+                .await
                 && let Some(waiting @ Seen::Waiting { .. }) =
                     call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
                         .await
@@ -2176,7 +2202,7 @@ async fn probe_isolated_wait(
     };
 
     if let Ok(main_ctx) = cdp.main_guard_world().await
-        && cdp.sync_main_closed_shadow_roots(main_ctx).await
+        && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         && let Some(seen) = call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         && let Some(ready) = record(seen)
     {
@@ -2195,7 +2221,9 @@ async fn probe_isolated_wait(
                 step: Step::Attached,
                 ..
             })
-        ) && cdp.sync_closed_shadow_roots(&child.session, ctx).await
+        ) && cdp
+            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+            .await
         {
             child_seen =
                 call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
@@ -2221,6 +2249,34 @@ pub(super) struct Asked<'a> {
     pub(super) locator: LocatorRef<'a>,
     pub(super) form: Form,
     pub(super) limit: SettingLimit,
+}
+
+/// Builds the ADR 0085 `target_not_unique` error when a locator deadline
+/// expires while multiple elements still match.
+pub(crate) fn target_not_unique_at_deadline(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+    limit: SettingLimit,
+    elapsed: u64,
+) -> CallError {
+    let (target, matches, listed) = render_target_matches(form, locator, matches);
+    CallError::new(
+        &TARGET_NOT_UNIQUE,
+        format!(
+            "{target} still matched {} elements when `{}` ({} ms, {}) passed: {listed}. Make the locator match one element, or pick one with `nth()`.",
+            matches.len(),
+            limit.key,
+            limit.value,
+            limit.layer.as_str(),
+        ),
+        &TargetNotUniqueDetails {
+            target,
+            matches,
+            limit: Some(limit),
+            elapsed,
+        },
+    )
 }
 
 /// The error of an action or a locator wait whose deadline passed with
@@ -2252,35 +2308,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         ),
     };
     if step == Step::Unique {
-        let matches: Vec<TargetMatch> = matches
-            .into_iter()
-            .enumerate()
-            .map(|(index, element)| TargetMatch {
-                element,
-                locator: locator::render(asked.form, asked.locator, Some(index)),
-            })
-            .collect();
-        let listed = matches
-            .iter()
-            .map(|found| format!("{} ({})", found.element, found.locator))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return CallError::new(
-            &TARGET_NOT_UNIQUE,
-            format!(
-                "{target} still matched {} elements when `{}` ({} ms, {}) passed: {listed}. Make the locator match one element, or pick one with `nth()`.",
-                matches.len(),
-                limit.key,
-                limit.value,
-                limit.layer.as_str(),
-            ),
-            &TargetNotUniqueDetails {
-                target,
-                matches,
-                limit: Some(limit),
-                elapsed,
-            },
-        );
+        return target_not_unique_at_deadline(asked.form, asked.locator, matches, limit, elapsed);
     }
     CallError::new(
         &DEADLINE_EXCEEDED,

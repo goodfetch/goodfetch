@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::identity::HostIdentity;
-use crate::types::{ExecutionClass, HostError, MemoryBreakdown};
+use crate::types::{ExecutionClass, HostError, MemorySample, Metric};
 
 /// Version identifier stamped on every trial artifact produced across Layers 1–3.
 pub const TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.trial.v1";
@@ -110,6 +110,10 @@ pub struct CallgrindMetrics {
     pub raw_ir_samples: Vec<u64>,
     /// Cargo build profile of the binary profiled under Callgrind (`bench`).
     pub build_profile: String,
+    /// Entrypoint `--toggle-collect` symbol globs used to scope Callgrind collection
+    /// away from process startup and teardown noise (spec #4661, #4695).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toggle_collect: Vec<String>,
 }
 
 /// Deterministic DHAT heap-allocation readings.
@@ -160,10 +164,11 @@ pub enum ValgrindStatus {
 pub struct CountedMetrics {
     /// Quiet-host sleep performed before this trial (must be `0` for counted runs).
     pub quiet_wait_seconds: u64,
-    /// Non-zero `CountedWork` counters emitted by the workload (sorted by row name).
-    pub counted_work: BTreeMap<String, u64>,
-    /// Deterministic file/WAL sync and open counts (`CountingVfs`).
-    pub counting_vfs: CountingVfsMetrics,
+    /// Non-zero `CountedWork` counters emitted by the workload (sorted by row name),
+    /// tagged so uninstrumented bricks remain distinct from measured zero-count maps.
+    pub counted_work: Metric<BTreeMap<String, u64>>,
+    /// Deterministic file/WAL sync and open counts (`CountingVfs`), tagged when not applicable.
+    pub counting_vfs: Metric<CountingVfsMetrics>,
     /// Callgrind instruction count readings when Valgrind ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callgrind: Option<CallgrindMetrics>,
@@ -221,6 +226,91 @@ pub struct ProfileArtifact {
     pub outcome: ProfileStatus,
 }
 
+/// Per-trial bitmask of virtual/hardware PMU counters that were both openable
+/// and actively scheduled (`time_running > 0`) during a trial (spec #4661, #4695).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four explicit boolean flags mirror the 4-bit hardware PMU capability bitmask in JSON"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpmuCapabilityMask {
+    /// Raw capability bitmask (`bit 0 = cycles`, `bit 1 = instructions`,
+    /// `bit 2 = cache_misses`, `bit 3 = branch_misses`).
+    pub bits: u32,
+    /// `PERF_COUNT_HW_CPU_CYCLES` was available and scheduled (`time_running > 0`).
+    pub cycles: bool,
+    /// `PERF_COUNT_HW_INSTRUCTIONS` was available and scheduled (`time_running > 0`).
+    pub instructions: bool,
+    /// `PERF_COUNT_HW_CACHE_MISSES` was available and scheduled (`time_running > 0`).
+    pub cache_misses: bool,
+    /// `PERF_COUNT_HW_BRANCH_MISSES` was available and scheduled (`time_running > 0`).
+    pub branch_misses: bool,
+}
+
+impl VpmuCapabilityMask {
+    /// Bit 0: CPU cycles counter supported and scheduled.
+    pub const CYCLES_BIT: u32 = 1 << 0;
+    /// Bit 1: retired instructions counter supported and scheduled.
+    pub const INSTRUCTIONS_BIT: u32 = 1 << 1;
+    /// Bit 2: cache misses counter supported and scheduled.
+    pub const CACHE_MISSES_BIT: u32 = 1 << 2;
+    /// Bit 3: branch mispredictions counter supported and scheduled.
+    pub const BRANCH_MISSES_BIT: u32 = 1 << 3;
+    /// Mask of all recognized hardware PMU capability bits.
+    pub const ALL_BITS: u32 = Self::CYCLES_BIT
+        | Self::INSTRUCTIONS_BIT
+        | Self::CACHE_MISSES_BIT
+        | Self::BRANCH_MISSES_BIT;
+
+    /// Constructs a capability mask from raw capability bits, masking to known bits
+    /// so `bits` strictly agrees with the decoded boolean flags.
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Self {
+        let normalized = bits & Self::ALL_BITS;
+        Self {
+            bits: normalized,
+            cycles: (normalized & Self::CYCLES_BIT) != 0,
+            instructions: (normalized & Self::INSTRUCTIONS_BIT) != 0,
+            cache_misses: (normalized & Self::CACHE_MISSES_BIT) != 0,
+            branch_misses: (normalized & Self::BRANCH_MISSES_BIT) != 0,
+        }
+    }
+}
+
+/// Per-trial hardware / virtual PMU counter readings gated by [`VpmuCapabilityMask`]
+/// (spec #4661, #4695).
+///
+/// Any counter whose kernel `time_running` is `0` emits [`Metric::Unsupported`]
+/// and clears its bit in [`Self::capability_mask`] so virtualized hosts never
+/// fabricate zero hardware counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpmuMetrics {
+    /// Per-trial capability mask of counters actively scheduled (`time_running > 0`).
+    pub capability_mask: VpmuCapabilityMask,
+    /// CPU cycles (`PERF_COUNT_HW_CPU_CYCLES`).
+    pub cycles: Metric<u64>,
+    /// Retired instructions (`PERF_COUNT_HW_INSTRUCTIONS`).
+    pub instructions: Metric<u64>,
+    /// Cache misses (`PERF_COUNT_HW_CACHE_MISSES`).
+    pub cache_misses: Metric<u64>,
+    /// Branch mispredictions (`PERF_COUNT_HW_BRANCH_MISSES`).
+    pub branch_misses: Metric<u64>,
+}
+
+impl VpmuMetrics {
+    /// Returns an all-unsupported [`VpmuMetrics`] reading with an empty capability mask.
+    #[must_use]
+    pub const fn all_unsupported() -> Self {
+        Self {
+            capability_mask: VpmuCapabilityMask::from_bits(0),
+            cycles: Metric::Unsupported,
+            instructions: Metric::Unsupported,
+            cache_misses: Metric::Unsupported,
+            branch_misses: Metric::Unsupported,
+        }
+    }
+}
+
 /// All timed wall-clock, sync-vs-async, memory, and Tokio metrics collected
 /// during a `--mode wall` trial.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -228,23 +318,23 @@ pub struct WallMetrics {
     /// Elapsed wall-clock duration in nanoseconds.
     pub wall_ns: u64,
     /// Whole-process-tree user-space CPU time in nanoseconds.
-    pub cpu_user_ns: u64,
+    pub cpu_user_ns: Metric<u64>,
     /// Whole-process-tree kernel/system CPU time in nanoseconds.
-    pub cpu_sys_ns: u64,
+    pub cpu_sys_ns: Metric<u64>,
     /// Total whole-process-tree CPU time (`cpu_user_ns + cpu_sys_ns`).
-    pub cpu_total_ns: u64,
-    /// Derived off-CPU waiting time in nanoseconds (`wall_ns.saturating_sub(cpu_total_ns)`).
-    pub off_cpu_ns: u64,
-    /// Fraction of wall-clock time spent on-CPU (`cpu_total_ns / wall_ns`, clamped to `0.0..=1.0`).
-    pub on_cpu_share: f64,
+    pub cpu_total_ns: Metric<u64>,
+    /// Derived off-CPU waiting time in nanoseconds.
+    pub off_cpu_ns: Metric<u64>,
+    /// Fraction of wall-clock time spent on-CPU (`cpu_total_ns / wall_ns`).
+    pub on_cpu_share: Metric<f64>,
     /// Peak resident/physical memory across the process tree in bytes (`memory.peak`).
-    pub memory_peak_bytes: u64,
+    pub memory_peak_bytes: Metric<u64>,
     /// Time-integrated memory consumption in decimal gigabyte-seconds (`RAM·GB·s`).
-    pub ram_gb_seconds: f64,
+    pub ram_gb_seconds: Metric<f64>,
     /// Periodic memory samples collected during execution.
     pub memory_samples: u64,
-    /// OS-native resident/private memory breakdown (`PSS`/`USS`/`RssAnon`, `ri_phys_footprint`, or Win32 private working set).
-    pub memory_breakdown: MemoryBreakdown,
+    /// Separated OS-native resident/private memory sample fields by exact kernel semantic.
+    pub memory_sample: MemorySample,
     /// Maximum number of concurrent/observed processes in the tree.
     pub processes_observed: u32,
     /// Stable Tokio `RuntimeMetrics` captured inside the worker runtime.
@@ -253,6 +343,9 @@ pub struct WallMetrics {
     /// Optional Flame Graph artifact captured when `--profile` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_artifact: Option<ProfileArtifact>,
+    /// Per-trial virtual PMU counter readings and capability mask (spec #4661, #4695).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpmu: Option<VpmuMetrics>,
 }
 
 /// One measured trial of a single Layer 1 brick case.
@@ -390,10 +483,10 @@ pub struct WorkerOutput {
     pub units_completed: u64,
     /// Label for one workload unit.
     pub unit_label: String,
-    /// Non-zero `CountedWork` counters observed.
-    pub counted_work: BTreeMap<String, u64>,
-    /// Deterministic file/WAL sync and open counts observed.
-    pub counting_vfs: CountingVfsMetrics,
+    /// Non-zero `CountedWork` counters observed, or unmeasured status when uninstrumented.
+    pub counted_work: Metric<BTreeMap<String, u64>>,
+    /// Deterministic file/WAL sync and open counts observed, or `NotApplicable` when unused.
+    pub counting_vfs: Metric<CountingVfsMetrics>,
     /// Stable Tokio `RuntimeMetrics` delta, when the brick executed on a Tokio runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokio_runtime: Option<TokioRuntimeMetrics>,

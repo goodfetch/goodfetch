@@ -386,6 +386,99 @@ const programs = {
     );
     return JSON.parse(await page.locator("#results").textContent());
   },
+  /**
+   * Loads the `/spa` catalog route, waits for hydration, verifies interactive
+   * category filtering via virtual-DOM re-render, and reloads once to check
+   * hydration checksum determinism.
+   */
+  "spa-catalog": async (page, { url, filter_category: filterCategory }) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") {
+        errors.push(message.text());
+      }
+    });
+    const readCatalog = async () => {
+      await page.waitForFunction(
+        () => document.documentElement.dataset.spaState === "ready",
+        undefined,
+        { timeout: DEADLINE_MS },
+      );
+      return page.evaluate(() => {
+        const root = document.getElementById("spa-root");
+        const cards = [...document.querySelectorAll(".spa-card")].map((card) => ({
+          id: card.dataset.id,
+          sku: card.dataset.sku,
+          category: card.dataset.category,
+          name: card.querySelector(".spa-item-link").textContent,
+          href: card.querySelector(".spa-item-link").getAttribute("href"),
+          price: card.querySelector(".spa-card-price").dataset.price,
+        }));
+        return {
+          hydrated: root.dataset.hydrated,
+          item_count: Number(root.dataset.itemCount),
+          visible_count: Number(root.dataset.visibleCount),
+          modules: Number(root.dataset.modules),
+          checksum: root.dataset.checksum,
+          cards,
+        };
+      });
+    };
+    await page.goto(url);
+    const first = await readCatalog();
+    await page.locator(`.spa-facet[data-category="${filterCategory}"]`).click();
+    const filtered = await page.evaluate(() => {
+      const root = document.getElementById("spa-root");
+      const categories = [...document.querySelectorAll(".spa-card")].map(
+        (card) => card.dataset.category,
+      );
+      return {
+        visible_count: Number(root.dataset.visibleCount),
+        categories,
+      };
+    });
+    await page.reload();
+    const reloaded = await readCatalog();
+    return { errors, first, filtered, reloaded };
+  },
+  /** Loads a `/spa/items/<id>` detail route and reads the hydrated item DOM. */
+  "spa-detail": async (page, { url }) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") {
+        errors.push(message.text());
+      }
+    });
+    await page.goto(url);
+    await page.waitForFunction(
+      () => document.documentElement.dataset.spaState === "ready",
+      undefined,
+      { timeout: DEADLINE_MS },
+    );
+    const detail = await page.evaluate(() => {
+      const root = document.getElementById("spa-root");
+      const article = document.querySelector(".spa-detail");
+      return {
+        hydrated: root.dataset.hydrated,
+        modules: Number(root.dataset.modules),
+        checksum: root.dataset.checksum,
+        id: article.dataset.id,
+        sku: article.dataset.sku,
+        category: article.dataset.category,
+        name: article.querySelector(".spa-detail-name").textContent,
+        price: article.querySelector(".spa-detail-price").dataset.price,
+        material: article.querySelector(".spa-spec-material").textContent,
+        finish: article.querySelector(".spa-spec-finish").textContent,
+        related: [...article.querySelectorAll(".spa-related .spa-item-link")].map((link) =>
+          link.getAttribute("href"),
+        ),
+        back_href: article.querySelector(".spa-back-link").getAttribute("href"),
+      };
+    });
+    return { errors, detail };
+  },
   /** Composes the asked text through an input method, then commits it. */
   compose: async (page, { url }) => {
     await page.goto(url);

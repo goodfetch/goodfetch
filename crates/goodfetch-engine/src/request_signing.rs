@@ -21,10 +21,11 @@ use indexmap::IndexMap;
 use secrecy::zeroize::{Zeroize as _, Zeroizing};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use url::Url;
 use web_bot_auth::ImplementationError;
 use web_bot_auth::components::{
-    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParametersSet,
+    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters, HTTPFieldParametersSet,
 };
 use web_bot_auth::keyring::{Algorithm, Thumbprintable};
 use web_bot_auth::message_signatures::{GenerateSignature, MessageSigner, UnsignedMessage};
@@ -52,11 +53,39 @@ const VALID_FOR: Duration = Duration::from_secs(60);
 /// draw them.
 const NONCE_BYTES: usize = 64;
 
+/// The wire profile an `identified` Session uses for `Signature-Agent` and its
+/// covered component (ADR 0045; #4611).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SignatureProfile {
+    /// Live Cloudflare edge profile (default): emits RFC 9651 `sf-string`
+    /// `Signature-Agent: "<url>"` and covers `("@authority" "signature-agent")`.
+    #[default]
+    Cloudflare,
+    /// `draft-ietf-webbotauth-httpsig-protocol-01`: emits RFC 9651 `sf-dictionary`
+    /// `Signature-Agent: sig1="<url>"` and covers
+    /// `("@authority" "signature-agent";key="sig1")`.
+    Ietf01,
+}
+
+impl SignatureProfile {
+    /// Every profile choice, in catalog order.
+    pub const ALL: [Self; 2] = [Self::Cloudflare, Self::Ietf01];
+
+    /// Its setting value, as `identified.signature_profile` writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::Ietf01 => "ietf_01",
+        }
+    }
+}
+
 /// The headers a signed request carries, in the order it sends them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedHeaders {
-    /// `Signature-Agent`: where a site reads the key directory, as a
-    /// structured-field string.
+    /// `Signature-Agent`: where a site reads the key directory, formatted per
+    /// the Session's [`SignatureProfile`].
     pub signature_agent: String,
     /// `Signature-Input`: what the signature covers, and its parameters.
     pub signature_input: String,
@@ -299,12 +328,15 @@ pub enum DirectoryError {
     NoRandomness(#[from] NoRandomness),
 }
 
-/// A key directory as its origin serves it: the body, and the
-/// `Signature-Input` and `Signature` fields of its response.
+/// A key directory as its origin serves it: the body, its RFC 9530
+/// `Content-Digest`, and the `Signature-Input` and `Signature` fields of its
+/// response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Directory {
     /// The JSON key set.
     pub body: String,
+    /// RFC 9530 `Content-Digest` (`sha-256=:<base64>:`) over `body`.
+    pub content_digest: String,
     /// One member per key, `sig1` first.
     pub signature_input: String,
     /// One member per key, in the same order.
@@ -331,22 +363,50 @@ pub fn directory(
         return Err(DirectoryError::NoKeys);
     }
     let authority = checked_authority(authority)?;
+    let mut parsed_keys = Vec::with_capacity(keys.len());
     let mut published = Vec::with_capacity(keys.len());
-    let (mut inputs, mut signatures, mut expires) = (Vec::new(), Vec::new(), i64::MAX);
     for (index, key) in keys.iter().enumerate() {
         let (key, x) = parsed(key).map_err(|error| DirectoryError::Key { index, error })?;
         let kid = key_id_of(&x);
+        published.push(PublicKey {
+            kty: "OKP",
+            crv: "Ed25519",
+            x,
+            kid: kid.clone(),
+        });
+        parsed_keys.push((key, kid));
+    }
+    let body = serde_json::json!({ "keys": published }).to_string();
+    let content_digest = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(body.as_bytes()))
+    );
+    let (mut inputs, mut signatures, mut expires) = (
+        Vec::with_capacity(parsed_keys.len()),
+        Vec::with_capacity(parsed_keys.len()),
+        i64::MAX,
+    );
+    for (index, (key, kid)) in parsed_keys.iter().enumerate() {
         let mut covered = Covered::new(
             format!("sig{}", index + 1),
-            IndexMap::from([(
-                CoveredComponent::Derived(DerivedComponent::Authority { req: false }),
-                authority.clone(),
-            )]),
+            IndexMap::from([
+                (
+                    CoveredComponent::Derived(DerivedComponent::Authority { req: true }),
+                    authority.clone(),
+                ),
+                (
+                    CoveredComponent::HTTP(HTTPField {
+                        name: "content-digest".to_owned(),
+                        parameters: HTTPFieldParametersSet(vec![]),
+                    }),
+                    content_digest.clone(),
+                ),
+            ]),
         );
         sign(
             &mut covered,
-            &key,
-            &kid,
+            key,
+            kid,
             os_nonce()?,
             DIRECTORY_TAG,
             valid_for,
@@ -354,16 +414,11 @@ pub fn directory(
         expires = expires.min(expiry(&covered.input));
         inputs.push(covered.input);
         signatures.push(covered.signature);
-        published.push(PublicKey {
-            kty: "OKP",
-            crv: "Ed25519",
-            x,
-            kid,
-        });
     }
     let key_ids = published.iter().map(|key| key.kid.clone()).collect();
     Ok(Directory {
-        body: serde_json::json!({ "keys": published }).to_string(),
+        body,
+        content_digest,
         signature_input: inputs.join(", "),
         signature: signatures.join(", "),
         key_ids,
@@ -404,12 +459,14 @@ fn os_nonce() -> Result<String, NoRandomness> {
     Ok(BASE64.encode(&bytes))
 }
 
-/// A Session's signer: its key, the key's ID and where a site reads the key
-/// directory, with the Entropy each nonce is drawn from.
+/// A Session's signer: its key, the key's ID, where a site reads the key
+/// directory, and its wire profile, with the Entropy each nonce is drawn from.
 pub struct RequestSigner {
     key: Key,
     key_id: String,
-    agent: String,
+    agent_value: String,
+    signature_agent_header: String,
+    profile: SignatureProfile,
     entropy: Mutex<Entropy>,
 }
 
@@ -418,16 +475,22 @@ impl fmt::Debug for RequestSigner {
         formatter
             .debug_struct("RequestSigner")
             .field("key_id", &self.key_id)
-            .field("agent", &self.agent)
+            .field("agent", &self.signature_agent_header)
+            .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
 }
 
 impl RequestSigner {
     /// A signer with `key`, the Secret's value, a private Ed25519 JSON Web
-    /// Key, naming the key directory at `agent`, its nonces drawn from
-    /// `entropy`.
-    pub fn new(key: &SecretString, agent: &str, entropy: Entropy) -> Result<Self, KeyError> {
+    /// Key, naming the key directory at `agent`, formatted according to
+    /// `profile`, its nonces drawn from `entropy`.
+    pub fn new(
+        key: &SecretString,
+        agent: &str,
+        profile: SignatureProfile,
+        entropy: Entropy,
+    ) -> Result<Self, KeyError> {
         let (key, public) = parsed(key)?;
         if !agent
             .chars()
@@ -435,10 +498,17 @@ impl RequestSigner {
         {
             return Err(KeyError::BadAgent);
         }
+        let agent_value = format!("\"{agent}\"");
+        let signature_agent_header = match profile {
+            SignatureProfile::Cloudflare => agent_value.clone(),
+            SignatureProfile::Ietf01 => format!("{LABEL}={agent_value}"),
+        };
         Ok(Self {
             key,
             key_id: key_id_of(&public),
-            agent: format!("\"{agent}\""),
+            agent_value,
+            signature_agent_header,
+            profile,
             entropy: Mutex::new(entropy),
         })
     }
@@ -448,6 +518,12 @@ impl RequestSigner {
     #[must_use]
     pub fn sign(&self, url: &Url) -> Option<SignedHeaders> {
         let authority = authority(url)?;
+        let parameters = match self.profile {
+            SignatureProfile::Cloudflare => HTTPFieldParametersSet(vec![]),
+            SignatureProfile::Ietf01 => {
+                HTTPFieldParametersSet(vec![HTTPFieldParameters::Key(LABEL.to_owned())])
+            }
+        };
         let mut covered = Covered::new(
             LABEL.to_owned(),
             IndexMap::from([
@@ -458,9 +534,9 @@ impl RequestSigner {
                 (
                     CoveredComponent::HTTP(HTTPField {
                         name: "signature-agent".to_owned(),
-                        parameters: HTTPFieldParametersSet(vec![]),
+                        parameters,
                     }),
-                    self.agent.clone(),
+                    self.agent_value.clone(),
                 ),
             ]),
         );
@@ -473,7 +549,7 @@ impl RequestSigner {
             VALID_FOR,
         );
         Some(SignedHeaders {
-            signature_agent: self.agent.clone(),
+            signature_agent: self.signature_agent_header.clone(),
             signature_input: covered.input,
             signature: covered.signature,
         })

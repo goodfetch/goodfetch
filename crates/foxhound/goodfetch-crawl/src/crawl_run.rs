@@ -182,6 +182,7 @@ impl CrawlRun {
                 .is_daemon()
                 .then(|| Arc::clone(context.engine().owner())),
             http_listener_origin: context.engine().http_listener_origin().map(str::to_owned),
+            home_root: Some(context.engine().home().root().to_path_buf()),
         };
         Arc::new(Self {
             sinks: sinks.deliver(

@@ -544,7 +544,7 @@ async fn forget(run: &RunIdentity, state: &RunState, file: Option<String>) {
     };
     let folder = run.folder().to_owned();
     if let Err(error) = state
-        .write(move |connection| run_files::forget(connection, &folder, &sha256))
+        .write_one_off(move |connection| run_files::forget(connection, &folder, &sha256))
         .await
     {
         tracing::warn!(run_id = %run.id(), %error, "a kept file the Key-value store no longer names stays in the Run's folder");
@@ -606,7 +606,7 @@ async fn handle_set(
     let run = live(&params.run_id, &context).await?;
     let (identity, state) = (&run.identity, &run.state);
     let removed = state
-        .write(move |connection| set(connection, &key, &value))
+        .write_one_off(move |connection| set(connection, &key, &value))
         .await
         .map_err(|error| unwritten(identity, &error, &context))?;
     forget(identity, state, removed.file).await;
@@ -737,7 +737,7 @@ async fn set_kept(
     // Placed in the write that records it, so a `forget` of the same bytes
     // ordered before it deletes no file the row names.
     state
-        .write(move |connection| {
+        .write_one_off(move |connection| {
             if let Err(error) = staged.place() {
                 return Ok(Err(error));
             }
@@ -777,7 +777,7 @@ async fn handle_set_bytes(
     } else {
         let held = Content::Inline(bytes);
         state
-            .write(move |connection| set_bytes(connection, &key, &content_type, &held))
+            .write_one_off(move |connection| set_bytes(connection, &key, &content_type, &held))
             .await
             .map_err(|error| unwritten(identity, &error, &context))?
     };
@@ -817,7 +817,7 @@ async fn handle_delete(
     let run = live(&params.run_id, &context).await?;
     let (identity, state) = (&run.identity, &run.state);
     let removed = state
-        .write(move |connection| delete(connection, &key))
+        .write_one_off(move |connection| delete(connection, &key))
         .await
         .map_err(|error| unwritten(identity, &error, &context))?;
     forget(identity, state, removed.file).await;

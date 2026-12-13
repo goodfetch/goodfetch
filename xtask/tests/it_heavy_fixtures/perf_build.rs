@@ -1391,14 +1391,15 @@ fn dirty_tree_never_writes_head_cache_and_cached_ref_checks_acceptance() {
     let cold_build = workspace.xtask_with_env(&build_args, &[("CARGO", cargo.as_os_str())]);
     assert_eq!(cold_build.code, 0, "{}", cold_build.stderr);
     let cold_run = workspace.xtask_with_env(&run_args, &[("CARGO", cargo.as_os_str())]);
-    assert_eq!(cold_run.code, 1, "{}", cold_run.stderr);
+    assert_eq!(cold_run.code, 0, "{}", cold_run.stderr);
+    assert_eq!(cold_run.findings(), vec![], "{}", cold_run.stdout);
     assert!(
         cold_run
-            .findings()
+            .notes()
             .iter()
             .any(|f| f.kind == "drift-reference-acceptance-unneeded"),
-        "cold run must detect unneeded acceptance: {:?}",
-        cold_run.findings()
+        "cold run must note unneeded acceptance: {:?}",
+        cold_run.notes()
     );
 
     let cache_json: Value = serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
@@ -1418,7 +1419,8 @@ fn dirty_tree_never_writes_head_cache_and_cached_ref_checks_acceptance() {
     assert_eq!(warm_build.code, 0, "{}", warm_build.stderr);
     assert!(warm_build.stderr.contains("reusing host-local cache"));
     let warm_run = workspace.xtask_with_env(&run_args, &[("CARGO", cargo.as_os_str())]);
-    assert_eq!(warm_run.code, 1, "{}", warm_run.stderr);
+    assert_eq!(warm_run.code, 0, "{}", warm_run.stderr);
+    assert_eq!(warm_run.findings(), vec![], "{}", warm_run.stdout);
     assert_eq!(
         std::fs::read_to_string(&ref_log).unwrap().lines().count(),
         cold_ref_calls,
@@ -1426,11 +1428,11 @@ fn dirty_tree_never_writes_head_cache_and_cached_ref_checks_acceptance() {
     );
     assert!(
         warm_run
-            .findings()
+            .notes()
             .iter()
             .any(|f| f.kind == "drift-reference-acceptance-unneeded"),
-        "cached reference hit must still emit drift-reference-acceptance-unneeded: {:?}",
-        warm_run.findings()
+        "cached reference hit must still note drift-reference-acceptance-unneeded: {:?}",
+        warm_run.notes()
     );
 }
 

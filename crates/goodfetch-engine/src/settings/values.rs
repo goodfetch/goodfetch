@@ -80,7 +80,36 @@ impl Values {
         engine: Product,
     ) -> Result<Self, SettingsError> {
         let mut values = Self::default();
-        walk(layer, "", nested, engine, &mut values)?;
+        walk(
+            layer,
+            "",
+            nested,
+            engine,
+            layer.is_configuration(),
+            &mut values,
+        )?;
+        Ok(values)
+    }
+
+    /// Reads `nested` at `layer` for `product`, setting aside any key or
+    /// value part that only a wider Product honours instead of refusing it
+    /// with `not_in_product`, while keeping `layer` on any `setting_unknown`
+    /// or `setting_invalid` refusal. Used to resolve preliminary remote
+    /// Checkpoint download settings before the Checkpoint's recorded Recipe
+    /// is read (ADR 0096).
+    ///
+    /// # Errors
+    ///
+    /// `setting_unknown` for a key no Product knows, and `setting_invalid`
+    /// for a value not of its key's kind or a Session source domain below
+    /// its registrable domain.
+    pub fn read_for_product(
+        layer: SettingsLayer,
+        nested: &Map<String, Value>,
+        product: Product,
+    ) -> Result<Self, SettingsError> {
+        let mut values = Self::default();
+        walk(layer, "", nested, product, true, &mut values)?;
         Ok(values)
     }
 
@@ -154,7 +183,7 @@ impl Values {
     }
 
     /// The entries it sets and applies, in key order.
-    pub(crate) fn applied(&self) -> impl Iterator<Item = (&'static str, &Value)> + '_ {
+    pub fn applied(&self) -> impl Iterator<Item = (&'static str, &Value)> + '_ {
         self.applied.iter().map(|(key, value)| (*key, value))
     }
 
@@ -221,6 +250,7 @@ fn walk(
     prefix: &str,
     table: &Map<String, Value>,
     engine: Product,
+    skip_other_product: bool,
     values: &mut Values,
 ) -> Result<(), SettingsError> {
     for (name, value) in table {
@@ -230,9 +260,9 @@ fn walk(
             format!("{prefix}.{name}")
         };
         if let Some(key) = keys::find(&path) {
-            leaf(layer, key, value, engine, values)?;
+            leaf(layer, key, value, engine, skip_other_product, values)?;
         } else if let (true, Some(table)) = (keys::is_prefix(&path), value.as_object()) {
-            walk(layer, &path, table, engine, values)?;
+            walk(layer, &path, table, engine, skip_other_product, values)?;
         } else {
             return Err(SettingsError::Unknown {
                 closest: keys::closest(&path).map(str::to_owned),
@@ -249,11 +279,12 @@ fn leaf(
     key: Key,
     value: &Value,
     engine: Product,
+    skip_other_product: bool,
     values: &mut Values,
 ) -> Result<(), SettingsError> {
     let name = key.setting.name;
     if !engine.contains(key.product) {
-        if layer.is_configuration() {
+        if skip_other_product {
             let aside = Aside {
                 value: value.clone(),
                 product: key.product,
@@ -326,7 +357,7 @@ fn leaf(
         values.applied.insert(name, value.clone());
         return Ok(());
     };
-    if !layer.is_configuration() {
+    if !skip_other_product {
         return Err(SettingsError::NotInProduct {
             key: part.first,
             needs: part.needs,

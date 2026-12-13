@@ -97,7 +97,8 @@
             "type": "string"
           }
         ],
-        "open": true
+        "open": true,
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
       },
       "Limits": {
         "additionalProperties": false,
@@ -350,7 +351,8 @@
             "type": "string"
           }
         ],
-        "open": true
+        "open": true,
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
       },
       "PluginManifest": {
         "additionalProperties": false,

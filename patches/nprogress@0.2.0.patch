@@ -1,0 +1,17 @@
+diff --git a/nprogress.js b/nprogress.js
+--- a/nprogress.js
++++ b/nprogress.js
+@@ -25,10 +25,10 @@
+     trickleRate: 0.02,
+     trickleSpeed: 800,
+     showSpinner: true,
+-    barSelector: '[role="bar"]',
+-    spinnerSelector: '[role="spinner"]',
++    barSelector: '.bar',
++    spinnerSelector: '.spinner',
+     parent: 'body',
+-    template: '<div class="bar" role="bar"><div class="peg"></div></div><div class="spinner" role="spinner"><div class="spinner-icon"></div></div>'
++    template: '<div class="bar" aria-hidden="true"><div class="peg"></div></div><div class="spinner" aria-hidden="true"><div class="spinner-icon"></div></div>'
+   };
+ 
+   /**

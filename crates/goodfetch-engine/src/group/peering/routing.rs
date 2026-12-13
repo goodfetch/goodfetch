@@ -44,8 +44,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use super::limits::lead_unreachable_error;
-use super::wire::{Lines, OPENING_TIMEOUT, connect_peer_tls, write};
-use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
+use super::wire::{Lines, connect_peer_tls, write};
+use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::engine_context::{
     EventsRoute, ForwardedCall, ForwardedEvent, LiveViewRelay, LiveViewRoute, RoutedCall,
@@ -72,9 +72,6 @@ const LIVE_VIEW_TOKEN_TTL: Duration = Duration::from_secs(60);
 
 /// Channel capacity for forwarded event batches and Live view relay lines.
 const RELAY_CAPACITY: usize = 64;
-
-/// How often the headroom pusher re-checks settings / retries after a failure.
-const HEADROOM_RETRY: Duration = Duration::from_millis(250);
 
 /// Cached Run and Session ownership routes held in memory by each Group member
 /// (ADR 0055). Invalidated and refreshed from the Lead Daemon when a former
@@ -341,13 +338,9 @@ impl Peering {
                         headroom: current.0,
                         capabilities: current.1.clone(),
                     };
-                    match ask_lead::<PeerHeadroomReportResult>(
-                        &kept,
-                        self.clock,
-                        GROUP_HEADROOM_REPORT,
-                        &params,
-                    )
-                    .await
+                    match self
+                        .ask_lead::<PeerHeadroomReportResult>(&kept, GROUP_HEADROOM_REPORT, &params)
+                        .await
                     {
                         Ok(answered) => {
                             if answered.lead_epoch > lead_epoch {
@@ -362,7 +355,7 @@ impl Peering {
                             );
                             tokio::select! {
                                 () = owner.token().cancelled() => return,
-                                () = self.clock.sleep(HEADROOM_RETRY) => continue,
+                                () = self.clock.sleep(self.waits().peer_feed_retry) => continue,
                             }
                         }
                     }
@@ -572,15 +565,15 @@ impl Peering {
                 run_id: None,
                 session_id: Some(session_id.clone()),
             };
-            let Ok(answered) = ask_peer::<PeerRunIndexLookupResult>(
-                &kept,
-                &member.name,
-                &member.peer_address,
-                self.clock,
-                GROUP_RUN_INDEX_LOOKUP,
-                &probe,
-            )
-            .await
+            let Ok(answered) = self
+                .ask_peer::<PeerRunIndexLookupResult>(
+                    &kept,
+                    &member.name,
+                    &member.peer_address,
+                    GROUP_RUN_INDEX_LOOKUP,
+                    &probe,
+                )
+                .await
             else {
                 continue;
             };
@@ -780,13 +773,9 @@ impl Peering {
             member: kept.name.clone(),
             request: request.clone(),
         };
-        let answered = ask_lead::<PeerMembersEligibleResult>(
-            &kept,
-            self.clock,
-            GROUP_MEMBERS_ELIGIBLE,
-            &params,
-        )
-        .await?;
+        let answered = self
+            .ask_lead::<PeerMembersEligibleResult>(&kept, GROUP_MEMBERS_ELIGIBLE, &params)
+            .await?;
         if answered.lead_epoch > lead_epoch {
             let _ = self.admit_epoch(answered.lead_epoch).await;
         }
@@ -843,15 +832,15 @@ impl Peering {
             extension_method,
             payload,
         };
-        let answered = ask_peer::<PeerExtensionResult>(
-            &kept,
-            member,
-            peer_address,
-            self.clock,
-            GROUP_PEER_EXTENSION,
-            &params,
-        )
-        .await?;
+        let answered = self
+            .ask_peer::<PeerExtensionResult>(
+                &kept,
+                member,
+                peer_address,
+                GROUP_PEER_EXTENSION,
+                &params,
+            )
+            .await?;
         if answered.lead_epoch > lead_epoch {
             let _ = self.admit_epoch(answered.lead_epoch).await;
         }
@@ -883,9 +872,9 @@ impl Peering {
             extension_method,
             payload,
         };
-        let answered =
-            ask_lead::<PeerExtensionResult>(&kept, self.clock, GROUP_PEER_EXTENSION, &params)
-                .await?;
+        let answered = self
+            .ask_lead::<PeerExtensionResult>(&kept, GROUP_PEER_EXTENSION, &params)
+            .await?;
         if answered.lead_epoch > lead_epoch {
             let _ = self.admit_epoch(answered.lead_epoch).await;
         }
@@ -1090,13 +1079,9 @@ impl Peering {
                 run_id: Some(run_id.clone()),
                 session_id: None,
             };
-            let answered = ask_lead::<PeerRunIndexLookupResult>(
-                &kept,
-                self.clock,
-                GROUP_RUN_INDEX_LOOKUP,
-                &params,
-            )
-            .await?;
+            let answered = self
+                .ask_lead::<PeerRunIndexLookupResult>(&kept, GROUP_RUN_INDEX_LOOKUP, &params)
+                .await?;
             if answered.lead_epoch > lead_epoch {
                 let _ = self.admit_epoch(answered.lead_epoch).await;
             }
@@ -1133,8 +1118,9 @@ impl Peering {
             member: kept.name.clone(),
             request: request.clone(),
         };
-        let answered =
-            ask_lead::<PeerRunPlaceResult>(&kept, self.clock, GROUP_RUN_PLACE, &params).await?;
+        let answered = self
+            .ask_lead::<PeerRunPlaceResult>(&kept, GROUP_RUN_PLACE, &params)
+            .await?;
         if answered.lead_epoch > lead_epoch {
             let _ = self.admit_epoch(answered.lead_epoch).await;
         }
@@ -1272,15 +1258,15 @@ impl Peering {
             behind_gateway: call.behind_gateway,
             answers_as_a_person: call.answers_as_a_person,
         };
-        let answered = ask_peer::<PeerRpcForwardResult>(
-            &kept,
-            &route.member,
-            &route.peer_address,
-            self.clock,
-            GROUP_RPC_FORWARD,
-            &params,
-        )
-        .await?;
+        let answered = self
+            .ask_peer::<PeerRpcForwardResult>(
+                &kept,
+                &route.member,
+                &route.peer_address,
+                GROUP_RPC_FORWARD,
+                &params,
+            )
+            .await?;
         if answered.lead_epoch > lead_epoch {
             let _ = self.admit_epoch(answered.lead_epoch).await;
         }
@@ -1385,9 +1371,10 @@ impl Peering {
             ));
         }
         let mut lines = Lines::new();
+        let opening_timeout = self.waits().peer_opening_timeout;
         let first = tokio::select! {
             first = lines.next(&mut stream) => first,
-            () = self.clock.sleep(OPENING_TIMEOUT) => None,
+            () = self.clock.sleep(opening_timeout) => None,
         };
         let Some(Frame::Line(reply)) = first else {
             return Err(internal(
@@ -1593,13 +1580,9 @@ impl Peering {
                 run_id: None,
                 session_id: Some(session.clone()),
             };
-            let answered = ask_lead::<PeerRunIndexLookupResult>(
-                &kept,
-                self.clock,
-                GROUP_RUN_INDEX_LOOKUP,
-                &params,
-            )
-            .await?;
+            let answered = self
+                .ask_lead::<PeerRunIndexLookupResult>(&kept, GROUP_RUN_INDEX_LOOKUP, &params)
+                .await?;
             if answered.lead_epoch > lead_epoch {
                 let _ = self.admit_epoch(answered.lead_epoch).await;
             }
@@ -1622,15 +1605,15 @@ impl Peering {
                 member: kept.name.clone(),
                 session: session.clone(),
             };
-            match ask_peer::<PeerLiveViewMintResult>(
-                &kept,
-                &route.member,
-                &route.peer_address,
-                self.clock,
-                GROUP_LIVE_VIEW_MINT,
-                &mint_params,
-            )
-            .await
+            match self
+                .ask_peer::<PeerLiveViewMintResult>(
+                    &kept,
+                    &route.member,
+                    &route.peer_address,
+                    GROUP_LIVE_VIEW_MINT,
+                    &mint_params,
+                )
+                .await
             {
                 Ok(minted) => {
                     let redirect_url = minted.advertise_url.unwrap_or(url);
@@ -1684,9 +1667,10 @@ impl Peering {
             return Err(internal(&"peer link closed before Live view relay opened"));
         }
         let mut lines = Lines::new();
+        let opening_timeout = self.waits().peer_opening_timeout;
         let first = tokio::select! {
             first = lines.next(&mut stream) => first,
-            () = self.clock.sleep(OPENING_TIMEOUT) => None,
+            () = self.clock.sleep(opening_timeout) => None,
         };
         let Some(Frame::Line(reply)) = first else {
             return Err(internal(

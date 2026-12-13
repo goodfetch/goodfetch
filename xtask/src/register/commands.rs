@@ -1,4 +1,4 @@
-//! Whether a command an enforced row names exists: a recipe or alias of the
+//! Whether a command an enforced or telemetry row names exists: a recipe or alias of the
 //! justfile, a command of `xtask`, a file of the repository, or text a recipe
 //! runs.
 

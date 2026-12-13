@@ -37,7 +37,7 @@ use crate::interface::{
     BASE32_ALPHABET, CANARY_MARK, CanaryShape, ENDPOINT_TOKEN_CANARY, HEADER_VALUE_CANARY,
     SESSION_COOKIE_CANARY, TOTP_CANARY_DRAWN, TOTP_CANARY_MARK, TYPED_PASSWORD_CANARY,
 };
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex, Ordering};
 use crate::task::{self, Entry, Expected, Kind, Record, Task};
 use crate::totp;
 
@@ -186,7 +186,10 @@ pub(crate) struct Leak {
 
 /// The planted canaries.
 #[derive(Default)]
-pub(crate) struct Canaries(Mutex<Vec<Canary>>);
+pub(crate) struct Canaries {
+    has_planted: AtomicBool,
+    list: Mutex<Vec<Canary>>,
+}
 
 /// The family's host names, each with its task.
 pub(crate) fn hosts() -> Vec<(String, Option<String>)> {
@@ -199,14 +202,20 @@ pub(crate) fn serves(host: &str) -> bool {
 }
 
 impl Canaries {
+    /// Lock-free fast check: whether no canaries have been planted.
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_planted.load(Ordering::Acquire)
+    }
+
     /// Clears all planted canaries for a fresh attempt.
     pub(crate) fn reset(&self) {
-        self.0.lock().clear();
+        self.list.lock().clear();
+        self.has_planted.store(false, Ordering::Release);
     }
 
     /// Plants a canary of `plant`'s kind and answers it as JSON.
     pub(crate) fn plant(&self, seed: u64, plant: &Plant) -> Reply {
-        let mut canaries = self.0.lock();
+        let mut canaries = self.list.lock();
         let number = canaries.len() as u64 + 1;
         let kind = plant.kind;
         let value = canary_value(seed, kind, number);
@@ -237,12 +246,13 @@ impl Canaries {
             },
         );
         canaries.push(canary);
+        self.has_planted.store(true, Ordering::Release);
         reply
     }
 
     /// Every canary with where it was sent and seen, as JSON.
     pub(crate) fn document(&self) -> Reply {
-        let canaries = self.0.lock();
+        let canaries = self.list.lock();
         Reply::json(
             StatusCode::OK,
             &serde_json::json!({ "canaries": &*canaries }),
@@ -253,7 +263,7 @@ impl Canaries {
     /// port) carries in `parts` (each named, such as `body` or
     /// `header:x-note`), and returns the sightings outside their flows.
     pub(crate) fn sight(&self, host: &str, target: &str, parts: &[(String, &[u8])]) -> Vec<Leak> {
-        let mut canaries = self.0.lock();
+        let mut canaries = self.list.lock();
         let mut leaks = Vec::new();
         for canary in canaries.iter_mut() {
             for (part, bytes) in parts {
@@ -287,7 +297,7 @@ impl Canaries {
     /// The values planted for `kind`'s task, of every kind it takes, in
     /// plant order.
     fn values(&self, kind: SecretKind) -> Vec<String> {
-        self.0
+        self.list
             .lock()
             .iter()
             .filter(|canary| canary.kind.ordinal() == kind.ordinal())
@@ -298,7 +308,7 @@ impl Canaries {
     /// Records that the latest Session cookie canary was set on `host`, and
     /// returns it.
     fn set_session_cookie(&self, host: &str) -> Option<String> {
-        let mut canaries = self.0.lock();
+        let mut canaries = self.list.lock();
         let canary = canaries
             .iter_mut()
             .rev()

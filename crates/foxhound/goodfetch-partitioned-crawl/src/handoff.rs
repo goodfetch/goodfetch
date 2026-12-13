@@ -2,6 +2,11 @@
 //! (including Wall allowance refetch stops, ADR 0052), TLA+ trace emission
 //! (`goodfetch::partition`, ADR 0060), and `runs adopt` completion from a
 //! removed Group member's kept volume (ADR 0054 and ADR 0055).
+//!
+//! Size: one concern, the Partitioned crawl handoff wire types, TLA+ trace
+//! emitters, map-transition helpers, kept-volume reader, and `PartitionAdoptHook`
+//! kept together so handoff protocol definitions and `runs adopt` orchestration
+//! stay coherent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -10,15 +15,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_crawl::partition::{DomainHandoffItem, DomainHandoffSnapshot};
+use goodfetch_crawl::partition::{
+    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffItem,
+    DomainHandoffSnapshot, PARTITION_SENTINEL_DOMAIN_KEY, collect_domain_seen_fingerprints,
+    distinct_handoff_visited_domains,
+};
 use goodfetch_engine::{
-    AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook, RunIndex,
+    AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook,
 };
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{AdoptedRun, RunId};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,7 +37,10 @@ use crate::store::read_partition_membership;
 mod ended_source;
 
 pub(crate) use ended_source::{
-    EndedSourceError, read_ended_domain_snapshots, remove_ended_domain_state,
+    EndedSourceError, delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
+    install_ended_domain_snapshot, lookup_run_folder_in_index, read_ended_domain_snapshots,
+    read_partition_dataset_records_offline, read_partition_records_offline,
+    remove_ended_domain_state,
 };
 
 /// Tracing target for `PartitionHandoff.tla` / `TracePartitionHandoff.tla`
@@ -67,6 +79,13 @@ pub const PEER_LIST_DOMAINS: &str = "partition.list_domains";
 /// `RunUsage`, and committed `DatasetRecord`s on the Lead Daemon before
 /// removal (ADR 0054).
 pub const PEER_ARCHIVE_PARTITION: &str = "partition.archive_partition";
+
+/// Peer extension method on the Lead Daemon used during `runs adopt` when a
+/// domain with pending work items cannot be accepted by its primary rendezvous
+/// owner (already `Lifecycle::Finished`): assigns an explicit `domain_overrides`
+/// entry to the next live Partition at `map_epoch + 1`, or returns `map: None`
+/// when no live Partition remains (#4501).
+pub const PEER_REROUTE_ADOPTED_DOMAIN: &str = "partition.reroute_adopted_domain";
 
 /// Serializable representation of a Wall allowance [`RefetchStopped`] entry
 /// moved with its domain key during Partition handoff or `runs adopt`
@@ -216,14 +235,27 @@ pub struct HandoffDomainRequest {
 pub struct HandoffDomainResponse {
     /// `true` once state (including any Wall allowance refetch stops) is
     /// durably installed on a live target Partition; `false` when the target
-    /// Partition is no longer live (nothing was written; ended sources retain
-    /// `partition_domain_state`, `visited`, and `refetch_stops` for
-    /// `runs adopt`, while live sources retain `refetch_stops` pending #4475).
+    /// Partition is no longer live (nothing was written; both live and ended
+    /// sources retain pending `work_items`, `payloads`, `visited`,
+    /// `partition_domain_state`, and `refetch_stops` for `runs adopt`).
     pub acked: bool,
     /// Map epoch confirmed by the new owner.
     pub map_epoch: u64,
     /// Number of pending work items installed.
     pub installed: usize,
+    /// `true` when `runs adopt` reached a receiver that already activated this
+    /// exact `(target_run_id, from_member, from_partition, domain_key, map_epoch)`
+    /// source handoff during an earlier delivery (so nothing was re-fenced and
+    /// `runs adopt` must not re-emit trace transitions).
+    #[serde(default)]
+    pub already_activated: bool,
+    /// `true` when `runs adopt` reached a receiver that already emitted
+    /// `ack_handoff` for this exact source handoff during `on_removal_drain`
+    /// (`handoffState[d] = "acked"`) before `activate_domain` completed, so
+    /// `runs adopt` skips `fence_domain`/`adopt_handoff` and calls
+    /// `activate_domain` directly (`admit_domain` from `"acked"`, #4505).
+    #[serde(default)]
+    pub already_acked: bool,
 }
 
 /// Payload for `partition.activate_domain`.
@@ -231,6 +263,12 @@ pub struct HandoffDomainResponse {
 pub struct ActivateDomainRequest {
     /// Partitioned crawl ID.
     pub crawl_id: RunId,
+    /// Departing Group member whose handoff was acknowledged.
+    #[serde(default)]
+    pub from_member: String,
+    /// Departing Partition index whose handoff was acknowledged.
+    #[serde(default)]
+    pub from_partition: u32,
     /// New owning Partition Run ID.
     pub target_run_id: RunId,
     /// New owning Group member name.
@@ -238,6 +276,22 @@ pub struct ActivateDomainRequest {
     /// Domain key whose handoff was acknowledged.
     pub domain_key: String,
     /// Partition-map epoch of the completed handoff.
+    pub map_epoch: u64,
+}
+
+/// A domain handoff already fenced during `on_removal_drain` for a specific
+/// `(domain_key, from_member, to_member, map_epoch)` transition so a later
+/// `runs adopt` emits `adopt_handoff` directly without duplicating
+/// `fence_domain` (ADRs 0054 and 0060).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FencedDomainMove {
+    /// Domain key whose handoff was fenced.
+    pub domain_key: String,
+    /// Departing Group member that fenced the domain.
+    pub from_member: String,
+    /// Target owning Group member under `map_epoch`.
+    pub to_member: String,
+    /// Partition-map epoch under which `fence_domain` was emitted.
     pub map_epoch: u64,
 }
 
@@ -256,6 +310,16 @@ pub struct RemoveMemberMapRequest {
     /// also compute fences from its authoritative map.
     #[serde(default)]
     pub moving_domains: Vec<String>,
+    /// `true` when sent by `on_removal_drain` (skips `runs adopt` remote-slot
+    /// warmup). Fencing confirmation is sent separately in `confirm_fenced`
+    /// only after `fence_live_domains` completes (#4505).
+    #[serde(default)]
+    pub from_removal_drain: bool,
+    /// Explicit domain moves confirmed fenced on the departing member AFTER
+    /// `fence_live_domains` succeeded, recorded on Lead so `runs adopt` skips
+    /// duplicate `fence_domain` only when fencing actually happened (#4505).
+    #[serde(default)]
+    pub confirm_fenced: Vec<FencedDomainMove>,
 }
 
 /// Response for `partition.remove_member_map`.
@@ -263,6 +327,11 @@ pub struct RemoveMemberMapRequest {
 pub struct RemoveMemberMapResponse {
     /// Current [`PartitionMap`] without the removed member.
     pub map: PartitionMap,
+    /// Domain handoffs already fenced by `on_removal_drain` for this departed
+    /// member so `runs adopt` skips re-emitting `fence_domain` for the same
+    /// `(domain_key, from_member, to_member, map_epoch)` transition.
+    #[serde(default)]
+    pub already_fenced_domains: Vec<FencedDomainMove>,
 }
 
 /// Payload for `partition.list_domains`.
@@ -289,6 +358,30 @@ pub struct ArchivePartitionRequest {
     pub crawl_id: RunId,
     /// Archived final outputs of the departing Partition.
     pub archived: crate::store::ArchivedPartition,
+}
+
+/// Payload for `partition.reroute_adopted_domain` (#4501).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RerouteAdoptedDomainRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Domain key whose primary rendezvous owner returned `acked: false`.
+    pub domain_key: String,
+    /// Partition indices already tried and known closed for this domain.
+    #[serde(default)]
+    pub excluded_partitions: Vec<u32>,
+}
+
+/// Response for `partition.reroute_adopted_domain` (#4501).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RerouteAdoptedDomainResponse {
+    /// Updated [`PartitionMap`] at `map_epoch + 1` with `domain_overrides`
+    /// pointing to a live Partition, or `None` when no live Partition remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<PartitionMap>,
+    /// Live target Partition chosen by the reroute, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PartitionSlot>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.
@@ -442,10 +535,9 @@ pub fn map_with_added_member(
     };
     let mut slots = old_map.slots.clone();
     slots.push(new_slot.clone());
-    Some((
-        PartitionMap::new(old_map.map_epoch.saturating_add(1), slots),
-        new_slot,
-    ))
+    let mut next = PartitionMap::new(old_map.map_epoch.saturating_add(1), slots);
+    next.domain_overrides = old_map.domain_overrides.clone();
+    Some((next, new_slot))
 }
 
 /// Builds a new [`PartitionMap`] at `old_map.map_epoch + 1` removing `member`,
@@ -465,10 +557,14 @@ pub fn map_without_member(old_map: &PartitionMap, member: &str) -> Option<Partit
     if remaining.is_empty() {
         return None;
     }
-    Some(PartitionMap::new(
-        old_map.map_epoch.saturating_add(1),
-        remaining,
-    ))
+    let mut next = PartitionMap::new(old_map.map_epoch.saturating_add(1), remaining);
+    next.domain_overrides = old_map
+        .domain_overrides
+        .iter()
+        .filter(|(_, part)| next.slot(**part).is_some())
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    Some(next)
 }
 
 /// Computes the exact minimal set of [`DomainMove`]s between `old_map` and
@@ -546,44 +642,60 @@ pub fn read_domain_state(
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
+fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .query_row([table], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
 /// Reads all distinct domain keys present in a Partition's run file
-/// (`work_items`, `partition_domain_state`), propagating SQLite open or query
-/// errors so callers can fail closed instead of treating a read failure as an
-/// empty domain set.
+/// (`work_items`, `partition_domain_state`, and transferred `visited` rows),
+/// recovering WAL-without-`-shm` via [`ended_source::with_offline_read`] and
+/// propagating SQLite open or query errors so callers fail closed (#4500).
 ///
 /// # Errors
 ///
 /// Returns any [`rusqlite::Error`] encountered while opening or querying
 /// `run_file`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the Partition handoff store opens a one-off read-only connection for this offline read (ADR 0138)"
-)]
-pub(crate) fn try_distinct_domains_in_run_file(run_file: &Path) -> rusqlite::Result<Vec<String>> {
-    let conn = Connection::open_with_flags(
+pub(crate) fn try_distinct_domains_in_run_file(
+    run_file: &Path,
+    per_major: Option<&Path>,
+) -> rusqlite::Result<Vec<String>> {
+    ended_source::with_offline_read(
         run_file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    let mut domains = BTreeSet::new();
-    let mut work_stmt = conn.prepare(
-        "SELECT DISTINCT domain_key FROM work_items WHERE domain_key IS NOT NULL AND domain_key <> ''",
-    )?;
-    for domain in work_stmt.query_map([], |row| row.get::<_, String>(0))? {
-        domains.insert(domain?);
-    }
-    let mut state_stmt = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")?;
-    for domain in state_stmt.query_map([], |row| row.get::<_, String>(0))? {
-        domains.insert(domain?);
-    }
-    Ok(domains.into_iter().collect())
+        per_major,
+        |conn| {
+            ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                let mut domains = BTreeSet::new();
+                let mut work_stmt = conn.prepare_cached(
+                    "SELECT DISTINCT domain_key FROM work_items
+                     WHERE domain_key IS NOT NULL AND domain_key <> ''",
+                )?;
+                for domain in work_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    domains.insert(domain?);
+                }
+                let mut state_stmt = conn.prepare_cached(
+                    "SELECT DISTINCT domain_key FROM partition_domain_state
+                     WHERE substr(area, 1, 12) <> '__goodfetch_'",
+                )?;
+                for domain in state_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    domains.insert(domain?);
+                }
+                domains.extend(distinct_handoff_visited_domains(conn)?);
+                Ok(domains.into_iter().collect())
+            })
+        },
+        ended_source::is_readonly_recovery,
+    )
 }
 
 /// Reads all distinct domain keys present in a Partition's run file
-/// (`work_items`, `partition_domain_state`), returning an empty list if the
-/// file cannot be opened or queried.
+/// (`work_items`, `partition_domain_state`, transferred `visited`), returning
+/// an empty list if the file cannot be opened or queried.
 pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
-    try_distinct_domains_in_run_file(run_file).unwrap_or_default()
+    try_distinct_domains_in_run_file(run_file, None).unwrap_or_default()
 }
 
 /// Exported offline Partition state read from a kept volume for `runs adopt`.
@@ -600,108 +712,140 @@ pub struct KeptPartitionExport {
     pub snapshots: Vec<DomainHandoffSnapshot>,
     /// Wall allowance refetch stops grouped by domain key.
     pub refetch_stops: BTreeMap<String, Vec<TransferredRefetchStop>>,
+    /// Whether this kept Partition's final outputs have already been archived
+    /// on the Lead Daemon (`__goodfetch_archived` sentinel, #4501).
+    pub already_archived: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AdoptReadError {
+    #[error("{0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Call(CallError),
 }
 
 /// Inspects a kept Run `folder` on a removed Group member's volume and, if it
 /// belongs to a Partition of a Partitioned crawl, extracts all remaining
-/// pending work items, seen fingerprints, attached per-domain state, and Wall
+/// pending work items, seen fingerprints (including completed visited-only and
+/// `handoff:<domain_key>` domains), attached per-domain state, and Wall
 /// allowance refetch stops (from the kept volume's `run-index.sqlite`) so
-/// `runs adopt` can hand them to their current owners (ADRs 0052, 0054 and
-/// 0055).
+/// `runs adopt` can hand them to their current owners (ADRs 0052, 0054, 0055,
+/// #4500).
 ///
 /// # Errors
 ///
-/// SQLite errors when reading a Partition's `run.sqlite`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the Partition handoff store opens a one-off read-only connection during offline runs adopt (ADR 0138)"
-)]
+/// SQLite or JSON errors when reading a Partition's `run.sqlite`.
 pub fn read_kept_partition_for_adopt(
     folder: &Path,
 ) -> Result<Option<KeptPartitionExport>, CallError> {
     let run_file = folder.join(RUN_FILE);
-    if !run_file.is_file() {
-        return Ok(None);
-    }
-    let conn = Connection::open_with_flags(
+    let on_disk = run_file.is_file();
+    match ended_source::with_offline_read(
         &run_file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| {
-        CallError::protocol(
+        None,
+        |conn| {
+            ended_source::in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
+                read_kept_partition_in_txn(conn, folder)
+            })
+        },
+        |err| matches!(err, AdoptReadError::Sqlite(sql_err) if ended_source::is_readonly_recovery(sql_err)),
+    ) {
+        Ok(export) => Ok(export),
+        Err(AdoptReadError::Sqlite(ref sql_err))
+            if !on_disk && sql_err.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+        {
+            Ok(None)
+        }
+        Err(AdoptReadError::Call(call)) => Err(call),
+        Err(AdoptReadError::Sqlite(sql_err)) => Err(CallError::protocol(
             ProtocolFailure::InternalError,
             format!(
-                "opening kept Partition run file `{}` failed: {error}",
+                "reading kept Partition run file `{}` failed: {sql_err}",
                 run_file.display()
             ),
-        )
-    })?;
-    let has_table: bool = conn
-        .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partitioned_crawl_membership'",
-        )
-        .and_then(|mut s| s.query_row([], |_| Ok(true)))
-        .unwrap_or(false);
-    if !has_table {
+        )),
+    }
+}
+
+fn read_kept_partition_in_txn(
+    conn: &Connection,
+    folder: &Path,
+) -> Result<Option<KeptPartitionExport>, AdoptReadError> {
+    if !has_sqlite_table(conn, "partitioned_crawl_membership")? {
         return Ok(None);
     }
-    let Some((crawl_id, partition_index, saved_map)) =
-        read_partition_membership(&conn).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("reading Partition membership failed: {error}"),
-            )
-        })?
-    else {
+    let Some((crawl_id, partition_index, saved_map)) = read_partition_membership(conn)? else {
         return Ok(None);
     };
     let slot = saved_map.slot(partition_index).cloned().ok_or_else(|| {
-        CallError::protocol(
+        AdoptReadError::Call(CallError::protocol(
             ProtocolFailure::InternalError,
             format!("Partition index {partition_index} not found in saved PartitionMap"),
-        )
+        ))
     })?;
 
-    // Collect all domains with remaining pending work items or attached state.
     let mut domains = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT domain_key FROM work_items
-         WHERE status IN ('pending', 'leased') AND domain_key IS NOT NULL AND domain_key <> ''",
-    ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    for domain in conn
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM work_items
+             WHERE domain_key IS NOT NULL AND domain_key <> ''",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
     {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+        domains.insert(domain?);
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    for domain in conn
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM partition_domain_state
+             WHERE substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
     {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+        domains.insert(domain?);
     }
+    domains.extend(distinct_handoff_visited_domains(conn)?);
 
     // Read Wall allowance refetch stops from sibling `run-index.sqlite` on the
-    // kept volume (`<per_major>/runs/<run_id>` -> `<per_major>/run-index.sqlite`).
+    // kept volume (`<per_major>/runs/<run_id>` -> `<per_major>/run-index.sqlite`),
+    // recovering WAL-without-`-shm` and propagating SQLite errors (#4502).
     let mut refetch_stops: BTreeMap<String, Vec<TransferredRefetchStop>> = BTreeMap::new();
-    if let Some(index_path) = folder
-        .parent()
-        .and_then(Path::parent)
-        .map(|per_major| per_major.join("run-index.sqlite"))
+    if let Some(index_path) = ended_source::sibling_run_index_path(folder)
         && index_path.is_file()
     {
-        for stop in RunIndex::read_refetch_stops_file(&index_path, &slot.run_id) {
+        for stop in ended_source::read_refetch_stops_offline(&index_path, &slot.run_id)? {
             domains.insert(stop.domain.clone());
             refetch_stops
                 .entry(stop.domain.clone())
                 .or_default()
-                .push(TransferredRefetchStop::from_index(stop));
+                .push(stop);
         }
     }
 
+    let already_archived = conn
+        .prepare_cached(
+            "SELECT 1 FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2 LIMIT 1",
+        )?
+        .query_row(
+            (PARTITION_SENTINEL_DOMAIN_KEY, ARCHIVED_DOMAIN_STATE_AREA),
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    for adopted in conn
+        .prepare_cached("SELECT domain_key FROM partition_domain_state WHERE area = ?1")?
+        .query_map([ADOPTED_DOMAIN_STATE_AREA], |row| row.get::<_, String>(0))?
+    {
+        let adopted = adopted?;
+        domains.remove(&adopted);
+        refetch_stops.remove(&adopted);
+    }
+
+    let has_payloads = has_sqlite_table(conn, "payloads")?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
-        snapshots.push(read_kept_domain_snapshot(&conn, domain_key));
+        snapshots.push(read_kept_domain_snapshot(conn, domain_key, has_payloads)?);
     }
 
     Ok(Some(KeptPartitionExport {
@@ -711,99 +855,96 @@ pub fn read_kept_partition_for_adopt(
         departed_member: slot.member,
         snapshots,
         refetch_stops,
+        already_archived,
     }))
 }
 
-fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHandoffSnapshot {
+fn read_kept_domain_snapshot(
+    conn: &Connection,
+    domain_key: String,
+    has_payloads: bool,
+) -> Result<DomainHandoffSnapshot, AdoptReadError> {
     let mut pending = Vec::new();
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
-                (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
-         FROM work_items AS w
-         WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
-         ORDER BY w.position",
-    ) && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<Vec<u8>>>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-            row.get::<_, Option<String>>(8)?,
-        ))
-    }) {
-        for (
-            id,
+    let rows = conn
+        .prepare_cached(
+            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+             FROM work_items AS w
+             WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
+             ORDER BY w.position",
+        )?
+        .query_map([domain_key.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, url, method_str, body_bytes, label, depth, priority, forefront, visited_identity) in
+        rows
+    {
+        let payload = if has_payloads {
+            goodfetch_frontier::payload::of_request(conn, &id)?
+        } else {
+            None
+        };
+        let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
+        let body = body_bytes.map(HttpBody::new);
+        let key = visited_identity
+            .as_deref()
+            .and_then(goodfetch_frontier::declared_key_of)
+            .map(str::to_owned);
+        pending.push(DomainHandoffItem {
             url,
-            method_str,
-            body_bytes,
             label,
-            depth,
+            payload,
+            method,
+            body,
+            key,
             priority,
-            forefront,
-            visited_identity,
-        ) in rows.flatten()
-        {
-            let payload = goodfetch_frontier::payload::of_request(conn, &id)
-                .ok()
-                .flatten();
-            let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
-            let body = body_bytes.map(HttpBody::new);
-            let key = visited_identity
-                .as_deref()
-                .and_then(goodfetch_frontier::declared_key_of)
-                .map(str::to_owned);
-            pending.push(DomainHandoffItem {
-                url,
-                label,
-                payload,
-                method,
-                body,
-                key,
-                priority,
-                forefront: forefront.is_some(),
-                depth: u32::try_from(depth).unwrap_or(0),
-                domain_key: domain_key.clone(),
-            });
-        }
+            forefront: forefront.is_some(),
+            depth: u32::try_from(depth).unwrap_or(0),
+            domain_key: domain_key.clone(),
+        });
     }
 
-    let mut seen = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT v.identity
-         FROM visited AS v
-         INNER JOIN work_items AS w ON w.id = v.crawl_request
-         WHERE w.domain_key = ?1 AND w.status NOT IN ('pending', 'leased')",
-    ) && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| row.get::<_, String>(0))
-    {
-        for id in rows.flatten() {
-            seen.insert(id);
-        }
-    }
+    let seen = collect_domain_seen_fingerprints(conn, &domain_key)?;
 
     let mut domain_state = BTreeMap::new();
-    if let Ok(mut stmt) = conn
-        .prepare_cached("SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1")
-        && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
+    let state_rows = conn
+        .prepare_cached(
+            "SELECT area, state_json FROM partition_domain_state
+             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
+        )?
+        .query_map([domain_key.as_str()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-    {
-        for (area, json_str) in rows.flatten() {
-            if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
-                domain_state.insert(area, val);
-            }
-        }
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (area, json_str) in state_rows {
+        let val = serde_json::from_str::<Value>(&json_str).map_err(|error| {
+            AdoptReadError::Call(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "invalid `partition_domain_state.state_json` for domain `{domain_key}` area `{area}`: {error}"
+                ),
+            ))
+        })?;
+        domain_state.insert(area, val);
     }
 
-    DomainHandoffSnapshot {
+    Ok(DomainHandoffSnapshot {
         domain_key,
         pending,
         seen_fingerprints: seen.into_iter().collect(),
         domain_state,
-    }
+    })
 }
 
 /// [`RunAdoptHook`] registered by `goodfetch-partitioned-crawl`: completes any
@@ -814,59 +955,51 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
 /// standalone Run (ADRs 0052, 0054 and 0055).
 pub struct PartitionAdoptHook;
 
-async fn adopt_one_domain_snapshot(
-    peer: &Arc<dyn AdoptPeerClient>,
-    crawl_id: &RunId,
+struct AdoptTarget<'a> {
+    peer: &'a Arc<dyn AdoptPeerClient>,
+    crawl_id: &'a RunId,
     partition_index: u32,
-    departed: &str,
-    map: &PartitionMap,
-    snapshot: DomainHandoffSnapshot,
-    stops: Vec<TransferredRefetchStop>,
-) -> Result<Option<AdoptedRun>, CallError> {
-    let domain_key = snapshot.domain_key.clone();
-    let owner = map.owner_of(&domain_key).clone();
-    // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
-    // `handoffState[d] \in {"fenced", "drained"}`).
-    trace_fence_domain(&domain_key, departed, &owner.member, map.map_epoch);
-    let req = HandoffDomainRequest {
-        crawl_id: crawl_id.clone(),
-        from_partition: partition_index,
-        from_member: departed.to_owned(),
-        to_partition: owner.partition,
-        to_run_id: owner.run_id.clone(),
-        to_member: owner.member.clone(),
-        map_epoch: map.map_epoch,
-        sender_run_epoch: 1,
-        snapshot,
-        refetch_stops: stops,
-        adopted: true,
-    };
-    let raw = peer
-        .call_member_extension(
-            owner.member.clone(),
-            owner.peer_address.clone(),
-            PEER_HANDOFF_DOMAIN.to_owned(),
-            serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes"),
-        )
-        .await?;
-    let ack: HandoffDomainResponse = serde_json::from_value(raw).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("decoding handoff ack during `runs adopt` failed: {error}"),
-        )
-    })?;
-    if !ack.acked {
-        return Ok(None);
+    departed: &'a str,
+    already_fenced: &'a BTreeSet<FencedDomainMove>,
+}
+
+async fn activate_adopted_domain(
+    target: &AdoptTarget<'_>,
+    owner: &PartitionSlot,
+    domain_key: String,
+    map_epoch: u64,
+    already_acked: bool,
+) -> Result<(), CallError> {
+    // Align with `PartitionHandoff.tla`:
+    // - If `on_removal_drain` already received `ack_handoff` (`already_acked`),
+    //   `handoffState[d]` is already `"acked"` — skip both `fence_domain` and
+    //   `adopt_handoff` and go straight to `activate_domain` (`admit_domain`).
+    // - Otherwise `AdoptHandoff` requires `handoffState[d] \in {"fenced", "drained", "sent"}`,
+    //   so skip `fence_domain` only when `on_removal_drain` confirmed it fenced
+    //   this exact `(domain, from, to, map_epoch)` move.
+    if !already_acked {
+        let fenced_move = FencedDomainMove {
+            domain_key: domain_key.clone(),
+            from_member: target.departed.to_owned(),
+            to_member: owner.member.clone(),
+            map_epoch,
+        };
+        if !target.already_fenced.contains(&fenced_move) {
+            trace_fence_domain(&domain_key, target.departed, &owner.member, map_epoch);
+        }
+        trace_adopt_handoff(&domain_key, target.departed, &owner.member, map_epoch);
     }
-    trace_adopt_handoff(&domain_key, departed, &owner.member, map.map_epoch);
     let activate = ActivateDomainRequest {
-        crawl_id: crawl_id.clone(),
+        crawl_id: target.crawl_id.clone(),
+        from_member: target.departed.to_owned(),
+        from_partition: target.partition_index,
         target_run_id: owner.run_id.clone(),
         member: owner.member.clone(),
         domain_key,
-        map_epoch: map.map_epoch,
+        map_epoch,
     };
-    let _ = peer
+    let _ = target
+        .peer
         .call_member_extension(
             owner.member.clone(),
             owner.peer_address.clone(),
@@ -874,11 +1007,174 @@ async fn adopt_one_domain_snapshot(
             serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
         )
         .await?;
-    Ok(Some(AdoptedRun {
-        run_id: owner.run_id,
-        owner: owner.member,
-        run_epoch: map.map_epoch,
-    }))
+    Ok(())
+}
+
+async fn adopt_one_domain_snapshot(
+    target: &AdoptTarget<'_>,
+    current_map: &mut PartitionMap,
+    snapshot: DomainHandoffSnapshot,
+    stops: Vec<TransferredRefetchStop>,
+) -> Result<Option<AdoptedRun>, CallError> {
+    let domain_key = snapshot.domain_key.clone();
+    let has_pending = !snapshot.pending.is_empty();
+    let mut excluded_partitions = Vec::new();
+    let max_attempts = current_map.slots.len().saturating_add(1).max(2);
+    for _ in 0..max_attempts {
+        let owner = current_map.owner_of(&domain_key).clone();
+        let req = HandoffDomainRequest {
+            crawl_id: target.crawl_id.clone(),
+            from_partition: target.partition_index,
+            from_member: target.departed.to_owned(),
+            to_partition: owner.partition,
+            to_run_id: owner.run_id.clone(),
+            to_member: owner.member.clone(),
+            map_epoch: current_map.map_epoch,
+            sender_run_epoch: 1,
+            snapshot: snapshot.clone(),
+            refetch_stops: stops.clone(),
+            adopted: true,
+        };
+        let raw = target
+            .peer
+            .call_member_extension(
+                owner.member.clone(),
+                owner.peer_address.clone(),
+                PEER_HANDOFF_DOMAIN.to_owned(),
+                serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes"),
+            )
+            .await?;
+        let ack: HandoffDomainResponse = serde_json::from_value(raw).map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("decoding handoff ack during `runs adopt` failed: {error}"),
+            )
+        })?;
+        if ack.acked {
+            if !ack.already_activated {
+                activate_adopted_domain(
+                    target,
+                    &owner,
+                    domain_key,
+                    current_map.map_epoch,
+                    ack.already_acked,
+                )
+                .await?;
+            }
+            return Ok(Some(AdoptedRun {
+                run_id: owner.run_id,
+                owner: owner.member,
+                run_epoch: current_map.map_epoch,
+            }));
+        }
+        if !has_pending {
+            return Ok(None);
+        }
+        if !excluded_partitions.contains(&owner.partition) {
+            excluded_partitions.push(owner.partition);
+        }
+        let reroute_raw = target
+            .peer
+            .call_lead_extension(
+                PEER_REROUTE_ADOPTED_DOMAIN.to_owned(),
+                serde_json::to_value(RerouteAdoptedDomainRequest {
+                    crawl_id: target.crawl_id.clone(),
+                    domain_key: domain_key.clone(),
+                    excluded_partitions: excluded_partitions.clone(),
+                })
+                .expect("invariant: RerouteAdoptedDomainRequest encodes"),
+            )
+            .await?;
+        let reroute: RerouteAdoptedDomainResponse =
+            serde_json::from_value(reroute_raw).map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("decoding `partition.reroute_adopted_domain` failed: {error}"),
+                )
+            })?;
+        let Some(next_map) = reroute.map else {
+            return Ok(None);
+        };
+        if reroute.target.is_none() {
+            return Ok(None);
+        }
+        *current_map = next_map;
+    }
+    Ok(None)
+}
+
+async fn archive_adopted_partition(
+    peer: &Arc<dyn AdoptPeerClient>,
+    folder: &Path,
+    crawl_id: &RunId,
+    partition_index: u32,
+    departed: &str,
+    run_id: &RunId,
+) -> Result<(), CallError> {
+    let archived =
+        ended_source::read_kept_partition_archive(folder, partition_index, departed, run_id)
+            .map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "reading kept Partition archive from `{}` failed: {error}",
+                        folder.display()
+                    ),
+                )
+            })?;
+    let _ = peer
+        .call_lead_extension(
+            PEER_ARCHIVE_PARTITION.to_owned(),
+            serde_json::to_value(ArchivePartitionRequest {
+                crawl_id: crawl_id.clone(),
+                archived,
+            })
+            .expect("invariant: ArchivePartitionRequest encodes"),
+        )
+        .await?;
+    ended_source::mark_kept_partition_archived(folder);
+    Ok(())
+}
+
+async fn adopt_empty_kept_partition(
+    peer: &Arc<dyn AdoptPeerClient>,
+    folder: &Path,
+    export: &KeptPartitionExport,
+    departed: &str,
+) -> Result<AdoptHookOutcome, CallError> {
+    if export.already_archived {
+        return Ok(AdoptHookOutcome::Handled {
+            adopted: Vec::new(),
+            skipped: vec![export.run_id.as_str().to_owned()],
+        });
+    }
+    let _ = peer
+        .call_lead_extension(
+            PEER_REMOVE_MEMBER_MAP.to_owned(),
+            serde_json::to_value(RemoveMemberMapRequest {
+                crawl_id: export.crawl_id.clone(),
+                member: departed.to_owned(),
+                hold_by_member: BTreeMap::new(),
+                moving_domains: Vec::new(),
+                from_removal_drain: false,
+                confirm_fenced: Vec::new(),
+            })
+            .expect("invariant: RemoveMemberMapRequest encodes"),
+        )
+        .await?;
+    archive_adopted_partition(
+        peer,
+        folder,
+        &export.crawl_id,
+        export.partition_index,
+        departed,
+        &export.run_id,
+    )
+    .await?;
+    Ok(AdoptHookOutcome::Handled {
+        adopted: Vec::new(),
+        skipped: Vec::new(),
+    })
 }
 
 impl RunAdoptHook for PartitionAdoptHook {
@@ -892,13 +1188,10 @@ impl RunAdoptHook for PartitionAdoptHook {
             let Some(mut export) = read_kept_partition_for_adopt(&folder)? else {
                 return Ok(AdoptHookOutcome::NotMine);
             };
-            if export.snapshots.is_empty() && export.refetch_stops.is_empty() {
-                return Ok(AdoptHookOutcome::Handled {
-                    adopted: Vec::new(),
-                    skipped: vec![export.run_id.as_str().to_owned()],
-                });
-            }
             let departed = from_member.unwrap_or_else(|| export.departed_member.clone());
+            if export.snapshots.is_empty() && export.refetch_stops.is_empty() {
+                return adopt_empty_kept_partition(&peer, &folder, &export, &departed).await;
+            }
             let moving_domains: Vec<String> = export
                 .snapshots
                 .iter()
@@ -912,6 +1205,8 @@ impl RunAdoptHook for PartitionAdoptHook {
                         member: departed.clone(),
                         hold_by_member: BTreeMap::new(),
                         moving_domains,
+                        from_removal_drain: false,
+                        confirm_fenced: Vec::new(),
                     })
                     .expect("invariant: RemoveMemberMapRequest encodes"),
                 )
@@ -925,22 +1220,24 @@ impl RunAdoptHook for PartitionAdoptHook {
                 })?;
 
             let total_snapshots = export.snapshots.len();
+            let mut current_map = map_resp.map;
+            let already_fenced: BTreeSet<FencedDomainMove> =
+                map_resp.already_fenced_domains.into_iter().collect();
+            let adopt_target = AdoptTarget {
+                peer: &peer,
+                crawl_id: &export.crawl_id,
+                partition_index: export.partition_index,
+                departed: &departed,
+                already_fenced: &already_fenced,
+            };
             let mut adopted = Vec::new();
             let mut handed_to_members = BTreeSet::new();
             let mut acked_domains = Vec::new();
             for snapshot in export.snapshots {
                 let domain_key = snapshot.domain_key.clone();
                 let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
-                match adopt_one_domain_snapshot(
-                    &peer,
-                    &export.crawl_id,
-                    export.partition_index,
-                    &departed,
-                    &map_resp.map,
-                    snapshot,
-                    stops,
-                )
-                .await
+                match adopt_one_domain_snapshot(&adopt_target, &mut current_map, snapshot, stops)
+                    .await
                 {
                     Ok(Some(run)) => {
                         acked_domains.push(domain_key);
@@ -950,15 +1247,30 @@ impl RunAdoptHook for PartitionAdoptHook {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        ended_source::mark_kept_partition_adopted(&folder, &acked_domains);
+                        ended_source::mark_kept_partition_adopted(
+                            &folder,
+                            &export.run_id,
+                            &acked_domains,
+                        );
                         return Err(error);
                     }
                 }
             }
-            ended_source::mark_kept_partition_adopted(&folder, &acked_domains);
+            ended_source::mark_kept_partition_adopted(&folder, &export.run_id, &acked_domains);
             let skipped = if acked_domains.len() < total_snapshots {
                 vec![export.run_id.as_str().to_owned()]
             } else {
+                if !export.already_archived {
+                    archive_adopted_partition(
+                        &peer,
+                        &folder,
+                        &export.crawl_id,
+                        export.partition_index,
+                        &departed,
+                        &export.run_id,
+                    )
+                    .await?;
+                }
                 Vec::new()
             };
             Ok(AdoptHookOutcome::Handled { adopted, skipped })

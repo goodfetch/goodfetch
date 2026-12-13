@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::catalog::Product;
 
 use crate::output;
+use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::rss::scenario::{as_shipped, hello_line};
 use crate::test_tools::{Tool, ToolManifest};
 
@@ -29,7 +30,14 @@ pub(crate) const RUNS: u32 = 100;
 /// Times each Product's Attached engine and writes hyperfine's export of
 /// each into `out`; the engine runs without `goodfetch_variables`, this
 /// process's Goodfetch variables.
-pub(crate) fn measure(tools: &Path, out: &Path, goodfetch_variables: &[OsString]) -> Result<()> {
+pub(crate) fn measure(
+    root: &Path,
+    tools: &Path,
+    out: &Path,
+    goodfetch_variables: &[OsString],
+    quiet_host: &QuietHostOptions,
+) -> Result<()> {
+    let _host_lock = acquire_quiet_host(root, "xtask-targets-startup", quiet_host)?;
     let tools = ToolManifest::read(tools)?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     for product in [Product::Collie, Product::Foxhound] {

@@ -59,6 +59,7 @@ fn discarded_while(
             owner: &owner,
             clock: &clock,
             entropy: &mut entropy,
+            lock_retry_total: crate::waits::Waits::catalog_defaults().run_lock_retry_total,
         };
         let (discarded, ()) = tokio::join!(
             discard(discarding, "r", folder, None, None),
@@ -220,6 +221,7 @@ fn an_unclean_discard_clears_the_runs_response_cache_entries_and_leaves_other_ru
             owner: &owner,
             clock: &clock,
             entropy: &mut entropy,
+            lock_retry_total: crate::waits::Waits::catalog_defaults().run_lock_retry_total,
         };
         let discarded = super::discard_unclean(
             discarding,
@@ -283,6 +285,7 @@ fn a_failed_response_cache_clear_during_unclean_discard_keeps_the_run_file_for_r
             owner: &owner,
             clock: &clock,
             entropy: &mut entropy,
+            lock_retry_total: crate::waits::Waits::catalog_defaults().run_lock_retry_total,
         };
         let err = super::discard_unclean(
             discarding,

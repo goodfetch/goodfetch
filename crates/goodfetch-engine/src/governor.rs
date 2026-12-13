@@ -54,7 +54,7 @@ mod shares;
 mod storage;
 mod system;
 
-pub use browsers::{BrowserUse, GovernedBrowser, PageHold};
+pub use browsers::{BrowserFootprint, BrowserUse, GovernedBrowser, PageHold};
 pub use ladder::{Weight, last_resort_run};
 pub use plugins::GovernedPlugin;
 pub use published::{PublishedCeilingsError, PublishedGovernorCeilings, PublishedWorkKindCeilings};
@@ -526,8 +526,9 @@ impl Sampler {
         let folders = self.folders.now();
         let system = self.system.clone();
         let cgroup = Arc::clone(cgroup);
+        let (browser_sample, browser_processes) = self.shares.begin_browser_sample();
         let (browser_ids, mut processes): (Vec<u64>, Vec<u32>) =
-            self.shares.browser_processes().into_iter().unzip();
+            browser_processes.into_iter().unzip();
         let browser_count = browser_ids.len();
         let (plugin_ids, plugin_processes): (Vec<u64>, Vec<u32>) =
             self.plugins.processes().into_iter().unzip();
@@ -551,7 +552,8 @@ impl Sampler {
             .into_iter()
             .zip(browser_reads.iter().copied())
             .collect();
-        self.shares.measured_browsers(&browser_footprints);
+        self.shares
+            .measured_browsers(browser_sample, &browser_footprints);
         let plugin_footprints: Vec<(u64, u64)> = plugin_ids
             .into_iter()
             .zip(plugin_reads.iter().copied())

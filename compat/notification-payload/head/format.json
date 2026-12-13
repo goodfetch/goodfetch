@@ -217,7 +217,8 @@
             "type": "string"
           }
         ],
-        "open": true
+        "open": true,
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
       },
       "NotificationPayload": {
         "description": "A `webhook` channel's delivery: the Standard Webhooks envelope around\none Notification.",

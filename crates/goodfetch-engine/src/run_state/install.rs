@@ -103,7 +103,7 @@ impl InstallDatabase {
             path: path.to_owned(),
             message: format!("SQLite refused the install database's VFS: code {code}"),
         })?;
-        let connection = open_database(path, options.vfs.as_deref())?;
+        let connection = open_database(path, options.vfs.as_deref(), options.switch_timeout)?;
         let install = Arc::new(Install {
             path: path.to_owned(),
             state: Mutex::new(State {
@@ -262,7 +262,11 @@ impl Drop for InstallDatabase {
 
 /// Opens the database itself, in WAL mode with commits that do not sync,
 /// and checks its format.
-fn open_database(path: &Path, vfs: Option<&str>) -> Result<Connection, RunStateError> {
+fn open_database(
+    path: &Path,
+    vfs: Option<&str>,
+    switch_timeout: std::time::Duration,
+) -> Result<Connection, RunStateError> {
     let failed = |error: rusqlite::Error| sqlite_error(path, &error);
     let connection = File::new(path, vfs)
         .open(&Opening {
@@ -272,7 +276,7 @@ fn open_database(path: &Path, vfs: Option<&str>) -> Result<Connection, RunStateE
                 Folder::Exists
             },
             access: Access::Create,
-            wait: Wait::Switch(super::SWITCH_TIMEOUT),
+            wait: Wait::Switch(switch_timeout),
             durability: Durability {
                 synchronous: Synchronous::Normal,
                 opening: Synchronous::Normal,

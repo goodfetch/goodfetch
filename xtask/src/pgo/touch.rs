@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
-use super::training::{Executables, Workload};
+use super::training::{self, Executables};
 use crate::output;
 
 /// The page the map is kept in: the kernel's on x86-64.
@@ -36,13 +36,11 @@ const INTERVAL: Duration = Duration::from_millis(20);
 /// The kernel's fault-around window, in bytes.
 const FAULT_AROUND: &str = "/sys/kernel/debug/fault_around_bytes";
 
-/// The held-out crawls the touch map is made of.
-const TOUCHING: [Workload; 2] = [Workload::Defaults, Workload::Crawl100];
-
 /// The pages of Foxhound's image, by their address in the linked image over
-/// [`PAGE`], that [`TOUCHING`]'s crawls touched, each with the sample it was
+/// [`PAGE`], that [`training::TOUCHING`]'s crawls touched, each with the sample it was
 /// first seen in.
 pub(crate) fn touched_pages(executables: &Executables<'_>) -> Result<BTreeMap<u64, u32>> {
+    training::verify_workload_disjointness()?;
     let folder = tempfile::Builder::new()
         .prefix("goodfetch-pgo-")
         .tempdir_in("/dev/shm")
@@ -53,7 +51,7 @@ pub(crate) fn touched_pages(executables: &Executables<'_>) -> Result<BTreeMap<u6
     let _fault_around = FaultAround::one_page()?;
     let mut touched = BTreeMap::new();
     let mut next = 0;
-    for workload in TOUCHING {
+    for workload in training::TOUCHING {
         let (stop, stopped) = mpsc::channel::<()>();
         let sampler = {
             let copy = copy.clone();

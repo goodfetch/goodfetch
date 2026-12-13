@@ -144,7 +144,7 @@ fn clean_up_at(env: &TestEnv, kept: BTreeSet<ArtifactId>, dry_run: bool) -> Clea
     CleanUp {
         kept,
         now: now(env),
-        max_unused_age: MaxUnusedAge::DEFAULT,
+        max_unused_age: MaxUnusedAge::default_age(),
         dry_run,
     }
 }
@@ -1539,4 +1539,38 @@ fn tree_and_byte_changes_fail_with_mismatch() {
     );
     assert_eq!(err.unwrap_err().code(), "browser_not_installed");
     assert_eq!(digests, 1);
+}
+
+#[test]
+fn daily_clean_up_cadence_scales_with_shortened_max_unused_age() {
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let runtime = goodfetch_test_support::runtime();
+    let short_age = MaxUnusedAge::new(Some(Duration::from_secs(30)));
+    let start = now(&env) - jiff::SignedDuration::from_secs(120);
+
+    let first = runtime
+        .block_on(cache.clean_up_daily(BTreeSet::new(), start, short_age))
+        .unwrap();
+    let old = browser("unpinned-short-age");
+    lay_out(&cache, &old, start - jiff::SignedDuration::from_secs(60));
+
+    let within_cadence = runtime
+        .block_on(cache.clean_up_daily(
+            BTreeSet::new(),
+            start + jiff::SignedDuration::from_millis(500),
+            short_age,
+        ))
+        .unwrap();
+    let after_cadence = runtime
+        .block_on(cache.clean_up_daily(
+            BTreeSet::new(),
+            start + jiff::SignedDuration::from_secs(2),
+            short_age,
+        ))
+        .unwrap();
+
+    assert!(first.is_some());
+    assert_eq!(within_cadence, None);
+    assert_eq!(after_cadence.map(|report| report.deleted), Some(vec![old]));
 }

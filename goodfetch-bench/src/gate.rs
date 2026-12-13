@@ -14,11 +14,13 @@
 //!   executable-page eviction or `--netem` without kernel netem) fails closed
 //!   with `unsupported_on_os`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::identity::HostIdentity;
 use crate::types::{
-    CoreAssignment, CoreIsolationMode, ExecutionClass, HostCapabilities, HostError,
+    CoreAssignment, CoreIsolationMode, CpuTopology, ExecutionClass, HostCapabilities, HostError,
     HostFailureStatus, HostProbe, NetworkShaperMode, PageCacheMode, WorkloadKind,
 };
 
@@ -134,6 +136,15 @@ impl<T> DerivedViewEnvelope<T> {
             .invalidated(HostFailureStatus::InvalidatedHost);
         self
     }
+
+    /// Returns a copy stamped with `invalidated_network` and `publishable = false`.
+    #[must_use]
+    pub fn with_invalidated_network(mut self) -> Self {
+        self.identity = self
+            .identity
+            .invalidated(HostFailureStatus::InvalidatedNetwork);
+        self
+    }
 }
 
 /// Validates that the active OS supports every strict capability demanded by
@@ -168,51 +179,173 @@ pub fn validate_capabilities(
     Ok(())
 }
 
-/// Computes a disjoint core assignment for the Proving ground and the measured
-/// tool according to the execution class and OS isolation capability.
+/// Computes a disjoint three-way core assignment for the Proving ground,
+/// measured tool (SUT), and harness load generator using a synthetic non-SMT
+/// single-NUMA topology of `logical_cpus` cores.
+///
+/// Prefer [`plan_three_way_cores`] whenever a live [`CpuTopology`] is available
+/// so SMT siblings and NUMA nodes are respected.
+#[must_use]
 pub fn plan_disjoint_cores(
     logical_cpus: usize,
     isolation: CoreIsolationMode,
     execution_class: ExecutionClass,
     reserved_quiet_cores: &[u32],
 ) -> Option<CoreAssignment> {
-    if logical_cpus < 2 {
+    let topology = CpuTopology::synthetic_linear(logical_cpus);
+    plan_three_way_cores(&topology, isolation, execution_class, reserved_quiet_cores)
+}
+
+/// Computes an SMT- and NUMA-aware three-way disjoint physical core assignment
+/// separating the Proving ground server, the measured tool (SUT), and the
+/// harness load generator with zero SMT sibling-thread overlap (#4690).
+///
+/// Every assigned CPU is the primary logical thread of a distinct physical core:
+/// - On multi-NUMA `strict-exclusive` hosts, the SUT (`tool_cores`) is kept on
+///   a single NUMA node while Proving ground and harness cores are placed on
+///   other NUMA node(s) whenever sufficient physical cores exist.
+/// - On single-NUMA `strict-exclusive` hosts with `>= 3` physical cores, all
+///   three roles receive non-empty disjoint physical core sets.
+/// - Under `dev-isolated`, any SMT sibling threads present in
+///   `reserved_quiet_cores` are collapsed to one physical core so sibling
+///   overlap is impossible even when callers pass adjacent logical CPUs.
+#[must_use]
+pub fn plan_three_way_cores(
+    topology: &CpuTopology,
+    isolation: CoreIsolationMode,
+    execution_class: ExecutionClass,
+    reserved_quiet_cores: &[u32],
+) -> Option<CoreAssignment> {
+    match execution_class {
+        ExecutionClass::StrictExclusive => plan_strict_three_way_cores(topology, isolation),
+        ExecutionClass::DevIsolated => {
+            plan_dev_isolated_three_way_cores(topology, isolation, reserved_quiet_cores)
+        }
+    }
+}
+
+fn plan_strict_three_way_cores(
+    topology: &CpuTopology,
+    isolation: CoreIsolationMode,
+) -> Option<CoreAssignment> {
+    let n = topology.physical_cores.len();
+    if n < 2 {
         return None;
     }
-    match execution_class {
-        ExecutionClass::StrictExclusive => {
-            let pg_count = (logical_cpus / 4).clamp(1, 4);
-            let proving_ground_cores: Vec<u32> = (0..pg_count)
-                .filter_map(|idx| u32::try_from(idx).ok())
-                .collect();
-            let tool_cores: Vec<u32> = (pg_count..logical_cpus)
-                .filter_map(|idx| u32::try_from(idx).ok())
-                .collect();
-            Some(CoreAssignment {
-                proving_ground_cores,
-                tool_cores,
-                mode: isolation,
-            })
-        }
-        ExecutionClass::DevIsolated => {
-            if reserved_quiet_cores.is_empty() {
-                return None;
+    if n == 2 {
+        return Some(CoreAssignment {
+            proving_ground_cores: vec![topology.physical_cores[0].primary_cpu],
+            tool_cores: vec![topology.physical_cores[1].primary_cpu],
+            harness_cores: Vec::new(),
+            mode: isolation,
+        });
+    }
+
+    let mut by_numa: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for core in &topology.physical_cores {
+        by_numa
+            .entry(core.numa_node)
+            .or_default()
+            .push(core.primary_cpu);
+    }
+
+    if by_numa.len() >= 2 {
+        // Place SUT (`tool_cores`) on the largest NUMA node (lowest node ID on tie)
+        // and isolate Proving ground + harness on the remaining NUMA node(s).
+        let mut best_node = 0u32;
+        let mut best_len = 0usize;
+        for (&node, cpus) in &by_numa {
+            if cpus.len() > best_len {
+                best_len = cpus.len();
+                best_node = node;
             }
-            let reserved = reserved_quiet_cores.to_vec();
-            if reserved.len() < 2 {
-                return Some(CoreAssignment {
-                    proving_ground_cores: Vec::new(),
-                    tool_cores: reserved,
-                    mode: isolation,
-                });
-            }
-            let (pg, tool) = reserved.split_at(1);
-            Some(CoreAssignment {
-                proving_ground_cores: pg.to_vec(),
-                tool_cores: tool.to_vec(),
-                mode: isolation,
-            })
         }
+        let tool_node_cpus = by_numa.remove(&best_node).unwrap_or_default();
+        let remote_cpus: Vec<u32> = by_numa.into_values().flatten().collect();
+
+        if remote_cpus.len() >= 2 && !tool_node_cpus.is_empty() {
+            let harness_count = (remote_cpus.len() / 3).clamp(1, 2);
+            let pg_count = (remote_cpus.len() - harness_count).clamp(1, 4);
+            return Some(CoreAssignment {
+                proving_ground_cores: remote_cpus[..pg_count].to_vec(),
+                tool_cores: tool_node_cpus,
+                harness_cores: remote_cpus[pg_count..pg_count + harness_count].to_vec(),
+                mode: isolation,
+            });
+        }
+        if remote_cpus.len() == 1 && tool_node_cpus.len() >= 2 {
+            return Some(CoreAssignment {
+                proving_ground_cores: remote_cpus,
+                harness_cores: vec![tool_node_cpus[0]],
+                tool_cores: tool_node_cpus[1..].to_vec(),
+                mode: isolation,
+            });
+        }
+    }
+
+    let primary_cpus: Vec<u32> = topology
+        .physical_cores
+        .iter()
+        .map(|c| c.primary_cpu)
+        .collect();
+    let pg_count = (n / 4).clamp(1, 4).min(n - 2);
+    let remaining_after_pg = n - pg_count;
+    let harness_count = (remaining_after_pg / 6)
+        .clamp(1, 2)
+        .min(remaining_after_pg - 1);
+    let proving_ground_cores = primary_cpus[..pg_count].to_vec();
+    let harness_cores = primary_cpus[pg_count..pg_count + harness_count].to_vec();
+    let tool_cores = primary_cpus[pg_count + harness_count..].to_vec();
+    Some(CoreAssignment {
+        proving_ground_cores,
+        tool_cores,
+        harness_cores,
+        mode: isolation,
+    })
+}
+
+fn plan_dev_isolated_three_way_cores(
+    topology: &CpuTopology,
+    isolation: CoreIsolationMode,
+    reserved_quiet_cores: &[u32],
+) -> Option<CoreAssignment> {
+    if reserved_quiet_cores.is_empty() {
+        return None;
+    }
+
+    let mut seen_physical = BTreeSet::new();
+    let mut seen_unmapped = BTreeSet::new();
+    let mut selected = Vec::new();
+    for &cpu in reserved_quiet_cores {
+        if let Some(phys_idx) = topology.physical_core_index_for_cpu(cpu) {
+            if seen_physical.insert(phys_idx) {
+                selected.push(cpu);
+            }
+        } else if seen_unmapped.insert(cpu) {
+            selected.push(cpu);
+        }
+    }
+
+    match selected.as_slice() {
+        [] => None,
+        [only] => Some(CoreAssignment {
+            proving_ground_cores: Vec::new(),
+            tool_cores: vec![*only],
+            harness_cores: Vec::new(),
+            mode: isolation,
+        }),
+        [pg, tool] => Some(CoreAssignment {
+            proving_ground_cores: vec![*pg],
+            tool_cores: vec![*tool],
+            harness_cores: Vec::new(),
+            mode: isolation,
+        }),
+        [pg, harness, tool @ ..] => Some(CoreAssignment {
+            proving_ground_cores: vec![*pg],
+            tool_cores: tool.to_vec(),
+            harness_cores: vec![*harness],
+            mode: isolation,
+        }),
     }
 }
 
@@ -363,17 +496,61 @@ pub fn evaluate_block_start(
     capabilities: &HostCapabilities,
     request: &GateRequest,
     thresholds: &QuietThresholds,
+    next_probe: impl FnMut() -> Result<HostProbe, HostError>,
+    sleep_secs: impl FnMut(u64),
+    elapsed_secs: impl Fn() -> u64,
+) -> Result<GateDecision, HostError> {
+    evaluate_block_start_with_topology(
+        capabilities,
+        request,
+        None,
+        thresholds,
+        next_probe,
+        sleep_secs,
+        elapsed_secs,
+    )
+}
+
+/// Evaluates capabilities, SMT/NUMA three-way core assignment, and quiet-host
+/// calm once per block (#4690).
+///
+/// When `topology` is `Some`, uses [`plan_three_way_cores`] to prevent SMT
+/// sibling overlap and respect NUMA node boundaries; otherwise falls back to
+/// [`plan_disjoint_cores`].
+///
+/// # Errors
+///
+/// Returns [`HostError::UnsupportedOnOs`] on unsupported strict capabilities,
+/// [`HostError::QuietWindowExpired`] when the quiet window expires without
+/// settling, or any error surfaced by `next_probe`.
+pub fn evaluate_block_start_with_topology(
+    capabilities: &HostCapabilities,
+    request: &GateRequest,
+    topology: Option<&CpuTopology>,
+    thresholds: &QuietThresholds,
     mut next_probe: impl FnMut() -> Result<HostProbe, HostError>,
     mut sleep_secs: impl FnMut(u64),
     elapsed_secs: impl Fn() -> u64,
 ) -> Result<GateDecision, HostError> {
     validate_capabilities(capabilities, request.page_cache, request.network_shaper)?;
 
-    let core_assignment = plan_disjoint_cores(
-        request.logical_cpus,
-        capabilities.core_isolation,
-        request.execution_class,
-        &request.reserved_quiet_cores,
+    let core_assignment = topology.map_or_else(
+        || {
+            plan_disjoint_cores(
+                request.logical_cpus,
+                capabilities.core_isolation,
+                request.execution_class,
+                &request.reserved_quiet_cores,
+            )
+        },
+        |topo| {
+            plan_three_way_cores(
+                topo,
+                capabilities.core_isolation,
+                request.execution_class,
+                &request.reserved_quiet_cores,
+            )
+        },
     );
 
     if request.execution_class == ExecutionClass::DevIsolated
@@ -423,6 +600,16 @@ pub fn evaluate_block_start(
 /// Evaluates a mid-block or post-block [`HostProbe`] snapshot and propagates
 /// `invalidated_host` onto `identity` if the quiet contract broke mid-block.
 ///
+/// Clears `cpu_psi_some_avg10` on a local clone of `probe` before delegating to
+/// [`evaluate_probe`]: Linux `/proc/pressure/cpu` `some avg10` is a 10-second
+/// host-wide EMA that stays elevated after the benchmark's own `tool_cores`
+/// trial finishes, whereas `cpu_idle_percent >= 90%`, `memory_psi_some_avg10`,
+/// `memory_available_percent`, `io_psi_some_avg10`, `disk_busy_percent`,
+/// `thermal_state`, `active_conflicting_processes`, and
+/// `reserved_cores_idle_percent` remain strictly enforced mid-block. Block-start
+/// evaluation (`evaluate_block_start*`) continues to enforce
+/// `cpu_psi_some_avg10 <= 2.00%` unchanged.
+///
 /// # Errors
 ///
 /// Returns `(HostIdentity, HostError::InvalidatedHost)` with the identity card
@@ -434,7 +621,9 @@ pub fn evaluate_mid_block_breach(
     thresholds: &QuietThresholds,
     identity: &HostIdentity,
 ) -> Result<(), Box<(HostIdentity, HostError)>> {
-    let breaches = evaluate_probe(probe, request, thresholds);
+    let mut mid_block_probe = probe.clone();
+    mid_block_probe.cpu_psi_some_avg10 = None;
+    let breaches = evaluate_probe(&mid_block_probe, request, thresholds);
     if breaches.is_empty() {
         return Ok(());
     }
@@ -452,13 +641,14 @@ mod tests {
 
     use crate::gate::{
         DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
-        evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
+        evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, plan_three_way_cores,
+        validate_capabilities,
     };
     use crate::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
     use crate::types::{
-        CoreIsolationMode, ExecutionClass, HostCapabilities, HostError, HostFailureStatus,
-        HostProbe, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
-        OptionalCapabilityState, PageCacheMode, PgoDisclosure, ThermalState,
+        CoreIsolationMode, CpuTopology, ExecutionClass, HostCapabilities, HostError,
+        HostFailureStatus, HostProbe, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
+        OptionalCapabilityState, PageCacheMode, PgoDisclosure, PhysicalCore, ThermalState,
         TransparentHugePagesState, WorkloadKind,
     };
 
@@ -716,7 +906,8 @@ mod tests {
                 assert!(!publishable);
                 let cores = core_assignment.expect("reserved cores planned");
                 assert_eq!(cores.proving_ground_cores, vec![28]);
-                assert_eq!(cores.tool_cores, vec![29, 30, 31]);
+                assert_eq!(cores.harness_cores, vec![29]);
+                assert_eq!(cores.tool_cores, vec![30, 31]);
             }
             GateDecision::Invalidated { .. } => panic!("expected Proceed"),
         }
@@ -807,38 +998,7 @@ mod tests {
 
     #[test]
     fn mid_block_breach_propagates_invalidated_host_to_every_derived_view() {
-        let identity = HostIdentity::from_parts(
-            HostSystemMetadata {
-                hardware: "Test Host".to_owned(),
-                os: "Linux".to_owned(),
-                kernel: "6.8.0".to_owned(),
-                arch: "x86_64".to_owned(),
-                cpu_model: "EPYC".to_owned(),
-                logical_cpus: 16,
-                physical_memory_bytes: None,
-                smt_enabled: Some(true),
-                turbo_enabled: Some(false),
-            },
-            linux_caps(),
-            TransparentHugePagesState::Madvise,
-            HostIdentityBuildParams {
-                allocator: "mimalloc".to_owned(),
-                build_profile: "release".to_owned(),
-                pgo: PgoDisclosure::Disabled,
-                symbol_ordering: OptimizationFlag::Disabled,
-                pinned_versions: BTreeMap::new(),
-                execution_class: ExecutionClass::StrictExclusive,
-                core_assignment: plan_disjoint_cores(
-                    16,
-                    CoreIsolationMode::LinuxCgroupCpuset,
-                    ExecutionClass::StrictExclusive,
-                    &[],
-                ),
-                page_cache_mode: PageCacheMode::Cold,
-                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
-                reproduction_command: "goodfetch-bench run".to_owned(),
-            },
-        );
+        let identity = test_strict_identity();
 
         let mut mid_breach = quiet_probe();
         mid_breach.thermal_state = ThermalState::Critical;
@@ -864,12 +1024,257 @@ mod tests {
                 Some(HostFailureStatus::InvalidatedHost)
             );
         }
-        let wrapped =
-            DerivedViewEnvelope::new("per_verified", identity, 42u64).with_invalidated_host();
+        let wrapped = DerivedViewEnvelope::new("per_verified", identity.clone(), 42u64)
+            .with_invalidated_host();
         assert_eq!(
             wrapped.identity.host_status,
             Some(HostFailureStatus::InvalidatedHost)
         );
         assert!(!wrapped.identity.is_publishable());
+
+        let net_wrapped =
+            DerivedViewEnvelope::new("per_verified", identity, 42u64).with_invalidated_network();
+        assert_eq!(
+            net_wrapped.identity.host_status,
+            Some(HostFailureStatus::InvalidatedNetwork)
+        );
+        assert!(!net_wrapped.identity.is_publishable());
+    }
+
+    #[test]
+    fn three_way_core_planner_eliminates_smt_sibling_overlap_on_strided_and_contiguous_hosts() {
+        // 16 physical cores, 32 logical CPUs with strided SMT siblings (0,16), (1,17), ..., (15,31).
+        let strided = CpuTopology::from_physical_cores(
+            (0..16u32)
+                .map(|c| PhysicalCore {
+                    numa_node: 0,
+                    package_id: 0,
+                    core_id: c,
+                    primary_cpu: c,
+                    thread_siblings: vec![c, c + 16],
+                })
+                .collect(),
+        );
+        let assigned = plan_three_way_cores(
+            &strided,
+            CoreIsolationMode::LinuxCgroupCpuset,
+            ExecutionClass::StrictExclusive,
+            &[],
+        )
+        .expect("three-way strided SMT assignment");
+
+        assert_eq!(assigned.proving_ground_cores, vec![0, 1, 2, 3]);
+        assert_eq!(assigned.harness_cores, vec![4, 5]);
+        assert_eq!(
+            assigned.tool_cores,
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+        assert_eq!(
+            assigned
+                .proving_ground_workers()
+                .map(std::num::NonZeroUsize::get),
+            Some(4)
+        );
+        assert!(assigned.is_three_way_disjoint());
+        strided
+            .verify_three_way_disjoint(&assigned)
+            .expect("zero SMT sibling overlap on strided host");
+
+        // Contiguous SMT siblings (0,1), (2,3), ..., (30,31) (like AMD EPYC CCX53).
+        let contiguous = CpuTopology::from_physical_cores(
+            (0..16u32)
+                .map(|c| PhysicalCore {
+                    numa_node: 0,
+                    package_id: 0,
+                    core_id: c,
+                    primary_cpu: c * 2,
+                    thread_siblings: vec![c * 2, c * 2 + 1],
+                })
+                .collect(),
+        );
+        let assigned_contig = plan_three_way_cores(
+            &contiguous,
+            CoreIsolationMode::LinuxCgroupCpuset,
+            ExecutionClass::StrictExclusive,
+            &[],
+        )
+        .expect("three-way contiguous SMT assignment");
+
+        assert_eq!(assigned_contig.proving_ground_cores, vec![0, 2, 4, 6]);
+        assert_eq!(assigned_contig.harness_cores, vec![8, 10]);
+        assert_eq!(
+            assigned_contig.tool_cores,
+            vec![12, 14, 16, 18, 20, 22, 24, 26, 28, 30]
+        );
+        contiguous
+            .verify_three_way_disjoint(&assigned_contig)
+            .expect("zero SMT sibling overlap on contiguous SMT host");
+
+        // DevIsolated deduplicates SMT siblings in reserved_quiet_cores so sibling pair (0,1)
+        // never splits across Proving ground and tool.
+        let dev_collapsed = plan_three_way_cores(
+            &contiguous,
+            CoreIsolationMode::LinuxCgroupCpuset,
+            ExecutionClass::DevIsolated,
+            &[0, 1, 2, 3, 4, 5],
+        )
+        .expect("dev-isolated with sibling pairs");
+        assert_eq!(dev_collapsed.proving_ground_cores, vec![0]);
+        assert_eq!(dev_collapsed.harness_cores, vec![2]);
+        assert_eq!(dev_collapsed.tool_cores, vec![4]);
+        contiguous
+            .verify_three_way_disjoint(&dev_collapsed)
+            .expect("dev-isolated must have zero SMT sibling overlap");
+    }
+
+    #[test]
+    fn three_way_core_planner_separates_sut_onto_dedicated_numa_node() {
+        // 2 NUMA nodes x 4 physical cores (8 logical CPUs per node, 2-way SMT).
+        let mut cores = Vec::new();
+        for node in 0..2u32 {
+            for local in 0..4u32 {
+                let primary = node * 8 + local * 2;
+                cores.push(PhysicalCore {
+                    numa_node: node,
+                    package_id: node,
+                    core_id: local,
+                    primary_cpu: primary,
+                    thread_siblings: vec![primary, primary + 1],
+                });
+            }
+        }
+        let topo = CpuTopology::from_physical_cores(cores);
+        let assigned = plan_three_way_cores(
+            &topo,
+            CoreIsolationMode::LinuxCgroupCpuset,
+            ExecutionClass::StrictExclusive,
+            &[],
+        )
+        .expect("NUMA three-way assignment");
+
+        // Node 0 -> SUT (`tool_cores`), Node 1 -> Proving ground + harness.
+        assert_eq!(assigned.tool_cores, vec![0, 2, 4, 6]);
+        assert_eq!(assigned.proving_ground_cores, vec![8, 10, 12]);
+        assert_eq!(assigned.harness_cores, vec![14]);
+        topo.verify_three_way_disjoint(&assigned)
+            .expect("NUMA assignment has zero overlap");
+    }
+
+    fn test_strict_identity() -> HostIdentity {
+        HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Test Host".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.12.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "EPYC".to_owned(),
+                cpu_stepping: None,
+                cpu_microcode: None,
+                logical_cpus: 16,
+                physical_memory_bytes: None,
+                smt_enabled: Some(true),
+                numa_nodes: None,
+                cpu_governor: None,
+                turbo_enabled: Some(false),
+                hostname: None,
+                captured_at: None,
+                transient_notes: BTreeMap::new(),
+            },
+            linux_caps(),
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: BTreeMap::new(),
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: plan_disjoint_cores(
+                    16,
+                    CoreIsolationMode::LinuxCgroupCpuset,
+                    ExecutionClass::StrictExclusive,
+                    &[],
+                ),
+                page_cache_mode: PageCacheMode::Cold,
+                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                reproduction_command: "goodfetch-bench compare".to_owned(),
+            },
+        )
+    }
+
+    #[test]
+    fn mid_block_ignores_self_induced_cpu_psi_ema_while_enforcing_all_other_checks_and_block_start()
+    {
+        let thresholds = QuietThresholds::default();
+        let request = strict_request();
+        let identity = test_strict_identity();
+
+        // (a) Mid-block passes when ONLY cpu_psi_some_avg10 exceeds 2.0%.
+        let mut cpu_psi_only = quiet_probe();
+        cpu_psi_only.cpu_psi_some_avg10 = Some(2.5);
+        evaluate_mid_block_breach(&cpu_psi_only, &request, &thresholds, &identity)
+            .expect("mid-block check must ignore self-induced cpu_psi_some_avg10 EMA");
+
+        // (b) Mid-block still fails closed on every other quiet-host signal.
+        let mut low_idle = quiet_probe();
+        low_idle.cpu_idle_percent = Some(82.0);
+        assert!(
+            evaluate_mid_block_breach(&low_idle, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on cpu_idle_percent"
+        );
+
+        let mut high_disk = quiet_probe();
+        high_disk.disk_busy_percent = Some(25.0);
+        assert!(
+            evaluate_mid_block_breach(&high_disk, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on disk_busy_percent"
+        );
+
+        let mut high_mem_psi = quiet_probe();
+        high_mem_psi.memory_psi_some_avg10 = Some(2.5);
+        assert!(
+            evaluate_mid_block_breach(&high_mem_psi, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on memory_psi_some_avg10"
+        );
+
+        let mut high_io_psi = quiet_probe();
+        high_io_psi.io_psi_some_avg10 = Some(3.0);
+        assert!(
+            evaluate_mid_block_breach(&high_io_psi, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on io_psi_some_avg10"
+        );
+
+        let mut throttled = quiet_probe();
+        throttled.thermal_state = ThermalState::Serious;
+        assert!(
+            evaluate_mid_block_breach(&throttled, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on thermal_state"
+        );
+
+        let mut conflicting = quiet_probe();
+        conflicting.active_conflicting_processes = vec!["cargo".to_owned()];
+        assert!(
+            evaluate_mid_block_breach(&conflicting, &request, &thresholds, &identity).is_err(),
+            "mid-block must still fail closed on active_conflicting_processes"
+        );
+
+        // (c) evaluate_block_start STILL strictly rejects cpu_psi_some_avg10 > 2.0%.
+        let block_start_thresholds = QuietThresholds {
+            max_wait_seconds: 0,
+            ..QuietThresholds::default()
+        };
+        let err = evaluate_block_start(
+            &linux_caps(),
+            &request,
+            &block_start_thresholds,
+            || Ok(cpu_psi_only.clone()),
+            |_| {},
+            || 0,
+        )
+        .expect_err("evaluate_block_start must still enforce cpu_psi_some_avg10 <= 2.0%");
+        assert!(
+            err.to_string().contains("CPU PSI some avg10"),
+            "block-start refusal must name CPU PSI breach: {err}"
+        );
     }
 }

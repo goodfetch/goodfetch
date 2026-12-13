@@ -67,7 +67,7 @@ use crate::saved_identities::SavedIdentityStore;
 use crate::secrets::DriverSlot;
 use crate::settings::{Resolved, Settings};
 use crate::signed_set::TrustRoot;
-use crate::sync::{AtomicBool, Mutex};
+use crate::sync::{AtomicBool, AtomicU64, Mutex};
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 use crate::websub::WebSubRegistry;
@@ -680,7 +680,7 @@ impl Stores {
         version: &ProductVersion,
         vfs: Option<String>,
         (owner, connections): (Arc<TaskOwner>, Arc<TaskOwner>),
-        (work, governor): (CountedWork, &Governor),
+        (work, governor, settings): (CountedWork, &Governor, &Settings),
         user_stores: &[&'static UserStoreKind],
     ) -> Self {
         let contributed = user_stores
@@ -692,6 +692,7 @@ impl Stores {
                     vfs.clone(),
                     Arc::clone(&connections),
                 )
+                .with_settings(settings.clone())
             })
             .collect();
         let cache_folder = home.response_cache(version);
@@ -701,9 +702,11 @@ impl Stores {
             Arc::clone(&connections),
             work,
         )
+        .with_settings(settings.clone())
         .watching(governor.sample(cache_folder), governor.storage());
         Self {
-            known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
+            known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections))
+                .with_settings(settings.clone()),
             saved_identities: SavedIdentityStore::of(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
@@ -711,12 +714,14 @@ impl Stores {
                 vfs.clone(),
                 Arc::clone(&connections),
             )
+            .with_settings(settings.clone())
             .with_response_cache(response_cache.clone(), CALLER),
             response_cache,
             recordings: Recordings::owned(owner.state_owner()),
             blocking_off: crate::blocking_off::BlockingOffSync::default(),
-            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
-            ledger: Ledger::at(home.usage_ledger(), vfs),
+            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections)
+                .with_settings(settings.clone()),
+            ledger: Ledger::at(home.usage_ledger(), vfs).with_settings(settings.clone()),
             owner,
             contributed,
         }
@@ -803,6 +808,7 @@ struct Held {
     http_listener_active: AtomicBool,
     code_source_webhook: Mutex<Option<CodeSourceWebhookHandler>>,
     http_listener_origin: OnceLock<String>,
+    run_state_writability_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineContext {
@@ -901,6 +907,7 @@ impl EngineContext {
                 http_listener_active: AtomicBool::new(false),
                 code_source_webhook: Mutex::new(None),
                 http_listener_origin: OnceLock::new(),
+                run_state_writability_epoch: AtomicU64::new(0),
             }),
         }
     }
@@ -949,6 +956,23 @@ impl EngineContext {
         self.clock
     }
 
+    /// Monotonic invalidation epoch for the cached run-state directory
+    /// writability probe (`/readyz` and `daemon.health`).
+    pub(crate) fn run_state_writability_epoch(&self) -> u64 {
+        self.held
+            .run_state_writability_epoch
+            .load(Ordering::Acquire)
+    }
+
+    /// Invalidates the cached run-state directory writability probe so the next
+    /// readiness check re-probes the directory immediately after a write or I/O
+    /// error without waiting for the cache TTL.
+    pub(crate) fn invalidate_run_state_writability(&self) {
+        self.held
+            .run_state_writability_epoch
+            .fetch_add(1, Ordering::Release);
+    }
+
     /// The wall time now, as the Audit log and the Usage ledger record it.
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.timestamp()
@@ -957,6 +981,23 @@ impl EngineContext {
     /// The engine's settings, which each Run resolves its own under.
     pub fn settings(&self) -> &Settings {
         &self.held.settings
+    }
+
+    /// Derived wait durations from the engine's settings snapshot, loading the
+    /// snapshot on first call (ADR 0059, ADR 0140).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Settings::snapshot`].
+    pub async fn waits(&self) -> crate::waits::Waits {
+        self.held.settings.waits().await
+    }
+
+    /// Derived wait durations from the currently kept settings snapshot without
+    /// reading any file (ADR 0059, ADR 0140).
+    #[must_use]
+    pub fn waits_now(&self) -> crate::waits::Waits {
+        self.held.settings.waits_now()
     }
 
     /// The engine's Secret-provider driver slot, for resolving machine-level

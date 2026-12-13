@@ -847,7 +847,7 @@ export class DomainNotAllowedError extends RefusedError<"domain_not_allowed"> {
 }
 
 /**
- * The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
+ * The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
  */
 export class EdgeHandlersUnsupportedError extends ProgramError<"edge_handlers_unsupported"> {
   /**
@@ -858,7 +858,7 @@ export class EdgeHandlersUnsupportedError extends ProgramError<"edge_handlers_un
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EdgeHandlersUnsupportedError", code: "edge_handlers_unsupported", group: "program", retryable: false });
-    this.typedDetails = detailsOf<EdgeHandlersUnsupportedDetails>(fields.details, ["runtime"]);
+    this.typedDetails = wireDetails<EdgeHandlersUnsupportedDetails>(fields.details, ["handlerKind", "runtime"], "EdgeHandlersUnsupportedDetails");
   }
 }
 

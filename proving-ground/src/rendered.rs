@@ -7,7 +7,12 @@
 //! results from the same seed data, never from a tool's output. An app
 //! shell, `/shell`, whose content its inline script writes as the page
 //! parses, is shown complete by the time it loads, its own HTML holding an
-//! empty `#app` (a JavaScript page fetched over HTTP, ADR 0093).
+//! empty `#app` (a JavaScript page fetched over HTTP, ADR 0093). `/spa`
+//! serves a deterministic single-page-application bundle parse and DOM
+//! hydration catalog (120 items, external ES2020 bundle + stylesheet + JSON
+//! hydration APIs, Spec #4661 / Ticket #4695), strictly non-antibot.
+
+mod spa;
 
 use hyper::{Method, StatusCode};
 use serde_json::json;
@@ -196,6 +201,9 @@ pub(crate) fn respond(seed: u64, request: &Request<'_>) -> Reply {
     if path == "/clock-random" {
         return Reply::html(CLOCK_RANDOM_PAGE.to_owned());
     }
+    if let Some(reply) = spa::respond(seed, path) {
+        return reply;
+    }
     if let Some(page) = path.strip_prefix("/api/feed/") {
         return match canonical_number(page).filter(|page| (1..=FEED_PAGES).contains(page)) {
             Some(page) => feed_data(seed, page),
@@ -331,4 +339,178 @@ fn record(seed: u64, number: u64) -> Record {
         ("price", price),
         ("description", description),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use hyper::body::Bytes;
+    use hyper::{HeaderMap, Method, StatusCode};
+    use serde_json::Value;
+
+    use super::*;
+
+    fn request(method: &Method, path: &str) -> Reply {
+        static EMPTY: Bytes = Bytes::new();
+        let headers = HeaderMap::new();
+        let req = Request {
+            method,
+            path,
+            query: "",
+            cookies: "",
+            authorization: "",
+            headers: &headers,
+            body: &EMPTY,
+            peer: IpAddr::from([127, 0, 0, 1]),
+            tls: None,
+        };
+        respond(166, &req)
+    }
+
+    fn get_with_seed(seed: u64, path: &str) -> Reply {
+        static EMPTY: Bytes = Bytes::new();
+        let headers = HeaderMap::new();
+        let req = Request {
+            method: &Method::GET,
+            path,
+            query: "",
+            cookies: "",
+            authorization: "",
+            headers: &headers,
+            body: &EMPTY,
+            peer: IpAddr::from([127, 0, 0, 1]),
+            tls: None,
+        };
+        respond(seed, &req)
+    }
+
+    #[test]
+    fn spa_shell_loads_external_bundle_without_leaking_item_data() {
+        let bootstrap: Value =
+            serde_json::from_slice(&get_with_seed(166, "/api/spa/bootstrap").body)
+                .expect("bootstrap returns JSON");
+        let first_item = &bootstrap["items"][0];
+
+        let shell = get_with_seed(166, "/spa");
+        let html = std::str::from_utf8(&shell.body).expect("shell HTML is UTF-8");
+
+        assert_eq!(shell.status, StatusCode::OK);
+        assert_eq!(shell.content_type, "text/html; charset=utf-8");
+        assert!(html.contains(r#"id="spa-root""#), "{html}");
+        assert!(html.contains(r#"data-hydrated="false""#), "{html}");
+        assert!(html.contains(r#"src="/spa/bundle.js""#), "{html}");
+        assert!(html.contains(r#"href="/spa/app.css""#), "{html}");
+        assert!(!html.contains("/spa/items/"), "{html}");
+        assert!(
+            !html.contains(first_item["name"].as_str().unwrap()),
+            "raw HTML must not contain hydrated item names"
+        );
+        assert!(
+            !html.contains(first_item["sku"].as_str().unwrap()),
+            "raw HTML must not contain hydrated item SKUs"
+        );
+    }
+
+    #[test]
+    fn spa_bundle_and_stylesheet_are_realistic_deterministic_and_non_antibot() {
+        let first = get_with_seed(166, "/spa/bundle.js");
+        let second = get_with_seed(999, "/spa/bundle.js");
+        let css = get_with_seed(166, "/spa/app.css");
+
+        assert_eq!(first.status, StatusCode::OK);
+        assert_eq!(first.content_type, "application/javascript; charset=utf-8");
+        assert_eq!(first.body, second.body);
+        assert!(
+            first.body.len() >= 64 * 1024,
+            "SPA bundle should be at least 64 KiB of parseable JS, got {} bytes",
+            first.body.len()
+        );
+
+        let js = std::str::from_utf8(&first.body).expect("bundle is UTF-8");
+        for forbidden in [
+            "Math.random",
+            "Date.now",
+            "new Date",
+            "navigator.webdriver",
+            "cf-turnstile",
+            "_abck",
+        ] {
+            assert!(
+                !js.contains(forbidden),
+                "SPA bundle must stay deterministic and non-antibot (found `{forbidden}`)"
+            );
+        }
+
+        assert_eq!(css.status, StatusCode::OK);
+        assert_eq!(css.content_type, "text/css; charset=utf-8");
+        assert_ne!(css.body.as_ref(), b"");
+    }
+
+    #[test]
+    fn spa_bootstrap_serves_deterministic_high_volume_catalog() {
+        let first = get_with_seed(166, "/api/spa/bootstrap");
+        let repeat = get_with_seed(166, "/api/spa/bootstrap");
+        let other = get_with_seed(167, "/api/spa/bootstrap");
+
+        assert_eq!(first.status, StatusCode::OK);
+        assert_eq!(first.content_type, "application/json");
+        assert_eq!(first.body, repeat.body);
+        assert_ne!(first.body, other.body);
+
+        let payload: Value = serde_json::from_slice(&first.body).expect("valid JSON");
+        let items = payload["items"].as_array().expect("items array");
+        assert_eq!(payload["total"], 120);
+        assert_eq!(items.len(), 120);
+        assert_eq!(items[0]["id"], "S-0001");
+        assert_eq!(items[0]["url"], "/spa/items/S-0001");
+        assert_eq!(items[119]["id"], "S-0120");
+        assert_eq!(items[119]["url"], "/spa/items/S-0120");
+
+        let category_sum: u64 = payload["categories"]
+            .as_array()
+            .expect("categories array")
+            .iter()
+            .map(|entry| entry["count"].as_u64().expect("category count"))
+            .sum();
+        assert_eq!(category_sum, 120);
+    }
+
+    #[test]
+    fn spa_item_routes_validate_ids_and_return_deterministic_details() {
+        let shell = get_with_seed(166, "/spa/items/S-0042");
+        assert_eq!(shell.status, StatusCode::OK);
+        let html = std::str::from_utf8(&shell.body).expect("UTF-8");
+        assert!(html.contains(r#"data-item-api="/api/spa/items/S-0042""#));
+
+        let detail = get_with_seed(166, "/api/spa/items/S-0042");
+        assert_eq!(detail.status, StatusCode::OK);
+        let json: Value = serde_json::from_slice(&detail.body).expect("detail JSON");
+        assert_eq!(json["id"], "S-0042");
+        assert!(
+            !html.contains(json["name"].as_str().unwrap()),
+            "detail HTML shell must not leak hydrated item name"
+        );
+        let related = json["related"].as_array().expect("related items");
+        assert_eq!(related.len(), 3);
+        assert!(related.iter().all(|rel| rel["id"] != "S-0042"));
+
+        for invalid in [
+            "/spa/items/S-0000",
+            "/spa/items/S-0121",
+            "/spa/items/S-42",
+            "/spa/items/I-0001",
+            "/api/spa/items/S-0000",
+            "/api/spa/items/S-0121",
+            "/spa/unknown",
+            "/api/spa/unknown",
+        ] {
+            assert_eq!(
+                get_with_seed(166, invalid).status,
+                StatusCode::NOT_FOUND,
+                "expected 404 for {invalid}"
+            );
+        }
+        assert_eq!(request(&Method::POST, "/spa").status, StatusCode::NOT_FOUND);
+    }
 }

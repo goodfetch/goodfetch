@@ -58,13 +58,6 @@ pub enum Refusal {
     Ledger(#[from] LedgerError),
 }
 
-/// How long a blocking local redirect RPC waits before failing closed with
-/// `lead_unreachable`.
-const REDIRECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Default heartbeat TTL (in milliseconds) written into a *group redirect* row.
-pub const DEFAULT_REDIRECT_HEARTBEAT_TTL_MS: u64 = 5_000;
-
 /// Backend that serves group-wide Usage ledger operations for a non-lead Group
 /// member or an Attached engine redirected through its machine's Group member.
 pub trait SliceAuthority: Send + Sync + std::fmt::Debug {
@@ -259,12 +252,24 @@ pub fn check_redirect_heartbeat(
 #[derive(Clone, Debug)]
 pub struct RedirectClient {
     row: GroupRedirectRow,
+    timeout: Duration,
 }
 
 impl RedirectClient {
     /// Creates a client talking to the local redirect endpoint named by `row`.
     pub fn new(row: GroupRedirectRow) -> Self {
-        Self { row }
+        Self {
+            row,
+            timeout: crate::waits::Waits::catalog_defaults().peer_redirect_timeout,
+        }
+    }
+
+    /// Overrides the blocking read/write timeout (derived from `timeout.hello`,
+    /// ADR 0059).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// The parsed redirect row this client targets.
@@ -313,8 +318,8 @@ impl RedirectClient {
                 self.row.member_name, self.row.endpoint
             ))
         })?;
-        let _ = stream.set_read_timeout(Some(REDIRECT_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(REDIRECT_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
         let request = RedirectRequest {
             token: goodfetch_protocol::daemon::DaemonToken::new(token),
             action,

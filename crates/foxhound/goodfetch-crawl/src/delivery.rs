@@ -733,6 +733,45 @@ impl Read {
             },
         }
     }
+
+    /// Applies any Operator policy caps tightened in `resolved` downward-only
+    /// without widening any bound this crawl already holds (ADR 0031).
+    fn tighten_from(&mut self, resolved: &Resolved) {
+        self.policy.tighten_from(resolved);
+        self.pool.tighten_from(resolved);
+        if let (Some(current), Some(next)) = (
+            self.longest_wait,
+            goodfetch_frontier::longest_wait(resolved),
+        ) {
+            self.longest_wait = Some(current.min(next));
+        }
+    }
+}
+
+/// Refreshes `read`, `admission`, and `wakes` from the engine's settings
+/// snapshot when its read counter advanced, applying only tightened Operator
+/// policy caps downward-only and reading no file (ADRs 0031 and 0140).
+async fn refresh_tightened_caps(
+    settings: &RunSettings,
+    seen_snapshot: &mut u64,
+    effective_resolved: &mut std::borrow::Cow<'_, Resolved>,
+    read: &mut Read,
+    admission: &mut Admission,
+    wakes: &mut Option<goodfetch_engine::admission::Wakes>,
+) {
+    let current = settings.snapshot_read();
+    if current == *seen_snapshot {
+        return;
+    }
+    *seen_snapshot = current;
+    if let Some(tightened) = settings.apply_snapshot_caps(effective_resolved.as_ref()) {
+        read.tighten_from(&tightened);
+        admission.apply_tightened_caps(&tightened).await;
+        if wakes.is_none() {
+            *wakes = admission.wakes();
+        }
+        *effective_resolved = std::borrow::Cow::Owned(tightened);
+    }
 }
 
 /// Why the delivery loop stops admitting work and ends once nothing is in
@@ -807,11 +846,10 @@ impl PartitionHandoffs {
             let result = match state.seal().await {
                 Ok(()) => match state.export_and_remove_domains(drain.domains.clone()).await {
                     Ok((snapshots, tally)) => {
-                        for d in &drain.domains {
-                            admission.remove_key(d);
-                            state.remove_domain_pending(d);
-                            self.held_incoming.remove(d);
-                        }
+                        // Keep `drain.domains` fenced in `admission` and retained
+                        // in `state.kept` until `commit_drained_domain` runs
+                        // post-ack (or `rollback_drained_domains` unfences them
+                        // on a surviving source after failure, #4475).
                         state.replace_tally(tally);
                         show_counted(run, state, in_flight, []).await;
                         Ok(snapshots)
@@ -849,15 +887,24 @@ impl PartitionHandoffs {
 }
 
 /// The delivery loop's turn once nothing is in flight: it ends a stopped
+/// Governor memory-pressure watch receiver threaded through the delivery loop
+/// and its idle waits so transitions between `deliver` and `waited` are never
+/// missed or observed redundantly.
+type PressureWatch = tokio::sync::watch::Receiver<(
+    goodfetch_protocol::governor::GovernorLevel,
+    Option<goodfetch_protocol::governor::PressureSource>,
+)>;
+
 /// Run, waits for a Connection while none serves, and otherwise asks the
 /// work items whether to admit more, wait, or drain the Run.
 async fn idled(
     (run, resolved): (&CrawlRun, &Resolved),
     (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
-    (maintenance, mut websub): (
+    (maintenance, mut websub, pressure): (
         Option<&ContinuousMaintenance>,
         Option<&mut websub::WebSubManager>,
+        &mut PressureWatch,
     ),
     (halt, starved): (Option<Halt>, bool),
 ) -> Idled {
@@ -890,7 +937,7 @@ async fn idled(
                 servers,
                 arrivals,
                 in_flight,
-                websub.as_deref_mut(),
+                (websub.as_deref_mut(), pressure),
                 (false, None),
             )
             .await,
@@ -913,7 +960,7 @@ async fn idled(
                     servers,
                     arrivals,
                     in_flight,
-                    (maintenance, websub),
+                    (maintenance, websub, pressure),
                 )
                 .await,
             )
@@ -1228,13 +1275,39 @@ async fn deliver(
     let lessons = Lessons::of(run.identity(), state.frontier());
     let mut pages = Pages::new(run, in_flight, lessons);
     let (taught, mut settling) = (state.taught(), Settlements::new());
-    // Resolved once, as the Run opened: no turn reads the settings again
-    // (ADR 0138).
-    let (resolved, read) = (settings.resolved(), Read::of(settings.resolved()));
+    // Opened with the Run's resolved settings; tightened Operator policy caps
+    // reach the loop through the engine's settings snapshot with zero file
+    // reads per admission (ADRs 0031 and 0140). Initialize `seen_snapshot` from
+    // the snapshot read the Run opened under so caps written between
+    // `Settings::open` and loop entry are never skipped.
+    let mut seen_snapshot = settings.opened_snapshot_read();
+    let mut effective_resolved = std::borrow::Cow::Borrowed(settings.resolved());
+    let mut read = Read::of(&effective_resolved);
     let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
-    let (mut maintenance, mut websub) =
-        start_continuous(run, read.continuous, resolved, websub_registry).await;
+    let (mut maintenance, mut websub) = start_continuous(
+        run,
+        read.continuous,
+        effective_resolved.as_ref(),
+        websub_registry,
+    )
+    .await;
+    let mut pressure = run.governor().share().sample_pressure();
+    {
+        let (level, source) = *pressure.borrow_and_update();
+        if is_memory_pressure(level, source) {
+            apply_memory_pressure(run, &mut state, true).await;
+        }
+    }
     loop {
+        refresh_tightened_caps(
+            settings,
+            &mut seen_snapshot,
+            &mut effective_resolved,
+            &mut read,
+            &mut admission,
+            &mut wakes,
+        )
+        .await;
         if let Some(maint) = &mut maintenance {
             maint.maybe_run(run, &mut state).await;
         }
@@ -1266,9 +1339,9 @@ async fn deliver(
             }
             let state = (&mut admission, &mut state, &mut handoffs);
             let serving = (&mut *servers, &mut *arrivals, in_flight);
-            let continuous = (maintenance.as_ref(), websub.as_deref_mut());
+            let continuous = (maintenance.as_ref(), websub.as_deref_mut(), &mut pressure);
             match idled(
-                (run, resolved),
+                (run, effective_resolved.as_ref()),
                 state,
                 serving,
                 continuous,
@@ -1321,7 +1394,7 @@ async fn deliver(
             ),
             websub.as_deref(),
         );
-        let shown = (resolved, read.policy);
+        let shown = (effective_resolved.as_ref(), read.policy);
         let handlers = if halt.is_some() {
             progress::HandlerRoom::Held
         } else if free {
@@ -1370,15 +1443,30 @@ async fn deliver(
             }
             Some(ask) = arrivals.asked.next() => {
                 answered(run, (&mut admission, &mut state, &mut handoffs), in_flight, ask).await;
+                enforce_memory_budget(run, &mut state).await;
             }
             () = admission.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 let on = (&mut admission, servers.as_mut_slice());
                 completed(run, on, (&mut state, fetching, websub.as_deref_mut()), written).await;
+                enforce_memory_budget(run, &mut state).await;
                 handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
+            }
+            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+                let (level, source) = *pressure.borrow_and_update();
+                apply_memory_pressure(run, &mut state, is_memory_pressure(level, source)).await;
             }
             moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
             ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
+                refresh_tightened_caps(
+                    settings,
+                    &mut seen_snapshot,
+                    &mut effective_resolved,
+                    &mut read,
+                    &mut admission,
+                    &mut wakes,
+                )
+                .await;
                 let state = (&mut state, fetching);
                 let settlement =
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
@@ -1395,6 +1483,38 @@ async fn deliver(
             () = run.governor().share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
             key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
         }
+    }
+}
+
+fn is_memory_pressure(
+    level: goodfetch_protocol::governor::GovernorLevel,
+    source: Option<goodfetch_protocol::governor::PressureSource>,
+) -> bool {
+    use goodfetch_protocol::governor::{GovernorLevel, PressureSource};
+    matches!(level, GovernorLevel::Pressure | GovernorLevel::Critical)
+        && matches!(
+            source,
+            Some(PressureSource::Memory | PressureSource::HostMemory) | None
+        )
+}
+
+async fn apply_memory_pressure(run: &CrawlRun, state: &mut RunState, under_pressure: bool) {
+    if let Err(error) = state.handle_memory_pressure(under_pressure).await {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "memory-pressure handling on Run state failed"
+        );
+    }
+}
+
+async fn enforce_memory_budget(run: &CrawlRun, state: &mut RunState) {
+    if let Err(error) = state.enforce_memory_budget().await {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "memory-budget enforcement on Run state failed"
+        );
     }
 }
 
@@ -1704,6 +1824,16 @@ async fn handle_partition_command(
                 handoffs.held_incoming.remove(d);
                 admission.unfence_key(d);
             }
+            let _ = answer.send(Ok(()));
+            true
+        }
+        PartitionCommand::FinishDrained { domain_key, answer } => {
+            admission.remove_key(&domain_key);
+            state.remove_domain_pending(&domain_key);
+            handoffs.held_incoming.remove(&domain_key);
+            admission.unfence_key(&domain_key);
+            state.apply_drained_tally_deltas();
+            show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(()));
             true
         }
@@ -2579,9 +2709,10 @@ async fn drained(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    (maintenance, websub): (
+    (maintenance, websub, pressure): (
         Option<&ContinuousMaintenance>,
         Option<&mut websub::WebSubManager>,
+        &mut PressureWatch,
     ),
 ) -> Waited {
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
@@ -2647,7 +2778,7 @@ async fn drained(
             servers,
             arrivals,
             in_flight,
-            websub,
+            (websub, pressure),
             (true, wake_at),
         )
         .await;
@@ -2704,7 +2835,7 @@ async fn waited(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    mut websub: Option<&mut websub::WebSubManager>,
+    (mut websub, pressure): (Option<&mut websub::WebSubManager>, &mut PressureWatch),
     (until_finish, wake_at): (bool, Option<Instant>),
 ) -> Waited {
     let has_websub = websub.is_some();
@@ -2718,6 +2849,10 @@ async fn waited(
             }
             reason = run.identity().stopping() => return Waited::Stop(reason),
             reason = run.sink_failed() => return Waited::SinkFailed(reason),
+            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+                let (level, source) = *pressure.borrow_and_update();
+                apply_memory_pressure(run, state, is_memory_pressure(level, source)).await;
+            }
             Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
                 handle_websub_event(run, state, websub.as_deref_mut(), event).await;
                 return Waited::Again;
@@ -3698,12 +3833,24 @@ async fn open(
         .await
         .map_err(|error| error.to_string())?;
     // As the crawl opens it has claimed nothing: the run file holds every
-    // pending work item.
+    // pending work item. Keep durably `draining_out` domains fenced and out of
+    // Admission so a resumed source never concurrently fetches a domain that
+    // was already activated on a receiver (#4475, #4502).
+    let invariants = &arrivals.invariants;
+    let has_draining = invariants.has_draining_out();
+    if has_draining {
+        for domain in invariants.draining_out_domains() {
+            admission.fence_key(&domain);
+        }
+    }
     for waiting in stored
         .waiting(None, admission.bound(), false)
         .await
         .map_err(|error| error.to_string())?
     {
+        if has_draining && invariants.is_draining_out(&waiting.key) {
+            continue;
+        }
         admission.enqueue(waiting);
     }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);

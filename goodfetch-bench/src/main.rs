@@ -14,45 +14,63 @@
 )]
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use goodfetch_bench::ablation::foxhound::run_foxhound_attached_engine;
 use goodfetch_bench::ablation::{
-    AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
+    AblationProduct, AblationRequest, DEFAULT_ABLATION_WARMUP_ITERATIONS, run_ablation,
+    run_ablation_worker,
 };
 use goodfetch_bench::baseline::{Baseline0Request, run_baseline_0};
-use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::bricks::all_bricks;
 use goodfetch_bench::calibrate::{
     CalibrateAaRequest, DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, DEFAULT_DEV_QUIET_CORES,
     run_calibrate_aa,
 };
 use goodfetch_bench::calibration::load_builtin_calibration;
 use goodfetch_bench::compare::{
-    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign,
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_REPORT, DEFAULT_COMPARE_SEED,
+    DEFAULT_COMPARE_WARMUP_ITERATIONS, run_competitive_campaign,
 };
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
-use goodfetch_bench::first_party::{run_collie_competitor_cli, run_foxhound_competitor_cli};
+use goodfetch_bench::first_party::{
+    resolve_foxhound_browsers_path, run_collie_competitor_cli, run_foxhound_competitor_cli,
+};
+use goodfetch_bench::headroom::{
+    DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
+    DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
+    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HeadroomRequest, HeadroomThresholds,
+    certify_headroom,
+};
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
-use goodfetch_bench::runner::{MicroRunRequest, run_micro};
+use goodfetch_bench::runner::{
+    MicroRunRequest, WorkerRebuildPolicy, execute_worker_to_file, run_micro,
+};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
+use goodfetch_bench::trial_schema::RedoInvalidationReason;
 use goodfetch_bench::types::{ExecutionClass, NetworkLatencyProfile, PageCacheMode};
 use goodfetch_bench::valgrind::ValgrindPolicy;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 
-/// Wraps the OS system allocator so `goodfetch_engine::heap::live()` measures
-/// exact live heap bytes in `memory/engine-heap` and `memory/daemon-soak`
-/// while preserving standard `malloc`/`free` calls for Valgrind DHAT.
+/// Uses Goodfetch's shipped `MiMalloc` allocator wrapped in `Counting` so
+/// wall-time benchmark workers allocate through the production allocator while
+/// preserving exact `goodfetch_engine::heap::live()` tracking. Valgrind DHAT
+/// heap runs invoke the dedicated `System`-allocated `goodfetch-bench-dhat-worker`
+/// binary (#4717).
 #[global_allocator]
-static ALLOCATOR: Counting<std::alloc::System> = Counting::new(std::alloc::System);
+static ALLOCATOR: Counting<mimalloc::MiMalloc> = Counting::new(mimalloc::MiMalloc);
+
+const WORKER_ALLOCATOR: &str = "mimalloc";
 
 #[derive(Parser)]
 #[command(
@@ -82,6 +100,9 @@ enum Command {
     ReleaseGate(ReleaseGateArgs),
     /// Run a Layer 3 orthogonal 2-axis competitive campaign (`Base | Peak` x `Default | Matched`).
     Compare(CompareArgs),
+    /// Certify >= 3x Proving ground load headroom with native Rust `oha`, low server CPU (< 50%), and zero listen overflows (`#4690`).
+    #[command(name = "certify-headroom")]
+    CertifyHeadroom(CertifyHeadroomArgs),
     /// Run CCX53 platform pre-check and empirical A/A variance calibration (`#4178`).
     #[command(name = "calibrate-aa")]
     CalibrateAa(CalibrateAaArgs),
@@ -187,6 +208,13 @@ struct MicroArgs {
     /// Override worker executable path for `counted` mode.
     #[arg(long, hide = true)]
     counted_worker_bin: Option<PathBuf>,
+    /// Override dedicated `System`-allocated worker executable path for Valgrind DHAT runs.
+    #[arg(long, hide = true)]
+    dhat_worker_bin: Option<PathBuf>,
+    /// Fail closed instead of automatically rebuilding a missing or stale
+    /// isolated `[profile.bench]` counted worker binary.
+    #[arg(long)]
+    no_worker_rebuild: bool,
     /// Override worker executable path for `wall` mode.
     #[arg(long, hide = true)]
     wall_worker_bin: Option<PathBuf>,
@@ -255,8 +283,8 @@ struct OpenLoopArgs {
     /// Target arrival rate in requests per second.
     #[arg(long, default_value_t = 100.0)]
     rate: f64,
-    /// Number of scheduled arrivals per trial.
-    #[arg(long, default_value_t = 120)]
+    /// Number of scheduled arrivals per trial (defaults to 300 to satisfy NIST p99=299 floor).
+    #[arg(long, default_value_t = 300)]
     requests: u64,
     /// Number of independent trials merged via `HdrHistogram::merge`.
     #[arg(long, default_value_t = 2)]
@@ -320,6 +348,9 @@ struct AblationArgs {
     /// Base page count `N1` for Foxhound crawls (`N2 = 2 * N1` for 2-point marginal `ΔIr`).
     #[arg(long, default_value_t = 10)]
     pages: u64,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per measured warm row (`0` disables warmup).
+    #[arg(long = "warmup", default_value_t = DEFAULT_ABLATION_WARMUP_ITERATIONS)]
+    warmup: u32,
     /// Deterministic Proving ground seed.
     #[arg(long, default_value_t = 4170)]
     seed: u64,
@@ -463,12 +494,15 @@ struct CompareArgs {
     /// Optional explicit competitor slugs (repeatable).
     #[arg(long = "competitor")]
     competitors: Vec<String>,
-    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction).
+    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction, browser).
     #[arg(long = "scenario")]
     scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).
     #[arg(long)]
     blocks: Option<u32>,
+    /// Number of pre-Block-0 warmup iterations executed and discarded per warm arm before Block 0 (`0` disables warmup).
+    #[arg(long = "warmup", default_value_t = DEFAULT_COMPARE_WARMUP_ITERATIONS)]
+    warmup: u32,
     /// Pages per crawl scenario trial.
     #[arg(long, default_value_t = 10)]
     pages: u64,
@@ -484,6 +518,9 @@ struct CompareArgs {
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     #[arg(long)]
     allow_dev_slot: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
     /// Allow invalidated artifact emission on dev host noise.
     #[arg(long)]
     allow_invalidated_artifact: bool,
@@ -502,21 +539,96 @@ struct CompareArgs {
     /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
     #[arg(long)]
     redo: Option<PathBuf>,
+    /// Mandatory typed invalidation reason when `--redo` is supplied
+    /// (`host_invalidated`, `network_shaper_invalidated`, or `infrastructure_fault`).
+    #[arg(long, value_enum)]
+    redo_reason: Option<RedoInvalidationReason>,
+    /// Optional Layer 2 Collie ablation JSON report (`#2319`) populating
+    /// Interception and Egress relay rows in the Collie price table (`#2440`).
+    #[arg(long)]
+    collie_ablation: Option<PathBuf>,
+    /// Explicit shipped `Base` executable verified via `--build-info-json` (#4717).
+    #[arg(long)]
+    base_bin: Option<PathBuf>,
+    /// Explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
+    #[arg(long)]
+    peak_bin: Option<PathBuf>,
     /// Optional competitor registry directory override.
     #[arg(long)]
     registry: Option<PathBuf>,
     /// Optional path to write raw NDJSON trial records.
     #[arg(long)]
     ndjson: Option<PathBuf>,
-    /// Optional path to write unified competitive report JSON.
-    #[arg(long)]
-    json: Option<PathBuf>,
+    /// Path to write unified competitive report JSON (aligned with `xtask targets report` and `just targets`).
+    #[arg(long, default_value = DEFAULT_COMPARE_REPORT)]
+    json: PathBuf,
     /// Optional explicit `goodfetch-proving-ground` binary path.
     #[arg(long, hide = true)]
     proving_ground_bin: Option<PathBuf>,
     /// Optional lock file override.
     #[arg(long, hide = true)]
     lock_path: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CertifyHeadroomArgs {
+    /// Expected campaign load in requests per second (certified at `>= min_headroom_ratio × target_rps`).
+    #[arg(long, default_value_t = 100.0)]
+    target_rps: f64,
+    /// Minimum required headroom ratio (`achieved_rps / target_rps`, default `3.0`).
+    #[arg(long, default_value_t = DEFAULT_MIN_HEADROOM_RATIO)]
+    min_headroom_ratio: f64,
+    /// Strict upper bound on Proving ground CPU utilization percent (`< 50.0%`).
+    #[arg(long, default_value_t = DEFAULT_MAX_PG_CPU_PERCENT)]
+    max_pg_cpu_percent: f64,
+    /// Minimum required `oha` request success rate in `0.0..=1.0`.
+    #[arg(long, default_value_t = DEFAULT_MIN_SUCCESS_RATE)]
+    min_success_rate: f64,
+    /// Load duration in seconds passed to `oha -z <N>s`.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_DURATION_SECS)]
+    duration_secs: u64,
+    /// Concurrent connections passed to `oha -c <N>`.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_CONCURRENCY)]
+    concurrency: usize,
+    /// Deterministic Proving ground seed.
+    #[arg(long, default_value_t = DEFAULT_HEADROOM_SEED)]
+    seed: u64,
+    /// Proving ground `Host` header to exercise.
+    #[arg(long, default_value = DEFAULT_HEADROOM_HOST)]
+    host: String,
+    /// Proving ground HTTP path to exercise.
+    #[arg(long, default_value = DEFAULT_HEADROOM_PATH)]
+    path: String,
+    /// Optional explicit Proving ground Tokio worker cap (`--workers <N>`).
+    #[arg(long)]
+    pg_workers: Option<NonZeroUsize>,
+    /// Network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
+    #[arg(long, value_enum, default_value_t = NetworkLatencyProfile::None)]
+    network_profile: NetworkLatencyProfile,
+    /// Require Linux kernel `tc netem` shaper when using a shaped profile.
+    #[arg(long)]
+    netem: bool,
+    /// Override external `oha` executable path (defaults to `"oha"` on PATH).
+    #[arg(long)]
+    oha_bin: Option<PathBuf>,
+    /// Optional explicit `goodfetch-proving-ground` executable path.
+    #[arg(long, hide = true)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` runs to emit an invalidated host identity on host noise.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Reserved quiet-share core indices for `dev-isolated` runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Optional exclusive host lock file override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Optional path to write the structured JSON headroom certification report.
+    #[arg(long)]
+    json: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -623,11 +735,14 @@ struct PublishArgs {
     #[arg(long)]
     correction_link: Option<String>,
     /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
-    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_PAIRED_BLOCKS)]
+    #[arg(long, default_value_t = goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS)]
     min_blocks: usize,
     /// Proving ground seed recorded for standalone reproduction.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
     seed: u64,
+    /// Optional explicit calibrated `calibration.toml` path.
+    #[arg(long)]
+    calibration_config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -640,6 +755,7 @@ fn main() -> ExitCode {
         Command::Validate(args) => run_validate_cli(args),
         Command::ReleaseGate(args) => run_release_gate_cli(&args),
         Command::Compare(args) => run_compare_cli(args),
+        Command::CertifyHeadroom(args) => run_certify_headroom_cli(args),
         Command::CalibrateAa(args) => run_calibrate_aa_cli(args),
         Command::Baseline0(args) => run_baseline_0_cli(args),
         Command::Publish(args) => run_publish_cli(args),
@@ -665,6 +781,54 @@ fn main() -> ExitCode {
         Command::Worker(args) => run_worker_cli(&args),
         Command::AblationWorker(args) => run_ablation_worker_cli(&args),
         Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
+    }
+}
+
+fn run_certify_headroom_cli(args: CertifyHeadroomArgs) -> ExitCode {
+    let req = HeadroomRequest {
+        target_rps: args.target_rps,
+        duration_secs: args.duration_secs,
+        concurrency: args.concurrency,
+        seed: args.seed,
+        host: args.host,
+        path: args.path,
+        network_profile: args.network_profile,
+        netem: args.netem,
+        pg_workers: args.pg_workers,
+        oha_bin: args.oha_bin,
+        proving_ground_bin: args.proving_ground_bin,
+        thresholds: HeadroomThresholds {
+            min_headroom_ratio: args.min_headroom_ratio,
+            max_pg_cpu_percent: args.max_pg_cpu_percent,
+            max_listen_overflow_delta: 0,
+            min_success_rate: args.min_success_rate,
+        },
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        json_out: args.json,
+        reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
+    };
+    match certify_headroom(&req) {
+        Ok(report) => {
+            if req.json_out.is_none()
+                && let Ok(json) = serde_json::to_string_pretty(&report)
+            {
+                println!("{json}");
+            }
+            match report.ensure_certified() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -764,6 +928,16 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.redo.is_some() && args.redo_reason.is_none() {
+        eprintln!(
+            "error: `--redo` requires `--redo-reason <host_invalidated|network_shaper_invalidated|infrastructure_fault>`"
+        );
+        return ExitCode::from(2);
+    }
+    if args.redo.is_none() && args.redo_reason.is_some() {
+        eprintln!("error: `--redo-reason` requires `--redo <ledger>`");
+        return ExitCode::from(2);
+    }
     let blocks = args
         .blocks
         .unwrap_or_else(|| load_builtin_calibration().blocks);
@@ -773,31 +947,35 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         competitors: args.competitors,
         scenarios: args.scenarios,
         blocks,
+        warmup_iterations: args.warmup,
         pages: args.pages,
         concurrency: args.concurrency,
         lifecycle,
         include_base_default: args.include_base_default,
         allow_dev_slot: args.allow_dev_slot,
+        quiet_cores: args.quiet_cores,
         allow_invalidated_artifact: args.allow_invalidated_artifact,
         network_profile: args.network_profile,
         netem: args.netem,
         seed: args.seed,
         trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
         redo_ledger: args.redo,
+        redo_reason: args.redo_reason,
+        collie_ablation: args.collie_ablation,
+        base_bin: args.base_bin,
+        peak_bin: args.peak_bin,
         registry_dir: args.registry,
         workspace_root: None,
         proving_ground_bin: args.proving_ground_bin,
         lock_path: args.lock_path,
         ndjson_out: args.ndjson,
-        json_out: args.json,
+        json_out: Some(args.json),
         reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
     };
     match run_competitive_campaign(&req) {
         Ok(report) => {
-            if req.json_out.is_none()
-                && let Ok(json) = serde_json::to_string_pretty(&report)
-            {
-                println!("{json}");
+            if let Some(md) = report.format_collie_markdown() {
+                print!("{md}");
             }
             ExitCode::SUCCESS
         }
@@ -889,13 +1067,27 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         (false, true) => ValgrindPolicy::Skip,
         (false, false) => ValgrindPolicy::Auto,
     };
-    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
     let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let default_goodfetch_home = resolve_default_goodfetch_home();
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let mut fallbacks = Vec::new();
+            for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"] {
+                if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                    fallbacks.push(PathBuf::from(dir).join("goodfetch"));
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                let home = PathBuf::from(home);
+                fallbacks.push(home.join(".cache").join("goodfetch"));
+                fallbacks.push(home.join(".local").join("share").join("goodfetch"));
+            }
+            resolve_foxhound_browsers_path(None, goodfetch_home.as_deref(), &fallbacks).ok()
+        });
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = AblationRequest {
         product: args.product,
@@ -907,6 +1099,7 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         page_cache: args.page_cache.into(),
         valgrind_policy,
         pages: args.pages,
+        warmup_iterations: args.warmup,
         seed: args.seed,
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,
@@ -1168,6 +1361,11 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         (false, false) => ValgrindPolicy::Auto,
     };
 
+    let worker_rebuild_policy = if args.no_worker_rebuild {
+        WorkerRebuildPolicy::FailClosed
+    } else {
+        WorkerRebuildPolicy::AutoRebuild
+    };
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = MicroRunRequest {
         target,
@@ -1182,6 +1380,8 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         quiet_cores: args.quiet_cores,
         lock_path: args.lock_path,
         counted_worker_bin: args.counted_worker_bin,
+        dhat_worker_bin: args.dhat_worker_bin,
+        worker_rebuild_policy,
         wall_worker_bin: args.wall_worker_bin,
         valgrind_bin: args.valgrind_bin,
         valgrind_container_image: args.valgrind_container_image,
@@ -1222,66 +1422,35 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
 }
 
 fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
-    let bricks = match resolve_target(&args.brick) {
-        Ok(list) if list.len() == 1 => list,
-        Ok(_) => {
-            eprintln!(
-                "error: worker `--brick` must name a single `<family>/<case>`, got `{}`",
-                args.brick
-            );
-            return ExitCode::from(2);
-        }
+    match execute_worker_to_file(
+        &args.brick,
+        args.mode.into(),
+        args.scale,
+        &args.out,
+        WORKER_ALLOCATOR,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    let options = BrickRunOptions {
-        mode: args.mode.into(),
-        scale_override: args.scale,
-        browsers_path,
-        goodfetch_home,
-    };
-    let output = match (bricks[0].run)(&options) {
-        Ok(out) => out,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match serde_json::to_string(&output) {
-        Ok(json) => {
-            if let Err(err) = std::fs::write(&args.out, json) {
-                eprintln!(
-                    "error: writing worker output `{}`: {err}",
-                    args.out.display()
-                );
-                return ExitCode::FAILURE;
+            if matches!(
+                err,
+                goodfetch_bench::schema::MicroError::InvalidArgument(_)
+                    | goodfetch_bench::schema::MicroError::UnknownTarget { .. }
+            ) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
             }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: serializing worker output: {err}");
-            ExitCode::FAILURE
         }
     }
 }
 
 fn run_publish_cli(args: PublishArgs) -> ExitCode {
-    if args.min_blocks < goodfetch_bench::stats::MIN_PAIRED_BLOCKS {
+    if args.min_blocks < goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS {
         eprintln!(
             "error: `--min-blocks` ({}) must be at least {} (ADR 0025)",
             args.min_blocks,
-            goodfetch_bench::stats::MIN_PAIRED_BLOCKS
+            goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS
         );
         return ExitCode::from(2);
     }
@@ -1309,6 +1478,7 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         correction_link: args.correction_link,
         min_blocks: args.min_blocks,
         proving_ground_seed: args.seed,
+        calibration_config: args.calibration_config,
     };
     match publish_run(&request) {
         Ok(outcome) => {
@@ -1325,5 +1495,72 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_json_defaults_to_targets_compare_report_path() {
+        let cli = Cli::try_parse_from(["goodfetch-bench", "compare"])
+            .expect("default compare args parse");
+        let Command::Compare(args) = cli.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(args.json, PathBuf::from(DEFAULT_COMPARE_REPORT));
+        assert_eq!(args.json, PathBuf::from("target/bench/compare-report.json"));
+
+        let custom =
+            Cli::try_parse_from(["goodfetch-bench", "compare", "--json", "custom/report.json"])
+                .expect("explicit --json compare args parse");
+        let Command::Compare(custom_args) = custom.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(custom_args.json, PathBuf::from("custom/report.json"));
+    }
+
+    #[test]
+    fn compare_cli_parses_explicit_base_bin_and_peak_bin() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "compare",
+            "--base-bin",
+            "/tmp/goodfetch-base",
+            "--peak-bin",
+            "/tmp/goodfetch-peak",
+        ])
+        .expect("compare --base-bin/--peak-bin must parse");
+        let Command::Compare(args) = cli.command else {
+            panic!("expected Compare subcommand");
+        };
+        assert_eq!(args.base_bin, Some(PathBuf::from("/tmp/goodfetch-base")));
+        assert_eq!(args.peak_bin, Some(PathBuf::from("/tmp/goodfetch-peak")));
+    }
+
+    #[test]
+    fn certify_headroom_cli_parses_oha_bin_and_bounded_workers() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "certify-headroom",
+            "--target-rps",
+            "250",
+            "--oha-bin",
+            "/tmp/fake-oha",
+            "--pg-workers",
+            "3",
+            "--allow-dev-slot",
+            "--quiet-cores",
+            "0,2,4",
+        ])
+        .expect("certify-headroom args must parse");
+        let Command::CertifyHeadroom(args) = cli.command else {
+            panic!("expected CertifyHeadroom subcommand");
+        };
+        assert!((args.target_rps - 250.0).abs() < 1e-9);
+        assert_eq!(args.oha_bin, Some(PathBuf::from("/tmp/fake-oha")));
+        assert_eq!(args.pg_workers, NonZeroUsize::new(3));
+        assert_eq!(args.quiet_cores, vec![0, 2, 4]);
     }
 }

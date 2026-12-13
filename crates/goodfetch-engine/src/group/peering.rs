@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
@@ -82,14 +81,10 @@ use crate::tasks::TaskOwner;
 use crate::transport::{PeerListener, PeerStream, listen_peer};
 use crate::user_store::UserStore;
 
-use self::wire::{Lines, OPENING_TIMEOUT, too_large, write};
+use self::wire::{Lines, too_large, write};
 
 /// The most peer links open at once; the listener closes one past them.
 const OPEN_AT_MOST: usize = 64;
-
-/// How long the listener waits after a failure to accept that is not the
-/// connection's own, such as too many open files.
-const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
 /// Engine services shared with the peer listener (production always provides
 /// all services; isolated loopback unit tests may leave unused ones empty).
@@ -799,9 +794,10 @@ impl Peering {
                 Err(error) => {
                     tracing::warn!(%error, "the peer listener cannot accept a link");
                     if !connections_own(&error) {
+                        let accept_pause = self.waits().listener_accept_pause;
                         tokio::select! {
                             () = owner.token().cancelled() => return,
-                            () = self.clock.sleep(ACCEPT_PAUSE) => {}
+                            () = self.clock.sleep(accept_pause) => {}
                         }
                     }
                 }
@@ -1196,11 +1192,62 @@ impl Peering {
         }
     }
 
+    /// Derived wait durations from this engine's settings snapshot (or the
+    /// catalog defaults when isolated unit tests run without settings,
+    /// ADR 0059).
+    pub(super) fn waits(&self) -> crate::waits::Waits {
+        self.services
+            .settings
+            .as_ref()
+            .map_or_else(crate::waits::Waits::catalog_defaults, Settings::waits_now)
+    }
+
+    /// Sends `method` with `params` to `peer_name` at `peer_address` using
+    /// this engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn ask_peer<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        peer_name: &str,
+        peer_address: &str,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::ask_peer(
+            kept,
+            peer_name,
+            peer_address,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
+    /// Sends `method` with `params` to this member's Lead Daemon using this
+    /// engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn ask_lead<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::ask_lead(
+            kept,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
     /// Answers the peer link `stream` until it closes: a Group member's
     /// messages or its one `group.renew` or `group.leave`, or a Daemon's
     /// one `group.join`.
     async fn answer(&self, stream: PeerStream) {
         let mut lines = Lines::new();
+        let opening_timeout = self.waits().peer_opening_timeout;
         let accepted = tokio::select! {
             accepted = async {
                 let Some(presenting) = self.presenting().await else {
@@ -1210,7 +1257,7 @@ impl Peering {
                 let accepted = presenting.accept(stream).await?;
                 Ok::<_, std::io::Error>(Some(accepted))
             } => accepted,
-            () = self.clock.sleep(OPENING_TIMEOUT) => {
+            () = self.clock.sleep(opening_timeout) => {
                 tracing::debug!("a peer link did not complete its handshake in time");
                 return;
             }
@@ -1255,7 +1302,7 @@ impl Peering {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                () = self.clock.sleep(opening_timeout) => {
                     tracing::debug!("a peer link sent no opening message in time");
                     return;
                 }
@@ -1263,7 +1310,7 @@ impl Peering {
         } else {
             tokio::select! {
                 first = lines.next(&mut stream) => first,
-                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                () = self.clock.sleep(opening_timeout) => {
                     tracing::debug!("a peer link sent no opening message in time");
                     return;
                 }
@@ -1868,10 +1915,12 @@ pub use handoff::{AdoptedSummary, adopt_runs, adopt_runs_with_hooks};
 pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};
 pub use run_index::reindex_to_lead;
+use wire::ask_lead;
+#[cfg(test)]
+use wire::ask_peer;
 pub(super) use wire::{Asking, ask_to_join};
 #[cfg(test)]
 use wire::{ask, connect_peer_tls};
-use wire::{ask_lead, ask_peer};
 
 #[cfg(test)]
 mod loopback;

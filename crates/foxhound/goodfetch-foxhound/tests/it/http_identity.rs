@@ -628,6 +628,83 @@ fn an_identified_sessions_http_tier_sends_the_product_user_agent_and_signature(
     }
 }
 
+/// An `identified` Session's HTTP transport with `identified.signature_profile: "ietf_01"`
+/// emits `Signature-Agent: sig1="<url>"` (RFC 9651 `sf-dictionary`) and covers
+/// `("@authority" "signature-agent";key="sig1")`, verified by the Proving ground
+/// on robots.txt, redirect hops, and the target document (ADR 0045; #4611).
+///
+/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
+#[expect(
+    clippy::doc_markdown,
+    reason = "Covers: lists bare Feature IDs (ADR 0072)"
+)]
+#[test]
+fn an_identified_sessions_http_tier_with_ietf_01_profile_sends_dictionary_signature() {
+    const REDIRECT_HOST: &str = "fetch-edge.test";
+    const KEY_ENV: &str = "BOT_TEST_IDENTIFIED_HTTP_IETF01_KEY";
+
+    let key = new_key().expect("a fresh Ed25519 key");
+    let public = public_key(&key).expect("the key's public half");
+    let directory = format!(
+        "data:application/http-message-signatures-directory;base64,{}",
+        BASE64.encode(json!({ "keys": [public] }).to_string().as_bytes())
+    );
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(KEY_ENV, key.expose_secret());
+    });
+
+    let finished = crawl_with(
+        &mut engine,
+        "http-identity-ietf-01",
+        &[json!({ "url": proving_ground.url(REDIRECT_HOST, "/redirect/301"), "label": "page" })],
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "browser": { "access_mode": "identified" },
+                "identified": {
+                    "signing_key": format!("env:{KEY_ENV}"),
+                    "signature_agent": directory,
+                    "signature_profile": "ietf_01",
+                },
+            }),
+        ),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 1, "{finished}");
+
+    let expected_agent = format!("sig1=\"{directory}\"");
+    for target in ["/robots.txt", "/redirect/301", "/target"] {
+        let requests = observed(&proving_ground, REDIRECT_HOST, target);
+        assert_eq!(requests.len(), 1, "{REDIRECT_HOST}{target}: {requests:?}");
+        let signature = requests[0]
+            .message_signature
+            .as_ref()
+            .unwrap_or_else(|| panic!("{REDIRECT_HOST}{target} carried no Web Bot Auth signature"));
+        assert_eq!(
+            signature["signature_agent"],
+            json!(expected_agent),
+            "{REDIRECT_HOST}{target}: {signature}"
+        );
+        assert!(
+            signature["signature_input"]
+                .as_str()
+                .is_some_and(|input| input.contains(r#""signature-agent";key="sig1""#)),
+            "{REDIRECT_HOST}{target}: {signature}"
+        );
+        let verification = &signature["verification"];
+        assert_eq!(
+            (&verification["verified"], &verification["key_id"]),
+            (&json!(true), &json!(public.kid)),
+            "{REDIRECT_HOST}{target}: {signature}"
+        );
+    }
+}
+
 /// With `browser.locale: "fr-FR"`, a crawl request forced onto `http` sends
 /// the same `Accept-Language` as a Label forced onto `browser`, and its
 /// robots.txt read and redirect hops carry the same value while a request's

@@ -810,6 +810,10 @@ impl HttpOAuthFetcher {
         for cert in extra_roots {
             let _ = roots.add(cert.clone());
         }
+        #[expect(
+            deprecated,
+            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+        )]
         let tls =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

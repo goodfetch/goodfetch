@@ -765,3 +765,86 @@ fn concurrent_readers_never_fail_while_another_call_creates_the_ledger() {
     }
     assert_eq!(failures, []);
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "synchronous test spawning a stalling loopback TCP listener to verify blocking RedirectClient read_timeout"
+)]
+fn active_authority_wires_redirect_timeout_from_settings() {
+    use goodfetch_protocol::group::{GROUP_REDIRECT_FORMAT_VERSION, GroupRedirectRow};
+
+    use crate::home::Home;
+    use crate::settings::{Settings, SettingsFiles};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let version = goodfetch_protocol::connection::ProductVersion::parse("0.1.0").unwrap();
+    let major_dir = home.per_major(&version);
+    std::fs::create_dir_all(&major_dir).unwrap();
+    std::fs::write(
+        major_dir.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nhello = 100\n",
+    )
+    .unwrap();
+    let token_path = env.home().join("redirect.token");
+    std::fs::write(&token_path, "test-token").unwrap();
+
+    // Bind a loopback listener that accepts one connection and stalls without writing.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let Ok((_stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = done_rx.recv();
+    });
+
+    let ledger = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::new(SettingsFiles::of(&home, &version), Product::Collie, owner);
+        // Prime the cached snapshot so waits_now() reflects timeout.hello = 100 ms.
+        let _ = settings.snapshot().await;
+        Ledger::at(home.usage_ledger(), None).with_settings(settings)
+    });
+
+    let at = now();
+    ledger
+        .write_group_redirect(
+            &GroupRedirectRow {
+                format_version: GROUP_REDIRECT_FORMAT_VERSION,
+                product: Product::Collie,
+                product_major: "0.1".to_owned(),
+                member_name: "peer-a".to_owned(),
+                endpoint,
+                token_file: token_path.display().to_string(),
+                heartbeat_at: at.to_string(),
+                heartbeat_ttl_ms: 60_000,
+            },
+            at,
+        )
+        .unwrap();
+
+    let authority = ledger
+        .active_authority(at)
+        .unwrap()
+        .expect("redirect authority resolved");
+    let started = std::time::Instant::now();
+    let result = authority.limits(at);
+    let elapsed = started.elapsed();
+
+    let _ = done_tx.send(());
+    let _ = server.join();
+
+    assert!(
+        matches!(result, Err(crate::ledger::Refusal::LeadUnreachable(_))),
+        "expected LeadUnreachable timeout, got {result:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected RedirectClient to honor timeout.hello = 100ms instead of 5s default; took {elapsed:?}"
+    );
+}

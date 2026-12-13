@@ -15,6 +15,8 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
+mod x402_wire;
+
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -184,8 +186,10 @@ fn a_request_whose_robots_txt_content_signal_refuses_the_purpose_ends_skipped_un
 
 /// With the signals honoured and the Purpose `collect`, text and data
 /// mining, a request under a location the host's
-/// `/.well-known/tdmrep.json` reserves is never sent: it ends `skipped`
-/// with `use_signals`, its handler never run.
+/// `/.well-known/tdmrep.json` reserves is fetched so a page-level
+/// `tdm-reservation: 0` override (HTTP header or `<meta>`) could opt it
+/// back in, and when none does it ends `skipped` with `use_signals`, its
+/// handler never run.
 ///
 /// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
 #[test]
@@ -205,7 +209,7 @@ fn a_request_whose_tdmrep_file_reserves_it_ends_skipped_unsent() {
                 json!("skipped"),
                 json!("use_signals")
             )],
-            Vec::<String>::new(),
+            owned(&["/catalog/1"]),
         )
     );
 }

@@ -57,6 +57,7 @@ pub(super) async fn serve<S, F, Fut>(
         let Ok((stream, _)) = accepted else {
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let state = state.clone();
         let handler = handler.clone();
         let conn_stop = stop.clone();

@@ -32,10 +32,22 @@
 //! gungraun passes its toggles after every other option, so
 //! `--collect-atstart=yes` cannot turn it back on. Counting is turned on in
 //! the functions that hold all of a thread's work instead: the loader's
-//! `_dl_start` and `_dl_init`, then `__libc_start_main` on the main thread,
+//! `_dl_start` and `_dl_init`, then `__libc_start_main*` on the main thread,
 //! and `start_thread` on each other thread, where `__nptl_deallocate_tsd`
 //! turns it off again. Only the loader's entry, about 40 instructions, goes
 //! uncounted. The spread fell to 0.02% across 20 runs of one build.
+//!
+//! Per ADR 0140's note of 2026-12-09, `version` collects inside `main`
+//! (`--toggle-collect=main`) in its own `startup_code` gungraun group so
+//! glibc ELF PIE dynamic-loader relocation (`_dl_relocate_object`) is
+//! excluded from its Callgrind `Ir` and `xtask perf` admits it fresh without
+//! comparing it against `5d900125ec`'s untoggled `startup::version` figure.
+//! Dynamic-loader PIE relocation cost on glibc bench binaries is covered
+//! instead by the shipped musl `DT_RELR` 10 ms hyperfine startup SLO
+//! (`just targets`) and ADR 0057 binary size budgets. The multi-threaded
+//! engine benchmarks (`attached_engine_answers_hello`, `engine_info_on_auto`)
+//! stay in `startup` with `_dl_start` and `_dl_init` enabled so their
+//! existing Callgrind counting window and low spread are preserved.
 //! In the other, the probe forked early: the forked child's count starts
 //! from Callgrind's counts of every thread at the fork, so an early fork
 //! counts fewer instructions. No Callgrind option leaves those inherited
@@ -100,9 +112,14 @@ fn pinned_home() {
         .expect("invariant: the sandbox takes a file");
 }
 
-#[binary_benchmark(
-    setup = pinned_home(),
-    config = BinaryBenchmarkConfig::default()
+/// Shared Callgrind options for engine-starting startup benchmarks.
+///
+/// Counts from `_dl_start` / `_dl_init` through `__libc_start_main*` and
+/// worker `start_thread` while leaving racy `__nptl_deallocate_tsd` teardown
+/// uncounted (#2752).
+fn engine_bench_config() -> BinaryBenchmarkConfig {
+    let mut config = BinaryBenchmarkConfig::default();
+    config
         .sandbox(Sandbox::new(true))
         .tool(Callgrind::with_args([
             "--toggle-collect=_dl_start",
@@ -110,7 +127,13 @@ fn pinned_home() {
             "--toggle-collect=__libc_start_main*",
             "--toggle-collect=start_thread",
             "--toggle-collect=__nptl_deallocate_tsd",
-        ]))
+        ]));
+    config
+}
+
+#[binary_benchmark(
+    setup = pinned_home(),
+    config = engine_bench_config()
 )]
 fn attached_engine_answers_hello() -> gungraun::Command {
     gungraun::Command::new(startup_executable())
@@ -126,15 +149,7 @@ fn attached_engine_answers_hello() -> gungraun::Command {
 // own process. gungraun's attribute takes no doc comment.
 #[binary_benchmark(
     setup = pinned_home(),
-    config = BinaryBenchmarkConfig::default()
-        .sandbox(Sandbox::new(true))
-        .tool(Callgrind::with_args([
-            "--toggle-collect=_dl_start",
-            "--toggle-collect=_dl_init",
-            "--toggle-collect=__libc_start_main*",
-            "--toggle-collect=start_thread",
-            "--toggle-collect=__nptl_deallocate_tsd",
-        ]))
+    config = engine_bench_config()
 )]
 fn engine_info_on_auto() -> gungraun::Command {
     gungraun::Command::new(startup_executable())
@@ -145,7 +160,9 @@ fn engine_info_on_auto() -> gungraun::Command {
 
 #[binary_benchmark(
     setup = pinned_home(),
-    config = BinaryBenchmarkConfig::default().sandbox(Sandbox::new(true))
+    config = BinaryBenchmarkConfig::default()
+        .sandbox(Sandbox::new(true))
+        .tool(Callgrind::with_args(["--toggle-collect=main"]))
 )]
 fn version() -> gungraun::Command {
     gungraun::Command::new(startup_executable())
@@ -156,7 +173,9 @@ fn version() -> gungraun::Command {
 
 binary_benchmark_group!(
     name = startup,
-    benchmarks = [attached_engine_answers_hello, engine_info_on_auto, version]
+    benchmarks = [attached_engine_answers_hello, engine_info_on_auto]
 );
 
-main!(binary_benchmark_groups = startup);
+binary_benchmark_group!(name = startup_code, benchmarks = [version]);
+
+main!(binary_benchmark_groups = [startup, startup_code]);

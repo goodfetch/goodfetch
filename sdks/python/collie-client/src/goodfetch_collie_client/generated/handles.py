@@ -552,6 +552,21 @@ class AsyncPage(AsyncPageLocators):
         """Its `session`, which every answer that opens a `page` names, answered without a call: the `session` that opened or told of it, or the one its opener keeps (ADRs 0078, 0092)."""
         return self._session
 
+    async def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
+        """Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.aria_snapshot")
+        params = models.PageAriaSnapshotParams(page_id=self._host.id)
+        if not isinstance(boxes, NotGiven):
+            params.boxes = boxes
+        if not isinstance(depth, NotGiven):
+            params.depth = depth
+        if not isinstance(mode, NotGiven):
+            params.mode = None if mode is None else models.AriaSnapshotMode(mode)
+        return result_of(models.AriaSnapshot, await self._host.call("page.aria_snapshot", params)).snapshot
+
     async def close(self, *, run_before_unload: bool | None | NotGiven = not_given) -> None:
         """Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.
 
@@ -908,6 +923,21 @@ class AsyncLocator(AsyncLocatorMethods):
         """Takes what it reaches its engine through; a program never constructs one."""
         self._host = host
         super().__init__(host, "locator", "locator")
+
+    async def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
+        """Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.aria_snapshot")
+        params = models.LocatorAriaSnapshotParams(locator=self._host.id)
+        if not isinstance(boxes, NotGiven):
+            params.boxes = boxes
+        if not isinstance(depth, NotGiven):
+            params.depth = depth
+        if not isinstance(mode, NotGiven):
+            params.mode = None if mode is None else models.AriaSnapshotMode(mode)
+        return result_of(models.AriaSnapshot, await self._host.call("locator.aria_snapshot", params)).snapshot
 
     async def blur(self) -> models.Acted:
         """Blurs the element the locator matches once it is attached and unique (ADR 0085).
@@ -1797,6 +1827,21 @@ class Page(PageLocators):
         """Its `session`, which every answer that opens a `page` names, answered without a call: the `session` that opened or told of it, or the one its opener keeps (ADRs 0078, 0092)."""
         return self._session
 
+    def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
+        """Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.aria_snapshot")
+        params = models.PageAriaSnapshotParams(page_id=self._host.id)
+        if not isinstance(boxes, NotGiven):
+            params.boxes = boxes
+        if not isinstance(depth, NotGiven):
+            params.depth = depth
+        if not isinstance(mode, NotGiven):
+            params.mode = None if mode is None else models.AriaSnapshotMode(mode)
+        return result_of(models.AriaSnapshot, self._host.call("page.aria_snapshot", params)).snapshot
+
     def close(self, *, run_before_unload: bool | None | NotGiven = not_given) -> None:
         """Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.
 
@@ -2153,6 +2198,21 @@ class Locator(LocatorMethods):
         """Takes what it reaches its engine through; a program never constructs one."""
         self._host = host
         super().__init__(host, "locator", "locator")
+
+    def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
+        """Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.aria_snapshot")
+        params = models.LocatorAriaSnapshotParams(locator=self._host.id)
+        if not isinstance(boxes, NotGiven):
+            params.boxes = boxes
+        if not isinstance(depth, NotGiven):
+            params.depth = depth
+        if not isinstance(mode, NotGiven):
+            params.mode = None if mode is None else models.AriaSnapshotMode(mode)
+        return result_of(models.AriaSnapshot, self._host.call("locator.aria_snapshot", params)).snapshot
 
     def blur(self) -> models.Acted:
         """Blurs the element the locator matches once it is attached and unique (ADR 0085).

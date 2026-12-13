@@ -114,6 +114,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 # RFC 8785, the canonical JSON each Audit log entry's hash covers (ADR 0016).
 serde_json_canonicalizer.workspace = true
+# RFC 9651 structured-field dictionary parsing for `Content-Usage` (`aipref-attach-05`).
+sfv.workspace = true
 sha2.workspace = true
 # The per-install layout's VFS, which keeps each Run's run file inside the
 # install database (ADR 0002), registered with the SQLite rusqlite bundles.
@@ -216,6 +218,24 @@ loom.workspace = true
 [[example]]
 name = "counts-engine"
 path = "examples/counts.rs"
+
+# On-demand wall-time SQLite WAL checkpoint-tail and Response Cache eviction
+# benchmarks (Spec #4662 / ticket #4700): kept as examples so `xtask perf`
+# never runs disk-backed stress loops under Valgrind and PR merge gates stay fast.
+[[example]]
+name = "wal-checkpoint-tail"
+path = "examples/wal_checkpoint_tail.rs"
+
+[[example]]
+name = "response-cache-eviction"
+path = "examples/response_cache_eviction.rs"
+
+# On-demand real-PID Resource governor control-loop stress benchmark
+# (Spec #4662 / ticket #4701): kept as an example so `xtask perf` never runs
+# real-PID stress loops under Valgrind and PR merge gates stay fast.
+[[example]]
+name = "governor-stress"
+path = "examples/governor_stress.rs"
 
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]

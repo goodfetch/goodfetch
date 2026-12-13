@@ -86,6 +86,30 @@ expression: "serde_json::to_string_pretty(&output).unwrap()"
     },
     {
       "applied": true,
+      "key": "timeout.challenge",
+      "layer": "default",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "user_settable": true,
+      "value": 180000,
+      "weakens": false
+    },
+    {
+      "applied": true,
+      "key": "timeout.challenge_wait",
+      "layer": "default",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "user_settable": true,
+      "value": 15000,
+      "weakens": false
+    },
+    {
+      "applied": true,
       "key": "timeout.close",
       "layer": "default",
       "products": [

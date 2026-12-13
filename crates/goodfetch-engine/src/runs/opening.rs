@@ -75,6 +75,7 @@ pub(super) struct StartedActivation {
     pub(super) state: RunState,
     pub(super) charging: Charging,
     pub(super) connection: Option<ConnectionId>,
+    pub(super) behind_gateway: bool,
     pub(super) settings: Option<RunSettings>,
     pub(super) keys: Keys,
     pub(super) extra_limit_scopes: Vec<LimitScope>,
@@ -100,6 +101,7 @@ pub(super) struct ResumedActivation {
     pub(super) folder: PathBuf,
     pub(super) state: RunState,
     pub(super) connection: Option<ConnectionId>,
+    pub(super) behind_gateway: bool,
     pub(super) settings: Option<RunSettings>,
     pub(super) keys: Keys,
     pub(super) extra_limit_scopes: Vec<LimitScope>,
@@ -176,6 +178,7 @@ pub(super) struct DiskParts {
     pub(super) folder: PathBuf,
     pub(super) owner: Arc<TaskOwner>,
     pub(super) clock: Clock,
+    pub(super) lock_retry_total: std::time::Duration,
     pub(super) vfs: Option<String>,
     pub(super) install: Option<Arc<InstallDatabase>>,
     pub(super) index: RunIndex,
@@ -190,6 +193,8 @@ pub(super) struct Disk {
     owner: Arc<TaskOwner>,
     /// What its retries wait on.
     clock: Clock,
+    /// Total backoff budget for writer-lock retries (ADR 0059).
+    lock_retry_total: std::time::Duration,
     /// The VFS run files open through.
     vfs: Option<String>,
     /// The install database, in the per-install layout.
@@ -209,6 +214,7 @@ impl Disk {
             folder: parts.folder,
             owner: parts.owner,
             clock: parts.clock,
+            lock_retry_total: parts.lock_retry_total,
             vfs: parts.vfs,
             install: parts.install,
             index: parts.index,
@@ -366,6 +372,7 @@ impl Disk {
             owner: &self.owner,
             clock: &self.clock,
             entropy,
+            lock_retry_total: self.lock_retry_total,
         };
         let discarded = discard::discard_unclean(
             discarding,
@@ -464,7 +471,12 @@ impl Disk {
         let taken = match try_lock(owner, folder).await {
             Ok(Some(lock)) => Ok(Some(lock)),
             // Only a retry draws from the `Entropy`.
-            Ok(None) => retried(&self.clock, entropy, || try_lock(owner, folder)).await,
+            Ok(None) => {
+                retried(&self.clock, entropy, self.lock_retry_total, || {
+                    try_lock(owner, folder)
+                })
+                .await
+            }
             Err(error) => Err(error),
         };
         match taken {
@@ -754,6 +766,7 @@ pub(super) struct OpeningParts {
     pub(super) entropy: Entropy,
     pub(super) host: Arc<dyn OpeningHost>,
     pub(super) connection: Option<ConnectionId>,
+    pub(super) behind_gateway: bool,
     pub(super) limits: Arc<Limits>,
     pub(super) governor: Governor,
     pub(super) essential: Vec<PathBuf>,
@@ -774,6 +787,7 @@ pub(super) struct Opening {
     entropy: Entropy,
     host: Arc<dyn OpeningHost>,
     connection: Option<ConnectionId>,
+    behind_gateway: bool,
     limits: Arc<Limits>,
     governor: Governor,
     /// The folders of the essential writes it reads afresh (ADR 0122).
@@ -804,6 +818,7 @@ impl Opening {
             entropy: parts.entropy,
             host: parts.host,
             connection: parts.connection,
+            behind_gateway: parts.behind_gateway,
             limits: parts.limits,
             governor: parts.governor,
             essential: parts.essential,
@@ -950,6 +965,7 @@ impl Opening {
                 state,
                 charging,
                 connection: self.connection,
+                behind_gateway: self.behind_gateway,
                 settings,
                 keys,
                 extra_limit_scopes,
@@ -1184,6 +1200,7 @@ impl Opening {
                 folder,
                 state,
                 connection: self.connection,
+                behind_gateway: self.behind_gateway,
                 settings,
                 keys,
                 extra_limit_scopes,

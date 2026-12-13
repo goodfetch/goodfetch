@@ -46,9 +46,9 @@ use jiff::Timestamp;
 use rusqlite::{Connection, Row};
 
 pub use self::authority::{
-    DEFAULT_REDIRECT_HEARTBEAT_TTL_MS, PeerLedgerClient, RedirectClient, Refusal, SliceAuthority,
-    check_redirect_heartbeat, from_wire_holder, from_wire_limit, from_wire_sizing, from_wire_slice,
-    is_group_redirect, parse_redirect, to_wire_holder, to_wire_limit, to_wire_sizing,
+    PeerLedgerClient, RedirectClient, Refusal, SliceAuthority, check_redirect_heartbeat,
+    from_wire_holder, from_wire_limit, from_wire_sizing, from_wire_slice, is_group_redirect,
+    parse_redirect, to_wire_holder, to_wire_limit, to_wire_sizing,
 };
 use self::changes::Changes;
 pub use self::charging::{
@@ -74,9 +74,6 @@ pub const TARGET: &str = "goodfetch::ledger";
 /// How many prepared statements a connection keeps: more than the ledger
 /// has, so a kept connection prepares none twice.
 const STATEMENTS: usize = 32;
-
-/// How long a transaction waits for another engine's.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The tables of this version. A newer minor only adds tables and columns,
 /// each column with a default, so these statements keep working on its
@@ -410,6 +407,7 @@ pub struct Ledger {
     changes: Arc<Changes>,
     /// Optional group-ledger authority and own redirect-row owner name.
     group: Arc<GroupHooks>,
+    settings: Option<crate::settings::Settings>,
 }
 
 impl Ledger {
@@ -422,7 +420,30 @@ impl Ledger {
             vfs,
             work: CountedWork::default(),
             group: Arc::new(GroupHooks::default()),
+            settings: None,
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        )
+    }
+
+    fn redirect_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().peer_redirect_timeout,
+            |settings| settings.waits_now().peer_redirect_timeout,
+        )
     }
 
     /// Installs or clears the group [`SliceAuthority`] used by a non-lead
@@ -557,7 +578,9 @@ impl Ledger {
                 continue;
             }
             check_redirect_heartbeat(row, &parsed, now)?;
-            return Ok(Some(Arc::new(RedirectClient::new(parsed))));
+            return Ok(Some(Arc::new(
+                RedirectClient::new(parsed).with_timeout(self.redirect_timeout()),
+            )));
         }
         Ok(None)
     }
@@ -797,7 +820,7 @@ impl Ledger {
         let connection = File::new(&self.path, self.vfs.as_deref()).open(&Opening {
             folder,
             access,
-            wait: Wait::Busy(BUSY_TIMEOUT),
+            wait: Wait::Busy(self.busy_timeout()),
             durability: Durability::SYNCED,
             counting: Some(Counting {
                 work: &self.work,

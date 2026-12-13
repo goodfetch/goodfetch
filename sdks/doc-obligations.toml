@@ -69,18 +69,16 @@ pending = "Area 9 builds the AI verbs (ADR 0091)."
 
 [[obligation]]
 text = "A read never scrolls (ADR 0121)"
-operations = [
-  "page.observe",
-  "page.extract",
-  "page.aria_snapshot",
-  "locator.aria_snapshot",
-]
-pending = "Area 9 builds the AI verbs and the aria snapshot (ADR 0091)."
+operations = ["page.aria_snapshot", "locator.aria_snapshot"]
+
+[[obligation]]
+text = "A read never scrolls (ADR 0121)"
+operations = ["page.observe", "page.extract"]
+pending = "Area 9 builds the AI verbs (ADR 0091)."
 
 [[obligation]]
 text = "In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121)."
 operations = ["page.aria_snapshot", "locator.aria_snapshot"]
-pending = "Area 9 builds the aria snapshot and its count line (ADR 0121)."
 
 [[obligation]]
 text = "When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121)."

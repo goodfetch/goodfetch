@@ -19,7 +19,7 @@ use goodfetch_test_support::{
 use serde_json::Value;
 
 /// Every surface the consistency probes read.
-const SURFACES: [&str; 28] = [
+const SURFACES: [&str; 39] = [
     "user_agent",
     "app_version",
     "platform",
@@ -39,9 +39,20 @@ const SURFACES: [&str; 28] = [
     "ua_bitness",
     "ua_model",
     "ua_wow64",
+    "ua_form_factors",
     "ua_full_version_list",
     "webgl_vendor",
     "webgl_renderer",
+    "webgpu_adapter",
+    "cpu_nan_bytes",
+    "cpu_wasm_relaxed_simd",
+    "chrome_runtime_present",
+    "outer_inner_delta",
+    "pdf_viewer_enabled",
+    "plugins_mime_coherent",
+    "native_getter_integrity",
+    "match_media_prefers_color_scheme",
+    "intl_resolved_locale",
     "screen_width",
     "screen_height",
     "screen_avail_width",

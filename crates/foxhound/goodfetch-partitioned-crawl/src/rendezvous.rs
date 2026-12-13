@@ -9,6 +9,8 @@
 //! A [`PartitionMap`] is constructed once per `partition_map_epoch` and shared
 //! immutably across admission calls on that epoch (ADR 0140, F3).
 
+use std::collections::BTreeMap;
+
 use goodfetch_protocol::run::RunId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -33,6 +35,11 @@ pub struct PartitionMap {
     pub map_epoch: u64,
     /// Active Partition slots (always non-empty).
     pub slots: Vec<PartitionSlot>,
+    /// Explicit per-domain owner overrides (`domain_key -> partition_index`)
+    /// installed when a domain's primary rendezvous owner was already closed
+    /// (`Lifecycle::Finished`) during `runs adopt` (#4501).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub domain_overrides: BTreeMap<String, u32>,
 }
 
 impl PartitionMap {
@@ -47,13 +54,24 @@ impl PartitionMap {
             !slots.is_empty(),
             "invariant: a PartitionMap has at least one PartitionSlot"
         );
-        Self { map_epoch, slots }
+        Self {
+            map_epoch,
+            slots,
+            domain_overrides: BTreeMap::new(),
+        }
     }
 
-    /// Returns the Partition that owns `domain_key` under rendezvous hashing
-    /// (highest score wins, tie-broken deterministically by `member` name).
+    /// Returns the Partition that owns `domain_key`: any active override in
+    /// `domain_overrides` first, otherwise the highest rendezvous hash score
+    /// (tie-broken deterministically by `member` name).
     #[must_use]
     pub fn owner_of(&self, domain_key: &str) -> &PartitionSlot {
+        if !self.domain_overrides.is_empty()
+            && let Some(&partition) = self.domain_overrides.get(domain_key)
+            && let Some(slot) = self.slot(partition)
+        {
+            return slot;
+        }
         self.slots
             .iter()
             .max_by(|left, right| {
@@ -62,6 +80,42 @@ impl PartitionMap {
                     .then_with(|| left.member.cmp(&right.member))
             })
             .expect("invariant: PartitionMap always has at least one slot")
+    }
+
+    /// Returns all active Partition slots ranked for `domain_key`: any active
+    /// override in `domain_overrides` first, followed by all remaining slots in
+    /// descending rendezvous hash score order (tie-broken by `member` name).
+    #[must_use]
+    pub fn ranked_owners_of(&self, domain_key: &str) -> Vec<&PartitionSlot> {
+        let override_partition = self
+            .domain_overrides
+            .get(domain_key)
+            .copied()
+            .filter(|&partition| self.slot(partition).is_some());
+        let mut ranked: Vec<&PartitionSlot> = self.slots.iter().collect();
+        ranked.sort_by(|left, right| {
+            let left_override = override_partition == Some(left.partition);
+            let right_override = override_partition == Some(right.partition);
+            right_override
+                .cmp(&left_override)
+                .then_with(|| {
+                    rendezvous_score(&right.member, domain_key)
+                        .cmp(&rendezvous_score(&left.member, domain_key))
+                })
+                .then_with(|| right.member.cmp(&left.member))
+        });
+        ranked
+    }
+
+    /// Returns a new [`PartitionMap`] at `map_epoch + 1` with `domain_key`
+    /// pinned to `partition`, or `None` if `partition` is not an active slot.
+    #[must_use]
+    pub fn with_domain_override(&self, domain_key: String, partition: u32) -> Option<Self> {
+        self.slot(partition)?;
+        let mut next = self.clone();
+        next.map_epoch = self.map_epoch.saturating_add(1);
+        next.domain_overrides.insert(domain_key, partition);
+        Some(next)
     }
 
     /// Looks up a Partition slot by its index.
@@ -200,5 +254,47 @@ mod tests {
             }
             prop_assert_eq!(seen.len(), 3);
         }
+    }
+
+    #[test]
+    fn ranked_owners_and_domain_overrides_order_deterministically() {
+        let map = PartitionMap::new(1, make_slots(&["lead", "worker-a", "worker-b"]));
+        let ranked = map.ranked_owners_of("alpha.test");
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0], map.owner_of("alpha.test"));
+        for pair in ranked.windows(2) {
+            let left = (
+                rendezvous_score(&pair[0].member, "alpha.test"),
+                pair[0].member.as_str(),
+            );
+            let right = (
+                rendezvous_score(&pair[1].member, "alpha.test"),
+                pair[1].member.as_str(),
+            );
+            assert!(
+                left > right,
+                "ranked owners must descend: {left:?} vs {right:?}"
+            );
+        }
+
+        let second = ranked[1].partition;
+        let overridden = map
+            .with_domain_override("alpha.test".to_owned(), second)
+            .expect("valid slot partition");
+        assert_eq!(overridden.map_epoch, 2);
+        assert_eq!(overridden.owner_of("alpha.test").partition, second);
+        let overridden_ranked = overridden.ranked_owners_of("alpha.test");
+        assert_eq!(overridden_ranked.len(), 3);
+        assert_eq!(overridden_ranked[0].partition, second);
+        assert_eq!(
+            overridden.owner_of("beta.test"),
+            map.owner_of("beta.test"),
+            "override for alpha.test must not move beta.test"
+        );
+        assert!(
+            overridden
+                .with_domain_override("alpha.test".to_owned(), 99)
+                .is_none()
+        );
     }
 }

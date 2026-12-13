@@ -327,6 +327,11 @@ pub struct RequestTiming {
     pub answered_microseconds: Option<u64>,
 }
 
+/// The `"mode"` tag emitted by `GET /observations` when the Proving ground
+/// runs with `--benchmark-observations`, indicating lock-free per-host counters
+/// without per-request arrays (#4689).
+pub const OBSERVATIONS_MODE_BENCHMARK_COUNTERS: &str = "benchmark_counters";
+
 /// The targets the engine and the browser ask a site for on their own: the
 /// robots.txt read of a document's origin (ADR 0086) and Chromium's icon.
 pub const OWN_TARGETS: [&str; 2] = ["/robots.txt", "/favicon.ico"];
@@ -350,13 +355,28 @@ impl ReceivedRequests {
     ///
     /// # Errors
     ///
-    /// When the observations hold no list of requests, or a request this
+    /// When the observations were captured in `benchmark_counters` mode (or
+    /// another non-full mode), hold no list of requests, or hold a request this
     /// format does not describe.
     pub fn read(observations: &Value) -> Result<Self, serde_json::Error> {
         /// The part of the observations that lists the requests.
         #[derive(Deserialize)]
         struct Listed {
             requests: Vec<ObservedRequest>,
+        }
+        if let Some(mode) = observations.get("mode").and_then(Value::as_str) {
+            if mode == OBSERVATIONS_MODE_BENCHMARK_COUNTERS {
+                return Err(serde::de::Error::custom(
+                    "observations were captured in `benchmark_counters` mode, which omits \
+                     per-request arrays; rerun goodfetch-proving-ground without \
+                     --benchmark-observations",
+                ));
+            }
+            if mode != "full" {
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported observations mode `{mode}`; expected full per-request observations"
+                )));
+            }
         }
         Listed::deserialize(observations).map(|listed| Self(listed.requests))
     }

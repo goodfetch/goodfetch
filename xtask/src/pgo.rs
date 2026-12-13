@@ -11,11 +11,13 @@
 )]
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
+use sha2::{Digest as _, Sha256};
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
@@ -23,6 +25,7 @@ use crate::test_tools::{self, Tool, ToolManifest};
 
 #[cfg(target_os = "linux")]
 mod guided;
+mod matrix;
 mod order;
 mod refresh;
 #[cfg(target_os = "linux")]
@@ -30,12 +33,40 @@ mod touch;
 mod training;
 mod validate;
 
+/// Supported Linux static-musl targets for PGO profiles and order files
+/// (`x86_64-musl` and `aarch64-musl`, Spec #4669 / #4686).
+pub(crate) const SUPPORTED_TARGETS: [&str; 2] =
+    ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+
+/// Resolves an optional `--target` flag (defaulting to the host's shipped
+/// target) and rejects unsupported non-PGO targets fail-closed.
+pub(crate) fn resolve_supported_target(requested: Option<&str>) -> Result<String> {
+    let target = requested
+        .map(str::to_owned)
+        .or_else(test_tools::shipped_target)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no PGO target specified and this host ships no musl build; pass --target ({})",
+                SUPPORTED_TARGETS.join(" or ")
+            )
+        })?;
+    if !SUPPORTED_TARGETS.contains(&target.as_str()) {
+        anyhow::bail!(
+            "unsupported PGO target `{target}`; supported targets: {}",
+            SUPPORTED_TARGETS.join(", ")
+        );
+    }
+    Ok(target)
+}
+
 /// Where the committed profile and order file of a target are.
 const COMMITTED: &str = "ci/pgo";
 /// The merged profile's name in its folder.
 const PROFILE: &str = "merged.profdata";
 /// The order file's name in its folder.
 const ORDER: &str = "order.txt";
+/// The training manifest's name in its folder.
+const MANIFEST: &str = "manifest.json";
 /// The share of the order file's symbols, in percent, below which a build
 /// is not the one the profile was trained on: halfway between the 90% a
 /// build held of the 2026-11-14 profile's symbols in the crates whose names
@@ -71,6 +102,9 @@ pub(crate) enum Command {
     /// turn, on scenario 1 and on each Product's held-out workload, and
     /// prints each one's median wall time.
     Validate(validate::Arguments),
+    /// On-demand musl-PIE vs glibc cold-start and install-to-first-verified-page
+    /// comparison matrix emitting tagged `Metric<T>` and `HostIdentityHard` JSON.
+    Matrix(matrix::Arguments),
 }
 
 #[derive(Args)]
@@ -85,6 +119,7 @@ pub(crate) struct CheckArguments {
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
+    training::verify_workload_disjointness()?;
     match command {
         Command::Check(arguments) => {
             let target = arguments.target.clone().or_else(test_tools::shipped_target);
@@ -97,12 +132,30 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Refresh(arguments) => refresh::refresh(&arguments, environment),
         Command::Train(arguments) => refresh::train(&arguments, environment),
         Command::Validate(arguments) => validate::validate(&arguments, environment),
+        Command::Matrix(arguments) => matrix::run(&arguments, environment),
     }
 }
 
 /// The folder of `target`'s committed profile and order file.
 fn committed(root: &Path, target: &str) -> PathBuf {
     root.join(COMMITTED).join(target)
+}
+
+/// The SHA-256 of the file at `path`, in lowercase hexadecimal.
+pub(crate) fn sha256(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            return Ok(format!("{:x}", digest.finalize()));
+        }
+        digest.update(&buffer[..read]);
+    }
 }
 
 /// The text of a committed file, stored compressed with zstd as
@@ -141,6 +194,19 @@ fn read_committed(path: &Path) -> Result<Option<String>> {
 /// none to make for a target with no committed order file, whose build is
 /// not ordered.
 fn check_order(root: &Path, tools: &Path, target: Option<&str>) -> Result<Vec<Finding>> {
+    let mut findings = Vec::new();
+    if let Some(target_name) = target {
+        let manifest_path = committed(root, target_name).join(MANIFEST);
+        if manifest_path.is_file()
+            && let Err(err) = refresh::verify_training_manifest(&manifest_path, target_name)
+        {
+            findings.push(Finding::new(
+                "invalid-pgo-manifest",
+                manifest_path.display().to_string(),
+                format!("{err:#}"),
+            ));
+        }
+    }
     let Some(order) = target
         .map(|target| read_committed(&committed(root, target).join(ORDER)))
         .transpose()?
@@ -151,11 +217,10 @@ fn check_order(root: &Path, tools: &Path, target: Option<&str>) -> Result<Vec<Fi
             target.unwrap_or("host"),
             "the target has no committed order file, so its release build is not ordered",
         )]);
-        return Ok(Vec::new());
+        return Ok(findings);
     };
     let order: Vec<String> = order.lines().map(str::to_owned).collect();
     let manifest = ToolManifest::read(tools)?;
-    let mut findings = Vec::new();
     // Every symbol the Products' maps place, while each one has a map.
     let mut built = Some(HashSet::new());
     for tool in [Tool::Collie, Tool::Foxhound] {

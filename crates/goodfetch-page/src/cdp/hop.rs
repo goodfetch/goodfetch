@@ -16,6 +16,20 @@ use super::driver::cdp_response;
 use super::paused::{AuthChallenge, LoadingFailed, NotTaken, PausedRequest};
 use super::requests::PausedId;
 
+/// Maximum raw body bytes whose Base64 fits in one CDP pipe frame (192 MiB for
+/// a 256 MiB frame). Upper bound for the durable buffer cap on hidden
+/// browser-fetch hop pages (`Network.configureDurableMessages`).
+pub(crate) const MAX_DURABLE_BODY_BYTES: usize = goodfetch_cdp::MAX_FRAME / 4 * 3;
+
+/// Returns the durable network buffer byte cap for a browser-fetch hop page
+/// given `max_body_size` (`network.max_body_size`), bounded by
+/// [`MAX_DURABLE_BODY_BYTES`].
+pub(crate) fn durable_body_cap(max_body_size: u64) -> usize {
+    usize::try_from(max_body_size)
+        .unwrap_or(usize::MAX)
+        .min(MAX_DURABLE_BODY_BYTES)
+}
+
 /// What the browser-fetch tier follows of its page's events.
 #[derive(Debug)]
 pub(crate) enum HopEvent {
@@ -23,11 +37,27 @@ pub(crate) enum HopEvent {
     Paused(PausedRequest),
     /// A request was challenged.
     AuthRequired(AuthChallenge),
+    /// Wire response header bytes of the hop `network_id` from
+    /// `Network.responseReceivedExtraInfo.headersText`, matching the wire
+    /// headers counted by `Network.loadingFinished.encodedDataLength` before
+    /// `Fetch.continueResponse` rewrites response headers.
+    ResponseHeaderBytes {
+        network_id: String,
+        header_encoded: u64,
+    },
     /// The response of the hop `network_id` arrived, from the network or,
-    /// unless `from_the_network`, from the cache or a service worker.
+    /// unless `from_the_network`, from the cache or a service worker, with
+    /// `header_encoded` header bytes reported by CDP on
+    /// `Network.responseReceived`.
     ResponseReceived {
         network_id: String,
         from_the_network: bool,
+        header_encoded: u64,
+    },
+    /// Decoded body bytes arrived for `network_id`.
+    DataReceived {
+        network_id: String,
+        data_length: u64,
     },
     /// The hop `network_id`'s body ended whole, after `encoded` bytes on
     /// the wire as the browser counts them.
@@ -57,10 +87,27 @@ impl HopEvents {
             if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
                 return Some(HopEvent::AuthRequired(AuthChallenge::of(required)));
             }
+            if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>()
+                && let Some(text) = extra.headers_text.as_deref()
+                && !text.is_empty()
+                && let Ok(header_encoded) = u64::try_from(text.len())
+            {
+                return Some(HopEvent::ResponseHeaderBytes {
+                    network_id: extra.request_id,
+                    header_encoded,
+                });
+            }
             if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
                 return Some(HopEvent::ResponseReceived {
                     from_the_network: cdp_response::from_the_network(&received.response),
+                    header_encoded: cdp_response::header_encoded_bytes(&received.response),
                     network_id: received.request_id,
+                });
+            }
+            if let Some(data) = event.read::<network::DataReceivedEvent>() {
+                return Some(HopEvent::DataReceived {
+                    network_id: data.request_id,
+                    data_length: u64::try_from(data.data_length).unwrap_or(0),
                 });
             }
             if let Some(finished) = event.read::<network::LoadingFinishedEvent>() {
@@ -107,12 +154,20 @@ impl CdpPage {
     /// # Errors
     ///
     /// The code of opening a page when the browser refuses.
-    pub(crate) async fn isolate_opening(&self) -> Result<(), CallError> {
+    pub(crate) async fn isolate_opening(&self, max_body_size: u64) -> Result<(), CallError> {
         self.page
             .opening_command(&emulation::SetScriptExecutionDisabledParams { value: true })
             .await?;
         self.page
             .opening_command(&network::SetBypassServiceWorkerParams { bypass: true })
+            .await?;
+        let max_bytes = i64::try_from(durable_body_cap(max_body_size))
+            .expect("invariant: durable_body_cap fits in i64");
+        self.page
+            .opening_command(&network::ConfigureDurableMessagesParams {
+                max_total_buffer_size: Some(max_bytes),
+                max_resource_buffer_size: Some(max_bytes),
+            })
             .await?;
         self.page
             .opening_command(&fetch::EnableParams {
@@ -229,5 +284,87 @@ impl CdpPage {
     /// [`NotTaken`] when it was closed already, or the page went first.
     pub(crate) async fn close_body_stream(&self, stream: BodyStream) -> Result<(), NotTaken> {
         self.taken(&io::CloseParams { handle: stream.0 }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_test_support::runtime;
+    use serde_json::json;
+
+    use super::{CdpPage, HopEvent};
+    use crate::cdp::driver::{PageDriver, replay};
+
+    #[test]
+    fn hop_events_emits_response_header_bytes_only_for_non_empty_headers_text() {
+        runtime().block_on(async {
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection);
+            let reading = driver.reading(None);
+            let mut events = CdpPage::of(&driver).hop_events();
+            let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+            let ((), ()) = tokio::join!(
+                async {
+                    played
+                        .send(&[
+                            // HTTP/2 response with absent headersText: skipped.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200
+                                }),
+                            ),
+                            // Empty headersText: skipped.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200,
+                                    "headersText": ""
+                                }),
+                            ),
+                            // HTTP/1.1 raw wire headers: emitted with exact byte length.
+                            replay::event(
+                                "Network.responseReceivedExtraInfo",
+                                json!({
+                                    "requestId": "req-1",
+                                    "blockedCookies": [],
+                                    "headers": {},
+                                    "resourceIPAddressSpace": "Public",
+                                    "statusCode": 200,
+                                    "headersText": headers
+                                }),
+                            ),
+                        ])
+                        .await;
+                    let first = events.next().await.expect("expected ResponseHeaderBytes");
+                    assert!(
+                        matches!(
+                            first,
+                            HopEvent::ResponseHeaderBytes {
+                                ref network_id,
+                                header_encoded,
+                            } if network_id == "req-1"
+                                && header_encoded == u64::try_from(headers.len()).expect("fits")
+                        ),
+                        "expected ResponseHeaderBytes, got {first:?}"
+                    );
+                    drop(events);
+                    drop(driver);
+                    drop(played);
+                },
+                async {
+                    let _ = tokio::join!(conn_driver.run(), reading);
+                },
+            );
+        });
     }
 }

@@ -1258,9 +1258,11 @@ impl RunSecrets {
                 Err(ProviderFailure::Busy { fix, retry_after }) => {
                     let wait = match retry_after {
                         Some(wait) => wait,
-                        None => {
-                            full_jitter(attempt, self.0.secrets.0.entropy.lock().await.next_u64())
-                        }
+                        None => full_jitter(
+                            attempt,
+                            self.0.secrets.0.entropy.lock().await.next_u64(),
+                            self.0.timeout,
+                        ),
                     };
                     if clock.now() + wait >= deadline {
                         return Err(unavailable(SecretFailure::ProviderFailed, fix));
@@ -1505,21 +1507,18 @@ fn lock_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// The first wait's cap before a busy provider is asked again.
-const FIRST_WAIT: Duration = Duration::from_millis(200);
-
-/// The longest cap on a wait before a busy provider is asked again.
-const LONGEST_WAIT: Duration = Duration::from_secs(5);
-
 /// The wait before the ask after `attempt`, the first being 1, drawn from
 /// `draw` with full jitter: any whole millisecond from none to the cap,
-/// [`FIRST_WAIT`] doubled at each attempt up to [`LONGEST_WAIT`].
-fn full_jitter(attempt: u32, draw: u64) -> Duration {
-    let cap = FIRST_WAIT
+/// derived from `timeout.secret` (`secret_first_wait` doubled at each attempt
+/// up to `secret_longest_wait`, ADR 0059).
+fn full_jitter(attempt: u32, draw: u64, timeout_secret: Duration) -> Duration {
+    let first = crate::waits::secret_first_wait(timeout_secret);
+    let longest = crate::waits::secret_longest_wait(timeout_secret);
+    let cap = first
         .saturating_mul(1_u32 << attempt.saturating_sub(1).min(16))
-        .min(LONGEST_WAIT);
+        .min(longest);
     let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
-    Duration::from_millis(draw % (cap_ms + 1))
+    Duration::from_millis(cap_ms.checked_add(1).map_or(draw, |m| draw % m))
 }
 
 /// Whether `one` and `other` are the same value, in time that depends only

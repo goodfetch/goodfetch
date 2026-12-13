@@ -60,26 +60,37 @@ EOF
   exit 75
 fi
 
-gate_json="${out_dir}/gate-output.json"
-set +e
 if [[ -n "$BENCH_CLI_BIN" ]]; then
-  "$BENCH_CLI_BIN" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
-  gate_status=$?
+  bench_bin="$BENCH_CLI_BIN"
 elif [[ -x "${repo_root}/target/release/goodfetch-bench" ]]; then
-  "${repo_root}/target/release/goodfetch-bench" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
-  gate_status=$?
-elif [[ -x "${repo_root}/target/debug/goodfetch-bench" ]]; then
-  "${repo_root}/target/debug/goodfetch-bench" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
-  gate_status=$?
+  bench_bin="${repo_root}/target/release/goodfetch-bench"
 else
-  cargo run --quiet --manifest-path "${repo_root}/Cargo.toml" -p goodfetch-bench --bin goodfetch-bench -- release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
-  gate_status=$?
+  echo "rc-benchmark: release binary not found at ${repo_root}/target/release/goodfetch-bench (debug binary fallback is forbidden; build with 'cargo build --release -p goodfetch-bench' or set BENCH_CLI_BIN)" >&2
+  exit 1
 fi
+
+fail_closed() {
+  if [[ "$gate_status" -ne 0 ]]; then
+    exit "$gate_status"
+  fi
+  exit 1
+}
+
+gate_json="${out_dir}/gate-output.json"
+rm -f "$gate_json"
+set +e
+"$bench_bin" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+gate_status=$?
 set -e
 
-if [[ ! -s "$gate_json" ]]; then
+if [[ ! -f "$gate_json" || ! -s "$gate_json" ]]; then
   echo "rc-benchmark: release-gate produced no output (exit ${gate_status})" >&2
-  exit "$gate_status"
+  fail_closed
+fi
+
+if ! jq -s -e 'length == 1 and (.[0] | type == "object") and (.[0].decision | type == "string") and (.[0].decision == "pass" or .[0].decision == "insufficient_data" or .[0].decision == "failed" or .[0].decision == "block")' "$gate_json" >/dev/null 2>&1; then
+  echo "rc-benchmark: release-gate produced invalid JSON or missing/unknown decision (exit ${gate_status})" >&2
+  fail_closed
 fi
 
 recorded_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -152,5 +163,13 @@ decision=$(jq -r '.decision // "unknown"' "$gate_json")
     jq -r '(.behind_competitors // [])[] | "| \(.product) | \(.family) | \(.competitor) | \(.metric) | \(.gap) | \(.measured_cause) | \(.next_cut) |"' "$gate_json"
   fi
 } >"${out_dir}/summary.md"
+
+if [[ "$gate_status" -eq 0 && "$decision" != "pass" ]]; then
+  echo "rc-benchmark: release-gate exited 0 with non-pass decision '${decision}'; failing closed" >&2
+  if [[ "$decision" == "insufficient_data" ]]; then
+    exit 75
+  fi
+  exit 1
+fi
 
 exit "$gate_status"

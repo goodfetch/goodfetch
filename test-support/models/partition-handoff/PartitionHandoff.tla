@@ -123,9 +123,10 @@ AckHandoff(d, from, to, e) ==
     /\ UNCHANGED <<mapEpoch, owner, admitting, inFlight, handoffFrom, handoffTo, handoffEpoch>>
 
 \* adopt_handoff: `runs adopt` completes a handoff from a removed member's kept
-\* volume directly to `to` once `from` has no in-flight fetches.
+\* volume directly to `to` once `from` has no in-flight fetches, including when
+\* `on_removal_drain` sent the handoff without receiving an acknowledgement.
 AdoptHandoff(d, from, to, e) ==
-    /\ handoffState[d] \in {"fenced", "drained"}
+    /\ handoffState[d] \in {"fenced", "drained", "sent"}
     /\ handoffFrom[d] = from
     /\ handoffTo[d] = to
     /\ handoffEpoch[d] = e

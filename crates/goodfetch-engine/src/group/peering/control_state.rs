@@ -16,7 +16,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -29,16 +28,12 @@ use goodfetch_protocol::settings::SettingsLayer;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
+use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::control_state::{ApplyOutcome, STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
 use crate::group::errors::{internal, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
-
-/// How long the Lead Daemon or a catching-up Group member waits before
-/// retrying a failed control-state push or sync.
-const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The two machine settings files replicated as read-mostly control-state
 /// stores (ADR 0055).
@@ -124,7 +119,7 @@ impl Peering {
         };
         let retry = async {
             if pending {
-                self.clock.sleep(RETRY_INTERVAL).await;
+                self.clock.sleep(self.waits().peer_control_retry).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -158,13 +153,9 @@ impl Peering {
                 lead_epoch,
                 versions,
             };
-            match ask_lead::<PeerControlStateSyncResult>(
-                &kept,
-                self.clock,
-                CONTROL_STATE_SYNC,
-                &params,
-            )
-            .await
+            match self
+                .ask_lead::<PeerControlStateSyncResult>(&kept, CONTROL_STATE_SYNC, &params)
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {
@@ -175,7 +166,7 @@ impl Peering {
                         tracing::warn!(%error, "failed to apply synced control-state snapshots");
                         tokio::select! {
                             () = owner.token().cancelled() => return,
-                            () = self.clock.sleep(RETRY_INTERVAL) => continue,
+                            () = self.clock.sleep(self.waits().peer_control_retry) => continue,
                         }
                     }
                     return;
@@ -189,7 +180,7 @@ impl Peering {
                     );
                     tokio::select! {
                         () = owner.token().cancelled() => return,
-                        () = self.clock.sleep(RETRY_INTERVAL) => {}
+                        () = self.clock.sleep(self.waits().peer_control_retry) => {}
                     }
                 }
             }
@@ -271,15 +262,15 @@ impl Peering {
                 lead_epoch,
                 snapshots,
             };
-            match ask_peer::<PeerControlStatePushResult>(
-                &kept,
-                &member.name,
-                &member.peer_address,
-                self.clock,
-                CONTROL_STATE_PUSH,
-                &params,
-            )
-            .await
+            match self
+                .ask_peer::<PeerControlStatePushResult>(
+                    &kept,
+                    &member.name,
+                    &member.peer_address,
+                    CONTROL_STATE_PUSH,
+                    &params,
+                )
+                .await
             {
                 Ok(answered) => {
                     if answered.lead_epoch > lead_epoch {

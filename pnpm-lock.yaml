@@ -227,6 +227,7 @@ patchedDependencies:
   '@easyops-cn/autocomplete.js@0.38.1': 6df7d4471c4e22aa6dcf21f66cedfa7777b9384b2f61534c3fd5b1d1caa436eb
   '@easyops-cn/docusaurus-search-local@0.55.3': 01e97df8be13e67314f7d3911edf62ebc24f469f19f1f37f63c9060eb4dd3da4
   n8n-workflow@2.49.6: 13baa0ad7678fdbb8f79fd002e49765f1772e75492ffbfb702c1c2531cc849e9
+  nprogress@0.2.0: 578d3915270661afbe69e6c0c6f684857e538a7f4c475cf1e42f466f40fd86cc
 
 importers:
 
@@ -12917,7 +12918,7 @@ snapshots:
       copy-text-to-clipboard: 3.2.2
       infima: 0.2.0-alpha.45
       lodash: 4.18.1
-      nprogress: 0.2.0
+      nprogress: 0.2.0(patch_hash=578d3915270661afbe69e6c0c6f684857e538a7f4c475cf1e42f466f40fd86cc)
       postcss: 8.5.30
       prism-react-renderer: 2.4.1(react@19.3.1)
       prismjs: 1.30.0
@@ -19548,7 +19549,7 @@ snapshots:
       path-key: 4.0.0
       unicorn-magic: 0.3.0
 
-  nprogress@0.2.0: {}
+  nprogress@0.2.0(patch_hash=578d3915270661afbe69e6c0c6f684857e538a7f4c475cf1e42f466f40fd86cc): {}
 
   nth-check@2.1.1:
     dependencies:

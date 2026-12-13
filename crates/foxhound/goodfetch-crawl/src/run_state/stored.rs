@@ -100,8 +100,9 @@ pub(crate) type Opening = (Tally, Option<Whole>, OpenedRevisits);
 /// An outcome's job, queued, which answers once it is written.
 pub(crate) type QueuedEnd = Pin<Box<dyn Future<Output = EndWritten> + Send>>;
 
-/// How an attempt's outcome is written: it ends one attempt. The bytes of
-/// its rows are not counted before its job runs.
+/// How an attempt's outcome is written: it ends one attempt. Accepted row bytes
+/// written by its job are reported dynamically from its savepoint via
+/// [`goodfetch_engine::run_state::ReservedWrite::write_counting`].
 const ATTEMPT_ENDED: Syncing = Syncing::Attempt { ended: 1, bytes: 0 };
 
 /// How a handler's call staged with its attempt is written: as part of the
@@ -246,7 +247,7 @@ impl Stored {
         let this = self.clone();
         match ask {
             Ask::Seed { seed, answer } => {
-                let written = self.writer.write(move |connection| {
+                let written = self.writer.write_one_off(move |connection| {
                     let mut positions = Positions::keying(connection, this.keys.clone())?;
                     let admitted = this.intake.admitting(|| {
                         admission::seed(
@@ -263,7 +264,7 @@ impl Stored {
                 return Some(answered(answer, written.await));
             }
             Ask::Seeds { seeds, answer } => {
-                let written = self.writer.write(move |connection| {
+                let written = self.writer.write_one_off(move |connection| {
                     let mut positions = Positions::keying(connection, this.keys.clone())?;
                     let admitted = this.intake.admitting(|| {
                         admission::seeds(
@@ -280,7 +281,7 @@ impl Stored {
             Ask::Readmit { blocked, answer } => {
                 let written = self
                     .writer
-                    .write(move |connection| this.readmit(connection, blocked));
+                    .write_one_off(move |connection| this.readmit(connection, blocked));
                 return Some(answered(answer, written.await));
             }
             Ask::StagedSeed {
@@ -733,6 +734,62 @@ impl Stored {
             .map_or(0, goodfetch_frontier::UnwrittenVisits::bytes)
     }
 
+    /// Whether each attempt commits in a batch of its own (`per_attempt`).
+    pub(super) fn per_attempt(&self) -> bool {
+        self.writer.per_attempt()
+    }
+
+    /// Whether at least one batch threshold (`pages`, `interval`, `bytes`) is
+    /// active on the batched path.
+    pub(super) fn has_batch_threshold(&self) -> bool {
+        self.writer.has_batch_threshold()
+    }
+
+    /// The Run's configured `run_state.memory.budget`.
+    pub(super) fn memory_budget(&self) -> u64 {
+        self.writer.memory_budget()
+    }
+
+    /// Whether the writer holds an uncommitted open batch transaction.
+    pub(super) fn has_open_batch(&self) -> bool {
+        self.writer.has_open_batch()
+    }
+
+    /// Accepted row bytes accumulated in the currently open uncommitted batch.
+    pub(super) fn open_batch_bytes(&self) -> u64 {
+        self.writer.open_batch_bytes()
+    }
+
+    /// Sets whether the governor currently reports memory pressure on the
+    /// Frontier's shared budget.
+    pub(super) fn set_memory_pressure(&self, under_pressure: bool) {
+        if let Some(budget) = self.shared_budget() {
+            budget.set_pressure(under_pressure);
+        }
+    }
+
+    /// Whether memory pressure is currently active on the shared budget.
+    pub(super) fn under_memory_pressure(&self) -> bool {
+        self.shared_budget()
+            .is_some_and(|budget| budget.under_pressure())
+    }
+
+    /// Evicts committed Frontier entries while keeping uncommitted pending
+    /// entries intact.
+    pub(super) fn evict_committed(&self) {
+        if let Some(unwritten) = self.invariants.frontier().unwritten() {
+            unwritten.evict_committed();
+        }
+    }
+
+    /// Prunes newly committed Frontier entries and evicts committed entries
+    /// down to the configured memory budget.
+    pub(super) fn prune_frontier(&self) {
+        if let Some(unwritten) = self.invariants.frontier().unwritten() {
+            unwritten.prune_to_budget();
+        }
+    }
+
     /// The first `at_once` work items not keyed yet, in order: each one's
     /// URL, and how it waits once keyed, its key still empty.
     ///
@@ -1019,15 +1076,22 @@ impl Stored {
         let recorder = self.recorder.clone();
         match self.writer.reserve().await {
             Ok(place) => {
-                let written = place.write_with(
-                    ATTEMPT_ENDED,
-                    self.ran(move |connection| {
-                        if let Some(recorder) = recorder.as_ref() {
-                            recorder.flush_staged(connection)?;
-                        }
-                        outcome.write(connection)
-                    }),
-                );
+                let commits = self.writer.commits();
+                let written = place.write_counting(ATTEMPT_ENDED, move |connection| {
+                    let commits = *commits.borrow();
+                    if let Some(recorder) = recorder.as_ref() {
+                        recorder.flush_staged(connection)?;
+                    }
+                    let written = outcome.write(connection)?;
+                    let bytes = written.bytes;
+                    Ok((
+                        Ran {
+                            answer: written,
+                            commits,
+                        },
+                        bytes,
+                    ))
+                });
                 Box::pin(async move { written.await.map_err(StateError::from) })
             }
             Err(error) => Box::pin(std::future::ready(Err(error.into()))),
@@ -1215,8 +1279,10 @@ impl Stored {
             .await?)
     }
 
-    /// Exports and removes moving `domains` from the sealed run file and
-    /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
+    /// Exports moving `domains` from the sealed run file without deleting
+    /// source rows pre-RPC, marks them as draining out in `invariants`, and
+    /// reads the current [`Tally`] (ADR 0054, ADR 0142, #4475). Source rows
+    /// are removed post-ack by [`crate::CrawlRuntime::commit_drained_domain`].
     pub(super) async fn export_and_remove_domains(
         &self,
         domains: Vec<String>,
@@ -1225,12 +1291,17 @@ impl Stored {
         Ok(self
             .writer
             .write(move |connection| {
-                let snapshots =
-                    work_items::export_and_remove_domains(connection, &invariants, &domains)?;
+                let snapshots = work_items::export_domains(connection, &domains)?;
                 let tally = Tally::read(connection)?;
+                invariants.mark_draining_out(&domains);
                 Ok((snapshots, tally))
             })
             .await?)
+    }
+
+    /// The crawl's shared [`Invariants`].
+    pub(super) fn invariants(&self) -> &Invariants {
+        &self.invariants
     }
 
     /// Lists every distinct domain key persisted in the sealed run file

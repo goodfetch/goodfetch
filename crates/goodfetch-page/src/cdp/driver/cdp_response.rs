@@ -171,6 +171,18 @@ pub(crate) fn encoded_bytes(encoded: f64) -> Option<u64> {
     (encoded.is_finite() && encoded >= 1.0).then_some(encoded as u64)
 }
 
+/// The wire bytes of a response's headers reported on
+/// `Network.responseReceived`, falling back to `headersText` when
+/// `encodedDataLength` is absent or zero.
+pub(crate) fn header_encoded_bytes(response: &network::Response) -> u64 {
+    encoded_bytes(response.encoded_data_length).unwrap_or_else(|| {
+        response
+            .headers_text
+            .as_deref()
+            .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+    })
+}
+
 /// Whether `response`, as the browser handed it to the page, came from
 /// the network: an `http:` or `https:` response that neither a cache nor
 /// a service worker answered, so its load counts the bytes it took.
@@ -234,8 +246,9 @@ pub(crate) struct PastAMessage;
 
 /// The body of the response `driver`'s page paused at `id`, after any
 /// content coding, read whole in one message (`Fetch.getResponseBody`):
-/// empty, and logged why, when the browser gives none or gives one whose
-/// Base64 does not decode.
+/// `Ok(None)` when the browser gave none or gave Base64 that does not decode,
+/// and `Err(PastAMessage)` when the browser's answer was past what one
+/// message carries.
 ///
 /// # Errors
 ///
@@ -245,27 +258,6 @@ pub(crate) struct PastAMessage;
 /// # Cancel safety
 ///
 /// Dropping the future loses the read; the response stays paused.
-pub(crate) async fn whole_body(driver: &PageDriver, id: &str) -> Result<Vec<u8>, PastAMessage> {
-    match read_whole(driver, id).await {
-        Ok(body) => Ok(body),
-        Err(Unread::PastAMessage) => Err(PastAMessage),
-        Err(Unread::Missing) => Ok(Vec::new()),
-    }
-}
-
-/// The body of the response `driver`'s page paused at `id`, after any
-/// content coding, as [`whole_body`] reads it: `Ok(None)` when the browser
-/// gave none or gave Base64 that does not decode, and `Err(PastAMessage)`
-/// when the browser's answer was past what one message carries.
-///
-/// # Errors
-///
-/// [`PastAMessage`] when the browser's answer was past what one message
-/// carries.
-///
-/// # Cancel safety
-///
-/// As [`whole_body`]'s.
 pub(crate) async fn whole_body_if_read(
     driver: &PageDriver,
     id: &str,

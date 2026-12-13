@@ -220,20 +220,6 @@ pub fn storage_critical_stop_notification(
     }
 }
 
-/// Retry backoff when a cookie-expiry Notification fails delivery or the store
-/// cannot be read transiently.
-const COOKIE_EXPIRY_RETRY_BACKOFF: Duration = Duration::from_secs(60);
-
-/// How often a non-lead Group member re-checks whether it has become the Lead
-/// Daemon so it can take over cookie-expiry timers (ADR 0056).
-const GROUP_LEAD_RECHECK: Duration = Duration::from_secs(30);
-
-/// Upper bound between rescans of `saved-identities.sqlite` so a Daemon picks
-/// up Saved identities written or refreshed by another process (such as CLI
-/// `identity import` or an Attached engine), and so far-future cookie expiries
-/// never overflow Tokio's timer wheel.
-const CROSS_PROCESS_RESCAN: Duration = Duration::from_hours(1);
-
 /// Builds ADR 0056's `identity_cookie_expiry` [`EngineNotification`] for
 /// `entry` on `product`.
 #[must_use]
@@ -379,7 +365,8 @@ pub(crate) async fn run_cookie_expiry_monitor(
             break;
         }
         let next_wait = cookie_expiry_tick(&context, product, clock).await;
-        let wait = next_wait.map_or(CROSS_PROCESS_RESCAN, |w| w.min(CROSS_PROCESS_RESCAN));
+        let rescan = context.waits().await.cross_process_rescan;
+        let wait = next_wait.map_or(rescan, |w| w.min(rescan));
         tokio::select! {
             () = token.cancelled() => break,
             changed = identity_changes.changed() => {
@@ -403,13 +390,14 @@ async fn cookie_expiry_tick(
     product: Product,
     clock: Clock,
 ) -> Option<Duration> {
+    let waits = context.waits().await;
     if context.in_group() {
         let is_lead = match context.group_peer() {
             Some(peer) => peer.is_lead().await.unwrap_or(false),
             None => false,
         };
         if !is_lead {
-            return Some(GROUP_LEAD_RECHECK);
+            return Some(waits.group_lead_recheck);
         }
     }
     let (window, max_unused_age) = cookie_expiry_settings(context).await;
@@ -426,7 +414,7 @@ async fn cookie_expiry_tick(
                 %error,
                 "could not read Saved identity cookie expiries for Notification scheduling"
             );
-            return Some(COOKIE_EXPIRY_RETRY_BACKOFF);
+            return Some(waits.cookie_expiry_retry_backoff);
         }
     };
     let (due, mut next_wait) = due_cookie_expiries(entries, now, window);
@@ -450,7 +438,7 @@ async fn cookie_expiry_tick(
                 identity = %entry.name,
                 "a Saved identity cookie-expiry Notification was not delivered; it remains pending"
             );
-            next_wait = min_duration(next_wait, Some(COOKIE_EXPIRY_RETRY_BACKOFF));
+            next_wait = min_duration(next_wait, Some(waits.cookie_expiry_retry_backoff));
         }
     }
     next_wait

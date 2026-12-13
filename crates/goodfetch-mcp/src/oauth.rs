@@ -818,6 +818,10 @@ fn verify_rs256(signing_input: &[u8], signature: &[u8], jwk: &Jwk) -> bool {
         return false;
     }
     let rsa_der = encode_rsa_public_key_der(&n, &e);
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let provider = rustls::crypto::ring::default_provider();
     let Some((_, algs)) = provider
         .signature_verification_algorithms

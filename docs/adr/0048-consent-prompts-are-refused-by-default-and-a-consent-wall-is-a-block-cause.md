@@ -191,3 +191,12 @@ A consent answer is Session state, not an Effect. Decided in [Built-in page clea
   - server-side consent pages in the HTTP tier;
   - the Live view and recorder scenarios above.
 - **Real vendors.** **Changes ADR 0025:** the online Proving ground also carries real consent vendors' prompts, through their free tiers where their terms allow. The owner approves any paid one.
+
+## Pending prompts and evidence of consent (2026-12-12)
+
+The following decisions govern [#4872](https://github.com/goodfetch/goodfetch/issues/4872) and [#4751](https://github.com/goodfetch/goodfetch/issues/4751). They qualify the five-second fallback in the October note. Cosmetic hiding must leave a detected prompt visible to its Wall test until the test finishes, even past five seconds. A duplicate detection cannot end the wait. If the verdict for the current main document is still missing at the action deadline, the waiting call reports a timeout. It infers neither clearance nor a Wall. A late verdict belongs only to that document. A Page with no pending check incurs no extra wait.
+
+- Keep bundled rules in eligible frames, including for late prompts. Consider changes that preserve coverage first. Reconsider staged loading only if the residual cost still exceeds 10% in the agreed comparison. Strict HTTP in #4754 preserves the resolved consent policy and refuses a known browser requirement before sending. An unperformed test cannot establish clearance.
+- Judge obstruction and payment against the top document. When both reading and acceptance are authorized, try the allowed read first. Accept only if the content is still withheld and answering is enabled. A Guard lift affects only the matching rule until the document changes. Record the lift and retain the extraction exclusion.
+- Keep the actor, outcome and verification distinct. Delivered runner input, an observed change of vendor consent state or an effective final hide qualifies for the single additional Provenance entry across all frames of one navigation. Detection, temporary hiding and an unverified attempt alone do not qualify. A final hide proves no visitor choice. A pause ending proves no site acceptance.
+- Group main-frame Wall observations by registrable domain. Preserve the first sighting and latest observing Run among surviving observations when a Run is erased. Dismissal, temporary approval and a person's persistent grant remain separate. If an identity save cannot exclude out-of-scope consent, preserve the prior Saved identity and report unconfirmed recovery.

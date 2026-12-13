@@ -70,11 +70,11 @@ use goodfetch_protocol::plugin::net::{
 };
 use goodfetch_protocol::plugin::spend::{USAGE_REPORT, UsageReportParams, UsageReportResult};
 use goodfetch_protocol::plugin::{
-    CANCEL, CONFINEMENT_UNAVAILABLE, HELLO, HelloRefusal, MISSED_PINGS, PING, PING_INTERVAL,
-    PLUGIN_CRASHED, PLUGIN_LIMIT_EXCEEDED, PLUGIN_MANIFEST_MISMATCH, PLUGIN_PROTOCOL,
-    PLUGIN_PROTOCOL_UNSUPPORTED, PLUGIN_QUARANTINED, PLUGIN_QUARANTINED_AUDIT, PluginCancelParams,
-    PluginHelloParams, PluginHelloResult, PluginKindName, PluginLimitExceededDetails,
-    PluginManifest, PluginPingParams, PluginResourceLimit, check_hello,
+    CANCEL, CONFINEMENT_UNAVAILABLE, HELLO, HelloRefusal, MISSED_PINGS, PING, PLUGIN_CRASHED,
+    PLUGIN_LIMIT_EXCEEDED, PLUGIN_MANIFEST_MISMATCH, PLUGIN_PROTOCOL, PLUGIN_PROTOCOL_UNSUPPORTED,
+    PLUGIN_QUARANTINED, PLUGIN_QUARANTINED_AUDIT, PluginCancelParams, PluginHelloParams,
+    PluginHelloResult, PluginKindName, PluginLimitExceededDetails, PluginManifest,
+    PluginPingParams, PluginResourceLimit, check_hello,
 };
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
@@ -105,10 +105,6 @@ use crate::sync::{Mutex, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
 use crate::transition::Refusal;
 use crate::wire::{self, Received};
-
-/// How often an active Plugin instance samples its resource monitor when one
-/// is attached.
-const RESOURCE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The id of the engine's `hello`: each call's id is one of the next.
 const HELLO_ID: i64 = 0;
@@ -718,6 +714,7 @@ impl PluginInstance {
         );
         let (dummy_answers, _) = mpsc::channel(CALL_BACKS);
         let (dummy_streams, _) = mpsc::channel(STREAM_EVENTS);
+        let waits = config.fetch.waits();
         let running = Running {
             owner: own,
             stopping: stopping.clone(),
@@ -726,7 +723,10 @@ impl PluginInstance {
             scope,
             clock,
             hooks,
-            crash_tracker: CrashTracker::new(),
+            crash_tracker: CrashTracker::with_backoff(
+                waits.plugin_backoff_initial,
+                waits.plugin_backoff_max,
+            ),
             quarantine_notified: false,
             next_ping_id: -1,
             mailbox,
@@ -1911,34 +1911,30 @@ impl Running {
     ) -> Exit {
         let mut framer = Framer::new(MAX_MESSAGE_BYTES);
         let (mut buffer, mut parsed) = (vec![0; READ_BYTES], Vec::new());
+        let waits = self.config.fetch.waits();
+        let (resource_poll, ping_interval) =
+            (waits.plugin_resource_poll, waits.plugin_ping_interval);
+        let clock = self.clock;
+        let deadline = |wait| crate::waits::saturating_deadline(clock.now(), wait);
         let mut reading = true;
         let mut next_ping: Option<tokio::time::Instant> = None;
-        let mut next_sample = guards
-            .monitor
-            .is_some()
-            .then(|| self.clock.now() + RESOURCE_POLL_INTERVAL);
+        let mut next_sample = guards.monitor.is_some().then(|| deadline(resource_poll));
         let mut governed_footprint = guards.governed.as_ref().map(GovernedPlugin::watch);
         if let Some(exit) = self.poll_governed_memory(&mut governed_footprint) {
             return exit;
         }
-        let clock = self.clock;
         let stream_credits = self.streams.credits_notify();
         loop {
             if self.state == InstanceState::Ready && next_ping.is_none() {
-                next_ping = Some(clock.now() + PING_INTERVAL);
+                next_ping = Some(deadline(ping_interval));
             }
-            let ping_at = next_ping.unwrap_or_else(|| clock.now() + PING_INTERVAL);
-            let sample_at = next_sample.unwrap_or_else(|| clock.now() + RESOURCE_POLL_INTERVAL);
+            let ping_at = next_ping.unwrap_or_else(|| deadline(ping_interval));
+            let sample_at = next_sample.unwrap_or_else(|| deadline(resource_poll));
             let broker_stop = self.broker_stop_token();
             tokio::select! {
                 biased;
                 () = self.stopping.cancelled() => {
-                    let event = if self.owner.token().is_cancelled() {
-                        self.scope.ended()
-                    } else {
-                        InstanceEvent::Stop
-                    };
-                    return Exit::Stopped(event);
+                    return self.exit_stopped();
                 }
                 () = wait_cancelled(broker_stop.as_ref()), if broker_stop.is_some() => {
                     return Exit::Crashed {
@@ -1976,13 +1972,13 @@ impl Running {
                     if let Some(exit) = self.on_ping_tick(stdin).await {
                         return exit;
                     }
-                    next_ping = Some(clock.now() + PING_INTERVAL);
+                    next_ping = Some(crate::waits::saturating_deadline(clock.now(), ping_interval));
                 }
                 () = clock.sleep_until(sample_at), if next_sample.is_some() => {
                     if let Some(exit) = self.check_resource_limits(guards).await {
                         return exit;
                     }
-                    next_sample = Some(clock.now() + RESOURCE_POLL_INTERVAL);
+                    next_sample = Some(crate::waits::saturating_deadline(clock.now(), resource_poll));
                 }
                 changed = wait_governed_footprint(&mut governed_footprint), if governed_footprint.is_some() => {
                     if !changed {
@@ -2036,6 +2032,15 @@ impl Running {
             write(&self.stopping, stdin, &line).await;
         }
         None
+    }
+
+    fn exit_stopped(&self) -> Exit {
+        let event = if self.owner.token().is_cancelled() {
+            self.scope.ended()
+        } else {
+            InstanceEvent::Stop
+        };
+        Exit::Stopped(event)
     }
 
     /// Samples the attached resource monitor off the Tokio async worker and

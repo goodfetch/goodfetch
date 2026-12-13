@@ -55,6 +55,9 @@ pub(crate) struct Submission {
     /// The error a failing tool reports.
     #[serde(default)]
     error: Option<SubmittedError>,
+    /// Optional trial identifier correlating an online challenge verdict with a specific trial.
+    #[serde(default)]
+    pub(crate) trial: Option<String>,
 }
 
 /// A failing tool's error: its Error code and, for a navigation that
@@ -136,10 +139,9 @@ enum Control {
 }
 
 impl AccessDimensions {
-    /// The Chrome major of a Chromium build, from which its age is reckoned;
-    /// `None` for another engine.
-    pub(crate) fn chromium_major(&self) -> Option<u32> {
-        (self.engine == BrowserEngine::Chromium).then_some(self.browser_major)
+    /// The browser engine and major version of the build that ran.
+    pub(crate) fn build(&self) -> (BrowserEngine, u32) {
+        (self.engine, self.browser_major)
     }
 }
 

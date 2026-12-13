@@ -93,9 +93,10 @@ use clap::Parser as _;
 use crate::browser_builds::BrowserBuilds;
 use crate::command::{Command, Copy, FirefoxProfile, NetworkProfile, Serve, Shaper, Tasks};
 use crate::network::{Loss, Network, Profile};
+use crate::observation::ObservationMode;
 use crate::online::Online;
 use crate::server::{Server, StopSignal};
-use crate::site::Site;
+use crate::site::{AllowedResetPeer, CopyState, Site};
 use crate::task::TaskList;
 
 fn main() -> Result<()> {
@@ -116,10 +117,6 @@ fn main() -> Result<()> {
 
 /// Builds the runtime `serve` runs on, then serves until stopped.
 fn run(serve: &Serve) -> Result<()> {
-    let runtime = goodfetch_runtime::multi_thread()
-        .enable_all()
-        .build()
-        .context("building the Tokio runtime")?;
     let Serve {
         seed,
         copy,
@@ -129,23 +126,41 @@ fn run(serve: &Serve) -> Result<()> {
         shaper,
         ref browser_builds,
         ref online_config,
+        workers,
+        benchmark_observations,
+        allow_reset_peer,
     } = *serve;
+    let observation_mode = if benchmark_observations {
+        ObservationMode::BenchmarkCounters
+    } else {
+        ObservationMode::Full
+    };
+    let mut runtime = goodfetch_runtime::multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = workers {
+        runtime.worker_threads(workers.get());
+    }
+    let runtime = runtime.build().context("building the Tokio runtime")?;
     let builds = match browser_builds {
         Some(folder) => BrowserBuilds::read(folder)?,
         None => BrowserBuilds::default(),
     };
-    let online = match (copy, online_config) {
-        (Copy::Online, Some(path)) => Some(online(path)?),
-        (Copy::Online, None) => bail!("the online copy needs --online-config"),
-        (Copy::Local, Some(_)) => bail!("the local copy takes no --online-config"),
-        (Copy::Local, None) => None,
+    let copy_state = match (copy, online_config, allow_reset_peer) {
+        (Copy::Online, _, Some(_)) => bail!("the online copy takes no --allow-reset-peer"),
+        (Copy::Online, Some(path), None) => CopyState::Online(Box::new(online(path)?)),
+        (Copy::Online, None, None) => bail!("the online copy needs --online-config"),
+        (Copy::Local, Some(_), _) => bail!("the local copy takes no --online-config"),
+        (Copy::Local, None, peer) => CopyState::Local {
+            allowed_reset_peer: peer.map(AllowedResetPeer::new).transpose()?,
+        },
     };
     runtime.block_on(shape_and_serve(
         seed,
         address,
         (network_profile, loss, shaper),
         builds,
-        online,
+        copy_state,
+        observation_mode,
     ))
 }
 
@@ -176,7 +191,8 @@ async fn shape_and_serve(
     address: SocketAddr,
     (network_profile, loss, shaper): (NetworkProfile, Loss, Shaper),
     builds: BrowserBuilds,
-    online: Option<Online>,
+    copy_state: CopyState,
+    observation_mode: ObservationMode,
 ) -> Result<()> {
     let stop_signal = StopSignal::listen()?;
     let profile = match network_profile.round_trip() {
@@ -187,7 +203,7 @@ async fn shape_and_serve(
     let (network, server) = match (profile, shaper) {
         (None, _) => (
             Network::unshaped(),
-            Server::bind(address, None, seed, builds, online).await?,
+            Server::bind(address, None, seed, builds, copy_state, observation_mode).await?,
         ),
         (Some(profile), Shaper::Proxy) => {
             let network = Network::proxy(profile, seed, address).await?;
@@ -195,11 +211,20 @@ async fn shape_and_serve(
             let behind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             (
                 network,
-                Server::bind(behind, reached_on, seed, builds, online).await?,
+                Server::bind(
+                    behind,
+                    reached_on,
+                    seed,
+                    builds,
+                    copy_state,
+                    observation_mode,
+                )
+                .await?,
             )
         }
         (Some(profile), Shaper::Netem) => {
-            let server = Server::bind(address, None, seed, builds, online).await?;
+            let server =
+                Server::bind(address, None, seed, builds, copy_state, observation_mode).await?;
             (
                 Network::netem(profile, server.address().port()).await?,
                 server,

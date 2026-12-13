@@ -53,8 +53,9 @@ fn printed(env: &TestEnv, words: &[&str]) -> Value {
 fn serve(listener: TcpListener, directory: &Value) {
     let body = directory["body"].as_str().unwrap().to_owned();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Digest: {}\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         directory["content_type"].as_str().unwrap(),
+        directory["content_digest"].as_str().unwrap(),
         directory["signature_input"].as_str().unwrap(),
         directory["signature"].as_str().unwrap(),
         body.len(),
@@ -148,6 +149,12 @@ fn a_session_signing_with_a_created_key_verifies_against_its_exported_directory(
     let _ = engine.finish();
 
     let key_id = current["key_id"].clone();
+    assert!(
+        directory["content_digest"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("sha-256=:") && digest.ends_with(':')),
+        "{directory}"
+    );
     assert_eq!(
         (
             (&current["created"], &again["created"], &again["key_id"]),

@@ -1,0 +1,1129 @@
+//! Targeted unit/integration regression tests for Partitioned crawl handoff
+//! durability, idempotency, epoch-safe persistence, and fail-closed handlers
+//! (PR #4658 / Spec #4469).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests open temporary SQLite run/store files directly for assertions"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use goodfetch_crawl::CrawlRuntime;
+use goodfetch_crawl::partition::DomainHandoffSnapshot;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{
+    CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
+    GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler, RunIndex,
+};
+use goodfetch_frontier::Url;
+use goodfetch_memory_site::{MemorySite, Page};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::foxhound::crawl::{CRAWL_START, CrawlStartParams, Seed};
+use goodfetch_protocol::group::{LeadEpoch, MemberRoute, PlacementRequest};
+use goodfetch_protocol::home::RUN_FILE;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::run::{RUN_PROGRESS_READ, RunId};
+use goodfetch_sink::Sinks;
+use goodfetch_test_support::TestEnv;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+use super::handoff::{ListDomainsHandler, PartitionMembershipHook};
+use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
+use crate::handoff::{
+    ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
+    HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
+    PEER_ACTIVATE_DOMAIN, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS,
+};
+use crate::rendezvous::{PartitionMap, PartitionSlot};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord, STORE_STATEMENTS};
+use crate::sync::Mutex;
+
+type ExtFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
+type RpcFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
+
+pub(super) struct ScriptedPeer {
+    member: String,
+    on_extension: ExtFn,
+    on_rpc: RpcFn,
+}
+
+impl ScriptedPeer {
+    pub(super) fn new(
+        member: &str,
+        on_extension: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
+        on_rpc: impl Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            member: member.to_owned(),
+            on_extension: Box::new(on_extension),
+            on_rpc: Box::new(on_rpc),
+        }
+    }
+
+    fn ok(member: &str) -> Self {
+        Self::new(
+            member,
+            |method, _| {
+                if method == PEER_HANDOFF_DOMAIN {
+                    Ok(serde_json::to_value(HandoffDomainResponse {
+                        acked: true,
+                        map_epoch: 2,
+                        installed: 1,
+                        already_activated: false,
+                        already_acked: false,
+                    })
+                    .expect("invariant: HandoffDomainResponse encodes"))
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        )
+    }
+}
+
+impl GroupPeer for ScriptedPeer {
+    fn member_name(&self) -> &str {
+        &self.member
+    }
+
+    fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn member_route(
+        &self,
+        _member: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MemberRoute>, CallError>> + Send>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn eligible_members(
+        &self,
+        _request: PlacementRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<MemberRoute>, CallError>> + Send>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn call_lead_extension(
+        &self,
+        _extension_method: String,
+        _payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn call_member_extension(
+        &self,
+        _member: String,
+        _peer_address: String,
+        extension_method: String,
+        payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        let result = (self.on_extension)(&extension_method, &payload);
+        Box::pin(async move { result })
+    }
+
+    fn call_member_rpc(
+        &self,
+        _member: String,
+        _peer_address: String,
+        method: String,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        let result = (self.on_rpc)(&method, &params);
+        Box::pin(async move { result })
+    }
+}
+
+struct PartitionSession {
+    runtime: CrawlRuntime,
+    extensions: BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
+    run_file: PathBuf,
+    moving_fetches: Arc<Mutex<usize>>,
+    writer: transport::ConnectionWriter,
+    lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+}
+
+impl PartitionSession {
+    fn extension(&self, method: &str) -> Arc<dyn PeerExtensionHandler> {
+        self.extensions
+            .get(method)
+            .cloned()
+            .unwrap_or_else(|| panic!("extension `{method}` not registered"))
+    }
+
+    async fn abort_run(&mut self, run_id: &RunId) {
+        let _ = send_rpc(
+            &mut self.writer,
+            &mut self.lines,
+            "abort",
+            "run.abort",
+            json!({ "run_id": run_id.as_str() }),
+        )
+        .await;
+    }
+
+    async fn fence_and_admit(&self, run_id: &RunId, domain: &str, url: &str) {
+        self.runtime
+            .fence_domains(run_id, vec![domain.to_owned()])
+            .await
+            .unwrap();
+        let _ = self
+            .runtime
+            .admit_forwarded(run_id, vec![seed(url)])
+            .await
+            .unwrap();
+    }
+}
+
+struct LivePartitionSpec {
+    seed: u64,
+    crawl_id: RunId,
+    partition: u32,
+    member: &'static str,
+    run_id: RunId,
+    map_epoch: u64,
+    initial_seed_url: &'static str,
+    initial_held_domains: Vec<String>,
+}
+
+fn seed(url: &str) -> Seed {
+    serde_json::from_value(json!({ "url": url, "label": "page" })).unwrap()
+}
+
+async fn send_rpc(
+    writer: &mut transport::ConnectionWriter,
+    lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    id: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let mut bytes = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("engine closed before replying");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if msg["id"] == json!(id) {
+            return msg;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "shared test harness booting an in-memory Engine, preparing a Partition, and driving a caller closure"
+)]
+async fn with_live_partition<F, Fut>(spec: LivePartitionSpec, peer: Arc<dyn GroupPeer>, body: F)
+where
+    F: FnOnce(PartitionSession) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let env = TestEnv::new();
+    let moving_fetches = Arc::new(Mutex::new(0_usize));
+    let moving_fetches_site = Arc::clone(&moving_fetches);
+    let site = MemorySite::new(move |url: &Url| {
+        if url.as_str().contains("moving.test") {
+            *moving_fetches_site.lock() += 1;
+        }
+        Page::html("<html><body>ok</body></html>")
+    });
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+        .with(goodfetch_crawl::contribution_with(&runtime))
+        .with(crate::contribution(runtime.clone()));
+    let extensions = composition.peer_extensions();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("0.1.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_group_peer(peer);
+    let dependencies = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        clock: Clock::system(),
+        entropy: Entropy::seeded(spec.seed),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::default(),
+        run_state: RunStateOptions::default(),
+        politeness: PolitenessOptions::default(),
+        environment: BTreeMap::new(),
+        keychain: Keychain::absent(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let run_file = env
+        .home()
+        .join("0.1")
+        .join("runs")
+        .join(spec.run_id.as_str())
+        .join(RUN_FILE);
+
+    let driver = async move {
+        let conn = dialer.connect().await.unwrap();
+        let (reader, mut writer) = conn.split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let hello = send_rpc(
+            &mut writer,
+            &mut lines,
+            "1",
+            "hello",
+            json!({
+                "protocol_version": "0.1",
+                "surface": "rust",
+                "needs": "foxhound",
+                "product_version": "0.1.0",
+            }),
+        )
+        .await;
+        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+
+        let map = PartitionMap::new(
+            spec.map_epoch,
+            vec![PartitionSlot {
+                partition: spec.partition,
+                member: spec.member.to_owned(),
+                run_id: spec.run_id.clone(),
+                peer_address: format!("{}:9671", spec.member),
+            }],
+        );
+        let prepared = PreparedPartition {
+            crawl_id: spec.crawl_id,
+            partition: spec.partition,
+            run_id: spec.run_id.clone(),
+            map,
+            initial_seeds: vec![seed(spec.initial_seed_url)],
+            initial_held_domains: spec.initial_held_domains,
+        };
+        let prepare_handler = extensions
+            .get(super::PEER_PREPARE_MEMBER)
+            .cloned()
+            .expect("prepare_member registered");
+        let _ = prepare_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(prepared).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let start = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "crawl.start",
+            json!({
+                "run_id": spec.run_id.as_str(),
+                "detached": true,
+                "seeds": [{ "url": spec.initial_seed_url, "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": {
+                    "crawl": { "scope": { "strategy": "all" } },
+                    "network": {
+                        "resolve": goodfetch_memory_site::resolve(["stay.test", "moving.test"])
+                    },
+                    "politeness": {
+                        "sharing": "run",
+                        "domain": { "concurrency": 1, "delay": 0 }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+        body(PartitionSession {
+            runtime,
+            extensions,
+            run_file,
+            moving_fetches,
+            writer,
+            lines,
+        })
+        .await;
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
+}
+
+fn count_sentinel(run_file: &Path, domain_key: &str, area: &str) -> i64 {
+    let conn = Connection::open(run_file).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
+        (domain_key, area),
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn drain_move(source_run_id: &RunId, target_run_id: &RunId) -> DomainMove {
+    DomainMove {
+        domain_key: "moving.test".to_owned(),
+        from_partition: 0,
+        from_member: "lead".to_owned(),
+        from_run_id: source_run_id.clone(),
+        to_partition: 1,
+        to_member: "worker-b".to_owned(),
+        to_run_id: target_run_id.clone(),
+        to_peer_address: "worker-b:9671".to_owned(),
+        map_epoch: 2,
+    }
+}
+
+/// Regression for HIGH #1 (Disprove #2 / `NoConcurrentFetch`): once
+/// `activate_acked_domain` is dispatched on `Rebalance`, an RPC drop/timeout
+/// after remote execution MUST retry with bounded backoff and MUST NEVER roll
+/// back `__goodfetch_draining_out` or unfence the live source Partition.
+#[tokio::test]
+async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded() {
+    let activate_calls = Arc::new(Mutex::new(0_usize));
+    let activate_calls_peer = Arc::clone(&activate_calls);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, _| {
+            if method == PEER_HANDOFF_DOMAIN {
+                Ok(serde_json::to_value(HandoffDomainResponse {
+                    acked: true,
+                    map_epoch: 2,
+                    installed: 1,
+                    already_activated: false,
+                    already_acked: false,
+                })
+                .expect("invariant: HandoffDomainResponse encodes"))
+            } else if method == PEER_ACTIVATE_DOMAIN {
+                *activate_calls_peer.lock() += 1;
+                Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "simulated activate_domain RPC drop after remote execution",
+                ))
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+
+    let crawl_id = RunId::parse("h1-drop-crawl").unwrap();
+    let source_run_id = RunId::parse("h1-drop-p0").unwrap();
+    let target_run_id = RunId::parse("h1-drop-p1").unwrap();
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 42,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            session
+                .fence_and_admit(&source_run_id, "moving.test", "https://moving.test/page-1")
+                .await;
+            let raw = session
+                .extension(PEER_DRAIN_DOMAINS)
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(DrainDomainsRequest {
+                        crawl_id,
+                        source_run_id: source_run_id.clone(),
+                        source_partition: 0,
+                        map_epoch: 2,
+                        moves: vec![drain_move(&source_run_id, &target_run_id)],
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect("drain_domains returns response even when activate fails");
+            let resp: DrainDomainsResponse = serde_json::from_value(raw).unwrap();
+            assert!(
+                resp.handed_off.is_empty(),
+                "unrecovered activate failure must not report domain as handed_off"
+            );
+            assert!(
+                *activate_calls.lock() >= 3,
+                "activate_acked_domain must retry with bounded backoff, got {} call(s)",
+                *activate_calls.lock()
+            );
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                *session.moving_fetches.lock(),
+                0,
+                "source MUST NOT unfence and fetch moving.test after activate_domain was dispatched"
+            );
+            assert_eq!(
+                count_sentinel(&session.run_file, "moving.test", "__goodfetch_draining_out"),
+                1,
+                "__goodfetch_draining_out durable fence MUST remain persisted in source run.sqlite"
+            );
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
+struct AckTraceCounter {
+    ack_count: Arc<Mutex<usize>>,
+}
+
+struct TransitionVisitor {
+    transition: Option<String>,
+}
+
+impl tracing::field::Visit for TransitionVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "transition" {
+            self.transition = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "transition" {
+            self.transition = Some(format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AckTraceCounter {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != crate::handoff::TARGET {
+            return;
+        }
+        let mut visitor = TransitionVisitor { transition: None };
+        event.record(&mut visitor);
+        if visitor.transition.as_deref() == Some("ack_handoff") {
+            *self.ack_count.lock() += 1;
+        }
+    }
+}
+
+/// Regression for HIGH #2 (Disprove #1/#4/#7): a delayed live-handoff retry
+/// (`adopted: false`) arriving after `ActivateDomainHandler` MUST short-circuit
+/// on `state.is_activated(&activated_key)` without re-fencing the receiver, and
+/// pre-activation live retries MUST NOT emit duplicate `ack_handoff` traces.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises live handoff pre-activation retry, activation, and post-activation delayed retry against a live receiver"
+)]
+async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplicate_ack_trace() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let ack_count = Arc::new(Mutex::new(0_usize));
+    let subscriber = tracing_subscriber::registry().with(AckTraceCounter {
+        ack_count: Arc::clone(&ack_count),
+    });
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let crawl_id = RunId::parse("h2-retry-crawl").unwrap();
+    let target_run_id = RunId::parse("h2-retry-p1").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("worker-b"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 43,
+            crawl_id: crawl_id.clone(),
+            partition: 1,
+            member: "worker-b",
+            run_id: target_run_id.clone(),
+            map_epoch: 2,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned(), "moving.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            let handoff_req = HandoffDomainRequest {
+                crawl_id: crawl_id.clone(),
+                from_partition: 0,
+                from_member: "worker-a".to_owned(),
+                to_partition: 1,
+                to_run_id: target_run_id.clone(),
+                to_member: "worker-b".to_owned(),
+                map_epoch: 2,
+                sender_run_epoch: 1,
+                snapshot: DomainHandoffSnapshot {
+                    domain_key: "moving.test".to_owned(),
+                    seen_fingerprints: Vec::new(),
+                    pending: Vec::new(),
+                    domain_state: BTreeMap::new(),
+                },
+                refetch_stops: Vec::new(),
+                adopted: false,
+            };
+            let handoff_handler = session.extension(PEER_HANDOFF_DOMAIN);
+            let activate_handler = session.extension(PEER_ACTIVATE_DOMAIN);
+
+            let r1: HandoffDomainResponse = serde_json::from_value(
+                handoff_handler
+                    .handle(
+                        "worker-a".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(&handoff_req).unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(r1.acked && !r1.already_activated && !r1.already_acked);
+            assert_eq!(*ack_count.lock(), 1);
+
+            let r2: HandoffDomainResponse = serde_json::from_value(
+                handoff_handler
+                    .handle(
+                        "worker-a".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(&handoff_req).unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(r2.acked && !r2.already_activated && r2.already_acked);
+            assert_eq!(
+                *ack_count.lock(),
+                1,
+                "pre-activation live retry must NOT emit duplicate ack_handoff trace"
+            );
+
+            let _ = activate_handler
+                .handle(
+                    "worker-a".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id,
+                        from_member: "worker-a".to_owned(),
+                        from_partition: 0,
+                        target_run_id: target_run_id.clone(),
+                        member: "worker-b".to_owned(),
+                        domain_key: "moving.test".to_owned(),
+                        map_epoch: 2,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                0
+            );
+
+            let r3: HandoffDomainResponse = serde_json::from_value(
+                handoff_handler
+                    .handle(
+                        "worker-a".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(&handoff_req).unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(r3.acked && r3.already_activated && r3.already_acked && r3.installed == 0);
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                0,
+                "delayed live retry post-activation must NOT re-write __goodfetch_held_incoming"
+            );
+            assert_eq!(
+                *ack_count.lock(),
+                1,
+                "delayed live retry post-activation must NOT emit duplicate ack_handoff trace"
+            );
+            session.abort_run(&target_run_id).await;
+        },
+    )
+    .await;
+}
+
+/// Regression for HIGH #3 (Disprove #5): `persist_record_async` MUST re-read
+/// `latest` from `registry` AFTER acquiring `store_write_lock` and guard the
+/// SQLite write by persisted `map_epoch` in a `BEGIN IMMEDIATE` transaction so
+/// an earlier blocking task can NEVER overwrite a newer `map_epoch` on disk.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies lock-scoped re-read and SQLite map_epoch monotonicity under overlapping persist_record_async calls"
+)]
+async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let store_path = env.home().join("0.1").join("partitioned-crawls.sqlite");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let _ = state.remember_host_handles(
+        || store_path.clone(),
+        || owner.blocking_threads(),
+        Some(&peer),
+        || run_index,
+        Clock::system,
+    );
+
+    let crawl_id = RunId::parse("h3-epoch-crawl").unwrap();
+    let slot = |partition, member: &str, suffix: &str| PartitionSlot {
+        partition,
+        member: member.to_owned(),
+        run_id: RunId::parse(&format!("h3-epoch-{suffix}")).unwrap(),
+        peer_address: format!("{member}:9671"),
+    };
+    let slot_0 = slot(0, "lead", "p0");
+    let slot_1 = slot(1, "worker-a", "p1");
+    let slot_2 = slot(2, "worker-b", "p2");
+
+    let record_e3 = PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: PartitionMap::new(3, vec![slot_0.clone(), slot_1.clone()]),
+        created_at: 1,
+        domain_keys: BTreeMap::new(),
+        start_params: None,
+        known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+        departed: Vec::new(),
+    };
+    state.cache_record(record_e3.clone());
+
+    let write_guard = state.store_write_lock.lock();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_a = Arc::clone(&state);
+    let record_a = record_e3.clone();
+    owner.spawn(async move {
+        state_a.persist_record_async(record_a).await;
+        let _ = done_tx.send(());
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut map_e4 = PartitionMap::new(4, vec![slot_0, slot_1, slot_2.clone()]);
+    map_e4
+        .domain_overrides
+        .insert("adopted.test".to_owned(), slot_2.partition);
+    let record_e4 = PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: map_e4,
+        created_at: 1,
+        domain_keys: BTreeMap::new(),
+        start_params: None,
+        known_domains: BTreeSet::from(["alpha.test".to_owned(), "adopted.test".to_owned()]),
+        departed: vec![ArchivedPartition {
+            partition: 9,
+            member: "worker-old".to_owned(),
+            run_id: RunId::parse("h3-epoch-p9").unwrap(),
+            report: None,
+            usage: goodfetch_protocol::run::RunUsage::default(),
+            datasets: Vec::new(),
+            records: BTreeMap::new(),
+        }],
+    };
+    state.cache_record(record_e4.clone());
+    {
+        let conn = Connection::open(&store_path).unwrap();
+        for stmt in STORE_STATEMENTS {
+            conn.execute_batch(stmt).unwrap();
+        }
+        let json_e4 = serde_json::to_string(&record_e4).unwrap();
+        conn.execute(
+            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
+            (crawl_id.as_str(), json_e4, record_e4.created_at),
+        )
+        .unwrap();
+    }
+    drop(write_guard);
+    done_rx.await.unwrap();
+
+    let read_persisted = || -> PartitionedCrawlRecord {
+        let conn = Connection::open(&store_path).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
+                [crawl_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    let persisted = read_persisted();
+    assert_eq!(
+        persisted.map.map_epoch, 4,
+        "delayed epoch-3 persist task must NEVER overwrite epoch 4 on disk"
+    );
+    assert!(persisted.map.slot(slot_2.partition).is_some());
+    assert_eq!(persisted.departed.len(), 1);
+
+    let fresh_state = Arc::new(State::new(CrawlRuntime::default()));
+    let run_index_2 = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let _ = fresh_state.remember_host_handles(
+        || store_path.clone(),
+        || owner.blocking_threads(),
+        Some(&peer),
+        || run_index_2,
+        Clock::system,
+    );
+    fresh_state.persist_record_async(record_e3).await;
+    assert_eq!(
+        read_persisted().map.map_epoch,
+        4,
+        "SQLite BEGIN IMMEDIATE epoch guard must refuse regressing persisted epoch 4 to 3"
+    );
+
+    owner.stop().await;
+}
+
+/// Regression for MEDIUM #4 (edge 4): draining and committing a domain that was
+/// marked `held_incoming` MUST also clear `invariants.held_incoming` so an
+/// emptied Partition reaches `Lifecycle::Finished` instead of deadlocking in
+/// `Lifecycle::Running`.
+#[tokio::test]
+async fn commit_drained_domain_clears_held_incoming_so_emptied_partition_finishes() {
+    let crawl_id = RunId::parse("m4-held-crawl").unwrap();
+    let source_run_id = RunId::parse("m4-held-p0").unwrap();
+    let target_run_id = RunId::parse("m4-held-p1").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 44,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://moving.test/page-1",
+            initial_held_domains: vec!["moving.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            let raw = session
+                .extension(PEER_DRAIN_DOMAINS)
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(DrainDomainsRequest {
+                        crawl_id,
+                        source_run_id: source_run_id.clone(),
+                        source_partition: 0,
+                        map_epoch: 2,
+                        moves: vec![drain_move(&source_run_id, &target_run_id)],
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let resp: DrainDomainsResponse = serde_json::from_value(raw).unwrap();
+            assert_eq!(resp.handed_off, vec!["moving.test".to_owned()]);
+
+            let mut finished = false;
+            for _ in 0..40_u32 {
+                if !session.runtime.is_live(&source_run_id).await {
+                    finished = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if !finished {
+                session.abort_run(&source_run_id).await;
+            }
+            assert!(
+                finished,
+                "emptied Partition stayed live because commit_drained_domain did not clear invariants.held_incoming"
+            );
+        },
+    )
+    .await;
+}
+
+/// Regression for MEDIUM #4 (edge 3): when `mark_draining_out_durable_if_live`
+/// fails on a SQLite write error (nothing written to SQLite), rollback MUST
+/// still clear in-memory `draining_out` and unfence `Admission` even if SQLite
+/// `clear_draining_out_domains` also fails, so the surviving Partition resumes
+/// crawling instead of deadlocking.
+#[tokio::test]
+async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fails() {
+    let crawl_id = RunId::parse("m4-rollback-crawl").unwrap();
+    let source_run_id = RunId::parse("m4-rollback-p0").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 45,
+            crawl_id,
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            session
+                .fence_and_admit(&source_run_id, "moving.test", "https://moving.test/page-1")
+                .await;
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&source_run_id, vec!["moving.test".to_owned()])
+                .await
+                .unwrap();
+            {
+                let db = Connection::open(&session.run_file).unwrap();
+                db.execute_batch(
+                    "DROP TABLE partition_domain_state; CREATE TABLE partition_domain_state (bad INT);",
+                )
+                .unwrap();
+            }
+            assert!(
+                session
+                    .runtime
+                    .mark_draining_out_durable(&source_run_id, "moving.test".to_owned())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                session
+                    .runtime
+                    .rollback_drained_domains(&source_run_id, vec!["moving.test".to_owned()])
+                    .await
+                    .is_err()
+            );
+
+            let mut fetched = false;
+            for _ in 0..40_u32 {
+                if *session.moving_fetches.lock() > 0 {
+                    fetched = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            session.abort_run(&source_run_id).await;
+            assert!(
+                fetched,
+                "surviving source must unfence and resume fetching moving.test even when SQLite clear_draining_out_domains fails"
+            );
+        },
+    )
+    .await;
+}
+
+/// Regression for MEDIUM #5 (Disprove #6b): `ListDomainsHandler` on a freshly
+/// restarted Worker whose `HostHandles` have not yet been hydrated MUST fail
+/// closed with `HOST_HANDLES_UNINITIALIZED` rather than silently returning
+/// `domains: []`.
+#[tokio::test]
+async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let handler = ListDomainsHandler(Arc::clone(&state));
+    let err = handler
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(ListDomainsRequest {
+                crawl_id: RunId::parse("crawl-uninit").unwrap(),
+                run_id: RunId::parse("crawl-uninit-p1").unwrap(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect_err("uninitialized worker must fail closed instead of returning empty domains");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains(HOST_HANDLES_UNINITIALIZED),
+        "expected HOST_HANDLES_UNINITIALIZED marker in error, got: {text}"
+    );
+}
+
+/// Regression for MEDIUM #5 (Disprove #6b): `rebalance_crawl_for_added_member`
+/// MUST warm remote `HostHandles` via `run.progress` and retry
+/// `partition.list_domains` when a restarted Worker fails closed with
+/// `HOST_HANDLES_UNINITIALIZED`.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies on_member_added warms a restarted Worker and retries partition.list_domains"
+)]
+async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains() {
+    let list_calls = Arc::new(Mutex::new(0_usize));
+    let warm_calls = Arc::new(Mutex::new(0_usize));
+    let saw_uninit = Arc::new(Mutex::new(false));
+    let warmed = Arc::new(Mutex::new(false));
+
+    let list_calls_ext = Arc::clone(&list_calls);
+    let saw_uninit_ext = Arc::clone(&saw_uninit);
+    let warmed_ext = Arc::clone(&warmed);
+    let warm_calls_rpc = Arc::clone(&warm_calls);
+    let saw_uninit_rpc = Arc::clone(&saw_uninit);
+    let warmed_rpc = Arc::clone(&warmed);
+
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, _| {
+            if method != PEER_LIST_DOMAINS {
+                return Ok(json!({ "ok": true }));
+            }
+            *list_calls_ext.lock() += 1;
+            if !*warmed_ext.lock() {
+                *saw_uninit_ext.lock() = true;
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "{HOST_HANDLES_UNINITIALIZED} when listing domains for Partition `m5-p0`"
+                    ),
+                ));
+            }
+            Ok(serde_json::to_value(ListDomainsResponse {
+                domains: vec!["discovered.test".to_owned()],
+            })
+            .expect("invariant: ListDomainsResponse encodes"))
+        },
+        move |method, _| {
+            if method == CRAWL_START.name {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "stop after list_domains",
+                ));
+            }
+            if method == RUN_PROGRESS_READ.name && *saw_uninit_rpc.lock() {
+                *warm_calls_rpc.lock() += 1;
+                *warmed_rpc.lock() = true;
+            }
+            Ok(json!({
+                "run_id": "m5-p0",
+                "position": 1,
+                "at": "2026-12-09T00:00:00Z",
+                "lifecycle": "running",
+                "writer": "live",
+                "epoch": 1,
+                "pauses": [],
+                "last": false
+            }))
+        },
+    ));
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl_id = RunId::parse("m5-crawl").unwrap();
+    let start_params: CrawlStartParams = serde_json::from_value(json!({
+        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+    }))
+    .unwrap();
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: RunId::parse("m5-p0").unwrap(),
+                peer_address: "worker-a:9671".to_owned(),
+            }],
+        ),
+        created_at: 1,
+        domain_keys: BTreeMap::new(),
+        start_params: Some(start_params),
+        known_domains: BTreeSet::new(),
+        departed: Vec::new(),
+    });
+
+    let ctx = GroupMembershipContext {
+        home: Home::new(env.home().to_path_buf()),
+        product_version: version,
+        peer,
+        run_index,
+        clock: Clock::system(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+    };
+    let hook = PartitionMembershipHook(Arc::clone(&state));
+    hook.on_member_added("worker-b".to_owned(), "worker-b:9671".to_owned(), ctx)
+        .await;
+
+    assert_eq!(
+        *warm_calls.lock(),
+        1,
+        "rebalance_crawl_for_added_member must warm HostHandles after HOST_HANDLES_UNINITIALIZED"
+    );
+    assert_eq!(
+        *list_calls.lock(),
+        2,
+        "rebalance_crawl_for_added_member must retry partition.list_domains after warming"
+    );
+    let domains = state.known_domains_of(&crawl_id).await;
+    assert!(
+        domains.contains(&"discovered.test".to_owned()),
+        "retried list_domains must record discovered.test, got: {domains:?}"
+    );
+
+    owner.stop().await;
+}

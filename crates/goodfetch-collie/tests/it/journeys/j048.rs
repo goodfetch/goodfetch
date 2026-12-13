@@ -198,6 +198,10 @@ fn mcp_http() {
                 .unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert_der.clone().unwrap()).unwrap();
+            #[expect(
+                deprecated,
+                reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+            )]
             let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))

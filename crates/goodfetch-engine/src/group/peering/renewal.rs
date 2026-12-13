@@ -21,7 +21,7 @@ use goodfetch_protocol::group::{PEER_PROTOCOL_VERSION, PeerRenewParams, PeerRene
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
 
-use super::{Asked, Peering, ask_lead, presented_name, public_key_of};
+use super::{Asked, Peering, presented_name, public_key_of};
 use crate::call_error::CallError;
 use crate::clock::rfc3339;
 use crate::group::errors::{internal, store_failed};
@@ -29,9 +29,6 @@ use crate::group::identity::{KeptIdentity, Renewed};
 use crate::group::store::Certified;
 use crate::group::{GroupMemberKey, GroupMemberName, accepting, failure_line, result_line, store};
 use crate::tasks::TaskOwner;
-
-/// The least time between two tries at renewing a certificate.
-const RETRY_AT_LEAST: Duration = Duration::from_secs(1);
 
 /// Keeps the certificate of the Group member `peering` serves renewed,
 /// until `owner` stops or the Daemon is in no group.
@@ -124,7 +121,7 @@ impl Peering {
             Ok(None) => return None,
             Err(error) => {
                 tracing::warn!(%error, "the group store cannot be read; the certificate's renewal waits");
-                return Some(RETRY_AT_LEAST);
+                return Some(self.waits().peer_renewal_retry_min);
             }
         };
         let now = self.clock.wall();
@@ -143,7 +140,7 @@ impl Peering {
             );
             return None;
         };
-        let retry = (left / 10).max(RETRY_AT_LEAST);
+        let retry = (left / 10).max(self.waits().peer_renewal_retry_min);
         match self.renewed(kept, now).await {
             Ok(renewed) => {
                 tracing::info!(
@@ -232,7 +229,7 @@ impl Peering {
             name: kept.name.clone(),
             public_key: BASE64.encode(key.public_key().raw()),
         };
-        let answered: PeerRenewResult = ask_lead(kept, self.clock, RENEW, &params).await?;
+        let answered: PeerRenewResult = self.ask_lead(kept, RENEW, &params).await?;
         let _ = self.admit_epoch(answered.lead_epoch).await?;
         let decoded = |text: &str| {
             BASE64.decode(text.as_bytes()).map_err(|_| {

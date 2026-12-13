@@ -112,6 +112,7 @@ async fn directory(
         path: DIRECTORY_PATH.to_owned(),
         content_type: DIRECTORY_CONTENT_TYPE.to_owned(),
         body: exported.body,
+        content_digest: exported.content_digest,
         signature_input: exported.signature_input,
         signature: exported.signature,
         key_ids: exported.key_ids,

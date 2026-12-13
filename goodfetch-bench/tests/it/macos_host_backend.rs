@@ -63,9 +63,19 @@ fn macos_backend_measures_whole_tree_discloses_qos_and_refuses_cold_cache() {
     let run = backend.run_workload(&spec).expect("run workload on macOS");
     assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
     assert_eq!(run.surviving_children, 0);
-    assert!(run.usage.cpu.total_seconds() > 0.01);
-    assert!(run.usage.peak_memory_bytes >= 6 * 1024 * 1024);
-    assert!(run.usage.ram_gb_seconds > 0.0);
+    assert!(
+        run.usage
+            .cpu
+            .copied_value()
+            .is_some_and(|c| c.total_seconds() > 0.01)
+    );
+    assert!(run.usage.peak_memory_bytes.copied_value().unwrap_or(0) >= 6 * 1024 * 1024);
+    assert!(
+        run.usage
+            .ram_gb_seconds
+            .copied_value()
+            .is_some_and(|v| v > 0.0)
+    );
 
     let child_pid: i32 = std::fs::read_to_string(&pid_file)
         .expect("child pid written")

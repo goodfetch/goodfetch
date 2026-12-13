@@ -1,0 +1,6 @@
+# License exceptions for the separated Puppeteer arm (`puppeteer-core@25.17.0`,
+# Apache-2.0), which shares its locked pnpm install with
+# `goodfetch-bench/competitors/puppeteer-stagehand/pnpm-lock.yaml`. All locked
+# packages currently satisfy ADR 0018's allowlist without exceptions.
+
+package = []

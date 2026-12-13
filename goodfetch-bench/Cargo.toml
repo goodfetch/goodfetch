@@ -13,6 +13,10 @@ name = "goodfetch-bench"
 path = "src/main.rs"
 
 [[bin]]
+name = "goodfetch-bench-dhat-worker"
+path = "src/bin/goodfetch_bench_dhat_worker.rs"
+
+[[bin]]
 name = "bench_tree_fixture"
 path = "src/bin/bench_tree_fixture.rs"
 
@@ -44,6 +48,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+mimalloc.workspace = true
 rcgen = { workspace = true, features = ["ring"] }
 rusqlite.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
@@ -55,7 +60,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
 tokio-tungstenite.workspace = true
-toml.workspace = true
+toml = { workspace = true, features = ["display"] }
 url.workspace = true
 zstd.workspace = true
 goodfetch-workspace-hack.workspace = true

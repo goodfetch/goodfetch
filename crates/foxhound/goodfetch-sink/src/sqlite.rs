@@ -117,6 +117,12 @@ impl SqliteSink {
         self
     }
 
+    /// Borrows the SQLite connection backing this Sink.
+    #[must_use]
+    pub const fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Every schema change this Sink has applied so far.
     #[must_use]
     pub fn schema_changes(&self) -> &[SchemaChange] {
@@ -613,7 +619,7 @@ impl SqliteSink {
             applied_declared = true;
         }
         let mut rows = Vec::with_capacity(batch.records.len());
-        for record in &batch.records {
+        for record in batch.records.iter() {
             let (outcome, record_changes, record_counters) =
                 working_schema.prepare_record(&record.value, contract, flatten);
             changes.extend(record_changes);

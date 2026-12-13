@@ -28,10 +28,6 @@ use crate::sqlite_store::{
 };
 use crate::tasks::{ActorStopped, TaskOwner};
 
-/// How long a write waits for another engine's, and a read while SQLite
-/// answers busy, as while a crashed writer's journal is recovered.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// A store a contribution declares: its file in the major's folder, its
 /// format, the statements that make its tables, and its writer's name.
 pub struct UserStoreKind {
@@ -138,12 +134,25 @@ impl UserStore {
             path: path.clone(),
             kind,
             vfs,
+            settings: None,
         };
         Self {
             path: Arc::from(path),
             kind,
             store: Arc::new(KeptStore::of(file, kind.writer, owner)),
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store)
+            && let Some(file) = store.file_mut()
+        {
+            file.settings = Some(settings);
+        }
+        self
     }
 
     /// Where it lies.
@@ -203,6 +212,7 @@ struct UserStoreFile {
     path: PathBuf,
     kind: &'static UserStoreKind,
     vfs: Option<String>,
+    settings: Option<crate::settings::Settings>,
 }
 
 impl StoreFile for UserStoreFile {
@@ -232,7 +242,7 @@ impl StoreFile for UserStoreFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(self.busy_timeout()),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: Some(Schema {
@@ -256,7 +266,7 @@ impl StoreFile for UserStoreFile {
             .connect(Access::ReadOnly)
             .map_err(|error| failed(&error))?;
         connection
-            .busy_timeout(BUSY_TIMEOUT)
+            .busy_timeout(self.busy_timeout())
             .map_err(|error| failed(&error))?;
         let mut present = 0_usize;
         for table in std::iter::once(&"format").chain(self.kind.tables) {
@@ -292,6 +302,13 @@ impl StoreFile for UserStoreFile {
 }
 
 impl UserStoreFile {
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        )
+    }
+
     fn failed(&self, error: &dyn std::fmt::Display) -> UserStoreError {
         UserStoreError::Sqlite {
             path: self.path.clone(),

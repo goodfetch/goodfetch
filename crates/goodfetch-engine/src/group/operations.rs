@@ -134,6 +134,7 @@ async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoin
     let (listener, peer_address) = listen(&params.peer_address).await?;
     let key = GroupMemberKey::generate().map_err(|error| internal(&error))?;
     let clock = context.engine().clock();
+    let opening_timeout = context.engine().waits().await.peer_opening_timeout;
     let admitted = peering::ask_to_join(
         &Asking {
             lead: &params.lead,
@@ -145,6 +146,7 @@ async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoin
         },
         context.identity(),
         clock,
+        opening_timeout,
     )
     .await?;
     let received_at = clock.wall();
@@ -203,11 +205,13 @@ async fn leave(_: GroupLeaveParams, context: CallContext) -> Result<GroupLeft, C
     } else {
         peering::RemovalSummary::default()
     };
+    let opening_timeout = context.engine().waits().await.peer_opening_timeout;
     peering::ask_to_leave(
         &kept,
         lead_epoch,
         context.identity(),
         context.engine().clock(),
+        opening_timeout,
     )
     .await?;
     store::leave(&store)

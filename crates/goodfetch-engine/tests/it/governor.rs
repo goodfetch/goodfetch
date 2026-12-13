@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::governor::{
-    BrowserUse, GovernedBrowser, Governor, HostGovernor, PageHold, RunShare, System,
-    last_resort_run,
+    BrowserFootprint, BrowserUse, GovernedBrowser, Governor, HostGovernor, PageHold, RunShare,
+    System, last_resort_run,
 };
 use goodfetch_engine::home::Home;
 use goodfetch_engine::settings::{Settings, SettingsFiles};
@@ -842,4 +842,111 @@ fn a_governed_browser_exposes_its_last_sampled_footprint_without_extra_process_r
     assert_eq!(second_measure, Some(128 * MIB));
     // Engine + governed browser = 2 process reads per sample (1 per process).
     assert_eq!(reads_per_sample, 2);
+}
+
+/// Browser footprint samples carry a monotonically increasing sample number
+/// paired with `RunShare::browser_samples_begun()`, so callers can distinguish
+/// a sample begun after an event from one already completed or in flight
+/// (ADR 0143; mirrors ADR 0122's `storage_samples_begun`).
+#[test]
+fn browser_samples_begun_and_measured_footprint_track_each_sample() {
+    const FIRST_PID: u32 = 5152;
+    const SECOND_PID: u32 = 5153;
+
+    let unsampled_share = Governor::unsampled().join(100);
+    let unsampled_browser = unsampled_share.browser(FIRST_PID);
+    assert_eq!(unsampled_share.browser_samples_begun(), 0);
+    assert_eq!(unsampled_browser.measured_footprint(), None);
+
+    let env = TestEnv::new();
+    env.user_configuration(SAMPLED);
+    let proc = Proc::new();
+    proc.file(&format!("{FIRST_PID}/smaps_rollup"), &rollup(48 * MIB));
+    proc.file(&format!("{SECOND_PID}/smaps_rollup"), &rollup(96 * MIB));
+
+    let files = SettingsFiles::of(
+        &Home::new(env.home().to_path_buf()),
+        &ProductVersion::parse("0.0.0").unwrap(),
+    );
+    let (
+        begun_before,
+        first_before,
+        begun_after_first,
+        first_after_first,
+        second_before_second,
+        begun_after_second,
+        first_after_second,
+        second_after_second,
+    ) = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let governor = Governor::start(
+            System::linux_files(proc.proc()),
+            settings,
+            clock,
+            &owner,
+            CountedWork::default(),
+        );
+        let share = governor.join(100);
+        let mut samples = share.samples();
+        let first = share.browser(FIRST_PID);
+        let begun_before = share.browser_samples_begun();
+        let first_before = first.measured_footprint();
+
+        samples.changed().await.unwrap();
+        let _ = *samples.borrow_and_update();
+        let begun_after_first = share.browser_samples_begun();
+        let first_after_first = first.measured_footprint();
+
+        // A second browser joins after sample 1 and before sample 2.
+        let second = share.browser(SECOND_PID);
+        let second_before_second = second.measured_footprint();
+
+        proc.file(&format!("{FIRST_PID}/smaps_rollup"), &rollup(128 * MIB));
+        samples.changed().await.unwrap();
+        let _ = *samples.borrow_and_update();
+        let begun_after_second = share.browser_samples_begun();
+        let first_after_second = first.measured_footprint();
+        let second_after_second = second.measured_footprint();
+
+        owner.stop().await;
+        (
+            begun_before,
+            first_before,
+            begun_after_first,
+            first_after_first,
+            second_before_second,
+            begun_after_second,
+            first_after_second,
+            second_after_second,
+        )
+    });
+
+    assert_eq!(begun_before, 0);
+    assert_eq!(first_before, None);
+    assert_eq!(begun_after_first, 1);
+    assert_eq!(
+        first_after_first,
+        Some(BrowserFootprint {
+            sample: 1,
+            bytes: 48 * MIB,
+        })
+    );
+    assert_eq!(second_before_second, None);
+    assert_eq!(begun_after_second, 2);
+    assert_eq!(
+        first_after_second,
+        Some(BrowserFootprint {
+            sample: 2,
+            bytes: 128 * MIB,
+        })
+    );
+    assert_eq!(
+        second_after_second,
+        Some(BrowserFootprint {
+            sample: 2,
+            bytes: 96 * MIB,
+        })
+    );
 }

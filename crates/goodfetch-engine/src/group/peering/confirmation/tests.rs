@@ -65,6 +65,92 @@ async fn serving_member(
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test setup writes configuration.toml before entering the async runtime"
+)]
+fn peering_outbound_rpc_uses_settings_peer_opening_timeout() {
+    use std::time::Duration;
+
+    use crate::home::Home;
+    use crate::settings::{Settings, SettingsFiles};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let id = identity();
+    let major_dir = home.per_major(&id.product_version);
+    std::fs::create_dir_all(&major_dir).unwrap();
+    std::fs::write(
+        major_dir.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nhello = 50\n",
+    )
+    .unwrap();
+
+    real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::new(
+            SettingsFiles::of(&home, &id.product_version),
+            id.product,
+            owner.part("settings"),
+        );
+        let _ = settings.snapshot().await;
+        assert_eq!(
+            settings.waits_now().peer_opening_timeout,
+            Duration::from_millis(100)
+        );
+
+        let clock = clock_at(now());
+        let lead = lead(clock, now() + CERTIFICATE_LIFETIME).await;
+        let (mut kept, _certified) = lead.member("worker", now() + CERTIFICATE_LIFETIME);
+
+        // Stall accepted connections without completing the TLS handshake.
+        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
+        let stall_addr = stalling.local_address().unwrap().to_string();
+        let stall_owner = owner.part("stall");
+        let stall_token = stall_owner.token().clone();
+        stall_owner.spawn(async move {
+            tokio::select! {
+                () = stall_token.cancelled() => {}
+                accepted = stalling.accept() => {
+                    if let Ok(_stream) = accepted {
+                        stall_token.cancelled().await;
+                    }
+                }
+            }
+        });
+        kept.lead_address = stall_addr;
+
+        let store = super::super::loopback::opened_store(&env);
+        assert!(
+            store::joined(&store, kept.clone(), LeadEpoch::new(1))
+                .await
+                .unwrap()
+        );
+        let peering = Peering::new(
+            id,
+            store,
+            &kept,
+            LeadEpoch::new(1),
+            Vec::new(),
+            clock,
+            PeerServices {
+                settings: Some(settings),
+                ..PeerServices::default()
+            },
+        )
+        .unwrap();
+
+        let timed = tokio::time::timeout(Duration::from_secs(2), peering.renewal_from_lead(&kept))
+            .await
+            .expect("outbound ask_lead must honor timeout.hello-derived peer_opening_timeout (100ms), not 10s default");
+        let err = timed.expect_err("stalling peer must fail with group_lead_unreachable");
+        assert_eq!(err.code(), "group_lead_unreachable");
+        stall_owner.cancel();
+        owner.stop().await;
+    });
+}
+
+#[test]
 fn a_group_member_durably_records_a_higher_lead_epoch_across_restarts() {
     real_time_runtime().block_on(async {
         let clock = clock_at(now());
@@ -72,11 +158,13 @@ fn a_group_member_durably_records_a_higher_lead_epoch_across_restarts() {
         let (worker, _peering, worker_store, owner, _env) =
             serving_member(&lead, "worker", LeadEpoch::new(1), clock).await;
 
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
         let raised: PeerHelloResult = ask_peer(
             &lead.kept,
             "worker",
             &worker.peer_address,
             clock,
+            timeout,
             HELLO,
             &PeerHelloParams {
                 protocol_version: PEER_PROTOCOL_VERSION,
@@ -116,6 +204,7 @@ fn a_group_member_durably_records_a_higher_lead_epoch_across_restarts() {
             "worker",
             &new_address,
             clock,
+            timeout,
             HELLO,
             &PeerHelloParams {
                 protocol_version: PEER_PROTOCOL_VERSION,

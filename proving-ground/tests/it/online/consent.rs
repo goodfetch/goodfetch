@@ -118,6 +118,21 @@ fn a_consent_vendors_page_embeds_its_prompt(
     "cookieyes-consent=consentid:abc,consent:no,action:no,necessary:yes,functional:no,analytics:no,performance:no,advertisement:no,other:no".to_owned(),
     json!({ "vendor": "cookieyes", "outcome": "failed", "reason": "unanswered" })
 )]
+#[case::cookieyes_segment_without_colon(
+    COOKIEYES,
+    "cookieyes-consent=consentid:abc,action:yes,functional:no,malformed_segment".to_owned(),
+    json!({ "vendor": "cookieyes", "outcome": "inconclusive", "reason": "malformed_cookie" })
+)]
+#[case::cookieyes_invalid_category_value(
+    COOKIEYES,
+    "cookieyes-consent=consentid:abc,action:yes,functional:no,analytics:maybe".to_owned(),
+    json!({ "vendor": "cookieyes", "outcome": "inconclusive", "reason": "malformed_cookie" })
+)]
+#[case::cookieyes_empty_category_value(
+    COOKIEYES,
+    "cookieyes-consent=consentid:abc,action:yes,functional:no,analytics:".to_owned(),
+    json!({ "vendor": "cookieyes", "outcome": "inconclusive", "reason": "malformed_cookie" })
+)]
 #[case::klaro_refused(KLARO, klaro(&json!({ "analytics": false, "marketing": false })), json!({ "vendor": "klaro", "outcome": "passed" }))]
 #[case::klaro_partial(KLARO, klaro(&json!({ "analytics": true, "marketing": false })), json!({ "vendor": "klaro", "outcome": "failed", "reason": "partially_accepted" }))]
 #[case::no_cookie(KLARO, "other=1".to_owned(), json!({ "vendor": "klaro", "outcome": "failed", "reason": "unanswered" }))]

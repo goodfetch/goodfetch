@@ -216,6 +216,13 @@ export type AriaRole =
   | "treegrid"
   | "treeitem";
 /**
+ * The mode of an accessibility snapshot (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshotMode".
+ */
+export type AriaSnapshotMode = "default";
+/**
  * What `artifact_download_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1051,12 +1058,25 @@ export type DialogId = string;
  */
 export type DownloadId = string;
 /**
- * The edge runtime a program runs on (ADR 0049), told by its marker.
+ * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `plugin`: A Plugin kind's SDK handler map on `connect()`.
+ * - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
+ * - `resolve_secret`: A `resolveSecret` callback on `connect()`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "EdgeHandlerKind".
+ */
+export type EdgeHandlerKind = "plugin" | "model_provider" | "resolve_secret" | (string & {});
+/**
+ * The edge or serverless runtime a program runs on (ADR 0049), told by its marker.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EdgeRuntime".
  */
-export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "deno_deploy";
+export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "vercel_functions" | "deno_deploy";
 /**
  * How an Effect's body ended.
  *
@@ -2296,7 +2316,7 @@ export type Permission =
       permission: "target_connections";
     }
   | {
-      permission: "unblocker";
+      permission: "remote_fetch_vendor";
     }
   | {
       /**
@@ -2416,6 +2436,31 @@ export type ProgressMessage = string;
  */
 export type ProxyProviderFailure = "quota_exhausted" | "sticky_session_expired" | "unrecognized";
 /**
+ * What a Recipe runs: exactly one of a program, a step list or a
+ * `CrawlDeclaration`, each a file of the package named by its path from
+ * the package's root, with `/` between its parts.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecipeEntry".
+ */
+export type RecipeEntry =
+  | {
+      program: string;
+    }
+  | {
+      steps: string;
+    }
+  | {
+      crawl: string;
+    };
+/**
+ * A language a Recipe's program may be written in.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RuntimeLanguage".
+ */
+export type RuntimeLanguage = "node" | "python" | "rust";
+/**
  * The count of redirects a fetch follows at most, and what set it (ADR
  * 0118).
  *
@@ -2490,7 +2535,7 @@ export type StoppedBy = "person" | "client" | "program" | "browser";
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StartInput".
  */
-export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording";
+export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "recording" | "recipe";
 /**
  * What kind of Run it is: a Collie Run its program drives, or a crawl
  * (ADR 0102), which its start's inputs name.
@@ -3091,6 +3136,10 @@ export interface Approvals {
    */
   pageScript?: string[];
   /**
+   * Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.
+   */
+  remoteFetchVendor?: boolean;
+  /**
    * The Secret references whose value it may receive.
    */
   secretValues?: string[];
@@ -3106,10 +3155,19 @@ export interface Approvals {
    * Whether a third-party Fetch backend may connect to its call's target itself.
    */
   targetConnections?: boolean;
+}
+/**
+ * What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
+ * accessibility tree text (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AriaSnapshot".
+ */
+export interface AriaSnapshot {
   /**
-   * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
+   * The rendered accessibility snapshot text.
    */
-  unblocker?: boolean;
+  snapshot: string;
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.
@@ -6019,6 +6077,11 @@ export interface DragToParams {
  */
 export interface EdgeHandlersUnsupportedDetails {
   /**
+   * What kind of handler was refused (an open value type; Collie's values
+   * are `plugin`, `model_provider` and `resolve_secret`).
+   */
+  handlerKind: EdgeHandlerKind;
+  /**
    * The edge runtime the program runs on.
    */
   runtime: EdgeRuntime;
@@ -6586,6 +6649,27 @@ export interface SettingLimit {
   value: {
     [k: string]: unknown;
   };
+}
+/**
+ * A Recipe's exposed setting (ADR 0028): its users may set it, within its
+ * bounds.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Exposure".
+ */
+export interface Exposure {
+  /**
+   * The largest value its users may give, for a count or a duration.
+   */
+  maximum?: number | null;
+  /**
+   * The smallest value its users may give, for a count or a duration.
+   */
+  minimum?: number | null;
+  /**
+   * The values its users may give, when only these.
+   */
+  oneOf?: unknown[];
 }
 /**
  * What `extract.content` reads a page's main content from: the document
@@ -8594,6 +8678,32 @@ export interface LocatorActionParams {
   locator: Locator;
 }
 /**
+ * What `locator.aria_snapshot` takes: the locator and optional snapshot
+ * options (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorAriaSnapshotParams".
+ */
+export interface LocatorAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The locator whose matched element roots the snapshot subtree.
+   */
+  locator: Locator;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+}
+/**
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
  * answers.
  *
@@ -9842,6 +9952,11 @@ export interface NotInProductDetails {
    */
   productVersion: ProductVersion;
   /**
+   * The Recipe whose manifest names the Product this refusal holds its run
+   * to; absent outside a Recipe's run (ADRs 0087 and 0096).
+   */
+  recipe?: string | null;
+  /**
    * What was asked, such as an operation's name; `None` for a `hello`.
    */
   requested?: string | null;
@@ -10194,6 +10309,32 @@ export interface PolicyEntry {
   value: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `page.aria_snapshot` takes: the page and optional snapshot options
+ * (ADR 0091).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageAriaSnapshotParams".
+ */
+export interface PageAriaSnapshotParams {
+  /**
+   * When `true`, appends each element's viewport bounding box as
+   * `[box=x,y,width,height]`; `false` when absent.
+   */
+  boxes?: boolean | null;
+  /**
+   * Maximum depth of the snapshot tree; unlimited when absent.
+   */
+  depth?: number | null;
+  /**
+   * The snapshot mode; `default` when absent.
+   */
+  mode?: AriaSnapshotMode | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.body` takes: the body to read.
@@ -12545,6 +12686,64 @@ export interface RecipeInvalidDetails {
   reason: string;
 }
 /**
+ * A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecipeManifest".
+ */
+export interface RecipeManifest {
+  /**
+   * What the Recipe runs.
+   */
+  entry: RecipeEntry;
+  /**
+   * The settings its users may set, by key, each with its bounds.
+   */
+  expose?: {
+    [k: string]: Exposure;
+  };
+  /**
+   * The Recipe's name.
+   */
+  name: string;
+  /**
+   * The Product the Recipe needs, which `init` writes (ADR 0096).
+   */
+  product: Product;
+  /**
+   * The runtime a program entry runs on, which a step list or a
+   * `CrawlDeclaration` names none of.
+   */
+  runtime?: Runtime | null;
+  /**
+   * The settings it declares, each locked for its users unless exposed.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The version of this format the manifest was written in.
+   */
+  version: ProtocolVersion;
+}
+/**
+ * The runtime a program entry runs on.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Runtime".
+ */
+export interface Runtime {
+  /**
+   * Its language.
+   */
+  language: RuntimeLanguage;
+  /**
+   * Its version, one of those this Product version lists for the
+   * language ([`RuntimeLanguage::versions`]).
+   */
+  version: string;
+}
+/**
  * What `recipe.start` takes.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -14099,6 +14298,10 @@ export interface RunStartParams {
    * The project configuration the Client found, layer 3 (ADR 0083).
    */
   project?: ProjectSettings | null;
+  /**
+   * The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096).
+   */
+  recipe?: RecipeManifest | null;
   /**
    * The Response recording the Run replays or records (ADR 0105): an
    * input of the Run, as `plan` is.
@@ -15725,6 +15928,11 @@ export interface SigningKeyDirectory {
    * The response's body, the JSON key set, byte for byte.
    */
   body: string;
+  /**
+   * The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)
+   * over `body`.
+   */
+  contentDigest: string;
   /**
    * The response's `Content-Type`.
    */

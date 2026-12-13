@@ -13,9 +13,15 @@ use serde_json::{Value, json};
 /// checks on every value of the catalog (ADR 0099).
 pub(crate) const MAX_LEN: usize = 63;
 
-/// An open enumeration's schema (ADR 0079): a `oneOf` of its known values,
-/// each a string constant with its description, marked `"open": true`, so
-/// each SDK keeps a value it does not know.
+/// The JSON Schema pattern of an [`Inline`] open value: a `snake_case` name
+/// of 1 to [`MAX_LEN`] bytes (ADR 0099).
+pub(crate) const PATTERN: &str = "^[a-z][a-z0-9_]{0,62}$";
+
+/// An open enumeration's schema (ADRs 0079 and 0099): a `oneOf` of its known
+/// values, each a string constant with its description, marked `"open": true`
+/// with its inline [`PATTERN`], so each SDK keeps a value it does not know and
+/// schema consumers distinguish inline open values (which accept any matching
+/// `snake_case` string on input and output) from output-only open enums.
 pub(crate) fn open_schema(description: &str, values: &[(String, &str)]) -> Schema {
     let values: Vec<Value> = values
         .iter()
@@ -26,6 +32,7 @@ pub(crate) fn open_schema(description: &str, values: &[(String, &str)]) -> Schem
     json_schema!({
         "description": description,
         "open": true,
+        "pattern": PATTERN,
         "oneOf": values,
     })
 }
@@ -40,17 +47,26 @@ pub(crate) struct Inline {
 }
 
 impl Inline {
-    /// `text`, or none when it is longer than [`MAX_LEN`] bytes.
+    /// `text`, or none when it is not a `snake_case` name of 1 to
+    /// [`MAX_LEN`] bytes: a lowercase ASCII letter followed by lowercase ASCII
+    /// letters, digits or underscores (ADR 0099).
     #[must_use]
     pub(crate) const fn of(text: &str) -> Option<Self> {
         let source = text.as_bytes();
-        if source.len() > MAX_LEN {
+        if source.is_empty() || source.len() > MAX_LEN {
+            return None;
+        }
+        if !source[0].is_ascii_lowercase() {
             return None;
         }
         let mut bytes = [0; MAX_LEN];
         let mut at = 0;
         while at < source.len() {
-            bytes[at] = source[at];
+            let byte = source[at];
+            if !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
+                return None;
+            }
+            bytes[at] = byte;
             at += 1;
         }
         #[expect(
@@ -88,18 +104,18 @@ macro_rules! open_value_type {
             ///
             /// # Panics
             ///
-            /// When `value` is longer than `MAX_LEN` bytes, which in a
-            /// constant fails the build.
+            /// When `value` is not a `snake_case` name of 1 to `MAX_LEN` bytes,
+            /// which in a constant fails the build.
             #[must_use]
             pub const fn from_static(value: &'static str) -> Self {
                 match $crate::inline_value::Inline::of(value) {
                     Some(inline) => Self(inline),
-                    None => panic!(concat!($what, " is at most 63 bytes")),
+                    None => panic!(concat!($what, " is a snake_case name of 1 to 63 bytes")),
                 }
             }
 
-            /// The value `value`, or none when it is longer than
-            /// `MAX_LEN` bytes, which no catalog value is.
+            /// The value `value`, or none when it is not a `snake_case` name
+            /// of 1 to `MAX_LEN` bytes, which every catalog value is.
             #[must_use]
             pub fn new(value: &str) -> Option<Self> {
                 $crate::inline_value::Inline::of(value).map(Self)
@@ -153,7 +169,7 @@ macro_rules! open_value_type {
                 let value = ::std::borrow::Cow::<str>::deserialize(deserializer)?;
                 Self::new(&value).ok_or_else(|| {
                     ::serde::de::Error::custom(format_args!(
-                        concat!($what, " is at most {} bytes"),
+                        concat!($what, " must be a snake_case name of 1 to {} bytes"),
                         Self::MAX_LEN
                     ))
                 })

@@ -233,7 +233,7 @@ impl ErrorCode {
 
     /// `edge_handlers_unsupported`, in the `program` group, not retryable.
     ///
-    /// The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
+    /// The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
     pub const EDGE_HANDLERS_UNSUPPORTED: Self = ErrorCode::from_static("edge_handlers_unsupported");
 
     /// `effect_key_invalid`, in the `program` group, not retryable.

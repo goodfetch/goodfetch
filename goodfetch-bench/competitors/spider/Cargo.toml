@@ -67,7 +67,7 @@ lol_html = { version = "=2.9.0", optional = true }
 # the main row's executable holds no browser code, no other allocator and
 # none of the features a sensitivity row turns on.
 [features]
-default = ["disk"]
+default = ["disk", "handled"]
 # Spider's `basic` features with its `disk` feature: past 15,000 visited
 # links (`LINKS_VISITED_MEMORY_LIMIT`), Spider keeps them in SQLite, in a
 # file of the temporary folder. Every row but the admission scenario's

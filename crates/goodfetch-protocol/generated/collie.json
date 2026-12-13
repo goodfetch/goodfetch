@@ -397,6 +397,11 @@
           "type": "array",
           "uniqueItems": true
         },
+        "remote_fetch_vendor": {
+          "arrived_in": "0.1",
+          "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+          "type": "boolean"
+        },
         "secret_values": {
           "arrived_in": "0.1",
           "description": "The Secret references whose value it may receive.",
@@ -427,11 +432,6 @@
         "target_connections": {
           "arrived_in": "0.1",
           "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-          "type": "boolean"
-        },
-        "unblocker": {
-          "arrived_in": "0.1",
-          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
           "type": "boolean"
         }
       },
@@ -848,6 +848,30 @@
         {
           "const": "treeitem",
           "description": "ARIA `treeitem` role.",
+          "type": "string"
+        }
+      ]
+    },
+    "AriaSnapshot": {
+      "description": "What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered\naccessibility tree text (ADR 0091).",
+      "properties": {
+        "snapshot": {
+          "arrived_in": "0.1",
+          "description": "The rendered accessibility snapshot text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "type": "object"
+    },
+    "AriaSnapshotMode": {
+      "description": "The mode of an accessibility snapshot (ADR 0091).",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "Playwright's plain accessibility tree text with no Element references,\nfor a program's own use and `toMatchAriaSnapshot`.",
           "type": "string"
         }
       ]
@@ -4962,12 +4986,39 @@
       ],
       "type": "object"
     },
+    "EdgeHandlerKind": {
+      "description": "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+      "oneOf": [
+        {
+          "const": "plugin",
+          "description": "A Plugin kind's SDK handler map on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "model_provider",
+          "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+          "type": "string"
+        },
+        {
+          "const": "resolve_secret",
+          "description": "A `resolveSecret` callback on `connect()`.",
+          "type": "string"
+        }
+      ],
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
     "EdgeHandlersUnsupportedDetails": {
       "description": "What `edge_handlers_unsupported` details.",
       "properties": {
+        "handler_kind": {
+          "$ref": "#/$defs/EdgeHandlerKind",
+          "arrived_in": "0.1",
+          "description": "What kind of handler was refused (an open value type; Collie's values\nare `plugin`, `model_provider` and `resolve_secret`)."
+        },
         "operation": {
           "arrived_in": "0.1",
-          "description": "The call that asked for the handlers, by its catalog name, such as\n`crawl.start`.",
+          "description": "The registering call that asked for the handlers, by its catalog name,\nsuch as `connect` or `crawl.start`.",
           "type": "string"
         },
         "runtime": {
@@ -4977,13 +5028,14 @@
         }
       },
       "required": [
+        "handler_kind",
         "runtime",
         "operation"
       ],
       "type": "object"
     },
     "EdgeRuntime": {
-      "description": "The edge runtime a program runs on (ADR 0049), told by its marker.",
+      "description": "The edge or serverless runtime a program runs on (ADR 0049), told by its marker.",
       "oneOf": [
         {
           "const": "cloudflare_workers",
@@ -4993,6 +5045,11 @@
         {
           "const": "vercel_edge",
           "description": "Vercel's edge runtime, which sets the `EdgeRuntime` global.",
+          "type": "string"
+        },
+        {
+          "const": "vercel_functions",
+          "description": "Vercel Functions on the Node.js runtime, whose environment holds\n`VERCEL`.",
           "type": "string"
         },
         {
@@ -5948,6 +6005,39 @@
         "details",
         "hash"
       ],
+      "type": "object"
+    },
+    "Exposure": {
+      "additionalProperties": false,
+      "description": "A Recipe's exposed setting (ADR 0028): its users may set it, within its\nbounds.",
+      "properties": {
+        "maximum": {
+          "arrived_in": "0.1",
+          "description": "The largest value its users may give, for a count or a duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minimum": {
+          "arrived_in": "0.1",
+          "description": "The smallest value its users may give, for a count or a duration.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "one_of": {
+          "arrived_in": "0.1",
+          "description": "The values its users may give, when only these.",
+          "items": true,
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "ExtractContentParams": {
@@ -9021,6 +9111,55 @@
       ],
       "type": "object"
     },
+    "LocatorAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `locator.aria_snapshot` takes: the locator and optional snapshot\noptions (ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator whose matched element roots the snapshot subtree."
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        }
+      },
+      "required": [
+        "locator"
+      ],
+      "type": "object"
+    },
     "LocatorBool": {
       "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
       "properties": {
@@ -11638,6 +11777,14 @@
           "arrived_in": "0.1",
           "description": "The running engine's Product version."
         },
+        "recipe": {
+          "arrived_in": "0.1",
+          "description": "The Recipe whose manifest names the Product this refusal holds its run\nto; absent outside a Recipe's run (ADRs 0087 and 0096).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "requested": {
           "arrived_in": "0.1",
           "description": "What was asked, such as an operation's name; `None` for a `hello`.",
@@ -11944,7 +12091,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "NotificationHandlerFailedDetails": {
       "description": "What `notification_handler_failed` details.",
@@ -12278,6 +12426,55 @@
           "type": "string"
         }
       ]
+    },
+    "PageAriaSnapshotParams": {
+      "additionalProperties": false,
+      "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "boxes": {
+          "arrived_in": "0.1",
+          "description": "When `true`, appends each element's viewport bounding box as\n`[box=x,y,width,height]`; `false` when absent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Maximum depth of the snapshot tree; unlimited when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AriaSnapshotMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The snapshot mode; `default` when absent."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
     },
     "PageAttempt": {
       "additionalProperties": false,
@@ -14185,10 +14382,10 @@
         },
         {
           "additionalProperties": false,
-          "description": "Delegating fetch calls to a remote unblocker vendor under the\noperator's vendor account and key (ADR 0033).",
+          "description": "Delegating fetch calls to a remote fetch vendor under the\noperator's vendor account and key (ADR 0033).",
           "properties": {
             "permission": {
-              "const": "unblocker",
+              "const": "remote_fetch_vendor",
               "type": "string"
             }
           },
@@ -15128,7 +15325,8 @@
           "type": "string"
         }
       ],
-      "open": true
+      "open": true,
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
     },
     "PluginLimitExceededDetails": {
       "description": "What `plugin_limit_exceeded` details (ADR 0033).",
@@ -16834,6 +17032,53 @@
       ],
       "type": "object"
     },
+    "RecipeEntry": {
+      "description": "What a Recipe runs: exactly one of a program, a step list or a\n`CrawlDeclaration`, each a file of the package named by its path from\nthe package's root, with `/` between its parts.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A program: its main source file, run on the manifest's runtime.",
+          "properties": {
+            "program": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "program"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A step list (issue 1685), replayed with no program.",
+          "properties": {
+            "steps": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "steps"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "arrived_in": "0.1",
+          "description": "A `CrawlDeclaration` (issue 1514), a crawl as data, which only\nFoxhound runs.",
+          "properties": {
+            "crawl": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "crawl"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RecipeInvalidDetails": {
       "description": "What `recipe_invalid` details.",
       "properties": {
@@ -16857,6 +17102,66 @@
         "field",
         "reason",
         "fix"
+      ],
+      "type": "object"
+    },
+    "RecipeManifest": {
+      "additionalProperties": false,
+      "description": "A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).",
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/RecipeEntry",
+          "arrived_in": "0.1",
+          "description": "What the Recipe runs."
+        },
+        "expose": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Exposure"
+          },
+          "arrived_in": "0.1",
+          "description": "The settings its users may set, by key, each with its bounds.",
+          "type": "object"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Recipe's name.",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "type": "string"
+        },
+        "product": {
+          "$ref": "#/$defs/Product",
+          "arrived_in": "0.1",
+          "description": "The Product the Recipe needs, which `init` writes (ADR 0096)."
+        },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Runtime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The runtime a program entry runs on, which a step list or a\n`CrawlDeclaration` names none of."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The settings it declares, each locked for its users unless exposed.",
+          "type": "object"
+        },
+        "version": {
+          "$ref": "#/$defs/ProtocolVersion",
+          "arrived_in": "0.1",
+          "description": "The version of this format the manifest was written in."
+        }
+      },
+      "required": [
+        "version",
+        "name",
+        "product",
+        "entry"
       ],
       "type": "object"
     },
@@ -19617,6 +19922,18 @@
           "arrived_in": "0.1",
           "description": "The project configuration the Client found, layer 3 (ADR 0083)."
         },
+        "recipe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeManifest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."
+        },
         "recording": {
           "anyOf": [
             {
@@ -20178,6 +20495,47 @@
         {
           "const": "none",
           "description": "Nothing works it, as after a crash, until a start with its Run ID\nresumes it.",
+          "type": "string"
+        }
+      ]
+    },
+    "Runtime": {
+      "additionalProperties": false,
+      "description": "The runtime a program entry runs on.",
+      "properties": {
+        "language": {
+          "$ref": "#/$defs/RuntimeLanguage",
+          "arrived_in": "0.1",
+          "description": "Its language."
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "Its version, one of those this Product version lists for the\nlanguage ([`RuntimeLanguage::versions`]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language",
+        "version"
+      ],
+      "type": "object"
+    },
+    "RuntimeLanguage": {
+      "description": "A language a Recipe's program may be written in.",
+      "oneOf": [
+        {
+          "const": "node",
+          "description": "Node.js, for a TypeScript or JavaScript program.",
+          "type": "string"
+        },
+        {
+          "const": "python",
+          "description": "CPython.",
+          "type": "string"
+        },
+        {
+          "const": "rust",
+          "description": "Rust's toolchain.",
           "type": "string"
         }
       ]
@@ -23017,6 +23375,11 @@
           "description": "The response's body, the JSON key set, byte for byte.",
           "type": "string"
         },
+        "content_digest": {
+          "arrived_in": "0.1",
+          "description": "The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)\nover `body`.",
+          "type": "string"
+        },
         "content_type": {
           "arrived_in": "0.1",
           "description": "The response's `Content-Type`.",
@@ -23055,6 +23418,7 @@
         "path",
         "content_type",
         "body",
+        "content_digest",
         "signature_input",
         "signature",
         "key_ids",
@@ -23286,6 +23650,11 @@
         {
           "const": "recording",
           "description": "The Response recording (ADR 0105).",
+          "type": "string"
+        },
+        {
+          "const": "recipe",
+          "description": "The Recipe whose manifest opened the Run (ADR 0096).",
           "type": "string"
         }
       ]
@@ -26197,7 +26566,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
+      "description": "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
       "details": {
         "$ref": "#/$defs/EdgeHandlersUnsupportedDetails"
       },
@@ -30224,6 +30593,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.aria_snapshot",
+      "params": {
+        "$ref": "#/$defs/LocatorAriaSnapshotParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/AriaSnapshot"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
@@ -30893,6 +31281,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/InitScriptEnded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: \"default\"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.aria_snapshot",
+      "params": {
+        "$ref": "#/$defs/PageAriaSnapshotParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/AriaSnapshot"
       },
       "stability": "experimental"
     },
@@ -32650,7 +33057,7 @@
       "cancellable": false,
       "class": "read",
       "deprecated": null,
-      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Signature-Input` and `Signature` fields its response carries, where each key signs the origin's authority with the tag `http-message-signatures-directory` to prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
+      "description": "Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `(\"@authority\";req \"content-digest\")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.",
       "events": [],
       "kind": "round_trip",
       "name": "signing_key.directory",
@@ -36541,7 +36948,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "description": "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
       "fixed_for_run": false,
       "name": "identified.signature_agent",
       "product": "collie",
@@ -36559,6 +36966,34 @@
         "maxLength": 4096,
         "pattern": "^(https?://|data:application/http-message-signatures-directory)[ !#-\\[\\]-~]+$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "cloudflare",
+      "deprecated": null,
+      "description": "The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`\"<url>\"`) and covering `(\"@authority\" \"signature-agent\")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1=\"<url>\"`) and covering `(\"@authority\" \"signature-agent\";key=\"sig1\")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "identified.signature_profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "enum": [
+          "cloudflare",
+          "ietf_01"
+        ]
       },
       "weakening": null,
       "weakens": false
@@ -37735,6 +38170,10 @@
                   },
                   "type": "array"
                 },
+                "remote_fetch_vendor": {
+                  "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+                  "type": "boolean"
+                },
                 "secret_values": {
                   "description": "The Secret references whose value it may receive.",
                   "items": {
@@ -37758,10 +38197,6 @@
                 },
                 "target_connections": {
                   "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-                  "type": "boolean"
-                },
-                "unblocker": {
-                  "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
                   "type": "boolean"
                 }
               },
@@ -42323,6 +42758,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+      "name": "model_provider",
+      "product": "collie",
+      "type": "edge_handler_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Model tokens a run used, input and output (ADR 0101).",
       "name": "model_tokens",
       "product": "collie",
@@ -42390,6 +42832,13 @@
       "name": "personal_data_notice",
       "product": "collie",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin kind's SDK handler map on `connect()`.",
+      "name": "plugin",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",
@@ -42593,6 +43042,13 @@
       "name": "requests",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A `resolveSecret` callback on `connect()`.",
+      "name": "resolve_secret",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",

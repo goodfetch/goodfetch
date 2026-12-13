@@ -1,10 +1,20 @@
 //! Layer 3 Spider (`spider 2.53.9`) competitor adapter speaking symmetric
 //! `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
-//! `ready` -> `run` -> `done` -> `quit`) protocols (spec #4144, ticket #4175).
+//! `ready` -> `run` -> `done` -> `quit`) protocols (spec #4144, ticket #4175;
+//! fairness fixes in #4730: bounded `subscribe` channel, single `/robots.txt`
+//! fetch, and canonical `CHROME_BIN` version parity for chrome mode).
 
-use std::collections::BTreeSet;
+#![expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "standalone external competitor crate outside the Goodfetch workspace; workspace goodfetch-runtime/TaskTracker/Clock/sync wrappers are not dependencies"
+)]
+
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -19,12 +29,141 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChromeBinaryInfo {
+    executable_path: String,
+    version_string: String,
+    numeric_version: Option<String>,
+}
+
+fn chrome_version_cache() -> &'static Mutex<BTreeMap<String, ChromeBinaryInfo>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, ChromeBinaryInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn extract_chrome_numeric_version(version_text: &str) -> Option<String> {
+    for token in version_text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn probe_chrome_version(executable_path: &str) -> Result<ChromeBinaryInfo, String> {
+    if let Ok(cache) = chrome_version_cache().lock()
+        && let Some(cached) = cache.get(executable_path)
+    {
+        return Ok(cached.clone());
+    }
+    let output = Command::new(executable_path)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            format!("failed to probe Chrome version via `{executable_path} --version`: {err}")
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{executable_path} --version` exited with {}",
+            output.status
+        ));
+    }
+    let version_string = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if version_string.is_empty() {
+        return Err(format!(
+            "`{executable_path} --version` returned an empty version string"
+        ));
+    }
+    let info = ChromeBinaryInfo {
+        executable_path: executable_path.to_owned(),
+        numeric_version: extract_chrome_numeric_version(&version_string),
+        version_string,
+    };
+    if let Ok(mut cache) = chrome_version_cache().lock() {
+        cache.insert(executable_path.to_owned(), info.clone());
+    }
+    Ok(info)
+}
+
+fn assert_chrome_version_matches(
+    actual: &ChromeBinaryInfo,
+    expected_raw: &str,
+) -> Result<(), String> {
+    let expected = expected_raw.trim();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let expected_numeric = extract_chrome_numeric_version(expected);
+    let matches_full = actual.version_string == expected;
+    let matches_numeric = expected_numeric
+        .as_deref()
+        .zip(actual.numeric_version.as_deref())
+        .is_some_and(|(exp_num, act_num)| expected == exp_num && act_num == exp_num);
+    if !matches_full && !matches_numeric {
+        return Err(format!(
+            "CHROME_BIN version mismatch for `{}`: expected `{expected}`, got `{}`",
+            actual.executable_path, actual.version_string
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_canonical_chrome_with(
+    chrome_bin: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<ChromeBinaryInfo, String> {
+    let env_bin = chrome_bin.map(str::trim).unwrap_or("");
+    if env_bin.is_empty() {
+        return Err(
+            "no canonical Chromium binary available for Spider chrome mode (set CHROME_BIN)"
+                .to_owned(),
+        );
+    }
+    if !Path::new(env_bin).is_file() {
+        return Err(format!("injected CHROME_BIN does not exist: {env_bin}"));
+    }
+    let info = probe_chrome_version(env_bin)?;
+    if let Some(expected) = expected_version {
+        assert_chrome_version_matches(&info, expected)?;
+    }
+    Ok(info)
+}
+
+fn resolve_canonical_chrome(expected_from_spec: Option<&str>) -> Result<ChromeBinaryInfo, String> {
+    let env_bin = std::env::var("CHROME_BIN").ok();
+    let expected_env = std::env::var("GOODFETCH_EXPECTED_CHROME_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EXPECTED_CHROME_VERSION")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let expected = expected_from_spec
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
+        .or(expected_env);
+    resolve_canonical_chrome_with(env_bin.as_deref(), expected.as_deref())
+}
+
+fn subscribe_capacity(concurrency: u32) -> usize {
+    let workers = usize::try_from(concurrency.max(1)).unwrap_or(4);
+    workers.saturating_mul(2).clamp(16, 64)
+}
+
 struct TrialSpec {
     scenario: String,
     seed_url: String,
     expected_pages: u64,
     concurrency: u32,
     respect_robots: bool,
+    render_js: bool,
+    expected_chrome_version: Option<String>,
 }
 
 impl TrialSpec {
@@ -49,12 +188,20 @@ impl TrialSpec {
             .get("respect_robots")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let render_js = v.get("render_js").and_then(Value::as_bool).unwrap_or(false);
+        let expected_chrome_version = v
+            .get("extra")
+            .and_then(|e| e.get("expected_chrome_version"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         Ok(Self {
             scenario,
             seed_url,
             expected_pages,
             concurrency,
             respect_robots,
+            render_js,
+            expected_chrome_version,
         })
     }
 }
@@ -138,10 +285,27 @@ async fn main() {
 
 async fn run_spider_trial(spec: &TrialSpec) -> Value {
     let started = Instant::now();
+    if spec.render_js {
+        if let Err(err) = resolve_canonical_chrome(spec.expected_chrome_version.as_deref()) {
+            return error_output(&err, started.elapsed().as_secs_f64() * 1000.0);
+        }
+        #[cfg(not(feature = "chrome"))]
+        {
+            return error_output(
+                "Spider chrome mode requires building with `--features chrome`",
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+    }
+
     let target = spec.expected_pages.max(1);
     let mut website = Website::new(&spec.seed_url);
+    // Always disable Spider's built-in `configure_robots_parser` fetch so
+    // `/robots.txt` is never fetched twice: when `respect_robots` is enabled we
+    // fetch `/robots.txt` once below and expand all `Disallow:` rules (both
+    // RFC 9309 wildcard and literal paths) into `blacklist_url`.
     website
-        .with_respect_robots_txt(spec.respect_robots)
+        .with_respect_robots_txt(false)
         .with_subdomains(spec.scenario == "polite")
         .with_limit(u32::try_from(target).unwrap_or(u32::MAX))
         .with_concurrency_limit(Some(usize::try_from(spec.concurrency.max(1)).unwrap_or(4)));
@@ -153,60 +317,129 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
     }
 
     if spec.respect_robots {
-        let wildcard_rules =
-            fetch_wildcard_robots_disallows(&spec.seed_url, spec.scenario == "polite", target)
-                .await;
-        if !wildcard_rules.is_empty() {
-            website.with_blacklist_url(Some(wildcard_rules));
+        let disallowed_urls =
+            fetch_robots_disallows(&spec.seed_url, spec.scenario == "polite", target).await;
+        if !disallowed_urls.is_empty() {
+            website.with_blacklist_url(Some(disallowed_urls));
         }
     }
 
-    let capacity = usize::try_from(target.clamp(64, 4096)).unwrap_or(64);
+    if let Some(client) = build_local_redirect_client(&mut website, &spec.seed_url) {
+        website.set_http_client(client);
+    }
+
+    let is_handled = spec.scenario == "handled";
+    let is_rendered = spec.render_js;
+    let capacity = subscribe_capacity(spec.concurrency);
     let mut pages = website.subscribe(capacity);
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
     let reading = tokio::spawn(async move {
         let mut items: Vec<Value> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut record_page = |page: spider::page::Page| {
+        let mut first_result_ms: Option<f64> = None;
+        let mut last_consumed_ms: Option<f64> = None;
+        let mut record_page = |page: spider::page::Page| -> Result<(), String> {
             let status = page.status_code.as_u16();
             let url = page.get_url().to_owned();
-            if status == 200 && seen.insert(url.clone()) {
+            if status == 200 || status >= 400 {
+                let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if first_result_ms.is_none() {
+                    first_result_ms = Some(now_ms);
+                }
+                last_consumed_ms = Some(now_ms);
                 let bytes = page.get_bytes().map_or(0, <[u8]>::len) as u64;
-                items.push(json!({
-                    "url": url,
-                    "status": status,
-                    "bytes": bytes,
-                }));
+                if is_handled && status == 200 {
+                    let fields = extract_handled_fields(page.get_html_bytes_u8(), &url)?;
+                    let title = fields
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "title": title,
+                        "format": "fields",
+                        "fields": fields,
+                        "bytes": bytes,
+                    }));
+                } else if is_rendered && status == 200 {
+                    let html = page.get_html_bytes_u8();
+                    let script_marker = extract_rendered_script_marker(html);
+                    let observed_viewport = extract_rendered_viewport(html);
+                    let sandbox_disabled = std::env::var("CHROME_ARGS")
+                        .ok()
+                        .is_some_and(|args| args.split_whitespace().any(|a| a == "--no-sandbox"));
+                    let mut rendered_page = serde_json::Map::new();
+                    rendered_page.insert("account".to_owned(), json!("public"));
+                    if let Some((width, height)) = observed_viewport {
+                        rendered_page.insert(
+                            "viewport".to_owned(),
+                            json!({ "width": width, "height": height }),
+                        );
+                    }
+                    rendered_page.insert(
+                        "sandbox".to_owned(),
+                        json!({ "state": if sandbox_disabled { "disabled" } else { "full" } }),
+                    );
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "script_marker": script_marker,
+                        "rendered_page": Value::Object(rendered_page),
+                        "bytes": bytes,
+                    }));
+                } else {
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "bytes": bytes,
+                    }));
+                }
             }
+            Ok(())
         };
         loop {
             tokio::select! {
                 page = pages.recv() => match page {
-                    Ok(page) => record_page(page),
+                    Ok(page) => record_page(page)?,
                     Err(RecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                    Err(RecvError::Closed) => return Ok(items),
+                    Err(RecvError::Closed) => return Ok((items, first_result_ms, last_consumed_ms)),
                 },
                 _ = &mut ended => loop {
                     match pages.try_recv() {
-                        Ok(page) => record_page(page),
+                        Ok(page) => record_page(page)?,
                         Err(TryRecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                        Err(_) => return Ok(items),
+                        Err(_) => return Ok((items, first_result_ms, last_consumed_ms)),
                     }
                 },
             }
         }
     });
 
+    #[cfg(feature = "chrome")]
+    if spec.render_js {
+        website.crawl().await;
+    } else {
+        website.crawl_raw().await;
+    }
+    #[cfg(not(feature = "chrome"))]
     website.crawl_raw().await;
+
     let _ = done.send(());
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let items = match reading.await {
-        Ok(Ok(items)) => items,
-        Ok(Err(err)) => return error_output(&err, elapsed_ms),
-        Err(err) => return error_output(&format!("collector task failed: {err}"), elapsed_ms),
+    let (items, first_result_ms, last_consumed_ms) = match reading.await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return error_output(&err, started.elapsed().as_secs_f64() * 1000.0),
+        Err(err) => {
+            return error_output(
+                &format!("collector task failed: {err}"),
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
     };
+    let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let fetched = items.len() as u64;
+    let steady_rate_per_sec =
+        compute_steady_rate_per_sec(fetched, first_result_ms, last_consumed_ms);
     let ok = fetched >= target;
     let error = if ok {
         Value::Null
@@ -219,17 +452,207 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         "error": error,
         "pages_fetched": fetched,
         "items": items,
-        "browser_launched": false,
-        "elapsed_ms": elapsed_ms,
+        "browser_launched": spec.render_js,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     })
 }
 
-/// Spider 2.53.9's built-in `RobotFileParser` does not evaluate RFC 9309 `*`
-/// wildcards in `Disallow:` rules, and its non-`regex` `blacklist_url` matches
-/// exact URLs. Expand any wildcard `Disallow:` rule from the seed's
-/// `/robots.txt` against the seed path's segment at the wildcard position so
-/// Spider never fetches disallowed paths such as `/sites/<size>/private`.
-async fn fetch_wildcard_robots_disallows(
+fn compute_steady_rate_per_sec(
+    fetched: u64,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
+) -> Option<f64> {
+    if fetched < 2 {
+        return None;
+    }
+    let first = first_result_ms?;
+    let last = last_consumed_ms?;
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last <= first {
+        return None;
+    }
+    Some(((fetched - 1) as f64) / ((last - first) / 1000.0))
+}
+
+fn extract_rendered_script_marker(html: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-marker=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn extract_rendered_viewport(html: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-viewport=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    let (w_str, h_str) = rest[..end].split_once('x')?;
+    let width: u32 = w_str.trim().parse().ok()?;
+    let height: u32 = h_str.trim().parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+#[cfg(feature = "handled")]
+const HANDLED_FIELDS: [(&str, &str, Option<&str>); 20] = [
+    ("title", "title", None),
+    ("name", "article.item > h1.name", None),
+    ("id", "article.item", Some("data-id")),
+    ("home", "nav > a", Some("href")),
+    ("home_label", "nav > a", None),
+    ("header", "header > p", None),
+    ("nav", "nav > p", None),
+    ("footer", "footer > p", None),
+    (
+        "first_child",
+        "ul.pages > li:nth-child(1) > a",
+        Some("href"),
+    ),
+    ("first_child_name", "ul.pages > li:nth-child(1) > a", None),
+    (
+        "second_child",
+        "ul.pages > li:nth-child(2) > a",
+        Some("href"),
+    ),
+    ("second_child_name", "ul.pages > li:nth-child(2) > a", None),
+    ("paragraph_1", "article.item > p:nth-of-type(1)", None),
+    ("paragraph_2", "article.item > p:nth-of-type(2)", None),
+    ("paragraph_3", "article.item > p:nth-of-type(3)", None),
+    ("paragraph_4", "article.item > p:nth-of-type(4)", None),
+    ("paragraph_5", "article.item > p:nth-of-type(5)", None),
+    ("paragraph_6", "article.item > p:nth-of-type(6)", None),
+    ("paragraph_7", "article.item > p:nth-of-type(7)", None),
+    ("paragraph_8", "article.item > p:nth-of-type(8)", None),
+];
+
+#[cfg(feature = "handled")]
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+#[cfg(feature = "handled")]
+fn handled_selectors() -> Result<&'static [lol_html::Selector], String> {
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Result<Vec<lol_html::Selector>, String>> = OnceLock::new();
+    let cached = CACHED.get_or_init(|| {
+        HANDLED_FIELDS
+            .iter()
+            .map(|(_, selector_str, _)| {
+                selector_str
+                    .parse::<lol_html::Selector>()
+                    .map_err(|err| format!("parsing selector `{selector_str}`: {err}"))
+            })
+            .collect()
+    });
+    match cached {
+        Ok(selectors) => Ok(selectors.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(feature = "handled")]
+fn extract_handled_fields(
+    html: &[u8],
+    url: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    use std::cell::RefCell;
+
+    use lol_html::{ElementContentHandlers, HtmlRewriter, Settings};
+
+    #[derive(Default)]
+    struct FieldState {
+        value: Option<String>,
+        reading: bool,
+    }
+    let selectors = handled_selectors()?;
+    let states: RefCell<Vec<FieldState>> = RefCell::new(
+        HANDLED_FIELDS
+            .iter()
+            .map(|_| FieldState::default())
+            .collect(),
+    );
+    let mut handlers = Vec::with_capacity(HANDLED_FIELDS.len());
+    for (index, (_, _, attribute)) in HANDLED_FIELDS.iter().enumerate() {
+        let states_ref = &states;
+        let on_element = move |el: &mut lol_html::html_content::Element<'_, '_>| {
+            let field = &mut states_ref.borrow_mut()[index];
+            field.reading = field.value.is_none();
+            if field.reading {
+                field.value = match attribute {
+                    Some(name) => el.get_attribute(name),
+                    None => Some(String::new()),
+                };
+                field.reading = attribute.is_none();
+            }
+            Ok(())
+        };
+        let handler = ElementContentHandlers::default().element(on_element);
+        let handler = if attribute.is_none() {
+            handler.text(move |chunk: &mut lol_html::html_content::TextChunk<'_>| {
+                let field = &mut states_ref.borrow_mut()[index];
+                if field.reading
+                    && let Some(value) = field.value.as_mut()
+                {
+                    value.push_str(chunk.as_str());
+                }
+                Ok(())
+            })
+        } else {
+            handler
+        };
+        handlers.push((std::borrow::Cow::Borrowed(&selectors[index]), handler));
+    }
+    let mut rewriter = HtmlRewriter::new(
+        Settings {
+            element_content_handlers: handlers,
+            ..Settings::new()
+        },
+        |_: &[u8]| {},
+    );
+    let map_err = |err: lol_html::errors::RewritingError| format!("parsing {url}: {err}");
+    rewriter.write(html).map_err(map_err)?;
+    rewriter.end().map_err(map_err)?;
+    let mut out = serde_json::Map::with_capacity(HANDLED_FIELDS.len());
+    for ((name, _, _), field) in HANDLED_FIELDS.iter().zip(states.into_inner()) {
+        let value = field
+            .value
+            .map(|raw| collapse_whitespace(&html_escape::decode_html_entities(&raw)));
+        out.insert((*name).to_owned(), value.into());
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "handled"))]
+fn extract_handled_fields(
+    _html: &[u8],
+    _url: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    Err("Spider handled scenario requires building with `--features handled`".to_owned())
+}
+
+/// Fetch `{origin}/robots.txt` once and expand all `User-agent: *` `Disallow:`
+/// rules (both RFC 9309 `*` wildcard patterns and literal paths) into concrete
+/// `blacklist_url` entries so Spider enforces robots.txt without issuing a
+/// second `/robots.txt` request.
+async fn fetch_robots_disallows(
     seed_url: &str,
     include_polite_domains: bool,
     target: u64,
@@ -251,10 +674,26 @@ async fn fetch_wildcard_robots_disallows(
     let Ok(body) = resp.text().await else {
         return Vec::new();
     };
+    expand_robots_disallows(&body, seed_url, include_polite_domains, target)
+}
+
+fn expand_robots_disallows(
+    robots_body: &str,
+    seed_url: &str,
+    include_polite_domains: bool,
+    target: u64,
+) -> Vec<spider::compact_str::CompactString> {
+    let Ok(parsed) = spider::url::Url::parse(seed_url) else {
+        return Vec::new();
+    };
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Vec::new();
+    }
     let seed_segments: Vec<&str> = parsed.path().split('/').collect();
     let mut concrete_paths = Vec::new();
     let mut applies = false;
-    for raw in body.lines() {
+    for raw in robots_body.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -264,22 +703,26 @@ async fn fetch_wildcard_robots_disallows(
             applies = line["user-agent:".len()..].trim() == "*";
         } else if applies && lower.starts_with("disallow:") {
             let pat = line["disallow:".len()..].trim();
-            if !pat.contains('*') {
+            if pat.is_empty() {
                 continue;
             }
-            let pat_segments: Vec<&str> = pat.split('/').collect();
-            let expanded: Vec<&str> = pat_segments
-                .iter()
-                .enumerate()
-                .map(|(i, seg)| {
-                    if *seg == "*" {
-                        seed_segments.get(i).copied().unwrap_or("")
-                    } else {
-                        *seg
-                    }
-                })
-                .collect();
-            let path = expanded.join("/");
+            let path = if pat.contains('*') {
+                let pat_segments: Vec<&str> = pat.split('/').collect();
+                let expanded: Vec<&str> = pat_segments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, seg)| {
+                        if *seg == "*" {
+                            seed_segments.get(i).copied().unwrap_or("")
+                        } else {
+                            *seg
+                        }
+                    })
+                    .collect();
+                expanded.join("/")
+            } else {
+                pat.to_owned()
+            };
             if !path.is_empty() && !path.contains('*') {
                 concrete_paths.push(path);
             }
@@ -303,6 +746,63 @@ async fn fetch_wildcard_robots_disallows(
     urls
 }
 
+fn is_local_proving_ground_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Spider 2.53.9's built-in redirect policies unconditionally reject loopback
+/// and `*.localhost` redirect targets as SSRF even when the seed URL itself is
+/// on the local Proving ground. When crawling a local Proving ground host,
+/// allow redirects within the seed's local host/namespace up to 10 hops while
+/// keeping Spider's standard HTTP client builder settings.
+fn build_local_redirect_client(
+    website: &mut Website,
+    seed_url: &str,
+) -> Option<spider::reqwest::Client> {
+    let parsed = spider::url::Url::parse(seed_url).ok()?;
+    let seed_host = parsed.host_str()?.to_owned();
+    if !is_local_proving_ground_host(&seed_host) {
+        return None;
+    }
+    let allow_localhost_subdomains = seed_host == "localhost" || seed_host.ends_with(".localhost");
+    let policy = spider::reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let target_url = attempt.url();
+        let scheme = target_url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error("redirect to non-HTTP scheme");
+        }
+        let Some(target_host) = target_url.host_str() else {
+            return attempt.error("redirect missing host");
+        };
+        let host_allowed = target_host == seed_host
+            || (allow_localhost_subdomains
+                && (target_host == "localhost" || target_host.ends_with(".localhost")));
+        if host_allowed {
+            attempt.follow()
+        } else {
+            attempt.error("redirect left local Proving ground host")
+        }
+    });
+    website.configure_headers();
+    website
+        .configure_http_client_builder()
+        .redirect(policy)
+        .build()
+        .ok()
+}
+
 fn error_output(msg: &str, elapsed_ms: f64) -> Value {
     json!({
         "ok": false,
@@ -323,4 +823,368 @@ fn emit_line(val: &Value) {
     let mut lock = stdout.lock();
     let _ = writeln!(lock, "{val}");
     let _ = lock.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct TestServer {
+        port: u16,
+        robots_fetches: Arc<AtomicUsize>,
+        disallowed_fetches: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let robots_fetches = Arc::new(AtomicUsize::new(0));
+            let disallowed_fetches = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let r_count = Arc::clone(&robots_fetches);
+            let d_count = Arc::clone(&disallowed_fetches);
+            let stop_flag = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (status, content_type, body) = match path {
+                                "/robots.txt" => {
+                                    r_count.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        "200 OK",
+                                        "text/plain",
+                                        "User-agent: *\nDisallow: /sites/*/private\nDisallow: /secret\n"
+                                            .to_owned(),
+                                    )
+                                }
+                                "/sites/3/private" | "/secret" => {
+                                    d_count.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        "200 OK",
+                                        "text/html",
+                                        "<html><body>Private</body></html>".to_owned(),
+                                    )
+                                }
+                                "/sites/3/1" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body><a href=\"/sites/3/2\">2</a><a href=\"/sites/3/private\">p</a><a href=\"/secret\">s</a></body></html>"
+                                        .to_owned(),
+                                ),
+                                "/sites/3/2" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body><a href=\"/sites/3/3\">3</a><a href=\"/sites/3/private\">p</a></body></html>"
+                                        .to_owned(),
+                                ),
+                                "/sites/3/3" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body>Done</body></html>".to_owned(),
+                                ),
+                                "/sites/3/redir-start" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body><a href=\"/sites/3/moved/2\">m</a></body></html>"
+                                        .to_owned(),
+                                ),
+                                "/sites/3/moved/2" => {
+                                    let response = "HTTP/1.1 301 Moved Permanently\r\nLocation: /sites/3/final-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(response.as_bytes());
+                                    let _ = stream.flush();
+                                    continue;
+                                }
+                                "/sites/3/final-2" => (
+                                    "200 OK",
+                                    "text/html",
+                                    "<html><body>Redirected destination</body></html>".to_owned(),
+                                ),
+                                _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                robots_fetches,
+                disallowed_fetches,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn subscribe_capacity_is_bounded_by_concurrency() {
+        assert_eq!(subscribe_capacity(0), 16);
+        assert_eq!(subscribe_capacity(1), 16);
+        assert_eq!(subscribe_capacity(4), 16);
+        assert_eq!(subscribe_capacity(8), 16);
+        assert_eq!(subscribe_capacity(16), 32);
+        assert_eq!(subscribe_capacity(32), 64);
+        assert_eq!(subscribe_capacity(64), 64);
+        assert_eq!(subscribe_capacity(512), 64);
+    }
+
+    #[test]
+    fn expand_robots_disallows_handles_wildcard_and_literal_rules() {
+        let robots = "\
+User-agent: OtherBot
+Disallow: /ignored
+
+User-agent: *
+# comment
+Disallow: /sites/*/private
+Disallow: /corpus/private
+";
+        let urls =
+            expand_robots_disallows(robots, "http://polite-1.localhost:8080/sites/5/1", true, 2);
+        let strings: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+        assert!(strings.contains(&"http://polite-1.localhost:8080/sites/5/private"));
+        assert!(strings.contains(&"http://polite-2.localhost:8080/sites/5/private"));
+        assert!(strings.contains(&"http://polite-1.localhost:8080/corpus/private"));
+        assert!(strings.contains(&"http://polite-2.localhost:8080/corpus/private"));
+        assert!(!strings.iter().any(|u| u.contains("/ignored")));
+    }
+
+    #[test]
+    fn chrome_bin_version_parity_enforced() {
+        let dir =
+            std::env::temp_dir().join(format!("gf-spider-chrome-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_bin = dir.join("chrome");
+        std::fs::write(
+            &fake_bin,
+            "#!/bin/sh\necho 'Google Chrome for Testing 156.0.8078.4'\n",
+        )
+        .expect("write stub");
+        let mut perms = std::fs::metadata(&fake_bin)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+        let bin_str = fake_bin.to_string_lossy().into_owned();
+
+        let ok_full = resolve_canonical_chrome_with(
+            Some(&bin_str),
+            Some("Google Chrome for Testing 156.0.8078.4"),
+        )
+        .expect("full version match");
+        assert_eq!(ok_full.numeric_version.as_deref(), Some("156.0.8078.4"));
+
+        let ok_num = resolve_canonical_chrome_with(Some(&bin_str), Some("156.0.8078.4"))
+            .expect("numeric version match");
+        assert_eq!(ok_num.numeric_version.as_deref(), Some("156.0.8078.4"));
+
+        let err_mismatch = resolve_canonical_chrome_with(
+            Some(&bin_str),
+            Some("Google Chrome for Testing 155.0.0.1"),
+        )
+        .expect_err("version mismatch must fail closed");
+        assert!(
+            err_mismatch.contains("CHROME_BIN version mismatch"),
+            "{err_mismatch}"
+        );
+
+        let missing = dir.join("missing-chrome");
+        let err_missing = resolve_canonical_chrome_with(Some(&missing.to_string_lossy()), None)
+            .expect_err("missing CHROME_BIN must fail closed");
+        assert!(
+            err_missing.contains("injected CHROME_BIN does not exist"),
+            "{err_missing}"
+        );
+
+        let err_unset = resolve_canonical_chrome_with(None, None)
+            .expect_err("unset CHROME_BIN must fail closed");
+        assert!(
+            err_unset.contains("no canonical Chromium binary available"),
+            "{err_unset}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn respect_robots_fetches_robots_txt_at_most_once_and_blocks_disallows() {
+        let server = TestServer::start();
+        let spec = TrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: format!("http://127.0.0.1:{}/sites/3/1", server.port),
+            expected_pages: 3,
+            concurrency: 4,
+            respect_robots: true,
+            render_js: false,
+            expected_chrome_version: None,
+        };
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
+        assert_eq!(out["pages_fetched"], json!(3), "unexpected output: {out}");
+        assert!(out["delivery_timing"]["first_result_ms"].is_number());
+        assert!(out["delivery_timing"]["last_consumed_ms"].is_number());
+        assert!(out["delivery_timing"]["close_completed_ms"].is_number());
+        assert_eq!(
+            server.robots_fetches.load(Ordering::SeqCst),
+            1,
+            "Spider must fetch /robots.txt at most once per host per trial",
+        );
+        assert_eq!(
+            server.disallowed_fetches.load(Ordering::SeqCst),
+            0,
+            "Spider must not fetch disallowed paths",
+        );
+    }
+
+    #[tokio::test]
+    async fn local_proving_ground_301_redirect_is_followed() {
+        let server = TestServer::start();
+        let spec = TrialSpec {
+            scenario: "realistic".to_owned(),
+            seed_url: format!("http://127.0.0.1:{}/sites/3/redir-start", server.port),
+            expected_pages: 2,
+            concurrency: 4,
+            respect_robots: false,
+            render_js: false,
+            expected_chrome_version: None,
+        };
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
+        assert_eq!(out["pages_fetched"], json!(2), "unexpected output: {out}");
+    }
+
+    #[test]
+    fn extract_handled_fields_reads_all_twenty_article_fields() {
+        let html = br#"<!doctype html>
+<html>
+<head><title>  Oak Bench &amp; Co.  </title></head>
+<body>
+<header><p>Tidewater Supply masthead</p></header>
+<nav>
+<p>Catalogue index navigation</p>
+<a href="/sites/5/1">Home</a>
+<ul class="pages">
+<li><a href="/sites/5/2">Pine Table</a></li>
+<li><a href="/sites/5/3">Cedar Stool</a></li>
+</ul>
+</nav>
+<main>
+<article class="item" data-id="S-0000001">
+<h1 class="name">Oak Bench</h1>
+<p>First paragraph.</p>
+<div class="ad-slot"><p>Sponsored offer</p></div>
+<p>Second paragraph.</p>
+<p>Third paragraph.</p>
+</article>
+</main>
+<footer><p>Tidewater Supply imprint and terms</p></footer>
+</body>
+</html>"#;
+        let fields = extract_handled_fields(html, "http://article.localhost/sites/5/1")
+            .expect("extract 20 handled fields");
+        assert_eq!(fields.len(), 20);
+        assert_eq!(fields["title"], json!("Oak Bench & Co."));
+        assert_eq!(fields["name"], json!("Oak Bench"));
+        assert_eq!(fields["id"], json!("S-0000001"));
+        assert_eq!(fields["home"], json!("/sites/5/1"));
+        assert_eq!(fields["home_label"], json!("Home"));
+        assert_eq!(fields["header"], json!("Tidewater Supply masthead"));
+        assert_eq!(fields["nav"], json!("Catalogue index navigation"));
+        assert_eq!(
+            fields["footer"],
+            json!("Tidewater Supply imprint and terms")
+        );
+        assert_eq!(fields["first_child"], json!("/sites/5/2"));
+        assert_eq!(fields["first_child_name"], json!("Pine Table"));
+        assert_eq!(fields["second_child"], json!("/sites/5/3"));
+        assert_eq!(fields["second_child_name"], json!("Cedar Stool"));
+        assert_eq!(fields["paragraph_1"], json!("First paragraph."));
+        assert_eq!(fields["paragraph_2"], json!("Second paragraph."));
+        assert_eq!(fields["paragraph_3"], json!("Third paragraph."));
+        assert_eq!(fields["paragraph_4"], Value::Null);
+        assert_eq!(fields["paragraph_8"], Value::Null);
+    }
+
+    #[test]
+    fn extract_handled_fields_returns_null_for_missing_html_attributes() {
+        let html = br#"<!doctype html>
+<html>
+<head><title>Missing Attrs</title></head>
+<body>
+<nav><a>Home without href</a></nav>
+<main>
+<article class="item">
+<h1 class="name">No ID Item</h1>
+</article>
+</main>
+</body>
+</html>"#;
+        let fields = extract_handled_fields(html, "http://article.localhost/sites/1/1")
+            .expect("extract handled fields with missing attributes");
+        assert_eq!(
+            fields["id"],
+            Value::Null,
+            "missing data-id attribute must serialize as null, not empty string"
+        );
+        assert_eq!(
+            fields["home"],
+            Value::Null,
+            "missing href attribute must serialize as null, not empty string"
+        );
+        assert_eq!(fields["home_label"], json!("Home without href"));
+        assert_eq!(
+            extract_rendered_viewport(
+                br#"<ul class="pages" data-rendered-viewport="1440x900"></ul>"#
+            ),
+            Some((1440, 900))
+        );
+        assert_eq!(
+            extract_rendered_viewport(br#"<ul class="pages"></ul>"#),
+            None
+        );
+    }
 }

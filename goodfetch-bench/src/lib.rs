@@ -13,13 +13,17 @@ pub mod baseline;
 pub mod bricks;
 pub mod calibrate;
 pub mod calibration;
+pub mod chrome;
+pub mod collie_actions;
 pub mod compare;
 pub mod competitor;
 pub mod extraction;
 pub mod first_party;
 pub mod gate;
+pub mod headroom;
 pub mod identity;
 pub mod lock;
+pub mod network;
 pub mod open_loop;
 pub mod pgo;
 pub mod platform;
@@ -37,6 +41,8 @@ pub mod types;
 pub mod valgrind;
 pub mod validate;
 pub mod views;
+pub mod witness;
+pub mod worker_freshness;
 pub mod workloads;
 
 pub use ablation::{
@@ -56,10 +62,29 @@ pub use extraction::{
 };
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
-    evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
+    evaluate_block_start_with_topology, evaluate_mid_block_breach, evaluate_probe,
+    plan_disjoint_cores, plan_three_way_cores, validate_capabilities,
 };
-pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+pub use headroom::{
+    DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
+    DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
+    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HEADROOM_RATE_CAP_MARGIN_PERCENT,
+    HEADROOM_REPORT_SCHEMA_VERSION, HeadroomBreach, HeadroomMeasurements, HeadroomReport,
+    HeadroomRequest, HeadroomTelemetrySource, HeadroomThresholds, HeadroomVerdict,
+    NativeHeadroomTelemetry, OhaSummary, build_oha_command_args, certify_headroom,
+    certify_headroom_with_backend, certify_headroom_with_backend_and_telemetry,
+    compute_oha_rate_cap_qps, evaluate_headroom, parse_oha_json, resolve_oha_binary,
+};
+pub use identity::{
+    BuildMetadata, HostIdentity, HostIdentityBuildParams, HostIdentityHard, HostIdentitySoft,
+    HostSystemMetadata,
+};
 pub use lock::{HostLockGuard, HostLockManager};
+pub use network::{
+    ActiveNetworkLink, ETHERNET_MTU, NetAdminPrivilege, NetCommand, NetworkShapingCapabilities,
+    ResolvedNetworkPlan, SharedFixtureDnsResolver, VethIfbPlan, VethIfbShaper, VethIfbTopology,
+    WanProfileSpec, validate_wan_shaping_capability, validate_wan_shaping_for_host_capabilities,
+};
 pub use open_loop::{
     ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
     OpenLoopRequest, OpenLoopTarget, OpenLoopTrialRecord, SimulatedTrial, TargetOpenLoopReport,
@@ -79,9 +104,14 @@ pub use schema::{
     WallMetrics, WorkerOutput, WorkloadDescriptor,
 };
 pub use types::{
-    CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile,
-    NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
-    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
-    TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    CommandSpec, CoreAssignment, CoreIsolationMode, CpuTopology, CpuUsage, ExecutionClass,
+    HostCapabilities, HostError, HostFailureStatus, HostProbe, ListenOverflowCounters,
+    MemorySample, Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode,
+    OptimizationFlag, OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure,
+    PhysicalCore, ProcessTreeUsage, RunTermination, ThermalState, TransparentHugePagesState,
+    WorkloadKind, WorkloadRun,
+};
+pub use worker_freshness::{
+    COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,
+    WORKER_FRESHNESS_SCHEMA_VERSION, WorkerFreshnessStatus, WorkerRebuildPolicy, WorkerStaleReason,
 };

@@ -42,6 +42,16 @@ pub struct BrowserUse {
     pub held: PageHold,
 }
 
+/// One governor sample's measured memory footprint of a browser and its
+/// descendants (ADRs 0040 and 0143).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserFootprint {
+    /// The browser sample number that measured `bytes`, from 1 for the first.
+    pub sample: u64,
+    /// What the browser and its descendants used at `sample`, in bytes.
+    pub bytes: u64,
+}
+
 /// Every browser that joined, which clones share.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Browsers(Arc<Mutex<Table>>);
@@ -49,6 +59,8 @@ pub(crate) struct Browsers(Arc<Mutex<Table>>);
 #[derive(Debug, Default)]
 struct Table {
     next: u64,
+    /// How many browser footprint samples the governor has begun.
+    samples_begun: u64,
     list: BTreeMap<u64, Entry>,
 }
 
@@ -59,7 +71,7 @@ struct Entry {
     process: u32,
     usage: BrowserUse,
     /// What it used at the last sample, once measured.
-    footprint: Option<u64>,
+    footprint: Option<BrowserFootprint>,
     /// Whether the governor shed it.
     shed: watch::Sender<bool>,
 }
@@ -105,21 +117,36 @@ impl Browsers {
         }
     }
 
-    /// Every browser's process, by its number, to measure.
-    pub(crate) fn processes(&self) -> Vec<(u64, u32)> {
-        self.table()
+    /// Begins a browser footprint sample, returning its sample number and
+    /// every browser's process, by its number, to measure.
+    pub(crate) fn begin_sample(&self) -> (u64, Vec<(u64, u32)>) {
+        let mut table = self.table();
+        table.samples_begun += 1;
+        let sample = table.samples_begun;
+        let processes = table
             .list
             .iter()
             .map(|(id, entry)| (*id, entry.process))
-            .collect()
+            .collect();
+        (sample, processes)
     }
 
-    /// Keeps what each browser, by its number, used at this sample.
-    pub(crate) fn measured(&self, footprints: &[(u64, u64)]) {
+    /// How many browser footprint samples the governor has begun: a sample
+    /// numbered up to it began reading process memory no later than work done
+    /// after this answer (mirrors ADR 0122's `storage_samples_begun`).
+    pub(crate) fn samples_begun(&self) -> u64 {
+        self.table().samples_begun
+    }
+
+    /// Keeps what each browser, by its number, used at `sample`.
+    pub(crate) fn measured(&self, sample: u64, footprints: &[(u64, u64)]) {
         let mut table = self.table();
-        for (id, footprint) in footprints {
+        for (id, bytes) in footprints {
             if let Some(entry) = table.list.get_mut(id) {
-                entry.footprint = Some(*footprint);
+                entry.footprint = Some(BrowserFootprint {
+                    sample,
+                    bytes: *bytes,
+                });
             }
         }
     }
@@ -135,7 +162,7 @@ impl Browsers {
                 id: *id,
                 open_pages: entry.usage.open_pages,
                 held: entry.usage.held != PageHold::None,
-                footprint: entry.footprint.unwrap_or(0),
+                footprint: entry.footprint.map_or(0, |footprint| footprint.bytes),
                 shed: *entry.shed.borrow(),
             })
             .collect();
@@ -157,7 +184,7 @@ impl Browsers {
         Weight {
             footprint: of_run
                 .clone()
-                .map(|entry| entry.footprint.unwrap_or(0))
+                .map(|entry| entry.footprint.map_or(0, |footprint| footprint.bytes))
                 .sum(),
             held_by_person: of_run
                 .clone()
@@ -177,6 +204,12 @@ impl GovernedBrowser {
     /// What the browser and its descendants used at the governor's last
     /// sample, in bytes, once measured.
     pub fn footprint(&self) -> Option<u64> {
+        self.measured_footprint().map(|footprint| footprint.bytes)
+    }
+
+    /// What the browser and its descendants used at the governor's last
+    /// sample, paired with that sample's number, once measured.
+    pub fn measured_footprint(&self) -> Option<BrowserFootprint> {
         self.browsers
             .table()
             .list

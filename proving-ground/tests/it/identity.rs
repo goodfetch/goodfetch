@@ -20,12 +20,14 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64, BASE64URL_NOPAD};
 use ed25519_dalek::SigningKey;
 use indexmap::IndexMap;
+use rstest::rstest;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use web_bot_auth::components::{
-    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParametersSet,
+    CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters, HTTPFieldParametersSet,
 };
 use web_bot_auth::keyring::{Algorithm, Thumbprintable};
 use web_bot_auth::message_signatures::{MessageSigner, UnsignedMessage};
@@ -120,10 +122,22 @@ fn field(name: &str, value: &str) -> (CoveredComponent, String) {
     )
 }
 
+fn keyed_field(name: &str, key: &str, value: &str) -> (CoveredComponent, String) {
+    (
+        CoveredComponent::HTTP(HTTPField {
+            name: name.to_owned(),
+            parameters: HTTPFieldParametersSet(vec![HTTPFieldParameters::Key(key.to_owned())]),
+        }),
+        value.to_owned(),
+    )
+}
+
 /// Serves a key directory on loopback for the rest of the test: `published`
 /// keys, each named `kid` by its thumbprint (or `wrong-kid`), each proving
-/// possession by signing the response. Its origin.
-fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
+/// possession by signing the response (`@authority;req` and `content-digest`).
+/// When `tamper_body` is true, appends trailing whitespace to the served body
+/// after signing to prove body tampering fails verification.
+fn serve_directory(published: &[[u8; 32]], thumbprint_kids: bool, tamper_body: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a directory port");
     let origin = format!("http://{}", listener.local_addr().expect("a bound address"));
     let host = origin.trim_start_matches("http://").to_owned();
@@ -140,7 +154,11 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
             value
         })
         .collect();
-    let body = json!({ "keys": keys }).to_string();
+    let signed_body = json!({ "keys": keys }).to_string();
+    let digest = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(signed_body.as_bytes()))
+    );
     let mut inputs = Vec::new();
     let mut signatures = Vec::new();
     for (index, key) in published.iter().enumerate() {
@@ -149,16 +167,21 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
             key,
             "http-message-signatures-directory",
             label,
-            IndexMap::from([authority(&host, true)]),
+            IndexMap::from([authority(&host, true), field("content-digest", &digest)]),
         );
         inputs.push(input);
         signatures.push(signature);
     }
+    let served_body = if tamper_body {
+        format!("{signed_body} ")
+    } else {
+        signed_body
+    };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/http-message-signatures-directory+json\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/http-message-signatures-directory+json\r\nContent-Digest: {digest}\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served_body}",
         inputs.join(", "),
         signatures.join(", "),
-        body.len()
+        served_body.len()
     );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -169,6 +192,10 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
         }
     });
     origin
+}
+
+fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
+    serve_directory(published, thumbprint_kids, false)
 }
 
 /// The headers of a request to `host`'s `path` signed by `key` for
@@ -190,6 +217,32 @@ fn signed_headers(
     );
     vec![
         ("Signature-Agent", agent),
+        ("Signature-Input", input),
+        ("Signature", signature),
+    ]
+}
+
+/// The headers of a request to `host`'s `path` signed by `key` for
+/// `signed_authority` under the `ietf_01` profile (`sf-dictionary` +
+/// `"signature-agent";key="sig1"`), naming the directory at `origin`.
+fn signed_ietf_01_headers(
+    key: &[u8; 32],
+    origin: &str,
+    signed_authority: &str,
+) -> Vec<(&'static str, String)> {
+    let member_value = format!("\"{origin}\"");
+    let header_value = format!("sig1={member_value}");
+    let (input, signature) = sign(
+        key,
+        "web-bot-auth",
+        "sig1",
+        IndexMap::from([
+            authority(signed_authority, false),
+            keyed_field("signature-agent", "sig1", &member_value),
+        ]),
+    );
+    vec![
+        ("Signature-Agent", header_value),
         ("Signature-Input", input),
         ("Signature", signature),
     ]
@@ -254,6 +307,65 @@ fn a_signed_request_verifies_against_its_agents_key_directory() {
 }
 
 #[test]
+fn an_ietf_01_dictionary_signed_request_verifies_against_its_agents_key_directory() {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = directory(&[RFC_KEY], true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+
+    let check = checked(
+        &proving_ground,
+        &host,
+        "/catalog/1",
+        &signed_ietf_01_headers(&RFC_KEY, &origin, &own),
+    );
+
+    assert_eq!(
+        check,
+        json!({ "verified": true, "key_id": jwk(&RFC_KEY).1, "error": null })
+    );
+}
+
+#[rstest]
+#[case::sf_string_covered_with_key_param(false, Some("sig1"))]
+#[case::sf_dictionary_covered_without_key_param(true, None)]
+#[case::sf_dictionary_covered_with_mismatched_key(true, Some("sig2"))]
+fn a_mismatched_signature_agent_wire_form_and_covered_component_is_refused(
+    #[case] dictionary_wire: bool,
+    #[case] covered_key: Option<&str>,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = directory(&[RFC_KEY], true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+    let quoted = format!("\"{origin}\"");
+    let header_value = if dictionary_wire {
+        format!("sig1={quoted}")
+    } else {
+        quoted.clone()
+    };
+    let component = match covered_key {
+        Some(key) => keyed_field("signature-agent", key, &quoted),
+        None => field("signature-agent", &header_value),
+    };
+    let (input, signature) = sign(
+        &RFC_KEY,
+        "web-bot-auth",
+        "sig1",
+        IndexMap::from([authority(&own, false), component]),
+    );
+    let headers = vec![
+        ("Signature-Agent", header_value),
+        ("Signature-Input", input),
+        ("Signature", signature),
+    ];
+
+    let check = checked(&proving_ground, &host, "/catalog/1", &headers);
+
+    assert_eq!(check["verified"], false, "{check}");
+}
+
+#[test]
 fn a_signature_replayed_on_another_authority_is_refused() {
     let proving_ground = ProvingGround::start(SEED);
     let origin = directory(&[RFC_KEY], true);
@@ -306,6 +418,29 @@ fn a_directory_whose_key_ids_are_not_their_thumbprints_is_refused() {
         check["error"]
             .as_str()
             .is_some_and(|error| error.contains("thumbprint")),
+        "{check}"
+    );
+}
+
+#[test]
+fn a_directory_whose_body_was_altered_after_signing_is_refused() {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = serve_directory(&[RFC_KEY], true, true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+
+    let check = checked(
+        &proving_ground,
+        &host,
+        "/catalog/1",
+        &signed_headers(&RFC_KEY, &origin, &own),
+    );
+
+    assert_eq!(check["verified"], false, "{check}");
+    assert!(
+        check["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Content-Digest")),
         "{check}"
     );
 }

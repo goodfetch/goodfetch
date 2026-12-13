@@ -254,6 +254,7 @@ impl ForwardProxy {
                 // only its client.
                 continue;
             };
+            let _ = stream.set_nodelay(true);
             let proxy = Arc::clone(&self.proxy);
             let context = Arc::clone(&context);
             let stop = stop.clone();

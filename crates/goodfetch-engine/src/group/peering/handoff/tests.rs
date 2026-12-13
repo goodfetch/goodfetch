@@ -124,9 +124,11 @@ fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
             ],
             claim: false,
         };
-        let _: PeerRunIndexReportResult = ask_lead(&kept_a, clock, RUN_INDEX_REPORT, &report_a)
-            .await
-            .unwrap();
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        let _: PeerRunIndexReportResult =
+            ask_lead(&kept_a, clock, timeout, RUN_INDEX_REPORT, &report_a)
+                .await
+                .unwrap();
 
         let claim_b = PeerRunIndexReportParams {
             protocol_version: PEER_PROTOCOL_VERSION,
@@ -137,14 +139,16 @@ fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
             rows: vec![row_for("run-adopted-b", "worker-b", Lifecycle::Running)],
             claim: true,
         };
-        let _: PeerRunIndexReportResult = ask_lead(&kept_b, clock, RUN_INDEX_REPORT, &claim_b)
-            .await
-            .unwrap();
+        let _: PeerRunIndexReportResult =
+            ask_lead(&kept_b, clock, timeout, RUN_INDEX_REPORT, &claim_b)
+                .await
+                .unwrap();
 
         // Passive re-report from worker-a must NOT hijack `run-adopted-b` back.
-        let _: PeerRunIndexReportResult = ask_lead(&kept_a, clock, RUN_INDEX_REPORT, &report_a)
-            .await
-            .unwrap();
+        let _: PeerRunIndexReportResult =
+            ask_lead(&kept_a, clock, timeout, RUN_INDEX_REPORT, &report_a)
+                .await
+                .unwrap();
 
         let owner_after = run_index
             .read(RunId::parse("run-adopted-b").unwrap())
@@ -165,10 +169,15 @@ fn run_index_list_assigned_and_non_hijack_prevent_double_execution() {
             member: "worker-a".to_owned(),
             for_member: "worker-a".to_owned(),
         };
-        let listed: PeerRunIndexListAssignedResult =
-            ask_lead(&kept_a, clock, GROUP_RUN_INDEX_LIST_ASSIGNED, &list_params)
-                .await
-                .unwrap();
+        let listed: PeerRunIndexListAssignedResult = ask_lead(
+            &kept_a,
+            clock,
+            timeout,
+            GROUP_RUN_INDEX_LIST_ASSIGNED,
+            &list_params,
+        )
+        .await
+        .unwrap();
         let ids: Vec<String> = listed
             .rows
             .into_iter()

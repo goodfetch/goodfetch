@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+mod benchmark;
+
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -526,15 +528,8 @@ fn observations_reset_clears_previous_attempt_requests_and_effects() {
     assert_ne!(before["effects"].as_array().expect("effects").len(), 0);
 
     // Reset via POST /observations/reset.
-    let reset = clients::raw(
-        proving_ground.address(),
-        format!(
-            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(reset.status(), 204);
+    let reset = proving_ground.reset_observations();
+    assert_eq!(reset.status, 204, "{}", reset.body);
 
     let after = proving_ground.observations();
     assert_eq!(after["requests"], json!([]));

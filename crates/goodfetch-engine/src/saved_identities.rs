@@ -56,9 +56,6 @@ pub const SAVED_IDENTITY_STORE: Format = Format {
     schema: schema_of::<SavedIdentityInfo>,
 };
 
-/// How long a store operation waits for another connection's SQLite lock.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Sealing format layout byte.
 const LAYOUT: u8 = 1;
 const KEY_LENGTH: usize = 32;
@@ -297,6 +294,18 @@ impl SavedIdentityStore {
             owner,
             response_cache: None,
         }
+    }
+
+    /// Attaches the engine's settings so SQLite busy timeouts derive from
+    /// `timeout.hello` (ADR 0059).
+    #[must_use]
+    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+        if let Some(store) = Arc::get_mut(&mut self.store)
+            && let Some(file) = store.file_mut()
+        {
+            file.settings = Some(settings);
+        }
+        self
     }
 
     /// Attaches the Response cache of the same major and the owning `person`
@@ -1006,6 +1015,7 @@ struct IdentityStoreFile {
     opener: Opener,
     vfs: Option<String>,
     locked_out: Arc<watch::Sender<bool>>,
+    settings: Option<crate::settings::Settings>,
 }
 
 enum Failure {
@@ -1035,7 +1045,15 @@ impl IdentityStoreFile {
             opener,
             vfs,
             locked_out,
+            settings: None,
         }
+    }
+
+    fn busy_timeout(&self) -> Duration {
+        self.settings.as_ref().map_or_else(
+            || crate::waits::Waits::catalog_defaults().store_busy,
+            |settings| settings.waits_now().store_busy,
+        )
     }
 
     fn failed(&self, error: &impl std::fmt::Display) -> StoreError {
@@ -1164,7 +1182,7 @@ impl StoreFile for IdentityStoreFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(BUSY_TIMEOUT),
+                wait: Wait::Busy(self.busy_timeout()),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: None,
@@ -1204,7 +1222,7 @@ impl StoreFile for IdentityStoreFile {
             .connect(Access::ReadOnly)
             .map_err(|error| self.failed(&error))?;
         connection
-            .busy_timeout(BUSY_TIMEOUT)
+            .busy_timeout(self.busy_timeout())
             .map_err(|error| self.failed(&error))?;
         Ok(connection)
     }

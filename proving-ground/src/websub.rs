@@ -251,7 +251,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn proving_ground_websub_routes_discover_verify_and_push_signed_updates() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::authority::ring_provider().install_default();
         let hub = Arc::new(WebSubHub::new());
         let hub_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await

@@ -479,21 +479,75 @@ fn the_idle_attached_engine_scenario_runs_the_engine_without_the_shell_s_goodfet
 }
 
 #[test]
+fn measure_fails_closed_when_unified_host_lock_is_held() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "target/test-tools.json",
+        b"{\"collie\":\"/nonexistent/collie\",\"foxhound\":\"/nonexistent/foxhound\"}\n",
+    );
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    std::fs::write(
+        workspace.path().join("quiet-share.lock.holder"),
+        b"pid=5151 owner=competing-gate\n",
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "rss",
+            "measure",
+            "idle-attached-engine",
+            "--tools",
+            "target/test-tools.json",
+            "--out",
+            "target/rss/peaks.jsonl",
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+
+    assert_eq!(
+        outcome.code, 2,
+        "stdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("exclusive host lock") && outcome.stderr.contains("competing-gate"),
+        "expected host-lock refusal with holder label, got: {}",
+        outcome.stderr
+    );
+    assert_eq!(workspace.read("target/rss/peaks.jsonl"), None);
+}
+
+#[test]
 fn measure_refuses_a_manifest_without_an_executable_the_scenario_runs_on() {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
         "target/test-tools.json",
         b"{\"collie\": \"/nonexistent/goodfetch-collie\"}\n",
     );
+    let lock_path = workspace.path().join("rss-test.lock");
 
-    let outcome = workspace.xtask(&[
-        "rss",
-        "measure",
-        "--tools",
-        "target/test-tools.json",
-        "--out",
-        "target/rss/peaks.jsonl",
-    ]);
+    let outcome = workspace.xtask_with_env(
+        &[
+            "rss",
+            "measure",
+            "--tools",
+            "target/test-tools.json",
+            "--out",
+            "target/rss/peaks.jsonl",
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
 
     assert_eq!(outcome.code, 2, "{}", outcome.stderr);
     assert_eq!(workspace.read("target/rss/peaks.jsonl"), None);
@@ -512,15 +566,20 @@ fn real_tools(workspace: &Workspace) {
 }
 
 fn measure(workspace: &Workspace, scenario: &str) -> Outcome {
-    workspace.xtask(&[
-        "rss",
-        "measure",
-        scenario,
-        "--tools",
-        "target/test-tools.json",
-        "--out",
-        "target/rss/peaks.jsonl",
-    ])
+    let lock_path = workspace.path().join("rss-test.lock");
+    workspace.xtask_with_env(
+        &[
+            "rss",
+            "measure",
+            scenario,
+            "--tools",
+            "target/test-tools.json",
+            "--out",
+            "target/rss/peaks.jsonl",
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    )
 }
 
 /// The peaks file's lines as (Product, scenario, bytes).

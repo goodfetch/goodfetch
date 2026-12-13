@@ -29,18 +29,34 @@
     }
   };
 
-  // With the Runtime domain enabled, the browser builds a preview of every
-  // console message, reading the stack of an error it logs.
-  let stackRead = false;
-  const probe = new Error("probe");
-  Object.defineProperty(probe, "stack", {
+  // With the Runtime domain enabled, V8 builds console previews that inspect
+  // an inherited prototype `Error.stack` getter (bypassing V8's May 2025
+  // own-property `getErrorProperty()` guard) and `arguments.length`.
+  let runtimeEnabled = false;
+  const errorProto = Object.create(Error.prototype);
+  Object.defineProperty(errorProto, "stack", {
     configurable: true,
-    get: () => {
-      stackRead = true;
+    get() {
+      runtimeEnabled = true;
       return "";
     },
   });
-  console.debug(probe);
+  const errorProbe = new Error("probe");
+  delete errorProbe.stack;
+  Object.setPrototypeOf(errorProbe, errorProto);
+  console.debug(errorProbe);
+
+  (function probeArgumentsLength() {
+    const args = arguments;
+    Object.defineProperty(args, "length", {
+      configurable: true,
+      get() {
+        runtimeEnabled = true;
+        return 0;
+      },
+    });
+    console.debug(args);
+  })();
 
   test("automation_bindings", () => {
     const names = [
@@ -65,11 +81,11 @@
     await new Promise((resolve) => {
       window.setTimeout(resolve, 0);
     });
-    if (stackRead) {
+    if (runtimeEnabled) {
       signals.push("runtime_enable");
     }
-    await send("ran", "content");
     await Promise.all(signals.map((signal) => send(check, signal)));
+    await send("ran", "content");
   };
   void run();
 })();

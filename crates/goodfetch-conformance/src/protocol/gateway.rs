@@ -19,6 +19,9 @@ use goodfetch_protocol::connection::{
     HELLO, HelloParams, HelloResult, NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, Surface,
 };
 use goodfetch_protocol::page::session::RUN_NEW_SESSION;
+use goodfetch_protocol::recipe::{
+    RECIPE_MANIFEST_VERSION, RecipeEntry, RecipeManifest, Runtime, RuntimeLanguage,
+};
 use goodfetch_protocol::result_document::{
     CaseCheck, ConformanceDocument, ConformanceHeader, Evidence, Suite, Target, TargetIdentity,
 };
@@ -28,7 +31,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::connection::{Connection, Gone, code_of};
-use super::foxhound::{CRAWL_MAX_REQUESTS, CRAWL_START, RUN_SEEDS};
+use super::foxhound::{
+    CRAWL_MAX_REQUESTS, CRAWL_START, FETCH_BACKEND, RUN_SEEDS, SAMPLE_CRAWLED_PAGE,
+};
 use super::target::{GatewayTarget, StartError, Started};
 use super::{ProtocolSuiteError, SuiteError, hello_as};
 use crate::case_list::{CaseList, DeclaredCase};
@@ -395,6 +400,25 @@ fn collies_refusal_behind_the_gateway(answer: &Value, requested: &str) -> bool {
         && data.get("install").is_none()
 }
 
+/// Whether `answer` is the Recipe-worded `not_in_product` for `requested` on
+/// the run of the Collie-named Recipe `recipe` behind the gateway (ADRs 0087
+/// and 0096): its details name Collie as the run's Product, Foxhound as what
+/// the call needs, `recipe` as the Recipe, a `fix` telling the author to name
+/// Foxhound in the manifest (`product = "foxhound"`), and no `install`
+/// command.
+fn collies_recipe_refusal_behind_the_gateway(
+    answer: &Value,
+    requested: &str,
+    recipe: &str,
+) -> bool {
+    let data = &answer["error"]["data"];
+    collies_refusal_behind_the_gateway(answer, requested)
+        && data["recipe"] == recipe
+        && data["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("product = \"foxhound\""))
+}
+
 /// A crawl's start whose one seed the Frontier does not add, so the crawl
 /// fetches nothing and runs no handler.
 fn crawl_of_nothing() -> Value {
@@ -402,6 +426,24 @@ fn crawl_of_nothing() -> Value {
         "seeds": [{ "url": "ftp://example.invalid/", "label": "start" }],
         "labels": { "start": {} },
     })
+}
+
+/// A valid Recipe manifest naming `name` and `product`, serialized for
+/// `run.start`'s `recipe` param.
+fn recipe_manifest(name: &str, product: Product) -> Value {
+    serde_json::to_value(RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: name.to_owned(),
+        product,
+        entry: RecipeEntry::Program("index.js".to_owned()),
+        runtime: Some(Runtime {
+            language: RuntimeLanguage::Node,
+            version: RuntimeLanguage::Node.versions()[0].to_owned(),
+        }),
+        settings: serde_json::Map::new(),
+        expose: std::collections::BTreeMap::new(),
+    })
+    .expect("invariant: a Recipe manifest serializes")
 }
 
 /// A gateway case.
@@ -413,9 +455,11 @@ enum GatewayCase {
     CollieClientsRun,
     FoxhoundClientsRun,
     KnownRunId,
+    FoxhoundRecipeFromCollieClient,
     RawCrawlStart,
     CrawlSetting,
     SessionCrawlSetting,
+    CollieRecipeRefusals,
     ReadsAFoxhoundRun,
     CallACollieRunLacks,
 }
@@ -433,6 +477,9 @@ impl GatewayCase {
             "a-collie-clients-run-lands-on-collies-engine" => Self::CollieClientsRun,
             "a-foxhound-clients-run-lands-on-foxhounds-engine" => Self::FoxhoundClientsRun,
             "a-start-naming-a-known-run-id-goes-to-that-runs-engine" => Self::KnownRunId,
+            "a-recipe-naming-foxhound-lands-on-foxhounds-engine-even-when-a-collie-client-starts-it" => {
+                Self::FoxhoundRecipeFromCollieClient
+            }
             "a-collie-programs-raw-crawl-start-answers-not-in-product-naming-the-runs-product" => {
                 Self::RawCrawlStart
             }
@@ -441,6 +488,9 @@ impl GatewayCase {
             }
             "a-collie-programs-crawl-setting-in-a-sessions-settings-answers-not-in-product-naming-the-runs-product" => {
                 Self::SessionCrawlSetting
+            }
+            "a-collie-named-recipes-run-refuses-foxhound-calls-with-recipe-worded-not-in-product" => {
+                Self::CollieRecipeRefusals
             }
             "a-collie-client-reads-a-foxhound-run-it-did-not-start" => Self::ReadsAFoxhoundRun,
             "a-foxhound-clients-call-a-collie-runs-engine-lacks-answers-not-in-product" => {
@@ -473,6 +523,15 @@ impl GatewayCase {
                 run.landed_on(run_id.as_deref(), Product::Foxhound)
             }
             Self::KnownRunId => known_run_id(run),
+            Self::FoxhoundRecipeFromCollieClient => {
+                let collie = run.client(As::Program(Product::Collie))?;
+                let run_id = run.start(
+                    collie,
+                    RUN_START.name,
+                    &json!({ "recipe": recipe_manifest("catalog-crawl", Product::Foxhound) }),
+                )?;
+                run.landed_on(run_id.as_deref(), Product::Foxhound)
+            }
             Self::RawCrawlStart => {
                 let collie = run.client(As::Program(Product::Collie))?;
                 let answer = run.call(collie, CRAWL_START, &crawl_of_nothing())?;
@@ -509,6 +568,7 @@ impl GatewayCase {
                 );
                 Ok(())
             }
+            Self::CollieRecipeRefusals => collie_recipe_refusals(run),
             Self::ReadsAFoxhoundRun => reads_a_foxhound_run(run),
             Self::CallACollieRunLacks => {
                 let collie = run.client(As::Program(Product::Collie))?;
@@ -614,6 +674,81 @@ fn models_client(run: &mut CaseRun<'_>) -> Result<(), Gone> {
         "a model's `run.new_session` setting `proxy.server` answers `setting_locked`",
         code_of(&session) == SETTING_LOCKED.name,
     );
+    Ok(())
+}
+
+/// On the run of a Recipe whose manifest names Collie — started by either a
+/// Collie Client (landing on Collie's engine) or a Foxhound Client (landing on
+/// Foxhound's engine) — a Foxhound-only operation (`crawl.start`), Plugin kind
+/// (`fetch.backend`) and Hook stage (`sample_crawled_page`) each answer
+/// `not_in_product` naming Collie, Foxhound, the Recipe, a `fix` to name
+/// Foxhound in the manifest (`product = "foxhound"`), and no `install`
+/// (ADRs 0087, 0096 and 0137).
+fn collie_recipe_refusals(run: &mut CaseRun<'_>) -> Result<(), Gone> {
+    const RECIPE_NAME: &str = "prices";
+    let recipe = recipe_manifest(RECIPE_NAME, Product::Collie);
+
+    for starter in [Product::Collie, Product::Foxhound] {
+        let client = run.client(As::Program(starter))?;
+        let label = starter.name();
+
+        let run_id = run.start(client, RUN_START.name, &json!({ "recipe": recipe }))?;
+        let crawl_answer = if let Some(run_id) = &run_id {
+            let mut crawl_params = crawl_of_nothing();
+            crawl_params["run_id"] = json!(run_id);
+            Some(run.call(client, CRAWL_START, &crawl_params)?)
+        } else {
+            None
+        };
+        run.check(
+            format!(
+                "{label} Client's Collie-named Recipe refuses `{CRAWL_START}` with Recipe-worded `not_in_product` and no install"
+            ),
+            crawl_answer.as_ref().is_some_and(|answer| {
+                collies_recipe_refusal_behind_the_gateway(answer, CRAWL_START, RECIPE_NAME)
+            }),
+        );
+
+        let plugin_answer = run.call(
+            client,
+            RUN_START.name,
+            &json!({
+                "recipe": recipe,
+                "settings": { FETCH_BACKEND: "custom" },
+            }),
+        )?;
+        run.check(
+            format!(
+                "{label} Client's Collie-named Recipe refuses `{FETCH_BACKEND}` with Recipe-worded `not_in_product` and no install"
+            ),
+            collies_recipe_refusal_behind_the_gateway(&plugin_answer, FETCH_BACKEND, RECIPE_NAME),
+        );
+
+        let hook_answer = run.call(
+            client,
+            RUN_START.name,
+            &json!({
+                "recipe": recipe,
+                "settings": {
+                    "hooks": [{
+                        "name": "sample",
+                        "stage": SAMPLE_CRAWLED_PAGE,
+                        "plugin": "sampler",
+                    }],
+                },
+            }),
+        )?;
+        run.check(
+            format!(
+                "{label} Client's Collie-named Recipe refuses `{SAMPLE_CRAWLED_PAGE}` with Recipe-worded `not_in_product` and no install"
+            ),
+            collies_recipe_refusal_behind_the_gateway(
+                &hook_answer,
+                SAMPLE_CRAWLED_PAGE,
+                RECIPE_NAME,
+            ),
+        );
+    }
     Ok(())
 }
 

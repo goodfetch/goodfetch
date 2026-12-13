@@ -33,7 +33,8 @@ use url::Url;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::DEV_PATH_PREFIX;
 
 const POLITENESS_TARGET: &str = "goodfetch-foxhound/benches/scenarios.rs";
@@ -219,7 +220,7 @@ fn run_private_pacing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
         units_completed: granted,
         unit_label: "permits".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -322,10 +323,10 @@ fn run_sqlite_delegations(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
         units_completed: granted,
         unit_label: "permits".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -469,10 +470,10 @@ fn run_shared_contention(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         units_completed: granted,
         unit_label: "permits".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -555,8 +556,8 @@ fn run_robots_txt(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError>
         case: "robots-txt".to_owned(),
         units_completed: evaluations,
         unit_label: "evaluations".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })

@@ -1,11 +1,13 @@
-# Persistent benchmark calibration parameters for `goodfetch-bench` (Spec #4145, #4178).
+# Persistent benchmark calibration parameters for `goodfetch-bench` (Spec #4145, #4178, #4659).
+# Fixed product SESOI/ROPE margins follow ADR 0025 decision D1 (never widened by host noise).
 # Safe pre-Baseline-0 defaults remain active until `just bench calibrate-aa` is run
-# on the quiet Hetzner CCX53 and the empirical `(B, rope_delta)` values are committed.
+# on the quiet Hetzner CCX53 and the empirically sized `blocks` value is committed.
 schema_version = 1
 calibrated = false
 source = "pre-baseline-0-default"
 blocks = 5
 rope_delta = 0.05
+chromium_control_rope_delta = 0.02
+counted_work_rope_delta = 0.01
 alpha = 0.05
-bootstrap_resamples = 2000
 adblock_callgrind_tolerance_pct = 1.0

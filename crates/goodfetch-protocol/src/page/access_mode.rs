@@ -25,6 +25,10 @@ pub const FINGERPRINT_METHODS: &[&str] = &["none", "js_injection", "basic", "eng
 /// the default; the other two need `stealth.allowed_builds`.
 pub const CHROMIUM_BUILDS: &[&str] = &["goodfetch", "fingerprint_chromium", "clearcote"];
 
+/// The Web Bot Auth `Signature-Agent` wire profiles an `identified` Session
+/// can emit (ADR 0045; #4611), `cloudflare` first, the default.
+pub const SIGNATURE_PROFILES: &[&str] = &["cloudflare", "ietf_01"];
+
 fn standard() -> Value {
     Value::String("standard".to_owned())
 }
@@ -43,6 +47,10 @@ fn empty() -> Value {
 
 fn goodfetch_build() -> Value {
     Value::String("goodfetch".to_owned())
+}
+
+fn cloudflare_profile() -> Value {
+    Value::String("cloudflare".to_owned())
 }
 
 /// `browser.access_mode` (ADRs 0021 and 0056; spec #599).
@@ -272,7 +280,7 @@ pub const SIGNATURE_AGENT_SHAPE: ValueShape = ValueShape {
 /// `identified.signature_agent` (ADRs 0021 and 0045; #1551).
 pub const IDENTIFIED_SIGNATURE_AGENT: Setting = Setting {
     name: "identified.signature_agent",
-    description: "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+    description: "Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
     kind: ValueKind::Shape(&SIGNATURE_AGENT_SHAPE),
     default: none,
     clearable: true,
@@ -284,9 +292,28 @@ pub const IDENTIFIED_SIGNATURE_AGENT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `identified.signature_profile` (ADRs 0021 and 0045; #4611).
+pub const IDENTIFIED_SIGNATURE_PROFILE: Setting = Setting {
+    name: "identified.signature_profile",
+    description: "The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`\"<url>\"`) and covering `(\"@authority\" \"signature-agent\")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1=\"<url>\"`) and covering `(\"@authority\" \"signature-agent\";key=\"sig1\")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+    kind: ValueKind::Choice(SIGNATURE_PROFILES),
+    default: cloudflare_profile,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What an `identified` Session sends as its declared identity, which a
 /// Session in another mode never does.
-pub const IDENTIFIED_ITEMS: [&Setting; 2] = [&IDENTIFIED_SIGNING_KEY, &IDENTIFIED_SIGNATURE_AGENT];
+pub const IDENTIFIED_ITEMS: [&Setting; 3] = [
+    &IDENTIFIED_SIGNING_KEY,
+    &IDENTIFIED_SIGNATURE_AGENT,
+    &IDENTIFIED_SIGNATURE_PROFILE,
+];
 
 /// The items of a Session's Identity profile, which a `stealth` Session
 /// runs with and a Session in another mode never does.
@@ -368,9 +395,10 @@ const fn yields_to_identified(item: &'static Setting) -> Yielding {
 
 /// Each item of [`IDENTIFIED_ITEMS`] yields to an Access mode that is not
 /// `identified`.
-pub const SIGNING_YIELDS_TO_THE_ACCESS_MODE: [Yielding; 2] = [
+pub const SIGNING_YIELDS_TO_THE_ACCESS_MODE: [Yielding; 3] = [
     yields_to_identified(&IDENTIFIED_SIGNING_KEY),
     yields_to_identified(&IDENTIFIED_SIGNATURE_AGENT),
+    yields_to_identified(&IDENTIFIED_SIGNATURE_PROFILE),
 ];
 
 /// Whether `source` (the JSON value of `session.source`) borrows a browser
@@ -462,9 +490,10 @@ const fn signing_yields_to_borrowed(item: &'static Setting) -> Yielding {
 
 /// Each item of [`IDENTIFIED_ITEMS`] yields to a Borrowed browser
 /// `session.source`.
-pub const SIGNING_YIELDS_TO_BORROWED: [Yielding; 2] = [
+pub const SIGNING_YIELDS_TO_BORROWED: [Yielding; 3] = [
     signing_yields_to_borrowed(&IDENTIFIED_SIGNING_KEY),
     signing_yields_to_borrowed(&IDENTIFIED_SIGNATURE_AGENT),
+    signing_yields_to_borrowed(&IDENTIFIED_SIGNATURE_PROFILE),
 ];
 
 /// The Access mode's entries: its settings.
@@ -489,6 +518,7 @@ pub const ENTRIES: Entries = Entries {
         STEALTH_ALLOWED_BUILDS,
         IDENTIFIED_SIGNING_KEY,
         IDENTIFIED_SIGNATURE_AGENT,
+        IDENTIFIED_SIGNATURE_PROFILE,
     ],
     hook_stages: &[],
     shared_type_values: &[],

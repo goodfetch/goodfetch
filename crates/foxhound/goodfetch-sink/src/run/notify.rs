@@ -10,6 +10,7 @@ use std::time::Duration;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::RunKeys;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_notification::dispatch::{
@@ -48,6 +49,7 @@ pub(super) struct Notifier {
     pub(super) sink_name: String,
     pub(super) identity: RunIdentity,
     pub(super) state: RunState,
+    pub(super) trace: RunTrace,
     pub(super) keys: RunKeys,
     pub(super) endpoint: NotificationEndpoint,
     pub(super) channels: Arc<Vec<(String, ChannelSettings)>>,
@@ -124,6 +126,7 @@ impl Notifier {
             };
             let delivery_ctx = DeliveryContext {
                 run_state: &self.state,
+                trace: Some(&self.trace),
                 secrets: self.keys.secrets(),
                 endpoint: &self.endpoint,
                 rate_limit: &self.rate_limit,

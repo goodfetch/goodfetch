@@ -8,12 +8,14 @@
 use std::collections::BTreeMap;
 
 use goodfetch_cdp::generated::fetch::HeaderEntry;
+use goodfetch_cdp::generated::network;
+use goodfetch_cdp::generated::security::SecurityState;
 use goodfetch_engine::net_error::NetError;
 use rstest::rstest;
 
 use super::{
-    coded, cut_after_sent_on, cut_by, cut_though_finished, declared_length, headers_of_list,
-    paused_headers, short_of_declared,
+    coded, cut_after_sent_on, cut_by, cut_though_finished, declared_length, header_encoded_bytes,
+    headers_of_list, paused_headers, short_of_declared,
 };
 
 fn entry(name: &str, value: &str) -> HeaderEntry {
@@ -165,4 +167,44 @@ fn short_of_declared_agrees_across_identity_empty_coding_and_repeated_length() {
     ]);
     assert_eq!(declared_length(&repeated_length), None);
     assert!(!short_of_declared(Some("GET"), 200, &repeated_length, 5));
+}
+
+#[test]
+fn header_encoded_bytes_prefers_encoded_data_length_and_falls_back_to_headers_text() {
+    let mut response = network::Response {
+        url: "http://example.test/".to_owned(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: serde_json::Map::new(),
+        headers_text: Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()),
+        mime_type: "text/plain".to_owned(),
+        charset: String::new(),
+        request_headers: None,
+        request_headers_text: None,
+        connection_reused: false,
+        connection_id: 1.0,
+        remote_ip_address: None,
+        remote_port: None,
+        from_disk_cache: None,
+        from_service_worker: None,
+        from_prefetch_cache: None,
+        from_early_hints: None,
+        service_worker_router_info: None,
+        encoded_data_length: 92.0,
+        timing: None,
+        service_worker_response_source: None,
+        response_time: None,
+        cache_storage_cache_name: None,
+        protocol: None,
+        alternate_protocol_usage: None,
+        security_state: SecurityState::Neutral,
+        security_details: None,
+    };
+    assert_eq!(header_encoded_bytes(&response), 92);
+
+    response.encoded_data_length = 0.0;
+    assert_eq!(header_encoded_bytes(&response), 47);
+
+    response.headers_text = None;
+    assert_eq!(header_encoded_bytes(&response), 0);
 }

@@ -981,6 +981,33 @@ impl Page {
         self.session.clone()
     }
 
+    /// Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn aria_snapshot(
+        &self,
+    ) -> crate::Call<String, ::goodfetch_protocol::page::aria_snapshot::PageAriaSnapshotParams>
+    {
+        crate::markers::warn("page.aria_snapshot", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::aria_snapshot::AriaSnapshot,
+            ::goodfetch_protocol::page::aria_snapshot::PageAriaSnapshotParams,
+        > = self.host.call(
+            "page.aria_snapshot",
+            ::goodfetch_protocol::page::aria_snapshot::PageAriaSnapshotParams {
+                page_id: self.host.id().clone(),
+                mode: None,
+                depth: None,
+                boxes: None,
+            },
+        );
+        call.map(|result| result.snapshot)
+    }
+
     /// Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1651,6 +1678,33 @@ impl Locator {
     /// closed value does with `closed`. It is never retried.
     pub fn call(&self, operation: &str) -> crate::RawCall {
         self.host.raw(operation, "locator", "locator")
+    }
+
+    /// Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn aria_snapshot(
+        &self,
+    ) -> crate::Call<String, ::goodfetch_protocol::page::aria_snapshot::LocatorAriaSnapshotParams>
+    {
+        crate::markers::warn("locator.aria_snapshot", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::aria_snapshot::AriaSnapshot,
+            ::goodfetch_protocol::page::aria_snapshot::LocatorAriaSnapshotParams,
+        > = self.host.call(
+            "locator.aria_snapshot",
+            ::goodfetch_protocol::page::aria_snapshot::LocatorAriaSnapshotParams {
+                locator: self.host.id().clone(),
+                mode: None,
+                depth: None,
+                boxes: None,
+            },
+        );
+        call.map(|result| result.snapshot)
     }
 
     /// Blurs the element the locator matches once it is attached and unique (ADR 0085).
@@ -2597,6 +2651,38 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SetInputFilesParams>
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::aria_snapshot::LocatorAriaSnapshotParams> {
+    /// When `true`, appends each element's viewport bounding box as
+    /// `[box=x,y,width,height]`; `false` when absent.
+    pub fn boxes(self, boxes: bool) -> Self {
+        self.edit(move |request| request.boxes = Some(boxes))
+    }
+    /// Maximum depth of the snapshot tree; unlimited when absent.
+    pub fn depth(self, depth: u32) -> Self {
+        self.edit(move |request| request.depth = Some(depth))
+    }
+    /// The snapshot mode; `default` when absent.
+    pub fn mode(self, mode: ::goodfetch_protocol::page::aria_snapshot::AriaSnapshotMode) -> Self {
+        self.edit(move |request| request.mode = Some(mode))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::aria_snapshot::PageAriaSnapshotParams> {
+    /// When `true`, appends each element's viewport bounding box as
+    /// `[box=x,y,width,height]`; `false` when absent.
+    pub fn boxes(self, boxes: bool) -> Self {
+        self.edit(move |request| request.boxes = Some(boxes))
+    }
+    /// Maximum depth of the snapshot tree; unlimited when absent.
+    pub fn depth(self, depth: u32) -> Self {
+        self.edit(move |request| request.depth = Some(depth))
+    }
+    /// The snapshot mode; `default` when absent.
+    pub fn mode(self, mode: ::goodfetch_protocol::page::aria_snapshot::AriaSnapshotMode) -> Self {
+        self.edit(move |request| request.mode = Some(mode))
     }
 }
 

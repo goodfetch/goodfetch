@@ -2406,9 +2406,27 @@ fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
         .expect("workspace root");
 
     // 1. `.config/nextest.toml`: every `threads-required = "num-test-threads"`
-    // override has the highest priority (100), strictly above the LPT group (90).
+    // override has the highest priority (100), strictly above the LPT group (90),
+    // and no override asks for more `threads-required` than its `test-group`'s
+    // `max-threads` allows (which would leave the test unschedulable in nextest).
     let nextest_raw = std::fs::read_to_string(repo_root.join(".config/nextest.toml")).unwrap();
     let parsed: toml::Value = toml::from_str(&nextest_raw).unwrap();
+    let test_groups = parsed
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .expect("[test-groups] table in .config/nextest.toml");
+    let group_max_threads: std::collections::BTreeMap<&str, Option<i64>> = test_groups
+        .iter()
+        .map(|(name, cfg)| {
+            let max_threads = match cfg.get("max-threads") {
+                Some(toml::Value::Integer(n)) => Some(*n),
+                Some(toml::Value::String(s)) if s == "unlimited" => None,
+                _ => None,
+            };
+            (name.as_str(), max_threads)
+        })
+        .collect();
+
     let overrides = parsed["profile"]["default"]["overrides"]
         .as_array()
         .expect("profile.default.overrides");
@@ -2425,11 +2443,34 @@ fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
         } else if let Some(p) = prio {
             non_exclusive_priorities.push(p);
         }
+
+        if let (Some(group), Some(threads_required)) = (
+            ov.get("test-group").and_then(toml::Value::as_str),
+            ov.get("threads-required").and_then(toml::Value::as_integer),
+        ) && group != "@global"
+        {
+            let filter = ov
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("<missing filter>");
+            let max_threads = group_max_threads.get(group).unwrap_or_else(|| {
+                panic!(
+                    "profile.default.overrides entry `{filter}` references unknown test-group `{group}`"
+                )
+            });
+            if let Some(max_threads) = *max_threads {
+                assert!(
+                    threads_required <= max_threads,
+                    "unschedulable nextest override `{filter}` in test-group `{group}`: \
+                     threads-required = {threads_required} exceeds max-threads = {max_threads}"
+                );
+            }
+        }
     }
     assert_eq!(
         exclusive_priorities.len(),
-        4,
-        "expected 4 exclusive num-test-threads overrides"
+        6,
+        "expected 6 exclusive num-test-threads overrides"
     );
     let min_exclusive = *exclusive_priorities.iter().min().unwrap();
     let max_non_exclusive = *non_exclusive_priorities.iter().max().unwrap();

@@ -27,8 +27,8 @@ use goodfetch_extractor::{
 };
 use goodfetch_protocol::page::{Asked, FormatsRequest};
 use goodfetch_test_support::{
-    CORPUS_ANSWERS_ROUTE, CorpusAnswers, CorpusBlock, CorpusBlockKind, peak_resident_bytes,
-    private_resident_bytes_of,
+    ArticleAnswer, CORPUS_ANSWERS_ROUTE, CorpusAnswers, CorpusBlock, CorpusBlockKind,
+    peak_resident_bytes, private_resident_bytes_of,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,7 @@ use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
 use crate::session::{HostSessionParams, native_backend, open_host_session, write_pretty_json};
 use crate::telemetry::snapshot_counted_work;
+use crate::types::Metric;
 use crate::types::{ExecutionClass, PageCacheMode};
 
 /// Version identifier stamped on every Layer 2 extraction Pareto report.
@@ -52,6 +53,14 @@ pub const DEFAULT_CORPUS_SEED: u64 = 4168;
 
 /// Default number of pages per template fetched from the Proving ground.
 pub const DEFAULT_PAGES_PER_TEMPLATE: u64 = 20;
+
+/// Minimum per-page token F1 required against Proving ground
+/// [`ArticleAnswer::paragraphs`] for Layer 3 extraction oracle acceptance.
+pub const MIN_ARTICLE_EXTRACTION_F1: f64 = 0.50;
+
+/// Minimum per-page token recall required against Proving ground
+/// [`ArticleAnswer::paragraphs`] for Layer 3 extraction oracle acceptance.
+pub const MIN_ARTICLE_EXTRACTION_RECALL: f64 = 0.50;
 
 /// One HTML page paired with its seed-derived or open-license ground truth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +144,19 @@ pub struct PageQualityScore {
     pub gold_tokens: u64,
 }
 
+impl PageQualityScore {
+    /// Returns whether this page score satisfies the Layer 3 full-body
+    /// extraction oracle thresholds (`gold_tokens > 0`,
+    /// `recall >= MIN_ARTICLE_EXTRACTION_RECALL`, and
+    /// `f1 >= MIN_ARTICLE_EXTRACTION_F1`).
+    #[must_use]
+    pub fn meets_article_oracle(&self) -> bool {
+        self.gold_tokens > 0
+            && self.recall >= MIN_ARTICLE_EXTRACTION_RECALL
+            && self.f1 >= MIN_ARTICLE_EXTRACTION_F1
+    }
+}
+
 /// Aggregated quality metrics for one corpus template family.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TemplateScore {
@@ -184,8 +206,7 @@ pub struct ExtractorEvaluation {
     /// Peak resident memory observed during the run in bytes.
     pub peak_rss_bytes: u64,
     /// Structural `CountedWork` counters recorded during extraction.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub counted_work: BTreeMap<String, u64>,
+    pub counted_work: Metric<BTreeMap<String, u64>>,
     /// Whether this extractor lies on the non-dominated Pareto frontier over
     /// `(macro_f1 ↑, macro_rouge_lsum ↑, cpu_s_per_1k_pages ↓, ram_gb_s_per_1k_pages ↓)`.
     pub on_pareto_frontier: bool,
@@ -1029,6 +1050,28 @@ pub fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
+/// Converts a Proving ground [`ArticleAnswer`]'s full reference paragraphs into
+/// [`CorpusBlock`] ground-truth blocks for token F1 and ROUGE-LSum scoring.
+#[must_use]
+pub fn article_reference_blocks(answer: &ArticleAnswer) -> Vec<CorpusBlock> {
+    answer
+        .paragraphs
+        .iter()
+        .map(|text| CorpusBlock {
+            kind: CorpusBlockKind::Paragraph,
+            text: text.clone(),
+        })
+        .collect()
+}
+
+/// Scores an extracted `main_text` candidate against the Proving ground's full
+/// reference body paragraphs in [`ArticleAnswer::paragraphs`] (never title-only).
+#[must_use]
+pub fn score_article_page(predicted_text: &str, answer: &ArticleAnswer) -> PageQualityScore {
+    let gold_blocks = article_reference_blocks(answer);
+    score_page(predicted_text, &gold_blocks)
+}
+
 /// Scores an extracted plain-text candidate against seed-derived ground-truth blocks.
 #[must_use]
 pub fn score_page(predicted_text: &str, gold_blocks: &[CorpusBlock]) -> PageQualityScore {
@@ -1274,6 +1317,54 @@ mod tests {
     }
 
     #[test]
+    fn score_article_page_rejects_title_only_and_accepts_full_reference_paragraphs() {
+        let answer = goodfetch_test_support::ArticleAnswer {
+            path: "/sites/5/1".to_owned(),
+            title: "Oak Bench & Co.".to_owned(),
+            paragraphs: vec![
+                "Oak Bench is piece number 1 of the catalogue. Brass hinges hold the lid square across every season. Cedar rails resist damp along the boathouse wall. Each plank is planned flat before oiling.".to_owned(),
+                "Harbour crews stack spare oars beside the dry loft. Fresh hemp line dries faster on slatted racks. Painted markers show the draft at every slipway. Morning fog clears quickly once the wind turns.".to_owned(),
+                "Toolboxes remain latched while the launch crosses the chop. Iron cleats bolt cleanly through oak gunwales. Spare lanterns hang dry beneath the forward thwart. Canvas covers shed rain before it pools.".to_owned(),
+            ],
+            id: "S-0000001".to_owned(),
+            name: "Oak Bench".to_owned(),
+            children: Vec::new(),
+        };
+
+        let title_only = score_article_page(&answer.title, &answer);
+        assert!(
+            !title_only.meets_article_oracle(),
+            "title-only extraction must fail full-body oracle: {title_only:?}"
+        );
+        assert!(title_only.recall < MIN_ARTICLE_EXTRACTION_RECALL);
+        assert!(title_only.f1 < MIN_ARTICLE_EXTRACTION_F1);
+
+        let truncated = score_article_page(&answer.paragraphs[0], &answer);
+        assert!(
+            !truncated.meets_article_oracle(),
+            "single-paragraph truncation missing 2/3 of body must fail oracle: {truncated:?}"
+        );
+
+        let full_body = answer.paragraphs.join("\n\n");
+        let matched = score_article_page(&full_body, &answer);
+        assert!(
+            matched.meets_article_oracle(),
+            "full reference paragraphs must pass oracle: {matched:?}"
+        );
+        assert!((matched.f1 - 1.0).abs() < 1e-9);
+        assert!((matched.rouge_lsum - 1.0).abs() < 1e-9);
+
+        let empty_ref = goodfetch_test_support::ArticleAnswer {
+            paragraphs: Vec::new(),
+            ..answer
+        };
+        assert!(
+            !score_article_page("", &empty_ref).meets_article_oracle(),
+            "empty reference paragraphs must fail closed instead of vacuously passing"
+        );
+    }
+
+    #[test]
     fn pareto_frontier_retains_non_dominated_speed_quality_tradeoffs() {
         let eval = |name: &str, f1: f64, rouge: f64, cpu: f64, ram: f64| ExtractorEvaluation {
             extractor: name.to_owned(),
@@ -1290,7 +1381,7 @@ mod tests {
             cpu_s_per_1k_pages: cpu,
             ram_gb_s_per_1k_pages: ram,
             peak_rss_bytes: 1_000_000,
-            counted_work: BTreeMap::new(),
+            counted_work: Metric::Measured(BTreeMap::new()),
             on_pareto_frontier: false,
         };
 

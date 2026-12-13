@@ -52,7 +52,7 @@ fn recipe(settings: Value, expose: &[(&str, Exposure)]) -> Recipe {
         &RecipeManifest {
             version: RECIPE_MANIFEST_VERSION,
             name: "listings".to_owned(),
-            product: Product::Collie,
+            product: Product::Foxhound,
             entry: RecipeEntry::Steps("listings.steps.json".to_owned()),
             runtime: None,
             settings: nested(settings),
@@ -3670,4 +3670,604 @@ fn cached_keys_and_lazy_defaults_match_the_protocol_catalog() {
     let via_stack = super::keys::default_of(&stack_copy);
     assert_eq!(via_stack, &(TIMEOUT_NAVIGATION.default)());
     assert!(std::ptr::eq(via_const, via_stack));
+}
+
+#[test]
+fn with_tightened_caps_tightens_downward_only() {
+    use goodfetch_protocol::settings::{ADMISSION_MAX_REQUESTS_PER_MINUTE, TIMEOUT_ACTION};
+
+    let layers = Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "timeout.action": 30_000,
+                "admission.max_requests_per_minute": null
+            }),
+        ),
+        ..Layers::default()
+    };
+    let opened = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+
+    // A cap above the current value does nothing and returns None.
+    let looser = values(
+        SettingsLayer::OperatorPolicy,
+        json!({ "timeout.action": 60_000 }),
+    );
+    assert!(opened.with_tightened_caps(&looser).is_none());
+
+    // A tighter cap lowers both a finite duration and a clearable null count.
+    let tighter = values(
+        SettingsLayer::OperatorPolicy,
+        json!({
+            "timeout.action": 5_000,
+            "admission.max_requests_per_minute": 12
+        }),
+    );
+    let tightened = opened
+        .with_tightened_caps(&tighter)
+        .expect("tighter caps produce a tightened Resolved");
+    assert_eq!(
+        tightened.get::<Duration>(&TIMEOUT_ACTION),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        tightened.effective(&TIMEOUT_ACTION).unwrap().layer,
+        SettingsLayer::OperatorPolicy
+    );
+    assert_eq!(
+        tightened.effective(&TIMEOUT_ACTION).unwrap().cap,
+        Some(json!(5_000))
+    );
+    assert_eq!(
+        tightened.get::<Option<u64>>(&ADMISSION_MAX_REQUESTS_PER_MINUTE),
+        Some(12)
+    );
+
+    // Loosening the cap after tightening leaves the tightened value intact.
+    assert!(tightened.with_tightened_caps(&looser).is_none());
+}
+
+#[test]
+fn tighten_from_tightens_count_up_to_downward_only() {
+    use goodfetch_protocol::response_limits::NETWORK_MAX_JSON_DEPTH;
+
+    let opened = resolve(
+        &Layers {
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 200 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let looser = resolve(
+        &Layers {
+            operator_policy: Policy {
+                cap: values(
+                    SettingsLayer::OperatorPolicy,
+                    json!({ "network.max_json_depth": 300 }),
+                ),
+                ..Policy::default()
+            },
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 250 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert!(opened.tighten_from(&looser).is_none());
+
+    let tighter = resolve(
+        &Layers {
+            operator_policy: Policy {
+                cap: values(
+                    SettingsLayer::OperatorPolicy,
+                    json!({ "network.max_json_depth": 32 }),
+                ),
+                ..Policy::default()
+            },
+            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 32 })),
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let tightened = opened
+        .tighten_from(&tighter)
+        .expect("tighter CountUpTo cap must tighten Resolved");
+    assert_eq!(tightened.get::<u64>(&NETWORK_MAX_JSON_DEPTH), 32);
+    assert!(tightened.tighten_from(&looser).is_none());
+}
+
+#[test]
+fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads() {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_protocol::settings::TIMEOUT_ACTION;
+
+    use super::{HostDefaults, HostSearch, Opening, Settings, SettingsFiles};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let files = SettingsFiles::of(&crate::home::Home::new(env.home().to_owned()), &engine());
+    let work = CountedWork::default();
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::with_host(
+            files.clone(),
+            Product::Collie,
+            owner,
+            work.clone(),
+            HostSearch::opening(|| Box::pin(std::future::ready(HostDefaults::default()))),
+        );
+        let (run_settings, _) = settings.open(Opening::default()).await.unwrap();
+        let reads_after_open = work.read(Row::ConfigurationReads);
+        assert_eq!(reads_after_open, 1);
+
+        let before_read = run_settings.opened_snapshot_read();
+        assert_eq!(run_settings.snapshot_read(), before_read);
+        assert!(
+            run_settings
+                .apply_snapshot_caps(run_settings.resolved())
+                .is_none()
+        );
+        assert_eq!(work.read(Row::ConfigurationReads), reads_after_open);
+
+        // Write a tighter cap to the Operator policy file and refresh the snapshot
+        // (as `config.policy_write` does).
+        write_test_file(
+            files.operator_policy(),
+            "version = \"0.1\"\n\n[cap.timeout]\naction = 4000\n",
+        );
+        settings.refresh().await;
+        let reads_after_refresh = work.read(Row::ConfigurationReads);
+        assert_eq!(reads_after_refresh, 2);
+
+        // opened_snapshot_read stays at the open-time snapshot so a caller that
+        // starts its loop after the policy write still observes the newer snapshot.
+        assert_eq!(run_settings.opened_snapshot_read(), before_read);
+        assert!(run_settings.snapshot_read() > before_read);
+        let tightened = run_settings
+            .apply_snapshot_caps(run_settings.resolved())
+            .expect("tighter cap applies");
+        assert_eq!(
+            tightened.get::<Duration>(&TIMEOUT_ACTION),
+            Duration::from_secs(4)
+        );
+        // Reading the tightened view from the snapshot reads no file.
+        assert_eq!(work.read(Row::ConfigurationReads), reads_after_refresh);
+        // Loosening the cap never widens the already-tightened view.
+        write_test_file(
+            files.operator_policy(),
+            "version = \"0.1\"\n\n[cap.timeout]\naction = 20000\n",
+        );
+        settings.refresh().await;
+        assert!(run_settings.apply_snapshot_caps(&tightened).is_none());
+        // A corrupt reload never clears the already-tightened view.
+        write_test_file(files.operator_policy(), "version = [broken toml");
+        settings.refresh().await;
+        assert!(run_settings.apply_snapshot_caps(&tightened).is_none());
+        // The initial resolved settings stay untouched (preserving policy_version).
+        assert_eq!(
+            run_settings.resolved().get::<Duration>(&TIMEOUT_ACTION),
+            Duration::from_secs(30)
+        );
+    });
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper writes a settings fixture file to the isolated test home"
+)]
+fn write_test_file(path: &std::path::Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+#[test]
+fn waits_scale_from_machine_settings_with_zero_extra_config_reads() {
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    use crate::settings::{HostDefaults, HostSearch, Settings, SettingsFiles};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let files = SettingsFiles::of(&crate::home::Home::new(env.home().to_owned()), &engine());
+    write_test_file(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n\
+         [settings.timeout]\n\
+         hello = 200\n\
+         close = 600\n\n\
+         [settings.audit]\n\
+         retention = 500\n\n\
+         [settings.browser_cache]\n\
+         max_unused_age = 30000\n",
+    );
+    let work = CountedWork::default();
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::with_host(
+            files,
+            Product::Collie,
+            owner,
+            work.clone(),
+            HostSearch::opening(|| Box::pin(std::future::ready(HostDefaults::default()))),
+        );
+        let waits = settings.waits().await;
+        assert_eq!(work.read(Row::ConfigurationReads), 1);
+        assert_eq!(waits.store_busy_short, Duration::from_millis(200));
+        assert_eq!(waits.store_busy, Duration::from_millis(400));
+        assert_eq!(waits.forward_hello_deadline, Duration::from_millis(200));
+        assert_eq!(
+            waits.listener_header_read_timeout,
+            Duration::from_millis(200)
+        );
+        assert_eq!(waits.daemon_stop_grace, Duration::from_millis(100));
+        assert_eq!(waits.audit_prune_every, Duration::from_millis(500));
+
+        assert_eq!(settings.waits_now(), waits);
+        assert_eq!(work.read(Row::ConfigurationReads), 1);
+    });
+}
+
+#[test]
+fn collie_recipe_on_foxhound_engine_refuses_foxhound_plugin_kind_and_hook_stage_with_not_in_product()
+ {
+    let manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Program("index.js".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose: std::collections::BTreeMap::new(),
+    };
+    let parsed_recipe = Recipe::read(&manifest, Product::Foxhound).expect("collie recipe parses");
+
+    // Plugin kind setting (`fetch.backend`) on a Collie-named Recipe refuses with `not_in_product`.
+    let layers = Layers {
+        recipe: Some(parsed_recipe.clone()),
+        run: Values::read(
+            SettingsLayer::Run,
+            &nested(json!({ "fetch.backend": "custom" })),
+            Product::Foxhound,
+        )
+        .expect("foxhound reads fetch.backend"),
+        ..Layers::default()
+    };
+    assert_eq!(
+        resolve(&layers, Product::Foxhound, Product::Collie),
+        Err(SettingsError::NotInProduct {
+            key: "fetch.backend".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
+
+    // Foxhound Hook stage (`sample_crawled_page`) on a Collie-named Recipe refuses with `not_in_product`.
+    let layers = Layers {
+        recipe: Some(parsed_recipe.clone()),
+        run: Values::read(
+            SettingsLayer::Run,
+            &nested(json!({
+                "hooks": [{
+                    "name": "sample",
+                    "stage": "sample_crawled_page",
+                    "plugin": "sampler",
+                }]
+            })),
+            Product::Foxhound,
+        )
+        .expect("foxhound reads hooks"),
+        ..Layers::default()
+    };
+    assert_eq!(
+        resolve(&layers, Product::Foxhound, Product::Collie),
+        Err(SettingsError::NotInProduct {
+            key: "sample_crawled_page".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
+
+    // Non-plugin Foxhound setting (`crawl.max_requests`) keeps `setting_not_applicable` on Foxhound engine (ADR 0096).
+    let layers = Layers {
+        recipe: Some(parsed_recipe.clone()),
+        run: Values::read(
+            SettingsLayer::Run,
+            &nested(json!({ "crawl.max_requests": 10 })),
+            Product::Foxhound,
+        )
+        .expect("foxhound reads crawl.max_requests"),
+        ..Layers::default()
+    };
+    assert!(matches!(
+        resolve(&layers, Product::Foxhound, Product::Collie),
+        Err(SettingsError::NotApplicable { ref key, .. }) if key == "crawl.max_requests"
+    ));
+
+    // Clean Collie-named Recipe resolves and exposes `recipe()` with name and product.
+    let layers = Layers {
+        recipe: Some(parsed_recipe),
+        ..Layers::default()
+    };
+    let ok = resolve(&layers, Product::Foxhound, Product::Collie).expect("clean collie recipe");
+    assert_eq!(
+        ok.recipe(),
+        Some(&super::RunRecipe {
+            name: "prices".to_owned(),
+            product: Product::Collie,
+        })
+    );
+    assert!(ok.recipe_run());
+}
+
+/// `Settings::open` resolves a Recipe run against its manifest's Product even
+/// when `Opening::run` is omitted, so a Collie-named Recipe on Foxhound's
+/// engine refuses crawl keys with `setting_not_applicable` and Foxhound Plugin
+/// kinds / Hook stages with `not_in_product` (ADR 0096).
+#[test]
+fn settings_open_holds_collie_named_recipe_to_collie_on_foxhound_engine() {
+    use goodfetch_counted_work::CountedWork;
+
+    use crate::settings::{HostDefaults, HostSearch, Opening, Settings, SettingsFiles};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let files = SettingsFiles::of(&crate::home::Home::new(env.home().to_owned()), &engine());
+    let manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Program("index.js".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose: std::collections::BTreeMap::new(),
+    };
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::with_host(
+            files,
+            Product::Foxhound,
+            owner,
+            CountedWork::default(),
+            HostSearch::opening(|| Box::pin(std::future::ready(HostDefaults::default()))),
+        );
+
+        let crawl_refused = settings
+            .open(Opening {
+                recipe: Some(manifest.clone()),
+                settings: nested(json!({ "crawl.max_requests": 10 })),
+                ..Opening::default()
+            })
+            .await
+            .err();
+        assert!(
+            matches!(
+                crawl_refused,
+                Some(SettingsError::NotApplicable { ref key, .. }) if key == "crawl.max_requests"
+            ),
+            "expected setting_not_applicable for crawl.max_requests, got {crawl_refused:?}"
+        );
+
+        let plugin_refused = settings
+            .open(Opening {
+                recipe: Some(manifest.clone()),
+                settings: nested(json!({ "fetch.backend": "custom" })),
+                ..Opening::default()
+            })
+            .await;
+        assert_eq!(
+            plugin_refused.err(),
+            Some(SettingsError::NotInProduct {
+                key: "fetch.backend".to_owned(),
+                needs: Product::Foxhound,
+            })
+        );
+
+        let hook_refused = settings
+            .open(Opening {
+                recipe: Some(manifest.clone()),
+                settings: nested(json!({
+                    "hooks": [{
+                        "name": "sample",
+                        "stage": "sample_crawled_page",
+                        "plugin": "sampler",
+                    }]
+                })),
+                ..Opening::default()
+            })
+            .await;
+        assert_eq!(
+            hook_refused.err(),
+            Some(SettingsError::NotInProduct {
+                key: "sample_crawled_page".to_owned(),
+                needs: Product::Foxhound,
+            })
+        );
+
+        let (opened, _) = settings
+            .open(Opening {
+                recipe: Some(manifest),
+                ..Opening::default()
+            })
+            .await
+            .expect("clean collie recipe opens on foxhound");
+        assert_eq!(
+            opened.resolved().recipe(),
+            Some(&super::RunRecipe {
+                name: "prices".to_owned(),
+                product: Product::Collie,
+            })
+        );
+    });
+}
+
+/// On a Foxhound engine resolving a Collie-named Recipe run, Foxhound-only
+/// Hook stages (`sample_crawled_page`) and fields (`labels`, `datasets`) from
+/// shared configuration layers (`OperatorPolicy`, `UserConfiguration`,
+/// `ProjectConfiguration`) are stripped from effective `hooks` and recorded as
+/// unapplied — matching Collie's engine (ADR 0096).
+#[test]
+fn shared_layer_foxhound_hooks_are_stripped_and_unapplied_for_collie_recipe_on_foxhound() {
+    use goodfetch_protocol::plugin::hook::HOOKS;
+
+    let manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Steps("steps.json".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose: std::collections::BTreeMap::new(),
+    };
+    let policy_hooks = nested(json!({
+        "hooks": [{ "name": "op-sample", "stage": "sample_crawled_page", "plugin": "sampler" }]
+    }));
+    let user_hooks = nested(json!({
+        "hooks": [{ "name": "user-nav", "stage": "before_navigate", "plugin": "nav-plugin", "labels": ["crawl-only"] }]
+    }));
+    let project_hooks = nested(json!({
+        "hooks": [
+            { "name": "proj-sample", "stage": "sample_crawled_page", "plugin": "sampler" },
+            { "name": "proj-nav", "stage": "before_navigate", "plugin": "nav-plugin", "datasets": ["products"] },
+        ]
+    }));
+
+    let build_layers = |engine: Product| Layers {
+        operator_policy: Policy {
+            settings: Values::read(SettingsLayer::OperatorPolicy, &policy_hooks, engine).unwrap(),
+            ..Policy::default()
+        },
+        user_configuration: Values::read(SettingsLayer::UserConfiguration, &user_hooks, engine)
+            .unwrap(),
+        project_configuration: Values::read(
+            SettingsLayer::ProjectConfiguration,
+            &project_hooks,
+            engine,
+        )
+        .unwrap(),
+        recipe: Some(Recipe::read(&manifest, engine).unwrap()),
+        ..Layers::default()
+    };
+
+    let collie = resolve(
+        &build_layers(Product::Collie),
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let foxhound = resolve(
+        &build_layers(Product::Foxhound),
+        Product::Foxhound,
+        Product::Collie,
+    )
+    .unwrap();
+
+    assert_eq!(foxhound.value(&HOOKS), collie.value(&HOOKS));
+    assert_eq!(
+        foxhound.value(&HOOKS),
+        &json!([
+            { "name": "user-nav", "stage": "before_navigate", "plugin": "nav-plugin" },
+            { "name": "proj-nav", "stage": "before_navigate", "plugin": "nav-plugin" },
+        ]),
+    );
+    let foxhound_explained = foxhound.explain(&["hooks".to_owned()], Vec::new());
+    let collie_explained = collie.explain(&["hooks".to_owned()], Vec::new());
+    assert_eq!(foxhound_explained.settings, collie_explained.settings);
+    assert!(
+        foxhound_explained
+            .settings
+            .iter()
+            .any(|setting| setting.key == "hooks" && !setting.applied)
+    );
+}
+
+/// `Recipe::read` checks `manifest.expose` against `manifest.product` rather
+/// than the engine's Product, so a Collie-named Recipe exposing a Foxhound
+/// setting (`fetch.backend`) returns `not_in_product` on Foxhound's engine
+/// just as it does on Collie's engine (ADR 0096).
+#[test]
+fn collie_recipe_expose_refuses_foxhound_key_on_foxhound_engine() {
+    let mut expose = std::collections::BTreeMap::new();
+    expose.insert("fetch.backend".to_owned(), Exposure::default());
+
+    let collie_manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Steps("steps.json".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose: expose.clone(),
+    };
+
+    let expected = Err(SettingsError::NotInProduct {
+        key: "fetch.backend".to_owned(),
+        needs: Product::Foxhound,
+    });
+    assert_eq!(Recipe::read(&collie_manifest, Product::Collie), expected);
+    assert_eq!(Recipe::read(&collie_manifest, Product::Foxhound), expected);
+
+    // A Foxhound-named Recipe may expose a Foxhound setting on Foxhound's engine.
+    let foxhound_manifest = RecipeManifest {
+        product: Product::Foxhound,
+        ..collie_manifest
+    };
+    assert!(Recipe::read(&foxhound_manifest, Product::Foxhound).is_ok());
+}
+
+/// On Foxhound's engine, a Collie-named Recipe exposing a non-plugin Foxhound
+/// crawl key (`crawl.max_requests`) returns `setting_not_applicable` (consistent
+/// with `manifest.settings` and ADR 0096 / AC 5), while on Collie's engine it
+/// returns `not_in_product`, and Plugin-kind keys (`fetch.backend`, `sinks`)
+/// keep `not_in_product` on both engines.
+#[test]
+fn collie_recipe_expose_crawl_key_returns_not_applicable_on_foxhound_engine() {
+    let mut expose = std::collections::BTreeMap::new();
+    expose.insert("crawl.max_requests".to_owned(), Exposure::default());
+
+    let collie_manifest = RecipeManifest {
+        version: RECIPE_MANIFEST_VERSION,
+        name: "prices".to_owned(),
+        product: Product::Collie,
+        entry: RecipeEntry::Steps("steps.json".to_owned()),
+        runtime: None,
+        settings: Map::new(),
+        expose,
+    };
+
+    assert_eq!(
+        Recipe::read(&collie_manifest, Product::Collie),
+        Err(SettingsError::NotInProduct {
+            key: "crawl.max_requests".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
+    assert_eq!(
+        Recipe::read(&collie_manifest, Product::Foxhound),
+        Err(SettingsError::NotApplicable {
+            key: "crawl.max_requests".to_owned(),
+            layer: SettingsLayer::Recipe,
+            fix:
+                "`crawl.max_requests` applies to a Foxhound Run only; leave it out of a Collie Run"
+                    .to_owned(),
+        })
+    );
+
+    // Plugin-kind keys (`sinks`) in `manifest.expose` still return `not_in_product`.
+    let mut plugin_expose = std::collections::BTreeMap::new();
+    plugin_expose.insert("sinks".to_owned(), Exposure::default());
+    let plugin_manifest = RecipeManifest {
+        expose: plugin_expose,
+        ..collie_manifest
+    };
+    assert_eq!(
+        Recipe::read(&plugin_manifest, Product::Foxhound),
+        Err(SettingsError::NotInProduct {
+            key: "sinks".to_owned(),
+            needs: Product::Foxhound,
+        })
+    );
 }

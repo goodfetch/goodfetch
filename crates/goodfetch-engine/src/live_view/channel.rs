@@ -35,11 +35,6 @@ use crate::engine_context::{GroupRouter, LiveViewRelay, LiveViewRoute};
 use crate::mask::{Masks, Scope};
 use crate::settings::{Resolved, get_or_default};
 
-/// How long a channel the engine closed still reads what its viewer sends,
-/// waiting for the viewer to close too, and how long its last message may
-/// take to leave.
-const LINGER: Duration = Duration::from_secs(2);
-
 /// What a Daemon's Live view settings say, read as a channel opens.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Admission {
@@ -91,6 +86,9 @@ pub(crate) struct Channel {
     pub(crate) clock: Clock,
     /// Its settings, as the channel opened.
     pub(crate) admission: Admission,
+    /// How long a closed channel still drains viewer frames before closing
+    /// (derived from `timeout.close`, ADR 0059).
+    pub(crate) linger: Duration,
     /// When `open` must have come by, from `timeout.hello`; none for no
     /// bound.
     pub(crate) deadline: Option<Instant>,
@@ -153,7 +151,7 @@ where
     let (session, screen) = match opening {
         Opening::Open(session, screen) => (session, screen),
         Opening::Refused(reason) => {
-            end(&mut sink, &mut stream, channel.clock, None).await;
+            end(&mut sink, &mut stream, channel.clock, channel.linger, None).await;
             return Err(reason);
         }
         Opening::Invalid(reason) => {
@@ -163,6 +161,7 @@ where
                 &mut sink,
                 &mut stream,
                 channel.clock,
+                channel.linger,
                 Some((refused, &channel.masks)),
             )
             .await;
@@ -190,6 +189,7 @@ where
                 &mut sink,
                 &mut stream,
                 channel.clock,
+                channel.linger,
                 Some((last, &channel.masks)),
             )
             .await;
@@ -217,6 +217,7 @@ where
                 &mut sink,
                 &mut stream,
                 channel.clock,
+                channel.linger,
                 Some((last, &channel.masks)),
             )
             .await;
@@ -462,11 +463,12 @@ where
 
 /// Ends the channel: sends `last`, masked, if any, closes, then reads and
 /// drops what the viewer still sends until it closes too, for at most
-/// [`LINGER`] in all.
+/// `linger` in all.
 async fn end<S>(
     sink: &mut SplitSink<S, Message>,
     stream: &mut futures_util::stream::SplitStream<S>,
     clock: Clock,
+    linger: Duration,
     last: Option<(LiveViewEngineMessage, &Masks)>,
 ) where
     S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
@@ -480,7 +482,7 @@ async fn end<S>(
     };
     tokio::select! {
         () = ending => {}
-        () = clock.sleep(LINGER) => {}
+        () = clock.sleep(linger) => {}
     }
 }
 
@@ -513,6 +515,7 @@ async fn serve_remote_group_session<S>(
                     sink,
                     stream,
                     channel.clock,
+                    channel.linger,
                     Some((redirect, &channel.masks)),
                 )
                 .await;
@@ -541,7 +544,14 @@ async fn serve_remote_group_session<S>(
         }
     }
     let last = refusal(NotWatched::UnknownSession, session, &channel.admission);
-    end(sink, stream, channel.clock, Some((last, &channel.masks))).await;
+    end(
+        sink,
+        stream,
+        channel.clock,
+        channel.linger,
+        Some((last, &channel.masks)),
+    )
+    .await;
 }
 
 /// Bridges a viewer WebSocket with a peer-link [`LiveViewRelay`] when the

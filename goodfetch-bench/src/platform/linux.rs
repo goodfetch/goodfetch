@@ -1,7 +1,16 @@
 //! Native Linux [`crate::HostBackend`] backed by rootless user `cgroup v2`
 //! scopes, Linux PSI, `/proc` accounting, and `POSIX_FADV_DONTNEED` (#4153).
+//!
+//! Size: one concern, the native Linux `HostBackend` implementation (host calm
+//! probes, two-tier identity metadata, persistent cgroup v2 containment,
+//! decoupled `waitid` timing, and `/proc` + cgroup process-tree accounting).
 
 pub mod parse;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::types::{CpuTopology, ListenOverflowCounters, PhysicalCore};
 
 pub use parse::{
     CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
@@ -11,6 +20,335 @@ pub use parse::{
     parse_psi_some_avg10, parse_smaps_rollup,
 };
 
+/// Parses `inactive_file <bytes>` from Linux `cgroup v2` `memory.stat`.
+#[must_use]
+pub fn parse_cgroup_memory_stat_inactive_file(raw: &str) -> Option<u64> {
+    raw.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        (key == "inactive_file")
+            .then(|| val.parse::<u64>().ok())
+            .flatten()
+    })
+}
+
+/// Computes `cgroup v2` working set bytes (`memory.current - inactive_file`).
+#[must_use]
+pub const fn compute_cgroup_working_set_bytes(
+    memory_current: u64,
+    inactive_file: Option<u64>,
+) -> u64 {
+    match inactive_file {
+        Some(inactive) => memory_current.saturating_sub(inactive),
+        None => memory_current,
+    }
+}
+
+/// Parses whitespace-separated child PIDs from `/proc/<pid>/task/<tid>/children`.
+#[must_use]
+pub fn parse_proc_children_line(raw: &str) -> Vec<u32> {
+    raw.split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect()
+}
+
+/// Parses PPID from a `/proc/<pid>/stat` line, safely skipping parenthesized `comm`.
+#[must_use]
+pub fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Walks recursive child processes starting at `root_pid` inside `proc_root`
+/// (typically `/proc`), preferring `/proc/<pid>/task/*/children` and falling
+/// back to PPID links from `/proc/*/stat` when the kernel omits `task/*/children`.
+/// Never filters by `pgid`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous /proc filesystem tree traversal for process-tree metrology (STYLE.md)"
+)]
+#[must_use]
+pub fn collect_proc_children_in_root(proc_root: &Path, root_pid: u32) -> Vec<u32> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_pid];
+    let mut out = Vec::new();
+    let mut saw_task_children_file = false;
+
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        let task_dir = proc_root.join(pid.to_string()).join("task");
+        if let Ok(entries) = std::fs::read_dir(task_dir) {
+            for entry in entries.flatten() {
+                let children_path = entry.path().join("children");
+                if let Ok(raw) = std::fs::read_to_string(children_path) {
+                    saw_task_children_file = true;
+                    stack.extend(parse_proc_children_line(&raw));
+                }
+            }
+        }
+    }
+
+    if saw_task_children_file {
+        return out;
+    }
+
+    // Kernel built without CONFIG_CHECKPOINT_RESTORE omits `/proc/<pid>/task/*/children`:
+    // traverse recursive parent->child PPID links across `/proc/*/stat` (still never pgid-filtered).
+    let mut children_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            if let Ok(stat) = std::fs::read_to_string(stat_path)
+                && let Some(ppid) = parse_ppid_from_stat(&stat)
+            {
+                children_map.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+
+    let mut fallback_visited = BTreeSet::new();
+    let mut fallback_stack = vec![root_pid];
+    let mut fallback_out = Vec::new();
+    while let Some(pid) = fallback_stack.pop() {
+        if fallback_visited.insert(pid) {
+            fallback_out.push(pid);
+            if let Some(kids) = children_map.get(&pid) {
+                fallback_stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    fallback_out
+}
+
+/// Parses a Linux kernel CPU list (such as `"0-3,8,10-11"`) into sorted,
+/// deduplicated logical CPU IDs (#4690).
+#[must_use]
+pub fn parse_cpu_list(raw: &str) -> Vec<u32> {
+    let mut cpus = BTreeSet::new();
+    for segment in raw.trim().split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            if let (Ok(start), Ok(end)) =
+                (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
+                && start <= end
+            {
+                for cpu in start..=end {
+                    cpus.insert(cpu);
+                }
+            }
+        } else if let Ok(cpu) = token.parse::<u32>() {
+            cpus.insert(cpu);
+        }
+    }
+    cpus.into_iter().collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CoreGroupKey {
+    Siblings {
+        numa_node: u32,
+        package_id: u32,
+        siblings: Vec<u32>,
+    },
+    PackageCore {
+        numa_node: u32,
+        package_id: u32,
+        core_id: u32,
+    },
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous sysfs CPU topology inspection for SMT/NUMA core pinning (STYLE.md)"
+)]
+fn read_online_cpu_ids(cpu_root: &Path) -> Option<BTreeSet<u32>> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut cpu_ids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(cpu_id) = rest.parse::<u32>()
+        {
+            // Respect offline CPUs when `/sys/devices/system/cpu/cpu<N>/online` exists.
+            let online_path = entry.path().join("online");
+            if let Ok(online) = std::fs::read_to_string(&online_path)
+                && online.trim() == "0"
+            {
+                continue;
+            }
+            cpu_ids.insert(cpu_id);
+        }
+    }
+    (!cpu_ids.is_empty()).then_some(cpu_ids)
+}
+
+/// Discovers SMT- and NUMA-aware [`CpuTopology`] from a Linux `/sys`-shaped
+/// root directory (`<sys_root>/devices/system/{cpu,node}`) (#4690).
+///
+/// Deduplicates SMT sibling threads using each CPU's `topology/thread_siblings_list`
+/// (falling back to `(physical_package_id, core_id)` when `thread_siblings_list`
+/// is absent) and maps each physical core to its NUMA node from `node/node*/cpulist`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous sysfs CPU topology inspection for SMT/NUMA core pinning (STYLE.md)"
+)]
+#[must_use]
+pub fn discover_cpu_topology_in_root(sys_root: &Path) -> Option<CpuTopology> {
+    let cpu_root = sys_root.join("devices/system/cpu");
+    let cpu_ids = read_online_cpu_ids(&cpu_root)?;
+
+    let mut cpu_to_numa: BTreeMap<u32, u32> = BTreeMap::new();
+    if let Ok(node_entries) = std::fs::read_dir(sys_root.join("devices/system/node")) {
+        for entry in node_entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            let Some(rest) = text.strip_prefix("node") else {
+                continue;
+            };
+            let Ok(node_id) = rest.parse::<u32>() else {
+                continue;
+            };
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("cpulist")) {
+                for cpu in parse_cpu_list(&raw) {
+                    cpu_to_numa.insert(cpu, node_id);
+                }
+            }
+        }
+    }
+
+    // Group logical CPUs into physical cores keyed by sibling set (or package+core
+    // fallback when `thread_siblings_list` is absent or empty).
+    let mut by_core_key: BTreeMap<CoreGroupKey, PhysicalCore> = BTreeMap::new();
+    for &cpu_id in &cpu_ids {
+        let topo_dir = cpu_root.join(format!("cpu{cpu_id}/topology"));
+        let package_id = std::fs::read_to_string(topo_dir.join("physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let core_id = std::fs::read_to_string(topo_dir.join("core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(cpu_id);
+        let mut siblings = std::fs::read_to_string(topo_dir.join("thread_siblings_list"))
+            .ok()
+            .map(|raw| parse_cpu_list(&raw))
+            .unwrap_or_default();
+        siblings.retain(|id| cpu_ids.contains(id));
+        siblings.sort_unstable();
+        siblings.dedup();
+
+        if let Some(&primary_cpu) = siblings.first() {
+            let numa_node = cpu_to_numa
+                .get(&primary_cpu)
+                .or_else(|| cpu_to_numa.get(&cpu_id))
+                .copied()
+                .unwrap_or(0);
+            let key = CoreGroupKey::Siblings {
+                numa_node,
+                package_id,
+                siblings: siblings.clone(),
+            };
+            by_core_key.entry(key).or_insert(PhysicalCore {
+                numa_node,
+                package_id,
+                core_id,
+                primary_cpu,
+                thread_siblings: siblings,
+            });
+        } else {
+            let numa_node = cpu_to_numa.get(&cpu_id).copied().unwrap_or(0);
+            let key = CoreGroupKey::PackageCore {
+                numa_node,
+                package_id,
+                core_id,
+            };
+            by_core_key
+                .entry(key)
+                .and_modify(|core| {
+                    if !core.thread_siblings.contains(&cpu_id) {
+                        core.thread_siblings.push(cpu_id);
+                        core.thread_siblings.sort_unstable();
+                    }
+                    core.primary_cpu = core.primary_cpu.min(cpu_id);
+                })
+                .or_insert(PhysicalCore {
+                    numa_node,
+                    package_id,
+                    core_id,
+                    primary_cpu: cpu_id,
+                    thread_siblings: vec![cpu_id],
+                });
+        }
+    }
+
+    let cores: Vec<PhysicalCore> = by_core_key.into_values().collect();
+    (!cores.is_empty()).then(|| CpuTopology::from_physical_cores(cores))
+}
+
+/// Parses `TcpExt` `ListenOverflows` and `ListenDrops` counters from Linux
+/// `/proc/net/netstat` (#4690).
+#[must_use]
+pub fn parse_netstat_listen_overflows(raw: &str) -> Option<ListenOverflowCounters> {
+    let mut lines = raw.lines();
+    while let Some(header_line) = lines.next() {
+        let Some(header_rest) = header_line.strip_prefix("TcpExt:") else {
+            continue;
+        };
+        let values_line = lines.next()?;
+        let values_rest = values_line.strip_prefix("TcpExt:")?;
+        let mut listen_overflows = None;
+        let mut listen_drops = None;
+        for (key, val) in header_rest
+            .split_whitespace()
+            .zip(values_rest.split_whitespace())
+        {
+            match key {
+                "ListenOverflows" => listen_overflows = val.parse::<u64>().ok(),
+                "ListenDrops" => listen_drops = val.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        return Some(ListenOverflowCounters {
+            listen_overflows: listen_overflows?,
+            listen_drops: listen_drops.unwrap_or(0),
+        });
+    }
+    None
+}
+
+/// Aggregated `/proc/<pid>/smaps_rollup` reading across a live process tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxSmapsAggregate {
+    /// Sum of proportional set size (`Pss`) across all readable PIDs in bytes.
+    pub total_pss_bytes: u64,
+    /// Sum of unique set size (`Private_Clean + Private_Dirty`) across all readable PIDs in bytes.
+    pub total_uss_bytes: u64,
+    /// Sum of anonymous RSS (`Anonymous`) across all readable PIDs in bytes.
+    pub total_anon_bytes: u64,
+    /// Whether at least one process produced a readable `Pss` value.
+    pub saw_any: bool,
+    /// Count of PIDs that returned `PermissionDenied` on `smaps_rollup`.
+    pub denied_count: usize,
+}
+
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
@@ -18,13 +356,14 @@ pub use parse::{
 )]
 mod native {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::{HostIdentity, HostSystemMetadata};
+    use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
     use crate::platform::linux::parse::{
         CgroupCpuStat, ProcPidCpuTicks, classify_thermal_millicelsius, compute_cpu_idle_percent,
         compute_disk_busy_percent, compute_reserved_cores_idle_percent, format_allowed_cpus,
@@ -32,11 +371,17 @@ mod native {
         parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
         parse_psi_some_avg10, parse_smaps_rollup,
     };
+    use crate::platform::linux::{
+        LinuxSmapsAggregate, collect_proc_children_in_root, compute_cgroup_working_set_bytes,
+        discover_cpu_topology_in_root, parse_cgroup_memory_stat_inactive_file,
+        parse_netstat_listen_overflows,
+    };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, CoreIsolationMode, CpuUsage, HostCapabilities, HostError, HostProbe,
-        MemoryBreakdown, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
-        ProcessTreeUsage, RunTermination, TransparentHugePagesState, WorkloadRun,
+        CommandSpec, CoreIsolationMode, CpuTopology, CpuUsage, HostCapabilities, HostError,
+        HostProbe, ListenOverflowCounters, MemorySample, Metric, MissingReason,
+        OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
+        RunTermination, TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Linux [`HostBackend`] backed by rootless user `cgroup v2` scopes,
@@ -92,6 +437,8 @@ mod native {
             let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
             let (physical_memory_bytes, _) = parse_meminfo(&meminfo);
             let cpu_model = read_cpu_model();
+            let cpu_stepping = read_cpuinfo_field("stepping");
+            let cpu_microcode = read_cpuinfo_field("microcode");
             let kernel =
                 read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_owned());
             let os = read_os_pretty_name().unwrap_or_else(|| "Linux".to_owned());
@@ -99,7 +446,12 @@ mod native {
             let smt_enabled = read_trimmed("/sys/devices/system/cpu/smt/active")
                 .and_then(|s| s.parse::<u8>().ok())
                 .map(|v| v != 0);
+            let numa_nodes = read_numa_node_count();
+            let cpu_governor =
+                read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                    .filter(|s| !s.is_empty());
             let turbo_enabled = read_turbo_enabled();
+            let hostname = read_trimmed("/proc/sys/kernel/hostname").filter(|s| !s.is_empty());
 
             Ok(HostIdentity::from_parts(
                 HostSystemMetadata {
@@ -108,11 +460,18 @@ mod native {
                     kernel,
                     arch: std::env::consts::ARCH.to_owned(),
                     cpu_model,
+                    cpu_stepping,
+                    cpu_microcode,
                     logical_cpus: std::thread::available_parallelism()
                         .map_or(1, std::num::NonZero::get),
                     physical_memory_bytes,
                     smt_enabled,
+                    numa_nodes,
+                    cpu_governor,
                     turbo_enabled,
+                    hostname,
+                    captured_at: Some(format_utc_now()),
+                    transient_notes: BTreeMap::new(),
                 },
                 caps,
                 probe.thp_state,
@@ -236,28 +595,90 @@ mod native {
     #[derive(Default)]
     struct SampleAccumulator {
         cpu_stat: CgroupCpuStat,
+        saw_cgroup_cpu: bool,
         per_pid_cpu: BTreeMap<u32, ProcPidCpuTicks>,
         root_pid: u32,
-        peak_memory_bytes: u64,
+        has_cgroup: bool,
+        peak_memory_bytes: Option<u64>,
+        cgroup_peak_bytes: Option<u64>,
+        cgroup_working_set_bytes: Option<u64>,
         ram_gb_seconds: f64,
         memory_samples: u64,
-        peak_breakdown: MemoryBreakdown,
+        peak_pss_bytes: Option<u64>,
+        peak_uss_bytes: Option<u64>,
+        peak_anon_bytes: Option<u64>,
+        smaps_denied: bool,
+        smaps_partial_reason: Option<String>,
         max_processes: u32,
     }
 
     impl SampleAccumulator {
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
-            let cpu = if self.cpu_stat.usage_usec > 0 {
-                self.cpu_stat.to_cpu_usage()
+            let cpu = if self.saw_cgroup_cpu && self.cpu_stat.usage_usec > 0 {
+                Metric::Measured(self.cpu_stat.to_cpu_usage())
+            } else if !self.per_pid_cpu.is_empty() {
+                Metric::Measured(fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid))
+            } else if self.saw_cgroup_cpu {
+                Metric::Measured(self.cpu_stat.to_cpu_usage())
             } else {
-                fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid)
+                Metric::Missing(MissingReason::ProcessExitedBeforeSample)
             };
+
+            let wrap_smaps = |val: Option<u64>| match (val, &self.smaps_partial_reason) {
+                (Some(v), Some(reason)) => Metric::Partial {
+                    value: v,
+                    reason: reason.clone(),
+                },
+                (Some(v), None) => Metric::Measured(v),
+                (None, _) if self.smaps_denied => Metric::Denied,
+                (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+            };
+
+            let cgroup_metric = |val: Option<u64>| {
+                if self.has_cgroup {
+                    val.map_or(
+                        Metric::Missing(MissingReason::ProcessExitedBeforeSample),
+                        Metric::Measured,
+                    )
+                } else {
+                    Metric::Unsupported
+                }
+            };
+
+            let memory_sample = MemorySample {
+                sum_pss_bytes: wrap_smaps(self.peak_pss_bytes),
+                sum_uss_bytes: wrap_smaps(self.peak_uss_bytes),
+                rss_anon_bytes: wrap_smaps(self.peak_anon_bytes),
+                cgroup_working_set_bytes: cgroup_metric(self.cgroup_working_set_bytes),
+                cgroup_peak_bytes: cgroup_metric(self.cgroup_peak_bytes),
+                phys_footprint_bytes: Metric::Unsupported,
+                private_working_set_bytes: Metric::Unsupported,
+                max_rss_bytes: Metric::NotApplicable,
+            };
+
+            let peak_memory_bytes = self.peak_memory_bytes.map_or(
+                if self.smaps_denied && !self.has_cgroup {
+                    Metric::Denied
+                } else {
+                    Metric::Missing(MissingReason::NoSamplesCollected)
+                },
+                Metric::Measured,
+            );
+
+            let ram_gb_seconds = if self.memory_samples > 0 {
+                Metric::Measured(self.ram_gb_seconds)
+            } else if self.smaps_denied && !self.has_cgroup {
+                Metric::Denied
+            } else {
+                Metric::Missing(MissingReason::NoSamplesCollected)
+            };
+
             ProcessTreeUsage {
                 cpu,
-                peak_memory_bytes: self.peak_memory_bytes,
-                ram_gb_seconds: self.ram_gb_seconds,
+                peak_memory_bytes,
+                ram_gb_seconds,
                 memory_samples: self.memory_samples,
-                memory_breakdown: self.peak_breakdown,
+                memory_sample,
                 processes_observed: self.max_processes.max(1),
                 wall_seconds,
             }
@@ -298,12 +719,14 @@ mod native {
     struct ScopeGuard {
         child: Child,
         cgroup_dir: Option<PathBuf>,
+        /// Direct persistent leaf cgroup v2 directory created by this runner (removed on drop).
+        owned_cgroup_dir: Option<PathBuf>,
         seen_pids: BTreeSet<u32>,
         reaped: bool,
     }
 
     impl ScopeGuard {
-        fn terminate_tree(&mut self) -> u32 {
+        fn send_kill_signals(&mut self) {
             if let Some(cg) = &self.cgroup_dir {
                 let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
                 for pid in read_cgroup_pids(cg) {
@@ -316,6 +739,10 @@ mod native {
             for &pid in &self.seen_pids {
                 send_sigkill(pid);
             }
+        }
+
+        fn terminate_tree(&mut self) -> u32 {
+            self.send_kill_signals();
             if !self.reaped {
                 let _ = self.child.wait();
                 self.reaped = true;
@@ -359,10 +786,68 @@ mod native {
             if !self.reaped {
                 let _ = self.terminate_tree();
             }
+            if let Some(dir) = self.owned_cgroup_dir.take() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
 
-    fn run_in_rootless_cgroup(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+    #[expect(
+        unsafe_code,
+        reason = "blocking process-exit wait without reaping requires libc::waitid(P_PID, WEXITED | WNOWAIT) (STYLE.md)"
+    )]
+    fn wait_for_child_blocking(root_pid: u32) -> Result<Instant, std::io::Error> {
+        let id = libc::id_t::from(root_pid);
+        loop {
+            // SAFETY: zeroed `siginfo_t` is valid for `waitid` output.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `WNOWAIT` blocks until `root_pid` exits without reaping it so
+            // the parent reads final cgroup/proc counters before calling `child.wait()`.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    id,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(Instant::now());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    struct ContainedLaunch {
+        child: Child,
+        cgroup_dir: Option<PathBuf>,
+        owned_cgroup_dir: Option<PathBuf>,
+        use_systemd_scope: bool,
+    }
+
+    fn launch_contained_child(
+        spec: &CommandSpec,
+        leaf_name: &str,
+        unit_name: &str,
+    ) -> Result<ContainedLaunch, HostError> {
+        if let Some((dir, procs_file)) = try_create_persistent_cgroup(spec, leaf_name) {
+            return match spawn_in_persistent_cgroup(spec, procs_file) {
+                Ok(child) => Ok(ContainedLaunch {
+                    child,
+                    cgroup_dir: Some(dir.clone()),
+                    owned_cgroup_dir: Some(dir),
+                    use_systemd_scope: false,
+                }),
+                Err(err) => {
+                    let _ = std::fs::remove_dir(&dir);
+                    Err(err)
+                }
+            };
+        }
         let use_systemd_scope =
             matches!(probe_cgroup_v2(), OptionalCapabilityState::Available { .. });
         if !use_systemd_scope && !spec.pinned_cores.is_empty() {
@@ -372,75 +857,140 @@ mod native {
                 detail: "rootless cgroup v2 scope is unavailable, so hard core pinning cannot be enforced; enable user cgroup v2 delegation or run without pinned cores".to_owned(),
             });
         }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let unit_name = format!("goodfetch-bench-{}-{stamp}.scope", std::process::id());
-
         let child = if use_systemd_scope {
-            spawn_in_systemd_scope(spec, &unit_name)?
+            spawn_in_systemd_scope(spec, unit_name)?
         } else {
             spawn_in_process_group(spec)?
         };
-
-        let root_pid = child.id();
-        let mut guard = ScopeGuard {
+        Ok(ContainedLaunch {
             child,
             cgroup_dir: None,
+            owned_cgroup_dir: None,
+            use_systemd_scope,
+        })
+    }
+
+    fn run_in_rootless_cgroup(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let leaf_name = format!("goodfetch-bench-{}-{stamp}", std::process::id());
+        let unit_name = format!("{leaf_name}.scope");
+        let launch = launch_contained_child(spec, &leaf_name, &unit_name)?;
+
+        let started = Instant::now();
+        let root_pid = launch.child.id();
+        let mut guard = ScopeGuard {
+            child: launch.child,
+            cgroup_dir: launch.cgroup_dir,
+            owned_cgroup_dir: launch.owned_cgroup_dir,
             seen_pids: BTreeSet::from([root_pid]),
             reaped: false,
         };
 
-        let started = Instant::now();
         let deadline = started + spec.timeout;
         let sample_interval = spec
             .sample_interval
             .clamp(Duration::from_millis(5), Duration::from_millis(250));
-
         let mut last_tick = started;
         let mut acc = SampleAccumulator {
             root_pid,
+            has_cgroup: guard.cgroup_dir.is_some(),
             ..SampleAccumulator::default()
         };
 
-        let termination = loop {
-            if use_systemd_scope && guard.cgroup_dir.is_none() {
-                guard.cgroup_dir = discover_scope_cgroup(root_pid, &unit_name);
-            }
+        // Decouple wall-clock exit detection (blocking `waitid(WNOWAIT)` on a
+        // dedicated waiter thread) from the periodic memory-sampler loop so
+        // sub-25ms workloads are never quantized to `sample_interval` (#4697).
+        let (wait_tx, wait_rx) = mpsc::sync_channel::<Result<Instant, std::io::Error>>(1);
+        let mut wait_result: Option<Result<Instant, std::io::Error>> = None;
+        let mut timed_out = false;
 
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
-            last_tick = now;
-            sample_linux_tree(&mut guard, dt, &mut acc);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = wait_tx.send(wait_for_child_blocking(root_pid));
+            });
 
-            match guard.child.try_wait() {
-                Ok(Some(status)) => {
-                    guard.reaped = true;
-                    read_final_cgroup_counters(&guard, &mut acc);
-                    break RunTermination::Exited {
-                        code: status.code(),
-                    };
+            loop {
+                if launch.use_systemd_scope && guard.cgroup_dir.is_none() {
+                    guard.cgroup_dir = discover_scope_cgroup(root_pid, &unit_name);
                 }
-                Ok(None) => {}
-                Err(source) => {
-                    return Err(HostError::Io {
-                        context: "polling workload exit status".to_owned(),
-                        source,
-                    });
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_tick).as_secs_f64();
+                last_tick = now;
+                sample_linux_tree(&mut guard, dt, &mut acc);
+
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    guard.send_kill_signals();
+                    break;
+                }
+                let sleep_for = sample_interval.min(deadline.saturating_duration_since(now));
+                match wait_rx.recv_timeout(sleep_for) {
+                    Ok(res) => {
+                        wait_result = Some(res);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+        });
 
-            if Instant::now() >= deadline {
-                let surviving_children = guard.terminate_tree();
-                return Ok(WorkloadRun {
-                    termination: RunTermination::TimedOut,
-                    usage: acc.into_usage(started.elapsed().as_secs_f64()),
-                    surviving_children,
+        finalize_linux_run(&mut guard, &mut acc, started, timed_out, wait_result)
+    }
+
+    fn finalize_linux_run(
+        guard: &mut ScopeGuard,
+        acc: &mut SampleAccumulator,
+        started: Instant,
+        timed_out: bool,
+        wait_result: Option<Result<Instant, std::io::Error>>,
+    ) -> Result<WorkloadRun, HostError> {
+        if timed_out {
+            let surviving_children = guard.terminate_tree();
+            read_final_cgroup_counters(guard, acc);
+            return Ok(WorkloadRun {
+                termination: RunTermination::TimedOut,
+                usage: std::mem::take(acc).into_usage(started.elapsed().as_secs_f64()),
+                surviving_children,
+            });
+        }
+
+        let finished_at = match wait_result {
+            Some(Ok(ts)) => ts,
+            Some(Err(source)) => {
+                return Err(HostError::Io {
+                    context: "waiting for workload exit status via waitid".to_owned(),
+                    source,
                 });
             }
-
-            std::thread::sleep(sample_interval);
+            None => Instant::now(),
         };
+
+        let root_pid = acc.root_pid;
+        if let Ok(raw) = std::fs::read_to_string(format!("/proc/{root_pid}/stat"))
+            && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+        {
+            acc.per_pid_cpu
+                .entry(root_pid)
+                .and_modify(|prev| {
+                    prev.utime = prev.utime.max(ticks.utime);
+                    prev.stime = prev.stime.max(ticks.stime);
+                    prev.cutime = prev.cutime.max(ticks.cutime);
+                    prev.cstime = prev.cstime.max(ticks.cstime);
+                })
+                .or_insert(ticks);
+        }
+        read_final_cgroup_counters(guard, acc);
+
+        let status = guard.child.wait().map_err(|source| HostError::Io {
+            context: "reaping exited workload child".to_owned(),
+            source,
+        })?;
+        guard.reaped = true;
+        read_final_cgroup_counters(guard, acc);
 
         let surviving_children = if guard.count_surviving_pids() > 0 {
             guard.terminate_tree()
@@ -448,16 +998,21 @@ mod native {
             0
         };
         Ok(WorkloadRun {
-            termination,
-            usage: acc.into_usage(started.elapsed().as_secs_f64()),
+            termination: RunTermination::Exited {
+                code: status.code(),
+            },
+            usage: std::mem::take(acc)
+                .into_usage(finished_at.saturating_duration_since(started).as_secs_f64()),
             surviving_children,
         })
     }
 
     fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
         if let Some(cg) = &guard.cgroup_dir {
+            acc.has_cgroup = true;
             if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.stat")) {
                 let parsed = parse_cpu_stat(&raw);
+                acc.saw_cgroup_cpu = true;
                 if parsed.usage_usec >= acc.cpu_stat.usage_usec {
                     acc.cpu_stat = parsed;
                 }
@@ -465,18 +1020,25 @@ mod native {
             if let Ok(raw) = std::fs::read_to_string(cg.join("memory.peak"))
                 && let Ok(peak) = raw.trim().parse::<u64>()
             {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(peak);
+                acc.cgroup_peak_bytes = Some(acc.cgroup_peak_bytes.map_or(peak, |p| p.max(peak)));
+                acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(peak, |p| p.max(peak)));
             }
         }
     }
 
     fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulator) {
         let pids: Vec<u32> = if let Some(cg) = &guard.cgroup_dir {
+            acc.has_cgroup = true;
             read_final_cgroup_counters(guard, acc);
             if let Ok(raw) = std::fs::read_to_string(cg.join("memory.current"))
                 && let Ok(current) = raw.trim().parse::<u64>()
             {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(current);
+                acc.cgroup_working_set_bytes = Some(
+                    acc.cgroup_working_set_bytes
+                        .map_or(current, |prev| prev.max(current)),
+                );
+                acc.peak_memory_bytes =
+                    Some(acc.peak_memory_bytes.map_or(current, |p| p.max(current)));
                 acc.ram_gb_seconds += accumulate_ram_gb_seconds(current, dt);
                 acc.memory_samples = acc.memory_samples.saturating_add(1);
             }
@@ -516,37 +1078,137 @@ mod native {
         let mut unique_set_total = 0u64;
         let mut total_anon = 0u64;
         let mut saw_any = false;
+        let mut denied_in_sample = 0usize;
         for pid in &pids {
-            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-                let breakdown = parse_smaps_rollup(&raw);
-                if let Some(pss) = breakdown.pss_bytes {
-                    total_pss = total_pss.saturating_add(pss);
-                    saw_any = true;
+            match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+                Ok(raw) => {
+                    let sample = parse_smaps_rollup(&raw);
+                    if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                        total_pss = total_pss.saturating_add(pss);
+                        saw_any = true;
+                    }
+                    if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                        unique_set_total = unique_set_total.saturating_add(uss);
+                    }
+                    if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                        total_anon = total_anon.saturating_add(anon);
+                    }
                 }
-                if let Some(uss) = breakdown.uss_bytes {
-                    unique_set_total = unique_set_total.saturating_add(uss);
-                }
-                if let Some(anon) = breakdown.rss_anon_bytes {
-                    total_anon = total_anon.saturating_add(anon);
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        acc.smaps_denied = true;
+                        denied_in_sample += 1;
+                    }
                 }
             }
         }
         if saw_any {
             if guard.cgroup_dir.is_none() {
-                acc.peak_memory_bytes = acc.peak_memory_bytes.max(total_pss);
+                acc.peak_memory_bytes = Some(
+                    acc.peak_memory_bytes
+                        .map_or(total_pss, |p| p.max(total_pss)),
+                );
                 acc.ram_gb_seconds += accumulate_ram_gb_seconds(total_pss, dt);
                 acc.memory_samples = acc.memory_samples.saturating_add(1);
             }
-            if total_pss >= acc.peak_breakdown.pss_bytes.unwrap_or(0) {
-                acc.peak_breakdown = MemoryBreakdown {
-                    pss_bytes: Some(total_pss),
-                    uss_bytes: Some(unique_set_total),
-                    rss_anon_bytes: Some(total_anon),
-                    phys_footprint_bytes: None,
-                    private_working_set_bytes: None,
-                };
+            if total_pss >= acc.peak_pss_bytes.unwrap_or(0) {
+                acc.peak_pss_bytes = Some(total_pss);
+                acc.peak_uss_bytes = Some(unique_set_total);
+                acc.peak_anon_bytes = Some(total_anon);
+                acc.smaps_partial_reason = (denied_in_sample > 0).then(|| {
+                    format!("{denied_in_sample} child process(es) denied smaps_rollup read")
+                });
             }
         }
+    }
+
+    /// Attempts to create a persistent rootless leaf cgroup v2 directory under
+    /// the current process's delegated cgroup so cold trials run without
+    /// `systemd-run` wrapper startup latency and counters remain readable after
+    /// child exit until `ScopeGuard` drops.
+    fn try_create_persistent_cgroup(
+        spec: &CommandSpec,
+        leaf_name: &str,
+    ) -> Option<(PathBuf, File)> {
+        let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = parse_cgroup_v2_path(&raw)?;
+        let parent = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+        let subtree = std::fs::read_to_string(parent.join("cgroup.subtree_control")).ok()?;
+        let has_cpu = subtree.split_whitespace().any(|c| c == "cpu");
+        let has_memory = subtree.split_whitespace().any(|c| c == "memory");
+        let has_cpuset = subtree.split_whitespace().any(|c| c == "cpuset");
+        if !has_cpu || !has_memory {
+            return None;
+        }
+        if !spec.pinned_cores.is_empty() && !has_cpuset {
+            return None;
+        }
+        let leaf = parent.join(leaf_name);
+        std::fs::create_dir(&leaf).ok()?;
+        if !spec.pinned_cores.is_empty() {
+            let cpus = format_allowed_cpus(&spec.pinned_cores);
+            if std::fs::write(leaf.join("cpuset.cpus"), cpus.as_bytes()).is_err() {
+                let _ = std::fs::remove_dir(&leaf);
+                return None;
+            }
+        }
+        if let Ok(procs_file) = OpenOptions::new()
+            .write(true)
+            .open(leaf.join("cgroup.procs"))
+        {
+            Some((leaf, procs_file))
+        } else {
+            let _ = std::fs::remove_dir(&leaf);
+            None
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "placing a child directly into a persistent leaf cgroup v2 and dedicated process group requires setpgid and write(cgroup.procs) in pre_exec (STYLE.md)"
+    )]
+    fn spawn_in_persistent_cgroup(
+        spec: &CommandSpec,
+        procs_file: File,
+    ) -> Result<Child, HostError> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let procs_fd = procs_file.as_raw_fd();
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.envs(&spec.env);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` and `write(procs_fd, "0\n", 2)` are both
+        // async-signal-safe POSIX syscalls; `procs_file` stays open across `spawn`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let self_pid = b"0\n";
+                let written = libc::write(
+                    procs_fd,
+                    self_pid.as_ptr().cast::<libc::c_void>(),
+                    self_pid.len(),
+                );
+                if written < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|source| HostError::Io {
+            context: format!("spawning `{}` in persistent cgroup", spec.program.display()),
+            source,
+        })?;
+        drop(procs_file);
+        Ok(child)
     }
 
     fn spawn_in_systemd_scope(spec: &CommandSpec, unit_name: &str) -> Result<Child, HostError> {
@@ -614,7 +1276,118 @@ mod native {
         })
     }
 
-    fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
+    pub(crate) fn read_cgroup_cpu_stat(cg: &Path) -> Option<CgroupCpuStat> {
+        std::fs::read_to_string(cg.join("cpu.stat"))
+            .ok()
+            .map(|raw| parse_cpu_stat(&raw))
+    }
+
+    pub(crate) fn read_cgroup_working_set_bytes(cg: &Path) -> Option<u64> {
+        let current = std::fs::read_to_string(cg.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let inactive_file = std::fs::read_to_string(cg.join("memory.stat"))
+            .ok()
+            .and_then(|raw| parse_cgroup_memory_stat_inactive_file(&raw));
+        Some(compute_cgroup_working_set_bytes(current, inactive_file))
+    }
+
+    pub(crate) fn read_cgroup_memory_peak_bytes(cg: &Path) -> Option<u64> {
+        std::fs::read_to_string(cg.join("memory.peak"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    pub(crate) fn kill_cgroup_unit(cg: &Path) {
+        let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+        for pid in read_cgroup_pids(cg) {
+            send_sigkill(pid);
+        }
+    }
+
+    pub(crate) fn sample_pids_smaps(pids: &[u32]) -> LinuxSmapsAggregate {
+        let mut agg = LinuxSmapsAggregate::default();
+        for &pid in pids {
+            match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+                Ok(raw) => {
+                    let sample = parse_smaps_rollup(&raw);
+                    if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                        agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
+                        agg.saw_any = true;
+                    }
+                    if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                        agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
+                    }
+                    if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                        agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
+                    }
+                }
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        agg.denied_count += 1;
+                    }
+                }
+            }
+        }
+        agg
+    }
+
+    pub(crate) fn sample_pids_cpu_ticks(pids: &[u32]) -> BTreeMap<u32, ProcPidCpuTicks> {
+        let mut out = BTreeMap::new();
+        for &pid in pids {
+            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+            {
+                out.insert(pid, ticks);
+            }
+        }
+        out
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "converting /proc/<pid>/stat tick deltas to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "clock tick deltas convert cleanly to CPU seconds as f64"
+    )]
+    pub(crate) fn proc_ticks_delta_to_cpu_usage(
+        before: &BTreeMap<u32, ProcPidCpuTicks>,
+        after: &BTreeMap<u32, ProcPidCpuTicks>,
+        root_pid: u32,
+    ) -> CpuUsage {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks_per_sec = if hz > 0 { hz as f64 } else { 100.0 };
+        let mut sum_user = 0u64;
+        let mut sum_sys = 0u64;
+        for (&pid, &aft) in after {
+            let bef = before.get(&pid).copied().unwrap_or_default();
+            sum_user = sum_user.saturating_add(aft.utime.saturating_sub(bef.utime));
+            sum_sys = sum_sys.saturating_add(aft.stime.saturating_sub(bef.stime));
+        }
+        let bef_root = before.get(&root_pid).copied().unwrap_or_default();
+        let aft_root = after.get(&root_pid).copied().unwrap_or_default();
+        let root_user = aft_root
+            .utime
+            .saturating_add(aft_root.cutime)
+            .saturating_sub(bef_root.utime.saturating_add(bef_root.cutime));
+        let root_sys = aft_root
+            .stime
+            .saturating_add(aft_root.cstime)
+            .saturating_sub(bef_root.stime.saturating_add(bef_root.cstime));
+        CpuUsage {
+            user_seconds: sum_user.max(root_user) as f64 / ticks_per_sec,
+            system_seconds: sum_sys.max(root_sys) as f64 / ticks_per_sec,
+        }
+    }
+
+    pub(crate) fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
         if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
             && let Some(rel) = parse_cgroup_v2_path(&raw)
             && rel.ends_with(unit_name)
@@ -627,7 +1400,7 @@ mod native {
         None
     }
 
-    fn read_cgroup_pids(cg: &Path) -> Vec<u32> {
+    pub(crate) fn read_cgroup_pids(cg: &Path) -> Vec<u32> {
         std::fs::read_to_string(cg.join("cgroup.procs"))
             .ok()
             .map(|raw| {
@@ -638,48 +1411,18 @@ mod native {
             .unwrap_or_default()
     }
 
-    fn collect_proc_descendants(root: u32) -> Vec<u32> {
-        let mut children_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    && let Some(ppid) = parse_ppid_from_stat(&stat)
-                {
-                    children_map.entry(ppid).or_default().push(pid);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![root];
-        let mut visited = BTreeSet::new();
-        while let Some(pid) = stack.pop() {
-            if visited.insert(pid) {
-                out.push(pid);
-                if let Some(kids) = children_map.get(&pid) {
-                    stack.extend(kids.iter().copied());
-                }
-            }
-        }
-        out
-    }
-
-    fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
-        let after_comm = stat.rsplit_once(')')?.1;
-        after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+    pub(crate) fn collect_proc_descendants(root: u32) -> Vec<u32> {
+        collect_proc_children_in_root(Path::new("/proc"), root)
+            .into_iter()
+            .filter(|&pid| is_pid_alive_not_zombie(pid))
+            .collect()
     }
 
     #[expect(
         unsafe_code,
         reason = "sending SIGKILL to isolated workload PIDs requires libc::kill (STYLE.md)"
     )]
-    fn send_sigkill(pid: u32) {
+    pub(crate) fn send_sigkill(pid: u32) {
         if let Ok(raw_pid) = libc::pid_t::try_from(pid)
             && raw_pid > 1
         {
@@ -692,7 +1435,7 @@ mod native {
         unsafe_code,
         reason = "killing a dedicated process group requires libc::killpg (STYLE.md)"
     )]
-    fn send_sigkill_pgroup(pgid: u32) {
+    pub(crate) fn send_sigkill_pgroup(pgid: u32) {
         if let Ok(raw_pgid) = libc::pid_t::try_from(pgid)
             && raw_pgid > 1
         {
@@ -705,7 +1448,7 @@ mod native {
         unsafe_code,
         reason = "liveness probe for zero-orphan verification uses libc::kill(pid, 0) (STYLE.md)"
     )]
-    fn is_pid_alive_not_zombie(pid: u32) -> bool {
+    pub(crate) fn is_pid_alive_not_zombie(pid: u32) -> bool {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
@@ -780,36 +1523,7 @@ mod native {
     }
 
     fn probe_tc_netem() -> OptionalCapabilityState {
-        let tc_ok = Command::new("tc")
-            .arg("-V")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !tc_ok {
-            return OptionalCapabilityState::Unavailable {
-                reason: "`tc` command not found".to_owned(),
-            };
-        }
-        let has_cap_net_admin = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("CapEff:"))
-                    .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-            })
-            .is_some_and(|mask| (mask & (1u64 << 12)) != 0);
-        if has_cap_net_admin {
-            OptionalCapabilityState::Available {
-                detail: "tc present with CAP_NET_ADMIN".to_owned(),
-            }
-        } else {
-            OptionalCapabilityState::Unavailable {
-                reason: "tc present without CAP_NET_ADMIN".to_owned(),
-            }
-        }
+        crate::network::NetworkShapingCapabilities::probe().to_optional_state()
     }
 
     fn probe_cli_tool(program: &str, args: &[&str]) -> OptionalCapabilityState {
@@ -858,15 +1572,34 @@ mod native {
     }
 
     fn read_cpu_model() -> String {
+        read_cpuinfo_field("model name").unwrap_or_else(|| "unknown CPU".to_owned())
+    }
+
+    fn read_cpuinfo_field(prefix: &str) -> Option<String> {
         std::fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|text| {
                 text.lines()
-                    .find_map(|line| line.strip_prefix("model name"))
-                    .map(|rest| rest.trim_start_matches([' ', '\t', ':']).to_owned())
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .map(|rest| rest.trim_start_matches([' ', '\t', ':']).trim().to_owned())
             })
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown CPU".to_owned())
+    }
+
+    fn read_numa_node_count() -> Option<u32> {
+        let entries = std::fs::read_dir("/sys/devices/system/node").ok()?;
+        let mut count = 0u32;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if let Some(rest) = text.strip_prefix("node")
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        (count > 0).then_some(count)
     }
 
     fn read_os_pretty_name() -> Option<String> {
@@ -895,6 +1628,91 @@ mod native {
         None
     }
 
+    /// Discovers the live Linux host's SMT/NUMA [`CpuTopology`] from `/sys`.
+    #[must_use]
+    pub fn discover_native_cpu_topology() -> Option<CpuTopology> {
+        discover_cpu_topology_in_root(Path::new("/sys"))
+    }
+
+    /// Reads cumulative Linux `TcpExt` `ListenOverflows` and `ListenDrops`
+    /// counters from `/proc/net/netstat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Io`] or [`HostError::ExecutionFailed`] if
+    /// `/proc/net/netstat` is unreadable or omits `TcpExt.ListenOverflows`.
+    pub fn read_linux_listen_overflows() -> Result<ListenOverflowCounters, HostError> {
+        let raw = std::fs::read_to_string("/proc/net/netstat").map_err(|source| HostError::Io {
+            context: "reading /proc/net/netstat for ListenOverflows".to_owned(),
+            source,
+        })?;
+        parse_netstat_listen_overflows(&raw).ok_or_else(|| HostError::ExecutionFailed {
+            detail: "failed to parse `TcpExt.ListenOverflows` from `/proc/net/netstat`".to_owned(),
+        })
+    }
+
+    /// Applies hard Linux CPU affinity (`sched_setaffinity`) to `cmd` via
+    /// `CommandExt::pre_exec` so the spawned child and all of its worker
+    /// threads execute strictly on `pinned_cores`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` I/O error if any core index exceeds `CPU_SETSIZE`.
+    #[expect(
+        unsafe_code,
+        reason = "hard Linux CPU affinity for spawned benchmark processes requires libc::sched_setaffinity in pre_exec (STYLE.md)"
+    )]
+    pub fn apply_linux_core_affinity_pre_exec(
+        cmd: &mut Command,
+        pinned_cores: &[u32],
+    ) -> Result<(), std::io::Error> {
+        use std::os::unix::process::CommandExt as _;
+
+        if pinned_cores.is_empty() {
+            return Ok(());
+        }
+
+        // SAFETY: `cpu_set_t` is a POD bitset initialized via `CPU_ZERO`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a valid stack `cpu_set_t`.
+        unsafe { libc::CPU_ZERO(&mut set) };
+
+        let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(1024);
+        for &core in pinned_cores {
+            let Ok(idx) = usize::try_from(core) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("core index {core} cannot be represented as usize"),
+                ));
+            };
+            if idx >= max_cpus {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("core index {core} exceeds Linux CPU_SETSIZE ({max_cpus})"),
+                ));
+            }
+            // SAFETY: `idx < max_cpus <= CPU_SETSIZE` was verified above.
+            unsafe { libc::CPU_SET(idx, &mut set) };
+        }
+
+        // SAFETY: `sched_setaffinity(0, size_of::<cpu_set_t>(), &set)` is an
+        // async-signal-safe Linux syscall operating on a copied POD `cpu_set_t`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let rc = libc::sched_setaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    &raw const set,
+                );
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
     fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()
@@ -903,4 +1721,177 @@ mod native {
 }
 
 #[cfg(target_os = "linux")]
-pub use native::LinuxHostBackend;
+pub use native::{
+    LinuxHostBackend, apply_linux_core_affinity_pre_exec, discover_native_cpu_topology,
+    read_linux_listen_overflows,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use native::{
+    collect_proc_descendants, discover_scope_cgroup, is_pid_alive_not_zombie, kill_cgroup_unit,
+    proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
+    read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
+    send_sigkill, send_sigkill_pgroup,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inactive_file_and_computes_cgroup_working_set() {
+        let stat = "anon 12582912\nfile 8388608\ninactive_file 4194304\nactive_file 4194304\n";
+        assert_eq!(
+            parse_cgroup_memory_stat_inactive_file(stat),
+            Some(4_194_304)
+        );
+        assert_eq!(
+            compute_cgroup_working_set_bytes(20_971_520, Some(4_194_304)),
+            16_777_216
+        );
+        assert_eq!(compute_cgroup_working_set_bytes(1_000, Some(5_000)), 0);
+        assert_eq!(compute_cgroup_working_set_bytes(10_000, None), 10_000);
+    }
+
+    #[test]
+    fn collects_recursive_proc_task_children_without_pgid_filtering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Root 100 -> child 200 (in its own pgrp 200) -> grandchild 300 (in pgrp 300)
+        std::fs::create_dir_all(dir.path().join("100/task/100")).expect("mkdir 100");
+        std::fs::write(dir.path().join("100/task/100/children"), "200 201\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("200/task/200")).expect("mkdir 200");
+        std::fs::write(dir.path().join("200/task/200/children"), "300\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("201/task/201")).expect("mkdir 201");
+        std::fs::write(dir.path().join("201/task/201/children"), "").expect("write");
+        std::fs::create_dir_all(dir.path().join("300/task/300")).expect("mkdir 300");
+        std::fs::write(dir.path().join("300/task/300/children"), "").expect("write");
+
+        let mut pids = collect_proc_children_in_root(dir.path(), 100);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![100, 200, 201, 300]);
+    }
+
+    #[test]
+    fn collects_recursive_ppid_tree_when_task_children_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Kernel without CONFIG_CHECKPOINT_RESTORE: no task/*/children files;
+        // child 200 has pgid 200 != 100, grandchild 300 has pgid 300 != 100.
+        for (pid, ppid, pgid) in [
+            (100, 1, 100),
+            (200, 100, 200),
+            (300, 200, 300),
+            (999, 1, 999),
+        ] {
+            std::fs::create_dir_all(dir.path().join(pid.to_string())).expect("mkdir");
+            std::fs::write(
+                dir.path().join(format!("{pid}/stat")),
+                format!("{pid} (proc) S {ppid} {pgid} 100 0 -1 0\n"),
+            )
+            .expect("write stat");
+        }
+        let mut pids = collect_proc_children_in_root(dir.path(), 100);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![100, 200, 300]);
+    }
+
+    #[test]
+    fn parses_linux_cpu_lists_ranges_and_singles() {
+        assert_eq!(parse_cpu_list("0-3,8,10-11\n"), vec![0, 1, 2, 3, 8, 10, 11]);
+        assert_eq!(parse_cpu_list("0,16"), vec![0, 16]);
+        assert_eq!(parse_cpu_list("7"), vec![7]);
+        assert_eq!(parse_cpu_list(""), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn discovers_smt_and_numa_topology_from_sysfs_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 2 NUMA nodes, 4 physical cores total, 2-way strided SMT:
+        // Node 0: core 0 -> (0, 4), core 1 -> (1, 5)
+        // Node 1: core 2 -> (2, 6), core 3 -> (3, 7)
+        let node0 = dir.path().join("devices/system/node/node0");
+        let node1 = dir.path().join("devices/system/node/node1");
+        std::fs::create_dir_all(&node0).expect("mkdir node0");
+        std::fs::create_dir_all(&node1).expect("mkdir node1");
+        std::fs::write(node0.join("cpulist"), "0-1,4-5\n").expect("write node0");
+        std::fs::write(node1.join("cpulist"), "2-3,6-7\n").expect("write node1");
+
+        for (cpu, pkg, core, siblings) in [
+            (0u32, 0u32, 0u32, "0,4"),
+            (4, 0, 0, "0,4"),
+            (1, 0, 1, "1,5"),
+            (5, 0, 1, "1,5"),
+            (2, 1, 0, "2,6"),
+            (6, 1, 0, "2,6"),
+            (3, 1, 1, "3,7"),
+            (7, 1, 1, "3,7"),
+        ] {
+            let topo = dir
+                .path()
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).expect("mkdir cpu topo");
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).expect("pkg");
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).expect("core");
+            std::fs::write(topo.join("thread_siblings_list"), format!("{siblings}\n"))
+                .expect("siblings");
+        }
+
+        let topo = discover_cpu_topology_in_root(dir.path()).expect("discover topology");
+        assert!(topo.has_smt());
+        assert_eq!(topo.numa_node_count(), 2);
+        assert_eq!(topo.logical_cpu_count(), 8);
+        assert_eq!(topo.physical_cores.len(), 4);
+        assert_eq!(topo.physical_cores[0].numa_node, 0);
+        assert_eq!(topo.physical_cores[0].primary_cpu, 0);
+        assert_eq!(topo.physical_cores[0].thread_siblings, vec![0, 4]);
+        assert_eq!(topo.physical_cores[2].numa_node, 1);
+        assert_eq!(topo.physical_cores[2].primary_cpu, 2);
+        assert_eq!(topo.physical_cores[2].thread_siblings, vec![2, 6]);
+    }
+
+    #[test]
+    fn discovers_smt_topology_fallback_by_package_and_core_id_without_siblings_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node0 = dir.path().join("devices/system/node/node0");
+        std::fs::create_dir_all(&node0).expect("mkdir node0");
+        std::fs::write(node0.join("cpulist"), "0-1,4-5\n").expect("write node0");
+
+        for (cpu, pkg, core) in [(0u32, 0u32, 0u32), (4, 0, 0), (1, 0, 1), (5, 0, 1)] {
+            let topo = dir
+                .path()
+                .join(format!("devices/system/cpu/cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).expect("mkdir cpu topo");
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).expect("pkg");
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).expect("core");
+        }
+
+        let topo = discover_cpu_topology_in_root(dir.path()).expect("discover fallback topology");
+        assert!(topo.has_smt());
+        assert_eq!(topo.logical_cpu_count(), 4);
+        assert_eq!(topo.physical_cores.len(), 2);
+        assert_eq!(topo.physical_cores[0].primary_cpu, 0);
+        assert_eq!(topo.physical_cores[0].thread_siblings, vec![0, 4]);
+        assert_eq!(topo.physical_cores[1].primary_cpu, 1);
+        assert_eq!(topo.physical_cores[1].thread_siblings, vec![1, 5]);
+    }
+
+    #[test]
+    fn parses_proc_net_netstat_listen_overflows_and_drops() {
+        let raw = "\
+TcpExt: SyncookiesSent DelayedACKs ListenOverflows ListenDrops TCPHPHits
+TcpExt: 0 42 7 9 12345
+IpExt: InNoRoutes OutOctets
+IpExt: 0 99999
+";
+        let counters = parse_netstat_listen_overflows(raw).expect("parse netstat");
+        assert_eq!(
+            counters,
+            ListenOverflowCounters {
+                listen_overflows: 7,
+                listen_drops: 9,
+            }
+        );
+        assert_eq!(
+            parse_netstat_listen_overflows("IpExt: Foo\nIpExt: 1\n"),
+            None
+        );
+    }
+}

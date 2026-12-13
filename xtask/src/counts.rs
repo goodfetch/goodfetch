@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 178] = [
+static ROWS: [Row; 179] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1327,6 +1327,13 @@ static ROWS: [Row; 178] = [
         happens: false,
         valgrind: None,
     },
+    Row {
+        name: "C3.commands.scroll_collect",
+        family: "B2",
+        unit: "scroll_collect_attempts",
+        happens: true,
+        valgrind: None,
+    },
     // An action attempt's ask to its Page's owner (ADR 0146), over every
     // kind's attempts.
     Row {
@@ -1384,7 +1391,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 13] = [
+const NOT_RUN_YET: [NotRunYet; 12] = [
     NotRunYet {
         name: "F6.opens",
         family: "B1",
@@ -1413,14 +1420,6 @@ const NOT_RUN_YET: [NotRunYet; 13] = [
         name: "C2.live_view_commands",
         family: "B2",
         builder: "#1683",
-        capped: false,
-    },
-    // A scroll collection's scroll is counted as its own action kind, but
-    // B2's program runs none until #807 extends it with one.
-    NotRunYet {
-        name: "C3.commands.scroll_collect",
-        family: "B2",
-        builder: "#807",
         capped: false,
     },
     // A relayed viewer's frame is sealed per fragment once the relay

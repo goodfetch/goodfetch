@@ -701,6 +701,10 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
         super::terminate_tests::Made::Valid,
         &authority,
     );
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
     let server = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),

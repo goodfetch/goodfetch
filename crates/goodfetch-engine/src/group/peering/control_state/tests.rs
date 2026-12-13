@@ -235,6 +235,7 @@ async fn push_stale_and_verify(
         &worker.kept.name,
         &worker.kept.peer_address,
         clock,
+        crate::waits::Waits::catalog_defaults().peer_opening_timeout,
         CONTROL_STATE_PUSH,
         &stale_push,
     )

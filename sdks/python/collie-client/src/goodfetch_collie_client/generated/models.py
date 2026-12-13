@@ -15,6 +15,7 @@ from goodfetch_collie_client.generated.open_values import (
     CancelledBy,
     Claim,
     ClosedValue,
+    EdgeHandlerKind,
     FetchTier,
     ListEnded,
     ModelUnavailableReason,
@@ -163,6 +164,8 @@ class Approvals(BaseModel):
     """The domains it may cause Effects on."""
     page_script: list[str] | None = None
     """The domains whose pages it may run script in."""
+    remote_fetch_vendor: bool | None = None
+    """Whether a Fetch backend may delegate fetch calls to a remote fetch vendor."""
     secret_values: list[str] | None = None
     """The Secret references whose value it may receive."""
     secrets: list[str] | None = None
@@ -171,8 +174,6 @@ class Approvals(BaseModel):
     """The domains whose logged-in Session's credentials it may use."""
     target_connections: bool | None = None
     """Whether a third-party Fetch backend may connect to its call's target itself."""
-    unblocker: bool | None = None
-    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class AriaRole(StrEnum):
@@ -342,6 +343,29 @@ class AriaRole(StrEnum):
     """ARIA `treegrid` role."""
     treeitem = "treeitem"
     """ARIA `treeitem` role."""
+
+
+class AriaSnapshot(BaseModel):
+    """
+    What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
+    accessibility tree text (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    snapshot: str
+    """The rendered accessibility snapshot text."""
+
+
+class AriaSnapshotMode(StrEnum):
+    """The mode of an accessibility snapshot (ADR 0091)."""
+
+    default = "default"
+    """
+    Playwright's plain accessibility tree text with no Element references,
+    for a program's own use and `toMatchAriaSnapshot`.
+    """
 
 
 class ArtifactKind(StrEnum):
@@ -1682,7 +1706,7 @@ class DownloadSaved(BaseModel):
 
 
 class EdgeRuntime(StrEnum):
-    """The edge runtime a program runs on (ADR 0049), told by its marker."""
+    """The edge or serverless runtime a program runs on (ADR 0049), told by its marker."""
 
     cloudflare_workers = "cloudflare_workers"
     """
@@ -1691,6 +1715,11 @@ class EdgeRuntime(StrEnum):
     """
     vercel_edge = "vercel_edge"
     """Vercel's edge runtime, which sets the `EdgeRuntime` global."""
+    vercel_functions = "vercel_functions"
+    """
+    Vercel Functions on the Node.js runtime, whose environment holds
+    `VERCEL`.
+    """
     deno_deploy = "deno_deploy"
     """Deno Deploy, whose environment holds `DENO_DEPLOYMENT_ID`."""
 
@@ -2062,6 +2091,23 @@ class ExecutableBlockedBySmartAppControlDetails(BaseModel):
     )
     file: str
     """The path of the file Windows refused to start."""
+
+
+class Exposure(BaseModel):
+    """
+    A Recipe's exposed setting (ADR 0028): its users may set it, within its
+    bounds.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    maximum: Annotated[int | None, Field(ge=0)] = None
+    """The largest value its users may give, for a count or a duration."""
+    minimum: Annotated[int | None, Field(ge=0)] = None
+    """The smallest value its users may give, for a count or a duration."""
+    one_of: list[Any] | None = None
+    """The values its users may give, when only these."""
 
 
 class ExtractContentParams(BaseModel):
@@ -4590,14 +4636,14 @@ class Permission8(BaseModel):
 
 class Permission9(BaseModel):
     """
-    Delegating fetch calls to a remote unblocker vendor under the
+    Delegating fetch calls to a remote fetch vendor under the
     operator's vendor account and key (ADR 0033).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    permission: Literal["unblocker"]
+    permission: Literal["remote_fetch_vendor"]
 
 
 class Permission10(BaseModel):
@@ -5498,6 +5544,45 @@ class Reached(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class RecipeEntry1(BaseModel):
+    """A program: its main source file, run on the manifest's runtime."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    program: str
+
+
+class RecipeEntry2(BaseModel):
+    """A step list (issue 1685), replayed with no program."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    steps: str
+
+
+class RecipeEntry3(BaseModel):
+    """
+    A `CrawlDeclaration` (issue 1514), a crawl as data, which only
+    Foxhound runs.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    crawl: str
+
+
+class RecipeEntry(RootModel[RecipeEntry1 | RecipeEntry2 | RecipeEntry3]):
+    root: RecipeEntry1 | RecipeEntry2 | RecipeEntry3
+    """
+    What a Recipe runs: exactly one of a program, a step list or a
+    `CrawlDeclaration`, each a file of the package named by its path from
+    the package's root, with `/` between its parts.
+    """
 
 
 class RecipeInvalidDetails(BaseModel):
@@ -6466,6 +6551,17 @@ class RunWriter(StrEnum):
     Nothing works it, as after a crash, until a start with its Run ID
     resumes it.
     """
+
+
+class RuntimeLanguage(StrEnum):
+    """A language a Recipe's program may be written in."""
+
+    node = "node"
+    """Node.js, for a TypeScript or JavaScript program."""
+    python = "python"
+    """CPython."""
+    rust = "rust"
+    """Rust's toolchain."""
 
 
 class SampleEchoParams(BaseModel):
@@ -7644,6 +7740,11 @@ class SigningKeyDirectory(BaseModel):
     )
     body: str
     """The response's body, the JSON key set, byte for byte."""
+    content_digest: str
+    """
+    The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)
+    over `body`.
+    """
     content_type: str
     """The response's `Content-Type`."""
     expires: PointInTime
@@ -7803,6 +7904,8 @@ class StartInput(StrEnum):
     """The Plan file's path (ADR 0091)."""
     recording = "recording"
     """The Response recording (ADR 0105)."""
+    recipe = "recipe"
+    """The Recipe whose manifest opened the Run (ADR 0096)."""
 
 
 class StartedAs(StrEnum):
@@ -9918,7 +10021,13 @@ class EdgeHandlersUnsupportedDetails(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
+    handler_kind: EdgeHandlerKind
+    """
+    What kind of handler was refused (an open value type; Collie's values
+    are `plugin`, `model_provider` and `resolve_secret`).
+    """
     runtime: EdgeRuntime
     """The edge runtime the program runs on."""
 
@@ -11411,6 +11520,11 @@ class NotInProductDetails(BaseModel):
     """The running engine's Product."""
     product_version: ProductVersion
     """The running engine's Product version."""
+    recipe: str | None = None
+    """
+    The Recipe whose manifest names the Product this refusal holds its run
+    to; absent outside a Recipe's run (ADRs 0087 and 0096).
+    """
     requested: str | None = None
     """What was asked, such as an operation's name; `None` for a `hello`."""
 
@@ -11491,6 +11605,28 @@ class NotificationPayload(BaseModel):
     `notification.` and the Notification's event, such as
     `notification.run_failed`.
     """
+
+
+class PageAriaSnapshotParams(BaseModel):
+    """
+    What `page.aria_snapshot` takes: the page and optional snapshot options
+    (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    boxes: bool | None = None
+    """
+    When `true`, appends each element's viewport bounding box as
+    `[box=x,y,width,height]`; `false` when absent.
+    """
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Maximum depth of the snapshot tree; unlimited when absent."""
+    mode: AriaSnapshotMode | None = None
+    """The snapshot mode; `default` when absent."""
+    page_id: PageId
+    """The page."""
 
 
 class PageBodyParams(BaseModel):
@@ -12755,72 +12891,6 @@ class RunListParams(BaseModel):
     """
 
 
-class RunStartParams(BaseModel):
-    """What `run.start` takes."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    accept_plugin_change: list[str] | None = None
-    """
-    The third-party Plugins, by name, whose changed digest a start that
-    resumes the Run accepts (ADR 0033), where it would otherwise refuse
-    the resume.
-    """
-    group_member: str | None = None
-    """
-    Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
-    places the Run on this named Group member when eligible.
-    """
-    limits: list[RunLimit] | None = None
-    """
-    The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
-    kind and currency. A start that names the Run again lowers them and
-    never raises them (ADR 0102).
-    """
-    plan: str | None = None
-    """
-    The Run's Plan file (ADR 0091), on the program's machine, relative
-    to its working directory: an input of the Run, which a start that
-    names the Run again gives unchanged, else it fails with
-    `run_conflict`.
-    """
-    project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
-    recording: Recording | None = None
-    """
-    The Response recording the Run replays or records (ADR 0105): an
-    input of the Run, as `plan` is.
-    """
-    recording_bytes: str | None = None
-    """
-    The Response recording's bytes in Base64, when the SDK read the file on
-    the program's machine for `mode: "replay"` (ADR 0105); empty string for
-    a test engine's empty replay recording.
-    """
-    run_id: Annotated[
-        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
-    ] = None
-    """
-    The Run's ID; the engine generates a lowercase ULID when it is
-    absent. An existing ID reaches that Run when the caller and the
-    inputs match, as `run.start` says, and fails with `run_conflict`
-    otherwise.
-    """
-    settings: dict[str, Any] | None = None
-    """The Run's settings, nested by key: the run layer (ADR 0083)."""
-    tags: Tags | None = None
-    """The Run's opaque tags."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the Run may last, in milliseconds, at least 1, as
-    `timeout.run` for this Run (ADR 0080): absent for the setting's
-    value, `null` for none. Past it, the Run checkpoints and stops at
-    its next safe point, resumable; a start that resumes it counts its
-    own on a fresh clock (ADR 0102).
-    """
-
-
 class RunStarted(BaseModel):
     """What a start answers once its Run is started, never at its end."""
 
@@ -12868,6 +12938,21 @@ class RunStorage(BaseModel):
     """The space left on it to the engine's user, in bytes."""
     level: StorageLevel
     """The level."""
+
+
+class Runtime(BaseModel):
+    """The runtime a program entry runs on."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    language: RuntimeLanguage
+    """Its language."""
+    version: str
+    """
+    Its version, one of those this Product version lists for the
+    language ([`RuntimeLanguage::versions`]).
+    """
 
 
 class SaveIdentityParams(BaseModel):
@@ -14409,6 +14494,31 @@ class PluginIndex(BaseModel):
     """
 
 
+class RecipeManifest(BaseModel):
+    """A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    entry: RecipeEntry
+    """What the Recipe runs."""
+    expose: dict[str, Exposure] | None = None
+    """The settings its users may set, by key, each with its bounds."""
+    name: Annotated[str, Field(pattern="^[a-z][a-z0-9_-]{0,63}$")]
+    """The Recipe's name."""
+    product: Product
+    """The Product the Recipe needs, which `init` writes (ADR 0096)."""
+    runtime: Runtime | None = None
+    """
+    The runtime a program entry runs on, which a step list or a
+    `CrawlDeclaration` names none of.
+    """
+    settings: dict[str, Any] | None = None
+    """The settings it declares, each locked for its users unless exposed."""
+    version: ProtocolVersion
+    """The version of this format the manifest was written in."""
+
+
 class RecipeStartParams(BaseModel):
     """What `recipe.start` takes."""
 
@@ -14654,6 +14764,74 @@ class RunProgress(BaseModel):
     """
     writer: RunWriter
     """Whether an engine works it."""
+
+
+class RunStartParams(BaseModel):
+    """What `run.start` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    accept_plugin_change: list[str] | None = None
+    """
+    The third-party Plugins, by name, whose changed digest a start that
+    resumes the Run accepts (ADR 0033), where it would otherwise refuse
+    the resume.
+    """
+    group_member: str | None = None
+    """
+    Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
+    places the Run on this named Group member when eligible.
+    """
+    limits: list[RunLimit] | None = None
+    """
+    The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
+    kind and currency. A start that names the Run again lowers them and
+    never raises them (ADR 0102).
+    """
+    plan: str | None = None
+    """
+    The Run's Plan file (ADR 0091), on the program's machine, relative
+    to its working directory: an input of the Run, which a start that
+    names the Run again gives unchanged, else it fails with
+    `run_conflict`.
+    """
+    project: ProjectSettings | None = None
+    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    recipe: RecipeManifest | None = None
+    """The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."""
+    recording: Recording | None = None
+    """
+    The Response recording the Run replays or records (ADR 0105): an
+    input of the Run, as `plan` is.
+    """
+    recording_bytes: str | None = None
+    """
+    The Response recording's bytes in Base64, when the SDK read the file on
+    the program's machine for `mode: "replay"` (ADR 0105); empty string for
+    a test engine's empty replay recording.
+    """
+    run_id: Annotated[
+        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
+    ] = None
+    """
+    The Run's ID; the engine generates a lowercase ULID when it is
+    absent. An existing ID reaches that Run when the caller and the
+    inputs match, as `run.start` says, and fails with `run_conflict`
+    otherwise.
+    """
+    settings: dict[str, Any] | None = None
+    """The Run's settings, nested by key: the run layer (ADR 0083)."""
+    tags: Tags | None = None
+    """The Run's opaque tags."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the Run may last, in milliseconds, at least 1, as
+    `timeout.run` for this Run (ADR 0080): absent for the setting's
+    value, `null` for none. Past it, the Run checkpoints and stops at
+    its next safe point, resumable; a start that resumes it counts its
+    own on a fresh clock (ADR 0102).
+    """
 
 
 class RunStopping(BaseModel):
@@ -15163,6 +15341,28 @@ class LocatorActionParams(BaseModel):
     )
     locator: Locator
     """The locator."""
+
+
+class LocatorAriaSnapshotParams(BaseModel):
+    """
+    What `locator.aria_snapshot` takes: the locator and optional snapshot
+    options (ADR 0091).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    boxes: bool | None = None
+    """
+    When `true`, appends each element's viewport bounding box as
+    `[box=x,y,width,height]`; `false` when absent.
+    """
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Maximum depth of the snapshot tree; unlimited when absent."""
+    locator: Locator
+    """The locator whose matched element roots the snapshot subtree."""
+    mode: AriaSnapshotMode | None = None
+    """The snapshot mode; `default` when absent."""
 
 
 class LocatorEvaluateAllParams(BaseModel):

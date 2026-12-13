@@ -899,6 +899,8 @@ pub enum SharedType {
     /// What a folder the Resource governor samples holds, the `holds` label of
     /// the storage metrics (ADR 0122).
     SampledFolder,
+    /// What kind of handler `edge_handlers_unsupported` refused (ADR 0049).
+    EdgeHandlerKind,
 }
 
 impl SharedType {
@@ -915,6 +917,7 @@ impl SharedType {
             Self::NeedsYouKind => "needs_you_kind",
             Self::McpProfile => "mcp_profile",
             Self::SampledFolder => "sampled_folder",
+            Self::EdgeHandlerKind => "edge_handler_kind",
         }
     }
 }

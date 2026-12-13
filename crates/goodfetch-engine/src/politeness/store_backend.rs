@@ -54,27 +54,6 @@ use crate::tasks::TaskOwner;
 /// How long shared key state (`:state` hash) lives without updates.
 const STATE_TTL: Duration = Duration::from_secs(3600);
 
-/// Default TTL of a Delegation in the store (renewed every TTL / 3).
-pub(super) const DEFAULT_DELEGATION_TTL: Duration = Duration::from_secs(15);
-
-/// Default lease duration of a shared Permit in the store (renewed every lease / 3).
-pub(super) const DEFAULT_PERMIT_LEASE: Duration = Duration::from_secs(30);
-
-/// Default heartbeat TTL (never longer than `DEFAULT_PERMIT_LEASE`, ADR 0053).
-pub(super) const DEFAULT_HEARTBEAT_TTL: Duration = Duration::from_secs(15);
-
-/// Default `politeness.degraded_max` (10 minutes, ADR 0053).
-pub(super) const DEFAULT_DEGRADED_MAX: Duration = Duration::from_secs(600);
-
-/// Default longest request timeout reported in heartbeats.
-pub(super) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Initial reconnection backoff when the Politeness store becomes unreachable.
-pub(super) const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_millis(100);
-
-/// Maximum reconnection backoff duration.
-const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
-
 /// Tracing target for TLA+ degraded-shares model transitions (ADR 0060).
 const TRACE_TARGET: &str = "goodfetch::politeness";
 
@@ -115,11 +94,14 @@ impl StoreBackend {
             degraded_max: options.store_degraded_max,
             request_timeout: options.store_request_timeout,
             reconnect_initial: options.store_reconnect_initial,
+            reconnect_max: options.store_reconnect_max,
+            tick_min: options.store_tick_min,
+            tick_max: options.store_tick_max,
             wakes,
             degraded,
             metrics: options.metrics.clone(),
             connection: ConnectionState::Connected,
-            memory: memory::Store::default(),
+            memory: memory::Store::with_wake_grace(options.wake_grace),
             tables: memory::MemoryTables::default(),
             delegations: BTreeMap::new(),
             recalled: HashMap::new(),
@@ -390,6 +372,9 @@ struct StoreActor {
     degraded_max: Duration,
     request_timeout: Duration,
     reconnect_initial: Duration,
+    reconnect_max: Duration,
+    tick_min: Duration,
+    tick_max: Duration,
     wakes: broadcast::Sender<Wake>,
     degraded: watch::Sender<StoreDegradedStatus>,
     metrics: Option<Metrics>,
@@ -438,8 +423,8 @@ impl StoreActor {
         let tick_period = (self.delegation_ttl / 3)
             .min(self.permit_lease / 3)
             .min(self.heartbeat_ttl / 3)
-            .min(Duration::from_millis(50))
-            .max(Duration::from_millis(15));
+            .min(self.tick_max)
+            .max(self.tick_min);
         let mut heartbeat = tokio::time::interval(tick_period);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume the immediate first tick so it fires after one interval.
@@ -1801,7 +1786,7 @@ impl StoreActor {
                     ..
                 } = &mut self.connection
                 {
-                    *backoff = (*backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                    *backoff = backoff.saturating_mul(2).min(self.reconnect_max);
                     *next_reconnect_at = next_now + *backoff;
                 }
                 tracing::debug!(%error, engine = %self.engine, "Politeness store reconnect attempt failed");

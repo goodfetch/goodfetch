@@ -220,13 +220,12 @@ impl ServingFiles {
             .and_then(|file| {
                 read_private_key(&file).map_err(|error| key_error(error.to_string()))
             })?;
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|error| certificate_error(error.to_string()))?
-                .with_no_client_auth()
-                .with_single_cert(chain, key)
-                .map_err(|_| key_error("it holds no key of the certificate".to_owned()))?;
+        let config = ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| certificate_error(error.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|_| key_error("it holds no key of the certificate".to_owned()))?;
         Ok(Current {
             stamp: stamp.map_err(|error| certificate_error(error.to_string()))?,
             acceptor: TlsAcceptor::from(Arc::new(config)),

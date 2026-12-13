@@ -225,7 +225,7 @@ impl RunsAt {
         match self {
             Self::CountsFast => "`just counts --fast`",
             Self::CountsDeep => "`just counts --deep`",
-            Self::Perf => "`xtask perf`",
+            Self::Perf => "`just perf`",
         }
     }
 }
@@ -618,10 +618,7 @@ impl Row {
         self.is_competitive_ratio().then_some(self.id.as_str())
     }
 
-    fn for_each_enforced_command(&self, f: &mut impl FnMut(&str, &str)) {
-        if self.tier != Tier::Enforced {
-            return;
-        }
+    fn for_each_checked_command(&self, f: &mut impl FnMut(&str, &str)) {
         for command in code_spans(self.checked_by_text()) {
             f(&self.id, command);
         }
@@ -869,15 +866,16 @@ impl QualityRegister {
             .collect()
     }
 
-    /// Visits every `(subject, command)` pair for enforced checks and enforced rows.
-    pub(crate) fn for_each_enforced_command(&self, mut f: impl FnMut(&str, &str)) {
+    /// Visits every `(subject, command)` pair for enforced checks and register rows
+    /// (both enforced and telemetry).
+    pub(crate) fn for_each_checked_command(&self, mut f: impl FnMut(&str, &str)) {
         for check in &self.enforced_checks {
             for command in &check.checked_by {
                 f(&check.dimension, command);
             }
         }
         for row in &self.rows {
-            row.for_each_enforced_command(&mut f);
+            row.for_each_checked_command(&mut f);
         }
     }
 
@@ -1181,4 +1179,66 @@ pub(crate) fn update_row_today_value(
         break;
     }
     replaced.then(|| doc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_each_checked_command_visits_telemetry_rows() {
+        let manifest = QualityRegister::parse(
+            r#"
+version = 1
+
+[[row]]
+id = "telemetry.dead_cmd"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "dead command test"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1 }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just nonexistent-telemetry-recipe` and `xtask nonexistent-subcommand`"
+
+[[row]]
+id = "telemetry.default_perf"
+path = "meta"
+family = "perf"
+unit = "bytes"
+metric = "default perf command test"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+contract = { max = 1 }
+today = { value = 0 }
+tolerance = 0
+"#,
+        )
+        .expect("parse synthetic register");
+
+        let mut seen = Vec::new();
+        manifest.for_each_checked_command(|subject, command| {
+            seen.push((subject.to_owned(), command.to_owned()));
+        });
+
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "telemetry.dead_cmd".to_owned(),
+                    "just nonexistent-telemetry-recipe".to_owned(),
+                ),
+                (
+                    "telemetry.dead_cmd".to_owned(),
+                    "xtask nonexistent-subcommand".to_owned(),
+                ),
+                ("telemetry.default_perf".to_owned(), "just perf".to_owned()),
+            ]
+        );
+    }
 }

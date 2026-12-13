@@ -3,11 +3,12 @@ source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
 expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", \"count\": tools.len(), \"tools\": tool_names,\n})).unwrap()"
 ---
 {
-  "count": 60,
+  "count": 62,
   "profile": "crawl",
   "tools": [
     "crawl_start",
     "identity_list",
+    "locator_aria_snapshot",
     "locator_blur",
     "locator_check",
     "locator_clear",
@@ -29,6 +30,7 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"crawl\", 
     "locator_set_input_files",
     "locator_tap",
     "locator_uncheck",
+    "page_aria_snapshot",
     "page_close",
     "page_content",
     "page_formats",

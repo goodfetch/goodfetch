@@ -44,7 +44,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
-use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
+use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work, unmeasured_counted_work};
+use crate::types::Metric;
 use crate::workloads::generate_dev_html_specimen;
 
 const ENGINE_BENCH_TARGET: &str = "goodfetch-engine/benches/instructions";
@@ -325,8 +326,8 @@ fn run_engine_pipe_transport(
         case: case.to_owned(),
         units_completed: replies,
         unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -501,8 +502,8 @@ fn run_transport_websocket(options: &BrickRunOptions) -> Result<WorkerOutput, Mi
         case: "transport-websocket".to_owned(),
         units_completed: replies,
         unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
@@ -565,8 +566,8 @@ fn run_framing_payload(
         case: case.to_owned(),
         units_completed: decoded_count,
         unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: None,
         extra,
     })
@@ -682,8 +683,8 @@ fn run_tokio_pool_handoff(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
         case: "tokio-pool-handoff".to_owned(),
         units_completed: completed,
         unit_label: "handoffs".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: unmeasured_counted_work(),
+        counting_vfs: Metric::NotApplicable,
         tokio_runtime: Some(tokio_metrics),
         extra,
     })
@@ -782,10 +783,10 @@ fn run_state_actor(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError
         units_completed: completed,
         unit_label: "round_trips".to_owned(),
         counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics {
+        counting_vfs: Metric::Measured(CountingVfsMetrics {
             syncs: vfs.syncs(),
             opens: vfs.opens(),
-        },
+        }),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

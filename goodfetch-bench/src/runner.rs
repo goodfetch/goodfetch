@@ -18,9 +18,9 @@ use crate::bricks::{BrickSpec, resolve_target};
 use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start, plan_disjoint_cores,
 };
-use crate::identity::HostIdentity;
+use crate::identity::{BuildMetadata, HostIdentity};
 use crate::lock::HostLockManager;
-use crate::profiler::capture_profile;
+use crate::profiler::{VpmuSession, capture_profile};
 use crate::schema::{
     BenchmarkLayer, BrickTrialRecord, CountedMetrics, MeasurementMode, MicroError,
     TRIAL_SCHEMA_VERSION, TrialArtifact, TrialMode, WorkerOutput,
@@ -28,9 +28,19 @@ use crate::schema::{
 use crate::telemetry::build_wall_metrics;
 use crate::types::{
     CommandSpec, CoreAssignment, ExecutionClass, HostFailureStatus, NetworkShaperMode,
-    OptimizationFlag, PageCacheMode, PgoDisclosure, RunTermination, WorkloadKind,
+    PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::valgrind::{ValgrindConfig, ValgrindPolicy, run_callgrind_and_dhat};
+use crate::valgrind::{
+    DHAT_WORKER_BIN_NAME, ValgrindConfig, ValgrindPolicy, resolve_dhat_worker_sibling,
+    run_callgrind_and_dhat, run_callgrind_and_dhat_with_dhat_worker,
+};
+pub use crate::worker_freshness::{
+    COUNTED_WORKER_PROFILE, CountedWorkerFreshnessInputs, CountedWorkerFreshnessStamp,
+    WORKER_FRESHNESS_SCHEMA_VERSION, WorkerFreshnessStatus, WorkerRebuildPolicy, WorkerStaleReason,
+    capture_counted_worker_freshness_inputs, ensure_fresh_counted_worker_with,
+    sha256_file_prefixed, verify_counted_worker_freshness, worker_freshness_stamp_path,
+    write_counted_worker_freshness_stamp,
+};
 
 /// Complete invocation request for `goodfetch-bench micro`.
 #[derive(Clone, Debug)]
@@ -60,6 +70,12 @@ pub struct MicroRunRequest {
     pub lock_path: Option<PathBuf>,
     /// Optional override for the worker executable used in `counted` mode (defaults to isolated `bench` profile build).
     pub counted_worker_bin: Option<PathBuf>,
+    /// Optional override for the dedicated `System`-allocated DHAT worker executable
+    /// (defaults to the sibling `goodfetch-bench-dhat-worker` binary, #4717).
+    pub dhat_worker_bin: Option<PathBuf>,
+    /// Policy governing automatic rebuilding of the isolated `[profile.bench]`
+    /// counted worker binary when missing, corrupt, or stale (`--no-worker-rebuild`).
+    pub worker_rebuild_policy: WorkerRebuildPolicy,
     /// Optional override for the worker executable used in `wall` mode (defaults to `current_exe`).
     pub wall_worker_bin: Option<PathBuf>,
     /// Optional override for the `valgrind` executable path.
@@ -222,6 +238,10 @@ fn execute_brick_trials(
     } else {
         (current_exe.clone(), build_profile.to_owned())
     };
+    let dhat_bin = request
+        .dhat_worker_bin
+        .clone()
+        .or_else(|| resolve_dhat_worker_sibling(&counted_bin));
     let wall_bin = request.wall_worker_bin.clone().unwrap_or(current_exe);
     let pinned_cores = core_assignment
         .map(|a| a.tool_cores.clone())
@@ -233,6 +253,7 @@ fn execute_brick_trials(
             trials.push(run_counted_brick(
                 spec,
                 &counted_bin,
+                dhat_bin.as_deref(),
                 request,
                 &counted_profile,
             )?);
@@ -364,16 +385,17 @@ fn build_run_identity(
     page_cache_mode: PageCacheMode,
     reproduction_command: &str,
 ) -> Result<HostIdentity, MicroError> {
+    let build_metadata = BuildMetadata::current_with_profile_override(Some(build_profile));
     let mut pinned_versions = BTreeMap::new();
     pinned_versions.insert(
         "goodfetch-bench".to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     let ctx = IdentityContext {
-        allocator: "system".to_owned(),
-        build_profile: build_profile.to_owned(),
-        pgo: PgoDisclosure::Disabled,
-        symbol_ordering: OptimizationFlag::Disabled,
+        allocator: build_metadata.allocator,
+        build_profile: build_metadata.build_profile,
+        pgo: build_metadata.pgo,
+        symbol_ordering: build_metadata.symbol_ordering,
         pinned_versions,
         execution_class,
         core_assignment,
@@ -422,6 +444,7 @@ fn worker_cli_args(
 fn run_counted_brick(
     spec: &BrickSpec,
     worker_bin: &Path,
+    dhat_worker_bin: Option<&Path>,
     request: &MicroRunRequest,
     build_profile: &str,
 ) -> Result<BrickTrialRecord, MicroError> {
@@ -467,13 +490,23 @@ fn run_counted_brick(
         adblock_seeded: spec.adblock_seeded,
         trace_children: false,
     };
-    let valgrind_outcome = run_callgrind_and_dhat(
-        &brick_id,
-        worker_bin,
-        &valgrind_worker_args,
-        worker.units_completed,
-        &valgrind_config,
-    )?;
+    let valgrind_outcome = match dhat_worker_bin {
+        Some(dhat_bin) => run_callgrind_and_dhat_with_dhat_worker(
+            &brick_id,
+            worker_bin,
+            dhat_bin,
+            &valgrind_worker_args,
+            worker.units_completed,
+            &valgrind_config,
+        )?,
+        None => run_callgrind_and_dhat(
+            &brick_id,
+            worker_bin,
+            &valgrind_worker_args,
+            worker.units_completed,
+            &valgrind_config,
+        )?,
+    };
 
     Ok(BrickTrialRecord {
         family: worker.family,
@@ -539,7 +572,9 @@ fn run_wall_brick(
         pinned_cores: pinned_cores.to_vec(),
         sample_interval: Duration::from_millis(25),
     };
+    let vpmu_session = VpmuSession::start();
     let run = backend.run_workload(&cmd)?;
+    let vpmu_metrics = vpmu_session.finish();
     match run.termination {
         RunTermination::Exited { code: Some(0) } => {}
         other => {
@@ -552,6 +587,7 @@ fn run_wall_brick(
 
     let worker = read_worker_output(&brick_id, &out_file)?;
     let mut wall_metrics = build_wall_metrics(run.usage, worker.tokio_runtime);
+    wall_metrics.vpmu = Some(vpmu_metrics);
 
     if request.profile {
         let profile_dir = persistent_profile_dir(request.json_out.as_deref())?;
@@ -588,6 +624,10 @@ fn run_wall_brick(
 /// so we build into an isolated `<target-dir>/bench-worker` directory and read
 /// `<target-dir>/bench-worker/release/<exe>` to avoid overwriting the running
 /// `target/release/goodfetch-bench` executable (Windows locking & `--mode both`).
+///
+/// Reusing an existing binary requires a matching `<bench_exe>.freshness.json`
+/// sidecar stamp verified against the current Git `HEAD`, worktree digest,
+/// invoking binary SHA-256, and on-disk worker SHA-256 (`#4450`).
 fn resolve_counted_worker(
     current_exe: &Path,
     request: &MicroRunRequest,
@@ -596,7 +636,7 @@ fn resolve_counted_worker(
         let profile = request
             .build_profile
             .clone()
-            .unwrap_or_else(|| "bench".to_owned());
+            .unwrap_or_else(|| COUNTED_WORKER_PROFILE.to_owned());
         return Ok((explicit.clone(), profile));
     }
     if cfg!(debug_assertions) {
@@ -607,6 +647,31 @@ fn resolve_counted_worker(
         return Ok((current_exe.to_path_buf(), profile));
     }
 
+    let workspace_root = resolve_workspace_root(current_exe);
+    resolve_isolated_counted_worker_with(
+        current_exe,
+        request,
+        &workspace_root,
+        |bench_target_dir, bench_exe| {
+            build_counted_worker(
+                &workspace_root,
+                bench_target_dir,
+                bench_exe,
+                &request.target,
+            )
+        },
+    )
+}
+
+fn resolve_isolated_counted_worker_with<F>(
+    current_exe: &Path,
+    request: &MicroRunRequest,
+    workspace_root: &Path,
+    mut rebuild: F,
+) -> Result<(PathBuf, String), MicroError>
+where
+    F: FnMut(&Path, &Path) -> Result<(), MicroError>,
+{
     let profile_dir = current_exe
         .parent()
         .ok_or_else(|| MicroError::WorkerFailed {
@@ -637,22 +702,112 @@ fn resolve_counted_worker(
 
     let bench_target_dir = target_dir.join("bench-worker");
     let bench_exe = bench_target_dir.join("release").join(exe_name);
-    if bench_exe.exists() {
-        return Ok((bench_exe, "bench".to_owned()));
+    let dhat_exe = bench_target_dir.join("release").join(format!(
+        "{DHAT_WORKER_BIN_NAME}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let expected = capture_counted_worker_freshness_inputs(
+        workspace_root,
+        current_exe,
+        COUNTED_WORKER_PROFILE,
+    )?;
+    if bench_exe.is_file() && !dhat_exe.is_file() {
+        match request.worker_rebuild_policy {
+            WorkerRebuildPolicy::FailClosed => {
+                return Err(MicroError::WorkerFailed {
+                    brick: request.target.clone(),
+                    detail: format!(
+                        "dedicated DHAT worker `{}` is missing alongside `{}` and `--no-worker-rebuild` disabled auto-rebuild",
+                        dhat_exe.display(),
+                        bench_exe.display()
+                    ),
+                });
+            }
+            WorkerRebuildPolicy::AutoRebuild => {
+                let _ = std::fs::remove_file(worker_freshness_stamp_path(&bench_exe));
+            }
+        }
+    }
+    ensure_fresh_counted_worker_with(
+        &bench_exe,
+        &expected,
+        request.worker_rebuild_policy,
+        &request.target,
+        || rebuild(&bench_target_dir, &bench_exe),
+    )?;
+    if !dhat_exe.is_file() {
+        return Err(MicroError::WorkerFailed {
+            brick: request.target.clone(),
+            detail: format!(
+                "dedicated DHAT worker `{}` is missing alongside `{}` after rebuild",
+                dhat_exe.display(),
+                bench_exe.display()
+            ),
+        });
     }
 
+    Ok((bench_exe, COUNTED_WORKER_PROFILE.to_owned()))
+}
+
+fn resolve_workspace_root(start: &Path) -> PathBuf {
+    for ancestor in start.ancestors() {
+        if ancestor.join("Cargo.toml").is_file()
+            && ancestor
+                .join("goodfetch-bench")
+                .join("Cargo.toml")
+                .is_file()
+        {
+            return ancestor.to_path_buf();
+        }
+    }
+    if let Some(parent) = Path::new(env!("CARGO_MANIFEST_DIR")).parent()
+        && parent.join("Cargo.toml").is_file()
+        && parent.join("goodfetch-bench").join("Cargo.toml").is_file()
+    {
+        return parent.to_path_buf();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("Cargo.toml").is_file()
+                && ancestor
+                    .join("goodfetch-bench")
+                    .join("Cargo.toml")
+                    .is_file()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+        return cwd;
+    }
+    PathBuf::from(".")
+}
+
+fn build_counted_worker(
+    workspace_root: &Path,
+    bench_target_dir: &Path,
+    bench_exe: &Path,
+    target_brick: &str,
+) -> Result<(), MicroError> {
+    let manifest_path = workspace_root.join("Cargo.toml");
     let output = Command::new("cargo")
         .args([
             "build",
             "--profile",
-            "bench",
+            COUNTED_WORKER_PROFILE,
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .args([
             "-p",
             "goodfetch-bench",
             "--bin",
             "goodfetch-bench",
+            "--bin",
+            DHAT_WORKER_BIN_NAME,
             "--target-dir",
         ])
-        .arg(&bench_target_dir)
+        .arg(bench_target_dir)
+        .current_dir(workspace_root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -662,20 +817,25 @@ fn resolve_counted_worker(
             source,
         })?;
 
-    if !output.status.success() || !bench_exe.exists() {
+    let dhat_exe = bench_target_dir.join("release").join(format!(
+        "{DHAT_WORKER_BIN_NAME}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !output.status.success() || !bench_exe.is_file() || !dhat_exe.is_file() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.lines().take(8).collect::<Vec<_>>().join(" | ");
         return Err(MicroError::WorkerFailed {
-            brick: request.target.clone(),
+            brick: target_brick.to_owned(),
             detail: format!(
-                "failed to build isolated [profile.bench] worker at `{}` ({}): {detail}",
+                "failed to build isolated [profile.bench] workers at `{}` and `{}` ({}): {detail}",
                 bench_exe.display(),
+                dhat_exe.display(),
                 output.status
             ),
         });
     }
 
-    Ok((bench_exe, "bench".to_owned()))
+    Ok(())
 }
 
 fn read_worker_output(brick_id: &str, path: &Path) -> Result<WorkerOutput, MicroError> {
@@ -687,4 +847,216 @@ fn read_worker_output(brick_id: &str, path: &Path) -> Result<WorkerOutput, Micro
         context: format!("parsing worker output `{}`", path.display()),
         source,
     })
+}
+
+/// Dedicated non-inlined entrypoint invoked inside `__worker` so Callgrind's
+/// `--toggle-collect=*goodfetch_bench::runner::run_measured_brick*` scopes
+/// instruction counting strictly to the brick workload, excluding CLI startup
+/// and JSON serialization teardown (spec #4661, #4695).
+#[inline(never)]
+fn run_measured_brick(
+    brick: &BrickSpec,
+    options: &crate::bricks::BrickRunOptions,
+) -> Result<WorkerOutput, MicroError> {
+    (brick.run)(options)
+}
+
+/// Executes a single `<family>/<case>` brick worker invocation, stamps
+/// `worker_allocator` (`"mimalloc"` or `"system"`), and writes the serialized
+/// [`WorkerOutput`] JSON payload to `out_path` (shared by `goodfetch-bench`
+/// and `goodfetch-bench-dhat-worker`, #4717).
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on unknown/ambiguous brick target, brick execution
+/// error, serialization error, or I/O error.
+pub fn execute_worker_to_file(
+    brick_id: &str,
+    mode: TrialMode,
+    scale_override: Option<u64>,
+    out_path: &Path,
+    worker_allocator: &str,
+) -> Result<(), MicroError> {
+    let bricks = resolve_target(brick_id)?;
+    if bricks.len() != 1 {
+        return Err(MicroError::InvalidArgument(format!(
+            "worker `--brick` must name a single `<family>/<case>`, got `{brick_id}`"
+        )));
+    }
+    let browsers_path = std::env::var_os(goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let options = crate::bricks::BrickRunOptions {
+        mode,
+        scale_override,
+        browsers_path,
+        goodfetch_home,
+    };
+    let mut output = run_measured_brick(bricks[0], &options)?;
+    output.extra.insert(
+        "worker_allocator".to_owned(),
+        serde_json::Value::String(worker_allocator.to_owned()),
+    );
+    let json = serde_json::to_string(&output).map_err(|source| MicroError::Json {
+        context: "serializing worker output".to_owned(),
+        source,
+    })?;
+    std::fs::write(out_path, json).map_err(|source| MicroError::Io {
+        context: format!("writing worker output `{}`", out_path.display()),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_micro_request(policy: WorkerRebuildPolicy) -> MicroRunRequest {
+        MicroRunRequest {
+            target: "parse-extract/dom-query-tree".to_owned(),
+            mode: MeasurementMode::Counted,
+            allow_dev_slot: true,
+            allow_invalidated_artifact: false,
+            page_cache: PageCacheMode::Unchanged,
+            valgrind_policy: ValgrindPolicy::Skip,
+            profile: false,
+            json_out: None,
+            scale_override: None,
+            quiet_cores: Vec::new(),
+            lock_path: None,
+            counted_worker_bin: None,
+            dhat_worker_bin: None,
+            worker_rebuild_policy: policy,
+            wall_worker_bin: None,
+            valgrind_bin: None,
+            valgrind_container_image: None,
+            build_profile: None,
+            reproduction_command: "goodfetch-bench micro parse-extract/dom-query-tree".to_owned(),
+        }
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git must execute");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn resolve_isolated_counted_worker_verifies_stamp_rebuilds_reuses_and_fails_closed() {
+        let dir = TempDir::new().expect("temp repo");
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.name", "Test Signer"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join(".gitignore"), "/target/\n").expect("write gitignore");
+        std::fs::write(repo.join("src.rs"), "pub fn work() {}\n").expect("write src.rs");
+        git(repo, &["add", ".gitignore", "src.rs"]);
+        git(repo, &["commit", "-q", "-m", "initial"]);
+
+        let current_exe = repo.join("target/release/goodfetch-bench");
+        let expected_bench_exe = repo.join("target/bench-worker/release/goodfetch-bench");
+        let expected_dhat_exe = repo.join(format!(
+            "target/bench-worker/release/{DHAT_WORKER_BIN_NAME}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::create_dir_all(current_exe.parent().expect("parent")).expect("mkdir release");
+        std::fs::create_dir_all(expected_bench_exe.parent().expect("parent"))
+            .expect("mkdir bench-worker");
+        std::fs::write(&current_exe, b"release-exe-v1").expect("write current exe");
+        // Pre-populate an unstamped stale worker binary (the exact bug in #4450).
+        std::fs::write(&expected_bench_exe, b"stale-unstamped-worker").expect("write stale");
+
+        let fail_req = test_micro_request(WorkerRebuildPolicy::FailClosed);
+        let mut rebuilds = 0usize;
+        let err = resolve_isolated_counted_worker_with(&current_exe, &fail_req, repo, |_, _| {
+            rebuilds += 1;
+            Ok(())
+        })
+        .expect_err("unstamped pre-existing worker must fail closed when rebuild disabled");
+        assert_eq!(rebuilds, 0);
+        assert!(matches!(err, MicroError::WorkerFailed { .. }));
+
+        let auto_req = test_micro_request(WorkerRebuildPolicy::AutoRebuild);
+        let (resolved_path, resolved_profile) = resolve_isolated_counted_worker_with(
+            &current_exe,
+            &auto_req,
+            repo,
+            |target_dir, exe| {
+                assert_eq!(target_dir, repo.join("target/bench-worker"));
+                assert_eq!(exe, expected_bench_exe);
+                rebuilds += 1;
+                std::fs::write(exe, b"fresh-rebuilt-worker-v1").expect("write rebuilt");
+                std::fs::write(&expected_dhat_exe, b"fresh-dhat-worker-v1").expect("write dhat");
+                Ok(())
+            },
+        )
+        .expect("AutoRebuild must rebuild and stamp unstamped worker");
+        assert_eq!(resolved_path, expected_bench_exe);
+        assert_eq!(resolved_profile, COUNTED_WORKER_PROFILE);
+        assert_eq!(rebuilds, 1);
+        assert!(worker_freshness_stamp_path(&expected_bench_exe).is_file());
+
+        // Subsequent resolution under BOTH policies reuses the fresh worker without rebuilding.
+        for req in [&auto_req, &fail_req] {
+            let (reused, profile) =
+                resolve_isolated_counted_worker_with(&current_exe, req, repo, |_, _| {
+                    rebuilds += 1;
+                    Ok(())
+                })
+                .expect("fresh stamped worker must be reused");
+            assert_eq!(reused, expected_bench_exe);
+            assert_eq!(profile, COUNTED_WORKER_PROFILE);
+        }
+        assert_eq!(rebuilds, 1);
+
+        // Removing sibling DHAT worker invalidates cached worker (fail closed vs auto-rebuild).
+        std::fs::remove_file(&expected_dhat_exe).expect("remove dhat worker");
+        let missing_dhat_err =
+            resolve_isolated_counted_worker_with(&current_exe, &fail_req, repo, |_, _| {
+                rebuilds += 1;
+                Ok(())
+            })
+            .expect_err("missing sibling dhat worker must fail closed under FailClosed");
+        assert_eq!(rebuilds, 1);
+        assert!(matches!(missing_dhat_err, MicroError::WorkerFailed { .. }));
+
+        resolve_isolated_counted_worker_with(&current_exe, &auto_req, repo, |_, exe| {
+            rebuilds += 1;
+            std::fs::write(exe, b"fresh-rebuilt-worker-v1b").expect("write rebuilt v1b");
+            std::fs::write(&expected_dhat_exe, b"fresh-dhat-worker-v1b").expect("write dhat v1b");
+            Ok(())
+        })
+        .expect("missing sibling dhat worker must trigger auto-rebuild");
+        assert_eq!(rebuilds, 2);
+
+        // Editing a tracked source file invalidates the worktree digest.
+        std::fs::write(repo.join("src.rs"), "pub fn work() { let _ = 1; }\n").expect("edit src");
+        let err = resolve_isolated_counted_worker_with(&current_exe, &fail_req, repo, |_, _| {
+            rebuilds += 1;
+            Ok(())
+        })
+        .expect_err("dirty worktree must fail closed under FailClosed");
+        assert_eq!(rebuilds, 2);
+        assert!(matches!(err, MicroError::WorkerFailed { .. }));
+
+        resolve_isolated_counted_worker_with(&current_exe, &auto_req, repo, |_, exe| {
+            rebuilds += 1;
+            std::fs::write(exe, b"fresh-rebuilt-worker-v2").expect("write rebuilt v2");
+            std::fs::write(&expected_dhat_exe, b"fresh-dhat-worker-v2").expect("write dhat v2");
+            Ok(())
+        })
+        .expect("dirty worktree must trigger rebuild under AutoRebuild");
+        assert_eq!(rebuilds, 3);
+    }
 }

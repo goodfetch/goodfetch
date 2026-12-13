@@ -2931,7 +2931,14 @@ impl On<'_> {
             .facts(served.page_id())
             .expect("invariant: a served page is open while it is held");
         self.record_discovered_feeds(&facts).await;
-        if let Some(refused) = self.document_refusal(&facts.use_signals).await {
+        let document_url = facts
+            .response
+            .as_ref()
+            .map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
+        if let Some(refused) = self
+            .document_refusal(document_url, &facts.use_signals)
+            .await
+        {
             return Err(refused.into());
         }
         Ok((served, facts))

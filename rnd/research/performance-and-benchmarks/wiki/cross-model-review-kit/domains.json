@@ -1,0 +1,122 @@
+[
+  {
+    "domain": "W01",
+    "title": "Silicon, binary and compiler",
+    "claim_ids": [
+      "W01-Q1",
+      "W01-Q2",
+      "W01-Q3"
+    ],
+    "primary_page": "02-silicon-binary-compiler-formal.md"
+  },
+  {
+    "domain": "W02",
+    "title": "Device, interconnect and accelerator",
+    "claim_ids": [
+      "W02-Q1",
+      "W02-Q2",
+      "W02-Q3"
+    ],
+    "primary_page": "03-gpu-npu-graphics-ai.md"
+  },
+  {
+    "domain": "W03",
+    "title": "OS, memory, I/O and energy",
+    "claim_ids": [
+      "W03-Q1",
+      "W03-Q2",
+      "W03-Q3"
+    ],
+    "primary_page": "04-memory-caches-os-io-network-energy.md"
+  },
+  {
+    "domain": "W04",
+    "title": "Scientific workload design and queueing",
+    "claim_ids": [
+      "W04-Q1",
+      "W04-Q2",
+      "W04-Q3"
+    ],
+    "primary_page": "05-scientific-methodology-and-statistics.md"
+  },
+  {
+    "domain": "W05",
+    "title": "Inference, extreme tails and regression detection",
+    "claim_ids": [
+      "W05-Q1",
+      "W05-Q2",
+      "W05-Q3"
+    ],
+    "primary_page": "05-scientific-methodology-and-statistics.md"
+  },
+  {
+    "domain": "W06",
+    "title": "Native, async and Wasm",
+    "claim_ids": [
+      "W06-Q1",
+      "W06-Q2",
+      "W06-Q3"
+    ],
+    "primary_page": "06-languages/systems.md"
+  },
+  {
+    "domain": "W07",
+    "title": "Managed runtimes, GC and scheduling",
+    "claim_ids": [
+      "W07-Q1",
+      "W07-Q2",
+      "W07-Q3"
+    ],
+    "primary_page": "06-languages/managed-jit-gc.md"
+  },
+  {
+    "domain": "W08",
+    "title": "Dynamic runtimes and compilers",
+    "claim_ids": [
+      "W08-Q1",
+      "W08-Q2",
+      "W08-Q3"
+    ],
+    "primary_page": "06-languages/dynamic-scripting.md"
+  },
+  {
+    "domain": "W09",
+    "title": "Web, mobile, desktop and physical presentation",
+    "claim_ids": [
+      "W09-Q1",
+      "W09-Q2",
+      "W09-Q3"
+    ],
+    "primary_page": "07-frameworks/frontend-web.md"
+  },
+  {
+    "domain": "W10",
+    "title": "Services, load, data systems and AI",
+    "claim_ids": [
+      "W10-Q1",
+      "W10-Q2",
+      "W10-Q3"
+    ],
+    "primary_page": "07-frameworks/backend-distributed-edge.md"
+  },
+  {
+    "domain": "W11",
+    "title": "Industrial evidence, OSS and automated optimization",
+    "claim_ids": [
+      "W11-Q1",
+      "W11-Q2",
+      "W11-Q3"
+    ],
+    "primary_page": "09-oss-tools-catalog.md"
+  },
+  {
+    "domain": "W12",
+    "title": "Evidence lineage and engineering handbooks",
+    "claim_ids": [
+      "W12-Q1",
+      "W12-Q2",
+      "W12-Q3"
+    ],
+    "primary_page": "12-verification-ledger-and-cross-model-protocol.md"
+  }
+]

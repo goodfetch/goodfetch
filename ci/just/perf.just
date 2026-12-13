@@ -41,11 +41,12 @@ rss-propose *scenarios:
 # engine's, idle Daemon's and (Foxhound's) 100-, 1,000- and 10,000-page
 # crawls' peaks (median of 5 runs each; on Linux, beside each, how much is
 # the executable's own file-backed pages), each crawl's against Spider's
-# peak at its size in the latest `just compare` report (the bar of spec
-# #2165), with the pages per second of that report's scenario 1. Writes target/targets/report.md: each
-# target, its figure, met or missed with its gap and the optimization
-# pass's write-up from ci/performance-target-gaps.toml. Labelled
-# `local-controlled`, never published (ADR 0076); it fails on no miss.
+# peak at its size in the latest `just bench compare --json target/bench/compare-report.json`
+# report (the bar of spec #2165), with the pages per second of that report's
+# scenario 1. Writes target/targets/report.md: each target, its figure, met or
+# missed with its gap and the optimization pass's write-up from
+# ci/performance-target-gaps.toml. Labelled `local-controlled`, never
+# published (ADR 0076); it fails on no miss.
 # Writes the Performance targets report on this machine.
 targets:
     {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
@@ -54,7 +55,7 @@ targets:
     rm -f target/targets/peaks.jsonl target/targets/startup-*.json
     {{ _xtask }} targets startup --tools target/targets/test-tools.json --out target/targets
     {{ _xtask }} rss measure idle-attached-engine idle-daemon crawl-100 crawl-1000 crawl-10000 --runs 5 --tools target/targets/test-tools.json --out target/targets/peaks.jsonl
-    {{ _xtask }} targets report --measured target/targets
+    {{ _xtask }} targets report --measured target/targets --spider target/bench/compare-report.json
 
 # The profile-guided release build of the Linux musl executables (ADR
 # 0057's note of 2026-11-14): trains the profile on both Products' training

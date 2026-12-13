@@ -212,7 +212,7 @@ impl SmtpSink {
             )
         };
         let mut body = String::new();
-        for record in &batch.records {
+        for record in batch.records.iter() {
             let line = serde_json::to_string(&record.value)
                 .map_err(|err| SmtpError::Serialize(err.to_string()))?;
             body.push_str(&line);

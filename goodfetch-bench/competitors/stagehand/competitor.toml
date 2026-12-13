@@ -1,0 +1,60 @@
+name = "stagehand"
+display_name = "Stagehand"
+ecosystem = "node"
+tier = "full"
+version = "4.4.0"
+lockfile = "../puppeteer-stagehand/pnpm-lock.yaml"
+license = "MIT"
+homepage = "https://github.com/browserbase/stagehand"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "--dir", "{dir}/../puppeteer-stagehand", "install", "--frozen-lockfile"]
+
+[run_cmd]
+default = ["node", "{dir}/../puppeteer-stagehand/adapter.mjs", "--arm", "stagehand"]
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Stagehand 4.4.0 headless Chromium arm on canonical CHROME_BIN with load-completion parity."
+
+[profiles.peak_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Stagehand 4.4.0 headless Chromium arm with native defaults on canonical CHROME_BIN."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Stagehand 4.4.0 headless Chromium arm tuned for matched guarantees on canonical CHROME_BIN."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Stagehand is a Chromium browser automation SDK, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Stagehand is a Chromium browser automation SDK, not a static HTTP crawler."
+
+[scenarios.realistic]
+supported = false
+not_supported_reason = "Stagehand is a Chromium browser automation SDK, not a static HTTP crawler."
+
+[scenarios.handled]
+supported = false
+not_supported_reason = "Stagehand is a Chromium browser automation SDK, not a static HTTP crawler."

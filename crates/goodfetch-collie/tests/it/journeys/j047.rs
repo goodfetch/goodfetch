@@ -90,6 +90,10 @@ fn mcp_http() {
                 .to_owned();
 
             let (name, tools) = real_time_runtime().block_on(async {
+                #[expect(
+                    deprecated,
+                    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+                )]
                 let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
                     rustls::crypto::ring::default_provider(),
                 ))

@@ -72,6 +72,7 @@ pub(in crate::group) async fn ask_to_leave(
     lead_epoch: LeadEpoch,
     identity: &Identity,
     clock: Clock,
+    timeout: std::time::Duration,
 ) -> Result<(), CallError> {
     let params = PeerLeaveParams {
         protocol_version: PEER_PROTOCOL_VERSION,
@@ -80,7 +81,7 @@ pub(in crate::group) async fn ask_to_leave(
         lead_epoch,
         name: kept.name.clone(),
     };
-    match ask_lead::<PeerLeaveResult>(kept, clock, LEAVE, &params).await {
+    match ask_lead::<PeerLeaveResult>(kept, clock, timeout, LEAVE, &params).await {
         Ok(_) => Ok(()),
         Err(error) if error.code() == GROUP_MEMBER_UNKNOWN.name => {
             tracing::info!(name = %kept.name, "the Lead Daemon had removed this Group member already");

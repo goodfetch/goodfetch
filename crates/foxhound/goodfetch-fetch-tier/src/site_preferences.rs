@@ -34,19 +34,19 @@
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::Politeness;
 use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::robots_txt::{
-    self, Answer, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
+    self, Answer, ContentSignalValue, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::robots_txt::{ProductToken, applicable_groups};
+use goodfetch_page::robots_txt::{ProductToken, applicable_groups, groups_for_token};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::settings::{
     SITE_PREFERENCES_MARK_ROBOTS_TXT_IGNORED, SITE_PREFERENCES_MAX_CRAWL_DELAY,
@@ -60,8 +60,8 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::use_signals::{
-    Purpose, SignalFiles, TDMREP_FILE, UseSignals, content_signals_refusing, rsl_refusing,
-    tdmrep_file_refusing,
+    ParsedRsl, Purpose, SignalFiles, TdmRepOutcome, TdmReservation, UseSignals,
+    content_signals_refusing, rsl_location, tdmrep_location,
 };
 
 /// What a request is, as a site's preferences judge it.
@@ -306,6 +306,24 @@ pub enum AfterRobotsTxt {
 /// that grows with load is bounded).
 const MAX_RECORDED_UNAVAILABLE: usize = 256;
 
+/// The most origins whose robots.txt `Content-Usage:` copy is kept in memory
+/// per Run in LRU order (STYLE.md: a collection that grows with load is
+/// bounded).
+const MAX_ROBOTS_CONTENT_USAGE: usize = 64;
+
+/// Bounded LRU cache of already-read robots.txt copies whose applicable groups
+/// declare `Content-Usage:` rules, plus whether any entry has been evicted.
+#[derive(Default)]
+struct RobotsContentUsageCache {
+    /// Keyed by robots.txt location URL in LRU order (at most
+    /// [`MAX_ROBOTS_CONTENT_USAGE`] entries).
+    entries: VecDeque<(String, Arc<Fetched>)>,
+    /// Set once an origin with `Content-Usage:` rules is evicted from
+    /// `entries`, so [`SitePreferences::document_judged`] falls back to
+    /// [`RobotsTxtCopies`] on a cache miss instead of failing open.
+    evicted: bool,
+}
+
 /// Unmarks an origin's in-progress `unavailable` Provenance record if the
 /// [`SitePreferences::read_robots_txt`] future is dropped before
 /// `trace.provenance` finishes (STYLE.md / ADR 0148: uses `lock_on_drop` so
@@ -357,6 +375,13 @@ pub struct SitePreferences {
     /// Robots.txt locations whose unavailable outcome this Run has already
     /// recorded in its Provenance, bounded by [`MAX_RECORDED_UNAVAILABLE`].
     unavailable_recorded: crate::sync::Mutex<VecDeque<String>>,
+    /// Already-read robots.txt copies whose applicable groups declare
+    /// `Content-Usage:` rules, keyed by robots.txt location URL in LRU order
+    /// (bounded by [`MAX_ROBOTS_CONTENT_USAGE`]) so [`Self::document_judged`]
+    /// combines them with HTTP `Content-Usage` without re-reading the
+    /// Politeness store (ADR 0140 `E6`), falling back to [`RobotsTxtCopies`]
+    /// if an entry was evicted.
+    robots_content_usage: crate::sync::Mutex<RobotsContentUsageCache>,
 }
 
 impl SitePreferences {
@@ -378,6 +403,7 @@ impl SitePreferences {
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
             unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
+            robots_content_usage: crate::sync::Mutex::new(RobotsContentUsageCache::default()),
         }
     }
 
@@ -547,16 +573,128 @@ impl SitePreferences {
         if let Some(signal) = content_signals_refusing(&applying.content_signals, purpose) {
             return Err(refused(signal).into());
         }
-        let Ok(location) = url.join(TDMREP_FILE) else {
-            return Ok(allowed);
-        };
-        let Some(file) = self.signal_file(&location, fetch).await else {
-            return Ok(allowed);
-        };
-        match tdmrep_file_refusing(&file, (&location, url), purpose, &self.limits)? {
-            Some(signal) => Err(refused(signal).into()),
-            None => Ok(allowed),
+        if purpose == Purpose::AiTrain
+            && let Some(rule) =
+                reading.and_then(|reading| ai_training_group_disallowed(reading.copy(), url))
+        {
+            return Err(Refusal {
+                by: RefusedBy::UseSignals,
+                message: format!(
+                    "robots.txt's `User-agent: __usage_ai-training` ({rule}) refuses the run's Purpose for `{url}`, so the request never left."
+                ),
+            }
+            .into());
         }
+        if let Some(reading) = reading {
+            self.remember_robots_content_usage(reading);
+        }
+        let Some(location) = tdmrep_location(url) else {
+            return Ok(allowed);
+        };
+        // Fetch and parse `/.well-known/tdmrep.json` once per origin here so
+        // `network.max_json_depth` failures still fail closed pre-fetch while
+        // `tdm-reservation: 1` refusals wait for `document_judged` where
+        // page-level `tdm-reservation: 0` (HTTP header or `<meta>`) can
+        // override the origin file.
+        let _ = self.tdmrep_file(&location, fetch).await?;
+        Ok(allowed)
+    }
+
+    /// Remembers `reading`'s shared robots.txt copy when any applicable group
+    /// declares `Content-Usage:` rules, so [`Self::document_judged`] can combine
+    /// them with HTTP `Content-Usage` without re-reading the Politeness store.
+    fn remember_robots_content_usage(&self, reading: &Reading) {
+        self.remember_robots_content_usage_copy(reading.location().as_str(), reading.shared_copy());
+    }
+
+    /// Updates the bounded LRU cache of robots.txt copies declaring
+    /// `Content-Usage:` rules for `location`.
+    fn remember_robots_content_usage_copy(&self, location: &str, copy: &Arc<Fetched>) {
+        let has_usage = match copy.as_ref() {
+            Fetched::File(file) => applying_groups(file, self.operator.as_ref())
+                .into_iter()
+                .any(|group| !group.content_usage().is_empty()),
+            _ => false,
+        };
+        let mut cache = self.robots_content_usage.lock();
+        if has_usage {
+            if let Some(position) = cache
+                .entries
+                .iter()
+                .position(|(stored, _)| stored == location)
+            {
+                cache.entries.remove(position);
+            } else if cache.entries.len() == MAX_ROBOTS_CONTENT_USAGE {
+                cache.entries.pop_front();
+                cache.evicted = true;
+            }
+            cache
+                .entries
+                .push_back((location.to_owned(), Arc::clone(copy)));
+        } else if !cache.entries.is_empty() {
+            cache.entries.retain(|(stored, _)| stored != location);
+        }
+    }
+
+    /// Effective `robots.txt` `Content-Usage:` preferences for `url`, read
+    /// from the LRU cache remembered during [`Self::judged`] and falling back
+    /// to `robots_txt` (or `fetch` when no shared copies handle was passed) if
+    /// an earlier `Content-Usage:` entry was evicted, so LRU eviction never
+    /// fails open.
+    async fn robots_content_usage_for<F, Fut>(
+        &self,
+        url: &Url,
+        robots_txt: Option<&RobotsTxtCopies>,
+        fetch: &mut F,
+    ) -> Vec<(String, bool)>
+    where
+        F: FnMut(Url) -> Fut + Send,
+        Fut: Future<Output = Answer> + Send,
+    {
+        let Some(location) = robots_txt::location(url) else {
+            return Vec::new();
+        };
+        let cached = {
+            let mut cache = self.robots_content_usage.lock();
+            if let Some(position) = cache
+                .entries
+                .iter()
+                .position(|(stored, _)| stored == location.as_str())
+            {
+                let entry = cache
+                    .entries
+                    .remove(position)
+                    .expect("invariant: position came from entries");
+                let copy = Arc::clone(&entry.1);
+                cache.entries.push_back(entry);
+                Ok(copy)
+            } else {
+                Err(cache.evicted)
+            }
+        };
+        let copy = match cached {
+            Ok(copy) => copy,
+            Err(false) => return Vec::new(),
+            Err(true) => {
+                let recovered = match robots_txt {
+                    Some(copies) => {
+                        let at = location.clone();
+                        let fetching: Fetch<'_> = Box::pin(async move { fetch(at).await });
+                        copies.read().copy(&location, fetching).await
+                    }
+                    None => Arc::new(fetch(location.clone()).await.fetched()),
+                };
+                self.remember_robots_content_usage_copy(location.as_str(), &recovered);
+                recovered
+            }
+        };
+        let Fetched::File(file) = copy.as_ref() else {
+            return Vec::new();
+        };
+        robots_txt::content_usage_for(
+            applying_groups(file, self.operator.as_ref()),
+            &robots_txt::target(url),
+        )
     }
 
     /// What robots.txt's rules, as `applying` holds them, say of `request`
@@ -620,7 +758,9 @@ impl SitePreferences {
     ///
     /// # Errors
     ///
-    /// The [`Refusal`] of a document whose handler must not read it.
+    /// [`NotAllowed`] of a document whose handler must not read it: either a
+    /// [`Refusal`] or a `network.max_json_depth` limit violation when reading
+    /// `/.well-known/tdmrep.json`.
     ///
     /// # Cancel safety
     ///
@@ -629,10 +769,11 @@ impl SitePreferences {
         &self,
         url: &str,
         signals: &UseSignals,
-        fetch: F,
-    ) -> Result<(), Refusal>
+        robots_txt: Option<&RobotsTxtCopies>,
+        mut fetch: F,
+    ) -> Result<(), NotAllowed>
     where
-        F: FnOnce(Url) -> Fut + Send,
+        F: FnMut(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
         let Some(purpose) = self.purpose else {
@@ -642,31 +783,70 @@ impl SitePreferences {
             by: RefusedBy::UseSignals,
             message: format!("{signal} refuses the run's Purpose for {url}"),
         };
-        if let Some(signal) = signals.refusing(purpose) {
-            return Err(refused(signal));
+        let parsed_url = Url::parse(url).ok();
+        let origin_tdm = match (&parsed_url, signals.tdm_reservation_state()) {
+            (Some(parsed), TdmReservation::Unset) => {
+                if let Some(location) = tdmrep_location(parsed) {
+                    match self.tdmrep_file(&location, &mut fetch).await? {
+                        Some(table) => table.reservation_for(parsed),
+                        None => TdmReservation::Unset,
+                    }
+                } else {
+                    TdmReservation::Unset
+                }
+            }
+            _ => TdmReservation::Unset,
+        };
+        let robots_usage = match parsed_url.as_ref() {
+            Some(parsed) => {
+                self.robots_content_usage_for(parsed, robots_txt, &mut fetch)
+                    .await
+            }
+            None => Vec::new(),
+        };
+        if let Some(signal) = signals.refusing_with(purpose, origin_tdm, &robots_usage) {
+            return Err(refused(signal).into());
         }
-        let Some(license) = signals.license() else {
+        let Some(license) = signals.license().and_then(|url| rsl_location(&url)) else {
             return Ok(());
         };
         match self
-            .signal_file(&license, fetch)
+            .rsl_file(&license, fetch)
             .await
-            .and_then(|file| rsl_refusing(&file, purpose))
+            .and_then(|parsed| parsed.refusing(purpose))
         {
-            Some(signal) => Err(refused(signal)),
+            Some(signal) => Err(refused(signal).into()),
             None => Ok(()),
         }
     }
 
-    /// The body at `location`, an AI-use signal file, fetched with `fetch`
-    /// once for the Run; none for a fetch that answers no 2xx.
-    async fn signal_file<F, Fut>(&self, location: &Url, fetch: F) -> Option<Arc<[u8]>>
+    /// The parsed `TDMRep` rule table at `location`, fetched and parsed once
+    /// for the Run; `Ok(None)` for a fetch that answers no 2xx or malformed
+    /// JSON, `Err(LimitExceeded)` when nesting depth exceeds `self.limits`.
+    async fn tdmrep_file<F, Fut>(&self, location: &Url, fetch: F) -> TdmRepOutcome
     where
         F: FnOnce(Url) -> Fut + Send,
         Fut: Future<Output = Answer> + Send,
     {
         self.signal_files
-            .read(location, async {
+            .tdmrep(location, &self.limits, async {
+                match fetch(location.clone()).await {
+                    Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
+                    _ => None,
+                }
+            })
+            .await
+    }
+
+    /// The parsed RSL license list at `location`, fetched and parsed once for
+    /// the Run; `None` for a fetch that answers no 2xx or malformed XML.
+    async fn rsl_file<F, Fut>(&self, location: &Url, fetch: F) -> Option<ParsedRsl>
+    where
+        F: FnOnce(Url) -> Fut + Send,
+        Fut: Future<Output = Answer> + Send,
+    {
+        self.signal_files
+            .rsl(location, async {
                 match fetch(location.clone()).await {
                     Answer::Response { status, body } if (200..300).contains(&status) => Some(body),
                     _ => None,
@@ -692,7 +872,7 @@ struct Applying {
     /// The largest Crawl-delay of the groups that apply.
     crawl_delay: Option<Duration>,
     /// The `Content-Signal` lines of the groups that apply, in file order.
-    content_signals: Vec<(String, bool)>,
+    content_signals: Vec<(String, ContentSignalValue)>,
 }
 
 impl Applying {
@@ -738,12 +918,41 @@ fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Ap
 }
 
 /// The `Content-Signal` lines of `groups`, in file order.
-fn signals_of(mut groups: Vec<&robots_txt::Group>) -> Vec<(String, bool)> {
+fn signals_of(mut groups: Vec<&robots_txt::Group>) -> Vec<(String, ContentSignalValue)> {
     groups.sort_by_key(|group| group.line());
     groups
         .into_iter()
         .flat_map(|group| group.content_signals().iter().cloned())
         .collect()
+}
+
+/// The RFC 9309 product token Bing and publishers use to scope AI-training
+/// opt-out rules (`User-agent: __usage_ai-training`, ahead of 2027-02-01).
+static USAGE_AI_TRAINING_TOKEN: LazyLock<ProductToken> = LazyLock::new(|| {
+    ProductToken::new("__usage_ai-training")
+        .expect("invariant: `__usage_ai-training` is a valid RFC 9309 product token")
+});
+
+/// The disallowing rule from any `User-agent: __usage_ai-training` group in
+/// `fetched` that disallows `url`, read from the already-parsed copy without
+/// falling back to `*`.
+fn ai_training_group_disallowed(fetched: &Fetched, url: &Url) -> Option<String> {
+    let Fetched::File(file) = fetched else {
+        return None;
+    };
+    let groups = groups_for_token(
+        file.groups(),
+        robots_txt::Group::user_agents,
+        &USAGE_AI_TRAINING_TOKEN,
+    );
+    if groups.is_empty() {
+        return None;
+    }
+    let rules = groups.into_iter().flat_map(robots_txt::Group::rules);
+    match robots_txt::judge(rules, &robots_txt::target(url)) {
+        Judgment::Disallowed(rule) => Some(rule.to_string()),
+        Judgment::Allowed(_) => None,
+    }
 }
 
 /// The groups of `file` that apply to a crawl whose operator token is

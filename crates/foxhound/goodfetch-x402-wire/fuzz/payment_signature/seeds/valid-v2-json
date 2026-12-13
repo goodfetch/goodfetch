@@ -1,0 +1,1 @@
+{"x402Version":2,"accepted":{"scheme":"exact","network":"eip155:8453","amount":"10000","asset":"0xusdc","payTo":"0xpayee"},"payload":{"signature":"0xdeadbeef"},"extensions":{"payment-identifier":{"info":{"id":"pay_01j9"}}}}

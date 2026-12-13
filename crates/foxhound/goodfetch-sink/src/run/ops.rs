@@ -119,6 +119,7 @@ async fn probe_configured(
         resolved_settings: resolved,
         accounts: None,
         bridge_dir: context.engine().home().root().join("bridge-sinks"),
+        sink_process_cache_dir: context.engine().home().root().join("cache/sink-processes"),
     };
     let run = RunCopy {
         run_id: String::new(),

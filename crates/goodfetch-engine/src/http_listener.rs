@@ -17,7 +17,6 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::ProtocolVersion;
@@ -60,19 +59,8 @@ use crate::sync::{AtomicU64, Ordering};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::transport::{Connection, DaemonListener, TransportError};
 
-/// How long a connection has to send a request head before the listener closes it.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// How many HTTP listener connections may be open at once.
 const OPEN_AT_MOST: usize = 64;
-
-/// How long the listener pauses after a process-wide accept error (`EMFILE`,
-/// `ENFILE`) before accepting again.
-const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
-
-/// How long an HTTP connection waits for an in-flight response to flush after
-/// `graceful_shutdown` is initiated on Daemon stop.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// The `Content-Type` of every JSON-RPC response body.
 const APPLICATION_JSON: &str = "application/json";
@@ -211,9 +199,10 @@ pub(crate) async fn serve(options: HttpListenerOptions, daemon: DaemonContext, o
             }
             Err(TransportError::Accept(error)) => {
                 tracing::warn!(%error, "the HTTP listener cannot accept a connection");
+                let pause = serving.daemon.engine.waits().await.listener_accept_pause;
                 tokio::select! {
                     () = owner.token().cancelled() => break,
-                    () = clock.sleep(ACCEPT_PAUSE) => {}
+                    () = clock.sleep(pause) => {}
                 }
             }
         }
@@ -257,9 +246,10 @@ async fn serve_connection(
     let authorities = Arc::new(authorities);
     let (reader, writer) = connection.split();
     let stream = tokio::io::join(reader, writer);
+    let waits = serving.daemon.engine.waits().await;
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .header_read_timeout(waits.listener_header_read_timeout)
         .serve_connection(
             TokioIo::new(stream),
             hyper::service::service_fn(move |request: Request<Incoming>| {
@@ -283,7 +273,7 @@ async fn serve_connection(
                         tracing::debug!(%error, "an HTTP listener connection ended during shutdown");
                     }
                 }
-                () = clock.sleep(SHUTDOWN_GRACE) => {}
+                () = clock.sleep(waits.http_shutdown_grace) => {}
             }
         }
     }

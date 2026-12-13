@@ -57,7 +57,7 @@ use goodfetch_protocol::run::durability::{
     BATCH_BYTES, BATCH_INTERVAL_MS, BATCH_PAGES, BatchThreshold, MEMORY_BUDGET, SYNC_EACH,
     SYNC_INTERVAL, SYNC_NEVER, SYNC_OFF,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Reads additional [`goodfetch_protocol::run::LimitScope`]s stored inside an
@@ -91,10 +91,6 @@ pub(crate) use readers::RunStateReaders;
 
 /// How many writes wait for the writer before their callers wait.
 pub(crate) const MAILBOX: usize = 1024;
-
-/// How long the writer's switch of a new file to WAL waits while another
-/// connection holds the file.
-const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The statements the writer's connection keeps prepared: more than every
 /// statement a crawl runs on its run file, the engine's and each
@@ -335,10 +331,18 @@ pub struct RunStateOptions {
     /// Whether its writer's connections overwrite what they delete, SQLite's
     /// `secure_delete` (`security.secure_delete`, ADR 0015): on by default.
     pub secure_delete: bool,
+    /// How long the writer's switch to WAL and reader opens wait while another
+    /// connection holds the file (derived from `run_state.commit_interval`,
+    /// ADR 0059).
+    pub switch_timeout: std::time::Duration,
+    /// How long the writer's `RESTART` checkpoint waits for readers of an old
+    /// snapshot (derived from `run_state.commit_interval`, ADR 0059).
+    pub wal_restart_wait: std::time::Duration,
 }
 
 impl Default for RunStateOptions {
     fn default() -> Self {
+        let waits = crate::waits::Waits::catalog_defaults();
         Self {
             vfs: None,
             durability: Durability::default(),
@@ -348,6 +352,8 @@ impl Default for RunStateOptions {
             clock: Clock::system(),
             metrics: None,
             secure_delete: true,
+            switch_timeout: waits.run_state_switch,
+            wal_restart_wait: waits.wal_restart_wait,
         }
     }
 }
@@ -543,6 +549,13 @@ pub enum Syncing {
     /// acknowledges: the default.
     #[default]
     Required,
+    /// An explicit program-level one-off call ("a call no page will make
+    /// again", such as `key_value_store.set` outside a handler or
+    /// `run.add_seed`): commits at the end of its group under the effective
+    /// `run_state.batch.sync` policy like [`Self::Required`], while classifying
+    /// a batch sealed solely for one-off calls separately from unrelated early
+    /// seals on `F2.batches` (ADR 0140, ADR 0142).
+    OneOff,
     /// As `Required`, its group also declaring how the Run's charges reach
     /// the file ([`Charges`]) when the file does not yet: the start of a
     /// Run whose claims defer their charges, so that no claim's group syncs
@@ -568,11 +581,19 @@ pub enum Syncing {
         /// The bytes of the rows it writes, towards `run_state.batch.bytes`.
         bytes: u64,
     },
-    /// An Effect's sent mark (ADR 0106): synced before it is answered at
-    /// every level but `off`, `fast`'s and `periodic`'s included, so no
-    /// outside action follows a mark a power cut may take (ADR 0138's note
-    /// of #1550). At `fast`, its group commits on the writer's connection
-    /// switched to `synchronous=FULL`, then switched back.
+    /// An Effect's sent mark (ADR 0106): differs from ordinary Run writes,
+    /// which follow the chosen `run_state.durability` / `run_state.batch.sync`
+    /// policy (`each`, `interval`, `never`, `off`). A sent mark always commits
+    /// as a barrier before answering (even at `off`) and always synchronizes
+    /// before answering at every level except `off`, `fast` (effective sync
+    /// `never`) and `periodic` (effective sync `interval`) included, so no
+    /// covered command goes out after a mark a power cut may lose (ADR 0138's
+    /// note of #1550). At effective sync `never`, its group commits on the
+    /// writer's connection switched temporarily to `synchronous=FULL` and then
+    /// switched back to `synchronous=NORMAL`, leaving ordinary writes on their
+    /// chosen policy. If the transition into `synchronous=FULL`, the commit,
+    /// or the required sync fails, the whole group fails without acknowledging
+    /// the mark so the caller withholds the covered command.
     Sent,
 }
 
@@ -647,13 +668,24 @@ impl RunStateError {
     }
 }
 
+/// What running one queued write inside the open transaction did.
+pub(super) enum WriteOutcome {
+    /// Its savepoint succeeded and released into the transaction,
+    /// contributing `bytes` of accepted row data toward `run_state.batch.bytes`.
+    Applied { bytes: u64 },
+    /// It failed recoverably and its savepoint rolled back alone.
+    RolledBack,
+    /// It met a storage error or ended the transaction: the whole group
+    /// must stop, roll back where possible, and fail every member with
+    /// this cause.
+    EndedGroup(RunStateError),
+}
+
 type Completion = Box<dyn FnOnce(Result<(), RunStateError>) + Send>;
 /// A write: given the transaction, it runs its work and answers how to
-/// report it once the commit ends, and the failure that ends its group when
-/// its work met a full disk or an I/O error or left the transaction in a
-/// state the writer cannot know; given none, it reports the failure only.
-type QueuedWrite =
-    Box<dyn FnOnce(Option<Running<'_>>) -> (Completion, Option<RunStateError>) + Send>;
+/// report it once the commit ends, and the outcome of running its savepoint;
+/// given none, it reports the failure only.
+type QueuedWrite = Box<dyn FnOnce(Option<Running<'_>>) -> (Completion, WriteOutcome) + Send>;
 
 /// What a write runs in: the transaction open on the writer's connection,
 /// the run file's path, and the watch of the writer's writes, once one is
@@ -717,7 +749,7 @@ impl Queued {
     /// A tick of the idle writer's timer.
     fn tick() -> Self {
         Self {
-            write: Box::new(|_| (Box::new(|_| {}), None)),
+            write: Box::new(|_| (Box::new(|_| {}), WriteOutcome::Applied { bytes: 0 })),
             job: Job::Tick,
             syncing: Syncing::Deferred { charged: 0 },
         }
@@ -732,7 +764,7 @@ fn preparation() -> (QueuedWrite, oneshot::Receiver<Result<(), RunStateError>>) 
         let completion: Completion = Box::new(move |prepared: Result<(), RunStateError>| {
             let _ = answer.send(prepared);
         });
-        (completion, None)
+        (completion, WriteOutcome::Applied { bytes: 0 })
     });
     (job, answered)
 }
@@ -758,9 +790,27 @@ where
     F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     H: Send + 'static,
 {
+    queued_counting(
+        move |connection| work(connection).map(|answer| (answer, 0)),
+        held,
+    )
+}
+
+/// As [`queued_holding`], with `work` also reporting the bytes of accepted row
+/// data it wrote inside its savepoint; rolled-back and aborted writes
+/// contribute zero bytes (ADR 0142).
+fn queued_counting<T, F, H>(
+    work: F,
+    held: H,
+) -> (QueuedWrite, oneshot::Receiver<Result<T, RunStateError>>)
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    H: Send + 'static,
+{
     let (answer, answered) = oneshot::channel();
     let job: QueuedWrite = Box::new(move |transaction: Option<Running<'_>>| {
-        let mut ends_group = None;
+        let mut outcome = WriteOutcome::Applied { bytes: 0 };
         let done = match transaction {
             Some(Running {
                 connection,
@@ -770,15 +820,23 @@ where
                 if let Some(watch) = watch {
                     watch.began();
                 }
-                run_in_savepoint(connection, work).map_err(|Failed { error, ended }| {
-                    if let Some(watch) = watch {
-                        watch.failed();
+                match run_in_savepoint(connection, work) {
+                    Ok((value, bytes)) => {
+                        outcome = WriteOutcome::Applied { bytes };
+                        Ok(value)
                     }
-                    if ended {
-                        ends_group = Some(commit_error(path, &error));
+                    Err(Failed { error, ended }) => {
+                        if let Some(watch) = watch {
+                            watch.failed();
+                        }
+                        outcome = if ended {
+                            WriteOutcome::EndedGroup(commit_error(path, &error))
+                        } else {
+                            WriteOutcome::RolledBack
+                        };
+                        Err(sqlite_error(path, &error))
                     }
-                    sqlite_error(path, &error)
-                })
+                }
             }
             None => Err(RunStateError::Closed),
         };
@@ -786,7 +844,7 @@ where
             let _ = answer.send(committed.and(done));
             drop(held);
         });
-        (completion, ends_group)
+        (completion, outcome)
     });
     (job, answered)
 }
@@ -820,6 +878,19 @@ impl ReservedWrite {
         self.write_with(Syncing::Required, work)
     }
 
+    /// As [`ReservedWrite::write`], classified as an explicit program-level
+    /// one-off call ([`Syncing::OneOff`]).
+    pub fn write_one_off<T, F>(
+        self,
+        work: F,
+    ) -> impl Future<Output = Result<T, RunStateError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.write_with(Syncing::OneOff, work)
+    }
+
     /// As [`ReservedWrite::write`], its commit synced as `syncing` says.
     pub fn write_with<T, F>(
         self,
@@ -831,6 +902,27 @@ impl ReservedWrite {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         let (write, answered) = queued(work);
+        let mailbox = self.0.send(Queued {
+            write,
+            job: Job::Write,
+            syncing,
+        });
+        async move { await_answer(&mailbox, answered).await }
+    }
+
+    /// As [`ReservedWrite::write_with`], with `work` returning the bytes of
+    /// accepted row data it wrote inside its savepoint for
+    /// `run_state.batch.bytes`; a rolled-back savepoint contributes zero bytes.
+    pub fn write_counting<T, F>(
+        self,
+        syncing: Syncing,
+        work: F,
+    ) -> impl Future<Output = Result<T, RunStateError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    {
+        let (write, answered) = queued_counting(work, ());
         let mailbox = self.0.send(Queued {
             write,
             job: Job::Write,
@@ -856,6 +948,40 @@ async fn await_answer<T>(
     }
 }
 
+/// Shared live snapshot of the writer's open batch, updated on the writer
+/// thread when a batch opens, accumulates accepted row bytes, commits, or
+/// aborts, so the crawl's Run state can inspect pending batch occupancy
+/// without adding a round trip or lock.
+#[derive(Debug, Default)]
+pub(super) struct OpenBatchTelemetry {
+    open: crate::sync::AtomicBool,
+    bytes: crate::sync::AtomicU64,
+}
+
+impl OpenBatchTelemetry {
+    pub(super) fn opened(&self) {
+        self.bytes.store(0, crate::sync::Ordering::Release);
+        self.open.store(true, crate::sync::Ordering::Release);
+    }
+
+    pub(super) fn set_bytes(&self, bytes: u64) {
+        self.bytes.store(bytes, crate::sync::Ordering::Release);
+    }
+
+    pub(super) fn closed(&self) {
+        self.open.store(false, crate::sync::Ordering::Release);
+        self.bytes.store(0, crate::sync::Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(crate::sync::Ordering::Acquire)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(crate::sync::Ordering::Acquire)
+    }
+}
+
 /// The writer of one run file: a handle to its actor, which any task may
 /// clone and send writes to.
 #[derive(Clone, Debug)]
@@ -867,6 +993,8 @@ pub struct RunState {
     readers: std::sync::Arc<RunStateReaders>,
     batches: std::sync::Arc<batch::Batches>,
     per_attempt: bool,
+    has_batch_threshold: bool,
+    open_batch: std::sync::Arc<OpenBatchTelemetry>,
     memory_budget: u64,
     watching: Watching,
     ending: batch_end::Ending,
@@ -928,7 +1056,22 @@ impl RunState {
             options.vfs.clone(),
             owner.blocking_threads(),
             state_owner.clone(),
+            options.switch_timeout,
         ));
+        let open_batch = std::sync::Arc::new(OpenBatchTelemetry::default());
+        let has_batch_threshold = !options.durability.per_attempt
+            && !matches!(
+                (
+                    options.durability.pages,
+                    options.durability.interval,
+                    options.durability.bytes,
+                ),
+                (
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                )
+            );
         let mut writer = Writer {
             connection: WriterConnection {
                 connection,
@@ -956,7 +1099,12 @@ impl RunState {
                 watching: std::sync::Arc::clone(&watching),
                 ending: std::sync::Arc::clone(&ending),
             },
-            batching: open_batch::Batching::of(options, owner, &mailbox),
+            batching: open_batch::Batching::of(
+                options,
+                owner,
+                &mailbox,
+                std::sync::Arc::clone(&open_batch),
+            ),
             // The idle writer's timer at `periodic`, which ends with the
             // writer.
             _idle_timer: idle_timer(owner, options, &mailbox),
@@ -978,6 +1126,8 @@ impl RunState {
             readers,
             batches: std::sync::Arc::new(batch::Batches::new()),
             per_attempt: options.durability.per_attempt,
+            has_batch_threshold,
+            open_batch,
             memory_budget: options.memory_budget,
             watching,
             ending,
@@ -997,6 +1147,26 @@ impl RunState {
     /// is in the file before its fetch.
     pub fn per_attempt(&self) -> bool {
         self.per_attempt
+    }
+
+    /// Whether at least one batch threshold (`pages`, `interval`, or `bytes`)
+    /// is active on the batched path (`!per_attempt`). When `false` on the
+    /// batched path, memory pressure and budget exhaustion must write pending
+    /// changes before evicting retained state (ADR 0142, #4780).
+    pub fn has_batch_threshold(&self) -> bool {
+        self.has_batch_threshold
+    }
+
+    /// Whether the writer currently holds an open uncommitted batch
+    /// transaction.
+    pub fn has_open_batch(&self) -> bool {
+        self.open_batch.is_open()
+    }
+
+    /// Accepted row bytes accumulated in the currently open uncommitted batch
+    /// transaction, or 0 when no batch is open.
+    pub fn open_batch_bytes(&self) -> u64 {
+        self.open_batch.bytes()
     }
 
     /// The most bytes of what its writes wrote that the Run keeps in
@@ -1053,12 +1223,31 @@ impl RunState {
 
     /// Runs `work` in the writer's next commit, grouped with every write
     /// queued beside it, and answers what it returned once that commit is
-    /// acknowledged. An error of `work` rolls back its own changes only.
+    /// acknowledged.
+    ///
+    /// # Caller recovery
+    ///
+    /// - **Recoverable single-write error** (`Sqlite` while the group
+    ///   transaction stays intact): only `work`'s savepoint rolls back;
+    ///   sibling writes in the group still commit, and the caller may fix its
+    ///   input or retry without restarting the Run.
+    /// - **Storage failure** (`Storage`: full disk, I/O error, or corruption
+    ///   indication) or **premature transaction termination** (`Sqlite` when
+    ///   SQLite ended the transaction): execution of the group stops at once,
+    ///   no tail write runs, the transaction rolls back where possible, and
+    ///   every waiting member receives the preserved failure with zero commit
+    ///   acknowledgements. On `Storage`, the Run attempts the small stop
+    ///   record: if that commits, the Run reopens `stopped` and `incomplete`
+    ///   and resumes from its last committed batch; if the stop record fails
+    ///   too, waiting callers receive `resources_exhausted` and later
+    ///   inspection reports `run_interrupted`.
     ///
     /// # Errors
     ///
-    /// `Sqlite` when `work` or the commit failed, `Fenced` when the file
-    /// holds another run epoch, `Closed` when the writer has stopped.
+    /// `Sqlite` when `work` failed or the transaction terminated prematurely,
+    /// `Storage` when the disk filled or reported an I/O or corruption error,
+    /// `Fenced` when the file holds another run epoch, `Closed` when the
+    /// writer has stopped.
     ///
     /// # Cancel safety
     ///
@@ -1072,9 +1261,35 @@ impl RunState {
         self.queue(work, Job::Write, Syncing::Required).await
     }
 
+    /// Runs `work` as [`RunState::write`] does, classified as an explicit
+    /// program-level one-off call ([`Syncing::OneOff`]): commits at the end of
+    /// its group under the effective `run_state.batch.sync` policy, counted
+    /// separately from unrelated early seals on `F2.batches` (ADR 0140,
+    /// ADR 0142).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::write`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`RunState::write`]'s.
+    pub async fn write_one_off<T, F>(&self, work: F) -> Result<T, RunStateError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.queue(work, Job::Write, Syncing::OneOff).await
+    }
+
     /// Runs `work` as [`RunState::write`] does, its commit synced as
     /// `syncing` says: a deferred write is answered once its commit is in
-    /// the file, before a sync, at `full` too.
+    /// the file, before a sync, at `full` too; an Effect's sent mark
+    /// ([`Syncing::Sent`]) always commits before answering (including at
+    /// `off`) and syncs before answering at every policy except `off`,
+    /// failing the group if the transition into `synchronous=FULL`, the
+    /// commit, or the required sync fails, while leaving ordinary writes on
+    /// their chosen durability policy.
     ///
     /// # Errors
     ///
@@ -1089,6 +1304,34 @@ impl RunState {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         self.queue(work, Job::Write, syncing).await
+    }
+
+    /// As [`RunState::write_with`], with `work` returning the bytes of
+    /// accepted row data it wrote inside its savepoint for
+    /// `run_state.batch.bytes`; a rolled-back savepoint contributes zero bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::write`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`RunState::write`]'s.
+    pub async fn write_counting<T, F>(&self, syncing: Syncing, work: F) -> Result<T, RunStateError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    {
+        let (write, answered) = queued_counting(work, ());
+        self.mailbox
+            .send(Queued {
+                write,
+                job: Job::Write,
+                syncing,
+            })
+            .await
+            .map_err(|_| RunStateError::Closed)?;
+        await_answer(&self.mailbox, answered).await
     }
 
     /// Runs `work` as [`RunState::write_with`] does, its commit deferred
@@ -1361,6 +1604,29 @@ impl WriterConnection {
     }
 }
 
+/// How a group's Effect sent mark (`Syncing::Sent`) affects syncing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SentSync {
+    /// No synced sent mark in the group (or at `off`, where sync is omitted).
+    None,
+    /// Group holds a sent mark that syncs without switching pragmas (`each` or
+    /// `interval`).
+    Required,
+    /// Group holds a sent mark at effective sync `never`, and the writer's
+    /// connection has already been switched to `synchronous=FULL`.
+    SwitchedToFull,
+}
+
+impl SentSync {
+    pub(super) const fn needs_sync(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) const fn already_full(self) -> bool {
+        matches!(self, Self::SwitchedToFull)
+    }
+}
+
 /// The writer's actor: its connections, what it knows of its syncs and
 /// charges, and, at a level that batches attempts, its open batch.
 struct Writer {
@@ -1398,23 +1664,44 @@ impl Writer {
             .iter()
             .any(|queued| matches!(queued.job, Job::Warm(_)))
         {
-            self.commit_open_batch();
+            let _ = self.commit_open_batch();
             self.connection.warm(&mut group, &self.path);
         }
         let seals = without_seals(&mut group);
-        let sent = self.syncs_sent(&group, last);
-        let switched = sent && self.switch_to_full();
+        let sent = match self.prepare_sent_sync(&group) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.fail_group(group, last, &error);
+                for seal in seals {
+                    seal(None).0(Err(error.clone()));
+                }
+                for queued in refused {
+                    (queued.write)(None).0(Err(RunStateError::Closed));
+                }
+                return if last {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                };
+            }
+        };
         if self.batching.is_some() {
-            self.batch(group, ticked, last, sent);
-            self.seal(seals);
+            match self.batch(group, ticked, last, sent) {
+                Ok(()) => self.seal(seals),
+                Err(error) => {
+                    for seal in seals {
+                        seal(None).0(Err(error.clone()));
+                    }
+                }
+            }
         } else {
-            self.commit_each(group, ticked, last, sent);
+            let result = self.commit_each(group, ticked, last, sent);
             // Each write committed in its group, answered once it did.
             for seal in seals {
-                seal(None).0(Ok(()));
+                seal(None).0(result.clone());
             }
         }
-        if switched {
+        if sent.already_full() && !last {
             self.switch_back();
         }
         for queued in refused {
@@ -1427,21 +1714,46 @@ impl Writer {
         }
     }
 
+    /// Fails every unrun write of `group` with `error`, recording rolled-back
+    /// attempts and signaling storage failures when `error` is a storage fault.
+    pub(super) fn fail_group(&self, group: Vec<Queued>, last: bool, error: &RunStateError) {
+        if !last && matches!(error, RunStateError::Storage { .. }) {
+            let attempts = u64::try_from(group.len()).unwrap_or(u64::MAX);
+            self.signals.record_rolled_back(attempts, 0);
+        }
+        self.signals.failed(&self.path, error);
+        for queued in group {
+            (queued.write)(None).0(Err(error.clone()));
+        }
+    }
+
     /// Commits `group` in a transaction of its own, each attempt a batch of
     /// its own (`run_state.batch.per_attempt`).
-    fn commit_each(&mut self, group: Vec<Queued>, ticked: bool, last: bool, sent: bool) {
+    fn commit_each(
+        &mut self,
+        group: Vec<Queued>,
+        ticked: bool,
+        last: bool,
+        sent: SentSync,
+    ) -> Result<(), RunStateError> {
         let mut planned = match &self.interval {
             Some(interval) => interval.plan(ticked, last),
             None => self.deferral.plan(&group),
         };
-        planned.synced |= sent;
+        planned.synced |= sent.needs_sync();
         // A tick with nothing committed unsynced commits nothing.
         let idle =
             group.is_empty() && !self.interval.as_ref().is_some_and(|interval| interval.owed);
         if idle {
-            return;
+            return Ok(());
         }
-        let synced_stop = self.synced_stop(last);
+        let synced_stop = match self.synced_stop(last, sent.already_full()) {
+            Ok(synced) => synced,
+            Err(error) => {
+                self.fail_group(group, last, &error);
+                return Err(error);
+            }
+        };
         let clean = self.marked && synced_stop;
         let group: Vec<QueuedWrite> = group.into_iter().map(|queued| queued.write).collect();
         let on = self.connection.for_group(planned.synced);
@@ -1449,43 +1761,42 @@ impl Writer {
             declare: self.deferral.declaring(planned.declare),
             clean,
         };
-        if let Some(declared) = commit_group(
+        let declared = commit_group(
             on,
             &self.path,
             (self.epoch, marks),
             group,
             last,
             &self.signals,
-        ) {
-            self.deferral.committed(planned, declared);
-            self.committed(planned.synced, last);
+        )?;
+        self.deferral.committed(planned, declared);
+        self.committed(planned.synced, last);
+        Ok(())
+    }
+
+    /// Determines whether `group` holds an Effect's sent mark that must sync
+    /// before answering (every level except `off`), and at effective sync
+    /// `never` switches the writer's connection to `synchronous=FULL` first
+    /// (committing any open batch before changing the pragma). Returns `Err`
+    /// when committing the open batch or changing the pragma fails so the
+    /// caller fails `group` without committing unsynced.
+    fn prepare_sent_sync(&mut self, group: &[Queued]) -> Result<SentSync, RunStateError> {
+        let has_sent = self.durability.sync != BatchSync::Off
+            && group.iter().any(|queued| queued.syncing == Syncing::Sent);
+        if !has_sent {
+            return Ok(SentSync::None);
         }
-    }
-
-    /// Whether `group` holds an Effect's sent mark that syncs: at every
-    /// level but `off`. The writer's `last` write syncs at every level
-    /// already.
-    fn syncs_sent(&self, group: &[Queued], last: bool) -> bool {
-        !last
-            && self.durability.sync != BatchSync::Off
-            && group.iter().any(|queued| queued.syncing == Syncing::Sent)
-    }
-
-    /// Switches the writer's connection to `synchronous=FULL` for a group
-    /// that holds a sent mark at `fast`, whose connection syncs nothing:
-    /// whether it switched. A connection switches outside a transaction
-    /// only, so a batch open on it commits first.
-    fn switch_to_full(&mut self) -> bool {
         if self.durability.sync != BatchSync::Never {
-            return false;
+            return Ok(SentSync::Required);
         }
         if self.batching.is_some() {
-            self.commit_open_batch();
+            self.commit_open_batch()?;
         }
         self.connection
             .connection
             .pragma_update(None, "synchronous", "FULL")
-            .is_ok()
+            .map(|()| SentSync::SwitchedToFull)
+            .map_err(|error| commit_error(&self.path, &error))
     }
 
     /// Switches the writer's connection back to `fast`'s
@@ -1500,19 +1811,29 @@ impl Writer {
         }
     }
 
-    /// Whether the writer's `last` write syncs at a level that syncs
-    /// nothing else, having switched its connection to `synchronous=FULL`:
-    /// a clean stop commits synced at every level, `fast`'s and `off`'s
-    /// included, and `off`'s clears the mark: its sync covers the WAL,
-    /// which no checkpoint copies then (#2117). No transaction may be open
-    /// on the connection.
-    fn synced_stop(&self, last: bool) -> bool {
-        last && matches!(self.durability.sync, BatchSync::Never | BatchSync::Off)
-            && self
-                .connection
-                .connection
-                .pragma_update(None, "synchronous", "FULL")
-                .is_ok()
+    /// Switches the writer's connection to `synchronous=FULL` for its `last`
+    /// write at a level that syncs nothing else (`never` or `off`), unless
+    /// `already_full` is set by an earlier [`Self::prepare_sent_sync`]: a clean
+    /// stop commits synced at every level, and `off`'s clears the unclean
+    /// mark. No transaction may be open on the connection. Returns `Err` when
+    /// the transition fails so the stop does not silently commit unsynced or
+    /// clear the unclean mark.
+    pub(super) fn synced_stop(
+        &self,
+        last: bool,
+        already_full: bool,
+    ) -> Result<bool, RunStateError> {
+        if !last || !matches!(self.durability.sync, BatchSync::Never | BatchSync::Off) {
+            return Ok(false);
+        }
+        if already_full {
+            return Ok(true);
+        }
+        self.connection
+            .connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map(|()| true)
+            .map_err(|error| commit_error(&self.path, &error))
     }
 
     /// Notes a commit, `synced` or not, the writer's `last` or not.
@@ -1564,7 +1885,9 @@ impl Deferral {
         let mut charged = 0_u64;
         for queued in group {
             match queued.syncing {
-                Syncing::Required | Syncing::Attempt { .. } | Syncing::Sent => required = true,
+                Syncing::Required | Syncing::OneOff | Syncing::Attempt { .. } | Syncing::Sent => {
+                    required = true;
+                }
                 Syncing::Declaring => {
                     required = true;
                     declaring = true;
@@ -1868,7 +2191,7 @@ fn open_file(
         .open(&Opening {
             folder: Folder::Exists,
             access: Access::Create,
-            wait: Wait::Switch(SWITCH_TIMEOUT),
+            wait: Wait::Switch(options.switch_timeout),
             durability: connection_durability(options.durability.synchronous(), opening),
             // Beneath every owner, so a commit beside the writer's jobs
             // counts too (ADR 0140).
@@ -1891,6 +2214,24 @@ fn open_file(
     Ok(connection)
 }
 
+/// Whether `connection` holds an `unclean` mark written at
+/// `run_state.durability: off`, returning `Ok(false)` when no `unclean` table
+/// exists yet (a file with no schema yet, or a Run that never ran at `off`).
+pub(crate) fn has_unclean_mark(connection: &Connection) -> rusqlite::Result<bool> {
+    let exists = connection
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unclean'")?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Ok(false);
+    }
+    connection
+        .prepare_cached("SELECT count(*) FROM unclean")?
+        .query_row([], |row| row.get::<_, i64>(0))
+        .map(|marks| marks > 0)
+}
+
 /// Whether the run file at `path`, opened through the VFS `vfs`, is one a
 /// crash left at `off` (ADR 0138): it holds the "unclean" mark, or it is
 /// damaged and the Run's Durability level is `durability`, `off`, at which
@@ -1911,10 +2252,7 @@ pub(crate) fn unclean(
     // the file stays as its writer left it.
     let marked = opened.and_then(|connection| {
         sqlite_store::no_checkpoint_on_close(&connection)?;
-        connection
-            .prepare_cached("SELECT count(*) FROM unclean")?
-            .query_row([], |row| row.get::<_, i64>(0))
-            .map(|marks| marks > 0)
+        has_unclean_mark(&connection)
     });
     match marked {
         Ok(marked) => Ok(marked),
@@ -1925,8 +2263,6 @@ pub(crate) fn unclean(
             {
                 Ok(true)
             }
-            // A file of no table yet, or of a Run that never ran at `off`.
-            _ if error.to_string().starts_with("no such table") => Ok(false),
             _ => Err(sqlite_error(path, &error)),
         },
     }
@@ -2032,6 +2368,9 @@ where
                 error,
                 ended: false,
             }),
+            Err(rollback_error) if sqlite_store::is_storage(&rollback_error) => {
+                Err(ended(rollback_error))
+            }
             Err(_) => Err(ended(error)),
         },
     }
@@ -2075,9 +2414,8 @@ fn commit_group(
     group: Vec<QueuedWrite>,
     last: bool,
     signals: &Signals,
-) -> Option<bool> {
+) -> Result<bool, RunStateError> {
     let grouped = u64::try_from(group.len().saturating_sub(1)).unwrap_or(u64::MAX);
-    let mut declared = None;
     let watch = signals.watch();
     let running = Running {
         connection,
@@ -2085,12 +2423,11 @@ fn commit_group(
         watch,
     };
     let ending = signals.ending();
-    let (completions, committed) = match commit_writes(running, ending, (epoch, marks), group) {
+    let (completions, outcome) = match commit_writes(running, ending, (epoch, marks), group) {
         Ok((completions, declaring)) => {
-            declared = Some(declaring);
             signals.work.count_many(Row::RunTransactions, grouped);
             signals.commits.send_modify(|count| *count += 1);
-            (completions, Ok(()))
+            (completions, Ok(declaring))
         }
         Err((completions, error)) => {
             if !last && matches!(error, RunStateError::Storage { .. }) {
@@ -2101,10 +2438,11 @@ fn commit_group(
             (completions, Err(error))
         }
     };
+    let committed = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
     for completion in completions {
         completion(committed.clone());
     }
-    declared
+    outcome
 }
 
 impl Signals {
@@ -2168,9 +2506,9 @@ fn commit_writes(
     let mut completions = Vec::with_capacity(group.len());
     let mut jobs = group.into_iter();
     for job in jobs.by_ref() {
-        let (completion, ends_group) = job(Some(running));
+        let (completion, outcome) = job(Some(running));
         completions.push(completion);
-        if let Some(error) = ends_group {
+        if let WriteOutcome::EndedGroup(error) = outcome {
             // The rest of the group never runs: in a transaction SQLite
             // ended, each of its statements would commit on its own.
             completions.extend(jobs.map(|job| job(None).0));
@@ -2242,14 +2580,62 @@ fn finish(connection: &Connection, path: &Path, marks: Marks) -> Result<bool, Ru
         }
     });
     // A commit that fails leaves the transaction open: it is rolled back,
-    // as SQLite advises (ADR 0122).
+    // as SQLite advises (ADR 0122). When `COMMIT` failed specifically on
+    // `SQLITE_IOERR_FSYNC`, SQLite already wrote the commit frame to `-wal`
+    // before `xSync` failed; overwrite that orphaned tail frame without
+    // changing logical data so reopening under `NO_CKPT_ON_CLOSE` cannot
+    // resurrect the unacknowledged commit.
     match written.and_then(|()| run_cached(connection, "COMMIT")) {
         Ok(()) => Ok(declared),
         Err(error) => {
             roll_back(connection);
+            if is_fsync_error(&error) {
+                discard_unsynced_wal_tail(connection);
+            }
             Err(commit_error(path, &error))
         }
     }
+}
+
+/// Whether `error` is SQLite's `SQLITE_IOERR_FSYNC`: WAL frames (including the
+/// commit frame) were appended to `-wal` before `xSync` failed.
+fn is_fsync_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC
+    )
+}
+
+/// Best-effort overwrite of the first orphaned WAL frame left past
+/// `hdr.mxFrame` by a failed `xSync`, rewriting page 1 with its unchanged
+/// `user_version` at `synchronous=OFF` to break the orphaned cumulative WAL
+/// checksum chain without changing logical data or calling `xSync`, then
+/// restoring the connection's prior `synchronous` level.
+fn discard_unsynced_wal_tail(connection: &Connection) {
+    let Ok(prior_synchronous) =
+        connection.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+    else {
+        return;
+    };
+    let Ok(version) =
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+    else {
+        return;
+    };
+    if connection
+        .pragma_update(None, "synchronous", "OFF")
+        .is_err()
+    {
+        return;
+    }
+    let _ = run_cached(connection, "BEGIN IMMEDIATE")
+        .and_then(|()| connection.pragma_update(None, "user_version", version))
+        .and_then(|()| run_cached(connection, "COMMIT"));
+    if !connection.is_autocommit() {
+        roll_back(connection);
+    }
+    let _ = connection.pragma_update(None, "synchronous", prior_synchronous);
 }
 
 /// Rolls back the transaction open on `connection`. SQLite may have rolled

@@ -59,7 +59,15 @@ export function hasSdkHandlers(
   options: SdkHandlerOptions,
   specs: readonly SdkHandlerSpec[] = SDK_HANDLER_SPECS,
 ): boolean {
-  return specs.some((spec) => readHandlerMap(options, spec.option) !== undefined);
+  return firstSdkHandlerSpec(options, specs) !== undefined;
+}
+
+/** The first Plugin kind spec whose handler map in `options` declares at least one handler. */
+export function firstSdkHandlerSpec(
+  options: SdkHandlerOptions,
+  specs: readonly SdkHandlerSpec[] = SDK_HANDLER_SPECS,
+): SdkHandlerSpec | undefined {
+  return specs.find((spec) => readHandlerMap(options, spec.option) !== undefined);
 }
 
 /** The `hello.handlers` map declaring registered SDK handler names by kind. */

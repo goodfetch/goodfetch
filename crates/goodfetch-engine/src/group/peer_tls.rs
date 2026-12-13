@@ -235,7 +235,7 @@ impl ServerCertVerifier for Pinned {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(crate::tls::ring_provider())
 }
 
 /// The group's certificate authority as rustls's only root.

@@ -706,6 +706,17 @@
       ]
     },
     {
+      "id": "command:locator.aria-snapshot",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:locator.blur",
       "kind": "command",
       "area": 11,
@@ -993,6 +1004,17 @@
     },
     {
       "id": "command:notification.unsubscribe",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:page.aria-snapshot",
       "kind": "command",
       "area": 11,
       "milestone": null,
@@ -6382,6 +6404,17 @@
       ]
     },
     {
+      "id": "operation:locator.aria_snapshot",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.blur",
       "kind": "operation",
       "area": 5,
@@ -6759,6 +6792,17 @@
       "id": "operation:page.add_init_script",
       "kind": "operation",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.aria_snapshot",
+      "kind": "operation",
+      "area": 9,
       "milestone": null,
       "status": "active",
       "products": [
@@ -8553,6 +8597,17 @@
     },
     {
       "id": "row:AI-45",
+      "kind": "row",
+      "area": 9,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "row:AI-46",
       "kind": "row",
       "area": 9,
       "milestone": null,
@@ -14183,6 +14238,17 @@
       ]
     },
     {
+      "id": "setting:identified.signature_profile",
+      "kind": "setting",
+      "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:identified.signing_key",
       "kind": "setting",
       "area": 8,
@@ -16286,6 +16352,16 @@
     },
     {
       "id": "sink:gcs",
+      "kind": "sink",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "sink:mongodb",
       "kind": "sink",
       "area": 6,
       "milestone": null,
@@ -23888,6 +23964,17 @@
       ]
     },
     {
+      "id": "story:13-43",
+      "kind": "story",
+      "area": 13,
+      "milestone": "M4 Everything else",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:13-44",
       "kind": "story",
       "area": 13,
@@ -24024,6 +24111,17 @@
       "kind": "story",
       "area": 14,
       "milestone": "M1 Core",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:14-19",
+      "kind": "story",
+      "area": 14,
+      "milestone": "M2 Client surfaces",
       "status": "active",
       "products": [
         "collie",

@@ -52,6 +52,15 @@ impl CrawlPolicy {
         }
     }
 
+    /// Applies any tightened Operator policy caps from `resolved` downward-only
+    /// without widening a bound already held by this crawl (ADR 0031).
+    pub(crate) fn tighten_from(&mut self, resolved: &Resolved) {
+        let next = Self::of(resolved);
+        self.handler_timeout = self.handler_timeout.min(next.handler_timeout);
+        self.retry_max = self.retry_max.min(next.retry_max);
+        self.handler_concurrency = self.handler_concurrency.min(next.handler_concurrency);
+    }
+
     /// A work item's lease: the handler's timeout plus a margin of the
     /// larger of 10 s and a tenth of it (spec #213).
     pub(crate) fn lease_length(&self) -> Duration {

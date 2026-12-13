@@ -780,9 +780,15 @@ class ConnectionIdentifiedSettings(TypedDict):
     """The `identified` settings of `Settings`."""
 
     signature_agent: NotRequired[str | None]
-    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
 
     `identified.signature_agent`.
+    """
+
+    signature_profile: NotRequired[Literal["cloudflare", "ietf_01"]]
+    """The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+
+    `identified.signature_profile`.
     """
 
     signing_key: NotRequired[str | None]
@@ -882,6 +888,9 @@ class PluginsEntryApproved(TypedDict):
     page_script: NotRequired[list[str]]
     """The domains whose pages it may run script in."""
 
+    remote_fetch_vendor: NotRequired[bool]
+    """Whether a Fetch backend may delegate fetch calls to a remote fetch vendor."""
+
     secret_values: NotRequired[list[str]]
     """The Secret references whose value it may receive."""
 
@@ -893,9 +902,6 @@ class PluginsEntryApproved(TypedDict):
 
     target_connections: NotRequired[bool]
     """Whether a third-party Fetch backend may connect to its call's target itself."""
-
-    unblocker: NotRequired[bool]
-    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class PluginsEntrySpendEntry(TypedDict):
@@ -2401,9 +2407,15 @@ class RunIdentifiedSettings(TypedDict):
     """The `identified` settings of `RunSettings`."""
 
     signature_agent: NotRequired[str | None]
-    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
 
     `identified.signature_agent`.
+    """
+
+    signature_profile: NotRequired[Literal["cloudflare", "ietf_01"]]
+    """The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+
+    `identified.signature_profile`.
     """
 
     signing_key: NotRequired[str | None]
@@ -3305,9 +3317,15 @@ class SessionIdentifiedSettings(TypedDict):
     """The `identified` settings of `SessionSettings`."""
 
     signature_agent: NotRequired[str | None]
-    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    """Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent` in the wire form `identified.signature_profile` chooses (`sf-string` under `cloudflare`, the default, or `sf-dictionary` under `ietf_01`): the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
 
     `identified.signature_agent`.
+    """
+
+    signature_profile: NotRequired[Literal["cloudflare", "ietf_01"]]
+    """The Web Bot Auth wire profile an `identified` Session uses for `Signature-Agent`: `cloudflare` (the default), emitting an RFC 9651 string (`"<url>"`) and covering `("@authority" "signature-agent")` for live Cloudflare edge interoperability; or `ietf_01`, emitting an RFC 9651 dictionary (`sig1="<url>"`) and covering `("@authority" "signature-agent";key="sig1")` per `draft-ietf-webbotauth-httpsig-protocol-01`. Resolved once when the Session opens. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+
+    `identified.signature_profile`.
     """
 
     signing_key: NotRequired[str | None]

@@ -32,6 +32,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 43
+title = "As an edge developer, I want a handler the engine may call while no call of my program is in flight to fail at once with `edge_handlers_unsupported`, a `ProgramError` whose `fix` names starting a Recipe on the Daemon, so that my function never waits for a callback after its request died (ADRs 0049, 0077's G3 and G6, 0092)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 44
 title = "As an operator, I want `/livez` and `/readyz` on the ops listener without a token and `/metrics` behind a scoped read-only token, wired into every Supported target's health checks, so that platforms probe the Daemon with no secret in the pod spec (ADR 0050; pain 19)."
 milestone = "M1 Core"

@@ -90,6 +90,17 @@ received (ADR 0079).
 - `stopped`: It stopped before its end, `incomplete`; a crawl's counts the requests it left.
 """
 
+EdgeHandlerKind: TypeAlias = Literal["model_provider", "plugin", "resolve_secret"] | str
+"""A `edge_handler_kind`, a type both Products share (ADR 0095).
+
+Collie's values below; a value this package does not know is kept as
+received (ADR 0079).
+
+- `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
+- `plugin`: A Plugin kind's SDK handler map on `connect()`.
+- `resolve_secret`: A `resolveSecret` callback on `connect()`.
+"""
+
 LimitScope: TypeAlias = Literal["connection", "daemon", "install", "person", "run", "token"] | str
 """A `limit_scope`, a type both Products share (ADR 0095).
 

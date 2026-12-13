@@ -786,6 +786,19 @@ impl RunState {
         self.stored.end_unsent(unsent, ended_at).await
     }
 
+    /// Applies any pending post-ack drained-domain tally decrements queued on
+    /// `Invariants` after `commit_drained_domain` deleted source rows (#4475).
+    pub(crate) fn apply_drained_tally_deltas(&mut self) {
+        let deltas = self.stored.invariants().take_drained_tally_deltas();
+        if deltas.is_empty() {
+            return;
+        }
+        let tally = Arc::make_mut(&mut self.tally);
+        for delta in deltas {
+            tally.apply_drained_domain(delta.deleted_pending, &delta.outcome_decrements);
+        }
+    }
+
     /// The pending work items of `key`, or of every key when `None`, at
     /// most `bound` of each key, in the order its per-domain queue admits
     /// them, as the crawl knows them, with no seal (ADR 0142): the run
@@ -802,6 +815,18 @@ impl RunState {
         key: Option<String>,
         bound: usize,
     ) -> Result<Vec<Waiting>, StateError> {
+        self.apply_drained_tally_deltas();
+        let invariants = self.stored.invariants();
+        let has_draining = invariants.has_draining_out();
+        let has_held = invariants.has_held_incoming();
+        if (has_draining || has_held)
+            && key.as_deref().is_some_and(|k| {
+                (has_draining && invariants.is_draining_out(k))
+                    || (has_held && invariants.is_held_incoming(k))
+            })
+        {
+            return Ok(Vec::new());
+        }
         self.kept.seen(self.stored.commits());
         // Those it leaves out could take a key's whole bound: it reads
         // past them.
@@ -811,10 +836,18 @@ impl RunState {
         } else {
             self.stored.waiting(key.clone(), read, true).await?
         };
-        waiting.retain(|waiting| !self.kept.holds(&waiting.id));
+        let invariants = self.stored.invariants();
+        waiting.retain(|waiting| {
+            !self.kept.holds(&waiting.id)
+                && (!has_draining || !invariants.is_draining_out(&waiting.key))
+                && (!has_held || !invariants.is_held_incoming(&waiting.key))
+        });
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
         for pending in self.kept.pending(key.as_deref()) {
-            if known.insert(pending.id.clone()) {
+            if (!has_draining || !invariants.is_draining_out(&pending.key))
+                && (!has_held || !invariants.is_held_incoming(&pending.key))
+                && known.insert(pending.id.clone())
+            {
                 waiting.push(pending.clone());
             }
         }
@@ -830,6 +863,11 @@ impl RunState {
     ///
     /// The run file's.
     pub(crate) async fn any_pending(&mut self) -> Result<bool, StateError> {
+        self.apply_drained_tally_deltas();
+        let invariants = self.stored.invariants();
+        if invariants.has_draining_out() || invariants.has_held_incoming() {
+            return Ok(true);
+        }
         self.kept.seen(self.stored.commits());
         if self.kept.pending(None).next().is_some() {
             return Ok(true);
@@ -984,6 +1022,91 @@ impl RunState {
     pub(crate) fn spill(&mut self) -> &mut Self {
         self.kept.spill();
         self
+    }
+
+    /// Whether each attempt commits in a batch of its own (`per_attempt`).
+    pub(crate) fn per_attempt(&self) -> bool {
+        self.stored.per_attempt()
+    }
+
+    /// Responds to a Resource governor memory-pressure transition (ADR 0142,
+    /// #4780):
+    /// - When `under_pressure` is `false`, clears the pressure flag so retained
+    ///   state may grow within `run_state.memory.budget` again.
+    /// - When `under_pressure` is `true` with all batch thresholds disabled on
+    ///   the batched path, seals pending changes FIRST before evicting committed
+    ///   state.
+    /// - When `under_pressure` is `true` with an active batch threshold, evicts
+    ///   committed state without bringing the scheduled batch seal forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns a run-file error if sealing pending state fails.
+    pub(crate) async fn handle_memory_pressure(
+        &mut self,
+        under_pressure: bool,
+    ) -> Result<(), StateError> {
+        if self.stored.per_attempt() {
+            return Ok(());
+        }
+        if !under_pressure {
+            if self.stored.under_memory_pressure() {
+                self.stored.set_memory_pressure(false);
+            }
+            return Ok(());
+        }
+        if !self.stored.has_batch_threshold() && self.stored.has_open_batch() {
+            self.seal().await?;
+        }
+        self.stored.set_memory_pressure(true);
+        self.kept.spill();
+        self.revisits.spill();
+        self.stored.evict_committed();
+        Ok(())
+    }
+
+    /// Enforces `run_state.memory.budget` on the batched path when all batch
+    /// thresholds are `none` (ADR 0142, #4780): after an atomic group has been
+    /// allowed to cross the budget, seals pending state before evicting
+    /// committed state down to budget (or completely while under governor
+    /// memory pressure). When any batch threshold is active, returns without
+    /// bringing the scheduled seal forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns a run-file error if sealing pending state fails.
+    pub(crate) async fn enforce_memory_budget(&mut self) -> Result<(), StateError> {
+        if self.stored.per_attempt()
+            || self.stored.has_batch_threshold()
+            || !self.stored.has_open_batch()
+        {
+            return Ok(());
+        }
+        let retained = self
+            .stored
+            .frontier_bytes()
+            .saturating_add(self.kept.bytes())
+            .saturating_add(self.revisits.bytes())
+            .saturating_add(self.stored.open_batch_bytes());
+        let under_pressure = self.stored.under_memory_pressure();
+        if !under_pressure && retained <= self.stored.memory_budget() {
+            return Ok(());
+        }
+        self.seal().await?;
+        if under_pressure {
+            self.kept.spill();
+            self.revisits.spill();
+            self.stored.evict_committed();
+        } else {
+            self.stored.prune_frontier();
+            let _ = self.kept.whole(|| self.stored.frontier_bytes());
+            let _ = self.revisits.holds_whole(|| {
+                self.stored
+                    .frontier_bytes()
+                    .saturating_add(self.kept.bytes())
+            });
+        }
+        Ok(())
     }
 
     /// Keeps each of `ids` out of [`waiting`](Self::waiting) until a read

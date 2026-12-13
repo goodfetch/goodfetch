@@ -234,6 +234,7 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+signature_profile = "cloudflare"
 contact = "https://bot.example/contact"
 
 [settings.saved_identity]
@@ -874,6 +875,7 @@ brand = ["example"]
 [lock.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+signature_profile = "cloudflare"
 contact = "https://bot.example/contact"
 
 [lock.saved_identity]

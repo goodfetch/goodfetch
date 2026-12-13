@@ -68,10 +68,10 @@ The gateway cases, with their `covers`:
 - `a-collie-clients-run-lands-on-collies-engine` (`story:14-14`): ADR 0096's row for a Client, needing Collie.
 - `a-foxhound-clients-run-lands-on-foxhounds-engine` (`story:14-15`): the same row, needing Foxhound.
 - `a-start-naming-a-known-run-id-goes-to-that-runs-engine` (`story:14-17`): a start naming a Run ID the gateway's index holds stays on that run's engine, which answers it with `run_conflict` for its other inputs.
+- `a-recipe-naming-foxhound-lands-on-foxhounds-engine-even-when-a-collie-client-starts-it` (`story:14-18`, `story:14-19`): ADR 0096's Recipe row: a Recipe whose manifest names Foxhound lands on Foxhound's engine even when a Collie Client starts it.
 - `a-collie-programs-raw-crawl-start-answers-not-in-product-naming-the-runs-product` (`story:14-16`): a Collie Client's `crawl.start` answers `not_in_product` from Collie's engine, naming the run's Product and no install.
 - `a-collie-programs-crawl-setting-answers-not-in-product-naming-the-runs-product` (`story:14-16`): the same for a crawl setting key in a Collie Client's `run.start`.
 - `a-collie-programs-crawl-setting-in-a-sessions-settings-answers-not-in-product-naming-the-runs-product` (`story:14-16`): the same for a crawl setting key in the settings of a Session the Collie Client opens on its run, as for every other call that reads a Client's settings.
+- `a-collie-named-recipes-run-refuses-foxhound-calls-with-recipe-worded-not-in-product` (`story:14-19`): on a Collie-named Recipe's run started by either a Collie or a Foxhound Client, `crawl.start`, a Foxhound-only Plugin kind (`fetch.backend`) and a Foxhound-only Hook stage (`sample_crawled_page`) each answer `not_in_product` naming Collie, Foxhound and the Recipe, with a `fix` to name Foxhound in the manifest (`product = "foxhound"`) and no `install` (ADRs 0087, 0096 and 0137).
 - `a-collie-client-reads-a-foxhound-run-it-did-not-start` (`story:14-20`): a Collie Client reads a Foxhound Client's run's `run.usage` and `run.seeds`, which Foxhound's engine answers: an engine never narrows its catalog for a Client (ADRs 0095 and 0096), and a call the run's engine lacks is the next case's.
 - `a-foxhound-clients-call-a-collie-runs-engine-lacks-answers-not-in-product` (`story:14-20`): a Foxhound Client's `run.seeds` on a Collie Client's run answers `not_in_product` from Collie's engine.
-
-The routing table's Recipe rows (a Recipe that names Foxhound, a Recipe that names Collie held to Collie) join once a start carries a Recipe's manifest.

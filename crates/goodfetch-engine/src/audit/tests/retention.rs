@@ -517,6 +517,40 @@ fn a_pass_prunes_by_the_engines_own_write_of_the_retention_not_by_a_hand_edit() 
     );
 }
 
+#[test]
+fn short_audit_retention_scales_pruning_cadence_down() {
+    let env = TestEnv::in_memory();
+    let short = Duration::from_secs(60);
+    let files = retaining(&env, Some(short));
+
+    let pruned_after = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(now().into());
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let log = log(&env).retained_under(settings);
+        log.start_pruning(clock, &owner);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        log.record(
+            &origin(),
+            &SECRET_REFERENCE_USED,
+            json!({ "reference": "env:SHORT_RETENTION", "domain": "example.com" }),
+            now(),
+        )
+        .await
+        .unwrap();
+        // Advance far less than 24 h; the shortened 60 s cadence still prunes it.
+        tokio::time::sleep(Duration::from_secs(130)).await;
+        let result = kinds(&log);
+        owner.stop().await;
+        result
+    });
+
+    assert!(
+        pruned_after.iter().any(|kind| kind == "audit_log_pruned"),
+        "expected shortened retention cadence to prune within 130 s, got {pruned_after:?}"
+    );
+}
+
 /// The kinds of `log`'s entries, in order.
 fn kinds(log: &AuditLog) -> Vec<String> {
     log.export()

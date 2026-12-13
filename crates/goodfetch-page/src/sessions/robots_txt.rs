@@ -280,6 +280,10 @@ impl Reading<'_> {
                 if !signals.is_empty() {
                     entry["content_signals"] = json!(signals);
                 }
+                let usage = content_usage_of(file, self.url);
+                if !usage.is_empty() {
+                    entry["content_usage"] = json!(usage);
+                }
             }
             Ok(Fetched::NotFound(status)) => {
                 entry["file"] = json!("not_found");
@@ -333,13 +337,111 @@ fn judged(file: &RobotsTxt, url: &Url) -> (bool, Option<(Value, Value)>) {
 }
 
 /// The `Content-Signal` values declared by the applicable groups of `file`,
-/// read from the already-parsed copy without fetching again.
-fn content_signals_of(file: &RobotsTxt) -> BTreeMap<String, bool> {
+/// read from the already-parsed copy without fetching again: `yes`/`no` as
+/// JSON booleans and non-boolean enum tokens as lowercase JSON strings.
+fn content_signals_of(file: &RobotsTxt) -> BTreeMap<String, Value> {
     let mut signals = BTreeMap::new();
     for group in applicable_groups(file.groups(), robots_txt::Group::user_agents, None) {
-        for (name, allowed) in group.content_signals() {
-            signals.insert(name.clone(), *allowed);
+        for (name, value) in group.content_signals() {
+            let encoded = match value {
+                robots_txt::ContentSignalValue::Yes => Value::Bool(true),
+                robots_txt::ContentSignalValue::No => Value::Bool(false),
+                robots_txt::ContentSignalValue::Token(token) => Value::String(token.clone()),
+            };
+            signals.insert(name.clone(), encoded);
         }
     }
     signals
+}
+
+/// The `Content-Usage` preferences declared by the applicable groups of `file`
+/// for `url`, read from the already-parsed copy without fetching again.
+fn content_usage_of(file: &RobotsTxt, url: &Url) -> BTreeMap<String, bool> {
+    let groups = applicable_groups(file.groups(), robots_txt::Group::user_agents, None);
+    robots_txt::content_usage_for(groups, &robots_txt::target(url))
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenance_entry_serializes_content_signal_booleans_enum_tokens_and_content_usage() {
+        let file = robots_txt::parse(
+            b"User-agent: *\n\
+              Content-Signal: search=yes, ai-train=no, use=immediate\n\
+              Content-Usage: ai-use=n, Train-AI=n\n\
+              Content-Usage: /open/ train-ai=y\n",
+        );
+        let fetched = Ok(Arc::new(Fetched::File(file)));
+        let page_id = PageId("page-1".to_owned());
+        let session = SessionId("session-1".to_owned());
+        let location = Url::parse("https://example.test/robots.txt").unwrap();
+
+        let open_url = Url::parse("https://example.test/open/doc").unwrap();
+        let open_entry = Reading {
+            page_id: &page_id,
+            session: &session,
+            url: &open_url,
+            location: &location,
+            purpose: "ai-train",
+        }
+        .entry(&fetched);
+
+        assert_eq!(
+            open_entry["content_signals"],
+            json!({
+                "search": true,
+                "ai-train": false,
+                "use": "immediate",
+            })
+        );
+        assert_eq!(
+            open_entry["content_usage"],
+            json!({
+                "ai-use": false,
+                "train-ai": true,
+            })
+        );
+
+        let closed_url = Url::parse("https://example.test/closed/doc").unwrap();
+        let closed_entry = Reading {
+            page_id: &page_id,
+            session: &session,
+            url: &closed_url,
+            location: &location,
+            purpose: "ai-train",
+        }
+        .entry(&fetched);
+
+        assert_eq!(
+            closed_entry["content_usage"],
+            json!({
+                "ai-use": false,
+            })
+        );
+    }
+
+    #[test]
+    fn provenance_entry_omits_content_usage_when_none_valid() {
+        let file = robots_txt::parse(b"User-agent: *\nContent-Usage: Train-AI=n\nAllow: /\n");
+        let fetched = Ok(Arc::new(Fetched::File(file)));
+        let page_id = PageId("page-1".to_owned());
+        let session = SessionId("session-1".to_owned());
+        let location = Url::parse("https://example.test/robots.txt").unwrap();
+        let url = Url::parse("https://example.test/").unwrap();
+
+        let entry = Reading {
+            page_id: &page_id,
+            session: &session,
+            url: &url,
+            location: &location,
+            purpose: "search",
+        }
+        .entry(&fetched);
+
+        assert!(entry.get("content_usage").is_none(), "{entry}");
+    }
 }

@@ -23,8 +23,11 @@ use crate::sync::{Arc, Condvar, Mutex, MutexGuard};
 pub(super) type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// How long a thread with nothing to run waits for a job before it ends:
-/// Tokio's own for its blocking threads.
-pub(super) const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Tokio's own for its blocking threads, derived from `timeout.close`
+/// (ADR 0059).
+pub(super) fn keep_alive() -> Duration {
+    crate::waits::Waits::catalog_defaults().cpu_pool_keep_alive
+}
 
 /// The name the pool's threads carry, which `/proc/<pid>/task/*/comm`
 /// shows (15 bytes at most on Linux).

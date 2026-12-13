@@ -37,10 +37,6 @@ pub enum CheckpointRead<T> {
     WrongKind,
 }
 
-/// How often a reader looks at the run file again while another engine's
-/// writer works the Run, whose commits it is not told of.
-pub(super) const ELSEWHERE_POLL: Duration = Duration::from_secs(1);
-
 /// A reader of a Run's committed state.
 #[derive(Debug)]
 pub struct RunReader {
@@ -56,6 +52,7 @@ pub struct RunReader {
     /// last [`RunReader::is_live`].
     elsewhere: bool,
     clock: Clock,
+    elsewhere_poll: Duration,
 }
 
 /// What opens a Run's state read-only, as a reader that takes no lock.
@@ -97,6 +94,7 @@ impl RunReader {
         tasks: Arc<TaskOwner>,
         following: Option<Following>,
         clock: Clock,
+        elsewhere_poll: Duration,
     ) -> Self {
         Self {
             run_id,
@@ -107,6 +105,7 @@ impl RunReader {
             following,
             elsewhere: false,
             clock,
+            elsewhere_poll,
         }
     }
 
@@ -295,7 +294,7 @@ impl RunReader {
         }) = &mut self.following
         else {
             if self.elsewhere {
-                self.clock.sleep(ELSEWHERE_POLL).await;
+                self.clock.sleep(self.elsewhere_poll).await;
             }
             return;
         };

@@ -92,20 +92,43 @@ fn spider_report(
     spider: (f64, u64),
     sizes: &[(u64, u64)],
 ) {
-    let mut by_pages = serde_json::Map::new();
-    for (pages, peak) in sizes {
-        by_pages.insert(pages.to_string(), json!(*peak));
-    }
+    let size_points: Vec<Value> = sizes
+        .iter()
+        .map(|(pages, peak)| {
+            json!({
+                "site_pages": *pages,
+                "concurrency": 16,
+                "spider_peak_memory_bytes": { "status": "measured", "data": *peak },
+            })
+        })
+        .collect();
     let report = json!({
         "schema_version": "goodfetch-bench.layer3.report.v1",
         "commit": "0123456789abcdef0123456789abcdef01234567",
+        "campaign": "targets-fixture",
+        "execution_class": "strict-exclusive",
+        "publishable": true,
+        "host": {},
+        "axes": [["peak", "matched"]],
+        "rate_card": {},
+        "views": [],
+        "standings": [],
         "targets_summary": {
-            "foxhound_pages_per_sec": foxhound.0,
-            "spider_pages_per_sec": spider.0,
-            "spider_peak_memory_bytes": spider.1,
-            "spider_peak_bytes_by_pages": by_pages,
-            "foxhound_peak_memory_bytes": foxhound.1,
+            "cell": {
+                "family": "raw",
+                "compile_axis": "peak",
+                "guarantee_axis": "matched",
+                "network_profile": "none",
+                "site_pages": 1000,
+                "concurrency": 16,
+            },
+            "foxhound_pages_per_sec": { "status": "measured", "data": foxhound.0 },
+            "spider_pages_per_sec": { "status": "measured", "data": spider.0 },
+            "spider_peak_memory_bytes": { "status": "measured", "data": spider.1 },
+            "foxhound_peak_memory_bytes": { "status": "measured", "data": foxhound.1 },
+            "spider_size_points": size_points,
         },
+        "total_trial_records": 10,
     });
     workspace.write(SPIDER, report.to_string().as_bytes());
 }
@@ -490,4 +513,78 @@ fn the_report_names_the_rust_target_it_measured() {
         Value::Null
     };
     assert_eq!(report["build_target"], expected);
+}
+
+#[test]
+fn report_reads_default_compare_report_path_without_explicit_spider_flag() {
+    let workspace = Workspace::from_fixture("empty");
+    peaks(&workspace, &[("foxhound", "crawl-1000", 24 * MIB)]);
+    spider_report(
+        &workspace,
+        (45.0, 24 * MIB),
+        (40.0, 25 * MIB),
+        &[(1000, 25 * MIB)],
+    );
+
+    let outcome = workspace.xtask(&["targets", "report", "--measured", MEASURED]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let report: Value = serde_json::from_slice(&workspace.read(REPORT).unwrap()).unwrap();
+    assert_eq!(
+        [
+            row(&report, "crawl-peak-1000", "foxhound"),
+            row(&report, "crawl-pages-per-second", "foxhound"),
+        ],
+        [
+            ("met".to_owned(), Value::Null),
+            ("met".to_owned(), Value::Null),
+        ]
+    );
+}
+
+#[test]
+fn startup_fails_closed_when_unified_host_lock_is_held() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "target/test-tools.json",
+        b"{\"collie\":\"/nonexistent/collie\",\"foxhound\":\"/nonexistent/foxhound\"}\n",
+    );
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    std::fs::write(
+        workspace.path().join("quiet-share.lock.holder"),
+        b"pid=4242 owner=competing-bench\n",
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "targets",
+            "startup",
+            "--tools",
+            "target/test-tools.json",
+            "--out",
+            MEASURED,
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+
+    assert_eq!(
+        outcome.code, 2,
+        "stdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome.stderr.contains("exclusive host lock")
+            && outcome.stderr.contains("competing-bench"),
+        "expected host-lock refusal with holder label, got: {}",
+        outcome.stderr
+    );
 }

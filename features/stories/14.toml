@@ -56,6 +56,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 19
+title = "As a Recipe author, I want a Recipe that names Collie held to Collie on whichever engine runs it, a Foxhound-only operation, Plugin kind or Hook stage answering `not_in_product` with the `fix` to name Foxhound in the manifest, so that a wrong manifest fails the same way on my machine and in Goodfetch Cloud (ADR 0096)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 20
 title = "As a program that reads a run it did not start, I want to reach that run whatever my own Product, and a call its engine's Product lacks refused with `not_in_product`, so that a Collie monitor can follow a Foxhound run's Collie-shaped state (ADR 0096)."
 milestone = "M1 Core"

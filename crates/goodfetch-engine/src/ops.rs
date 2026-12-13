@@ -19,7 +19,7 @@
 //! recorded in the Audit log with its reason, by the endpoint rule.
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,8 +35,14 @@ use tokio::sync::Semaphore;
 use crate::endpoint::{self, Hosts, Origins, Refusals, same_token};
 use crate::engine_context::EngineContext;
 use crate::runs::{Runs, critical_among};
+use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 use crate::transport::OpsListener;
+
+/// Short TTL for caching the run-state directory writability probe so repeated
+/// `/readyz` scrapes do not create a temporary file on every request, while
+/// still detecting newly read-only or unmounted directories promptly.
+const WRITABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// What `/metrics` answers with: Prometheus' text format.
 const PROMETHEUS_TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -80,6 +86,43 @@ pub struct OpsOptions {
     pub scrape: Arc<dyn Scrape>,
 }
 
+/// Cached run-state directory writability result keyed by folder path and
+/// invalidation epoch.
+struct CachedWritability {
+    folder: PathBuf,
+    checked_at: tokio::time::Instant,
+    epoch: u64,
+    writable: bool,
+}
+
+/// Short-TTL cache for [`writable`] so readiness scrapes do not create a
+/// temporary file on every probe; invalidated immediately whenever the engine
+/// observes a run-state write or I/O error (`EngineContext::invalidate_run_state_writability`).
+#[derive(Default)]
+struct WritabilityCache {
+    cached: Mutex<Option<CachedWritability>>,
+}
+
+impl WritabilityCache {
+    fn get(&self, folder: &Path, epoch: u64, now: tokio::time::Instant) -> Option<bool> {
+        let guard = self.cached.lock();
+        let entry = guard.as_ref()?;
+        (entry.folder == folder
+            && entry.epoch == epoch
+            && now.saturating_duration_since(entry.checked_at) < WRITABILITY_CACHE_TTL)
+            .then_some(entry.writable)
+    }
+
+    fn set(&self, folder: PathBuf, epoch: u64, checked_at: tokio::time::Instant, writable: bool) {
+        *self.cached.lock() = Some(CachedWritability {
+            folder,
+            checked_at,
+            epoch,
+            writable,
+        });
+    }
+}
+
 /// What a Daemon's or an Attached engine's health is checked on.
 #[derive(Clone)]
 pub(crate) struct Health {
@@ -87,9 +130,26 @@ pub(crate) struct Health {
     pub(crate) browsers: Option<Arc<dyn ConfiguredBrowsers>>,
     /// Where the blocking checks run.
     pub(crate) blocking: Arc<TaskOwner>,
+    engine: EngineContext,
+    writability: Arc<WritabilityCache>,
 }
 
 impl Health {
+    pub(crate) fn new(
+        runs: Runs,
+        browsers: Option<Arc<dyn ConfiguredBrowsers>>,
+        blocking: Arc<TaskOwner>,
+        engine: EngineContext,
+    ) -> Self {
+        Self {
+            runs,
+            browsers,
+            blocking,
+            engine,
+            writability: Arc::new(WritabilityCache::default()),
+        }
+    }
+
     /// The Daemon's health now.
     ///
     /// # Cancel safety
@@ -109,19 +169,32 @@ impl Health {
             registry.essential.clone(),
             registry.governor.clone(),
         );
+        let epoch = self.engine.run_state_writability_epoch();
+        let now = self.engine.clock().now();
+        let cached_writable = self.writability.get(&folder, epoch, now);
         // The filesystems of the essential writes are read afresh, as a
         // start reads them, so readiness and the start's refusal agree
-        // (ADRs 0050 and 0122).
-        let (writable, installed, storage_critical) = self
+        // (ADRs 0050 and 0122). Directory writability is cached across the
+        // short TTL unless invalidated by a write or I/O error.
+        let probe_folder = (cached_writable.is_none()).then(|| folder.clone());
+        let (probed_writable, installed, storage_critical) = self
             .blocking
             .blocking(move || {
                 (
-                    writable(&folder),
+                    probe_folder.as_deref().map(writable),
                     browsers.is_none_or(|browsers| browsers.installed()),
                     critical_among(&governor, essential).is_some(),
                 )
             })
             .await;
+        let writable = match (cached_writable, probed_writable) {
+            (Some(cached), _) => cached,
+            (None, Some(probed)) => {
+                self.writability.set(folder, epoch, now, probed);
+                probed
+            }
+            (None, None) => false,
+        };
         let unready: Vec<Unready> = [
             (registry.draining, Unready::Draining),
             (!writable, Unready::RunStateNotWritable),
@@ -151,24 +224,14 @@ fn writable(folder: &Path) -> bool {
     made.is_ok() && tempfile::NamedTempFile::new_in(folder).is_ok()
 }
 
-/// How long a connection has to send a request head, the next one's on a
-/// kept-alive connection included, before the listener closes it.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// How many ops connections may be open at once: a kubelet and a scraper
 /// need a few, and past it a new one is closed as it is accepted, so no
 /// peer that reaches `ops.address` holds the Daemon's descriptors.
 const OPEN_AT_MOST: usize = 64;
 
-/// How long the listener waits before accepting again after a failure that
-/// is not one connection's own, such as running out of descriptors
-/// (`EMFILE`, `ENFILE`), which would fail again at once; as axum's server
-/// does.
-const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
-
 /// Serves the ops listener of `options` until `owner` stops, each
 /// connection a task of its own: at most [`OPEN_AT_MOST`] at once, each
-/// closed when it sends no request head within [`HEADER_READ_TIMEOUT`].
+/// closed when it sends no request head within the derived `timeout.hello`.
 ///
 /// # Cancel safety
 ///
@@ -207,11 +270,12 @@ pub(crate) async fn serve(
                 };
                 let stopping = owner.token().clone();
                 let serving = Arc::clone(&serving);
+                let header_read_timeout = engine.waits().await.listener_header_read_timeout;
                 owner.spawn(async move {
                     let _permit = permit;
                     let connection = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .header_read_timeout(header_read_timeout)
                         .serve_connection(
                             TokioIo::new(stream),
                             hyper::service::service_fn(move |request: Request<Incoming>| {
@@ -233,9 +297,10 @@ pub(crate) async fn serve(
             Err(error) => {
                 tracing::warn!(%error, "the ops listener cannot accept a connection");
                 if !connections_own(&error) {
+                    let pause = engine.waits().await.listener_accept_pause;
                     tokio::select! {
                         () = owner.token().cancelled() => return,
-                        () = clock.sleep(ACCEPT_PAUSE) => {}
+                        () = clock.sleep(pause) => {}
                     }
                 }
             }

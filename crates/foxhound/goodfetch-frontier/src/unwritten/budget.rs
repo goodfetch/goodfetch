@@ -4,17 +4,21 @@
 //! now, so the two together stay within it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The Run's memory budget, shared by the Frontier's visits and the Run
 /// state's pending work items. Clones share the bytes the pending work
-/// items hold.
+/// items hold and whether the Resource governor currently reports memory
+/// pressure.
 #[derive(Clone, Debug)]
 pub struct SharedBudget {
     /// The budget's bytes.
     bytes: u64,
     /// The bytes the Run state's pending work items hold now.
     pending: Arc<AtomicU64>,
+    /// Whether memory pressure from the Resource governor currently caps
+    /// retained committed state to 0 bytes (ADR 0142).
+    pressure: Arc<AtomicBool>,
 }
 
 impl SharedBudget {
@@ -24,6 +28,7 @@ impl SharedBudget {
         Self {
             bytes,
             pending: Arc::default(),
+            pressure: Arc::default(),
         }
     }
 
@@ -44,10 +49,26 @@ impl SharedBudget {
         self.pending.load(Ordering::Relaxed)
     }
 
-    /// The bytes the Frontier's visits may hold now: the budget less what
-    /// the pending work items hold.
+    /// Sets whether the Resource governor currently reports memory pressure:
+    /// while true, committed state does not stay resident in memory (ADR 0142).
+    pub fn set_pressure(&self, under_pressure: bool) {
+        self.pressure.store(under_pressure, Ordering::Relaxed);
+    }
+
+    /// Whether the Resource governor currently reports memory pressure.
+    #[must_use]
+    pub fn under_pressure(&self) -> bool {
+        self.pressure.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the Frontier's visits may hold now: 0 under memory pressure,
+    /// otherwise the budget less what the pending work items hold.
     pub(crate) fn room(&self) -> u64 {
-        self.bytes.saturating_sub(self.pending())
+        if self.under_pressure() {
+            0
+        } else {
+            self.bytes.saturating_sub(self.pending())
+        }
     }
 }
 

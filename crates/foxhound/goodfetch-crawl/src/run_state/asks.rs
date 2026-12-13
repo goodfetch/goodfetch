@@ -142,6 +142,13 @@ pub(crate) enum PartitionCommand {
         domains: Vec<String>,
         answer: oneshot::Sender<Result<(), StateError>>,
     },
+    /// Drops a post-ack drained domain from `Admission` and in-memory pending
+    /// caches, applies its drained tally delta, and wakes the delivery loop so
+    /// an emptied Partition finishes cleanly (#4475).
+    FinishDrained {
+        domain_key: String,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
     /// Seals the open Run-state batch and lists every distinct domain key known
     /// in memory (`Admission`, undrawn items) or in `run.sqlite` (`work_items`,
     /// `partition_domain_state`) so membership changes never miss dynamically
@@ -527,6 +534,21 @@ impl Asking {
         self.mailbox
             .send(Message::Partition(PartitionCommand::Unfence {
                 domains,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Removes post-ack drained `domain_key` from `Admission` and in-memory
+    /// pending caches, applies its tally delta, and wakes the delivery loop
+    /// (#4475).
+    pub(crate) async fn finish_drained_domain(&self, domain_key: String) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::FinishDrained {
+                domain_key,
                 answer,
             }))
             .await

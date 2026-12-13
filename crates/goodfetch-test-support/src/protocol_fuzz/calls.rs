@@ -243,6 +243,7 @@ fn any_json() -> SBoxedStrategy<Value> {
         any::<bool>().prop_map(Value::from),
         any::<i64>().prop_map(Value::from),
         (-1.0e9..1.0e9f64).prop_map(Value::from),
+        Just(Value::String(String::new())),
         regex("(?s).{0,12}").prop_map(Value::from),
     ]
     .sboxed();

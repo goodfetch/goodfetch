@@ -19,8 +19,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use data_encoding::BASE64;
 use goodfetch_engine::clock::Clock;
@@ -28,6 +29,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_trace::NotificationFailure;
 use goodfetch_engine::runs::{CompletenessReason, Ending, ReportPart};
 use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::BlockingPolicy;
@@ -41,6 +43,7 @@ use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
 };
 use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::home::{RUN_FILE, RUN_TRACE_NOTIFICATIONS};
 use goodfetch_protocol::run::{AxisReason, Completeness, EndingError, RunId, RunReport, Verdict};
 use goodfetch_test_support::TestEnv;
 use httpmock::MockServer;
@@ -213,6 +216,28 @@ async fn run_engine_session<F, Fut>(
     F: FnOnce(goodfetch_engine::transport::Connection) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    run_engine_session_with_clock(
+        env,
+        environment,
+        endpoints,
+        reject_run_id,
+        Clock::system(),
+        client_fn,
+    )
+    .await;
+}
+
+async fn run_engine_session_with_clock<F, Fut>(
+    env: &TestEnv,
+    environment: BTreeMap<OsString, OsString>,
+    endpoints: ProviderEndpoints,
+    reject_run_id: Option<&str>,
+    clock: Clock,
+    client_fn: F,
+) where
+    F: FnOnce(goodfetch_engine::transport::Connection) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_notification::contribution_with_endpoints(
@@ -231,7 +256,7 @@ async fn run_engine_session<F, Fut>(
     let (network, dialer) = transport::in_memory();
     let deps = Dependencies {
         home: Home::new(env.home().to_path_buf()),
-        clock: Clock::system(),
+        clock,
         entropy: Entropy::from_os().unwrap(),
         blocking: BlockingPolicy::Inline,
         run_state_location: RunStateLocation::default(),
@@ -903,5 +928,371 @@ secret = "env:HOOK_SECRET"
             after_first,
             "resumed Run must not send any event twice"
         );
+    });
+}
+
+fn run_folder(env: &TestEnv, run_id: &str) -> std::path::PathBuf {
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    Home::new(env.home().to_path_buf())
+        .runs(&version)
+        .join(run_id)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads trace files back from disk after engine shutdown"
+)]
+fn read_notification_failures(env: &TestEnv, run_id: &str) -> Vec<NotificationFailure> {
+    let path = run_folder(env, run_id).join(RUN_TRACE_NOTIFICATIONS);
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("expected `{}` to exist: {error}", path.display());
+    });
+    raw.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn read_ledger_row(
+    env: &TestEnv,
+    run_id: &str,
+    event_id: &str,
+    channel: &str,
+) -> (String, u32, Option<String>) {
+    let conn = rusqlite::Connection::open(run_folder(env, run_id).join(RUN_FILE)).unwrap();
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT state, attempt, failure FROM notification_deliveries WHERE event_id = ?1 AND channel = ?2",
+        )
+        .unwrap();
+    stmt.query_row(rusqlite::params![event_id, channel], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .unwrap()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads run.trace zip archive from disk after engine shutdown"
+)]
+fn assert_trace_archive_contains_notifications(archive_path: &str) {
+    let archive_bytes = std::fs::read(archive_path).unwrap();
+    assert!(archive_bytes.starts_with(b"PK\x03\x04"));
+    assert!(
+        archive_bytes
+            .windows(b"notifications.jsonl".len())
+            .any(|window| window == b"notifications.jsonl"),
+        "run.trace archive must include trace/notifications.jsonl"
+    );
+}
+
+async fn drive_failed_run_epoch(
+    conn: goodfetch_engine::transport::Connection,
+    run_id: &str,
+    expected_started: &str,
+    fetch_trace: bool,
+) -> Option<String> {
+    let (read, mut write) = conn.split();
+    let mut reader = BufReader::new(read);
+    hello(&mut reader, &mut write, None).await;
+    let started = send_rpc(
+        &mut reader,
+        &mut write,
+        json!({ "jsonrpc": "2.0", "id": 50, "method": "run.start", "params": { "run_id": run_id } }),
+    )
+    .await;
+    assert_eq!(started["result"]["started_as"], expected_started);
+    let _ = send_rpc(
+        &mut reader,
+        &mut write,
+        json!({ "jsonrpc": "2.0", "id": 51, "method": "test.end_run", "params": { "run_id": run_id, "outcome": "failed" } }),
+    )
+    .await;
+    if !fetch_trace {
+        return None;
+    }
+    let trace_resp = send_rpc(
+        &mut reader,
+        &mut write,
+        json!({ "jsonrpc": "2.0", "id": 52, "method": "run.trace", "params": { "run_id": run_id } }),
+    )
+    .await;
+    Some(
+        trace_resp["result"]["trace"]["location"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected run.trace location: {trace_resp}"))
+            .to_owned(),
+    )
+}
+
+/// Issue #3892 AC 1: A Run whose channel fails transiently (HTTP 503), then
+/// delivers (HTTP 200 after resume past the 5s backoff), records exactly one
+/// counted failure (`ops`, `server_error`) in `trace/notifications.jsonl` and
+/// its `run.trace` archive next to the settled `delivered` ledger row.
+///
+/// Covers: story:11-270
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test uses Clock::paused to advance past the 5s retry schedule without sleeping (ADR 0059)"
+)]
+fn transient_run_end_delivery_failure_then_delivery_counts_one_failure_in_run_trace() {
+    let env = TestEnv::new();
+    let secret = format!("whsec_{}", BASE64.encode(&[0x66u8; 32]));
+    env.user_configuration(
+        r#"
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:HOOK_URL"
+events = ["run_failed"]
+
+[settings.notifications.channels.ops.webhook]
+secret = "env:HOOK_SECRET"
+"#,
+    );
+
+    runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_mock = Arc::clone(&hits);
+        server
+            .mock_async(move |when, then| {
+                when.any_request();
+                then.respond_with(move |_req: &httpmock::HttpMockRequest| {
+                    let count = hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                    let status = if count == 0 { 503 } else { 200 };
+                    httpmock::HttpMockResponse {
+                        status: Some(status),
+                        headers: None,
+                        body: Some(b"ok".to_vec().into()),
+                    }
+                });
+            })
+            .await;
+        let url = server.url("/hook");
+        let base_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Epoch 1: Run fails -> webhook returns 503 (transient server_error) -> scheduled for +5s.
+        run_engine_session_with_clock(
+            &env,
+            env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]),
+            ProviderEndpoints::default(),
+            None,
+            Clock::paused(base_time),
+            |conn| async move {
+                let _ = drive_failed_run_epoch(conn, "transient-fail-run", "new", false).await;
+            },
+        )
+        .await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            read_ledger_row(
+                &env,
+                "transient-fail-run",
+                "run_transient-fail-run_run_failed",
+                "ops"
+            ),
+            ("waiting".to_owned(), 1, None)
+        );
+        let after_epoch_1 = read_notification_failures(&env, "transient-fail-run");
+        assert_eq!(after_epoch_1.len(), 1);
+        assert_eq!(after_epoch_1[0].channel, "ops");
+        assert_eq!(after_epoch_1[0].failure, "server_error");
+        assert_eq!(
+            after_epoch_1[0].event_id,
+            "run_transient-fail-run_run_failed"
+        );
+        assert_eq!(after_epoch_1[0].event, "run_failed");
+        assert_eq!(after_epoch_1[0].attempt, 0);
+        assert!(after_epoch_1[0].transient);
+
+        // Epoch 2: Resume past the 5s retry delay -> webhook returns 200 -> settled delivered, still 1 failure counted.
+        let trace_location: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let trace_location_capture = Arc::clone(&trace_location);
+        run_engine_session_with_clock(
+            &env,
+            env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]),
+            ProviderEndpoints::default(),
+            None,
+            Clock::paused(base_time + Duration::from_secs(10)),
+            |conn| async move {
+                *trace_location_capture.lock().unwrap() =
+                    drive_failed_run_epoch(conn, "transient-fail-run", "resumed", true).await;
+            },
+        )
+        .await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            read_ledger_row(
+                &env,
+                "transient-fail-run",
+                "run_transient-fail-run_run_failed",
+                "ops"
+            ),
+            ("delivered".to_owned(), 1, None)
+        );
+        let after_epoch_2 = read_notification_failures(&env, "transient-fail-run");
+        assert_eq!(after_epoch_2.len(), 1);
+        assert_eq!(after_epoch_2[0].channel, "ops");
+        assert_eq!(after_epoch_2[0].failure, "server_error");
+
+        let archive_path = trace_location.lock().unwrap().clone().unwrap();
+        assert_trace_archive_contains_notifications(&archive_path);
+    });
+}
+
+/// Issue #3892 AC 2: A permanent Notification failure (HTTP 410 `gone`) is
+/// counted once in `trace/notifications.jsonl` and is not recounted on resume.
+///
+/// Covers: story:11-270
+#[test]
+fn permanent_run_end_delivery_failure_is_counted_once_across_resume() {
+    let env = TestEnv::new();
+    let secret = format!("whsec_{}", BASE64.encode(&[0x77u8; 32]));
+    env.user_configuration(
+        r#"
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:HOOK_URL"
+events = ["run_failed"]
+
+[settings.notifications.channels.ops.webhook]
+secret = "env:HOOK_SECRET"
+"#,
+    );
+
+    runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let log = mock_capture(&server, 410, "gone").await;
+        let url = server.url("/gone");
+
+        for (epoch, expected_started) in [(1, "new"), (2, "resumed")] {
+            run_engine_session(
+                &env,
+                env_map(&[("HOOK_URL", &url), ("HOOK_SECRET", &secret)]),
+                ProviderEndpoints::default(),
+                None,
+                move |conn| async move {
+                    let (read, mut write) = conn.split();
+                    let mut reader = BufReader::new(read);
+                    hello(&mut reader, &mut write, None).await;
+                    let started = send_rpc(
+                        &mut reader,
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": 60 + epoch, "method": "run.start", "params": { "run_id": "permanent-fail-run" } }),
+                    )
+                    .await;
+                    assert_eq!(started["result"]["started_as"], expected_started);
+                    let _ = send_rpc(
+                        &mut reader,
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": 70 + epoch, "method": "test.end_run", "params": { "run_id": "permanent-fail-run", "outcome": "failed" } }),
+                    )
+                    .await;
+                },
+            )
+            .await;
+        }
+
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            read_ledger_row(&env, "permanent-fail-run", "run_permanent-fail-run_run_failed", "ops"),
+            ("failed".to_owned(), 0, Some("gone".to_owned()))
+        );
+        let recorded = read_notification_failures(&env, "permanent-fail-run");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].channel, "ops");
+        assert_eq!(recorded[0].failure, "gone");
+        assert_eq!(recorded[0].event_id, "run_permanent-fail-run_run_failed");
+        assert_eq!(recorded[0].event, "run_failed");
+        assert_eq!(recorded[0].attempt, 0);
+        assert!(!recorded[0].transient);
+    });
+}
+
+/// Issue #3892: A delivery failure on a `notification.subscribe` webhook
+/// subscription is counted in the Run trace alongside its settled ledger row.
+///
+/// Covers: story:11-270
+#[test]
+fn subscribed_webhook_delivery_failure_is_counted_in_run_trace() {
+    let env = TestEnv::new();
+
+    runtime().block_on(async {
+        let server = MockServer::start_async().await;
+        let log = mock_capture(&server, 401, "unauthorized").await;
+        let url = server.url("/sub-hook");
+
+        run_engine_session(
+            &env,
+            BTreeMap::new(),
+            ProviderEndpoints::default(),
+            None,
+            move |conn| async move {
+                let (read, mut write) = conn.split();
+                let mut reader = BufReader::new(read);
+                let hello_resp = send_rpc(
+                    &mut reader,
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "hello",
+                        "params": {
+                            "protocol_version": "0.1",
+                            "surface": "http_listener",
+                            "needs": "collie",
+                            "product_version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                )
+                .await;
+                assert!(hello_resp.get("result").is_some(), "hello failed: {hello_resp}");
+                let sub_resp = send_rpc(
+                    &mut reader,
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 80,
+                        "method": "notification.subscribe",
+                        "params": {
+                            "channel": "n8n-trigger",
+                            "url": url,
+                            "events": ["run_failed"]
+                        }
+                    }),
+                )
+                .await;
+                assert_eq!(sub_resp["result"]["created"], true);
+                let _ = send_rpc(
+                    &mut reader,
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": 81, "method": "run.start", "params": { "run_id": "sub-fail-run" } }),
+                )
+                .await;
+                let _ = send_rpc(
+                    &mut reader,
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": 82, "method": "test.end_run", "params": { "run_id": "sub-fail-run", "outcome": "failed" } }),
+                )
+                .await;
+            },
+        )
+        .await;
+
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            read_ledger_row(&env, "sub-fail-run", "run_sub-fail-run_run_failed", "n8n-trigger"),
+            ("failed".to_owned(), 0, Some("unauthorized".to_owned()))
+        );
+        let recorded = read_notification_failures(&env, "sub-fail-run");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].channel, "n8n-trigger");
+        assert_eq!(recorded[0].failure, "unauthorized");
+        assert_eq!(recorded[0].event_id, "run_sub-fail-run_run_failed");
+        assert_eq!(recorded[0].event, "run_failed");
+        assert_eq!(recorded[0].attempt, 0);
+        assert!(!recorded[0].transient);
     });
 }

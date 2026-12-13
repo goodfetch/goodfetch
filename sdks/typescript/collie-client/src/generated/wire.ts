@@ -73,6 +73,7 @@ export type CollieWireType =
   | "DownloadProgress"
   | "DownloadSaveAsParams"
   | "DragToParams"
+  | "EdgeHandlersUnsupportedDetails"
   | "EffectAttempt"
   | "EffectCloseParams"
   | "EffectClosed"
@@ -87,6 +88,7 @@ export type CollieWireType =
   | "EveryTrigger"
   | "ExplainedSetting"
   | "ExportedAuditEntry"
+  | "Exposure"
   | "ExtractHandlerFailedDetails"
   | "FieldTransform"
   | "FileWriteFailedDetails"
@@ -140,6 +142,7 @@ export type CollieWireType =
   | "ListField"
   | "Locator"
   | "LocatorActionParams"
+  | "LocatorAriaSnapshotParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
@@ -180,6 +183,7 @@ export type CollieWireType =
   | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
   | "NotificationSendParams"
+  | "PageAriaSnapshotParams"
   | "PageAttempt"
   | "PageBodyParams"
   | "PageCloseParams"
@@ -239,6 +243,7 @@ export type CollieWireType =
   | "ProtocolVersionUnsupportedDetails"
   | "ProxyAcquireParams"
   | "ReachedLimit"
+  | "RecipeManifest"
   | "RecipeStartParams"
   | "RecordProvenance"
   | "RecordRead"
@@ -369,7 +374,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "AddCookiesParams": f(["cookies", i(t("NewCookie"))], "session_id"),
     "AddInitScriptParams": f("page_id"),
     "AppliedLimit": f(["period", t("Period")], ["resets_at", "time"], "set_by", "usage_kind"),
-    "Approvals": f("bridge_sinks", "page_script", "secret_values", "session_credentials", "target_connections"),
+    "Approvals": f("bridge_sinks", "page_script", "remote_fetch_vendor", "secret_values", "session_credentials", "target_connections"),
     "ArtifactDownloadFailedDetails": f("pinned_by"),
     "ArtifactUnavailableOfflineDetails": f("pinned_by"),
     "AuditExported": f(["entries", i(t("ExportedAuditEntry"))]),
@@ -433,6 +438,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
     "DragToParams": f(["locator", t("Locator")], ["target", t("Locator")]),
+    "EdgeHandlersUnsupportedDetails": f("handler_kind"),
     "EffectAttempt": f("crawl_request_id", "lease_epoch"),
     "EffectCloseParams": f("run_id"),
     "EffectClosed": f(["effect", t("UncertainEffect")], ["performed_at", "time"]),
@@ -447,6 +453,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "EveryTrigger": f(["anchor", "time"]),
     "ExplainedSetting": f("fixed_for_run", "locked_by", "user_settable", "yields_to"),
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
+    "Exposure": f("one_of"),
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
     "FieldTransform": f("time_zone"),
     "FileWriteFailedDetails": f("os_code"),
@@ -500,6 +507,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ListField": f(["list", t("ValueField")]),
     "Locator": f(["by", t("LocatorBy")], "page_id", ["steps", i(t("LocatorStep"))]),
     "LocatorActionParams": f(["locator", t("Locator")]),
+    "LocatorAriaSnapshotParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
@@ -540,6 +548,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotificationHandlerFailedDetails": f("event_id", "exception_message", "exception_stack", "exception_type"),
     "NotificationPayload": f(["data", t("NotificationData")], ["timestamp", "time"]),
     "NotificationSendParams": f("event_id"),
+    "PageAriaSnapshotParams": f("page_id"),
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
     "PageCloseParams": f("page_id", "run_before_unload"),
@@ -599,6 +608,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ProtocolVersionUnsupportedDetails": f("client_protocol_version", "engine_protocol_version"),
     "ProxyAcquireParams": f("session_id"),
     "ReachedLimit": f(["period", t("Period")], ["resets_at", "time"], "usage_kind"),
+    "RecipeManifest": f(["expose", v(t("Exposure"))]),
     "RecipeStartParams": f("group_member", ["limits", i(t("RunLimit"))], "recording_bytes", "run_id"),
     "RecordProvenance": f(["certificate_exception", t("CertificateExceptionMark")], "clean_up_rules", ["origin", t("ResponseOrigin")], ["payment", t("PaymentMark")], "request_id", "robots_txt", ["tier", t("TierProvenance")], "unread_fields", ["value_transforms", i(t("TransformProvenance"))]),
     "RecordRead": f(["record", t("DatasetRecord")]),
@@ -642,7 +652,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunReport": f("cache_mode", ["checkpoint", t("Checkpoint")], ["clean_up_rules", t("CleanUpRulesReport")], ["completeness_reasons", i(t("AxisReason"))], ["ended_at", "time"], ["nothing_done", t("NothingDone")], ["plan", t("PlanReport")], ["plugins", i(t("PluginRun"))], "policy_version", ["recording", t("RecordingReport")], ["redone", t("RedoneReport")], "run_id", ["settings", i(t("ExplainedSetting"))], ["started_at", "time"], ["stop_reason", t("StopReason")], ["uncertain_effects", i(t("UncertainEffect"))], ["usage", t("RunUsage")], ["verdict_reasons", i(t("AxisReason"))]),
     "RunResumeParams": f("group_member", "run_id"),
     "RunSetProgressMessageParams": f("run_id"),
-    "RunStartParams": f("accept_plugin_change", "group_member", ["limits", i(t("RunLimit"))], "recording_bytes", "run_id"),
+    "RunStartParams": f("accept_plugin_change", "group_member", ["limits", i(t("RunLimit"))], ["recipe", t("RecipeManifest")], "recording_bytes", "run_id"),
     "RunStarted": f("run_id", "started_as"),
     "RunStartedAs": f("started_as"),
     "RunStatePosition": f("journal_position", "run_epoch"),
@@ -690,7 +700,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SignedBundle": f(["bundle", t("SignatureBundle")], ["payload", t("PluginIndex")]),
     "SigningKeyCreateParams": f("signing_key"),
     "SigningKeyCreated": f("key_id", "public_key", "signing_key"),
-    "SigningKeyDirectory": f("content_type", ["expires", "time"], "key_ids", "signature_input"),
+    "SigningKeyDirectory": f("content_digest", "content_type", ["expires", "time"], "key_ids", "signature_input"),
     "SigningKeyDirectoryParams": f("signing_keys", "valid_for"),
     "Spend": f("max_per_call"),
     "StatedPermission": f("cannot_check"),
@@ -750,6 +760,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "key_value_store.keys": t("KeyValueStoreKeysParams"),
     "key_value_store.set": t("KeyValueStoreSetParams"),
     "key_value_store.set_bytes": t("KeyValueStoreSetBytesParams"),
+    "locator.aria_snapshot": t("LocatorAriaSnapshotParams"),
     "locator.blur": t("LocatorActionParams"),
     "locator.check": t("ForceLocatorParams"),
     "locator.clear": t("ForceLocatorParams"),
@@ -777,6 +788,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.wait_for_count": t("WaitForCountParams"),
     "locator.wait_for_function": t("LocatorWaitForFunctionParams"),
     "page.add_init_script": t("AddInitScriptParams"),
+    "page.aria_snapshot": t("PageAriaSnapshotParams"),
     "page.body": t("PageBodyParams"),
     "page.close": t("PageCloseParams"),
     "page.content": t("PageContentParams"),

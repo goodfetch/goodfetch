@@ -116,6 +116,9 @@ pub(crate) struct CheckExtras<'a> {
     pub(crate) options: Option<&'a [SelectOption]>,
     /// Files for `locator.set_input_files`.
     pub(crate) files: Option<&'a [InputFile]>,
+    /// Deterministic normalized truncated 2D Gaussian click-offset candidates
+    /// tested inside the single guard check for human-like pointer actions.
+    pub(crate) click_offsets: Option<&'a [[f64; 2]]>,
 }
 
 /// Borrowed wire payload for `check.js` action checks, serialized directly into
@@ -127,6 +130,8 @@ pub(crate) struct CheckArgument<'a> {
     slice: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     human_scroll: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    click_offsets: Option<&'a [[f64; 2]]>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     force: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +205,7 @@ pub(crate) fn argument<'a>(
         events,
         slice: u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
         human_scroll,
+        click_offsets: extras.click_offsets,
         force: extras.force,
         options: extras.options,
         files: extras.files,

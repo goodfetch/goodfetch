@@ -12,8 +12,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::archive::only_entry;
-use crate::population::{Brand, Device, EngineFamily, Kind, Os, kind};
+use crate::population::{Architecture, Brand, Device, EngineFamily, Kind, Os, kind};
 use crate::profile::{BrowserVersion, Screen, VideoCard};
+use crate::webgpu;
 
 static FINGERPRINT_NETWORK: &[u8] = include_bytes!("../data/fingerprint-network-definition.zip");
 static HEADER_NETWORK: &[u8] = include_bytes!("../data/header-network-definition.zip");
@@ -55,6 +56,23 @@ pub(crate) struct Hints {
     pub(crate) bitness: String,
     pub(crate) model: String,
     pub(crate) full_version: BrowserVersion,
+    pub(crate) form_factors: Vec<String>,
+    pub(crate) wow64: bool,
+}
+
+impl Hints {
+    /// Whether these client hints match the target CPU ISA `architecture`
+    /// for a browser of `device`. Desktop Chromium profiles must match the
+    /// target ISA (`arm` or `x86`); mobile Android Chromium leaves
+    /// `Sec-CH-UA-Arch` empty and stays compatible with either host ISA.
+    pub(crate) fn matches_architecture(&self, device: Device, architecture: Architecture) -> bool {
+        match device {
+            Device::Desktop => self.architecture == architecture.as_str(),
+            Device::Mobile => {
+                self.architecture.is_empty() || self.architecture == architecture.as_str()
+            }
+        }
+    }
 }
 
 /// Every candidate of the population.
@@ -188,6 +206,17 @@ fn candidate(
 }
 
 impl Candidate {
+    /// Whether this candidate has at least one client-hints entry compatible
+    /// with `architecture` (Firefox candidates have no client hints and always
+    /// qualify).
+    pub(crate) fn supports_architecture(&self, architecture: Architecture) -> bool {
+        self.client_hints.iter().any(|(hints, _)| {
+            hints
+                .as_ref()
+                .is_none_or(|h| h.matches_architecture(self.kind.device, architecture))
+        })
+    }
+
     fn complete(&self) -> bool {
         ![
             self.client_hints.is_empty(),
@@ -303,14 +332,58 @@ fn client_hints(raw: Raw<'_>, kind: Kind) -> Option<Option<Hints>> {
         .as_array()?
         .iter()
         .any(|brand| brand.get("brand").and_then(Value::as_str) == Some("Microsoft Edge"));
+    let bitness = field("bitness")?;
+    let expected_form_factor = match kind.device {
+        Device::Desktop => "Desktop",
+        Device::Mobile => "Mobile",
+    };
+    let form_factors = match data.get("formFactors") {
+        Some(Value::Array(items)) => {
+            let parsed: Vec<String> = items
+                .iter()
+                .map(|item| item.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            if parsed.is_empty() || !parsed.iter().any(|factor| factor == expected_form_factor) {
+                return None;
+            }
+            parsed
+        }
+        Some(_) => return None,
+        None => vec![expected_form_factor.to_owned()],
+    };
+    let wow64 = match data.get("wow64") {
+        Some(value) => {
+            let flag = value.as_bool()?;
+            if flag && (kind.os != Os::Windows || bitness == "64") {
+                return None;
+            }
+            flag
+        }
+        None => kind.os == Os::Windows && bitness == "32",
+    };
+    let raw_architecture = field("architecture")?;
+    let architecture = match kind.device {
+        Device::Desktop => match raw_architecture.as_str() {
+            "arm" => "arm".to_owned(),
+            "x86" | "x64" | "amd64" => "x86".to_owned(),
+            _ => return None,
+        },
+        Device::Mobile => match raw_architecture.as_str() {
+            "" => String::new(),
+            "arm" => "arm".to_owned(),
+            _ => return None,
+        },
+    };
     let hints = Hints {
         mobile: data.get("mobile")?.as_bool()?,
         platform: field("platform")?,
         platform_version: field("platformVersion")?,
-        architecture: field("architecture")?,
-        bitness: field("bitness")?,
+        architecture,
+        bitness,
         model: field("model")?,
         full_version: BrowserVersion::parse(&field("uaFullVersion")?)?,
+        form_factors,
+        wow64,
     };
     let agrees = hints.platform == hint_platform(kind.os)
         && hints.mobile == (kind.device == Device::Mobile)
@@ -349,12 +422,66 @@ fn video_card(raw: Raw<'_>, kind: Kind) -> Option<VideoCard> {
     let Raw::Json(data) = raw else {
         return None;
     };
-    let card = VideoCard {
-        vendor: data.get("vendor")?.as_str()?.to_owned(),
-        renderer: data.get("renderer")?.as_str()?.to_owned(),
-    };
-    let direct3d = card.renderer.contains("Direct3D");
-    let apple = card.renderer.contains("Apple") || card.renderer.contains("Metal");
+    let vendor = data.get("vendor")?.as_str()?.to_owned();
+    let renderer = data.get("renderer")?.as_str()?.to_owned();
+    let direct3d = renderer.contains("Direct3D");
+    let apple = renderer.contains("Apple") || renderer.contains("Metal");
     let chromium_on_macos = kind.os == Os::Macos && kind.brand.family() == EngineFamily::Chromium;
-    (direct3d == (kind.os == Os::Windows) && (apple || !chromium_on_macos)).then_some(card)
+    if !(direct3d == (kind.os == Os::Windows) && (apple || !chromium_on_macos)) {
+        return None;
+    }
+    let webgpu = webgpu::derive(&vendor, &renderer, kind.os);
+    Some(VideoCard {
+        vendor,
+        renderer,
+        webgpu,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Raw, client_hints};
+    use crate::population::{Brand, Device, Kind, Os};
+
+    #[test]
+    fn client_hints_preserves_explicit_wow64_and_form_factors_when_coherent() {
+        let win_desktop = Kind {
+            os: Os::Windows,
+            device: Device::Desktop,
+            brand: Brand::Chrome,
+            major: 131,
+        };
+        let explicit = json!({
+            "brands": [{"brand": "Google Chrome", "version": "131"}],
+            "mobile": false,
+            "platform": "Windows",
+            "platformVersion": "15.0.0",
+            "architecture": "x86",
+            "bitness": "32",
+            "model": "",
+            "uaFullVersion": "131.0.6778.85",
+            "formFactors": ["Desktop"],
+            "wow64": true
+        });
+        let parsed = client_hints(Raw::Json(explicit), win_desktop)
+            .flatten()
+            .expect("coherent 32-bit Windows wow64 hints parse");
+        assert_eq!(parsed.form_factors, vec!["Desktop".to_owned()]);
+        assert!(parsed.wow64);
+
+        let contradictory = json!({
+            "brands": [{"brand": "Google Chrome", "version": "131"}],
+            "mobile": false,
+            "platform": "Windows",
+            "platformVersion": "15.0.0",
+            "architecture": "x86",
+            "bitness": "64",
+            "model": "",
+            "uaFullVersion": "131.0.6778.85",
+            "wow64": true
+        });
+        assert!(client_hints(Raw::Json(contradictory), win_desktop).is_none());
+    }
 }

@@ -61,8 +61,27 @@ const FIRST_START: (f64, f64) = (150.0, 450.0);
 /// The pixels one wheel notch scrolls, as a mouse's does.
 const NOTCH: f64 = 100.0;
 
-/// The pause between two notches, in milliseconds.
-const NOTCH_PAUSE: (f64, f64) = (30.0, 90.0);
+/// The pause between two discrete mouse-wheel notches inside a burst, in ms
+/// (log-normal median 50 ms, σ = 0.28, clamped 22–105 ms).
+const WHEEL_INTRA_BURST_MEDIAN_MS: f64 = 50.0;
+const WHEEL_INTRA_BURST_SIGMA: f64 = 0.28;
+const WHEEL_INTRA_BURST_BOUNDS_MS: (f64, f64) = (22.0, 105.0);
+
+/// Pause between discrete mouse-wheel bursts (log-normal median 155 ms,
+/// σ = 0.25, clamped 100–240 ms).
+const WHEEL_INTER_BURST_MEDIAN_MS: f64 = 155.0;
+const WHEEL_INTER_BURST_SIGMA: f64 = 0.25;
+const WHEEL_INTER_BURST_BOUNDS_MS: (f64, f64) = (100.0, 240.0);
+
+/// Approximate pixel step size for trackpad inertial scroll event density.
+const TRACKPAD_SLICE_PX: f64 = 35.0;
+
+/// Exponential decay constant range for macOS/trackpad inertial deceleration.
+const TRACKPAD_DECAY: (f64, f64) = (2.2, 3.2);
+
+/// Maximum deterministic jitter (in CSS pixels) around the tracked pointer
+/// coordinate when anchoring wheel scroll events.
+const SCROLL_ANCHOR_JITTER_PX: f64 = 6.0;
 
 /// How long between two subtle hand tremors while holding a button down,
 /// in milliseconds.
@@ -71,9 +90,51 @@ const TREMOR_INTERVAL: (f64, f64) = (80.0, 180.0);
 /// How far a hand tremor drifts from the press point, in CSS pixels.
 const TREMOR_RADIUS: f64 = 1.5;
 
+/// Ornstein–Uhlenbeck mean-reversion rate (1/s) and stationary standard
+/// deviation (CSS px) for correlated press-and-hold micro-tremor.
+const TREMOR_OU_THETA: f64 = 3.0;
+const TREMOR_OU_SIGMA_EQ: f64 = 0.65;
+
+/// Android mobile fingertip contact geometry bounds: CSS pixel radii and
+/// normalized pressure force on native CDP `Input.dispatchTouchEvent`.
+const TOUCH_RADIUS_X_MEDIAN_PX: f64 = 12.5;
+const TOUCH_RADIUS_X_SIGMA: f64 = 0.16;
+const TOUCH_RADIUS_X_BOUNDS_PX: (f64, f64) = (8.0, 18.0);
+const TOUCH_RADIUS_Y_ASPECT: (f64, f64) = (0.98, 1.24);
+const TOUCH_RADIUS_Y_BOUNDS_PX: (f64, f64) = (9.0, 20.0);
+const TOUCH_FORCE_MEAN: f64 = 0.55;
+const TOUCH_FORCE_SIGMA: f64 = 0.14;
+const TOUCH_FORCE_BOUNDS: (f64, f64) = (0.25, 0.85);
+
 /// How many approach moves a press-and-hold reserves out of
 /// [`EVENTS_PER_GESTURE`] so tremor moves still fit under the bound.
 const HOLD_APPROACH_CAP: usize = 60;
+
+/// How many truncated 2D Gaussian click offset candidates are passed to
+/// `check.js` per human-like pointer check so a single isolated-world round
+/// trip can pick the first hit-tested point inside the element's inner safe
+/// band before falling back to the geometric center.
+pub(crate) const CLICK_OFFSET_CANDIDATES: usize = 5;
+
+/// Half-width of the inner safe band (`±30%` = inner 60% of the element's
+/// bounding box, within the 50%–65% safe band).
+const CLICK_OFFSET_HALF_BAND: f64 = 0.30;
+
+/// Standard deviation of the normalized truncated 2D Gaussian click offset
+/// (`2.5σ = 0.30`, giving natural central clustering inside the inner 60% band).
+const CLICK_OFFSET_SIGMA: f64 = 0.12;
+
+/// Hover-settle pause before pressing the pointer button: log-normal median
+/// (70 ms, σ = 0.35), clamped to 35–140 ms.
+const HOVER_SETTLE_MEDIAN_MS: f64 = 70.0;
+const HOVER_SETTLE_SIGMA: f64 = 0.35;
+const HOVER_SETTLE_BOUNDS_MS: (f64, f64) = (35.0, 140.0);
+
+/// Mechanical button-hold dwell between `mousePressed` and `mouseReleased`:
+/// log-normal median (85 ms, σ = 0.25), clamped to 55–135 ms.
+const PRESS_DWELL_MEDIAN_MS: f64 = 85.0;
+const PRESS_DWELL_SIGMA: f64 = 0.25;
+const PRESS_DWELL_BOUNDS_MS: (f64, f64) = (55.0, 135.0);
 
 /// A point of the page's viewport, in CSS pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,12 +173,76 @@ pub(crate) struct Move {
     pub(crate) after: Duration,
 }
 
+/// Keyboard layout driving static compile-time neighbouring-key slip tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeyboardLayout {
+    #[default]
+    Qwerty,
+    Azerty,
+}
+
+impl KeyboardLayout {
+    /// Selects AZERTY for French BCP 47 locales (`fr` or `fr-*`,
+    /// case-insensitive), defaulting to QWERTY otherwise.
+    pub(crate) fn from_locale(locale: Option<&str>) -> Self {
+        match locale {
+            Some(tag)
+                if tag.eq_ignore_ascii_case("fr")
+                    || tag.get(..3).is_some_and(|prefix| {
+                        prefix.eq_ignore_ascii_case("fr-") || prefix.eq_ignore_ascii_case("fr_")
+                    }) =>
+            {
+                Self::Azerty
+            }
+            _ => Self::Qwerty,
+        }
+    }
+}
+
+/// Wheel scrolling physics matching the Session's Identity profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScrollStyle {
+    /// Discrete mouse-wheel bursts with varied notch weights and pauses.
+    #[default]
+    MouseWheel,
+    /// Inertial deceleration curve matching macOS trackpad Identity profiles.
+    TrackpadInertial,
+}
+
+/// Per-Session input style attributes derived from the Session's Identity
+/// profile and read by [`HumanInput`]. Optional ambient non-target drift
+/// remains off by default so per-action command counts stay deterministic and
+/// bounded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InputStyle {
+    pub(crate) keyboard: KeyboardLayout,
+    pub(crate) scroll: ScrollStyle,
+    pub(crate) mobile_touch: bool,
+}
+
+/// Bounded fingertip contact geometry attached to native CDP touch events on
+/// Android mobile stealth Identity profiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TouchContact {
+    pub(crate) radius_x: f64,
+    pub(crate) radius_y: f64,
+    pub(crate) force: f64,
+}
+
 /// One notch of a scroll: the wheel's delta, once `after` has passed since
 /// the notch before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Notch {
     pub(crate) delta: (f64, f64),
     pub(crate) after: Duration,
+}
+
+/// A cursor-anchored human-like wheel scroll plan: the viewport anchor near
+/// the tracked pointer position and the sequence of wheel notches.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScrollPlan {
+    pub(crate) anchor: Point,
+    pub(crate) notches: Vec<Notch>,
 }
 
 /// One press-and-hold gesture: approach moves onto the target, subtle
@@ -129,6 +254,17 @@ pub(crate) struct HoldPlan {
     pub(crate) approach: Vec<Move>,
     pub(crate) hold_moves: Vec<Move>,
     pub(crate) release_after: Duration,
+}
+
+/// One human-like click gesture: approach moves onto the target, a brief
+/// hover-settle pause before pressing, and a mechanical button-hold dwell
+/// before releasing. Approach moves stay within [`EVENTS_PER_GESTURE`] and
+/// total duration within `budget`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClickPlan {
+    pub(crate) approach: Vec<Move>,
+    pub(crate) hover_settle: Duration,
+    pub(crate) press_dwell: Duration,
 }
 
 /// Where a Run's pointer paths take their shapes from.
@@ -215,9 +351,9 @@ impl Plan {
     }
 
     /// Creates a page's human-like input handle seeded by `entropy`,
-    /// sharing this Session's shapes.
-    pub(crate) fn for_page(&self, entropy: Entropy) -> PageHumanInput {
-        PageHumanInput::new(entropy, Arc::clone(&self.shapes))
+    /// sharing this Session's shapes and input `style`.
+    pub(crate) fn for_page(&self, entropy: Entropy, style: InputStyle) -> PageHumanInput {
+        PageHumanInput::with_style(entropy, Arc::clone(&self.shapes), style)
     }
 }
 
@@ -227,25 +363,40 @@ impl Plan {
 pub(crate) struct PageHumanInput(Arc<Mutex<HumanInput>>);
 
 impl PageHumanInput {
-    pub(crate) fn new(entropy: Entropy, shapes: Arc<Shapes>) -> Self {
-        Self(Arc::new(Mutex::new(HumanInput::new(entropy, shapes))))
+    pub(crate) fn with_style(entropy: Entropy, shapes: Arc<Shapes>, style: InputStyle) -> Self {
+        Self(Arc::new(Mutex::new(HumanInput::with_style(
+            entropy, shapes, style,
+        ))))
     }
 
-    pub(crate) async fn path_to(
+    pub(crate) async fn click_offsets(&self) -> [[f64; 2]; CLICK_OFFSET_CANDIDATES] {
+        self.0.lock().await.click_offsets()
+    }
+
+    pub(crate) async fn click_plan(
         &self,
         to: Point,
         viewport: Viewport,
         budget: Duration,
-    ) -> Vec<Move> {
-        self.0.lock().await.path_to(to, viewport, budget)
+    ) -> ClickPlan {
+        self.0.lock().await.click_plan(to, viewport, budget)
     }
 
-    pub(crate) async fn wheel(&self, delta: (f64, f64), budget: Duration) -> Vec<Notch> {
-        self.0.lock().await.wheel(delta, budget)
+    pub(crate) async fn wheel_plan(
+        &self,
+        delta: (f64, f64),
+        viewport: Viewport,
+        budget: Duration,
+    ) -> ScrollPlan {
+        self.0.lock().await.wheel_plan(delta, viewport, budget)
     }
 
     pub(crate) async fn typing(&self, text: &str, budget: Duration) -> Vec<Keystroke> {
         self.0.lock().await.typing(text, budget)
+    }
+
+    pub(crate) async fn touch_contact(&self) -> Option<TouchContact> {
+        self.0.lock().await.touch_contact()
     }
 
     pub(crate) async fn press_and_hold(
@@ -263,19 +414,21 @@ impl PageHumanInput {
 }
 
 /// The human-like input of one page: its entropy, where its paths take
-/// their shapes from, and where its pointer is.
+/// their shapes from, its Session input style, and where its pointer is.
 #[derive(Debug)]
 pub(crate) struct HumanInput {
     entropy: Entropy,
     shapes: Arc<Shapes>,
+    style: InputStyle,
     at: Option<Point>,
 }
 
 impl HumanInput {
-    pub(crate) fn new(entropy: Entropy, shapes: Arc<Shapes>) -> Self {
+    pub(crate) fn with_style(entropy: Entropy, shapes: Arc<Shapes>, style: InputStyle) -> Self {
         Self {
             entropy,
             shapes,
+            style,
             at: None,
         }
     }
@@ -286,11 +439,78 @@ impl HumanInput {
         self.at
     }
 
-    /// The moves from the pointer to `to` within `viewport`, whose delays
-    /// add up to `budget` at most, the last one exactly on `to`; the
-    /// pointer is then at `to`.
-    pub(crate) fn path_to(&mut self, to: Point, viewport: Viewport, budget: Duration) -> Vec<Move> {
-        self.path_to_capped(to, viewport, budget, EVENTS_PER_GESTURE)
+    /// Deterministic batch of normalized truncated 2D Gaussian click offset
+    /// candidates inside the inner 60% safe band (`[-0.30, 0.30]` of element
+    /// width/height), passed to `check.js` so hit-testing runs in the existing
+    /// single guard check round trip.
+    pub(crate) fn click_offsets(&mut self) -> [[f64; 2]; CLICK_OFFSET_CANDIDATES] {
+        std::array::from_fn(|_| {
+            let mut dx = truncated_normal(
+                &mut self.entropy,
+                CLICK_OFFSET_SIGMA,
+                CLICK_OFFSET_HALF_BAND,
+            );
+            let dy = truncated_normal(
+                &mut self.entropy,
+                CLICK_OFFSET_SIGMA,
+                CLICK_OFFSET_HALF_BAND,
+            );
+            // Avoid exact geometric center `(0.0, 0.0)`.
+            if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+                dx = CLICK_OFFSET_SIGMA * 0.25;
+            }
+            [dx, dy]
+        })
+    }
+
+    /// Plans a human-like click onto `to` within `viewport`: approach moves,
+    /// log-normal hover-settle pause before pressing, and log-normal button
+    /// dwell before releasing, all scaled to fit `budget`.
+    pub(crate) fn click_plan(
+        &mut self,
+        to: Point,
+        viewport: Viewport,
+        budget: Duration,
+    ) -> ClickPlan {
+        let mut hover_settle = log_normal_clamped(
+            &mut self.entropy,
+            HOVER_SETTLE_MEDIAN_MS,
+            HOVER_SETTLE_SIGMA,
+            HOVER_SETTLE_BOUNDS_MS,
+        );
+        let mut press_dwell = log_normal_clamped(
+            &mut self.entropy,
+            PRESS_DWELL_MEDIAN_MS,
+            PRESS_DWELL_SIGMA,
+            PRESS_DWELL_BOUNDS_MS,
+        );
+        // Compute natural unscaled approach timing, then scale approach +
+        // hover_settle + press_dwell together if they exceed `budget`.
+        let mut approach = self.path_to_capped(to, viewport, Duration::MAX, EVENTS_PER_GESTURE);
+        let approach_ns: u128 = approach.iter().map(|step| step.after.as_nanos()).sum();
+        let total_ns = approach_ns
+            .saturating_add(hover_settle.as_nanos())
+            .saturating_add(press_dwell.as_nanos());
+        let budget_ns = budget.as_nanos();
+        if total_ns > budget_ns && total_ns > 0 {
+            for step in &mut approach {
+                let scaled = step.after.as_nanos().saturating_mul(budget_ns) / total_ns;
+                step.after = Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX));
+            }
+            hover_settle = Duration::from_nanos(
+                u64::try_from(hover_settle.as_nanos().saturating_mul(budget_ns) / total_ns)
+                    .unwrap_or(u64::MAX),
+            );
+            press_dwell = Duration::from_nanos(
+                u64::try_from(press_dwell.as_nanos().saturating_mul(budget_ns) / total_ns)
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        ClickPlan {
+            approach,
+            hover_settle,
+            press_dwell,
+        }
     }
 
     fn path_to_capped(
@@ -316,32 +536,169 @@ impl HumanInput {
         fitted(moves, to, viewport, budget, cap)
     }
 
-    /// The notches that scroll the page by `delta`, whose delays add up to
-    /// `budget` at most.
-    pub(crate) fn wheel(&mut self, delta: (f64, f64), budget: Duration) -> Vec<Notch> {
+    /// Plans cursor-anchored wheel notches that scroll the page by `delta`,
+    /// emitting inertial deceleration curves for macOS trackpad Identity
+    /// profiles or varied burst cadence for discrete mouse wheels, within
+    /// [`EVENTS_PER_GESTURE`] and `budget`.
+    pub(crate) fn wheel_plan(
+        &mut self,
+        delta: (f64, f64),
+        viewport: Viewport,
+        budget: Duration,
+    ) -> ScrollPlan {
+        let anchor = self.scroll_anchor(viewport);
         let longest = delta.0.abs().max(delta.1.abs());
-        let count = whole((longest / NOTCH).ceil()).clamp(1, bound());
-        let share = f64::from(count);
-        let mut notches: Vec<Notch> = (0..count)
-            .map(|_| Notch {
-                delta: (delta.0 / share, delta.1 / share),
-                after: millis(between(&mut self.entropy, NOTCH_PAUSE)),
-            })
-            .collect();
+        let mut notches = match self.style.scroll {
+            ScrollStyle::TrackpadInertial => self.trackpad_notches(delta, longest),
+            ScrollStyle::MouseWheel => self.mouse_wheel_notches(delta, longest),
+        };
         scale_delays(&mut notches, |notch| &mut notch.after, budget);
-        notches
+        ScrollPlan { anchor, notches }
     }
 
-    /// The keystrokes that type `text` with human pacing and occasional
-    /// corrected neighbouring-key slips, their delays adding up to at most
+    fn scroll_anchor(&mut self, viewport: Viewport) -> Point {
+        if let Some(pos) = self.at {
+            let dx = between(
+                &mut self.entropy,
+                (-SCROLL_ANCHOR_JITTER_PX, SCROLL_ANCHOR_JITTER_PX),
+            );
+            let dy = between(
+                &mut self.entropy,
+                (-SCROLL_ANCHOR_JITTER_PX, SCROLL_ANCHOR_JITTER_PX),
+            );
+            viewport.clamp(Point {
+                x: pos.x + dx,
+                y: pos.y + dy,
+            })
+        } else {
+            let mut x = between(
+                &mut self.entropy,
+                (viewport.width * 0.25, viewport.width * 0.75),
+            );
+            let y = between(
+                &mut self.entropy,
+                (viewport.height * 0.25, viewport.height * 0.75),
+            );
+            let center_x = viewport.width / 2.0;
+            let center_y = viewport.height / 2.0;
+            if (x - center_x).abs() < 1.0 && (y - center_y).abs() < 1.0 {
+                x += 12.0;
+            }
+            let anchor = viewport.clamp(Point { x, y });
+            self.at = Some(anchor);
+            anchor
+        }
+    }
+
+    fn trackpad_notches(&mut self, delta: (f64, f64), longest: f64) -> Vec<Notch> {
+        let min_slices = if longest >= TRACKPAD_SLICE_PX { 4 } else { 1 };
+        let count = whole((longest / TRACKPAD_SLICE_PX).ceil()).clamp(min_slices, bound());
+        let n = usize::try_from(count).expect("invariant: notch count fits usize");
+        if n == 1 {
+            return vec![Notch {
+                delta,
+                after: millis(between(&mut self.entropy, (8.0, 18.0))),
+            }];
+        }
+        let decay = between(&mut self.entropy, TRACKPAD_DECAY);
+        let denom = f64::from(count - 1);
+        let mut weights = Vec::with_capacity(n);
+        let mut sum = 0.0;
+        for index in 0..count {
+            let progress = f64::from(index) / denom;
+            let base = (-decay * progress).exp();
+            let jitter = between(&mut self.entropy, (0.94, 1.06));
+            let weight = base * jitter;
+            weights.push((progress, weight));
+            sum += weight;
+        }
+        weights
+            .into_iter()
+            .map(|(progress, weight)| {
+                let fraction = weight / sum;
+                // Frame pacing begins near 60–120 Hz (~9–15 ms) and gently
+                // lengthens as inertial glide decays (~18–30 ms).
+                let frame_ms = (10.0 + 14.0 * progress) * between(&mut self.entropy, (0.85, 1.15));
+                Notch {
+                    delta: (delta.0 * fraction, delta.1 * fraction),
+                    after: millis(frame_ms),
+                }
+            })
+            .collect()
+    }
+
+    fn mouse_wheel_notches(&mut self, delta: (f64, f64), longest: f64) -> Vec<Notch> {
+        let count = whole((longest / NOTCH).ceil()).clamp(1, bound());
+        let n = usize::try_from(count).expect("invariant: notch count fits usize");
+        let mut weights = Vec::with_capacity(n);
+        let mut sum = 0.0;
+        for _ in 0..n {
+            let weight = between(&mut self.entropy, (0.75, 1.25));
+            weights.push(weight);
+            sum += weight;
+        }
+        let burst_len = 2 + below(&mut self.entropy, 4);
+        weights
+            .into_iter()
+            .enumerate()
+            .map(|(index, weight)| {
+                let fraction = weight / sum;
+                let after = if index > 0 && index.is_multiple_of(burst_len) {
+                    log_normal_clamped(
+                        &mut self.entropy,
+                        WHEEL_INTER_BURST_MEDIAN_MS,
+                        WHEEL_INTER_BURST_SIGMA,
+                        WHEEL_INTER_BURST_BOUNDS_MS,
+                    )
+                } else {
+                    log_normal_clamped(
+                        &mut self.entropy,
+                        WHEEL_INTRA_BURST_MEDIAN_MS,
+                        WHEEL_INTRA_BURST_SIGMA,
+                        WHEEL_INTRA_BURST_BOUNDS_MS,
+                    )
+                };
+                Notch {
+                    delta: (delta.0 * fraction, delta.1 * fraction),
+                    after,
+                }
+            })
+            .collect()
+    }
+
+    /// Deterministic bounded fingertip contact geometry for Android mobile
+    /// stealth touch events, or `None` on desktop Identity profiles.
+    pub(crate) fn touch_contact(&mut self) -> Option<TouchContact> {
+        if !self.style.mobile_touch {
+            return None;
+        }
+        let radius_x = (TOUCH_RADIUS_X_MEDIAN_PX
+            * (TOUCH_RADIUS_X_SIGMA * standard_normal(&mut self.entropy)).exp())
+        .clamp(TOUCH_RADIUS_X_BOUNDS_PX.0, TOUCH_RADIUS_X_BOUNDS_PX.1);
+        let aspect = between(&mut self.entropy, TOUCH_RADIUS_Y_ASPECT);
+        let radius_y =
+            (radius_x * aspect).clamp(TOUCH_RADIUS_Y_BOUNDS_PX.0, TOUCH_RADIUS_Y_BOUNDS_PX.1);
+        let force = (TOUCH_FORCE_MEAN + TOUCH_FORCE_SIGMA * standard_normal(&mut self.entropy))
+            .clamp(TOUCH_FORCE_BOUNDS.0, TOUCH_FORCE_BOUNDS.1);
+        Some(TouchContact {
+            radius_x,
+            radius_y,
+            force,
+        })
+    }
+
+    /// The keystrokes that type `text` with ex-Gaussian pacing, bounded
+    /// digraph overlap, and occasional corrected neighbouring-key slips drawn
+    /// from the Session's keyboard layout, their delays adding up to at most
     /// `budget`.
     pub(crate) fn typing(&mut self, text: &str, budget: Duration) -> Vec<Keystroke> {
-        typing::plan(&mut self.entropy, text, budget)
+        typing::plan(&mut self.entropy, text, self.style.keyboard, budget)
     }
 
-    /// A press-and-hold on `to` held for `hold` inside `viewport`, its
-    /// approach moves and micro-tremor moves together staying within
-    /// [`EVENTS_PER_GESTURE`] and its total duration within `budget`.
+    /// A press-and-hold on `to` held for `hold` inside `viewport`, with
+    /// correlated Ornstein–Uhlenbeck micro-tremors clamped inside
+    /// [`TREMOR_RADIUS`] and `viewport`, updating the tracked pointer position
+    /// to the final tremor coordinate so release has no snap-back.
     pub(crate) fn press_and_hold(
         &mut self,
         to: Point,
@@ -355,27 +712,45 @@ impl HumanInput {
         let approach_time: Duration = approach.iter().map(|step| step.after).sum();
         let remaining_hold = hold_duration.min(budget.saturating_sub(approach_time));
         let tremor_cap = EVENTS_PER_GESTURE.saturating_sub(approach.len());
+        let anchor = viewport.clamp(to);
         let mut hold_moves = Vec::new();
         let mut elapsed = Duration::ZERO;
+        let mut offset_x = 0.0_f64;
+        let mut offset_y = 0.0_f64;
         while hold_moves.len() < tremor_cap {
             let step = millis(between(&mut self.entropy, TREMOR_INTERVAL));
             if step.is_zero() || elapsed + step >= remaining_hold {
                 break;
             }
             elapsed += step;
-            let angle = unit(&mut self.entropy) * std::f64::consts::TAU;
-            let radius = unit(&mut self.entropy) * TREMOR_RADIUS;
-            let point = viewport.clamp(Point {
-                x: to.x + angle.cos() * radius,
-                y: to.y + angle.sin() * radius,
+            let dt = step.as_secs_f64();
+            let decay = (-TREMOR_OU_THETA * dt).exp();
+            let diffusion = TREMOR_OU_SIGMA_EQ * (1.0 - decay * decay).max(0.0).sqrt();
+            offset_x = decay * offset_x + diffusion * standard_normal(&mut self.entropy);
+            offset_y = decay * offset_y + diffusion * standard_normal(&mut self.entropy);
+            let dist = offset_x.hypot(offset_y);
+            if dist > TREMOR_RADIUS {
+                let scale = TREMOR_RADIUS / dist;
+                offset_x *= scale;
+                offset_y *= scale;
+            }
+            let mut point = viewport.clamp(Point {
+                x: to.x + offset_x,
+                y: to.y + offset_y,
             });
+            if point.distance(to) > TREMOR_RADIUS {
+                point = constrain_tremor_point(to, anchor, point, viewport);
+            }
+            offset_x = point.x - to.x;
+            offset_y = point.y - to.y;
             hold_moves.push(Move {
                 to: point,
                 after: step,
             });
         }
         let release_after = remaining_hold.saturating_sub(elapsed);
-        self.at = Some(to);
+        let final_point = hold_moves.last().map_or(to, |step| step.to);
+        self.at = Some(final_point);
         HoldPlan {
             approach,
             hold_moves,
@@ -393,6 +768,37 @@ impl HumanInput {
             y: to.y + angle.sin() * length,
         })
     }
+}
+
+/// Intersects the in-viewport segment `anchor -> point` (where
+/// `anchor = viewport.clamp(to)`) with the disk `B(to, TREMOR_RADIUS)`.
+///
+/// Because `[0, width - 1] × [0, height - 1]` is convex, every point on the
+/// segment remains inside `viewport`, and for every
+/// `to ∈ [0, width) × [0, height)` on `>= 1×1` viewports
+/// `anchor.distance(to) < √2 < TREMOR_RADIUS`, so the intersection is
+/// guaranteed non-empty.
+fn constrain_tremor_point(to: Point, anchor: Point, point: Point, viewport: Viewport) -> Point {
+    let ax = anchor.x - to.x;
+    let ay = anchor.y - to.y;
+    let headroom = TREMOR_RADIUS * TREMOR_RADIUS - (ax * ax + ay * ay);
+    if headroom <= 0.0 {
+        return anchor;
+    }
+    let dx = point.x - anchor.x;
+    let dy = point.y - anchor.y;
+    let a = dx * dx + dy * dy;
+    if a <= 0.0 {
+        return anchor;
+    }
+    // `anchor` is the orthogonal projection of `to` onto the viewport box, so
+    // `(anchor - to) · (point - anchor) >= 0` for any in-viewport `point`.
+    let b_half = (ax * dx + ay * dy).max(0.0);
+    let t = (headroom / (b_half + (b_half * b_half + a * headroom).sqrt())).clamp(0.0, 1.0);
+    viewport.clamp(Point {
+        x: anchor.x + t * dx,
+        y: anchor.y + t * dy,
+    })
 }
 
 /// `moves` within `viewport`, thinned to `cap` with the last kept, ending
@@ -463,6 +869,52 @@ fn bound() -> u32 {
 /// A uniform draw in `[0, 1)`, from 52 bits of `entropy`.
 fn unit(entropy: &mut Entropy) -> f64 {
     f64::from_bits(0x3FF0_0000_0000_0000 | (entropy.next_u64() >> 12)) - 1.0
+}
+
+/// A standard normal draw `N(0, 1)` via Box-Muller from two uniform draws.
+pub(super) fn standard_normal(entropy: &mut Entropy) -> f64 {
+    let u1 = unit(entropy).max(f64::MIN_POSITIVE);
+    let u2 = unit(entropy);
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// A zero-mean Gaussian draw with standard deviation `sigma`, truncated to
+/// `[-bound, bound]` via bounded rejection sampling with clamping fallback.
+fn truncated_normal(entropy: &mut Entropy, sigma: f64, bound: f64) -> f64 {
+    for _ in 0..8 {
+        let sample = standard_normal(entropy) * sigma;
+        if sample.abs() <= bound {
+            return sample;
+        }
+    }
+    (standard_normal(entropy) * sigma).clamp(-bound, bound)
+}
+
+/// A log-normal duration draw with median `median_ms` and log-space spread
+/// `sigma`, clamped to `bounds_ms`.
+pub(super) fn log_normal_clamped(
+    entropy: &mut Entropy,
+    median_ms: f64,
+    sigma: f64,
+    (min_ms, max_ms): (f64, f64),
+) -> Duration {
+    let sample = median_ms * (sigma * standard_normal(entropy)).exp();
+    millis(sample.clamp(min_ms, max_ms))
+}
+
+/// An ex-Gaussian duration draw `N(mu_ms, sigma_ms^2) + Exp(tau_ms)` clamped
+/// to `bounds_ms`, yielding a natural right-skewed human timing distribution.
+pub(super) fn ex_gaussian_clamped(
+    entropy: &mut Entropy,
+    mu_ms: f64,
+    sigma_ms: f64,
+    tau_ms: f64,
+    (min_ms, max_ms): (f64, f64),
+) -> Duration {
+    let gaussian = mu_ms + sigma_ms * standard_normal(entropy);
+    let exp_u = unit(entropy).max(f64::MIN_POSITIVE);
+    let exponential = -tau_ms * exp_u.ln();
+    millis((gaussian + exponential).clamp(min_ms, max_ms))
 }
 
 /// A uniform draw in `[low, high)`.

@@ -3,8 +3,8 @@
 //! does (story 8-38).
 
 use goodfetch_identity_profile::{
-    Brand, Constraints, Device, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed,
-    NarrowingError, NarrowingKey, Os, generate,
+    Architecture, Brand, Constraints, Device, EngineFamily, ExitFacts, IdentityProfile,
+    IdentitySeed, NarrowingError, NarrowingKey, NarrowingWarning, Os, generate,
 };
 use rstest::rstest;
 
@@ -78,6 +78,96 @@ fn a_combination_no_browser_has_is_refused_at_the_key_that_empties_it() {
         Err(NarrowingError::Empty {
             family: EngineFamily::Chromium,
             key: NarrowingKey::Device,
+        })
+    );
+}
+
+#[test]
+fn default_narrowing_uses_host_cpu_isa_with_no_warning() {
+    let constraints = Constraints::narrowed(EngineFamily::Chromium, &[], &words(&["desktop"]), &[])
+        .expect("desktop Chromium population exists for host ISA");
+
+    assert_eq!(constraints.architecture(), Architecture::host());
+    assert_eq!(constraints.warnings(), []);
+    for seed in 0..64 {
+        let profile = generate(IdentitySeed(seed), &constraints, ExitFacts::default());
+        let hints = profile.client_hints.expect("Chromium profile has hints");
+        assert_eq!(hints.architecture, Architecture::host().as_str());
+    }
+}
+
+#[test]
+fn explicit_cross_isa_override_records_warning_and_draws_requested_architecture() {
+    let host = Architecture::host();
+    let cross_isa = match host {
+        Architecture::Arm => Architecture::X86,
+        Architecture::X86 => Architecture::Arm,
+    };
+
+    let constraints = Constraints::narrowed_with_architecture(
+        EngineFamily::Chromium,
+        &words(&["macos"]),
+        &words(&["desktop"]),
+        &words(&["chrome"]),
+        cross_isa,
+    )
+    .expect("macOS desktop Chrome exists for both ARM and x86");
+
+    assert_eq!(constraints.architecture(), cross_isa);
+    assert_eq!(
+        constraints.warnings(),
+        &[NarrowingWarning::CrossIsa {
+            requested: cross_isa,
+            host,
+        }]
+    );
+    assert!(
+        constraints.warnings()[0]
+            .to_string()
+            .contains(cross_isa.as_str())
+    );
+    for seed in 0..64 {
+        let profile = generate(IdentitySeed(seed), &constraints, ExitFacts::default());
+        let hints = profile.client_hints.expect("Chromium profile has hints");
+        assert_eq!(hints.architecture, cross_isa.as_str());
+    }
+}
+
+#[test]
+fn explicit_same_isa_override_records_no_warning() {
+    let host = Architecture::host();
+    let constraints = Constraints::narrowed(
+        EngineFamily::Chromium,
+        &words(&["windows"]),
+        &words(&["desktop"]),
+        &words(&["chrome"]),
+    )
+    .expect("Windows desktop Chrome exists")
+    .with_architecture(host)
+    .expect("same-ISA override succeeds");
+
+    assert_eq!(constraints.architecture(), host);
+    assert_eq!(constraints.warnings(), []);
+    let profile = generate(IdentitySeed(7), &constraints, ExitFacts::default());
+    let hints = profile.client_hints.expect("Chromium profile has hints");
+    assert_eq!(hints.architecture, host.as_str());
+}
+
+#[test]
+fn cross_isa_override_with_no_matching_candidates_is_refused() {
+    let refused = Constraints::narrowed_with_architecture(
+        EngineFamily::Chromium,
+        &words(&["linux"]),
+        &words(&["desktop"]),
+        &words(&["edge"]),
+        Architecture::Arm,
+    );
+
+    assert_eq!(
+        refused,
+        Err(NarrowingError::Empty {
+            family: EngineFamily::Chromium,
+            key: NarrowingKey::Brand,
         })
     );
 }

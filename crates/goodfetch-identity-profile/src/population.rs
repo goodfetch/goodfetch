@@ -37,6 +37,41 @@ pub enum Device {
     Mobile,
 }
 
+/// A desktop CPU instruction-set architecture reported in Chromium's
+/// `Sec-CH-UA-Arch` client hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Architecture {
+    Arm,
+    X86,
+}
+
+impl Architecture {
+    /// The compile-time CPU ISA of the host running Goodfetch (`Arm` on
+    /// ARM/AArch64 hosts, `X86` otherwise).
+    #[must_use]
+    pub const fn host() -> Self {
+        if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+            Self::Arm
+        } else {
+            Self::X86
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Arm => "arm",
+            Self::X86 => "x86",
+        }
+    }
+}
+
+impl fmt::Display for Architecture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A browser brand of the population, by its `stealth.identity.brand`
 /// word: Chrome, Edge and Android Chrome on Chromium, Firefox on Firefox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -22,7 +22,7 @@ use goodfetch_protocol::governor::{
     BROWSER_RECYCLE_AT_ONCE, BROWSER_RECYCLE_IDLE, BROWSER_RECYCLE_PAGES, BROWSER_WARM_UP_PAGES,
 };
 
-use crate::cdp::launch::Window;
+use crate::cdp::launch::{LaunchMode, Window};
 
 /// What bounds a Run's browsers, from its settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,14 +289,17 @@ pub(crate) struct Seats {
     pub(crate) own: bool,
     /// How it shows its pages.
     pub(crate) window: Window,
+    /// Whether it launched with `standard` or `stealth` switches (#4621).
+    pub(crate) mode: LaunchMode,
 }
 
 /// The browser, among `browsers` by their number in order, a Session goes
-/// to under `placement`, showing its pages as `window` says: one of that
-/// window; `None` when it needs a new one.
+/// to under `placement`, showing its pages as `window` says and matching
+/// `mode` (`standard` vs `stealth` launch switches); `None` when it needs
+/// a new one.
 pub(crate) fn place(
     browsers: impl IntoIterator<Item = (u64, Seats)>,
-    (placement, window): (Placement, Window),
+    (placement, window, mode): (Placement, Window, LaunchMode),
     limits: &Limits,
 ) -> Option<u64> {
     if placement == Placement::OwnProcess {
@@ -306,7 +309,11 @@ pub(crate) fn place(
     browsers
         .into_iter()
         .find(|(_, seats)| {
-            !seats.retiring && !seats.own && seats.window == window && seats.contexts < room
+            !seats.retiring
+                && !seats.own
+                && seats.window == window
+                && seats.mode == mode
+                && seats.contexts < room
         })
         .map(|(number, _)| number)
 }

@@ -44,8 +44,8 @@ use std::sync::Arc;
 use goodfetch_engine::CallError;
 use goodfetch_engine::audit::Origin;
 use goodfetch_identity_profile::{
-    BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
-    refresh_version_fields,
+    Architecture, BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentityProfile,
+    IdentitySeed, generate, refresh_version_fields,
 };
 use goodfetch_protocol::audit::{Actor, FINGERPRINT_METHOD_CHOSEN};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -164,8 +164,14 @@ pub struct WptLaunchArgs {
 /// profile generator at `seed` (ADR 0074; ticket #395).
 #[must_use]
 pub fn wpt_launch_args(seed: IdentitySeed) -> WptLaunchArgs {
-    let constraints = Constraints::narrowed(EngineFamily::Chromium, &[], &[], &[])
-        .expect("invariant: unnarrowed Chromium population is non-empty");
+    let constraints = Constraints::narrowed_with_architecture(
+        EngineFamily::Chromium,
+        &[],
+        &[],
+        &[],
+        Architecture::X86,
+    )
+    .expect("invariant: unnarrowed x86 Chromium population is non-empty");
     let profile = generate(seed, &constraints, ExitFacts::default());
     let base = wpt_base_arguments();
     let emulated = shown(&profile);
@@ -321,6 +327,19 @@ impl FingerprintPlan {
     /// (ADR 0046).
     pub(crate) fn device(&self) -> Option<&str> {
         Some(self.identity.as_deref()?.device.as_str())
+    }
+
+    /// The Identity profile's operating system, if any.
+    pub(crate) fn os(&self) -> Option<goodfetch_identity_profile::Os> {
+        Some(self.identity.as_deref()?.os)
+    }
+
+    /// Whether the Identity profile represents an Android mobile device.
+    pub(crate) fn is_android_mobile(&self) -> bool {
+        self.identity.as_deref().is_some_and(|identity| {
+            identity.os == goodfetch_identity_profile::Os::Android
+                && identity.device == goodfetch_identity_profile::Device::Mobile
+        })
     }
 
     /// The Identity profile's User-Agent string, if any (ADR 0035, ADR 0092).

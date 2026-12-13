@@ -134,8 +134,8 @@ pub(crate) fn metadata(hints: &ClientHints) -> emulation::UserAgentMetadata {
         model: hints.model.clone(),
         mobile: hints.mobile,
         bitness: Some(hints.bitness.clone()),
-        wow64: Some(false),
-        form_factors: None,
+        wow64: Some(hints.wow64),
+        form_factors: (!hints.form_factors.is_empty()).then(|| hints.form_factors.clone()),
     }
 }
 
@@ -615,7 +615,52 @@ mod tests {
         );
         assert_eq!(mapped.platform, hints.platform);
         assert_eq!(mapped.bitness.as_deref(), Some(hints.bitness.as_str()));
-        assert_eq!(mapped.wow64, Some(false));
+        assert_eq!(mapped.wow64, Some(hints.wow64));
+        assert_eq!(mapped.form_factors, Some(vec!["Desktop".to_owned()]));
+    }
+
+    #[test]
+    fn client_hints_forward_mobile_form_factors_and_wow64_to_page_and_worker_metadata() {
+        let mobile_constraints = Constraints::narrowed(
+            EngineFamily::Chromium,
+            &["android".to_owned()],
+            &["mobile".to_owned()],
+            &[],
+        )
+        .expect("Android mobile Chromium profile exists");
+        let mobile_profile = generate(IdentitySeed(11), &mobile_constraints, ExitFacts::default());
+        let mobile_hints = mobile_profile
+            .client_hints
+            .expect("Android Chromium profile has hints");
+        assert_eq!(mobile_hints.form_factors, vec!["Mobile".to_owned()]);
+        assert!(!mobile_hints.wow64);
+
+        let mobile_mapped = metadata(&mobile_hints);
+        assert_eq!(mobile_mapped.form_factors, Some(vec!["Mobile".to_owned()]));
+        assert_eq!(mobile_mapped.wow64, Some(false));
+
+        let mut wow64_hints = mobile_hints;
+        wow64_hints.mobile = false;
+        wow64_hints.platform = "Windows".to_owned();
+        wow64_hints.bitness = "32".to_owned();
+        wow64_hints.form_factors = vec!["Desktop".to_owned()];
+        wow64_hints.wow64 = true;
+
+        let emulated = super::Emulated {
+            user_agent: Some(super::UserAgentOverride {
+                user_agent: mobile_profile.user_agent,
+                accept_language: None,
+                platform: "Win32".to_owned(),
+                client_hints: Some(wow64_hints),
+            }),
+            ..super::Emulated::default()
+        };
+        let worker_meta = emulated
+            .worker_user_agent_command()
+            .and_then(|cmd| cmd.user_agent_metadata)
+            .expect("worker command carries metadata");
+        assert_eq!(worker_meta.wow64, Some(true));
+        assert_eq!(worker_meta.form_factors, Some(vec!["Desktop".to_owned()]));
     }
 
     #[test]

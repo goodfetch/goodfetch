@@ -38,6 +38,7 @@ extend-exclude = ["rnd/", "vendor/", "crates/goodfetch-cdp/protocol.json", "crat
 # And POSIX `msghdr.msg_controllen` for `SCM_RIGHTS` descriptor passing (#833).
 # And Windows SDDL Builtin Administrators (`BA`) and W3C Trace Context example
 # span ID (`00f067aa0ba902b7`) (#873, #879, #1029).
+# And Intel Bay Trail (`(byt`) and ARM `Immortalis` GPU names in WebGPU metadata (#4620).
 # One entry a line, so two branches that each add one do not edit the same
 # line.
 extend-ignore-re = [
@@ -77,4 +78,6 @@ extend-ignore-re = [
   "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs",
   "sha256:[A-Z2-7]{52}",
   "info\\.numer",
+  "\\(byt\\b",
+  "(?i)\\bimmortalis\\b",
 ]

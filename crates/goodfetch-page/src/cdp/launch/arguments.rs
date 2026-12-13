@@ -37,9 +37,9 @@ use goodfetch_engine::pinned_download::chromium_background_traffic_off;
 /// times the 64 MB Kubernetes and Docker give.
 const SMALL_SHARED_MEMORY: u64 = 512 * 1024 * 1024;
 
-/// One Chromium switch reconciled against Playwright 1.64.1's
-/// `chromiumSwitches.ts` (`disabledFeatures` and `chromiumSwitches`) plus
-/// `--enable-automation` (issue 2330).
+/// One Chromium switch reconciled against Playwright 1.65.2's
+/// `chromiumSwitches.ts` (`disabledFeatures`, `enabledFeatures`, and
+/// `chromiumSwitches`) plus `--enable-automation` (issue 2330, #4621).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwitchKind {
     /// A command-line flag (`--name` or `--name=value`).
@@ -50,12 +50,29 @@ pub(crate) enum SwitchKind {
     EnabledFeature(&'static str),
 }
 
+/// Whether Goodfetch launches Chromium for a `standard` Session (keeping
+/// Playwright conformance switches) or a `stealth` Session (omitting the five
+/// page-observable automation switches, ADR 0021 / ADR 0035, #4621).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    /// Standard automation launch: passes [`Disposition::Taken`] and
+    /// [`Disposition::StandardOnly`] switches.
+    Standard,
+    /// Stealth launch: passes [`Disposition::Taken`] switches and omits
+    /// [`Disposition::StandardOnly`] page-observable automation switches.
+    Stealth,
+}
+
 /// Whether Goodfetch passes a switch from Playwright's list on Chromium
 /// launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Disposition {
-    /// Passed on every Chromium launch.
+    /// Passed on every Chromium launch (`standard` and `stealth`).
     Taken,
+    /// Passed on `standard` launches for Playwright conformance, and omitted
+    /// on `stealth` launches because page scripts can observe the changed
+    /// behavior (#4621).
+    StandardOnly,
     /// Passed only when a runtime condition holds (for example `/dev/shm`
     /// below [`SMALL_SHARED_MEMORY`], ADR 0049).
     Conditional,
@@ -74,11 +91,12 @@ pub(crate) struct PlaywrightSwitch {
 }
 
 /// Switch-by-switch reconciliation of Collie's Chromium launch arguments with
-/// Playwright 1.64.1's `chromiumSwitches.ts` (and `--enable-automation`, which
-/// Playwright adds outside that file). Both [`arguments`] and its unit tests
-/// read [`Disposition::Taken`] entries from this single table (issue 2330).
+/// Playwright 1.65.2's `chromiumSwitches.ts` (and `--enable-automation`, which
+/// Playwright historically added outside that file). Both [`arguments`] and
+/// its unit tests read [`Disposition::Taken`] and [`Disposition::StandardOnly`]
+/// entries from this single table (issue 2330, #4621).
 pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
-    // --- `disabledFeatures` (Playwright 1.64.1 `chromiumSwitches.ts`) ---
+    // --- `disabledFeatures` (Playwright 1.65.2 `chromiumSwitches.ts`) ---
     PlaywrightSwitch {
         switch: SwitchKind::DisabledFeature("AvoidUnnecessaryBeforeUnloadCheckSync"),
         disposition: Disposition::Taken,
@@ -160,6 +178,21 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
         reason: "Disables AI Mode eligibility fetches (ADR 0043, CHROMIUM_BACKGROUND_TRAFFIC_OFF).",
     },
     PlaywrightSwitch {
+        switch: SwitchKind::DisabledFeature("PreconnectToSearch"),
+        disposition: Disposition::Taken,
+        reason: "Disables startup preconnect to the default search engine (ADR 0043, CHROMIUM_BACKGROUND_TRAFFIC_OFF); invisible to sites.",
+    },
+    PlaywrightSwitch {
+        switch: SwitchKind::DisabledFeature("HttpsFirstBalancedModeAutoEnable"),
+        disposition: Disposition::Taken,
+        reason: "Prevents Chromium's balanced HTTPS-First mode from silently upgrading explicit http:// navigations to https:// alongside HttpsUpgrades (Playwright 1.65.2).",
+    },
+    PlaywrightSwitch {
+        switch: SwitchKind::DisabledFeature("TcpPortRandomizationWin"),
+        disposition: Disposition::Taken,
+        reason: "Prevents Windows ephemeral TCP port randomization from exhausting Winsock buffers under concurrent sessions (Playwright 1.65.2); no-op outside Windows and invisible to sites.",
+    },
+    PlaywrightSwitch {
         switch: SwitchKind::DisabledFeature("msForceBrowserSignIn"),
         disposition: Disposition::Refused,
         reason: "Microsoft Edge-only feature; Goodfetch launches Chrome for Testing / Goodfetch Chromium.",
@@ -169,7 +202,13 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
         disposition: Disposition::Refused,
         reason: "Microsoft Edge macOS-only feature; Goodfetch does not launch Edge.",
     },
-    // --- `chromiumSwitches` (Playwright 1.64.1 `chromiumSwitches.ts`) ---
+    // --- `enabledFeatures` (Playwright 1.65.2 `chromiumSwitches.ts`) ---
+    PlaywrightSwitch {
+        switch: SwitchKind::EnabledFeature("SkipListAccountsWithoutGaiaCookies"),
+        disposition: Disposition::Refused,
+        reason: "Goodfetch already redirects Gaia startup traffic to https://gaia.invalid via CHROMIUM_BACKGROUND_TRAFFIC_OFF (ADR 0043) and keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlTest.",
+    },
+    // --- `chromiumSwitches` (Playwright 1.65.2 `chromiumSwitches.ts`) ---
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-field-trial-config"),
         disposition: Disposition::Taken,
@@ -182,18 +221,18 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-background-timer-throttling"),
-        disposition: Disposition::Taken,
-        reason: "Keeps timers unthrottled in background tabs (ADR 0085).",
+        disposition: Disposition::StandardOnly,
+        reason: "Keeps timers unthrottled in background tabs on standard launches (ADR 0085); omitted on stealth launches because background timer cadence is page-observable (#4621).",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-backgrounding-occluded-windows"),
-        disposition: Disposition::Taken,
-        reason: "Keeps occluded browser windows unthrottled (ADR 0085).",
+        disposition: Disposition::StandardOnly,
+        reason: "Keeps occluded browser windows unthrottled on standard launches (ADR 0085); omitted on stealth launches because occluded-window throttling is page-observable (#4621).",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-back-forward-cache"),
         disposition: Disposition::Taken,
-        reason: "Ensures go_back and go_forward reload documents cleanly through interception (ADR 0121).",
+        reason: "Engine invariant (ADR 0121): ensures go_back and go_forward reload documents cleanly through interception and navigation gates on both standard and stealth launches.",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-breakpad"),
@@ -238,7 +277,7 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-extensions"),
         disposition: Disposition::Taken,
-        reason: "Keeps extensions off in ephemeral run profiles (ADR 0047 rejects extensions); invisible to sites.",
+        reason: "Engine invariant (ADR 0047): keeps extensions off in ephemeral run profiles on both standard and stealth launches so no extension can bypass egress or privacy policy; invisible to sites.",
     },
     PlaywrightSwitch {
         switch: SwitchKind::EnabledFeature("CDPScreenshotNewSurface"),
@@ -257,13 +296,13 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-ipc-flooding-protection"),
-        disposition: Disposition::Taken,
-        reason: "Prevents Chromium from throttling rapid programmatic history/IPC updates (issue 2330).",
+        disposition: Disposition::StandardOnly,
+        reason: "Prevents Chromium from throttling rapid programmatic history/IPC updates on standard launches (issue 2330); omitted on stealth launches because unthrottled history flooding is page-observable (#4621).",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-popup-blocking"),
-        disposition: Disposition::Taken,
-        reason: "Allows script-opened popups without a user activation gesture so page.on(\"popup\") receives them (issue 2330).",
+        disposition: Disposition::StandardOnly,
+        reason: "Allows script-opened popups without a user activation gesture on standard launches so page.on(\"popup\") receives them (issue 2330); omitted on stealth launches because unblocked window.open() without activation is page-observable (#4621).",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-prompt-on-repost"),
@@ -272,8 +311,8 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-renderer-backgrounding"),
-        disposition: Disposition::Taken,
-        reason: "Keeps background renderers unthrottled (ADR 0085).",
+        disposition: Disposition::StandardOnly,
+        reason: "Keeps background renderers unthrottled on standard launches (ADR 0085); omitted on stealth launches because background renderer throttling is page-observable (#4621).",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--disable-updater-scheduler"),
@@ -506,6 +545,9 @@ pub(crate) struct Launch<'a> {
     pub(crate) gpc: GlobalPrivacyControl,
     /// Fresh engine folder or in-place user Profile directory.
     pub(crate) profile_mode: ProfileMode<'a>,
+    /// `standard` (keeps Playwright conformance switches) or `stealth` (omits
+    /// the five page-observable automation switches, #4621).
+    pub(crate) mode: LaunchMode,
 }
 
 /// The command line, the variables the browser starts with beside the
@@ -544,7 +586,7 @@ fn push_unique(arguments: &mut Vec<String>, flag: &str) {
     }
 }
 
-fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool) {
+fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool, mode: LaunchMode) {
     let mut disabled_features: Vec<String> = Vec::new();
     for argument in chromium_background_traffic_off() {
         if let Some(features) = argument.strip_prefix("--disable-features=") {
@@ -555,10 +597,10 @@ fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool) {
             push_unique(arguments, &argument);
         }
     }
-    for entry in PLAYWRIGHT_SWITCHES
-        .iter()
-        .filter(|entry| entry.disposition == Disposition::Taken)
-    {
+    for entry in PLAYWRIGHT_SWITCHES.iter().filter(|entry| {
+        entry.disposition == Disposition::Taken
+            || (mode == LaunchMode::Standard && entry.disposition == Disposition::StandardOnly)
+    }) {
         match entry.switch {
             SwitchKind::Flag(flag) => {
                 // An in-place Profile directory keeps its real OS keychain and
@@ -608,7 +650,7 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     {
         arguments.push(format!("--user-agent={user_agent}"));
     }
-    append_base_switches(&mut arguments, in_place_profile);
+    append_base_switches(&mut arguments, in_place_profile, launch.mode);
     arguments.push(
         if launch.headless_shell {
             SHELL_WEBRTC_POLICY
@@ -679,6 +721,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         relay_authority: None,
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
+        mode: LaunchMode::Stealth,
     });
     built
         .command_line

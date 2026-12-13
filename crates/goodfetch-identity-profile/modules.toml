@@ -1,9 +1,10 @@
 # Which of goodfetch-identity-profile's top-level modules may import which (ADR 0126).
 [modules]
 archive = []
-candidates = ["archive", "population", "profile"]
+candidates = ["archive", "population", "profile", "webgpu"]
 constraints = ["candidates", "population"]
 generate = ["candidates", "constraints", "population", "profile", "version_fields"]
 population = []
 profile = ["population"]
 version_fields = ["population", "profile"]
+webgpu = ["population", "profile"]

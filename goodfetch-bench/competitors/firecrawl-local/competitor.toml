@@ -95,3 +95,7 @@ not_supported_reason = "Standalone firecrawl-local runs in zero-DB HTTP mode (--
 [scenarios.browser]
 supported = false
 not_supported_reason = "Firecrawl Local is an HTTP scrape/crawl API server, not a single-page CDP automation driver."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Standalone firecrawl-local runs in HTTP-only mode (--browser never) without Chromium and cannot execute browser-backed W8 Proving ground detector or challenge pages."

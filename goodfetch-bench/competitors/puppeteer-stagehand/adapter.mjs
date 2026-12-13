@@ -818,6 +818,230 @@ async function runStagehandTrial(spec, started, engineInstanceId) {
   };
 }
 
+const W8_DEFAULT_AS_OF = "2026-12-08";
+const W8_CHROME_STABLE = [
+  [136, "2025-04-29"],
+  [137, "2025-05-27"],
+  [138, "2025-06-24"],
+  [139, "2025-08-05"],
+  [140, "2025-09-02"],
+  [141, "2025-09-30"],
+  [142, "2025-10-28"],
+  [143, "2025-12-02"],
+  [144, "2026-01-13"],
+  [145, "2026-02-10"],
+  [146, "2026-03-10"],
+  [147, "2026-04-07"],
+  [148, "2026-05-05"],
+  [149, "2026-06-02"],
+  [150, "2026-06-30"],
+  [151, "2026-07-28"],
+  [152, "2026-08-25"],
+  [153, "2026-09-08"],
+  [154, "2026-09-22"],
+  [155, "2026-10-06"],
+  [156, "2026-10-20"],
+  [157, "2026-11-03"],
+  [158, "2026-11-17"],
+  [159, "2026-12-08"],
+  [160, "2027-01-05"],
+  [161, "2027-01-19"],
+  [162, "2027-02-02"],
+];
+const W8_DEFAULT_PLAN = [
+  { task_id: "access/2", host: "2.access.test", path: "/probe" },
+  { task_id: "access/3", host: "3.access.test", path: "/cdp-probe" },
+  { task_id: "access/4", host: "4.access.test", path: "/version" },
+];
+
+function isW8Scenario(scenario) {
+  const norm = String(scenario || "")
+    .trim()
+    .toLowerCase();
+  return norm === "w8-antibot" || norm === "w8" || norm.startsWith("w8-") || norm.startsWith("w8_");
+}
+
+function gradeChromeBuildAge(browserMajor, asOf = W8_DEFAULT_AS_OF) {
+  let stableMajor = 159;
+  for (const [major, date] of W8_CHROME_STABLE) {
+    if (date <= asOf) {
+      stableMajor = major;
+    }
+  }
+  const versionsBehind = Math.max(0, stableMajor - browserMajor);
+  let level = "warning";
+  if (versionsBehind === 0) level = "current";
+  else if (versionsBehind === 1) level = "info";
+  else if (versionsBehind <= 3) level = "notice";
+  return {
+    as_of: asOf,
+    browser_major: browserMajor,
+    stable_major: stableMajor,
+    versions_behind: versionsBehind,
+    level,
+  };
+}
+
+function parseW8HtmlRecords(html) {
+  const records = [];
+  const articleRe =
+    /<article\b[^>]*class="[^"]*\brecord\b[^"]*"[^>]*data-id="([^"]+)"[^>]*>([\s\S]*?)<\/article>/g;
+  const codeRe = /<span\b[^>]*class="[^"]*\bcode\b[^"]*"[^>]*>([\s\S]*?)<\/span>/;
+  for (const match of String(html || "").matchAll(articleRe)) {
+    const codeMatch = match[2].match(codeRe);
+    if (codeMatch) {
+      records.push({ id: match[1], code: codeMatch[1].trim() });
+    }
+  }
+  return records;
+}
+
+function extractChromeMajor(text, fallback) {
+  const match = String(text || "").match(/Chrome\/(\d+)|Chromium\s+(\d+)|Chrome\s+(\d+)/);
+  if (match) {
+    const raw = match[1] || match[2] || match[3];
+    if (raw) return Number(raw);
+  }
+  return fallback;
+}
+
+async function runW8AntibotTrial(spec, started, engineInstanceId) {
+  const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const pgAddr = String(spec.proving_ground_addr || "127.0.0.1:80");
+  const colonIdx = pgAddr.lastIndexOf(":");
+  const pgPort = pgAddr.slice(colonIdx + 1);
+  const chromeInfo = resolveCanonicalChrome(spec);
+  const launchArgs = resolverArgsForSpec(spec);
+  const viewport = requestedViewportForSpec(spec);
+  const plan =
+    Array.isArray(spec?.extra?.w8_plan) && spec.extra.w8_plan.length > 0
+      ? spec.extra.w8_plan
+      : W8_DEFAULT_PLAN;
+  const urlOverrides =
+    spec?.extra?.w8_task_urls && typeof spec.extra.w8_task_urls === "object"
+      ? spec.extra.w8_task_urls
+      : {};
+
+  const fallbackMajor = extractChromeMajor(chromeInfo.versionString, 159);
+  let observedMajor = fallbackMajor;
+  let observedUa = null;
+  let observedAsOf = W8_DEFAULT_AS_OF;
+
+  const openStart = performance.now();
+  const browser = await launch({
+    executablePath: chromeInfo.executablePath,
+    headless: true,
+    defaultViewport: viewport,
+    args: launchArgs,
+  });
+  const openElapsedMs = performance.now() - openStart;
+  const browserPid =
+    typeof browser?.process === "function" ? (browser.process()?.pid ?? null) : null;
+  const browserInstanceId = nextInstanceId("puppeteer-browser");
+
+  const items = [];
+  let firstResultMs = null;
+  let lastConsumedMs = null;
+  try {
+    assertLaunchedBrowserParity(await browser.version(), chromeInfo, "Puppeteer");
+    const context = await browser.createBrowserContext();
+    try {
+      const page = await context.newPage();
+      try {
+        await page.setViewport(viewport);
+        for (const task of plan) {
+          const taskId = String(task.task_id || "");
+          const host = String(task.host || "2.access.test");
+          const taskPath = String(task.path || "/probe");
+          const url = String(urlOverrides[taskId] || `http://${host}:${pgPort}${taskPath}`);
+          const resp = await page.goto(url, { waitUntil: "networkidle0", timeout });
+          const status = resp ? resp.status() : 0;
+          const html = await page.content();
+          const title = await page.title();
+          let records;
+          if (taskId === "access/4" || taskPath === "/version") {
+            const uaVal = await page.evaluate(() => navigator.userAgent);
+            if (typeof uaVal === "string" && uaVal.length > 0) {
+              observedUa = uaVal;
+              observedMajor = extractChromeMajor(uaVal, fallbackMajor);
+            }
+            const timeMatch = html.match(/<time\b[^>]*datetime="([^"]+)"/);
+            if (timeMatch) {
+              observedAsOf = timeMatch[1];
+            }
+            const age = gradeChromeBuildAge(observedMajor, observedAsOf);
+            records = [{ id: "version-check", major: String(observedMajor), level: age.level }];
+          } else {
+            records = parseW8HtmlRecords(html);
+          }
+          const nowMs = performance.now() - started;
+          if (firstResultMs === null) firstResultMs = nowMs;
+          lastConsumedMs = nowMs;
+          items.push({
+            url,
+            status,
+            title,
+            fields: {
+              task_id: taskId,
+              records,
+            },
+            bytes: Buffer.byteLength(html, "utf8"),
+          });
+        }
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+
+  const dimensions = {
+    fingerprint_method: "none",
+    engine: "chromium",
+    access_mode: "standard",
+    browser_major: observedMajor,
+    build_age: gradeChromeBuildAge(observedMajor, observedAsOf),
+    control: "stock_headless",
+  };
+  for (const item of items) {
+    item.fields.access_dimensions = dimensions;
+    if (observedUa !== null) {
+      item.fields.user_agent = observedUa;
+    }
+  }
+
+  const closeCompletedMs = performance.now() - started;
+  const target = Math.max(1, Number(spec.expected_pages || plan.length));
+  const ok = items.length >= target;
+  return {
+    ok,
+    error: ok ? null : `Puppeteer completed ${items.length}/${target} W8 tasks`,
+    pages_fetched: items.length,
+    items,
+    browser_launched: true,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: computeSteadyRatePerSec(items.length, firstResultMs, lastConsumedMs),
+    },
+    rendered_lifetime: buildRenderedLifetime({
+      spec,
+      engineInstanceId,
+      browserPid,
+      browserInstanceId,
+      browserLifetime: "fresh_per_job",
+      launchArgs,
+      chromeVersion: chromeInfo.versionString,
+      openElapsedMs,
+    }),
+  };
+}
+
 async function runTrial(spec, sharedBrowserState, arm) {
   const started = performance.now();
   const engineInstanceId = sharedBrowserState?.engineInstanceId ?? nextInstanceId(`${arm}-cold`);
@@ -827,6 +1051,9 @@ async function runTrial(spec, sharedBrowserState, arm) {
   }
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
+  }
+  if (isW8Scenario(spec.scenario)) {
+    return runW8AntibotTrial(spec, started, engineInstanceId);
   }
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));

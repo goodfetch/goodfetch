@@ -1094,8 +1094,20 @@ pub struct ResolvedArmPaths {
 pub fn competitor_dir_candidates(arm: &str) -> Vec<String> {
     let norm = arm.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "foxhound" | "goodfetch-foxhound" => vec!["foxhound".to_owned()],
-        "collie" | "goodfetch-collie" | "collie-guard-off" | "goodfetch-collie-guard-off" => {
+        "foxhound"
+        | "foxhound-stealth-engine"
+        | "foxhound-stealth-basic"
+        | "foxhound-stealth-js"
+        | "foxhound-identified"
+        | "goodfetch-foxhound" => vec!["foxhound".to_owned()],
+        "collie"
+        | "collie-stealth-engine"
+        | "collie-stealth-basic"
+        | "collie-stealth-js"
+        | "collie-identified"
+        | "goodfetch-collie"
+        | "collie-guard-off"
+        | "goodfetch-collie-guard-off" => {
             vec!["collie".to_owned()]
         }
         "playwright" | "playwright-guard-off" => vec!["playwright".to_owned()],

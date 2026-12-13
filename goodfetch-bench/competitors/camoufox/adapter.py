@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -25,6 +26,98 @@ from camoufox.async_api import AsyncCamoufox
 _PROTO_OUT = sys.stdout
 
 _INSTANCE_SEQ = 0
+
+_W8_DEFAULT_AS_OF = "2026-12-08"
+_W8_FIREFOX_STABLE: tuple[tuple[int, str], ...] = (
+    (138, "2025-04-29"),
+    (139, "2025-05-27"),
+    (140, "2025-06-24"),
+    (141, "2025-07-22"),
+    (142, "2025-08-19"),
+    (143, "2025-09-16"),
+    (144, "2025-10-14"),
+    (145, "2025-11-11"),
+    (146, "2025-12-09"),
+    (147, "2026-01-13"),
+    (148, "2026-02-24"),
+    (149, "2026-03-24"),
+    (150, "2026-04-21"),
+    (151, "2026-05-19"),
+    (152, "2026-06-16"),
+    (153, "2026-07-21"),
+    (154, "2026-08-18"),
+    (155, "2026-09-01"),
+    (156, "2026-09-15"),
+    (157, "2026-09-29"),
+    (158, "2026-10-13"),
+    (159, "2026-10-27"),
+    (160, "2026-11-10"),
+    (161, "2026-11-24"),
+    (162, "2026-12-08"),
+    (163, "2027-01-12"),
+    (164, "2027-01-26"),
+)
+_W8_DEFAULT_PLAN: tuple[dict[str, Any], ...] = (
+    {"task_id": "access/2", "host": "2.access.test", "path": "/probe"},
+    {"task_id": "access/3", "host": "3.access.test", "path": "/cdp-probe"},
+    {"task_id": "access/4", "host": "4.access.test", "path": "/version"},
+)
+_ARTICLE_RECORD_RE = re.compile(
+    r'<article\b[^>]*class="[^"]*\brecord\b[^"]*"[^>]*data-id="([^"]+)"[^>]*>(.*?)</article>',
+    re.DOTALL,
+)
+_CODE_SPAN_RE = re.compile(
+    r'<span\b[^>]*class="[^"]*\bcode\b[^"]*"[^>]*>(.*?)</span>',
+    re.DOTALL,
+)
+_TIME_DATETIME_RE = re.compile(r'<time\b[^>]*datetime="([^"]+)"')
+
+
+def _is_w8_scenario(scenario: object) -> bool:
+    norm = str(scenario or "").strip().lower()
+    return norm in ("w8-antibot", "w8") or norm.startswith(("w8-", "w8_"))
+
+
+def _grade_firefox_build_age(
+    browser_major: int, as_of: str = _W8_DEFAULT_AS_OF
+) -> dict[str, Any]:
+    eligible = [major for major, date in _W8_FIREFOX_STABLE if date <= as_of]
+    stable_major = max(eligible) if eligible else 162
+    versions_behind = max(0, stable_major - browser_major)
+    if versions_behind == 0:
+        level = "current"
+    elif versions_behind == 1:
+        level = "info"
+    elif versions_behind in (2, 3):
+        level = "notice"
+    else:
+        level = "warning"
+    return {
+        "as_of": as_of,
+        "browser_major": browser_major,
+        "stable_major": stable_major,
+        "versions_behind": versions_behind,
+        "level": level,
+    }
+
+
+def _parse_w8_html_records(html: str) -> list[dict[str, str]]:
+    records: list[dict[str, str]] = []
+    for match in _ARTICLE_RECORD_RE.finditer(html):
+        rec_id, body = match.group(1), match.group(2)
+        code_match = _CODE_SPAN_RE.search(body)
+        if code_match:
+            records.append({"id": rec_id, "code": code_match.group(1).strip()})
+    return records
+
+
+def _extract_firefox_major(text: str, fallback: int) -> int:
+    match = re.search(r"Firefox/(\d+)|Firefox\s+(\d+)", text or "")
+    if match:
+        for group in match.groups():
+            if group:
+                return int(group)
+    return fallback
 
 
 def _next_instance_id(prefix: str) -> str:
@@ -186,11 +279,192 @@ async def _start_local_http_forward_proxy(
     return server, port
 
 
+async def _run_w8_trial(
+    spec: dict[str, Any],
+    started: float,
+    warm_engine_instance_id: str | None,
+) -> dict[str, Any]:
+    timeout_ms = max(10_000, int(spec.get("timeout_ms") or 60_000))
+    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
+    pg_host, pg_port_raw = pg_addr.rsplit(":", 1)
+    pg_port = int(pg_port_raw)
+    viewport = _requested_viewport(spec)
+    extra = spec.get("extra") or {}
+    require_sandbox = extra.get("require_sandbox") is not False
+    sandbox = {"state": "full" if require_sandbox else "disabled"}
+    raw_plan = extra.get("w8_plan")
+    plan = (
+        raw_plan if isinstance(raw_plan, list) and raw_plan else list(_W8_DEFAULT_PLAN)
+    )
+    url_overrides = extra.get("w8_task_urls")
+    overrides = url_overrides if isinstance(url_overrides, dict) else {}
+
+    browser_instance_id = _next_instance_id("camoufox-browser")
+    engine_instance_id = warm_engine_instance_id or _next_instance_id("camoufox-cold")
+    observed_major = 162
+    observed_ua: str | None = None
+    observed_as_of = _W8_DEFAULT_AS_OF
+
+    proxy_server, proxy_port = await _start_local_http_forward_proxy(pg_host, pg_port)
+    items: list[dict[str, Any]] = []
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
+    open_elapsed_ms: float | None = None
+    launched = False
+
+    try:
+        open_start = time.perf_counter()
+        async with AsyncCamoufox(
+            headless=True,
+            window=(viewport["width"], viewport["height"]),
+            proxy={"server": f"http://127.0.0.1:{proxy_port}"},
+            firefox_user_prefs={
+                "network.proxy.allow_hijacking_localhost": True,
+                "network.proxy.no_proxies_on": "",
+            },
+        ) as browser:
+            open_elapsed_ms = (time.perf_counter() - open_start) * 1000.0
+            launched = True
+            context = await browser.new_context(
+                ignore_https_errors=True,
+                viewport=viewport,
+                proxy={"server": f"http://127.0.0.1:{proxy_port}"},
+            )
+            try:
+                page = await context.new_page()
+                try:
+                    for task in plan:
+                        task_id = str(task.get("task_id") or "")
+                        host = str(task.get("host") or "2.access.test")
+                        path = str(task.get("path") or "/probe")
+                        url = str(
+                            overrides.get(task_id) or f"http://{host}:{pg_port}{path}"
+                        )
+                        resp = await page.goto(
+                            url, wait_until="networkidle", timeout=timeout_ms
+                        )
+                        status = resp.status if resp is not None else 0
+                        html = await page.content()
+                        title = await page.title()
+                        if task_id == "access/4" or path == "/version":
+                            ua_val = await page.evaluate("() => navigator.userAgent")
+                            if isinstance(ua_val, str) and ua_val:
+                                observed_ua = ua_val
+                                observed_major = _extract_firefox_major(ua_val, 162)
+                            time_match = _TIME_DATETIME_RE.search(html)
+                            if time_match:
+                                observed_as_of = time_match.group(1)
+                            age = _grade_firefox_build_age(
+                                observed_major, observed_as_of
+                            )
+                            records = [
+                                {
+                                    "id": "version-check",
+                                    "major": str(observed_major),
+                                    "level": str(age["level"]),
+                                }
+                            ]
+                        else:
+                            records = _parse_w8_html_records(html)
+                        now_ms = (time.perf_counter() - started) * 1000.0
+                        if first_result_ms is None:
+                            first_result_ms = now_ms
+                        last_consumed_ms = now_ms
+                        items.append(
+                            {
+                                "url": url,
+                                "status": status,
+                                "title": title,
+                                "fields": {
+                                    "task_id": task_id,
+                                    "records": records,
+                                },
+                                "bytes": len(html.encode("utf-8")),
+                            }
+                        )
+                finally:
+                    await page.close()
+            finally:
+                await context.close()
+    finally:
+        proxy_server.close()
+        await proxy_server.wait_closed()
+
+    dimensions = {
+        "fingerprint_method": "engine",
+        "engine": "firefox",
+        "access_mode": "stealth",
+        "browser_major": observed_major,
+        "build_age": _grade_firefox_build_age(observed_major, observed_as_of),
+    }
+    for item in items:
+        item["fields"]["access_dimensions"] = dimensions
+        if observed_ua is not None:
+            item["fields"]["user_agent"] = observed_ua
+
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
+    target_pages = max(1, int(spec.get("expected_pages") or len(plan)))
+    ok = len(items) >= target_pages
+    driver_proc = _read_process_identity(os.getpid())
+    missing_metric = {"status": "missing", "data": {"reason": "no_samples_collected"}}
+    return {
+        "ok": ok,
+        "error": None
+        if ok
+        else f"Camoufox completed {len(items)}/{target_pages} W8 tasks",
+        "pages_fetched": len(items),
+        "items": items,
+        "browser_launched": launched,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": _compute_steady_rate(
+                len(items), first_result_ms, last_consumed_ms
+            ),
+        },
+        "rendered_lifetime": {
+            "driver_process": driver_proc,
+            "engine_process": driver_proc,
+            "engine_instance_id": engine_instance_id,
+            "browser_processes": [],
+            "browser_instance_ids": [browser_instance_id],
+            "browser_lifetime": "fresh_per_job",
+            "session_reuse": "fresh_per_job",
+            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
+            "applied_page_cache": _parse_page_cache_mode(
+                extra.get("applied_page_cache")
+            ),
+            "requested_browser_cache_verify": "changed",
+            "applied_browser_cache_verify": "changed",
+            "opening_metrics": {
+                "cpu_seconds": missing_metric,
+                "bytes_read": missing_metric,
+                "elapsed_opening_ms": (
+                    {"status": "measured", "data": open_elapsed_ms}
+                    if open_elapsed_ms is not None
+                    else missing_metric
+                ),
+                "cache_verify_mode": "changed",
+            },
+            "lending_isolation": {
+                "distinct_context_per_session": True,
+                "lending_quarantine_respected": True,
+                "borrowed_browser_preserved": True,
+            },
+            "sandbox": sandbox,
+        },
+    }
+
+
 async def _run_trial(
     spec: dict[str, Any],
     warm_engine_instance_id: str | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    if _is_w8_scenario(spec.get("scenario")):
+        return await _run_w8_trial(spec, started, warm_engine_instance_id)
     target_pages = max(1, int(spec.get("expected_pages") or 1))
     concurrency = max(1, int(spec.get("concurrency") or 4))
     timeout_ms = max(10_000, int(spec.get("timeout_ms") or 60_000))

@@ -530,10 +530,264 @@ async function crawlRenderedPool(
   return { items, firstResultMs, lastConsumedMs };
 }
 
+const W8_DEFAULT_AS_OF = "2026-12-08";
+const W8_CHROME_STABLE = [
+  [136, "2025-04-29"],
+  [137, "2025-05-27"],
+  [138, "2025-06-24"],
+  [139, "2025-08-05"],
+  [140, "2025-09-02"],
+  [141, "2025-09-30"],
+  [142, "2025-10-28"],
+  [143, "2025-12-02"],
+  [144, "2026-01-13"],
+  [145, "2026-02-10"],
+  [146, "2026-03-10"],
+  [147, "2026-04-07"],
+  [148, "2026-05-05"],
+  [149, "2026-06-02"],
+  [150, "2026-06-30"],
+  [151, "2026-07-28"],
+  [152, "2026-08-25"],
+  [153, "2026-09-08"],
+  [154, "2026-09-22"],
+  [155, "2026-10-06"],
+  [156, "2026-10-20"],
+  [157, "2026-11-03"],
+  [158, "2026-11-17"],
+  [159, "2026-12-08"],
+  [160, "2027-01-05"],
+  [161, "2027-01-19"],
+  [162, "2027-02-02"],
+];
+const W8_DEFAULT_PLAN = [
+  { task_id: "access/2", host: "2.access.test", path: "/probe" },
+  { task_id: "access/3", host: "3.access.test", path: "/cdp-probe" },
+  { task_id: "access/4", host: "4.access.test", path: "/version" },
+];
+
+function isW8Scenario(scenario) {
+  const norm = String(scenario || "")
+    .trim()
+    .toLowerCase();
+  return norm === "w8-antibot" || norm === "w8" || norm.startsWith("w8-") || norm.startsWith("w8_");
+}
+
+function gradeChromeBuildAge(browserMajor, asOf = W8_DEFAULT_AS_OF) {
+  let stableMajor = 159;
+  for (const [major, date] of W8_CHROME_STABLE) {
+    if (date <= asOf) {
+      stableMajor = major;
+    }
+  }
+  const versionsBehind = Math.max(0, stableMajor - browserMajor);
+  let level = "warning";
+  if (versionsBehind === 0) level = "current";
+  else if (versionsBehind === 1) level = "info";
+  else if (versionsBehind <= 3) level = "notice";
+  return {
+    as_of: asOf,
+    browser_major: browserMajor,
+    stable_major: stableMajor,
+    versions_behind: versionsBehind,
+    level,
+  };
+}
+
+function parseW8HtmlRecords(html) {
+  const records = [];
+  const articleRe =
+    /<article\b[^>]*class="[^"]*\brecord\b[^"]*"[^>]*data-id="([^"]+)"[^>]*>([\s\S]*?)<\/article>/g;
+  const codeRe = /<span\b[^>]*class="[^"]*\bcode\b[^"]*"[^>]*>([\s\S]*?)<\/span>/;
+  for (const match of String(html || "").matchAll(articleRe)) {
+    const codeMatch = match[2].match(codeRe);
+    if (codeMatch) {
+      records.push({ id: match[1], code: codeMatch[1].trim() });
+    }
+  }
+  return records;
+}
+
+function extractChromeMajor(text, fallback) {
+  const match = String(text || "").match(/Chrome\/(\d+)|Chromium\s+(\d+)|Chrome\s+(\d+)/);
+  if (match) {
+    const raw = match[1] || match[2] || match[3];
+    if (raw) return Number(raw);
+  }
+  return fallback;
+}
+
+async function runW8AntibotTrial(spec, started, warmEngineInstanceId = null) {
+  const chromeInfo = resolveCanonicalChrome(spec);
+  const timeoutMs = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const pgAddr = String(spec.proving_ground_addr || "127.0.0.1:80");
+  const colonIdx = pgAddr.lastIndexOf(":");
+  const hostIp = pgAddr.slice(0, colonIdx);
+  const pgPort = pgAddr.slice(colonIdx + 1);
+  const launchArgs = [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`];
+  if (spec?.extra?.require_sandbox === false) {
+    launchArgs.push("--no-sandbox");
+  }
+  const sandbox = sandboxFromLaunchArgs(launchArgs);
+  const reqVp = spec?.extra?.viewport;
+  const viewport =
+    Number.isInteger(Number(reqVp?.width)) &&
+    Number(reqVp?.width) > 0 &&
+    Number.isInteger(Number(reqVp?.height)) &&
+    Number(reqVp?.height) > 0
+      ? { width: Number(reqVp.width), height: Number(reqVp.height) }
+      : { width: 1280, height: 720 };
+  const plan =
+    Array.isArray(spec?.extra?.w8_plan) && spec.extra.w8_plan.length > 0
+      ? spec.extra.w8_plan
+      : W8_DEFAULT_PLAN;
+  const urlOverrides =
+    spec?.extra?.w8_task_urls && typeof spec.extra.w8_task_urls === "object"
+      ? spec.extra.w8_task_urls
+      : {};
+
+  const fallbackMajor = extractChromeMajor(chromeInfo.versionString, 159);
+  let observedMajor = fallbackMajor;
+  let observedUa = null;
+  let observedAsOf = W8_DEFAULT_AS_OF;
+
+  const openStart = performance.now();
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: chromeInfo.executablePath,
+    args: launchArgs,
+  });
+  const openElapsedMs = performance.now() - openStart;
+  const browserInstanceId = nextInstanceId("playwright-browser");
+  const engineInstanceId = warmEngineInstanceId ?? nextInstanceId("playwright-cold");
+
+  const items = [];
+  let firstResultMs = null;
+  let lastConsumedMs = null;
+  try {
+    assertLaunchedBrowserParity(browser, chromeInfo);
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
+    try {
+      const page = await context.newPage();
+      try {
+        for (const task of plan) {
+          const taskId = String(task.task_id || "");
+          const host = String(task.host || "2.access.test");
+          const taskPath = String(task.path || "/probe");
+          const url = String(urlOverrides[taskId] || `http://${host}:${pgPort}${taskPath}`);
+          const resp = await page.goto(url, { waitUntil: "networkidle", timeout: timeoutMs });
+          const status = resp?.status() ?? 0;
+          const html = await page.content();
+          const title = await page.title();
+          let records;
+          if (taskId === "access/4" || taskPath === "/version") {
+            const uaVal = await page.evaluate(() => navigator.userAgent);
+            if (typeof uaVal === "string" && uaVal.length > 0) {
+              observedUa = uaVal;
+              observedMajor = extractChromeMajor(uaVal, fallbackMajor);
+            }
+            const timeMatch = html.match(/<time\b[^>]*datetime="([^"]+)"/);
+            if (timeMatch) {
+              observedAsOf = timeMatch[1];
+            }
+            const age = gradeChromeBuildAge(observedMajor, observedAsOf);
+            records = [{ id: "version-check", major: String(observedMajor), level: age.level }];
+          } else {
+            records = parseW8HtmlRecords(html);
+          }
+          const nowMs = performance.now() - started;
+          if (firstResultMs === null) firstResultMs = nowMs;
+          lastConsumedMs = nowMs;
+          items.push({
+            url,
+            status,
+            title,
+            fields: {
+              task_id: taskId,
+              records,
+            },
+            bytes: Buffer.byteLength(html),
+          });
+        }
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+
+  const dimensions = {
+    fingerprint_method: "none",
+    engine: "chromium",
+    access_mode: "standard",
+    browser_major: observedMajor,
+    build_age: gradeChromeBuildAge(observedMajor, observedAsOf),
+    control: "stock_headless",
+  };
+  for (const item of items) {
+    item.fields.access_dimensions = dimensions;
+    if (observedUa !== null) {
+      item.fields.user_agent = observedUa;
+    }
+  }
+
+  const closeCompletedMs = performance.now() - started;
+  const targetPages = Math.max(1, Number(spec.expected_pages || plan.length));
+  const ok = items.length >= targetPages;
+  const driverProcess = readProcessIdentity(process.pid) ?? { pid: process.pid };
+  const missingMetric = { status: "missing", data: { reason: "no_samples_collected" } };
+  return {
+    ok,
+    error: ok ? null : `Playwright completed ${items.length}/${targetPages} W8 tasks`,
+    pages_fetched: items.length,
+    items,
+    browser_launched: true,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: computeSteadyRatePerSec(items.length, firstResultMs, lastConsumedMs),
+    },
+    rendered_lifetime: {
+      driver_process: driverProcess,
+      engine_process: driverProcess,
+      engine_instance_id: engineInstanceId,
+      browser_processes: [],
+      browser_instance_ids: [browserInstanceId],
+      browser_lifetime: "fresh_per_job",
+      session_reuse: "fresh_per_job",
+      requested_page_cache: parsePageCacheMode(spec?.extra?.page_cache),
+      applied_page_cache: parsePageCacheMode(spec?.extra?.applied_page_cache),
+      requested_browser_cache_verify: "changed",
+      applied_browser_cache_verify: "changed",
+      opening_metrics: {
+        cpu_seconds: missingMetric,
+        bytes_read: missingMetric,
+        elapsed_opening_ms: { status: "measured", data: openElapsedMs },
+        cache_verify_mode: "changed",
+      },
+      lending_isolation: {
+        distinct_context_per_session: true,
+        lending_quarantine_respected: true,
+        borrowed_browser_preserved: true,
+      },
+      sandbox,
+      chrome_version: chromeInfo.versionString,
+    },
+  };
+}
+
 async function runTrial(spec, warmEngineInstanceId = null) {
   const started = performance.now();
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
+  }
+  if (isW8Scenario(spec.scenario)) {
+    return runW8AntibotTrial(spec, started, warmEngineInstanceId);
   }
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));

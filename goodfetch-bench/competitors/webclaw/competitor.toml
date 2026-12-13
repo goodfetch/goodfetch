@@ -92,3 +92,7 @@ not_supported_reason = "Unmodified upstream ghcr.io/0xmassi/webclaw:v0.7.7 is co
 [scenarios.browser]
 supported = false
 not_supported_reason = "Webclaw is a stateless HTTP extraction REST API server, not a single-page CDP browser automation driver."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Unmodified upstream webclaw-server is HTTP-only without browser rendering and cannot execute browser-backed W8 Proving ground detector or challenge pages."

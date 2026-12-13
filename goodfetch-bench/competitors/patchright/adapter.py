@@ -26,6 +26,98 @@ _PROTO_OUT = sys.stdout
 _CHROME_VERSION_CACHE: dict[str, dict[str, str | None]] = {}
 _INSTANCE_SEQ = 0
 
+_W8_DEFAULT_AS_OF = "2026-12-08"
+_W8_CHROME_STABLE: tuple[tuple[int, str], ...] = (
+    (136, "2025-04-29"),
+    (137, "2025-05-27"),
+    (138, "2025-06-24"),
+    (139, "2025-08-05"),
+    (140, "2025-09-02"),
+    (141, "2025-09-30"),
+    (142, "2025-10-28"),
+    (143, "2025-12-02"),
+    (144, "2026-01-13"),
+    (145, "2026-02-10"),
+    (146, "2026-03-10"),
+    (147, "2026-04-07"),
+    (148, "2026-05-05"),
+    (149, "2026-06-02"),
+    (150, "2026-06-30"),
+    (151, "2026-07-28"),
+    (152, "2026-08-25"),
+    (153, "2026-09-08"),
+    (154, "2026-09-22"),
+    (155, "2026-10-06"),
+    (156, "2026-10-20"),
+    (157, "2026-11-03"),
+    (158, "2026-11-17"),
+    (159, "2026-12-08"),
+    (160, "2027-01-05"),
+    (161, "2027-01-19"),
+    (162, "2027-02-02"),
+)
+_W8_DEFAULT_PLAN: tuple[dict[str, Any], ...] = (
+    {"task_id": "access/2", "host": "2.access.test", "path": "/probe"},
+    {"task_id": "access/3", "host": "3.access.test", "path": "/cdp-probe"},
+    {"task_id": "access/4", "host": "4.access.test", "path": "/version"},
+)
+_ARTICLE_RECORD_RE = re.compile(
+    r'<article\b[^>]*class="[^"]*\brecord\b[^"]*"[^>]*data-id="([^"]+)"[^>]*>(.*?)</article>',
+    re.DOTALL,
+)
+_CODE_SPAN_RE = re.compile(
+    r'<span\b[^>]*class="[^"]*\bcode\b[^"]*"[^>]*>(.*?)</span>',
+    re.DOTALL,
+)
+_TIME_DATETIME_RE = re.compile(r'<time\b[^>]*datetime="([^"]+)"')
+
+
+def _is_w8_scenario(scenario: object) -> bool:
+    norm = str(scenario or "").strip().lower()
+    return norm in ("w8-antibot", "w8") or norm.startswith(("w8-", "w8_"))
+
+
+def _grade_chrome_build_age(
+    browser_major: int, as_of: str = _W8_DEFAULT_AS_OF
+) -> dict[str, Any]:
+    eligible = [major for major, date in _W8_CHROME_STABLE if date <= as_of]
+    stable_major = max(eligible) if eligible else 159
+    versions_behind = max(0, stable_major - browser_major)
+    if versions_behind == 0:
+        level = "current"
+    elif versions_behind == 1:
+        level = "info"
+    elif versions_behind in (2, 3):
+        level = "notice"
+    else:
+        level = "warning"
+    return {
+        "as_of": as_of,
+        "browser_major": browser_major,
+        "stable_major": stable_major,
+        "versions_behind": versions_behind,
+        "level": level,
+    }
+
+
+def _parse_w8_html_records(html: str) -> list[dict[str, str]]:
+    records: list[dict[str, str]] = []
+    for match in _ARTICLE_RECORD_RE.finditer(html):
+        rec_id, body = match.group(1), match.group(2)
+        code_match = _CODE_SPAN_RE.search(body)
+        if code_match:
+            records.append({"id": rec_id, "code": code_match.group(1).strip()})
+    return records
+
+
+def _extract_chrome_major(text: str, fallback: int) -> int:
+    match = re.search(r"Chrome/(\d+)|Chromium\s+(\d+)|Chrome\s+(\d+)", text or "")
+    if match:
+        for group in match.groups():
+            if group:
+                return int(group)
+    return fallback
+
 
 def _next_instance_id(prefix: str) -> str:
     global _INSTANCE_SEQ
@@ -173,11 +265,210 @@ def _compute_steady_rate(
     return (delivered - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
+async def _run_w8_trial(
+    spec: dict[str, Any],
+    started: float,
+    warm_engine_instance_id: str | None,
+) -> dict[str, Any]:
+    chrome_info = _resolve_canonical_chrome(spec)
+    executable_path = str(chrome_info["executable_path"])
+    chrome_version = str(chrome_info["version_string"])
+    timeout_ms = max(5000, int(spec.get("timeout_ms") or 30_000))
+    pg_addr = str(spec.get("proving_ground_addr") or "127.0.0.1:80")
+    host_ip, port_raw = pg_addr.rsplit(":", 1)
+    pg_port = int(port_raw)
+    viewport = _requested_viewport(spec)
+    extra = spec.get("extra") or {}
+    require_sandbox = extra.get("require_sandbox") is not False
+    sandbox = {"state": "full" if require_sandbox else "disabled"}
+    raw_plan = extra.get("w8_plan")
+    plan = (
+        raw_plan if isinstance(raw_plan, list) and raw_plan else list(_W8_DEFAULT_PLAN)
+    )
+    url_overrides = extra.get("w8_task_urls")
+    overrides = url_overrides if isinstance(url_overrides, dict) else {}
+
+    launch_args = [
+        f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}"
+    ]
+    if not require_sandbox:
+        launch_args.append("--no-sandbox")
+
+    browser_instance_id = _next_instance_id("patchright-browser")
+    engine_instance_id = warm_engine_instance_id or _next_instance_id("patchright-cold")
+    fallback_major = _extract_chrome_major(chrome_version, 159)
+    observed_major = fallback_major
+    observed_ua: str | None = None
+    observed_as_of = _W8_DEFAULT_AS_OF
+
+    items: list[dict[str, Any]] = []
+    first_result_ms: float | None = None
+    last_consumed_ms: float | None = None
+    open_elapsed_ms: float | None = None
+    launched = False
+
+    async with async_playwright() as pw:
+        open_start = time.perf_counter()
+        browser = await pw.chromium.launch(
+            headless=True,
+            executable_path=executable_path,
+            args=launch_args,
+        )
+        open_elapsed_ms = (time.perf_counter() - open_start) * 1000.0
+        launched = True
+        try:
+            launched_num = _extract_chrome_numeric_version(browser.version)
+            if (
+                chrome_info["numeric_version"]
+                and launched_num
+                and launched_num != chrome_info["numeric_version"]
+            ):
+                msg = (
+                    f"launched Patchright browser version `{browser.version}` does not "
+                    f"match CHROME_BIN `{chrome_version}`"
+                )
+                raise RuntimeError(msg)
+            context = await browser.new_context(
+                ignore_https_errors=True,
+                viewport=viewport,
+            )
+            try:
+                page = await context.new_page()
+                try:
+                    for task in plan:
+                        task_id = str(task.get("task_id") or "")
+                        host = str(task.get("host") or "2.access.test")
+                        path = str(task.get("path") or "/probe")
+                        url = str(
+                            overrides.get(task_id) or f"http://{host}:{pg_port}{path}"
+                        )
+                        resp = await page.goto(
+                            url, wait_until="networkidle", timeout=timeout_ms
+                        )
+                        status = resp.status if resp is not None else 0
+                        html = await page.content()
+                        title = await page.title()
+                        if task_id == "access/4" or path == "/version":
+                            ua_val = await page.evaluate("() => navigator.userAgent")
+                            if isinstance(ua_val, str) and ua_val:
+                                observed_ua = ua_val
+                                observed_major = _extract_chrome_major(
+                                    ua_val, fallback_major
+                                )
+                            time_match = _TIME_DATETIME_RE.search(html)
+                            if time_match:
+                                observed_as_of = time_match.group(1)
+                            age = _grade_chrome_build_age(
+                                observed_major, observed_as_of
+                            )
+                            records = [
+                                {
+                                    "id": "version-check",
+                                    "major": str(observed_major),
+                                    "level": str(age["level"]),
+                                }
+                            ]
+                        else:
+                            records = _parse_w8_html_records(html)
+                        now_ms = (time.perf_counter() - started) * 1000.0
+                        if first_result_ms is None:
+                            first_result_ms = now_ms
+                        last_consumed_ms = now_ms
+                        items.append(
+                            {
+                                "url": url,
+                                "status": status,
+                                "title": title,
+                                "fields": {
+                                    "task_id": task_id,
+                                    "records": records,
+                                },
+                                "bytes": len(html.encode("utf-8")),
+                            }
+                        )
+                finally:
+                    await page.close()
+            finally:
+                await context.close()
+        finally:
+            await browser.close()
+
+    dimensions = {
+        "fingerprint_method": "engine",
+        "engine": "chromium",
+        "access_mode": "stealth",
+        "browser_major": observed_major,
+        "build_age": _grade_chrome_build_age(observed_major, observed_as_of),
+    }
+    for item in items:
+        item["fields"]["access_dimensions"] = dimensions
+        if observed_ua is not None:
+            item["fields"]["user_agent"] = observed_ua
+
+    close_completed_ms = (time.perf_counter() - started) * 1000.0
+    target_pages = max(1, int(spec.get("expected_pages") or len(plan)))
+    ok = len(items) >= target_pages
+    driver_proc = _read_process_identity(os.getpid())
+    missing_metric = {"status": "missing", "data": {"reason": "no_samples_collected"}}
+    return {
+        "ok": ok,
+        "error": None
+        if ok
+        else f"Patchright completed {len(items)}/{target_pages} W8 tasks",
+        "pages_fetched": len(items),
+        "items": items,
+        "browser_launched": launched,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": _compute_steady_rate(
+                len(items), first_result_ms, last_consumed_ms
+            ),
+        },
+        "rendered_lifetime": {
+            "driver_process": driver_proc,
+            "engine_process": driver_proc,
+            "engine_instance_id": engine_instance_id,
+            "browser_processes": [],
+            "browser_instance_ids": [browser_instance_id],
+            "browser_lifetime": "fresh_per_job",
+            "session_reuse": "fresh_per_job",
+            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
+            "applied_page_cache": _parse_page_cache_mode(
+                extra.get("applied_page_cache")
+            ),
+            "requested_browser_cache_verify": "changed",
+            "applied_browser_cache_verify": "changed",
+            "opening_metrics": {
+                "cpu_seconds": missing_metric,
+                "bytes_read": missing_metric,
+                "elapsed_opening_ms": (
+                    {"status": "measured", "data": open_elapsed_ms}
+                    if open_elapsed_ms is not None
+                    else missing_metric
+                ),
+                "cache_verify_mode": "changed",
+            },
+            "lending_isolation": {
+                "distinct_context_per_session": True,
+                "lending_quarantine_respected": True,
+                "borrowed_browser_preserved": True,
+            },
+            "sandbox": sandbox,
+            "chrome_version": chrome_version,
+        },
+    }
+
+
 async def _run_trial(
     spec: dict[str, Any],
     warm_engine_instance_id: str | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    if _is_w8_scenario(spec.get("scenario")):
+        return await _run_w8_trial(spec, started, warm_engine_instance_id)
     chrome_info = _resolve_canonical_chrome(spec)
     executable_path = str(chrome_info["executable_path"])
     chrome_version = str(chrome_info["version_string"])

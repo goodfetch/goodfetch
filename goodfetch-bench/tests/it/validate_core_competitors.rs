@@ -5,6 +5,7 @@
 
 mod agpl_containers;
 mod late_2026;
+mod w8_antibot;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

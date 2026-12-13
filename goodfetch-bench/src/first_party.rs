@@ -14,6 +14,7 @@
 )]
 
 mod collie_actions;
+mod w8_antibot;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -281,9 +282,11 @@ pub fn foxhound_settings_for_scenario(
             ("extraction", GuaranteeAxis::Default) => {
                 ("http", "batch", true, "shared", false, true)
             }
-            // M1 #2183: `rendered` forces the browser tier on both axes.
-            ("rendered", GuaranteeAxis::Matched) => ("browser", "off", false, "run", false, false),
-            ("rendered", GuaranteeAxis::Default) => {
+            // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
+            ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
+                ("browser", "off", false, "run", false, false)
+            }
+            ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
                 ("browser", "batch", true, "shared", false, false)
             }
             // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
@@ -1664,6 +1667,9 @@ impl FoxhoundWarmRunner {
         spec: &AdapterTrialSpec,
         started: Instant,
     ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+        if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+            return self.run_warm_w8(spec, started);
+        }
         let prep = prepare_foxhound_trial(spec)?;
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-layer3-warm-{}", self.run_seq);
@@ -1713,6 +1719,153 @@ impl FoxhoundWarmRunner {
         );
         out.rendered_lifetime = Some(lifetime);
         Ok(out)
+    }
+
+    fn run_warm_w8(
+        &mut self,
+        spec: &AdapterTrialSpec,
+        started: Instant,
+    ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+        let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
+            MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
+        })?;
+        let label = "compare/foxhound/w8-antibot";
+        let browsers_path = Some(resolve_verified_first_party_browsers_path(spec, label)?);
+        let shipped_bin = spec_shipped_bin(spec, label)?;
+        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
+            Some("attached") => EngineTransportMode::Attached,
+            _ => EngineTransportMode::Linked,
+        };
+        let ablation_row = match spec.guarantee_axis {
+            GuaranteeAxis::Matched => CollieRow::Row0,
+            GuaranteeAxis::Default => CollieRow::Default,
+        };
+        let prepared =
+            w8_antibot::prepare_first_party_w8_plan("foxhound", spec, pg_addr, ablation_row)?;
+        self.run_seq = self.run_seq.saturating_add(1);
+        let run_id = format!("compare-w8-foxhound-warm-{}", self.run_seq);
+
+        let (items, first_ms, last_ms, browser_launched) = match (shipped_bin.as_deref(), transport)
+        {
+            (Some(bin), _) => {
+                let needs_reopen = self.attached.as_ref().is_none_or(|a| {
+                    a.bin_path != bin
+                        || a.browsers_path.as_deref() != browsers_path.as_deref()
+                        || a.browser_sandbox.is_some()
+                });
+                if needs_reopen {
+                    self.attached = None;
+                    let (opened, _, _) = PersistentAttachedFoxhound::open(
+                        bin,
+                        browsers_path.as_deref(),
+                        None,
+                        label,
+                    )?;
+                    self.attached = Some(opened);
+                }
+                let attached = self.attached.as_mut().expect("invariant: opened above");
+                let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+                    &mut attached.lines,
+                    &mut attached.writer,
+                    &mut attached.next_rpc_id,
+                    &run_id,
+                    &prepared,
+                    started,
+                    label,
+                ));
+                match res {
+                    Ok((items, first_ms, last_ms)) => {
+                        let launched = !items.is_empty();
+                        (items, first_ms, last_ms, launched)
+                    }
+                    Err(err) => {
+                        self.attached = None;
+                        return Err(err.into());
+                    }
+                }
+            }
+            (None, EngineTransportMode::Attached) => {
+                let bin = resolve_foxhound_engine_bin(None, label)?;
+                let needs_reopen = self.attached.as_ref().is_none_or(|a| {
+                    a.bin_path != bin
+                        || a.browsers_path.as_deref() != browsers_path.as_deref()
+                        || a.browser_sandbox.is_some()
+                });
+                if needs_reopen {
+                    self.attached = None;
+                    let (opened, _, _) = PersistentAttachedFoxhound::open(
+                        &bin,
+                        browsers_path.as_deref(),
+                        None,
+                        label,
+                    )?;
+                    self.attached = Some(opened);
+                }
+                let attached = self.attached.as_mut().expect("invariant: opened above");
+                let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+                    &mut attached.lines,
+                    &mut attached.writer,
+                    &mut attached.next_rpc_id,
+                    &run_id,
+                    &prepared,
+                    started,
+                    label,
+                ));
+                match res {
+                    Ok((items, first_ms, last_ms)) => {
+                        let launched = !items.is_empty();
+                        (items, first_ms, last_ms, launched)
+                    }
+                    Err(err) => {
+                        self.attached = None;
+                        return Err(err.into());
+                    }
+                }
+            }
+            (None, EngineTransportMode::Linked) => {
+                let needs_reopen = self.linked.as_ref().is_none_or(|l| {
+                    l.browsers_path.as_deref() != browsers_path.as_deref()
+                        || l.browser_sandbox.is_some()
+                });
+                if needs_reopen {
+                    self.linked = None;
+                    let (opened, _, _) =
+                        PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)?;
+                    self.linked = Some(opened);
+                }
+                let linked = self.linked.as_mut().expect("invariant: opened above");
+                let work_ref = linked.work.clone();
+                let res = linked.runtime.block_on(w8_antibot::drive_w8_on_session(
+                    &mut linked.lines,
+                    &mut linked.writer,
+                    &mut linked.next_rpc_id,
+                    &run_id,
+                    &prepared,
+                    started,
+                    label,
+                ));
+                match res {
+                    Ok((items, first_ms, last_ms)) => {
+                        let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
+                        (items, first_ms, last_ms, launched)
+                    }
+                    Err(err) => {
+                        self.linked = None;
+                        return Err(err.into());
+                    }
+                }
+            }
+        };
+
+        Ok(w8_antibot::finalize_w8_trial_output(
+            "Foxhound",
+            spec,
+            items,
+            browser_launched,
+            first_ms,
+            last_ms,
+            started,
+        ))
     }
 }
 
@@ -1888,6 +2041,12 @@ fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
     started: Instant,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+        let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
+            MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
+        })?;
+        return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
+    }
     let prep = prepare_foxhound_trial(spec)?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Foxhound competitive trial".to_owned(),
@@ -3090,6 +3249,10 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
 
     if spec.scenario == "collie" {
         return collie_actions::execute_collie_actions_trial(spec, pg_addr, cfg.ablation_row);
+    }
+
+    if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
+        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row);
     }
 
     if spec.scenario == "browser" {

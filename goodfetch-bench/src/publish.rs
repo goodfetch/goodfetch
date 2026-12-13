@@ -264,6 +264,19 @@ pub enum PublishError {
     )]
     LinearWeightedScoringRejected,
 
+    /// Published benchmark prose or W8 evidence violated ADR 0150 wording rules (#4675).
+    #[error(
+        "ADR 0150 wording violation [{family}] `{matched}` in `{location}`; published results must record strictly factual outcomes"
+    )]
+    Adr0150WordingViolation {
+        /// ADR 0150 rule family (`forbidden_term`, `block_avoidance`, `defense_defeat`, `vendor_target`).
+        family: String,
+        /// Matched forbidden phrase.
+        matched: String,
+        /// Artifact or field location where the violation appeared.
+        location: String,
+    },
+
     /// Filesystem I/O failure.
     #[error("I/O error at `{}`: {source}", path.display())]
     Io {
@@ -2493,18 +2506,7 @@ pub fn publish_run_with_git(
         publish_date,
     )?;
 
-    // 10. Write all committed files under bench/results/<folder_name>/ and compare/.
-    let result_dir = req
-        .repo_root
-        .join("bench")
-        .join("results")
-        .join(&folder_name);
-    let compare_dir = result_dir.join("compare");
-    std::fs::create_dir_all(&compare_dir).map_err(|source| PublishError::Io {
-        path: compare_dir.clone(),
-        source,
-    })?;
-
+    // 10. Prepare committed artifacts under bench/results/<folder_name>/ and compare/.
     let compare_report_rel = format!("bench/results/{folder_name}/compare/report.md");
     let release_assets_rel = format!("bench/results/{folder_name}/release-assets.json");
     let nutrition_label_rel = format!("bench/results/{folder_name}/nutrition-label.json");
@@ -2594,7 +2596,7 @@ pub fn publish_run_with_git(
     let configurations = PublishedConfigurations {
         schema_version: PUBLISHED_CONFIGS_SCHEMA_VERSION.to_owned(),
         published_date: publish_date,
-        target_label: folder_name,
+        target_label: folder_name.clone(),
         proving_ground_seed: req.proving_ground_seed,
         arms: published_arm_configs,
     };
@@ -2624,6 +2626,28 @@ pub fn publish_run_with_git(
     };
 
     let report_markdown = render_compare_report_markdown(&compare_report);
+    if let Some(violation) =
+        crate::antibot_w8::validate_adr0150_wording(&report_markdown, "compare/report.md")
+            .into_iter()
+            .next()
+    {
+        return Err(PublishError::Adr0150WordingViolation {
+            family: violation.family,
+            matched: violation.matched,
+            location: violation.location,
+        });
+    }
+
+    let result_dir = req
+        .repo_root
+        .join("bench")
+        .join("results")
+        .join(&folder_name);
+    let compare_dir = result_dir.join("compare");
+    std::fs::create_dir_all(&compare_dir).map_err(|source| PublishError::Io {
+        path: compare_dir.clone(),
+        source,
+    })?;
 
     write_json_file(&result_dir.join("summary.json"), &summary)?;
     write_json_file(&result_dir.join("verdicts.json"), &verdicts)?;

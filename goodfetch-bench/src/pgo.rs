@@ -205,6 +205,13 @@ pub fn layer3_scenario_manifests() -> Vec<Layer3ScenarioManifest> {
             seed_min: 1,
             seed_max: 0x0000_FFFF_FFFF,
         },
+        Layer3ScenarioManifest {
+            name: "w8-antibot".to_owned(),
+            host_pattern: "*.access.test".to_owned(),
+            path_prefix: "/".to_owned(),
+            seed_min: 1,
+            seed_max: 0x0000_FFFF_FFFF,
+        },
     ]
 }
 

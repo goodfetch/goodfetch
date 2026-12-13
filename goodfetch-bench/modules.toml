@@ -14,6 +14,7 @@ ablation = [
     "valgrind",
 ]
 adapter = ["backend", "collie_actions", "competitor", "container_pod", "platform", "types"]
+antibot_w8 = ["competitor", "types"]
 backend = ["identity", "types"]
 baseline = [
     "ablation",
@@ -55,6 +56,7 @@ collie_actions = ["types"]
 compare = [
     "ablation",
     "adapter",
+    "antibot_w8",
     "backend",
     "chrome",
     "collie_actions",
@@ -87,7 +89,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
+first_party = ["ablation", "adapter", "antibot_w8", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
 gate = ["identity", "types"]
 headroom = [
     "backend",
@@ -116,7 +118,7 @@ pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
-publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "types", "views"]
+publish = ["antibot_w8", "calibration", "compare", "competitor", "identity", "stats", "trial_schema", "types", "views"]
 release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "types", "views"]
 runner = [
     "backend",
@@ -137,10 +139,11 @@ schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
 stats = ["calibration", "competitor", "trial_schema", "types", "views"]
 telemetry = ["schema", "types"]
-trial_schema = ["collie_actions", "competitor", "open_loop", "types"]
+trial_schema = ["antibot_w8", "collie_actions", "competitor", "open_loop", "types"]
 types = []
 validate = [
     "adapter",
+    "antibot_w8",
     "backend",
     "chrome",
     "collie_actions",
@@ -153,7 +156,7 @@ validate = [
     "witness",
 ]
 valgrind = ["schema", "types"]
-views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
-witness = ["adapter", "collie_actions", "competitor", "extraction", "gate", "schema", "types"]
+views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types"]
+witness = ["adapter", "antibot_w8", "collie_actions", "competitor", "extraction", "gate", "proving_ground", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

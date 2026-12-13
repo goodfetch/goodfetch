@@ -8,6 +8,7 @@
 
 pub mod ablation;
 pub mod adapter;
+pub mod antibot_w8;
 pub mod backend;
 pub mod baseline;
 pub mod bricks;

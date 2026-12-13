@@ -65,6 +65,7 @@ enum KnownScenario {
     Extraction,
     Browser,
     Collie,
+    W8Antibot,
 }
 
 impl KnownScenario {
@@ -79,6 +80,7 @@ impl KnownScenario {
             "extraction" => Some(Self::Extraction),
             "browser" => Some(Self::Browser),
             "collie" => Some(Self::Collie),
+            "w8-antibot" | "w8" => Some(Self::W8Antibot),
             _ => None,
         }
     }
@@ -642,6 +644,12 @@ pub fn build_smoke_spec(
 ) -> AdapterTrialSpec {
     let pages = smoke_pages.max(1);
     let port = pg.address().port();
+    let w8_plan = matches!(
+        KnownScenario::parse(scenario),
+        Some(KnownScenario::W8Antibot)
+    )
+    .then(|| discover_w8_rung1_tasks(pg));
+
     let (seed_url, expected_pages, respect_robots, render_js, extract_main_content) =
         match KnownScenario::parse(scenario) {
             Some(KnownScenario::Raw | KnownScenario::Auto) => (
@@ -703,6 +711,16 @@ pub fn build_smoke_spec(
                 true,
                 false,
             ),
+            Some(KnownScenario::W8Antibot) => {
+                let expected = w8_plan.as_ref().map_or(3, Vec::len) as u64;
+                (
+                    format!("http://2.access.test:{port}/probe"),
+                    expected,
+                    false,
+                    true,
+                    false,
+                )
+            }
             None => (String::new(), pages, false, false, false),
         };
 
@@ -721,6 +739,13 @@ pub fn build_smoke_spec(
         );
         if let Ok(plan_json) = serde_json::to_value(&tasks) {
             extra.insert("plan".to_owned(), plan_json);
+        }
+    } else if let Some(plan) = w8_plan {
+        if let Ok(plan_json) = serde_json::to_value(&plan) {
+            extra.insert(
+                crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+                plan_json,
+            );
         }
     }
 
@@ -783,7 +808,22 @@ fn evaluate_smoke_trial(
     } else {
         None
     };
-    evaluate_smoke_trial_with_answers(
+    let w8_oracle_answers = if matches!(
+        KnownScenario::parse(scenario),
+        Some(KnownScenario::W8Antibot)
+    ) && let Some(output) = exec.output.as_ref()
+    {
+        crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
+            pg,
+            competitor_name,
+            spec,
+            output.ok,
+            &output.items,
+        )
+    } else {
+        BTreeMap::new()
+    };
+    evaluate_smoke_trial_with_answers_and_w8(
         competitor_name,
         scenario,
         cap,
@@ -794,9 +834,11 @@ fn evaluate_smoke_trial(
             Ok(ans) => Ok(ans),
             Err(msg) => Err(msg.as_str()),
         }),
+        &w8_oracle_answers,
     )
 }
 
+#[cfg(test)]
 fn evaluate_smoke_trial_with_answers(
     competitor_name: &str,
     scenario: &str,
@@ -805,6 +847,32 @@ fn evaluate_smoke_trial_with_answers(
     exec: &AdapterTrialExecution,
     observations: &Value,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+) -> ValidateScenarioReport {
+    evaluate_smoke_trial_with_answers_and_w8(
+        competitor_name,
+        scenario,
+        cap,
+        spec,
+        exec,
+        observations,
+        article_answers,
+        &BTreeMap::new(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "smoke trial evaluator threads competitor, scenario, capability, spec, execution, observations, article answers, and W8 oracle answers"
+)]
+fn evaluate_smoke_trial_with_answers_and_w8(
+    competitor_name: &str,
+    scenario: &str,
+    cap: &ScenarioCapability,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    observations: &Value,
+    article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
 ) -> ValidateScenarioReport {
     let mut violations = Vec::new();
     let mut same_work_ok = false;
@@ -874,6 +942,7 @@ fn evaluate_smoke_trial_with_answers(
     );
 
     let guarantees_ok = check_guarantees(
+        competitor_name,
         scenario,
         known_scenario,
         cap,
@@ -884,6 +953,7 @@ fn evaluate_smoke_trial_with_answers(
         adapter_pages,
         observed_pages,
         article_answers,
+        w8_oracle_answers,
         &mut violations,
     );
 
@@ -986,6 +1056,7 @@ fn check_collie_smoke_same_work(
     reason = "guarantee verification threads scenario identity, capability, spec, execution, observations, counts, extraction answers, and violation accumulator"
 )]
 fn check_guarantees(
+    competitor_name: &str,
     scenario: &str,
     known_scenario: Option<KnownScenario>,
     cap: &ScenarioCapability,
@@ -996,6 +1067,7 @@ fn check_guarantees(
     adapter_pages: u64,
     observed_pages: u64,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
     violations: &mut Vec<String>,
 ) -> bool {
     let Some(known) = known_scenario else {
@@ -1058,12 +1130,14 @@ fn check_guarantees(
     }
 
     if !check_specialized_crawl_contract(
+        competitor_name,
         known,
         spec,
         exec,
         observations,
         observed_requests,
         article_answers,
+        w8_oracle_answers,
         adapter_pages,
         observed_pages,
         violations,
@@ -1105,12 +1179,14 @@ fn check_guarantees(
     reason = "specialized crawl validation combines scenario spec, execution, raw/parsed observations, article answers, and counts"
 )]
 fn check_specialized_crawl_contract(
+    competitor_name: &str,
     known: KnownScenario,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
     raw_observations: &Value,
     observed_requests: Option<&ReceivedRequests>,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
     adapter_pages: u64,
     observed_pages: u64,
     violations: &mut Vec<String>,
@@ -1133,8 +1209,65 @@ fn check_specialized_crawl_contract(
         KnownScenario::Rendered => {
             check_rendered_contract(spec, exec, raw_observations, violations)
         }
+        KnownScenario::W8Antibot => check_w8_antibot_contract(
+            competitor_name,
+            spec,
+            exec,
+            raw_observations,
+            w8_oracle_answers,
+            violations,
+        ),
         KnownScenario::Extraction | KnownScenario::Browser | KnownScenario::Collie => true,
     }
+}
+
+fn check_w8_antibot_contract(
+    competitor_name: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
+    w8_oracle_answers: &BTreeMap<String, Value>,
+    violations: &mut Vec<String>,
+) -> bool {
+    let Some(output) = &exec.output else {
+        return false;
+    };
+    let verdict =
+        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
+            arm: competitor_name,
+            spec,
+            adapter_ok: output.ok,
+            browser_launched: output.browser_launched,
+            items: &output.items,
+            observations: Some(raw_observations),
+            oracle_answers: w8_oracle_answers,
+        });
+    if !verdict.same_work_ok {
+        let reason = verdict
+            .same_work_failure_reason
+            .or(verdict.failure_reason)
+            .unwrap_or_else(|| "W8 anti-bot execution contract failed".to_owned());
+        violations.push(format!("w8-antibot guarantee failed: {reason}"));
+    }
+    verdict.same_work_ok
+}
+
+fn discover_w8_rung1_tasks(pg: &ProvingGroundHandle) -> Vec<crate::antibot_w8::W8TaskPlan> {
+    if let Ok(tasks_json) = pg.get_json::<Value>(ROUTES.tasks)
+        && let Some(arr) = tasks_json
+            .get("tasks")
+            .and_then(Value::as_array)
+            .or_else(|| tasks_json.as_array())
+    {
+        let ids: BTreeSet<String> = arr
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if !ids.is_empty() {
+            return crate::antibot_w8::resolve_w8_tasks_from_advertised_ids(&ids, false);
+        }
+    }
+    crate::antibot_w8::rung1_core_browser_tasks()
 }
 
 fn check_rendered_contract(
@@ -1344,10 +1477,12 @@ fn check_js_execution_guarantee(
     observed_requests: Option<&ReceivedRequests>,
     violations: &mut Vec<String>,
 ) -> bool {
-    let must_execute_js = matches!(scenario, "rendered" | "browser" | "collie")
-        || cap
-            .guarantees
-            .contains(&DeclaredGuarantee::ExecutesJavaScript);
+    let must_execute_js = matches!(
+        scenario,
+        "rendered" | "browser" | "collie" | "w8-antibot" | "w8"
+    ) || cap
+        .guarantees
+        .contains(&DeclaredGuarantee::ExecutesJavaScript);
     if !must_execute_js {
         return true;
     }
@@ -1393,6 +1528,7 @@ pub(crate) fn matches_scenario_host_name(scenario: &str, host: &str) -> bool {
         Some(KnownScenario::Extraction | KnownScenario::Handled) => host == "article.localhost",
         Some(KnownScenario::Browser) => host == "page-load.test",
         Some(KnownScenario::Collie) => host.ends_with(".actionability.test"),
+        Some(KnownScenario::W8Antibot) => crate::witness::antibot_w8::matches_w8_host_name(host),
         None => false,
     }
 }
@@ -1415,6 +1551,9 @@ pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) ->
         }
         Some(KnownScenario::Browser) => target == "/plain" || target == "/ads",
         Some(KnownScenario::Collie) => target == "/",
+        Some(KnownScenario::W8Antibot) => {
+            crate::witness::antibot_w8::matches_w8_host_target(host, target)
+        }
         None => false,
     }
 }

@@ -1429,3 +1429,305 @@ fn validate_fails_closed_when_unified_host_lock_is_held() {
         outcome.stderr
     );
 }
+
+fn write_aarch64_ordered_tools(workspace: &Workspace) {
+    let link_map = "VMA              LMA     Size Align Out     In      Symbol\n\
+         0                0      200     8 .text\n\
+         0                0       80     8         main.o:(.text._RNvCs1_4main3hot)\n\
+         0                0       80     1                 _RNvCs1_4main3hot\n\
+        80               80       80     8         main.o:(.text._RNvCs1_4main4cold)\n\
+        80               80       80     1                 _RNvCs1_4main4cold\n";
+
+    let mut manifest = serde_json::Map::new();
+    for (tool, bin_name, crate_name) in [
+        ("collie", "goodfetch-collie", "goodfetch_collie"),
+        ("foxhound", "goodfetch-foxhound", "goodfetch_foxhound"),
+    ] {
+        let deps = workspace.path().join("bin/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let dep_bin = deps.join(format!("{crate_name}-deadbeef"));
+        std::fs::write(&dep_bin, b"elf-aarch64").unwrap();
+        std::fs::write(deps.join(format!("{crate_name}-deadbeef.map")), link_map).unwrap();
+        let linked = workspace.path().join(format!("bin/{bin_name}"));
+        std::fs::hard_link(&dep_bin, &linked).unwrap();
+        manifest.insert(
+            tool.to_owned(),
+            serde_json::Value::String(linked.display().to_string()),
+        );
+    }
+    workspace.write(
+        "target/tools-aarch64.json",
+        serde_json::Value::Object(manifest).to_string().as_bytes(),
+    );
+}
+
+#[test]
+fn aarch64_musl_pgo_check_validates_committed_order_and_disjoint_manifest() {
+    let workspace = Workspace::from_fixture("empty");
+    let aarch64 = "aarch64-unknown-linux-musl";
+    let committed = workspace.path().join(format!("ci/pgo/{aarch64}"));
+    std::fs::create_dir_all(&committed).unwrap();
+    workspace.write(
+        &format!("ci/pgo/{aarch64}/order.txt"),
+        b"_RNvCs1_4main3hot\n_RNvCs1_4main4cold\n",
+    );
+    compress(&committed.join("order.txt"));
+    workspace.write(
+        &format!("ci/pgo/{aarch64}/manifest.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "target": aarch64,
+            "profdata_file": "merged.profdata.zst",
+            "profdata_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "training_workloads": [{
+                "id": "pgo-train-static-http",
+                "product": "foxhound",
+                "host": "static.pgo-train.invalid",
+                "path_prefix": "/pgo-train/static",
+                "seed": 5_784_681_092_427_939_841_u64,
+                "units": 200
+            }],
+            "held_out_workloads": [{
+                "id": "held-out-scale",
+                "product": "foxhound",
+                "host": "scale.test",
+                "path_prefix": "/sites/",
+                "seed": 1,
+                "units": 100
+            }]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    write_aarch64_ordered_tools(&workspace);
+
+    let outcome = workspace.xtask(&[
+        "pgo",
+        "check",
+        "--tools",
+        "target/tools-aarch64.json",
+        "--target",
+        aarch64,
+    ]);
+    assert_eq!(
+        outcome.code, 0,
+        "aarch64-musl PGO check must pass:\nstdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+
+    workspace.write(
+        &format!("ci/pgo/{aarch64}/manifest.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "target": aarch64,
+            "profdata_file": "merged.profdata.zst",
+            "profdata_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "training_workloads": [{
+                "id": "leaked-scale",
+                "product": "foxhound",
+                "host": "scale.test",
+                "path_prefix": "/sites/",
+                "seed": 1,
+                "units": 100
+            }],
+            "held_out_workloads": []
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let leaked = workspace.xtask(&[
+        "pgo",
+        "check",
+        "--tools",
+        "target/tools-aarch64.json",
+        "--target",
+        aarch64,
+    ]);
+    assert_ne!(
+        leaked.code, 0,
+        "leaked Layer 3 host in aarch64-musl PGO manifest must fail closed"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test loopback HTTP server standing in for local Proving ground"
+)]
+fn start_matrix_proving_ground() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = "<html><body>goodfetch-proving-ground-ok</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, stop, server)
+}
+
+fn seed_matrix_binaries_and_archives(workspace: &Workspace) {
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+while IFS= read -r line; do
+  if [[ "$line" == *'"method":"hello"'* ]]; then
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1","product":"foxhound"}}\n'
+  elif [[ "$line" == *'"method":"crawl.start"'* ]]; then
+    url=$(printf '%s' "$line" | sed -n 's/.*"start_urls":\["\([^"]*\)".*/\1/p')
+    body=$(curl -fsS --connect-timeout 5 --max-time 10 "$url")
+    if [[ "$body" != *"goodfetch-proving-ground-ok"* ]]; then
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"verification mismatch"}}\n'
+      exit 1
+    fi
+    printf '{"jsonrpc":"2.0","id":2,"result":{"run_id":"run-1","pages_fetched":1,"verified":true}}\n'
+    exit 0
+  fi
+done
+"#;
+    for variant in ["musl", "glibc"] {
+        let dir = workspace.path().join(format!("bins/{variant}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("goodfetch-foxhound");
+        executable(&bin, script);
+        let mut manifest = serde_json::Map::new();
+        manifest.insert(
+            "foxhound".to_owned(),
+            serde_json::Value::String(bin.display().to_string()),
+        );
+        workspace.write(
+            &format!("target/{variant}.json"),
+            serde_json::Value::Object(manifest).to_string().as_bytes(),
+        );
+        let archive = workspace
+            .path()
+            .join(format!("archives/goodfetch-foxhound-{variant}.tar.xz"));
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let tar = std::process::Command::new("tar")
+            .args(["-cJf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&dir)
+            .arg("goodfetch-foxhound")
+            .status()
+            .unwrap();
+        assert!(tar.success(), "creating {variant} tar.xz failed");
+    }
+}
+
+#[test]
+fn musl_pie_vs_glibc_matrix_measures_cold_start_and_install_to_first_verified_page_with_metric_and_host_identity()
+ {
+    use std::sync::atomic::Ordering;
+
+    let workspace = Workspace::from_fixture("empty");
+    let (addr, stop, server) = start_matrix_proving_ground();
+    seed_matrix_binaries_and_archives(&workspace);
+
+    let lock_path = workspace.path().join("matrix.lock");
+    let url = format!("http://{addr}/");
+    let outcome = workspace.xtask_with_env(
+        &[
+            "pgo",
+            "matrix",
+            "--musl",
+            "target/musl.json",
+            "--glibc",
+            "target/glibc.json",
+            "--musl-archive",
+            "archives/goodfetch-foxhound-musl.tar.xz",
+            "--glibc-archive",
+            "archives/goodfetch-foxhound-glibc.tar.xz",
+            "--proving-ground-url",
+            &url,
+            "--product",
+            "foxhound",
+            "--trials",
+            "2",
+            "--allow-dev-slot",
+            "--out",
+            "target/matrix-report.json",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+    assert_eq!(
+        outcome.code, 0,
+        "xtask pgo matrix failed:\nstdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("target/matrix-report.json")).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    let hash = report["host_hard_hash"].as_str().unwrap();
+    assert!(hash.starts_with("sha256:") && hash.len() == "sha256:".len() + 64);
+    assert_ne!(report["host_identity_hard"]["arch"].as_str().unwrap(), "");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["product"], "foxhound");
+    assert_eq!(entry["musl_pie"]["cold_start_ms"]["status"], "measured");
+    assert_eq!(entry["glibc"]["cold_start_ms"]["status"], "measured");
+    assert_eq!(entry["musl_pie"]["install_unpack_ms"]["status"], "measured");
+    assert_eq!(
+        entry["musl_pie"]["install_to_first_verified_page_ms"]["status"],
+        "measured"
+    );
+    assert_eq!(
+        entry["glibc"]["install_to_first_verified_page_ms"]["status"],
+        "measured"
+    );
+
+    let binary_only = workspace.xtask_with_env(
+        &[
+            "pgo",
+            "matrix",
+            "--musl",
+            "target/musl.json",
+            "--glibc",
+            "target/glibc.json",
+            "--proving-ground-url",
+            &url,
+            "--product",
+            "foxhound",
+            "--trials",
+            "1",
+            "--allow-dev-slot",
+            "--out",
+            "target/matrix-bin-only.json",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+    assert_eq!(binary_only.code, 0, "stderr={}", binary_only.stderr);
+    let bin_report: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("target/matrix-bin-only.json")).unwrap();
+    assert_eq!(
+        bin_report["entries"][0]["musl_pie"]["install_unpack_ms"]["status"],
+        "not_applicable"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+}

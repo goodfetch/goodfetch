@@ -75,9 +75,24 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+CONNECT_TIMEOUT="${GOODFETCH_CONNECT_TIMEOUT:-15}"
+MAX_TIME="${GOODFETCH_MAX_TIME:-300}"
+
+extract_tar_xz() {
+  archive_path=$1
+  dest_dir=$2
+  if command -v pixz >/dev/null 2>&1; then
+    pixz -d <"$archive_path" | tar -xf - -C "$dest_dir"
+  elif command -v xz >/dev/null 2>&1 && xz -T0 --version >/dev/null 2>&1; then
+    xz -T0 -dc "$archive_path" | tar -xf - -C "$dest_dir"
+  else
+    tar -xJf "$archive_path" -C "$dest_dir"
+  fi
+}
+
 echo "Downloading ${archive} from ${base}..." >&2
-curl -fsSL "${base}/SHA256SUMS" -o "${scratch}/SHA256SUMS"
-curl -fsSL "${base}/${archive}" -o "${scratch}/${archive}"
+curl -fsSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" "${base}/SHA256SUMS" -o "${scratch}/SHA256SUMS"
+curl -fsSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" "${base}/${archive}" -o "${scratch}/${archive}"
 
 expected=$(awk -v f="$archive" '$2 == f || $2 == ("*" f) {print $1; exit}' "${scratch}/SHA256SUMS")
 if [ -z "$expected" ]; then
@@ -86,7 +101,7 @@ if [ -z "$expected" ]; then
 fi
 verify_sha256 "${scratch}/${archive}" "$expected"
 
-tar -xJf "${scratch}/${archive}" -C "$scratch"
+extract_tar_xz "${scratch}/${archive}" "$scratch"
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${scratch}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
 

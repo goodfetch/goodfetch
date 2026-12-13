@@ -20,9 +20,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 goodfetch \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin goodfetch \
- && mkdir -p /usr/local/share/goodfetch/browsers/clean-up-rules \
- && printf '#!/bin/sh\nexec "/usr/local/bin/%s" "$@"\n' '${GOODFETCH_PRODUCT_EXECUTABLE}' >/usr/local/bin/goodfetch-entrypoint \
- && chmod 0755 /usr/local/bin/goodfetch-entrypoint
+ && mkdir -p /usr/local/share/goodfetch/browsers/clean-up-rules
 
 # Full Clean-up rules set shipped read-only inside every tag (ADR 0047).
 COPY clean-up-rules/ /usr/local/share/goodfetch/browsers/clean-up-rules/
@@ -34,8 +32,9 @@ ENTRYPOINT ["/usr/local/bin/goodfetch-entrypoint"]
 
 # ── slim: engine + Clean-up rules only (no browser builds) ───────────────────
 FROM base AS slim
-USER 10001:10001
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
+RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
+USER 10001:10001
 ARG TARGETARCH
 ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
@@ -53,8 +52,9 @@ COPY browsers/default/ /usr/local/share/goodfetch/browsers/
 # ── default (`<v>`): engine + default browser + Clean-up rules ───────────────
 # Collie's default and `-full` tags also run the Browser host (`browser-host`).
 FROM default-base AS default
-USER 10001:10001
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
+RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
+USER 10001:10001
 ARG TARGETARCH
 ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
@@ -62,8 +62,9 @@ COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODU
 # ── full (`<v>-full`): engine + every pinned browser + Clean-up rules ────────
 FROM default-base AS full
 COPY browsers/full/ /usr/local/share/goodfetch/browsers/
-USER 10001:10001
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
+RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
+USER 10001:10001
 ARG TARGETARCH
 ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}
@@ -75,8 +76,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ARG PRODUCT_KEY=collie
 COPY sdk/npm/${PRODUCT_KEY}/ /usr/local/lib/goodfetch-sdk/node/
-USER 10001:10001
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
+RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
+USER 10001:10001
 ARG TARGETARCH
 ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE} \
     NODE_PATH=/usr/local/lib/goodfetch-sdk/node
@@ -97,7 +99,8 @@ RUN arch_tag=$([ "${TARGETARCH}" = "arm64" ] && echo "aarch64" || echo "x86_64")
         --find-links /tmp/goodfetch-wheels ${wheels}; \
     fi \
  && rm -rf /tmp/goodfetch-wheels
-USER 10001:10001
 ARG PRODUCT_EXECUTABLE=goodfetch-collie
+RUN ln -sf "/usr/local/bin/${PRODUCT_EXECUTABLE}" /usr/local/bin/goodfetch-entrypoint
+USER 10001:10001
 ENV GOODFETCH_PRODUCT_EXECUTABLE=${PRODUCT_EXECUTABLE}
 COPY --chmod=0755 bin/${TARGETARCH}/${PRODUCT_EXECUTABLE} /usr/local/bin/${PRODUCT_EXECUTABLE}

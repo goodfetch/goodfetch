@@ -16,15 +16,6 @@ from goodfetch_collie_client._file_saving import save_file
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import ClosedError
-from goodfetch_collie_client.generated.models import (
-    RecordingSaved,
-    RunId,
-    RunParams,
-    RunProgress,
-    RunProgressParams,
-    RunReport,
-    RunTraceResult,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -50,6 +41,12 @@ if TYPE_CHECKING:
     from typing_extensions import TypeForm
 
     from goodfetch_collie_client.connection import ClientConnection
+    from goodfetch_collie_client.generated.models import (
+        RecordingSaved,
+        RunId,
+        RunProgress,
+        RunReport,
+    )
     from goodfetch_collie_client.json_values import JSONValue
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.schema import JSONSchema
@@ -69,12 +66,14 @@ class _AsyncViewStoreHost:
         ensure_open: Callable[[str], None],
     ) -> None:
         self._connection = connection
-        self._run_id = RunId(run_id)
+        self._run_id_str = run_id
         self._ensure_open = ensure_open
 
     @property
     def id(self) -> RunId:
-        return self._run_id
+        from goodfetch_collie_client.generated.models import RunId
+
+        return RunId(self._run_id_str)
 
     async def call(self, operation: str, params: BaseModel) -> object:
         self._ensure_open(operation)
@@ -191,6 +190,12 @@ class AsyncRunView:
         """
         warn_entry("run.progress", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._ensure_open("run.progress")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunProgress,
+            RunProgressParams,
+        )
+
         run_id = RunId(self._id)
 
         async def read(after: int | None) -> RunProgress:
@@ -228,6 +233,12 @@ class AsyncRunView:
         """
         warn_entry("run.report", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._ensure_open("run.report")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunParams,
+            RunReport,
+        )
+
         raw = await self._connection.call(
             "run.report", RunParams(run_id=RunId(self._id))
         )
@@ -248,6 +259,12 @@ class AsyncRunView:
         """
         warn_entry("run.trace", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._ensure_open("run.trace")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunParams,
+            RunTraceResult,
+        )
+
         raw = await self._connection.call(
             "run.trace", RunParams(run_id=RunId(self._id))
         )
@@ -282,6 +299,8 @@ class AsyncRunView:
             target,
             call="save_recording",
         )
+        from goodfetch_collie_client.generated.models import RecordingSaved
+
         return result_of(RecordingSaved, raw)
 
     async def close(self) -> None:

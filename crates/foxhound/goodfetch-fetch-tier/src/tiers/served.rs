@@ -531,12 +531,28 @@ impl Served {
             Option<PendingBytesGuard>,
         ),
     ) -> PageId {
-        let (document, not_document, encoding, read, links, use_signals, untouched, classified) =
-            opened.into_parts();
+        let super::decoding::OpenedParts {
+            document,
+            not_document,
+            encoding,
+            read,
+            links,
+            use_signals,
+            untouched,
+            classified,
+            response,
+        } = opened.into_parts();
         let mut pages = lock(&self.pages);
         pages.next += 1;
         let page_id = PageId(format!("document-{}", pages.next));
-        let mut response = page_response(url, status, headers, format!("{}-response", page_id.0));
+        let request_id = format!("{}-response", page_id.0);
+        let mut response = match response {
+            Some(mut response) => {
+                response.request_id = request_id;
+                response
+            }
+            None => page_response(url, status, headers, request_id),
+        };
         response.encoding = read.map(|read| read.encoding.name().to_owned());
         response.redirect_chain = redirects
             .iter()
@@ -1162,8 +1178,17 @@ impl Served {
     /// `page_id` reached, in its old one's place, where `at` says in the
     /// page's history.
     pub(in crate::tiers) fn navigated(&self, page_id: &PageId, opened: Opened, at: History) {
-        let (document, not_document, encoding, read, links, use_signals, untouched, _classified) =
-            opened.into_parts();
+        let super::decoding::OpenedParts {
+            document,
+            not_document,
+            encoding,
+            read,
+            links,
+            use_signals,
+            untouched,
+            classified: _,
+            response: _,
+        } = opened.into_parts();
         let mut pages = lock(&self.pages);
         let Some(page) = pages.open.get_mut(page_id) else {
             return;
@@ -1196,8 +1221,17 @@ impl Served {
     /// handle so subsequent `response.body()` / `page.content()` calls see
     /// the replacement.
     pub(in crate::tiers) fn replace_body(&self, page_id: &PageId, opened: Opened, body: Bytes) {
-        let (document, not_document, encoding, read, links, use_signals, untouched, classified) =
-            opened.into_parts();
+        let super::decoding::OpenedParts {
+            document,
+            not_document,
+            encoding,
+            read,
+            links,
+            use_signals,
+            untouched,
+            classified,
+            response: _,
+        } = opened.into_parts();
         let mut pages = lock(&self.pages);
         let Some(page) = pages.open.get_mut(page_id) else {
             return;

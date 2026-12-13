@@ -6,5 +6,15 @@
 /// `text` with each run of ASCII white space made one space, none at
 /// either end; any other space, such as a no-break space, kept.
 pub(crate) fn collapsed(text: &str) -> String {
-    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    let mut words = text.split_ascii_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out
 }

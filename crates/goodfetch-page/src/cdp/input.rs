@@ -223,8 +223,8 @@ impl CdpPage {
     }
 
     /// Taps `at` with one finger and optional fingertip contact geometry
-    /// (`radiusX`, `radiusY`, `force`) for Android mobile stealth personas:
-    /// one `touchStart` / `touchEnd` burst.
+    /// (`radiusX`, `radiusY`, `force`) for Android mobile stealth Identity
+    /// profiles: one `touchStart` / `touchEnd` burst.
     ///
     /// # Errors
     ///

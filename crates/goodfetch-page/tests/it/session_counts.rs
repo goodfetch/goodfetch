@@ -11,6 +11,7 @@
 #[path = "../../benches/session.rs"]
 pub(crate) mod session;
 
+mod navigation_provenance;
 mod payment_and_challenge;
 
 use std::collections::BTreeMap;
@@ -710,7 +711,8 @@ fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_li
     let default = run(None);
     assert_eq!(default.blocks_found, 1);
     assert_eq!(default.navigations, 6);
-    assert_eq!(judged(&default.work), [2 * default.navigations, 0, 0, 7]);
+    assert_eq!(judged(&default.work), [2 * default.navigations, 0, 0, 6]);
+    assert_eq!(default.consent_witnessed_loaders.len(), 1);
 
     let lists_off = run_with(
         Map::from_iter([
@@ -733,6 +735,7 @@ fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_li
         judged(&lists_off.work),
         [2 * lists_off.navigations, 0, 0, 5]
     );
+    assert_eq!(lists_off.consent_witnessed_loaders.len(), 1);
 
     let checked_settings = match page_check() {
         Value::Object(settings) => settings,
@@ -741,23 +744,25 @@ fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_li
     let checked = run_with(checked_settings, None);
     assert_eq!(checked.blocks_found, 1);
     assert_eq!(checked.navigations, 6);
-    assert_eq!(judged(&checked.work), [2 * checked.navigations, 0, 0, 2]);
+    assert_eq!(judged(&checked.work), [2 * checked.navigations, 0, 0, 1]);
+    assert_eq!(checked.consent_witnessed_loaders.len(), 1);
 
     let pool = run_in(Browsers::Pool, Map::new(), None);
     assert_eq!(pool.blocks_found, 1);
     assert_eq!(pool.navigations, 6);
-    assert_eq!(judged(&pool.work), [2 * pool.navigations, 0, 0, 7]);
+    assert_eq!(judged(&pool.work), [2 * pool.navigations, 0, 0, 6]);
+    assert_eq!(pool.consent_witnessed_loaders.len(), 1);
 }
 
 /// With no Page check, each navigation runs at most two detection reads:
 /// the Consent prompt runner's start per document, and one composed read
 /// covering Block markers, the built-in detector, Consent first-pass
 /// detection, and `document.characterSet` (ADR 0140's C4, #3239). It
-/// compiles nothing, and the built-in detector writes one Provenance entry on
-/// each non-challenged navigation; the Consent page's prompt and the challenge
-/// page's blocking-off retry write one more each, while the initial challenged
-/// document enters the Challenge ladder without running the built-in detector
-/// (`navigations + 1`).
+/// compiles nothing, and under Q4 (#4794) the built-in detector writes one
+/// ordinary Provenance entry on each non-challenged navigation (plus the
+/// retried challenge navigation), the Consent page's witnessed final hide
+/// adds its conditional `+1` entry, and the Filter-list retry is accounted
+/// separately (`navigations == 6`).
 #[test]
 fn each_navigation_counts_its_judgements_reads_and_entries() {
     let Counted {
@@ -765,14 +770,15 @@ fn each_navigation_counts_its_judgements_reads_and_entries() {
     } = run(None);
 
     assert_eq!(navigations, 6);
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations]);
 }
 
 /// A Page check runs inside the same composed read in place of the built-in
 /// detector, and its URL matchers compile once when its Session opens, so
 /// each navigation compiles nothing (`C4.compilations == 0`, ADR 0140,
-/// #3240); the built-in detector writes no entry then, so only the prompt's
-/// and the challenge page's blocking-off retry entries are left.
+/// #3240); the built-in detector writes no entry and the challenge page's
+/// Filter-list retry is accounted separately (#4794), so only the Consent
+/// prompt's witnessed action entry is left (`1`).
 #[test]
 fn a_page_check_reads_in_the_detectors_place_and_compiles_once_at_session_open() {
     let settings = match page_check() {
@@ -784,7 +790,7 @@ fn a_page_check_reads_in_the_detectors_place_and_compiles_once_at_session_open()
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, 2]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
 }
 
 /// A Page check with a regex URL matcher compiles once when its Session
@@ -805,7 +811,7 @@ fn a_regex_page_check_compiles_once_at_session_open() {
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, 2]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
 }
 
 /// A navigation reads `document.characterSet` inside its composed detection
@@ -913,7 +919,11 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
     let detect_methods = logged_methods(detect_home.path()).expect("detect command log");
     assert_eq!(
         judged(&detect.work),
-        [2 * detect.navigations, 0, 0, detect.navigations + 1]
+        [2 * detect.navigations, 0, 0, detect.navigations - 1]
+    );
+    assert!(
+        detect.consent_witnessed_loaders.is_empty(),
+        "consent.handling: detect must not witness any consent action"
     );
     assert!(
         detect_methods
@@ -934,7 +944,14 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
         None,
     );
     let off_methods = logged_methods(off_home.path()).expect("off command log");
-    assert_eq!(judged(&off.work), [off.navigations, 0, 0, off.navigations]);
+    assert_eq!(
+        judged(&off.work),
+        [off.navigations, 0, 0, off.navigations - 1]
+    );
+    assert!(
+        off.consent_witnessed_loaders.is_empty(),
+        "consent.handling: off must not witness any consent action"
+    );
     assert!(
         !off_methods
             .iter()
@@ -1205,6 +1222,66 @@ fn a_planted_unit_adds_one_an_opening_command_a_command() {
     assert_eq!(
         planted.work.read(Row::PageOpeningCommands),
         unplanted.work.read(Row::PageOpeningCommands) + planted.commands
+    );
+}
+
+/// `C7.stealth_setup_commands` counts `stealth` Fingerprint method setup
+/// commands (`emulate_opening` for `basic`, init-script registration for
+/// `js_injection`, and `0` for `none` or `standard`) while leaving
+/// `C7.opening_commands` unchanged at `13` per opened page (ADR 0140, #4621).
+#[test]
+fn stealth_setup_commands_count_per_fingerprint_method_without_changing_opening_commands() {
+    let standard = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!(standard.work.read(Row::StealthSetupCommands), 0);
+    assert_eq!(
+        standard.work.read(Row::PageOpeningCommands),
+        13 * standard.pages_opened
+    );
+
+    let stealth_settings = |method: &str| {
+        Map::from_iter([
+            (
+                "browser".to_owned(),
+                json!({ "access_mode": "stealth", "headless": true }),
+            ),
+            (
+                "stealth".to_owned(),
+                json!({
+                    "fingerprint_method": method,
+                    "generated_identity": true,
+                    "human_input": false,
+                }),
+            ),
+            ("egress".to_owned(), json!({ "offline": true })),
+        ])
+    };
+
+    for (method, expected_setup) in [("basic", 4u64), ("js_injection", 1), ("none", 0)] {
+        let counted = run_in(Browsers::Pool, stealth_settings(method), None);
+        assert_eq!(
+            counted.work.read(Row::StealthSetupCommands),
+            expected_setup * counted.pages_opened,
+            "method={method}"
+        );
+        assert_eq!(
+            counted.work.read(Row::PageOpeningCommands),
+            13 * counted.pages_opened,
+            "method={method} must not change C7.opening_commands"
+        );
+    }
+}
+
+/// A plant adds one unit of `C7.stealth_setup_commands` per command the
+/// browser reads (ADR 0140, #4621).
+#[test]
+fn a_planted_unit_adds_one_stealth_setup_command_a_command() {
+    let unplanted = run_in(Browsers::Pool, Map::new(), None);
+
+    let planted = run_in(Browsers::Pool, Map::new(), Some(Row::StealthSetupCommands));
+
+    assert_eq!(
+        planted.work.read(Row::StealthSetupCommands),
+        unplanted.work.read(Row::StealthSetupCommands) + planted.commands
     );
 }
 

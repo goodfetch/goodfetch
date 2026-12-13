@@ -612,6 +612,9 @@ fn synthetic_collie_trial_with_axes(
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
             workload_digest: "collie-2440-workload".to_owned(),
+            workload_size: None,
+            allocator: None,
+            settings_profile: None,
             compile_axis,
             guarantee_axis,
             concurrency: 1,
@@ -648,6 +651,8 @@ fn synthetic_collie_trial_with_axes(
             processes_observed: 1,
             wall_seconds: wall_ms / 1_000.0,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,
@@ -664,6 +669,7 @@ fn synthetic_collie_trial_with_axes(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: Some(action_witness),
+        provenance: None,
     }
 }
 

@@ -13,7 +13,7 @@ This guide is for a person whose program starts a Run with `start()`, and for a 
 Use `close()` to stop work you intend to resume. Use `finish()` to finish a program's Run.
 
 - **The scope stops.** TypeScript's `await using`, Python's `async with` and `with`, and dropping Rust's Run each stop a Run that still runs, `stopped` and `incomplete`, as `close()` does (ADR 0078). After a clean stop, starting with the same Run ID and inputs resumes from committed state. A Limit that still holds the Run can prevent this.
-- **Only `finish()` ends it finished.** Finishing also judges the Run's Verdict and promotes its Plan versions, so it is never a side effect of a block ending; and only Python's scope could tell a normal exit from an error (ADR 0117). Rust's `RunReport` is `#[must_use]`, so a program that drops `finish()`'s report is warned.
+- **Only `finish()` ends it finished.** Finishing also judges the Run's Verdict and promotes its Plan versions, so it is never an implicit consequence of a block ending; and only Python's scope could tell a normal exit from an error (ADR 0117). Rust's `RunReport` is `#[must_use]`, so a program that drops `finish()`'s report is warned.
 - **Closing is idempotent.** Closing again does nothing, and every later call on the Run, or on a value it opened, fails with `closed`.
 
 ## After a lost reply

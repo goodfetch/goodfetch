@@ -81,6 +81,10 @@ struct Page {
     /// this page. Preserved across [`Walls::new_document`] (spare-page
     /// release), cleared by [`Walls::close`].
     runner_active: bool,
+    /// Whether this browser page is currently parked in the Session's Spare
+    /// pool between requests (`SparePageMode::Live` keeps the old document
+    /// loaded, so `consent::listen` ignores binding messages while parked).
+    parked_spare: bool,
     /// Browser `loaderId` of the main-frame document this state describes.
     loader: Option<String>,
     /// Whether `consent::begin` has finished its `START` attempt for `loader`.
@@ -216,12 +220,29 @@ impl Walls {
     /// next request still orders its detection read after `START`. Moves any
     /// active loader into `past_loaders` so in-flight `wait_started` calls
     /// unblock immediately and late events for the released document are
-    /// rejected.
+    /// rejected, and marks the page parked until [`Self::resume_from_spare`]
+    /// hands it to the next request.
     pub(crate) fn new_document(&self) {
         let mut page = self.lock();
+        page.parked_spare = true;
         page.clear_document();
         drop(page);
         self.0.changed.notify_waiters();
+    }
+
+    /// Resumes a Spare page for its next request (ADR 0143), leaving prior
+    /// loaders in `past_loaders` so stale events from the earlier request's
+    /// document remain rejected.
+    pub(crate) fn resume_from_spare(&self) {
+        self.lock().parked_spare = false;
+    }
+
+    /// Whether `consent::listen` may accept binding messages for `loader`:
+    /// only while the runner is attached, the page is not parked in the Spare
+    /// pool, and `loader` has not been superseded or released.
+    pub(crate) fn accepts_navigation_loader(&self, loader: &str) -> bool {
+        let page = self.lock();
+        page.runner_active && !page.parked_spare && !page.is_past(loader)
     }
 
     /// The page's main frame committed `loader`: clears the previous

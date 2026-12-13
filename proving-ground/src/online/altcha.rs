@@ -428,14 +428,14 @@ fn derive_v2_key(
     }
 }
 
-/// Request body posted by `altcha@3.8.0`'s `<altcha-widget>` `Collector.export()`
+/// Request body posted by `altcha@3.9.0`'s `<altcha-widget>` `Collector.export()`
 /// after receiving `{ "his": { "url": "..." } }` from `GET /altcha_his/challenge`.
 #[derive(Deserialize)]
 struct HisRequest {
     his: HisCollectorExport,
 }
 
-/// Wire schema emitted by `altcha@3.8.0` `Collector.export()`.
+/// Wire schema emitted by `altcha@3.9.0` `Collector.export()`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HisCollectorExport {
@@ -448,7 +448,7 @@ struct HisCollectorExport {
     #[serde(default)]
     #[expect(
         dead_code,
-        reason = "wire field emitted by altcha@3.8.0 Collector.export()"
+        reason = "wire field emitted by altcha@3.9.0 Collector.export()"
     )]
     max_touch_points: u32,
     /// `[clientX, clientY, timestamp, duration, offsetX, offsetY, pointerType, moves]`
@@ -484,7 +484,7 @@ struct HisIssued {
 
 /// ALTCHA v3.8.0 HIS v2 (Human Interaction Signature) behavioral verifier (`challenges/17`).
 ///
-/// Implements the real `altcha@3.8.0` two-step HIS handshake:
+/// Implements the real `altcha@3.9.0` two-step HIS handshake:
 /// 1. `GET /altcha_his/challenge` returns `{ "his": { "url": "/altcha_his/challenge..." } }`.
 /// 2. The widget posts `{ "his": <Collector.export()> }` to that URL.
 /// 3. The server scores the behavioral telemetry, binds the evaluation to a single-use
@@ -527,7 +527,7 @@ impl AltchaHis {
         issued.open.clear();
     }
 
-    /// Step 1 (`GET /altcha_his/challenge`): tells `altcha@3.8.0` to POST its
+    /// Step 1 (`GET /altcha_his/challenge`): tells `altcha@3.9.0` to POST its
     /// `Collector.export()` HIS v2 snapshot before receiving a Protocol v2 challenge.
     pub(super) fn challenge_request(trial: Option<&str>) -> Reply {
         let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
@@ -541,7 +541,7 @@ impl AltchaHis {
         )
     }
 
-    /// Step 2 (`POST /altcha_his/challenge`): evaluates `altcha@3.8.0`'s posted
+    /// Step 2 (`POST /altcha_his/challenge`): evaluates `altcha@3.9.0`'s posted
     /// `Collector.export()` behavioral telemetry and issues a real signed ALTCHA
     /// Protocol v2 challenge bound to the server-side HIS evaluation.
     pub(super) fn challenge_from_his(&self, body: &[u8]) -> Reply {
@@ -742,10 +742,10 @@ fn extract_timestamps(samples: &[Vec<i64>], index: usize) -> Option<Vec<u64>> {
     Some(out)
 }
 
-/// ALTCHA v3.8.0 widget markup for proof-of-work (`/altcha`) or HIS v2 (`/altcha_his`).
+/// ALTCHA v3.9.0 widget markup for proof-of-work (`/altcha`) or HIS v2 (`/altcha_his`).
 pub(super) fn widget(route: &str, trial_suffix: &str) -> String {
     format!(
-        r#"<script async defer src="https://cdn.jsdelivr.net/npm/altcha@3.8.0/dist/main/altcha.js" type="module"></script><altcha-widget challenge="/{route}/challenge{trial_suffix}"></altcha-widget>"#
+        r#"<script async defer src="https://cdn.jsdelivr.net/npm/altcha@3.9.0/dist/main/altcha.js" type="module"></script><altcha-widget challenge="/{route}/challenge{trial_suffix}"></altcha-widget>"#
     )
 }
 

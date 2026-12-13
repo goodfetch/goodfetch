@@ -100,17 +100,16 @@ fn field(line: &str, name: &str) -> Option<u64> {
 }
 
 /// A running sampler of one child's executable pages.
+#[cfg(target_os = "linux")]
 pub(crate) struct Sampler {
-    #[cfg(target_os = "linux")]
     stop: mpsc::Sender<()>,
-    #[cfg(target_os = "linux")]
     thread: JoinHandle<Option<u64>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Sampler {
     /// Starts sampling the process `pid`, a child that already started its
     /// executable.
-    #[cfg(target_os = "linux")]
     pub(crate) fn start(pid: u32) -> Self {
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -130,30 +129,12 @@ impl Sampler {
         Self { stop, thread }
     }
 
-    /// Starts nothing: this OS has no `/proc` to sample.
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn start(_pid: u32) -> Self {
-        Self {}
-    }
-
     /// Stops sampling and returns the highest sample, none when no sample
     /// was read or the OS has none.
-    #[cfg(target_os = "linux")]
     pub(crate) fn finish(self) -> Option<u64> {
         // A sampler that already returned has dropped its receiver.
         let _ = self.stop.send(());
         self.thread.join().ok().flatten()
-    }
-
-    /// Stops sampling and returns the highest sample, none when no sample
-    /// was read or the OS has none.
-    #[cfg(not(target_os = "linux"))]
-    #[expect(
-        clippy::unused_self,
-        reason = "the sampler's interface is the same on every OS"
-    )]
-    pub(crate) fn finish(self) -> Option<u64> {
-        None
     }
 }
 

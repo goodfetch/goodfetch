@@ -550,15 +550,77 @@ pub(crate) fn udp_datagram(server: &str, bytes: &[u8]) -> std::net::SocketAddr {
 }
 
 pub(crate) fn dns_query(server: &str, name: &str, record_type: RecordType) -> DnsAnswer {
+    dns_query_within(server, name, record_type, Duration::from_secs(10)).expect("an answer")
+}
+
+/// Asks `server` over UDP for `name` and returns `None` if no reply arrives
+/// within `timeout` (e.g. for `drop-dns.test`).
+pub(crate) fn dns_query_within(
+    server: &str,
+    name: &str,
+    record_type: RecordType,
+    timeout: Duration,
+) -> Option<DnsAnswer> {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
     socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(timeout))
         .expect("a read timeout");
     let query = build_dns_query(0x1234, name, record_type);
     socket.send_to(&query, server).expect("the query is sent");
     let mut buffer = [0; 1500];
-    let (length, _) = socket.recv_from(&mut buffer).expect("an answer");
-    parse_dns_answer(&query, &buffer[..length])
+    match socket.recv_from(&mut buffer) {
+        Ok((length, _)) => Some(parse_dns_answer(&query, &buffer[..length])),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            None
+        }
+        Err(error) => panic!("unexpected UDP DNS read error: {error}"),
+    }
+}
+
+/// Asks `server` over TCP for `name` and returns `None` if no reply arrives
+/// within `timeout` (e.g. for `drop-dns.test`).
+pub(crate) fn dns_query_tcp_within(
+    server: &str,
+    name: &str,
+    record_type: RecordType,
+    timeout: Duration,
+) -> Option<DnsAnswer> {
+    let mut stream = TcpStream::connect(server).expect("a TCP connection to the DNS fixture");
+    stream
+        .set_read_timeout(Some(timeout))
+        .expect("a read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("a write timeout");
+    let query = build_dns_query(0x1234, name, record_type);
+    let length = u16::try_from(query.len()).expect("a short query");
+    stream
+        .write_all(&length.to_be_bytes())
+        .and_then(|()| stream.write_all(&query))
+        .expect("the TCP DNS query is sent");
+    let mut reply_len = [0_u8; 2];
+    match stream.read_exact(&mut reply_len) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return None;
+        }
+        Err(error) => panic!("unexpected TCP DNS read error: {error}"),
+    }
+    let mut reply = vec![0_u8; usize::from(u16::from_be_bytes(reply_len))];
+    stream
+        .read_exact(&mut reply)
+        .expect("the TCP DNS reply body");
+    Some(parse_dns_answer(&query, &reply))
 }
 
 /// Asks the DNS server at `server` for each `(name, record_type)` in turn

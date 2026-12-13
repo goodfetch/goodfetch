@@ -17,7 +17,7 @@
 
 pub mod collie;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,10 +53,14 @@ use crate::session::{
     HostSessionParams, discover_host_topology, format_utc_now, native_backend, open_host_session,
     resolve_git_head_sha, write_pretty_json,
 };
-use crate::stats::{PairedStatsConfig, StandingComparison, compare_campaign_arms};
+use crate::stats::{
+    ClaimsManifest, PairedStatsConfig, PreRegisteredClaim, PrimaryMetric, StandingComparison,
+    compare_campaign_arms,
+};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
-    RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+    PlannedBlockJoinKey, RedoInvalidationReason, apply_interleaved_redo, parse_ndjson,
+    serialize_ndjson,
 };
 use crate::types::{
     CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
@@ -135,6 +139,9 @@ pub struct VerifiedShippedBinary {
     pub axis: CompileAxis,
     /// Path to the verified executable.
     pub path: PathBuf,
+    /// Lowercase `sha256:<64-hex>` content digest of the executable file (`#4790`).
+    #[serde(default)]
+    pub sha256: String,
     /// Parsed compile-time build metadata reported by `--build-info-json`.
     pub build_info: ShippedBinaryBuildInfo,
 }
@@ -358,6 +365,15 @@ pub fn verify_shipped_binary(
                 build_info.profile
             )));
         }
+        if build_info.target_triple != crate::types::SHIPPED_LINUX_MUSL_TARGET {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}` built for wrong target `{}` (required shipped Linux musl target `{}`)",
+                axis.label(),
+                canonical_bin.display(),
+                build_info.target_triple,
+                crate::types::SHIPPED_LINUX_MUSL_TARGET
+            )));
+        }
         match axis {
             CompileAxis::Base => {
                 if build_info.pgo_corpus_sha256.is_some() {
@@ -394,9 +410,18 @@ pub fn verify_shipped_binary(
             }
         }
     }
+    let binary_bytes = std::fs::read(&canonical_bin).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "failed to read `{}` shipped binary `{}` for SHA-256 digest: {err}",
+            axis.label(),
+            canonical_bin.display()
+        ))
+    })?;
+    let sha256 = format!("sha256:{:x}", Sha256::digest(&binary_bytes));
     Ok(VerifiedShippedBinary {
         axis,
         path: canonical_bin,
+        sha256,
         build_info,
     })
 }
@@ -420,6 +445,19 @@ pub fn verify_requested_shipped_binaries(
     let peak = peak_bin
         .map(|path| verify_shipped_binary(path, CompileAxis::Peak, expected_head, publishable))
         .transpose()?;
+    if publishable
+        && let (Some(base_v), Some(peak_v)) = (&base, &peak)
+        && (base_v.path == peak_v.path
+            || (!base_v.sha256.is_empty() && base_v.sha256 == peak_v.sha256))
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "publishable compare refuses undeclared binary reuse: `--base-bin` (`{}`, {}) and `--peak-bin` (`{}`, {}) share the same executable or content digest",
+            base_v.path.display(),
+            base_v.sha256,
+            peak_v.path.display(),
+            peak_v.sha256
+        )));
+    }
     Ok(ShippedBinariesMetadata { base, peak })
 }
 
@@ -687,6 +725,9 @@ pub struct CompetitiveReport {
     pub views: Vec<CellThreePlusOneViews>,
     /// Paired-block Standings for candidate products against every rival.
     pub standings: Vec<StandingComparison>,
+    /// Predeclared claims and planned-block manifest built prior to trial execution (`#4787`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_manifest: Option<ClaimsManifest>,
     /// Unsupported rivals recorded with capability-gap reasons and zero ratios (`#4778`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported_rivals: Vec<UnsupportedRivalRecord>,
@@ -843,12 +884,45 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             ));
         }
     }
+    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
+        execution_class,
+        req.network_profile,
+        req.netem,
+        &backend.capabilities(),
+    )?;
     let shipped_binaries = verify_requested_shipped_binaries(
         req.base_bin.as_deref(),
         req.peak_bin.as_deref(),
         &commit_sha,
         execution_class.publishable(),
     )?;
+    if execution_class.publishable() {
+        let first_party_needs_axis = |axis: CompileAxis| {
+            selected.iter().any(|comp| {
+                matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
+                    && axes.iter().any(|&(compile, guarantee)| {
+                        compile == axis
+                            && comp.manifest.profiles.get(compile, guarantee).is_some()
+                            && scenarios.iter().any(|scenario| {
+                                comp.manifest
+                                    .scenarios
+                                    .get(scenario.as_str())
+                                    .is_some_and(|cap| cap.supported)
+                            })
+                    })
+            })
+        };
+        if first_party_needs_axis(CompileAxis::Base) && shipped_binaries.base.is_none() {
+            return Err(MicroError::InvalidArgument(
+                "publishable compare refuses linked fallback for first-party `base` axis: supply a verified shipped Linux musl executable via `--base-bin` (or opt into `--allow-dev-slot` for exploratory evidence)".to_owned(),
+            ));
+        }
+        if first_party_needs_axis(CompileAxis::Peak) && shipped_binaries.peak.is_none() {
+            return Err(MicroError::InvalidArgument(
+                "publishable compare refuses linked fallback for first-party `peak` axis: supply a verified shipped Linux musl executable via `--peak-bin` (or opt into `--allow-dev-slot` for exploratory evidence)".to_owned(),
+            ));
+        }
+    }
     let needs_canonical_chrome = axes.iter().any(|&(compile, guarantee)| {
         scenarios.iter().any(|scenario| {
             selected.iter().any(|comp| {
@@ -888,34 +962,43 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         None
     };
 
+    let mut built_variants: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
     for comp in &selected {
         for &(compile, guarantee) in &axes {
-            if let Some(profile) = comp.manifest.profiles.get(compile, guarantee) {
-                disclose_profile_pgo(compile, profile).map_err(|errs| {
+            let has_base_for_guarantee = axes.contains(&(CompileAxis::Base, guarantee));
+            for profile in resolve_cell_profiles_for_competitor(
+                &comp.manifest,
+                compile,
+                guarantee,
+                has_base_for_guarantee,
+            ) {
+                disclose_profile_pgo(compile, &profile).map_err(|errs| {
                     MicroError::InvalidArgument(format!(
-                        "PGO fairness check failed for `{}` ({}-{}): {}",
+                        "PGO fairness check failed for `{}` ({}-{}-{}): {}",
                         comp.manifest.name,
                         compile.label(),
                         guarantee.label(),
+                        profile.allocator,
                         errs.join("; ")
                     ))
                 })?;
-                build_competitor(comp, profile, Duration::from_secs(180)).map_err(|err| {
-                    MicroError::WorkerFailed {
-                        brick: comp.manifest.name.clone(),
-                        detail: err.to_string(),
-                    }
-                })?;
+                let build_key = (
+                    comp.manifest.name.clone(),
+                    profile.allocator.clone(),
+                    profile.build_args.clone(),
+                );
+                if built_variants.insert(build_key) {
+                    build_competitor(comp, &profile, Duration::from_secs(180)).map_err(|err| {
+                        MicroError::WorkerFailed {
+                            brick: comp.manifest.name.clone(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                }
             }
         }
     }
 
-    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
-        execution_class,
-        req.network_profile,
-        req.netem,
-        &backend.capabilities(),
-    )?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",
@@ -997,7 +1080,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             .transient_notes
             .insert("network_shaper_invalidation".to_owned(), reason.clone());
     }
+    shipped_binaries.record_into_host(&mut host_identity)?;
     let mut new_records = Vec::new();
+    let mut planned_claims: Vec<PreRegisteredClaim> = Vec::new();
+    let mut planned_blocks: Vec<PlannedBlockJoinKey> = Vec::new();
     let mut warmup_iterations_discarded: u64 = 0;
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
@@ -1042,9 +1128,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         && comp.manifest.name == "foxhound"
                         && guarantee == GuaranteeAxis::Default)
             };
-            // Maintain one persistent warm session per eligible competitor across
-            // all blocks of this (axis, scenario) cell so warm trials reuse the
-            // process instead of restarting on every trial (F5).
+            let has_base_for_guarantee = axes.contains(&(CompileAxis::Base, guarantee));
+            // Maintain one persistent warm session per eligible (competitor, allocator)
+            // variant across all blocks of this (axis, scenario) cell so warm trials reuse
+            // the process instead of restarting on every trial (F5, #4790).
             let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
             let mut warm_start_errors: BTreeMap<String, String> = BTreeMap::new();
             if req.lifecycle == LifecycleKind::Warm {
@@ -1052,29 +1139,34 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
                         continue;
                     }
-                    let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                        continue;
-                    };
-                    let mut effective_profile = profile.clone();
-                    if scenario_uses_chrome(comp)
-                        && let Some(chrome) = &canonical_chrome
-                    {
-                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
-                    }
-                    match WarmAdapterSession::start_with_class(
-                        backend,
-                        comp,
-                        &effective_profile,
-                        &session_tool_cores,
-                        PageCacheMode::Unchanged,
-                        Duration::from_secs(30),
-                        execution_class,
+                    for profile in resolve_cell_profiles_for_competitor(
+                        &comp.manifest,
+                        compile,
+                        guarantee,
+                        has_base_for_guarantee,
                     ) {
-                        Ok(warm) => {
-                            warm_sessions.insert(comp.manifest.name.clone(), warm);
+                        let session_key = warm_session_key(&comp.manifest.name, &profile.allocator);
+                        let mut effective_profile = profile;
+                        if scenario_uses_chrome(comp)
+                            && let Some(chrome) = &canonical_chrome
+                        {
+                            inject_canonical_chrome_env(&mut effective_profile.env, chrome);
                         }
-                        Err(err) => {
-                            warm_start_errors.insert(comp.manifest.name.clone(), err.to_string());
+                        match WarmAdapterSession::start_with_class(
+                            backend,
+                            comp,
+                            &effective_profile,
+                            &session_tool_cores,
+                            PageCacheMode::Unchanged,
+                            Duration::from_secs(30),
+                            execution_class,
+                        ) {
+                            Ok(warm) => {
+                                warm_sessions.insert(session_key, warm);
+                            }
+                            Err(err) => {
+                                warm_start_errors.insert(session_key, err.to_string());
+                            }
                         }
                     }
                 }
@@ -1095,27 +1187,100 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 &LoadedCompetitor,
                 String,
                 Option<collie::CollieGuardMode>,
+                crate::competitor::ProfileMapping,
             )> = Vec::new();
             for comp in &eligible {
-                if scenario == collie::COLLIE_SCENARIO_NAME {
-                    for (arm, mode) in collie::expand_collie_competitor_rows(&comp.manifest.name) {
-                        scheduled_rows.push((comp, arm, Some(mode)));
+                let profiles = resolve_cell_profiles_for_competitor(
+                    &comp.manifest,
+                    compile,
+                    guarantee,
+                    has_base_for_guarantee,
+                );
+                for profile in profiles {
+                    if scenario == collie::COLLIE_SCENARIO_NAME {
+                        for (arm, mode) in
+                            collie::expand_collie_competitor_rows(&comp.manifest.name)
+                        {
+                            scheduled_rows.push((comp, arm, Some(mode), profile.clone()));
+                        }
+                    } else {
+                        scheduled_rows.push((comp, comp.manifest.name.clone(), None, profile));
                     }
-                } else {
-                    scheduled_rows.push((comp, comp.manifest.name.clone(), None));
+                }
+            }
+
+            // Record predeclared claims and planned-block join keys BEFORE executing blocks (#4787).
+            if !crate::types::is_descriptive_site_ledger_family(scenario) {
+                let effective_pages = req.pages.max(1);
+                let effective_concurrency = req.concurrency.max(1);
+                let cell_digest = compute_workload_digest(
+                    scenario,
+                    effective_pages,
+                    effective_concurrency,
+                    req.network_profile,
+                    req.lifecycle,
+                    guarantee,
+                );
+                let cand_rows: Vec<_> = scheduled_rows
+                    .iter()
+                    .filter(|(_, arm, _, _)| crate::types::is_first_party_arm_name(arm))
+                    .collect();
+                let rival_rows: Vec<_> = scheduled_rows
+                    .iter()
+                    .filter(|(_, arm, _, _)| !crate::types::is_first_party_arm_name(arm))
+                    .collect();
+                if !cand_rows.is_empty() && !rival_rows.is_empty() {
+                    for (_, cand_arm, _, cand_profile) in &cand_rows {
+                        let cand_alloc = Some(cand_profile.allocator.clone());
+                        for (rival_comp, rival_arm, _, rival_profile) in &rival_rows {
+                            let rival_alloc = Some(rival_profile.allocator.clone());
+                            planned_claims.push(PreRegisteredClaim {
+                                id: None,
+                                candidate_arm: (*cand_arm).clone(),
+                                rival_arm: (*rival_arm).clone(),
+                                family: scenario.clone(),
+                                compile_axis: compile,
+                                guarantee_axis: guarantee,
+                                concurrency: effective_concurrency,
+                                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                                workload_size: Some(effective_pages),
+                                workload_digest: Some(cell_digest.clone()),
+                                lifecycle: Some(req.lifecycle),
+                                host_hard_hash: Some(host_identity.host_hard_hash.clone()),
+                                settings_profile: Some(guarantee.label().to_owned()),
+                                candidate_allocator: cand_alloc.clone(),
+                                rival_allocator: rival_alloc,
+                                candidate_build: Some(commit_sha.clone()),
+                                rival_build: Some(rival_comp.manifest.version.clone()),
+                            });
+                        }
+                    }
+                    for block in 0..req.blocks.max(1) {
+                        planned_blocks.push(PlannedBlockJoinKey {
+                            experiment: req.campaign.clone(),
+                            family: Some(scenario.clone()),
+                            host_hard_hash: host_identity.host_hard_hash.clone(),
+                            lifecycle: req.lifecycle,
+                            workload_digest: cell_digest.clone(),
+                            workload_size: Some(effective_pages),
+                            compile_axis: compile,
+                            guarantee_axis: guarantee,
+                            settings_profile: Some(guarantee.label().to_owned()),
+                            concurrency: effective_concurrency,
+                            block,
+                            task_id: "primary".to_owned(),
+                        });
+                    }
                 }
             }
 
             let cell_records_start = new_records.len();
             if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
                 for warmup_idx in 0..req.warmup_iterations {
-                    for (comp, arm_name, guard_mode) in &scheduled_rows {
+                    for (comp, arm_name, guard_mode, profile) in &scheduled_rows {
                         if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
                             continue;
                         }
-                        let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                            continue;
-                        };
                         if let Err(err) = pg.reset_observations() {
                             close_warm_sessions(warm_sessions);
                             return Err(err);
@@ -1133,11 +1298,20 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             *guard_mode,
                             scenario_uses_chrome(comp),
                         );
-                        let warmup_attempt_id = format!(
-                            "{arm_name}-{scenario}-{}-{}-warmup{warmup_idx}",
-                            compile.label(),
-                            guarantee.label()
-                        );
+                        let warmup_attempt_id = if comp.manifest.build_variants.len() > 1 {
+                            format!(
+                                "{arm_name}-{}-{scenario}-{}-{}-warmup{warmup_idx}",
+                                effective_profile.allocator,
+                                compile.label(),
+                                guarantee.label()
+                            )
+                        } else {
+                            format!(
+                                "{arm_name}-{scenario}-{}-{}-warmup{warmup_idx}",
+                                compile.label(),
+                                guarantee.label()
+                            )
+                        };
                         let _discarded = execute_trial_symmetric(
                             backend,
                             comp,
@@ -1197,10 +1371,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 shuffle_indices(&mut order, &mut rng);
                 let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
                 for (pos, idx) in order.iter().copied().enumerate() {
-                    let (comp, ref arm_name, guard_mode) = scheduled_rows[idx];
-                    let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                        continue;
-                    };
+                    let (comp, ref arm_name, guard_mode, ref profile) = scheduled_rows[idx];
                     if let Err(err) = pg.reset_observations() {
                         close_warm_sessions(warm_sessions);
                         return Err(err);
@@ -1218,11 +1389,20 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         guard_mode,
                         scenario_uses_chrome(comp),
                     );
-                    let attempt_id = format!(
-                        "{arm_name}-{scenario}-{}-{}-b{block}",
-                        compile.label(),
-                        guarantee.label()
-                    );
+                    let attempt_id = if comp.manifest.build_variants.len() > 1 {
+                        format!(
+                            "{arm_name}-{}-{scenario}-{}-{}-b{block}",
+                            effective_profile.allocator,
+                            compile.label(),
+                            guarantee.label()
+                        )
+                    } else {
+                        format!(
+                            "{arm_name}-{scenario}-{}-{}-b{block}",
+                            compile.label(),
+                            guarantee.label()
+                        )
+                    };
                     let exec = execute_trial_symmetric(
                         backend,
                         comp,
@@ -1235,7 +1415,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &spec,
                     );
                     let obs = pg.observations().ok();
-                    let record = build_trial_record(
+                    let record = build_trial_record_with_allocator(
                         req,
                         &commit_sha,
                         &host_identity,
@@ -1251,6 +1431,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         obs.as_ref(),
                         extraction_answers.as_ref(),
                         &block_invalidation,
+                        Some(&effective_profile.allocator),
                     );
                     new_records.push(record);
 
@@ -1258,14 +1439,17 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let is_mid_or_post =
                         mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
                     if is_mid_or_post {
-                        let probe =
-                            match probe_for_class(backend, execution_class, &req.quiet_cores) {
-                                Ok(probe) => probe,
-                                Err(err) => {
-                                    close_warm_sessions(warm_sessions);
-                                    return Err(MicroError::Host(err));
-                                }
-                            };
+                        let probe = match probe_mid_block_for_class(
+                            backend,
+                            execution_class,
+                            &req.quiet_cores,
+                        ) {
+                            Ok(probe) => probe,
+                            Err(err) => {
+                                close_warm_sessions(warm_sessions);
+                                return Err(MicroError::Host(err));
+                            }
+                        };
                         last_host_probe = Some(probe.clone());
                         if let Err(boxed) = evaluate_mid_block_breach(
                             &probe,
@@ -1288,6 +1472,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                                 rec.invalidation = rec.invalidation.combine(&breach);
                             }
                         }
+                    } else {
+                        backend.refresh_mid_block_baseline();
                     }
                 }
             }
@@ -1355,7 +1541,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
-    shipped_binaries.record_into_host(&mut host_identity)?;
     let defaults_settlement = Some(crate::witness::rendered::evaluate_defaults_settlement(
         execution_class,
         host_identity.is_publishable(),
@@ -1376,6 +1561,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         rate_card,
         views,
         standings,
+        claims_manifest: (!planned_claims.is_empty()).then_some(ClaimsManifest {
+            claims: planned_claims,
+            planned_blocks,
+        }),
         unsupported_rivals,
         defaults_settlement,
         marginal_callgrind: Vec::new(),
@@ -1540,6 +1729,18 @@ fn probe_for_class(
     }
 }
 
+fn probe_mid_block_for_class(
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Result<HostProbe, HostError> {
+    if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_mid_block(quiet_cores)
+    } else {
+        backend.probe_mid_block(&[])
+    }
+}
+
 fn sleep_seconds(secs: u64) {
     std::thread::sleep(Duration::from_secs(secs));
 }
@@ -1567,6 +1768,57 @@ fn filter_competitors(
             CampaignTier::Full => c.manifest.tier != CompetitorTier::Scaffold,
         })
         .collect()
+}
+
+/// Resolves all build/allocator profiles scheduled for `manifest` on
+/// `(compile, guarantee)` (`#4790`).
+///
+/// Competitors without explicit `[[build_variants]]` resolve their single
+/// 2-axis profile mapping. Competitors declaring `[[build_variants]]` (such as
+/// Spider's `{system (Base), jemalloc (Peak), mimalloc (Peak)}`) expand every
+/// variant for `compile` and, when `(CompileAxis::Base, guarantee)` is not in
+/// the active matrix (such as `Peak x Default` with `include_base_default == false`),
+/// include the `Base` allocator variants alongside `Peak` so the full
+/// `{system, jemalloc, mimalloc}` set is collected under identical guarantees.
+#[must_use]
+pub fn resolve_cell_profiles_for_competitor(
+    manifest: &crate::competitor::CompetitorManifest,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    has_base_axis_for_guarantee: bool,
+) -> Vec<crate::competitor::ProfileMapping> {
+    let Some(base_profile) = manifest.profiles.get(compile, guarantee) else {
+        return Vec::new();
+    };
+    if manifest.build_variants.is_empty() {
+        return vec![base_profile.clone()];
+    }
+    let mut resolved = Vec::new();
+    for variant in &manifest.build_variants {
+        let include = variant.compile_axis == compile
+            || (compile == CompileAxis::Peak
+                && !has_base_axis_for_guarantee
+                && variant.compile_axis == CompileAxis::Base);
+        if !include {
+            continue;
+        }
+        let mut prof = base_profile.clone();
+        prof.allocator.clone_from(&variant.allocator);
+        prof.row_class = variant.row_class;
+        prof.build_args.clone_from(&variant.build_args);
+        if let Some(notes) = &variant.notes {
+            prof.notes = Some(notes.clone());
+        }
+        resolved.push(prof);
+    }
+    if resolved.is_empty() {
+        resolved.push(base_profile.clone());
+    }
+    resolved
+}
+
+fn warm_session_key(comp_name: &str, allocator: &str) -> String {
+    format!("{comp_name}:{allocator}")
 }
 
 #[expect(
@@ -1604,13 +1856,14 @@ fn execute_trial_symmetric(
         )
         .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string())),
         LifecycleKind::Warm => {
-            if let Some(session) = warm_sessions.get_mut(&comp.manifest.name) {
+            let key = warm_session_key(&comp.manifest.name, &profile.allocator);
+            if let Some(session) = warm_sessions.get_mut(&key) {
                 session
-                    .run_trial(attempt_id, spec)
+                    .run_trial(backend, attempt_id, spec)
                     .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
             } else {
                 let err = warm_start_errors
-                    .get(&comp.manifest.name)
+                    .get(&key)
                     .cloned()
                     .unwrap_or_else(|| "warm session unavailable".to_owned());
                 failed_exec(lifecycle, err)
@@ -1951,6 +2204,7 @@ fn evaluate_scenario_witnesses(
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
@@ -1971,6 +2225,48 @@ pub(crate) fn build_trial_record(
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
     invalidation: &InvalidationState,
+) -> Layer3TrialRecord {
+    build_trial_record_with_allocator(
+        req,
+        commit,
+        host,
+        comp,
+        arm_name,
+        scenario,
+        compile,
+        guarantee,
+        block,
+        attempt_id,
+        spec,
+        exec,
+        observations,
+        extraction_answers,
+        invalidation,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trial record assembly captures the complete Layer 3 pairing key, allocator variant, and observation state"
+)]
+fn build_trial_record_with_allocator(
+    req: &CompareRequest,
+    commit: &str,
+    host: &HostIdentity,
+    comp: &LoadedCompetitor,
+    arm_name: &str,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    block: u32,
+    attempt_id: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    observations: Option<&serde_json::Value>,
+    extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    invalidation: &InvalidationState,
+    allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
     let w = evaluate_scenario_witnesses(
         arm_name,
@@ -1999,6 +2295,7 @@ pub(crate) fn build_trial_record(
         attempt_id,
         spec,
         exec.lifecycle,
+        allocator_override,
     );
 
     Layer3TrialRecord {
@@ -2017,6 +2314,8 @@ pub(crate) fn build_trial_record(
         timed_out: matches!(exec.termination, RunTermination::TimedOut),
         failed_reason: resolve_trial_failed_reason(exec, w.verification_err),
         usage: exec.usage.clone(),
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: exec.surviving_children,
         open_loop: None,
         latency_histogram: None,
@@ -2036,6 +2335,130 @@ pub(crate) fn build_trial_record(
             .as_ref()
             .and_then(|o| o.rendered_lifetime.clone()),
         action_witness: w.action_witness,
+        provenance: Some(build_trial_provenance(
+            req,
+            host,
+            comp,
+            arm_name,
+            scenario,
+            compile,
+            guarantee,
+            exec,
+            allocator_override,
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provenance assembly gathers verified shipped binary, cache, sandbox, and guarantee metadata for one trial"
+)]
+fn build_trial_provenance(
+    req: &CompareRequest,
+    host: &HostIdentity,
+    comp: &LoadedCompetitor,
+    arm_name: &str,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    exec: &AdapterTrialExecution,
+    allocator_override: Option<&str>,
+) -> crate::types::TrialProvenance {
+    let base_arm = arm_name.strip_suffix("@previous").unwrap_or(arm_name);
+    let first_party = crate::types::is_first_party_arm_name(base_arm);
+    let shipped = ShippedBinariesMetadata::from_host(host).unwrap_or_default();
+    let shipped_for_axis = if first_party {
+        shipped.for_axis(compile)
+    } else {
+        None
+    };
+
+    let (binary_target_triple, binary_path, binary_sha256, used_linked_fallback) =
+        if let Some(verified) = shipped_for_axis {
+            (
+                Some(verified.build_info.target_triple.clone()),
+                Some(verified.path.display().to_string()),
+                (!verified.sha256.is_empty()).then(|| verified.sha256.clone()),
+                false,
+            )
+        } else if first_party {
+            (None, None, None, true)
+        } else {
+            let variant_path = allocator_override
+                .filter(|_| comp.manifest.build_variants.len() > 1)
+                .map(|alloc| format!("{}-{}-{alloc}", comp.manifest.name, compile.label()));
+            (None, variant_path, None, false)
+        };
+
+    let rendered_lt = exec
+        .output
+        .as_ref()
+        .and_then(|o| o.rendered_lifetime.as_ref());
+    let requested_cache = rendered_lt.map_or(host.page_cache_mode, |lt| lt.requested_page_cache);
+    let executable_cache_evidence = if let Some(lt) = rendered_lt {
+        if lt.requested_page_cache == PageCacheMode::Unchanged {
+            crate::types::ExecutableCacheEvidence::NotRequired
+        } else if lt.applied_page_cache == lt.requested_page_cache {
+            crate::types::ExecutableCacheEvidence::Verified {
+                applied: lt.applied_page_cache,
+                method: "rendered_lifetime_probe".to_owned(),
+            }
+        } else {
+            crate::types::ExecutableCacheEvidence::Mismatched {
+                requested: lt.requested_page_cache,
+                applied: lt.applied_page_cache,
+            }
+        }
+    } else if requested_cache == PageCacheMode::Unchanged {
+        crate::types::ExecutableCacheEvidence::NotRequired
+    } else if host.capabilities.can_evict_executable_page_cache {
+        crate::types::ExecutableCacheEvidence::Verified {
+            applied: requested_cache,
+            method: "host_backend_prepare_page_cache".to_owned(),
+        }
+    } else {
+        crate::types::ExecutableCacheEvidence::Missing {
+            reason: "host backend lacks executable page-cache eviction capability".to_owned(),
+        }
+    };
+
+    let declared_guarantees = comp
+        .manifest
+        .scenarios
+        .get(scenario)
+        .map(|cap| {
+            cap.guarantees
+                .iter()
+                .map(|g| g.label().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_pacing_override = (base_arm == "foxhound" && guarantee == GuaranteeAxis::Default)
+        .then(|| crate::types::DefaultPacingOverride {
+            declared_delay_ms: Some(0),
+            declared_domain_concurrency: Some(req.concurrency.max(1)),
+            normal_work_preserved: true,
+            weakened_non_pacing_controls: Vec::new(),
+        });
+
+    crate::types::TrialProvenance {
+        binary_target_triple,
+        binary_path,
+        binary_sha256,
+        declared_shared_binary: first_party && shipped_for_axis.is_some(),
+        used_linked_fallback,
+        undeclared_binary_reuse: false,
+        requested_executable_cache: Some(requested_cache),
+        executable_cache_evidence,
+        document_cache_state: None,
+        expected_browser_sandbox: None,
+        observed_browser_sandbox: rendered_lt.map(|lt| lt.sandbox.clone()),
+        declared_guarantees,
+        required_guarantees: Vec::new(),
+        unavoidable_clean_stop_work: None,
+        recovery_capability: None,
+        version_track: Some(crate::types::ComparisonVersionTrack::Functional),
+        default_pacing_override,
     }
 }
 
@@ -2056,16 +2479,22 @@ fn build_trial_pairing_key(
     attempt_id: &str,
     spec: &AdapterTrialSpec,
     lifecycle: LifecycleKind,
+    allocator_override: Option<&str>,
 ) -> PairingKey {
     let workload_digest = compute_workload_digest(
         scenario,
-        req.pages,
+        req.pages.max(1),
         spec.concurrency,
         req.network_profile,
         lifecycle,
-        compile,
         guarantee,
     );
+    let allocator = allocator_override.map(str::to_owned).or_else(|| {
+        comp.manifest
+            .profiles
+            .get(compile, guarantee)
+            .map(|p| p.allocator.clone())
+    });
     PairingKey {
         campaign: req.campaign.clone(),
         product_version: comp.manifest.version.clone(),
@@ -2073,6 +2502,9 @@ fn build_trial_pairing_key(
         run_id: format!("run-{}", req.seed),
         host_id: host.host_hard_hash.clone(),
         workload_digest,
+        workload_size: Some(req.pages.max(1)),
+        allocator,
+        settings_profile: Some(guarantee.label().to_owned()),
         compile_axis: compile,
         guarantee_axis: guarantee,
         concurrency: spec.concurrency,
@@ -2133,7 +2565,6 @@ fn compute_workload_digest(
     concurrency: u32,
     network_profile: NetworkLatencyProfile,
     lifecycle: LifecycleKind,
-    compile: CompileAxis,
     guarantee: GuaranteeAxis,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -2146,8 +2577,6 @@ fn compute_workload_digest(
     hasher.update(network_profile.proving_ground_arg().as_bytes());
     hasher.update(b"|");
     hasher.update(lifecycle.label().as_bytes());
-    hasher.update(b"|");
-    hasher.update(compile.label().as_bytes());
     hasher.update(b"|");
     hasher.update(guarantee.label().as_bytes());
     let digest = hasher.finalize();
@@ -3914,14 +4343,20 @@ done\n",
             host_hard_hash: "sha256:test".to_owned(),
             family: cell.family.clone(),
             product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            workload_digest: format!("digest-{}", cell.family),
+            workload_size: Some(cell.site_pages),
             compile_axis: cell.compile_axis,
             guarantee_axis: cell.guarantee_axis,
+            settings_profile: Some(cell.guarantee_axis.label().to_owned()),
+            allocator: None,
             concurrency: cell.concurrency,
             network_profile: cell.network_profile,
             arm: arm.to_owned(),
             blocks_total: 1,
             blocks_completed: 1,
             completion_rate: 1.0,
+            feasibility: crate::views::FeasibilityStatus::MeetsFloor,
             invalidation,
             rate_card_version: "goodfetch-rate-card.v1".to_owned(),
             view1_raw: crate::views::RawView {
@@ -3936,7 +4371,11 @@ done\n",
                 wall_ms_per_verified: Some(100.0),
                 cpu_seconds_per_verified: Some(0.01),
                 ram_gb_seconds_per_verified: Some(0.001),
-                peak_memory_bytes: peak_memory,
+                peak_memory_bytes: peak_memory.clone(),
+                peak_sum_pss_bytes: peak_memory,
+                cgroup_peak_bytes: Metric::NotApplicable,
+                max_child_rss_bytes: Metric::NotApplicable,
+                idle_memory_bytes: Metric::NotApplicable,
             },
             view3_dedicated_host: crate::views::DedicatedHostView {
                 dedicated_host_seconds: 1.0,
@@ -3947,6 +4386,7 @@ done\n",
                 ram_gb_seconds_per_1k_verified: Some(1.0),
                 usd_per_1k_verified: crate::views::CostValue::unknown(),
             },
+            external_service_charges: crate::views::ExternalServiceChargesView::not_applicable(),
             mean_extraction_f1: None,
             mean_extraction_rouge_lsum: None,
         }
@@ -4089,6 +4529,7 @@ done\n",
             rate_card: ComputeRateCard::default_public(),
             views,
             standings: Vec::new(),
+            claims_manifest: None,
             unsupported_rivals: Vec::new(),
             defaults_settlement: None,
             marginal_callgrind: Vec::new(),
@@ -5387,5 +5828,357 @@ done\n",
                 .as_deref()
                 .is_some_and(|r| r.contains("rendered_lifetime"))
         );
+    }
+
+    fn test_host_with_shipped_binaries(base_sha: &str, peak_sha: &str) -> HostIdentity {
+        let make =
+            |axis: CompileAxis, path: &str, sha256: &str, allocator: &str| VerifiedShippedBinary {
+                axis,
+                path: PathBuf::from(path),
+                sha256: sha256.to_owned(),
+                build_info: ShippedBinaryBuildInfo {
+                    target_triple: crate::types::SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+                    profile: if axis == CompileAxis::Base {
+                        "release".to_owned()
+                    } else {
+                        "release-peak".to_owned()
+                    },
+                    allocator: allocator.to_owned(),
+                    pgo_corpus_sha256: (axis == CompileAxis::Peak)
+                        .then(|| "sha256:heldout-pgo".to_owned()),
+                    symbol_ordering: axis == CompileAxis::Peak,
+                    commit_sha: "707f6eabbf".to_owned(),
+                    tree_dirty: false,
+                },
+            };
+        let mut host = test_host_identity();
+        ShippedBinariesMetadata {
+            base: Some(make(
+                CompileAxis::Base,
+                "/opt/goodfetch/goodfetch-base",
+                base_sha,
+                "system",
+            )),
+            peak: Some(make(
+                CompileAxis::Peak,
+                "/opt/goodfetch/goodfetch-peak",
+                peak_sha,
+                "mimalloc",
+            )),
+        }
+        .record_into_host(&mut host)
+        .expect("record shipped binaries");
+        host
+    }
+
+    fn test_minimal_ok_spec_and_exec() -> (AdapterTrialSpec, AdapterTrialExecution) {
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://127.0.0.1:8080/page/0".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 1,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.1,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 1,
+                items: Vec::new(),
+                browser_launched: false,
+                elapsed_ms: 100.0,
+                collie_actions: None,
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
+            }),
+            diagnostic: None,
+        };
+        (spec, exec)
+    }
+
+    #[test]
+    fn r1_first_party_arms_sharing_shipped_axis_binary_pass_provenance_and_cross_axis_fails() {
+        let ws = default_workspace_root();
+        let reg = default_registry_dir(&ws);
+        let fox_comp = load_competitor_dir(&reg.join("foxhound"), &ws).expect("load foxhound");
+        let collie_comp = load_competitor_dir(&reg.join("collie"), &ws).expect("load collie");
+        let req = test_compare_request(ws, "raw", "foxhound", 1, 4749);
+        let host =
+            test_host_with_shipped_binaries("sha256:base-shipped-bin", "sha256:peak-shipped-bin");
+        let (spec, exec) = test_minimal_ok_spec_and_exec();
+
+        let mut records = Vec::new();
+        for axis in [CompileAxis::Base, CompileAxis::Peak] {
+            for (comp, arm, scenario) in [
+                (&fox_comp, "foxhound", "raw"),
+                (&collie_comp, "collie", "browser"),
+                (&collie_comp, "collie-guard-off", "collie"),
+            ] {
+                let mut rec = build_trial_record(
+                    &req,
+                    "707f6eabbf",
+                    &host,
+                    comp,
+                    arm,
+                    scenario,
+                    axis,
+                    GuaranteeAxis::Matched,
+                    0,
+                    &format!("{arm}-{}-b0", axis.label()),
+                    &spec,
+                    &exec,
+                    None,
+                    None,
+                    &InvalidationState::Valid,
+                );
+                assert!(
+                    rec.provenance
+                        .as_ref()
+                        .expect("prov")
+                        .declared_shared_binary,
+                    "first-party shipped binary on `{arm}:{}` must declare shared binary usage",
+                    axis.label()
+                );
+                rec.provenance
+                    .as_mut()
+                    .expect("prov")
+                    .declared_guarantees
+                    .clear();
+                records.push(rec);
+            }
+        }
+        let audit = crate::views::audit_trials_provenance(
+            &records,
+            crate::types::ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            audit.claim_eligible && audit.violations.is_empty(),
+            "first-party arms sharing the shipped binary on the same compile axis must pass provenance audit: {:?}",
+            audit.violations
+        );
+
+        // Reusing the SAME shipped binary digest across Base and Peak must still fail closed.
+        let bad_host = test_host_with_shipped_binaries(
+            "sha256:duplicate-across-axes",
+            "sha256:duplicate-across-axes",
+        );
+        let cross_records: Vec<_> = [CompileAxis::Base, CompileAxis::Peak]
+            .into_iter()
+            .map(|axis| {
+                build_trial_record(
+                    &req,
+                    "707f6eabbf",
+                    &bad_host,
+                    &fox_comp,
+                    "foxhound",
+                    "raw",
+                    axis,
+                    GuaranteeAxis::Matched,
+                    0,
+                    &format!("fox-{}-b0", axis.label()),
+                    &spec,
+                    &exec,
+                    None,
+                    None,
+                    &InvalidationState::Valid,
+                )
+            })
+            .collect();
+        let cross_axis_audit = crate::views::audit_trials_provenance(
+            &cross_records,
+            crate::types::ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            !cross_axis_audit.claim_eligible
+                && cross_axis_audit.violations.iter().any(|v| {
+                    v.kind == crate::types::ProvenanceViolationKind::UndeclaredBinaryReuse
+                }),
+            "reusing identical shipped binary across Base and Peak must fail closed even with declared_shared_binary: {:?}",
+            cross_axis_audit.violations
+        );
+    }
+
+    struct SplitProbeBackend {
+        inner: MockCompareBackend,
+        block_start_probe: crate::types::HostProbe,
+        mid_block_probe: crate::types::HostProbe,
+        host_wide_calls: std::sync::atomic::AtomicUsize,
+        reserved_calls: std::sync::atomic::AtomicUsize,
+        mid_block_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SplitProbeBackend {
+        fn new(
+            block_start_probe: crate::types::HostProbe,
+            mid_block_probe: crate::types::HostProbe,
+        ) -> Self {
+            Self {
+                inner: MockCompareBackend::new(Vec::new()),
+                block_start_probe,
+                mid_block_probe,
+                host_wide_calls: std::sync::atomic::AtomicUsize::new(0),
+                reserved_calls: std::sync::atomic::AtomicUsize::new(0),
+                mid_block_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostBackend for SplitProbeBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            self.inner.capabilities()
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.host_wide_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.block_start_probe.clone())
+        }
+
+        fn probe_reserved_cores(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.reserved_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.block_start_probe.clone())
+        }
+
+        fn probe_mid_block(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.mid_block_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.mid_block_probe.clone())
+        }
+
+        fn build_identity(
+            &self,
+            ctx: &IdentityContext,
+        ) -> Result<HostIdentity, crate::types::HostError> {
+            self.inner.build_identity(ctx)
+        }
+
+        fn prepare_page_cache(
+            &self,
+            executable: &Path,
+            mode: PageCacheMode,
+        ) -> Result<(), crate::types::HostError> {
+            self.inner.prepare_page_cache(executable, mode)
+        }
+
+        fn run_workload(
+            &self,
+            spec: &crate::types::CommandSpec,
+        ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+            self.inner.run_workload(spec)
+        }
+    }
+
+    #[test]
+    fn compare_uses_host_wide_probe_at_block_start_and_scoped_probe_mid_block() {
+        use crate::witness::rendered::DefaultsSettlementVerdict;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let make_req = |allow_invalidated: bool, lock_name: &str| {
+            let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4743);
+            req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+            req.allow_dev_slot = false;
+            req.allow_invalidated_artifact = allow_invalidated;
+            req.lifecycle = LifecycleKind::Cold;
+            req.registry_dir = Some(registry.clone());
+            req.lock_path = Some(dir.path().join(lock_name));
+            req
+        };
+
+        // 1. Quiet block-start (`probe`) + quiet scoped mid/post-block (`probe_mid_block`).
+        let quiet = MockCompareBackend::quiet_probe();
+        let mut scoped_quiet = quiet.clone();
+        scoped_quiet.cpu_psi_some_avg10 = Some(0.0);
+        scoped_quiet.io_psi_some_avg10 = Some(0.0);
+        let ok_backend = SplitProbeBackend::new(quiet.clone(), scoped_quiet.clone());
+        let ok_report =
+            run_competitive_campaign_with_backend(&make_req(false, "ok.lock"), &ok_backend)
+                .expect("campaign with quiet block-start and quiet scoped mid-block must succeed");
+        assert!(ok_backend.host_wide_calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(ok_backend.mid_block_calls.load(Ordering::SeqCst), 6);
+        assert!(ok_report.publishable);
+        assert_eq!(
+            ok_report.defaults_settlement,
+            Some(DefaultsSettlementVerdict::EligibleToSettle)
+        );
+
+        // 2. External CPU & I/O PSI breach returned by `probe_mid_block` fails closed
+        //    AND propagates into `evaluate_defaults_settlement` when allowed to emit.
+        let mut ext_breach = quiet.clone();
+        ext_breach.cpu_psi_some_avg10 = Some(3.5);
+        ext_breach.io_psi_some_avg10 = Some(3.2);
+        let fail_backend = SplitProbeBackend::new(quiet.clone(), ext_breach.clone());
+        let err =
+            run_competitive_campaign_with_backend(&make_req(false, "fail.lock"), &fail_backend)
+                .expect_err("mid-block external CPU/IO PSI breach must fail closed");
+        assert!(fail_backend.host_wide_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(fail_backend.mid_block_calls.load(Ordering::SeqCst), 1);
+        assert!(err.to_string().contains("CPU PSI some avg10"));
+        assert!(err.to_string().contains("disk I/O PSI some avg10"));
+
+        let inv_backend = SplitProbeBackend::new(quiet, ext_breach);
+        let inv_report =
+            run_competitive_campaign_with_backend(&make_req(true, "inv.lock"), &inv_backend)
+                .expect("allow_invalidated_artifact returns invalidated report");
+        assert!(!inv_report.publishable);
+        match inv_report.defaults_settlement {
+            Some(DefaultsSettlementVerdict::CannotSettle { reasons }) => {
+                let joined = reasons.join("; ");
+                assert!(joined.contains("cpu_psi_some_avg10"), "got: {joined}");
+                assert!(joined.contains("io_psi_some_avg10"), "got: {joined}");
+            }
+            other => panic!("expected CannotSettle from mid-block external PSI, got {other:?}"),
+        }
+
+        // 3. Block-start stays strictly non-scoped (`probe_for_class`), never `probe_mid_block`.
+        let mut noisy_start = MockCompareBackend::quiet_probe();
+        noisy_start.reserved_cores_idle_percent = Some(40.0);
+        let noisy_start_backend = SplitProbeBackend::new(noisy_start, scoped_quiet);
+        let mut dev_req = make_req(false, "start.lock");
+        dev_req.allow_dev_slot = true;
+        dev_req.quiet_cores = vec![0, 1];
+        let start_err = run_competitive_campaign_with_backend(&dev_req, &noisy_start_backend)
+            .expect_err("noisy host at block-start must refuse via probe_for_class");
+        assert!(noisy_start_backend.reserved_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            noisy_start_backend.mid_block_calls.load(Ordering::SeqCst),
+            0
+        );
+        assert!(matches!(
+            start_err,
+            MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
+        ));
     }
 }

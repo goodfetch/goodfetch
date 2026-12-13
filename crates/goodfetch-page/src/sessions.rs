@@ -140,7 +140,7 @@ use crate::cdp::driver::{
     AttachedTarget, OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility,
     counted_as_opening,
 };
-use crate::cdp::launch::{Launcher, Window};
+use crate::cdp::launch::{LaunchMode, Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
 use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
@@ -1621,13 +1621,13 @@ impl Sessions {
                 None => None,
             };
             let runs = reached(&mut state, &run.identity)?;
-            let (browser_placement, window) =
+            let (browser_placement, window, mode) =
                 placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
             let seat = open_seat(
                 &runs.pool,
                 borrowed,
                 carried,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -2020,7 +2020,7 @@ impl Sessions {
         } else {
             None
         };
-        let (browser_placement, window) =
+        let (browser_placement, window, mode) =
             placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let seat = match (borrowed, local_cdp) {
             (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
@@ -2028,7 +2028,7 @@ impl Sessions {
                 &pool,
                 borrowed,
                 carried,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -3248,8 +3248,13 @@ impl Sessions {
             self.index.ended(session, open);
         }
         // Its pages go once the index no longer names it: a page kept
-        // meanwhile is among them.
-        self.page_owners.close(&open.pages.end());
+        // meanwhile is among them. Close owners first to fence `consent::listen`,
+        // then flush any pending provenance and prune/tombstone each page.
+        let ended_pages = open.pages.end();
+        self.page_owners.close(&ended_pages);
+        for page_id in &ended_pages {
+            crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
+        }
         open.interception.close();
         open.seat.release_provider_permit().await;
         if open.life.pooled() {
@@ -3479,9 +3484,13 @@ impl Sessions {
         }
         // Remove the released Page ID from the open-page tables synchronously
         // so any subsequent call on the old Page ID immediately raises `closed`.
+        // Fence `consent::listen` via `new_document()` BEFORE draining/pruning
+        // so an idle `SparePageMode::Live` document cannot race a late outcome.
         let _ = self.index.remove_page(page_id);
         let _ = self.page_owners.take(page_id);
-        spare::park_spare_page(&open, &page, page_id, options);
+        page.owner.consent_walls().new_document();
+        let pruned = open.run.navigation_provenance.drain_and_prune_page(page_id);
+        spare::park_spare_page(&open, &page, page_id, options, pruned);
     }
 
     /// Tries to take the newest healthy Spare page from `open` (`session`) for
@@ -3507,6 +3516,7 @@ impl Sessions {
             .page
             .for_next_request(owner.clone(), Arc::clone(&page_check));
         owner.request_part().replace_request(next.clone());
+        owner.consent_walls().resume_from_spare();
         owner.events().replace_observer(observer);
         spare
             .page
@@ -3927,9 +3937,15 @@ impl Sessions {
                 }
             }
             // Their pages go once the index no longer names them: a page
-            // kept meanwhile is among them.
+            // kept meanwhile is among them. Close owners first to fence
+            // `consent::listen`, then flush any pending provenance and
+            // prune/tombstone each page.
             for (_, open) in &ended {
-                sessions.page_owners.close(&open.pages.end());
+                let ended_pages = open.pages.end();
+                sessions.page_owners.close(&ended_pages);
+                for page_id in &ended_pages {
+                    crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
+                }
                 for spare in open.spares.end() {
                     spare_store::close_spare_parts(&spare);
                     drop(spare);
@@ -4783,7 +4799,8 @@ async fn reopened_session(
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     ));
-    let (browser_placement, window) = placement(run, &settings, fingerprint.as_ref(), gpc, None);
+    let (browser_placement, window, mode) =
+        placement(run, &settings, fingerprint.as_ref(), gpc, None);
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -4806,7 +4823,7 @@ async fn reopened_session(
         None => (
             Seat::with_carried(
                 pool,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
                 carried,
@@ -5895,7 +5912,7 @@ fn open_seat(
     pool: &Pool,
     borrowed: Option<&BorrowedTarget>,
     carried: Option<&Carried>,
-    placement: (BrowserPlacement, Window),
+    placement: (BrowserPlacement, Window, LaunchMode),
     egress: SessionEgress,
     emulation: SessionEmulation,
     tasks: TaskStarter,
@@ -5933,7 +5950,12 @@ fn placement(
     fingerprint: Option<&FingerprintPlan>,
     gpc: GpcPlan,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
-) -> (BrowserPlacement, Window) {
+) -> (BrowserPlacement, Window, LaunchMode) {
+    let mode = if fingerprint.is_some() {
+        LaunchMode::Stealth
+    } else {
+        LaunchMode::Standard
+    };
     let window = if let Some(fingerprint) = fingerprint {
         fingerprint.window()
     } else {
@@ -5966,7 +5988,7 @@ fn placement(
     } else {
         BrowserPlacement::Shared
     };
-    (browser_placement, window)
+    (browser_placement, window, mode)
 }
 
 /// Resolves `named` into a Borrowed browser URL (if any) and the Session's

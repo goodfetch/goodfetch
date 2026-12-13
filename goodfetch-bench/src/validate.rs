@@ -498,7 +498,7 @@ fn run_warm_validation(
                     inject_expected_chrome_version_spec(&mut spec.extra, chrome);
                 }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
-                match session.run_trial(&attempt_id, &spec) {
+                match session.run_trial(backend, &attempt_id, &spec) {
                     Ok(exec) => {
                         let obs = pg.observations()?;
                         scenario_reports.push(evaluate_smoke_trial(

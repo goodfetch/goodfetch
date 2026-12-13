@@ -41,19 +41,22 @@ pub use shift_function::{
 };
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::calibration::{LiteralMarginBounds, MarginConvention, RopeMarginClass};
 use crate::calibration::{
     confirmatory_block_floor as calibration_confirmatory_block_floor, load_builtin_calibration,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
 use crate::types::ExecutionClass;
-use crate::views::{ComputeRateCard, geometric_mean};
+pub use crate::views::{COMPLETION_FEASIBILITY_FLOOR, FeasibilityStatus};
+use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
 pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
@@ -137,6 +140,9 @@ pub fn wilson_ci95(successes: usize, total: usize) -> Option<WilsonInterval> {
 /// One pre-registered comparative claim in a campaign's single Holm-Bonferroni family.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PreRegisteredClaim {
+    /// Optional explicit stable claim identifier; derived canonically when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Candidate arm identifier (`foxhound`, `collie`, etc.).
     pub candidate_arm: String,
     /// Rival arm identifier (`spider`, `crawlee-js`, `foxhound@previous`, etc.).
@@ -151,10 +157,144 @@ pub struct PreRegisteredClaim {
     pub concurrency: u32,
     /// Single declared primary metric for this claim.
     pub primary_metric: PrimaryMetric,
+    /// Optional declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Optional declared workload digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_digest: Option<String>,
+    /// Optional declared symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleKind>,
+    /// Optional declared `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_hard_hash: Option<String>,
+    /// Optional declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Optional declared candidate allocation strategy (`mimalloc`, `system`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Optional declared rival allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Optional declared candidate build identifier (commit SHA or release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Optional declared rival build identifier (commit SHA or pinned release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
+}
+
+impl PreRegisteredClaim {
+    /// Returns the explicit `id` if non-empty, or derives a deterministic
+    /// canonical claim identifier spanning all full key dimensions.
+    #[must_use]
+    pub fn resolved_id(&self) -> String {
+        if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_owned();
+        }
+        let mut out = format!(
+            "{}-vs-{}-{}-{}-{}",
+            self.candidate_arm,
+            self.rival_arm,
+            self.family,
+            self.compile_axis.label(),
+            self.guarantee_axis.label(),
+        );
+        if let Some(size) = self.workload_size {
+            let _ = write!(out, "-sz{size}");
+        }
+        if let Some(wd) = self
+            .workload_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, "-wd-{wd}");
+        }
+        if let Some(lc) = self.lifecycle {
+            let _ = write!(out, "-{}", lc.label());
+        }
+        if let Some(host) = self
+            .host_hard_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, "-host-{host}");
+        }
+        if let Some(sp) = &self.settings_profile {
+            let _ = write!(out, "-{sp}");
+        }
+        if let Some(calloc) = &self.candidate_allocator {
+            let _ = write!(out, "-calloc-{calloc}");
+        }
+        if let Some(alloc) = &self.rival_allocator {
+            let _ = write!(out, "-alloc-{alloc}");
+        }
+        if let Some(cbuild) = &self.candidate_build {
+            let _ = write!(out, "-cbuild-{cbuild}");
+        }
+        if let Some(rbuild) = &self.rival_build {
+            let _ = write!(out, "-rbuild-{rbuild}");
+        }
+        let _ = write!(
+            out,
+            "-c{}-{}",
+            self.concurrency,
+            self.primary_metric.label()
+        );
+        out
+    }
+
+    /// Returns `true` when `standing` matches every identity attribute of this claim.
+    #[must_use]
+    pub fn matches_standing(&self, standing: &StandingComparison) -> bool {
+        standing.candidate_arm == self.candidate_arm
+            && standing.rival_arm == self.rival_arm
+            && standing.family == self.family
+            && standing.compile_axis == self.compile_axis
+            && standing.guarantee_axis == self.guarantee_axis
+            && standing.concurrency == self.concurrency
+            && standing.primary_metric == self.primary_metric
+            && self
+                .workload_size
+                .is_none_or(|sz| standing.workload_size == Some(sz))
+            && self
+                .workload_digest
+                .as_deref()
+                .is_none_or(|d| standing.workload_digest == d)
+            && self.lifecycle.is_none_or(|lc| standing.lifecycle == lc)
+            && self
+                .host_hard_hash
+                .as_deref()
+                .is_none_or(|h| standing.host_hard_hash == h)
+            && self
+                .settings_profile
+                .as_deref()
+                .is_none_or(|sp| standing.settings_profile.as_deref() == Some(sp))
+            && self
+                .candidate_allocator
+                .as_deref()
+                .is_none_or(|a| standing.candidate_allocator.as_deref() == Some(a))
+            && self
+                .rival_allocator
+                .as_deref()
+                .is_none_or(|a| standing.rival_allocator.as_deref() == Some(a))
+            && self
+                .candidate_build
+                .as_deref()
+                .is_none_or(|b| standing.candidate_build.as_deref() == Some(b))
+            && self
+                .rival_build
+                .as_deref()
+                .is_none_or(|b| standing.rival_build.as_deref() == Some(b))
+    }
 }
 
 /// Pre-registered claims manifest defining one unified Holm-Bonferroni family
-/// per published campaign (`#4444`).
+/// per published campaign (`#4444`, `#4787`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimsManifest {
     /// Pre-registered comparative claims evaluated in a single FWER pass.
@@ -164,7 +304,130 @@ pub struct ClaimsManifest {
     pub planned_blocks: Vec<PlannedBlockJoinKey>,
 }
 
-/// Fail-closed pairing and manifest validation errors (`#4444`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SpiderClaimScope<'a> {
+    candidate_arm: &'a str,
+    family: &'a str,
+    guarantee_axis: GuaranteeAxis,
+    workload_size: Option<u64>,
+    workload_digest: Option<&'a str>,
+    lifecycle: Option<LifecycleKind>,
+    host_hard_hash: Option<&'a str>,
+    settings_profile: Option<&'a str>,
+    concurrency: u32,
+    primary_metric: PrimaryMetric,
+}
+
+impl<'a> SpiderClaimScope<'a> {
+    fn from_claim(claim: &'a PreRegisteredClaim) -> Self {
+        Self {
+            candidate_arm: claim.candidate_arm.as_str(),
+            family: claim.family.as_str(),
+            guarantee_axis: claim.guarantee_axis,
+            workload_size: claim.workload_size,
+            workload_digest: claim.workload_digest.as_deref(),
+            lifecycle: claim.lifecycle,
+            host_hard_hash: claim.host_hard_hash.as_deref(),
+            settings_profile: claim.settings_profile.as_deref(),
+            concurrency: claim.concurrency,
+            primary_metric: claim.primary_metric,
+        }
+    }
+}
+
+/// Validates that every pre-registered `Peak` Spider HTTP claim specifies
+/// Spider's workload-preselected documented primary allocator (`jemalloc` for
+/// pure crawls; `mimalloc` for parsing/extraction crawls; `#4790`).
+///
+/// When a manifest explicitly declares all three sibling allocators (`system`,
+/// `jemalloc`, `mimalloc`) within the exact same scope (same candidate arm,
+/// family, guarantee axis, workload size/digest, lifecycle, host, settings
+/// profile, concurrency, and primary metric) AND includes the workload's
+/// preselected primary allocator under `CompileAxis::Peak`, sibling disclosure
+/// rows are allowed alongside the preselected primary.
+#[must_use]
+pub fn audit_spider_http_claims_primary(
+    manifest: &ClaimsManifest,
+) -> Vec<crate::types::ProvenanceViolation> {
+    let mut violations = Vec::new();
+    let mut allocs_by_scope: BTreeMap<SpiderClaimScope<'_>, BTreeSet<String>> = BTreeMap::new();
+    let mut peak_allocs_by_scope: BTreeMap<SpiderClaimScope<'_>, BTreeSet<String>> =
+        BTreeMap::new();
+    for claim in &manifest.claims {
+        if claim.rival_arm.eq_ignore_ascii_case("spider")
+            && crate::views::is_spider_http_workload(&claim.family)
+            && let Some(alloc) = claim
+                .rival_allocator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let scope = SpiderClaimScope::from_claim(claim);
+            let norm = alloc.to_ascii_lowercase();
+            allocs_by_scope
+                .entry(scope)
+                .or_default()
+                .insert(norm.clone());
+            if claim.compile_axis == CompileAxis::Peak {
+                peak_allocs_by_scope.entry(scope).or_default().insert(norm);
+            }
+        }
+    }
+
+    for claim in &manifest.claims {
+        if !claim.rival_arm.eq_ignore_ascii_case("spider")
+            || claim.compile_axis != CompileAxis::Peak
+            || !crate::views::is_spider_http_workload(&claim.family)
+        {
+            continue;
+        }
+        let expected_primary = crate::views::spider_documented_primary_allocator(&claim.family);
+        let Some(alloc) = claim
+            .rival_allocator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            violations.push(crate::types::ProvenanceViolation {
+                kind: crate::types::ProvenanceViolationKind::WrongSpiderPrimaryAllocator,
+                arm: claim.rival_arm.clone(),
+                family: claim.family.clone(),
+                message: format!(
+                    "Spider HTTP Peak claim `{}` on `{}` omitted `rival_allocator` instead of selecting workload-preselected documented primary `{expected_primary}`",
+                    claim.resolved_id(),
+                    claim.family
+                ),
+            });
+            continue;
+        };
+        let scope = SpiderClaimScope::from_claim(claim);
+        let all_three_disclosed = allocs_by_scope.get(&scope).is_some_and(|set| {
+            crate::views::SPIDER_REQUIRED_HTTP_ALLOCATORS
+                .iter()
+                .all(|req| set.contains(*req))
+        });
+        let peak_has_primary = peak_allocs_by_scope
+            .get(&scope)
+            .is_some_and(|set| set.contains(expected_primary));
+        let primary_ok = alloc.eq_ignore_ascii_case(expected_primary)
+            || (all_three_disclosed && peak_has_primary);
+        if !primary_ok {
+            violations.push(crate::types::ProvenanceViolation {
+                kind: crate::types::ProvenanceViolationKind::WrongSpiderPrimaryAllocator,
+                arm: claim.rival_arm.clone(),
+                family: claim.family.clone(),
+                message: format!(
+                    "Spider HTTP claim `{}` on `{}` selected `rival_allocator = {alloc}` instead of workload-preselected documented primary `{expected_primary}`",
+                    claim.resolved_id(),
+                    claim.family
+                ),
+            });
+        }
+    }
+    violations
+}
+
+/// Fail-closed pairing and manifest validation errors (`#4444`, `#4787`).
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PairingError {
@@ -172,6 +435,18 @@ pub enum PairingError {
     #[error("mismatched planned-block join key: {detail}")]
     MismatchedJoinKey {
         /// Specific key mismatch diagnostic.
+        detail: String,
+    },
+    /// One or more planned paired blocks declared in the manifest are missing from raw trials.
+    #[error("missing planned paired block(s): {detail}")]
+    MissingPlannedPair {
+        /// Specific missing planned-pair diagnostic.
+        detail: String,
+    },
+    /// Raw trials contain active evidence not declared in the pre-registered claims manifest.
+    #[error("undeclared trial evidence outside claims manifest: {detail}")]
+    UndeclaredEvidence {
+        /// Specific undeclared-evidence diagnostic.
         detail: String,
     },
     /// Pre-registered claims manifest was empty or invalid.
@@ -309,10 +584,17 @@ impl PairedStatsConfig {
         self
     }
 
-    /// Overrides the Region of Practical Equivalence half-width `Δ` on the log-ratio scale.
+    /// Overrides the relative practical equivalence margin `m` (e.g. `0.05`, `0.02`, `0.01`).
     #[must_use]
     pub const fn with_rope_delta(mut self, rope_delta: f64) -> Self {
         self.rope_delta = rope_delta;
+        self
+    }
+
+    /// Sets the relative practical equivalence margin from a fixed ADR 0025 [`RopeMarginClass`].
+    #[must_use]
+    pub const fn with_margin_class(mut self, margin_class: RopeMarginClass) -> Self {
+        self.rope_delta = margin_class.rope_delta();
         self
     }
 
@@ -353,8 +635,10 @@ impl PairedStatsConfig {
     ) -> StandingComparison {
         let paired_block_ids: Vec<u32> = cand_blocks
             .keys()
-            .filter(|b| rival_blocks.contains_key(*b))
+            .chain(rival_blocks.keys())
             .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let blocks_total = paired_block_ids.len();
         let floor = confirmatory_block_floor(family_hypotheses, self.alpha);
@@ -369,18 +653,46 @@ impl PairedStatsConfig {
         let mut block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> =
             Vec::with_capacity(blocks_total);
 
+        let mut any_metric_unavailable = false;
         for block_id in &paired_block_ids {
-            let c_recs = &cand_blocks[block_id];
-            let r_recs = &rival_blocks[block_id];
-            if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
-                invalidation =
-                    invalidation.combine(&InvalidationState::InvalidatedOracle { reason: detail });
-            }
-            let c_metric = summarize_block_arm(c_recs, metric, &self.rate_card);
-            let r_metric = summarize_block_arm(r_recs, metric, &self.rate_card);
+            let (c_metric, r_metric) = match (cand_blocks.get(block_id), rival_blocks.get(block_id))
+            {
+                (Some(c_recs), Some(r_recs)) => {
+                    if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
+                        invalidation = invalidation
+                            .combine(&InvalidationState::InvalidatedOracle { reason: detail });
+                    }
+                    (
+                        summarize_block_arm(c_recs, metric, &self.rate_card),
+                        summarize_block_arm(r_recs, metric, &self.rate_card),
+                    )
+                }
+                (Some(c_recs), None) => (
+                    summarize_block_arm(c_recs, metric, &self.rate_card),
+                    BlockArmMetric {
+                        block_value: None,
+                        failed: true,
+                        metric_unavailable: false,
+                        invalidation: InvalidationState::Valid,
+                    },
+                ),
+                (None, Some(r_recs)) => (
+                    BlockArmMetric {
+                        block_value: None,
+                        failed: true,
+                        metric_unavailable: false,
+                        invalidation: InvalidationState::Valid,
+                    },
+                    summarize_block_arm(r_recs, metric, &self.rate_card),
+                ),
+                (None, None) => continue,
+            };
             invalidation = invalidation
                 .combine(&c_metric.invalidation)
                 .combine(&r_metric.invalidation);
+            if c_metric.metric_unavailable || r_metric.metric_unavailable {
+                any_metric_unavailable = true;
+            }
             if !c_metric.failed {
                 cand_ok += 1;
                 if let Some(v) = c_metric.block_value {
@@ -409,17 +721,36 @@ impl PairedStatsConfig {
         let candidate_absolute = mean_opt(&cand_abs_vals);
         let rival_absolute = mean_opt(&rival_abs_vals);
 
+        let first_cand = paired_block_ids
+            .first()
+            .and_then(|b| cand_blocks.get(b))
+            .and_then(|v| v.first().copied());
+        let first_rival = paired_block_ids
+            .first()
+            .and_then(|b| rival_blocks.get(b))
+            .and_then(|v| v.first().copied());
+
+        let bounds =
+            LiteralMarginBounds::from_relative_margin(self.rope_delta, metric.higher_is_better());
+
         let mut base = StandingComparison {
+            claim_id: None,
             campaign: scope.experiment.clone(),
             family: scope.family.clone(),
             host_hard_hash: scope.host_hard_hash.clone(),
             lifecycle: scope.lifecycle,
             workload_digest: scope.workload_digest.clone(),
+            workload_size: scope.workload_size,
             compile_axis: scope.compile_axis,
             guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile.clone(),
             concurrency: scope.concurrency,
             candidate_arm: candidate_arm.to_owned(),
             rival_arm: rival_arm.to_owned(),
+            candidate_allocator: first_cand.and_then(|r| r.key.allocator.clone()),
+            rival_allocator: first_rival.and_then(|r| r.key.allocator.clone()),
+            candidate_build: first_cand.map(record_build_label),
+            rival_build: first_rival.map(record_build_label),
             primary_metric: metric,
             blocks_total,
             confirmatory_block_floor: floor,
@@ -434,6 +765,8 @@ impl PairedStatsConfig {
             rival_completion_rate: rival_rate,
             candidate_completion_ci95: wilson_ci95(cand_ok, blocks_total),
             rival_completion_ci95: wilson_ci95(rival_ok, blocks_total),
+            candidate_feasibility: FeasibilityStatus::from_counts(cand_ok, blocks_total),
+            rival_feasibility: FeasibilityStatus::from_counts(rival_ok, blocks_total),
             effect_ratio_geomean: None,
             effect_ratio_hodges_lehmann: None,
             candidate_absolute,
@@ -447,6 +780,9 @@ impl PairedStatsConfig {
             raw_p_value: None,
             adjusted_p_value: None,
             rope_delta: self.rope_delta,
+            margin_convention: MarginConvention::current(),
+            rope_log_low: Some(bounds.favorable_log_low),
+            rope_log_high: Some(bounds.favorable_log_high),
             verdict: StandingVerdict::Inconclusive,
             reason: String::new(),
             invalidation: invalidation.clone(),
@@ -479,6 +815,18 @@ impl PairedStatsConfig {
                 "candidate failure rate {:.1}% exceeds {:.0}% reliability threshold ({cand_ok}/{blocks_total} blocks ok)",
                 failure_rate * 100.0,
                 MAX_FAILURE_RATE_RELIABLE * 100.0
+            );
+            return base;
+        }
+
+        if any_metric_unavailable {
+            base.verdict = StandingVerdict::Inconclusive;
+            base.publishable = false;
+            base.candidate_absolute = None;
+            base.rival_absolute = None;
+            base.reason = format!(
+                "unavailable_rank: required input, sample, or rate-card price missing for `{}`",
+                metric.label()
             );
             return base;
         }
@@ -531,6 +879,9 @@ impl PairedStatsConfig {
 /// Paired-block Standing comparison between `candidate_arm` and `rival_arm`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandingComparison {
+    /// Optional pre-registered claim identifier (`#4787`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<String>,
     /// Campaign / experiment identifier.
     pub campaign: String,
     /// ADR 0025 family / scenario name.
@@ -541,16 +892,34 @@ pub struct StandingComparison {
     pub lifecycle: LifecycleKind,
     /// Deterministic workload digest for this paired cell.
     pub workload_digest: String,
+    /// Declared workload size (for example page count) for this paired cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Settings/controls profile for this paired cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
     /// Active concurrency (never paired across different concurrencies).
     pub concurrency: u32,
     /// Candidate arm name.
     pub candidate_arm: String,
     /// Rival arm name.
     pub rival_arm: String,
+    /// Candidate allocation strategy (`mimalloc`, `system`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Rival allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Candidate build identifier (commit SHA or release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Rival build identifier (commit SHA or pinned release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
     /// Single declared primary metric for this family.
     pub primary_metric: PrimaryMetric,
     /// Effective paired block count `B` (multi-task blocks count as 1 block each).
@@ -576,6 +945,12 @@ pub struct StandingComparison {
     /// Wilson 95% score confidence interval for rival unconditional completion rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_completion_ci95: Option<WilsonInterval>,
+    /// Candidate 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
+    #[serde(default = "FeasibilityStatus::unavailable")]
+    pub candidate_feasibility: FeasibilityStatus,
+    /// Rival 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
+    #[serde(default = "FeasibilityStatus::unavailable")]
+    pub rival_feasibility: FeasibilityStatus,
     /// Geometric mean of completed-pair favorable ratios (`> 1.0` favors candidate;
     /// never distorted by synthetic worst-rank failure penalties).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -613,8 +988,20 @@ pub struct StandingComparison {
     /// FWER (single-family Holm-Bonferroni) or exploratory FDR (BH) adjusted p-value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusted_p_value: Option<f64>,
-    /// Configured ROPE half-width `Δ` on the log-ratio scale.
+    /// Configured relative practical equivalence margin `m` (`0.05` / `0.02` / `0.01`).
     pub rope_delta: f64,
+    /// Margin convention applied (`literal_reference_relative` for current runs;
+    /// defaults to `legacy_symmetric_log_delta` when reading historical artifacts).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
+    /// Adverse (lower) literal ROPE bound on favorable log-ratio scale
+    /// (`ln(1 - m)` for higher-is-better, `-ln(1 + m)` for lower-is-better).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_log_low: Option<f64>,
+    /// Favorable (upper) literal ROPE bound on favorable log-ratio scale
+    /// (`ln(1 + m)` for higher-is-better, `-ln(1 - m)` for lower-is-better).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_log_high: Option<f64>,
     /// Final Standing verdict.
     pub verdict: StandingVerdict,
     /// Machine- and human-readable explanation of the verdict.
@@ -630,14 +1017,32 @@ struct CellScopeKey {
     host_hard_hash: String,
     lifecycle: LifecycleKind,
     workload_digest: String,
+    workload_size: Option<u64>,
     compile_axis: CompileAxis,
     guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<String>,
     concurrency: u32,
+}
+
+fn record_build_label(rec: &Layer3TrialRecord) -> String {
+    if crate::types::is_first_party_arm_name(&rec.key.arm) {
+        let commit = rec.key.commit.trim();
+        if !commit.is_empty() {
+            return commit.to_owned();
+        }
+    }
+    let ver = rec.key.product_version.trim();
+    if ver.is_empty() {
+        rec.key.commit.clone()
+    } else {
+        ver.to_owned()
+    }
 }
 
 #[derive(Clone, Debug)]
 struct BlockArmMetric {
     failed: bool,
+    metric_unavailable: bool,
     invalidation: InvalidationState,
     block_value: Option<f64>,
 }
@@ -682,8 +1087,10 @@ pub fn compare_campaign_arms(
             host_hard_hash: rec.key.host_id.clone(),
             lifecycle: rec.lifecycle,
             workload_digest: rec.key.workload_digest.clone(),
+            workload_size: rec.key.workload_size,
             compile_axis: rec.key.compile_axis,
             guarantee_axis: rec.key.guarantee_axis,
+            settings_profile: rec.key.settings_profile.clone(),
             concurrency: rec.key.concurrency,
         };
         cells.entry(scope).or_default().push(rec);
@@ -740,7 +1147,7 @@ pub fn compare_campaign_arms(
         let metric = config.primary_metric_for(&scope.family);
         let cand_blocks = &arms[cand_arm.as_str()];
         let rival_blocks = &arms[rival_arm.as_str()];
-        let comp = config.evaluate_pair(
+        let mut comp = config.evaluate_pair(
             scope,
             &cand_arm,
             &rival_arm,
@@ -749,6 +1156,7 @@ pub fn compare_campaign_arms(
             rival_blocks,
             family_hypotheses,
         );
+        comp.claim_id = Some(derived_claim_id_for_standing(scope, &comp));
         results.push(comp);
     }
 
@@ -756,38 +1164,163 @@ pub fn compare_campaign_arms(
     results
 }
 
+fn derived_claim_id_for_standing(scope: &CellScopeKey, comp: &StandingComparison) -> String {
+    PreRegisteredClaim {
+        id: None,
+        candidate_arm: comp.candidate_arm.clone(),
+        rival_arm: comp.rival_arm.clone(),
+        family: scope.family.clone(),
+        compile_axis: scope.compile_axis,
+        guarantee_axis: scope.guarantee_axis,
+        concurrency: scope.concurrency,
+        primary_metric: comp.primary_metric,
+        workload_size: scope.workload_size,
+        workload_digest: Some(scope.workload_digest.clone()),
+        lifecycle: Some(scope.lifecycle),
+        host_hard_hash: Some(scope.host_hard_hash.clone()),
+        settings_profile: scope.settings_profile.clone(),
+        candidate_allocator: comp.candidate_allocator.clone(),
+        rival_allocator: comp.rival_allocator.clone(),
+        candidate_build: comp.candidate_build.clone(),
+        rival_build: comp.rival_build.clone(),
+    }
+    .resolved_id()
+}
+
 /// Evaluates a campaign's full pre-registered [`ClaimsManifest`] in ONE unified
-/// Holm-Bonferroni pass and fails closed on any mismatched join key across
-/// `(experiment, host_hard_hash, lifecycle, workload_digest, compile_axis,
-/// guarantee_axis, concurrency, block, task_id)`.
+/// Holm-Bonferroni pass and fails closed on any mismatched join key, missing
+/// planned pair, duplicate task, host mismatch, undeclared trial evidence, or
+/// multiple primary metrics within one family (`#4444`, `#4787`).
 ///
 /// # Errors
 ///
-/// Returns [`PairingError::InvalidManifest`] if the manifest contains no claims,
-/// or [`PairingError::MismatchedJoinKey`] if records for a pre-registered claim
-/// fail to join cleanly on the full planned-block join key.
-pub fn compare_campaign_claims(
-    records: &[Layer3TrialRecord],
-    manifest: &ClaimsManifest,
-    config: &PairedStatsConfig,
-) -> Result<Vec<StandingComparison>, PairingError> {
+/// Returns [`PairingError::InvalidManifest`] if the manifest is empty, declares
+/// duplicate claims or planned blocks, names a descriptive site-ledger family,
+/// or assigns more than one primary metric to the same family;
+/// [`PairingError::MissingPlannedPair`] if a planned paired block is absent;
+/// [`PairingError::UndeclaredEvidence`] if active trials exist outside the
+/// manifest; or [`PairingError::MismatchedJoinKey`] on host/lifecycle/workload/
+/// size/settings/build/allocator/task mismatch or duplicate task.
+fn validate_claims_manifest<'m>(
+    manifest: &'m ClaimsManifest,
+) -> Result<BTreeSet<&'m PlannedBlockJoinKey>, PairingError> {
     if manifest.claims.is_empty() {
         return Err(PairingError::InvalidManifest {
             detail: "pre-registered claims manifest must contain at least one claim".to_owned(),
         });
     }
-    if let Some(claim) = manifest
-        .claims
-        .iter()
-        .find(|c| crate::types::is_descriptive_site_ledger_family(&c.family))
-    {
-        return Err(PairingError::InvalidManifest {
+
+    let mut family_metrics: BTreeMap<&str, PrimaryMetric> = BTreeMap::new();
+    let mut seen_claims: BTreeSet<&PreRegisteredClaim> = BTreeSet::new();
+    for claim in &manifest.claims {
+        if crate::types::is_descriptive_site_ledger_family(&claim.family) {
+            return Err(PairingError::InvalidManifest {
+                detail: format!(
+                    "descriptive site-ledger family `{}` confers no comparative Standing (#4883)",
+                    claim.family
+                ),
+            });
+        }
+        if claim.candidate_arm.trim().is_empty() || claim.rival_arm.trim().is_empty() {
+            return Err(PairingError::InvalidManifest {
+                detail: "pre-registered claim candidate_arm and rival_arm must not be empty"
+                    .to_owned(),
+            });
+        }
+        if let Some(&prev_metric) = family_metrics.get(claim.family.as_str()) {
+            if prev_metric != claim.primary_metric {
+                return Err(PairingError::InvalidManifest {
+                    detail: format!(
+                        "family `{}` declares multiple primary metrics (`{}` vs `{}`); ADR 0025 allows one primary metric per family",
+                        claim.family,
+                        prev_metric.label(),
+                        claim.primary_metric.label()
+                    ),
+                });
+            }
+        } else {
+            family_metrics.insert(claim.family.as_str(), claim.primary_metric);
+        }
+        if !seen_claims.insert(claim) {
+            return Err(PairingError::InvalidManifest {
+                detail: format!(
+                    "duplicate pre-registered claim `{}` in manifest",
+                    claim.resolved_id()
+                ),
+            });
+        }
+    }
+
+    let mut allowed_planned_set: BTreeSet<&'m PlannedBlockJoinKey> = BTreeSet::new();
+    for key in &manifest.planned_blocks {
+        if !allowed_planned_set.insert(key) {
+            return Err(PairingError::InvalidManifest {
+                detail: format!("duplicate planned_blocks entry {key:?} in manifest"),
+            });
+        }
+    }
+    Ok(allowed_planned_set)
+}
+
+fn verify_claims_coverage(
+    active: &[&Layer3TrialRecord],
+    matched_record_indices: &BTreeSet<usize>,
+    allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
+    covered_planned_blocks: &BTreeSet<&PlannedBlockJoinKey>,
+) -> Result<(), PairingError> {
+    if matched_record_indices.len() != active.len() {
+        let undeclared: Vec<String> = active
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !matched_record_indices.contains(idx))
+            .take(5)
+            .map(|(_, r)| {
+                format!(
+                    "{}:{}:size={:?}:c{}:block={}:attempt={}",
+                    r.family,
+                    r.key.arm,
+                    r.key.workload_size,
+                    r.key.concurrency,
+                    r.key.block,
+                    r.key.attempt_id
+                )
+            })
+            .collect();
+        return Err(PairingError::UndeclaredEvidence {
             detail: format!(
-                "descriptive site-ledger family `{}` confers no comparative Standing (#4883)",
-                claim.family
+                "{} active trial record(s) do not belong to any pre-registered claim in manifest (examples: {})",
+                active.len() - matched_record_indices.len(),
+                undeclared.join(", ")
             ),
         });
     }
+
+    if let Some(planned) = allowed_planned
+        && covered_planned_blocks.len() != planned.len()
+    {
+        let missing: Vec<&PlannedBlockJoinKey> = planned
+            .difference(covered_planned_blocks)
+            .copied()
+            .take(5)
+            .collect();
+        return Err(PairingError::MissingPlannedPair {
+            detail: format!(
+                "{} planned_blocks entry/entries were not covered by any claim (examples: {missing:?})",
+                planned.len() - covered_planned_blocks.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn compare_campaign_claims(
+    records: &[Layer3TrialRecord],
+    manifest: &ClaimsManifest,
+    config: &PairedStatsConfig,
+) -> Result<Vec<StandingComparison>, PairingError> {
+    let allowed_planned_set = validate_claims_manifest(manifest)?;
+    let allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>> =
+        (!allowed_planned_set.is_empty()).then_some(&allowed_planned_set);
 
     let mut active: Vec<&Layer3TrialRecord> = records
         .iter()
@@ -795,19 +1328,30 @@ pub fn compare_campaign_claims(
         .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
-    let allowed_planned: Option<BTreeSet<&PlannedBlockJoinKey>> =
-        (!manifest.planned_blocks.is_empty()).then(|| manifest.planned_blocks.iter().collect());
+    // Sort claims canonically so output order and Holm-Bonferroni tie-breaking
+    // are strictly invariant to manifest and trial input ordering (#4787).
+    let mut ordered_claims: Vec<&PreRegisteredClaim> = manifest.claims.iter().collect();
+    ordered_claims.sort();
 
     let family_hypotheses = config
         .expected_hypotheses
         .unwrap_or(0)
-        .max(manifest.claims.len());
+        .max(ordered_claims.len());
 
-    let mut results = Vec::with_capacity(manifest.claims.len());
-    for claim in &manifest.claims {
-        let (scope, cand_blocks, rival_blocks) =
-            collect_claim_paired_blocks(&active, claim, allowed_planned.as_ref())?;
-        let comp = config.evaluate_pair(
+    let mut matched_record_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut covered_planned_blocks: BTreeSet<&PlannedBlockJoinKey> = BTreeSet::new();
+    let mut results = Vec::with_capacity(ordered_claims.len());
+
+    for claim in &ordered_claims {
+        let (scope, cand_blocks, rival_blocks) = collect_claim_paired_blocks(
+            &active,
+            claim,
+            &manifest.claims,
+            allowed_planned,
+            &mut matched_record_indices,
+            &mut covered_planned_blocks,
+        )?;
+        let mut comp = config.evaluate_pair(
             &scope,
             &claim.candidate_arm,
             &claim.rival_arm,
@@ -816,8 +1360,28 @@ pub fn compare_campaign_claims(
             &rival_blocks,
             family_hypotheses,
         );
+        comp.claim_id = Some(claim.resolved_id());
+        if let Some(alloc) = &claim.candidate_allocator {
+            comp.candidate_allocator = Some(alloc.clone());
+        }
+        if let Some(alloc) = &claim.rival_allocator {
+            comp.rival_allocator = Some(alloc.clone());
+        }
+        if let Some(build) = &claim.candidate_build {
+            comp.candidate_build = Some(build.clone());
+        }
+        if let Some(build) = &claim.rival_build {
+            comp.rival_build = Some(build.clone());
+        }
         results.push(comp);
     }
+
+    verify_claims_coverage(
+        &active,
+        &matched_record_indices,
+        allowed_planned,
+        &covered_planned_blocks,
+    )?;
 
     apply_multiple_testing_correction(&mut results, config, family_hypotheses);
     Ok(results)
@@ -829,14 +1393,95 @@ type ClaimBlockPair<'a> = (
     BTreeMap<u32, Vec<&'a Layer3TrialRecord>>,
 );
 
+fn planned_block_matches_claim(key: &PlannedBlockJoinKey, claim: &PreRegisteredClaim) -> bool {
+    key.family
+        .as_deref()
+        .is_none_or(|f| f == claim.family.as_str())
+        && key.compile_axis == claim.compile_axis
+        && key.guarantee_axis == claim.guarantee_axis
+        && key.concurrency == claim.concurrency
+        && claim
+            .workload_size
+            .is_none_or(|sz| key.workload_size == Some(sz))
+        && claim
+            .workload_digest
+            .as_deref()
+            .is_none_or(|d| key.workload_digest == d)
+        && claim.lifecycle.is_none_or(|lc| key.lifecycle == lc)
+        && claim
+            .host_hard_hash
+            .as_deref()
+            .is_none_or(|h| key.host_hard_hash == h)
+        && claim
+            .settings_profile
+            .as_deref()
+            .is_none_or(|sp| key.settings_profile.as_deref() == Some(sp))
+}
+
+fn record_matches_claim_arm(
+    rec: &Layer3TrialRecord,
+    claim: &PreRegisteredClaim,
+    all_claims: &[PreRegisteredClaim],
+    expected_arm: &str,
+    expected_allocator: Option<&str>,
+    expected_build: Option<&str>,
+) -> bool {
+    let host_matches = match claim.host_hard_hash.as_deref() {
+        Some(expected_host) if rec.key.host_id != expected_host => {
+            // In multi-host manifests, skip records belonging to another claim's
+            // declared host; keep undeclared rogue hosts so `index_arm_records_by_join_key`
+            // still reports `PairingError::MismatchedJoinKey`.
+            !all_claims.iter().any(|other| {
+                other.host_hard_hash.as_deref() == Some(rec.key.host_id.as_str())
+                    && other.family == rec.family
+                    && other.compile_axis == rec.key.compile_axis
+                    && other.guarantee_axis == rec.key.guarantee_axis
+                    && other.concurrency == rec.key.concurrency
+            })
+        }
+        _ => true,
+    };
+    host_matches
+        && rec.key.arm == expected_arm
+        && rec.family == claim.family
+        && rec.key.compile_axis == claim.compile_axis
+        && rec.key.guarantee_axis == claim.guarantee_axis
+        && rec.key.concurrency == claim.concurrency
+        && claim
+            .workload_size
+            .is_none_or(|sz| rec.key.workload_size == Some(sz))
+        && claim
+            .workload_digest
+            .as_deref()
+            .is_none_or(|d| rec.key.workload_digest == d)
+        && claim.lifecycle.is_none_or(|lc| rec.lifecycle == lc)
+        && claim
+            .settings_profile
+            .as_deref()
+            .is_none_or(|sp| rec.key.settings_profile.as_deref() == Some(sp))
+        && expected_allocator.is_none_or(|a| rec.key.allocator.as_deref() == Some(a))
+        && expected_build.is_none_or(|b| rec.key.commit == b || rec.key.product_version == b)
+}
+
 fn index_arm_records_by_join_key<'a>(
     records: &[&'a Layer3TrialRecord],
     role: &str,
     arm: &str,
+    expected_host: Option<&str>,
     allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
 ) -> Result<BTreeMap<PlannedBlockJoinKey, &'a Layer3TrialRecord>, PairingError> {
     let mut by_key: BTreeMap<PlannedBlockJoinKey, &'a Layer3TrialRecord> = BTreeMap::new();
     for &rec in records {
+        if let Some(host) = expected_host
+            && rec.key.host_id != host
+        {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!(
+                    "{role} `{arm}` record `{}` ran on host `{}`, expected manifest host `{host}`",
+                    rec.key.attempt_id, rec.key.host_id
+                ),
+            });
+        }
         let key = rec.planned_block_join_key();
         if let Some(allowed) = allowed_planned
             && !allowed.contains(&key)
@@ -856,58 +1501,10 @@ fn index_arm_records_by_join_key<'a>(
     Ok(by_key)
 }
 
-fn collect_claim_paired_blocks<'a>(
-    active: &[&'a Layer3TrialRecord],
+fn resolve_uniform_claim_scope(
     claim: &PreRegisteredClaim,
-    allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
-) -> Result<ClaimBlockPair<'a>, PairingError> {
-    let mut cand_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
-    let mut rival_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
-    for &rec in active {
-        if rec.family == claim.family
-            && rec.key.compile_axis == claim.compile_axis
-            && rec.key.guarantee_axis == claim.guarantee_axis
-            && rec.key.concurrency == claim.concurrency
-        {
-            if rec.key.arm == claim.candidate_arm {
-                cand_recs.push(rec);
-            } else if rec.key.arm == claim.rival_arm {
-                rival_recs.push(rec);
-            }
-        }
-    }
-
-    if cand_recs.is_empty() || rival_recs.is_empty() {
-        return Err(PairingError::MismatchedJoinKey {
-            detail: format!(
-                "claim `{}` vs `{}` in family `{}` missing records (candidate={}, rival={})",
-                claim.candidate_arm,
-                claim.rival_arm,
-                claim.family,
-                cand_recs.len(),
-                rival_recs.len()
-            ),
-        });
-    }
-
-    let cand_by_key = index_arm_records_by_join_key(
-        &cand_recs,
-        "candidate",
-        &claim.candidate_arm,
-        allowed_planned,
-    )?;
-    let rival_by_key =
-        index_arm_records_by_join_key(&rival_recs, "rival", &claim.rival_arm, allowed_planned)?;
-
-    if cand_by_key.len() != rival_by_key.len() || !cand_by_key.keys().eq(rival_by_key.keys()) {
-        return Err(PairingError::MismatchedJoinKey {
-            detail: format!(
-                "candidate `{}` and rival `{}` in family `{}` have mismatched planned-block join keys (host/lifecycle/workload_digest/block/task_id must match identically)",
-                claim.candidate_arm, claim.rival_arm, claim.family
-            ),
-        });
-    }
-
+    cand_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+) -> Result<CellScopeKey, PairingError> {
     let first_key = cand_by_key
         .keys()
         .next()
@@ -918,8 +1515,10 @@ fn collect_claim_paired_blocks<'a>(
         host_hard_hash: first_key.host_hard_hash.clone(),
         lifecycle: first_key.lifecycle,
         workload_digest: first_key.workload_digest.clone(),
+        workload_size: first_key.workload_size,
         compile_axis: first_key.compile_axis,
         guarantee_axis: first_key.guarantee_axis,
+        settings_profile: first_key.settings_profile.clone(),
         concurrency: first_key.concurrency,
     };
     for key in cand_by_key.keys() {
@@ -927,6 +1526,8 @@ fn collect_claim_paired_blocks<'a>(
             || key.host_hard_hash != scope.host_hard_hash
             || key.lifecycle != scope.lifecycle
             || key.workload_digest != scope.workload_digest
+            || key.workload_size != scope.workload_size
+            || key.settings_profile != scope.settings_profile
         {
             return Err(PairingError::MismatchedJoinKey {
                 detail: format!(
@@ -936,6 +1537,133 @@ fn collect_claim_paired_blocks<'a>(
             });
         }
     }
+    Ok(scope)
+}
+
+fn verify_planned_block_coverage<'m>(
+    claim: &PreRegisteredClaim,
+    planned: &BTreeSet<&'m PlannedBlockJoinKey>,
+    cand_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+    rival_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+    covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
+) -> Result<(), PairingError> {
+    let expected_for_claim: BTreeSet<&'m PlannedBlockJoinKey> = planned
+        .iter()
+        .copied()
+        .filter(|k| planned_block_matches_claim(k, claim))
+        .collect();
+    if expected_for_claim.is_empty() {
+        return Err(PairingError::MissingPlannedPair {
+            detail: format!(
+                "claim `{}` matched zero planned_blocks entries in manifest",
+                claim.resolved_id()
+            ),
+        });
+    }
+    for &expected_key in &expected_for_claim {
+        if !cand_by_key.contains_key(expected_key) || !rival_by_key.contains_key(expected_key) {
+            return Err(PairingError::MissingPlannedPair {
+                detail: format!(
+                    "claim `{}` is missing planned paired block {expected_key:?}",
+                    claim.resolved_id()
+                ),
+            });
+        }
+        covered_planned_blocks.insert(expected_key);
+    }
+    Ok(())
+}
+
+fn collect_claim_paired_blocks<'a, 'm>(
+    active: &[&'a Layer3TrialRecord],
+    claim: &PreRegisteredClaim,
+    all_claims: &[PreRegisteredClaim],
+    allowed_planned: Option<&BTreeSet<&'m PlannedBlockJoinKey>>,
+    matched_record_indices: &mut BTreeSet<usize>,
+    covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
+) -> Result<ClaimBlockPair<'a>, PairingError> {
+    let mut cand_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    let mut rival_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    for (idx, &rec) in active.iter().enumerate() {
+        if record_matches_claim_arm(
+            rec,
+            claim,
+            all_claims,
+            &claim.candidate_arm,
+            claim.candidate_allocator.as_deref(),
+            claim.candidate_build.as_deref(),
+        ) {
+            cand_recs.push(rec);
+            matched_record_indices.insert(idx);
+        } else if record_matches_claim_arm(
+            rec,
+            claim,
+            all_claims,
+            &claim.rival_arm,
+            claim.rival_allocator.as_deref(),
+            claim.rival_build.as_deref(),
+        ) {
+            rival_recs.push(rec);
+            matched_record_indices.insert(idx);
+        }
+    }
+
+    if cand_recs.is_empty() || rival_recs.is_empty() {
+        let detail = format!(
+            "claim `{}` (`{}` vs `{}` in `{}`) missing records (candidate={}, rival={})",
+            claim.resolved_id(),
+            claim.candidate_arm,
+            claim.rival_arm,
+            claim.family,
+            cand_recs.len(),
+            rival_recs.len()
+        );
+        return Err(if allowed_planned.is_some() {
+            PairingError::MissingPlannedPair { detail }
+        } else {
+            PairingError::MismatchedJoinKey { detail }
+        });
+    }
+
+    let cand_by_key = index_arm_records_by_join_key(
+        &cand_recs,
+        "candidate",
+        &claim.candidate_arm,
+        claim.host_hard_hash.as_deref(),
+        allowed_planned,
+    )?;
+    let rival_by_key = index_arm_records_by_join_key(
+        &rival_recs,
+        "rival",
+        &claim.rival_arm,
+        claim.host_hard_hash.as_deref(),
+        allowed_planned,
+    )?;
+
+    if cand_by_key.len() != rival_by_key.len() || !cand_by_key.keys().eq(rival_by_key.keys()) {
+        return Err(PairingError::MismatchedJoinKey {
+            detail: format!(
+                "candidate `{}` and rival `{}` in family `{}` have mismatched planned-block join keys (host/lifecycle/workload_digest/size/settings/block/task_id must match identically)",
+                claim.candidate_arm, claim.rival_arm, claim.family
+            ),
+        });
+    }
+
+    if let Some(planned) = allowed_planned {
+        verify_planned_block_coverage(
+            claim,
+            planned,
+            &cand_by_key,
+            &rival_by_key,
+            covered_planned_blocks,
+        )?;
+    }
+
+    let scope = resolve_uniform_claim_scope(claim, &cand_by_key)?;
+
+    // Verify uniform allocator and build within each arm of the claim.
+    verify_uniform_arm_identity(&cand_recs, "candidate", &claim.candidate_arm)?;
+    verify_uniform_arm_identity(&rival_recs, "rival", &claim.rival_arm)?;
 
     let mut cand_blocks: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
     let mut rival_blocks: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
@@ -946,6 +1674,37 @@ fn collect_claim_paired_blocks<'a>(
     }
 
     Ok((scope, cand_blocks, rival_blocks))
+}
+
+fn verify_uniform_arm_identity(
+    recs: &[&Layer3TrialRecord],
+    role: &str,
+    arm: &str,
+) -> Result<(), PairingError> {
+    let Some(first) = recs.first() else {
+        return Ok(());
+    };
+    let expected_alloc = first.key.allocator.as_deref();
+    let expected_build = record_build_label(first);
+    for &rec in recs.iter().skip(1) {
+        if rec.key.allocator.as_deref() != expected_alloc {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!(
+                    "{role} `{arm}` spans mixed allocators ({expected_alloc:?} vs {:?})",
+                    rec.key.allocator
+                ),
+            });
+        }
+        let build = record_build_label(rec);
+        if build != expected_build {
+            return Err(PairingError::MismatchedJoinKey {
+                detail: format!(
+                    "{role} `{arm}` spans mixed builds (`{expected_build}` vs `{build}`)"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn verify_block_task_pairing(
@@ -995,53 +1754,77 @@ fn summarize_block_arm(
     rate_card: &ComputeRateCard,
 ) -> BlockArmMetric {
     let mut invalidation = InvalidationState::Valid;
-    let mut failed = false;
+    let mut correctness_failed = false;
+    let mut any_trial_failed = false;
     let mut block_window_ms = 0.0_f64;
     let mut total_verified = 0_u64;
-    let mut total_cpu = 0.0_f64;
-    let mut saw_cpu = false;
-    let mut total_ram = 0.0_f64;
-    let mut saw_ram = false;
-    let mut peak_mem: Option<u64> = None;
+    let mut resources = TrialResourceAccumulator::default();
+    let mut peak_sum_pss: Option<u64> = None;
+    let mut missing_sum_pss = false;
 
     for &rec in records {
         invalidation = invalidation.combine(&rec.invalidation);
+        if !rec.same_work_ok
+            || !rec.oracle_ok
+            || !rec.witness_eligibility.is_eligible()
+            || rec.surviving_children > 0
+        {
+            correctness_failed = true;
+        }
         if rec.is_failed_or_disqualified() {
-            failed = true;
+            any_trial_failed = true;
         }
         if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
             block_window_ms = rec.window_ms;
         }
-        total_verified = total_verified.saturating_add(rec.verified_results);
-        if let Some(cpu) = rec.usage.cpu.copied_value() {
-            total_cpu += cpu.total_seconds().max(0.0);
-            saw_cpu = true;
+        if rec.is_verified_delivery() {
+            total_verified = total_verified.saturating_add(rec.verified_results);
         }
-        if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
-            total_ram += ram.max(0.0);
-            saw_ram = true;
-        }
-        if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
-            peak_mem = Some(peak_mem.map_or(peak, |p| p.max(peak)));
+        resources.record_trial(rec);
+        // Only simultaneous tree + client `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
+        // never fall back to `cgroup_peak_bytes`, `max_rss_bytes`, `idle_memory_bytes`,
+        // generic `peak_memory_bytes`, or zero (including when `client_usage` lacks `sum_pss_bytes`).
+        if let Some(combined) = crate::views::combined_trial_sum_pss_bytes(rec).copied_value() {
+            peak_sum_pss = Some(peak_sum_pss.map_or(combined, |p| p.max(combined)));
+        } else {
+            missing_sum_pss = true;
         }
     }
 
-    let block_value = if failed {
+    let is_cost_metric = matches!(
+        metric,
+        PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
+    );
+    // For cost metrics, a block that produced verified deliveries alongside failed/timed-out
+    // attempts (with zero correctness violation) charges ALL attempts in the numerator and
+    // divides strictly by verified deliveries (#4789).
+    let arm_failed = if is_cost_metric {
+        correctness_failed || total_verified == 0
+    } else {
+        any_trial_failed || total_verified == 0
+    };
+
+    let pss_arg = (!missing_sum_pss).then_some(peak_sum_pss).flatten();
+
+    let block_value = if arm_failed {
         None
     } else {
         aggregate_block_metric(
             metric,
             block_window_ms,
             total_verified,
-            saw_cpu.then_some(total_cpu),
-            saw_ram.then_some(total_ram),
-            peak_mem,
+            resources.total_cpu_seconds(),
+            resources.total_ram_gb_seconds(),
+            pss_arg,
             rate_card,
         )
     };
 
+    let metric_unavailable = !arm_failed && block_value.is_none();
+
     BlockArmMetric {
-        failed: failed || block_value.is_none(),
+        failed: arm_failed,
+        metric_unavailable,
         invalidation,
         block_value,
     }
@@ -1640,7 +2423,14 @@ fn assign_final_verdict(
         return;
     }
 
-    let delta = comp.rope_delta.abs();
+    let bounds = LiteralMarginBounds::from_relative_margin(
+        comp.rope_delta,
+        comp.primary_metric.higher_is_better(),
+    );
+    comp.margin_convention = MarginConvention::current();
+    comp.rope_log_low = Some(bounds.favorable_log_low);
+    comp.rope_log_high = Some(bounds.favorable_log_high);
+
     let (Some(ci_lo), Some(ci_hi), Some(tost_lo), Some(tost_hi)) = (
         comp.ci95_log_low,
         comp.ci95_log_high,
@@ -1653,46 +2443,75 @@ fn assign_final_verdict(
     };
     let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
 
-    // TOST equivalence: 90% CI lies completely inside [-delta, +delta] without
-    // unilateral candidate failure deficit.
-    if tost_lo >= -delta
-        && tost_hi <= delta
-        && comp.candidate_completion_rate + 1e-12 >= comp.rival_completion_rate
-    {
+    // TOST equivalence: 90% CI lies completely inside literal reference-relative ROPE
+    // `[favorable_log_low, favorable_log_high]` AND both arms have matching completion counts.
+    if bounds.is_within_rope(tost_lo, tost_hi) && comp.candidate_blocks_ok == comp.rival_blocks_ok {
         comp.verdict = StandingVerdict::Equivalent;
-        comp.reason =
-            format!("90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within ROPE ±{delta:.4}");
+        comp.reason = format!(
+            "90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within literal {:.1}% ROPE [{:.4}, {:.4}]",
+            bounds.margin * 100.0,
+            bounds.favorable_log_low,
+            bounds.favorable_log_high,
+        );
         return;
     }
 
-    // Ahead: 95% CI entirely > +delta AND significant after FWER AND completion-rate rule.
-    if ci_lo > delta && adj_p < alpha {
-        if comp.candidate_completion_rate < 1.0 && (comp.rival_completion_rate - 1.0).abs() < 1e-12
-        {
+    // Ahead: 95% CI strictly > literal favorable boundary AND significant after FWER
+    // AND candidate completion rate is not strictly below rival completion rate (#4788).
+    if bounds.exceeds_ahead_margin(ci_lo) && adj_p < alpha {
+        if comp.candidate_blocks_ok < comp.rival_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked ahead verdict: candidate completion {:.1}% < 100% against 100% rival",
-                comp.candidate_completion_rate * 100.0
+                "blocked ahead verdict: candidate completion {}/{} ({:.1}%) < rival completion {}/{} ({:.1}%)",
+                comp.candidate_blocks_ok,
+                comp.blocks_total,
+                comp.candidate_completion_rate * 100.0,
+                comp.rival_blocks_ok,
+                comp.blocks_total,
+                comp.rival_completion_rate * 100.0,
             );
             return;
         }
         comp.verdict = StandingVerdict::Ahead;
-        comp.reason =
-            format!("95% CI [{ci_lo:.4}, {ci_hi:.4}] > +ROPE ({delta:.4}), p_adj={adj_p:.4}");
+        comp.reason = format!(
+            "95% CI [{ci_lo:.4}, {ci_hi:.4}] > literal +{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            bounds.margin * 100.0,
+            bounds.favorable_log_high,
+        );
         return;
     }
 
-    // Behind: 95% CI entirely < -delta AND significant after FWER.
-    if ci_hi < -delta && adj_p < alpha {
+    // Behind: 95% CI strictly < literal adverse boundary AND significant after FWER
+    // AND rival completion rate is not strictly below candidate completion rate (#4788).
+    if bounds.exceeds_behind_margin(ci_hi) && adj_p < alpha {
+        if comp.rival_blocks_ok < comp.candidate_blocks_ok {
+            comp.verdict = StandingVerdict::Inconclusive;
+            comp.reason = format!(
+                "blocked behind verdict: rival completion {}/{} ({:.1}%) < candidate completion {}/{} ({:.1}%)",
+                comp.rival_blocks_ok,
+                comp.blocks_total,
+                comp.rival_completion_rate * 100.0,
+                comp.candidate_blocks_ok,
+                comp.blocks_total,
+                comp.candidate_completion_rate * 100.0,
+            );
+            return;
+        }
         comp.verdict = StandingVerdict::Behind;
-        comp.reason =
-            format!("95% CI [{ci_lo:.4}, {ci_hi:.4}] < -ROPE (-{delta:.4}), p_adj={adj_p:.4}");
+        comp.reason = format!(
+            "95% CI [{ci_lo:.4}, {ci_hi:.4}] < literal -{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            bounds.margin * 100.0,
+            bounds.favorable_log_low,
+        );
         return;
     }
 
     comp.verdict = StandingVerdict::Inconclusive;
     comp.reason = format!(
-        "95% CI [{ci_lo:.4}, {ci_hi:.4}] overlaps ROPE ±{delta:.4} or p_adj={adj_p:.4} >= {alpha}"
+        "95% CI [{ci_lo:.4}, {ci_hi:.4}] overlaps literal {:.1}% ROPE [{:.4}, {:.4}] or p_adj={adj_p:.4} >= {alpha}",
+        bounds.margin * 100.0,
+        bounds.favorable_log_low,
+        bounds.favorable_log_high,
     );
 }
 
@@ -1718,6 +2537,12 @@ fn derive_cell_seed(scope: &CellScopeKey, candidate: &str, rival: &str) -> u64 {
     feed(&mut hash, scope.host_hard_hash.as_bytes());
     feed(&mut hash, scope.lifecycle.label().as_bytes());
     feed(&mut hash, scope.workload_digest.as_bytes());
+    if let Some(size) = scope.workload_size {
+        feed(&mut hash, &size.to_le_bytes());
+    }
+    if let Some(sp) = &scope.settings_profile {
+        feed(&mut hash, sp.as_bytes());
+    }
     feed(&mut hash, scope.compile_axis.label().as_bytes());
     feed(&mut hash, scope.guarantee_axis.label().as_bytes());
     feed(&mut hash, &scope.concurrency.to_le_bytes());
@@ -1766,6 +2591,9 @@ mod tests {
                 run_id: "run-0".to_owned(),
                 host_id: "host-0".to_owned(),
                 workload_digest: format!("workload-{family}"),
+                workload_size: None,
+                allocator: None,
+                settings_profile: None,
                 compile_axis: CompileAxis::Peak,
                 guarantee_axis: GuaranteeAxis::Matched,
                 concurrency: 4,
@@ -1798,6 +2626,8 @@ mod tests {
                 processes_observed: 1,
                 wall_seconds: window_ms / 1_000.0,
             },
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,
@@ -1814,6 +2644,7 @@ mod tests {
             witness_eligibility: crate::types::WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: None,
+            provenance: None,
         }
     }
 
@@ -2401,6 +3232,7 @@ mod tests {
     #[test]
     fn manifest_pairing_fails_closed_on_mismatched_host_lifecycle_workload_or_task_id() {
         let base_claim = PreRegisteredClaim {
+            id: None,
             candidate_arm: "foxhound".to_owned(),
             rival_arm: "spider".to_owned(),
             family: "raw".to_owned(),
@@ -2408,6 +3240,15 @@ mod tests {
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency: 4,
             primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: None,
+            workload_digest: None,
+            lifecycle: None,
+            host_hard_hash: None,
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
         };
         let manifest = ClaimsManifest {
             claims: vec![base_claim],
@@ -2557,6 +3398,7 @@ mod tests {
         let manifest = ClaimsManifest {
             claims: vec![
                 PreRegisteredClaim {
+                    id: None,
                     candidate_arm: "foxhound".to_owned(),
                     rival_arm: "spider".to_owned(),
                     family: "raw".to_owned(),
@@ -2564,8 +3406,18 @@ mod tests {
                     guarantee_axis: GuaranteeAxis::Matched,
                     concurrency: 4,
                     primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: None,
+                    lifecycle: None,
+                    host_hard_hash: None,
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
                 },
                 PreRegisteredClaim {
+                    id: None,
                     candidate_arm: "collie".to_owned(),
                     rival_arm: "playwright".to_owned(),
                     family: "browser".to_owned(),
@@ -2573,6 +3425,15 @@ mod tests {
                     guarantee_axis: GuaranteeAxis::Matched,
                     concurrency: 4,
                     primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: None,
+                    lifecycle: None,
+                    host_hard_hash: None,
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
                 },
             ],
             planned_blocks: Vec::new(),

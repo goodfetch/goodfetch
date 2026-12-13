@@ -156,6 +156,11 @@ pub(crate) enum Answer {
     /// client reading the whole body waits on it for good. Only HTTP/1.1
     /// sends it; over HTTP/2 the stream is reset.
     Stalled { page: Page, sent: usize },
+    /// Sends an incomplete HTTP/1.1 response head and trickles one header line
+    /// every `interval` without ever terminating the head, until the client
+    /// disconnects (Slowloris tarpit). Only HTTP/1.1 sends it; over HTTP/2 the
+    /// stream is reset.
+    Slowloris { interval: Duration },
     /// Waits, then answers.
     Later(Duration, Box<Self>),
 }

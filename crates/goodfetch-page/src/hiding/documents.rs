@@ -47,11 +47,10 @@ struct Document {
 }
 
 impl Document {
-    /// The sheet's whole text: each part that holds a rule, live hiding's
-    /// first once it no longer waits.
-    fn text(&self) -> String {
-        let hiding = if self.held { "" } else { self.hiding.as_str() };
-        let consent = if self.consent_lifted.is_empty() {
+    /// The Consent prompt runner's effective sheet text after excluding any
+    /// selectors the guard lifted for this document.
+    fn consent_text(&self) -> String {
+        if self.consent_lifted.is_empty() {
             self.consent.clone()
         } else {
             let kept: String = self
@@ -60,7 +59,14 @@ impl Document {
                 .filter(|rule| !self.consent_lifted.contains(selector_of(rule)))
                 .collect();
             kept.trim().to_owned()
-        };
+        }
+    }
+
+    /// The sheet's whole text: each part that holds a rule, live hiding's
+    /// first once it no longer waits.
+    fn text(&self) -> String {
+        let hiding = if self.held { "" } else { self.hiding.as_str() };
+        let consent = self.consent_text();
         [hiding, consent.as_str()]
             .into_iter()
             .filter(|part| !part.is_empty())
@@ -136,6 +142,26 @@ impl Documents {
         }
         *last = order;
         true
+    }
+
+    /// The highest monotonic order applied to [`Part::Consent`] for `key`, if
+    /// any.
+    pub(super) fn consent_order(&self, key: &Key) -> Option<u64> {
+        self.orders.get(&(key.clone(), Part::Consent)).copied()
+    }
+
+    /// Whether another frame's click currently holds a lift suppressing writes
+    /// to `key`.
+    pub(super) fn is_lifted_for_other(&self, key: &Key) -> bool {
+        self.lifted.as_ref().is_some_and(|lifted| lifted != key)
+    }
+
+    /// The effective consent-part text for `key` after filtering out lifted
+    /// selectors (empty when no document or all consent rules were lifted).
+    pub(super) fn effective_consent_text(&self, key: &Key) -> String {
+        self.by_key
+            .get(key)
+            .map_or_else(String::new, Document::consent_text)
     }
 
     /// `part` of `key`'s sheet becomes `text`; the write it needs, none when

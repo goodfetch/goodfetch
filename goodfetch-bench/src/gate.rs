@@ -600,15 +600,16 @@ pub fn evaluate_block_start_with_topology(
 /// Evaluates a mid-block or post-block [`HostProbe`] snapshot and propagates
 /// `invalidated_host` onto `identity` if the quiet contract broke mid-block.
 ///
-/// Clears `cpu_psi_some_avg10` on a local clone of `probe` before delegating to
-/// [`evaluate_probe`]: Linux `/proc/pressure/cpu` `some avg10` is a 10-second
-/// host-wide EMA that stays elevated after the benchmark's own `tool_cores`
-/// trial finishes, whereas `cpu_idle_percent >= 90%`, `memory_psi_some_avg10`,
-/// `memory_available_percent`, `io_psi_some_avg10`, `disk_busy_percent`,
-/// `thermal_state`, `active_conflicting_processes`, and
-/// `reserved_cores_idle_percent` remain strictly enforced mid-block. Block-start
-/// evaluation (`evaluate_block_start*`) continues to enforce
-/// `cpu_psi_some_avg10 <= 2.00%` unchanged.
+/// Expects a mid-block probe from [`crate::HostBackend::probe_mid_block`],
+/// where OS-supported cgroup-scoped CPU and I/O PSI measure external host
+/// cgroups outside the harness's own `goodfetch-{bench,warm}-*` SUT scopes
+/// (#4743). Both scoped `cpu_psi_some_avg10` and `io_psi_some_avg10` remain
+/// strictly enforced alongside `cpu_idle_percent`, `memory_psi_some_avg10`,
+/// `memory_available_percent`, `disk_busy_percent`, `thermal_state`,
+/// `active_conflicting_processes`, and `reserved_cores_idle_percent` so genuine
+/// external contention trips `invalidated_host` while SUT-induced pressure
+/// passes. Block-start evaluation (`evaluate_block_start*`) uses full host-wide
+/// probes unchanged.
 ///
 /// # Errors
 ///
@@ -621,9 +622,7 @@ pub fn evaluate_mid_block_breach(
     thresholds: &QuietThresholds,
     identity: &HostIdentity,
 ) -> Result<(), Box<(HostIdentity, HostError)>> {
-    let mut mid_block_probe = probe.clone();
-    mid_block_probe.cpu_psi_some_avg10 = None;
-    let breaches = evaluate_probe(&mid_block_probe, request, thresholds);
+    let breaches = evaluate_probe(probe, request, thresholds);
     if breaches.is_empty() {
         return Ok(());
     }
@@ -1209,13 +1208,27 @@ mod tests {
         let request = strict_request();
         let identity = test_strict_identity();
 
-        // (a) Mid-block passes when ONLY cpu_psi_some_avg10 exceeds 2.0%.
-        let mut cpu_psi_only = quiet_probe();
-        cpu_psi_only.cpu_psi_some_avg10 = Some(2.5);
-        evaluate_mid_block_breach(&cpu_psi_only, &request, &thresholds, &identity)
-            .expect("mid-block check must ignore self-induced cpu_psi_some_avg10 EMA");
+        // (a) Mid-block passes when self-induced CPU & I/O PSI have been scoped
+        //     out by `HostBackend::probe_mid_block` (external PSI <= 2.0%).
+        let mut scoped_quiet = quiet_probe();
+        scoped_quiet.cpu_psi_some_avg10 = Some(0.0);
+        scoped_quiet.io_psi_some_avg10 = Some(0.0);
+        evaluate_mid_block_breach(&scoped_quiet, &request, &thresholds, &identity)
+            .expect("mid-block check must pass when scoped external CPU and I/O PSI are quiet");
 
-        // (b) Mid-block still fails closed on every other quiet-host signal.
+        // (b) Mid-block fails closed on external scoped CPU PSI > 2.0% and I/O PSI > 2.0%,
+        //     as well as every other quiet-host signal.
+        let mut external_cpu_psi = quiet_probe();
+        external_cpu_psi.cpu_psi_some_avg10 = Some(2.5);
+        let cpu_err =
+            evaluate_mid_block_breach(&external_cpu_psi, &request, &thresholds, &identity)
+                .expect_err("mid-block must fail closed on external scoped cpu_psi_some_avg10");
+        assert!(
+            cpu_err.1.to_string().contains("CPU PSI some avg10"),
+            "mid-block refusal must name CPU PSI breach: {}",
+            cpu_err.1
+        );
+
         let mut low_idle = quiet_probe();
         low_idle.cpu_idle_percent = Some(82.0);
         assert!(
@@ -1239,9 +1252,12 @@ mod tests {
 
         let mut high_io_psi = quiet_probe();
         high_io_psi.io_psi_some_avg10 = Some(3.0);
+        let io_err = evaluate_mid_block_breach(&high_io_psi, &request, &thresholds, &identity)
+            .expect_err("mid-block must fail closed on external scoped io_psi_some_avg10");
         assert!(
-            evaluate_mid_block_breach(&high_io_psi, &request, &thresholds, &identity).is_err(),
-            "mid-block must still fail closed on io_psi_some_avg10"
+            io_err.1.to_string().contains("disk I/O PSI some avg10"),
+            "mid-block refusal must name I/O PSI breach: {}",
+            io_err.1
         );
 
         let mut throttled = quiet_probe();
@@ -1267,7 +1283,7 @@ mod tests {
             &linux_caps(),
             &request,
             &block_start_thresholds,
-            || Ok(cpu_psi_only.clone()),
+            || Ok(external_cpu_psi.clone()),
             |_| {},
             || 0,
         )

@@ -85,8 +85,15 @@ where
             Answer::Stalled { page, sent } => {
                 let declared = (page.framing == Framing::Length).then_some(page.body.len());
                 let sent = sent.min(page.body.len());
+                let body = &page.body[..sent];
                 let mut message = head_bytes(&page).into_bytes();
-                message.extend_from_slice(&page.body[..sent]);
+                if page.framing == Framing::Chunked && !body.is_empty() {
+                    message.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+                    message.extend_from_slice(body);
+                    message.extend_from_slice(b"\r\n");
+                } else {
+                    message.extend_from_slice(body);
+                }
                 if send(&mut stream, &message).await.is_ok() {
                     // What the client sends meanwhile is read and dropped,
                     // until it goes.
@@ -96,6 +103,11 @@ where
                     }
                 }
                 context.delivered(request.recorded, declared, sent, End::ConnectionClosed);
+                return;
+            }
+            Answer::Slowloris { interval } => {
+                serve_slowloris(&mut stream, interval).await;
+                context.delivered(request.recorded, None, 0, End::ConnectionClosed);
                 return;
             }
             Answer::Refuse(_) => {
@@ -332,6 +344,36 @@ async fn write<S: AsyncWrite + Unpin>(stream: &mut S, page: &Page) -> std::io::R
         }
     }
     send(stream, &message).await
+}
+
+/// Writes an incomplete HTTP/1.1 head and trickles one header line every
+/// `interval` until the client disconnects or a write fails.
+async fn serve_slowloris<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    interval: std::time::Duration,
+) {
+    let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n";
+    if send(stream, head).await.is_err() {
+        return;
+    }
+    let mut scratch = [0_u8; 256];
+    let mut count = 0_u64;
+    loop {
+        tokio::select! {
+            read = stream.read(&mut scratch) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(interval) => {
+                let line = format!("x-slowloris-pad-{count}: tarpit\r\n");
+                if send(stream, line.as_bytes()).await.is_err() {
+                    break;
+                }
+                count = count.saturating_add(1);
+            }
+        }
+    }
 }
 
 /// Writes `bytes` and flushes them.

@@ -3868,20 +3868,24 @@ fn continuous_presets_and_template_recipes_run_end_to_end() {
                 .await;
 
             let mut reports = Vec::new();
-            for (preset, recipe_settings, decl) in declarations {
+            for (preset, mut recipe_settings, decl) in declarations {
                 let first_label = decl.labels[0].name.clone();
-                let started = client
-                    .call(
-                        "crawl.start",
-                        json!({
-                            "seeds": [{ "url": "https://shop.test/a", "label": first_label }],
-                            "datasets": [],
-                            "declaration": decl,
-                            "settings": recipe_settings,
-                        }),
-                        &mut handler,
-                    )
-                    .await;
+                // ADR 0080: `timeout.run` lives at the recipe/connection layer and is passed
+                // to `crawl.start` via its top-level `timeout` parameter rather than `settings`.
+                let run_timeout = recipe_settings
+                    .get_mut("timeout")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|timeout| timeout.remove("run"));
+                let mut start_params = json!({
+                    "seeds": [{ "url": "https://shop.test/a", "label": first_label }],
+                    "datasets": [],
+                    "declaration": decl,
+                    "settings": recipe_settings,
+                });
+                if let Some(timeout_ms) = run_timeout {
+                    start_params["timeout"] = timeout_ms;
+                }
+                let started = client.call("crawl.start", start_params, &mut handler).await;
                 let run_id = started["result"]["run_id"]
                     .as_str()
                     .unwrap_or_else(|| panic!("preset `{preset}` start failed: {started}"))

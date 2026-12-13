@@ -32,10 +32,51 @@ pub(crate) struct Sheets {
     changes: mpsc::Sender<Queued>,
 }
 
+/// Outcome of [`Sheets::set_consent`], distinguishing stale out-of-order
+/// updates, writes deferred while another frame's click holds a lift, no-ops,
+/// and real CDP stylesheet writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConsentSheetOutcome {
+    /// Discarded because a higher monotonic `order` already ran for this frame.
+    Stale,
+    /// Stored in `Documents`, but CDP write was deferred while another frame's
+    /// click holds a lift; carries the frame's effective consent CSS.
+    DeferredWhileLifted(String),
+    /// No CDP write was needed (sheet already held this effective text);
+    /// carries the frame's effective consent CSS.
+    Unchanged(String),
+    /// A real CDP stylesheet write succeeded; carries the effective consent CSS
+    /// actually written to the browser.
+    Written(String),
+}
+
+/// One frame's consent stylesheet restored over CDP by [`Sheets::restore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoredConsent {
+    /// Target session of the restored frame.
+    pub(crate) session: TargetSession,
+    /// Frame ID of the restored frame.
+    pub(crate) frame_id: FrameId,
+    /// Document loader when the restored write was planned.
+    pub(crate) loader: Option<String>,
+    /// Effective consent CSS now live in the browser for this frame.
+    pub(crate) effective_consent: String,
+    /// Monotonic consent sheet order of the restored consent text, if ordered.
+    pub(crate) order: Option<u64>,
+}
+
+/// Internal result of one queued sheet change from [`Sender::apply`].
+#[derive(Debug)]
+enum Outcome {
+    Consent(ConsentSheetOutcome),
+    Restored(Vec<RestoredConsent>),
+    Unit,
+}
+
 /// One change of a page's sheets, and where its outcome goes once sent.
 struct Queued {
     change: Change,
-    sent: oneshot::Sender<Result<(), NotTaken>>,
+    sent: oneshot::Sender<Result<Outcome, NotTaken>>,
 }
 
 /// What a change of a page's sheets does.
@@ -168,6 +209,33 @@ impl Sheets {
             order,
         })
         .await
+        .map(|_| ())
+    }
+
+    /// Sets [`Part::Consent`] of the sheet of `frame`'s document on `session`
+    /// to `text`, distinguishing stale out-of-order updates, writes deferred
+    /// while lifted, no-ops, and real CDP stylesheet writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn set_consent(
+        &self,
+        (session, frame): (&TargetSession, &FrameId),
+        text: String,
+        order: Option<u64>,
+    ) -> Result<ConsentSheetOutcome, NotTaken> {
+        self.queue(Change::Set {
+            key: (session.clone(), frame.clone()),
+            part: Part::Consent,
+            text,
+            order,
+        })
+        .await
+        .map(|outcome| match outcome {
+            Outcome::Consent(consent) => consent,
+            Outcome::Restored(_) | Outcome::Unit => ConsentSheetOutcome::Stale,
+        })
     }
 
     /// Sets `part` of the sheet of `frame`'s document on the page's own target
@@ -218,6 +286,7 @@ impl Sheets {
             loader: loader.map(ToOwned::to_owned),
         })
         .await
+        .map(|_| ())
     }
 
     /// The selectors of the rules the Consent prompt runner hides prompts
@@ -246,6 +315,7 @@ impl Sheets {
             selectors,
         })
         .await
+        .map(|_| ())
     }
 
     /// Empties every other document's sheet while a click in `frame` of
@@ -259,13 +329,18 @@ impl Sheets {
             .await;
     }
 
-    /// Gives every document lifted for a click its whole sheet again.
-    pub(crate) async fn restore(&self) {
-        let _ = self.queue(Change::Restore).await;
+    /// Gives every document lifted for a click its whole sheet again, returning
+    /// every frame whose restored stylesheet write succeeded over CDP along
+    /// with its effective consent CSS and monotonic consent order.
+    pub(crate) async fn restore(&self) -> Vec<RestoredConsent> {
+        match self.queue(Change::Restore).await {
+            Ok(Outcome::Restored(restored)) => restored,
+            _ => Vec::new(),
+        }
     }
 
     /// Hands `change` to the page's sender and waits until it was sent.
-    async fn queue(&self, change: Change) -> Result<(), NotTaken> {
+    async fn queue(&self, change: Change) -> Result<Outcome, NotTaken> {
         let (sent, outcome) = oneshot::channel();
         if self.changes.send(Queued { change, sent }).await.is_err() {
             return Err(NotTaken::gone());
@@ -286,36 +361,94 @@ fn locked(documents: &Mutex<Documents>) -> MutexGuard<'_, Documents> {
 
 impl Sender {
     /// Sends what `change` asks the browser for.
-    async fn apply(&mut self, change: Change) -> Result<(), NotTaken> {
-        let write = match change {
+    async fn apply(&mut self, change: Change) -> Result<Outcome, NotTaken> {
+        match change {
             Change::Set {
                 key,
                 part,
                 text,
                 order,
             } => {
-                let mut documents = self.documents();
-                if order.is_some_and(|order| !documents.ordered(&key, part, order)) {
-                    return Ok(());
+                let (write, deferred_while_lifted, effective_consent) = {
+                    let mut documents = self.documents();
+                    if order.is_some_and(|order| !documents.ordered(&key, part, order)) {
+                        return Ok(if part == Part::Consent {
+                            Outcome::Consent(ConsentSheetOutcome::Stale)
+                        } else {
+                            Outcome::Unit
+                        });
+                    }
+                    let deferred_while_lifted = documents.is_lifted_for_other(&key);
+                    let write = documents.set(&key, part, text);
+                    let effective_consent =
+                        (part == Part::Consent).then(|| documents.effective_consent_text(&key));
+                    (write, deferred_while_lifted, effective_consent)
+                };
+                match write {
+                    Some(write) => {
+                        self.send(write).await?;
+                        Ok(match effective_consent {
+                            Some(css) => Outcome::Consent(ConsentSheetOutcome::Written(css)),
+                            None => Outcome::Unit,
+                        })
+                    }
+                    None => Ok(match effective_consent {
+                        Some(css) if deferred_while_lifted => {
+                            Outcome::Consent(ConsentSheetOutcome::DeferredWhileLifted(css))
+                        }
+                        Some(css) => Outcome::Consent(ConsentSheetOutcome::Unchanged(css)),
+                        None => Outcome::Unit,
+                    }),
                 }
-                documents.set(&key, part, text)
             }
-            Change::Release { key, loader } => self.documents().release(&key, loader.as_deref()),
+            Change::Release { key, loader } => {
+                let write = self.documents().release(&key, loader.as_deref());
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
+            }
             Change::LiftConsent { key, selectors } => {
-                self.documents().lift_consent(&key, &selectors)
+                let write = self.documents().lift_consent(&key, &selectors);
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
             }
             Change::Lift { key } => {
                 let writes = self.documents().lift(&key, &self.page);
-                return self.send_each(writes).await;
+                self.send_each(writes).await?;
+                Ok(Outcome::Unit)
             }
             Change::Restore => {
-                let writes = self.documents().restore();
-                return self.send_each(writes).await;
+                let planned: Vec<(Write, String, Option<u64>)> = {
+                    let mut documents = self.documents();
+                    let writes = documents.restore();
+                    writes
+                        .into_iter()
+                        .map(|write| {
+                            let effective = documents.effective_consent_text(&write.key);
+                            let order = documents.consent_order(&write.key);
+                            (write, effective, order)
+                        })
+                        .collect()
+                };
+                let mut restored = Vec::new();
+                for (write, effective_consent, order) in planned {
+                    let (session, frame_id) = write.key.clone();
+                    let loader = write.loader.clone();
+                    if self.send(write).await.is_ok() {
+                        restored.push(RestoredConsent {
+                            session,
+                            frame_id,
+                            loader,
+                            effective_consent,
+                            order,
+                        });
+                    }
+                }
+                Ok(Outcome::Restored(restored))
             }
-        };
-        match write {
-            Some(write) => self.send(write).await,
-            None => Ok(()),
         }
     }
 
@@ -414,5 +547,147 @@ mod tests {
             matches!(resolved, Ok(Err(_))),
             "reserved permit sent after Sheets stopped must resolve, got {resolved:?}"
         );
+    }
+
+    /// `Sheets::set_consent` distinguishes `Stale` (out-of-order lower sequence)
+    /// and `DeferredWhileLifted` from `Written`, and `Sheets::restore` returns
+    /// every frame whose deferred hiding sheet was subsequently written over CDP.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives ordered set_consent, stale rejection, lift deferral, and restore CDP round trips sequentially"
+    )]
+    #[test]
+    fn set_consent_distinguishes_stale_and_deferred_while_lifted_and_restore_reports_written() {
+        use serde_json::json;
+
+        use super::{ConsentSheetOutcome, RestoredConsent};
+        use crate::cdp::TargetSession;
+        use crate::cdp::driver::replay::{self, FRAME};
+
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut served) = LiveRun::start(&env).await;
+            let (driver, mut played, mut page_served) = played_page();
+            let sheets = Sheets::new(&driver, &live.run.identity);
+            sheets.styled_main();
+            let main_session = driver.main_document_key().0;
+            let main_frame = FRAME.to_owned();
+            let child_session = TargetSession("child-session".to_owned());
+            let child_frame = "child-frame".to_owned();
+            sheets.navigated(&main_session, &main_frame, "loader-1");
+
+            // 1. Order 2 writes final-hide CSS over CDP.
+            let outcome_2 = {
+                let write_fut = sheets.set_consent(
+                    (&main_session, &main_frame),
+                    "#banner { display: none !important; }".to_owned(),
+                    Some(2),
+                );
+                tokio::pin!(write_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut write_fut => break res.expect("order 2 write succeeds"),
+                        cmd = played.command() => {
+                            match cmd["method"].as_str() {
+                                Some("CSS.createStyleSheet") => {
+                                    played
+                                        .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s1" }))])
+                                        .await;
+                                }
+                                Some("CSS.setStyleSheetText") => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                                other => panic!("unexpected CDP command: {other:?} ({cmd})"),
+                            }
+                        }
+                        () = &mut served => panic!("engine ended"),
+                        () = &mut page_served => panic!("page ended"),
+                    }
+                }
+            };
+            assert_eq!(
+                outcome_2,
+                ConsentSheetOutcome::Written("#banner { display: none !important; }".to_owned())
+            );
+
+            // 2. Stale order 1 is discarded without touching CDP and returns `Stale`.
+            let outcome_1 = sheets
+                .set_consent(
+                    (&main_session, &main_frame),
+                    "#banner { opacity: 0 !important; }".to_owned(),
+                    Some(1),
+                )
+                .await
+                .expect("stale check succeeds");
+            assert_eq!(outcome_1, ConsentSheetOutcome::Stale);
+
+            // 3. Another frame lifts main frame's sheet, main sets new final hide while
+            //    lifted (`DeferredWhileLifted`), then `restore()` writes it over CDP and
+            //    returns `RestoredConsent` with the effective CSS and order.
+            {
+                let lift_fut = sheets.lift(&child_session, &child_frame);
+                tokio::pin!(lift_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut lift_fut => break,
+                        cmd = played.command() => {
+                            assert_eq!(cmd["method"], "CSS.setStyleSheetText");
+                            assert_eq!(cmd["params"]["text"], "");
+                            played.send(&[replay::answer(&cmd, json!({}))]).await;
+                        }
+                        () = &mut served => panic!("engine ended"),
+                        () = &mut page_served => panic!("page ended"),
+                    }
+                }
+            }
+            let outcome_3 = sheets
+                .set_consent(
+                    (&main_session, &main_frame),
+                    "#notice { display: none !important; }".to_owned(),
+                    Some(3),
+                )
+                .await
+                .expect("deferred write succeeds");
+            assert_eq!(
+                outcome_3,
+                ConsentSheetOutcome::DeferredWhileLifted(
+                    "#notice { display: none !important; }".to_owned()
+                )
+            );
+
+            let restored = {
+                let restore_fut = sheets.restore();
+                tokio::pin!(restore_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut restore_fut => break res,
+                        cmd = played.command() => {
+                            assert_eq!(cmd["method"], "CSS.setStyleSheetText");
+                            assert_eq!(cmd["params"]["text"], "#notice { display: none !important; }");
+                            played.send(&[replay::answer(&cmd, json!({}))]).await;
+                        }
+                        () = &mut served => panic!("engine ended"),
+                        () = &mut page_served => panic!("page ended"),
+                    }
+                }
+            };
+            assert_eq!(
+                restored,
+                vec![RestoredConsent {
+                    session: main_session,
+                    frame_id: main_frame,
+                    loader: Some("loader-1".to_owned()),
+                    effective_consent: "#notice { display: none !important; }".to_owned(),
+                    order: Some(3),
+                }]
+            );
+
+            drop(live);
+            drop((sheets, driver, played));
+            tokio::join!(served, page_served);
+        });
     }
 }

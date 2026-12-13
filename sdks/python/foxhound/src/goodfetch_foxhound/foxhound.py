@@ -30,7 +30,6 @@ from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES as COLLIE_ERROR_CLASSES,
 )
-from goodfetch_collie_client.generated.models import Product
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -140,7 +139,7 @@ __all__ = [
 ]
 
 _FOXHOUND = ProductPackage(
-    needs=Product.foxhound,
+    needs="foxhound",
     name="Foxhound",
     package="goodfetch-foxhound",
     executable=FOXHOUND_EXECUTABLE,

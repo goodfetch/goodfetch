@@ -543,16 +543,7 @@ impl Wreq {
                 },
                 failure => undecided(failure),
             })?;
-            let headers = response
-                .headers()
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_owned(),
-                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                    )
-                })
-                .collect();
+            let headers = super::headers_from_map(response.headers());
             Ok(Sent {
                 status: response.status().as_u16(),
                 headers,

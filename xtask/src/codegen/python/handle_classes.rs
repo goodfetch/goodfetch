@@ -1097,14 +1097,18 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     ));
     text.push('\n');
     if !imports.collections_abc.is_empty() {
-        let names: Vec<&str> = imports.collections_abc.into_iter().collect();
+        let names: Vec<&str> = imports.collections_abc.iter().copied().collect();
         let _ = writeln!(text, "from collections.abc import {}", names.join(", "));
     }
     if imports.handle.contains(TIMEOUT_OF) {
         text.push_str("from datetime import timedelta\n");
     }
     imports.typing.insert("Self");
-    let typing: Vec<&str> = imports.typing.into_iter().collect();
+    if imports.models {
+        imports.typing.insert("Any");
+        imports.typing.insert("TYPE_CHECKING");
+    }
+    let typing: Vec<&str> = imports.typing.iter().copied().collect();
     let _ = writeln!(text, "from typing import {}", typing.join(", "));
     if imports.deprecated || imports.base_model {
         text.push('\n');
@@ -1115,6 +1119,33 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
     if imports.deprecated {
         text.push_str("from typing_extensions import deprecated\n");
     }
+    push_client_imports(&mut text, &imports);
+    let events = imports.markers.contains(WARN_ENTRY);
+    if imports.models || events || !imports.settings.is_empty() {
+        text.push('\n');
+    }
+    if events {
+        text.push_str("from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS\n");
+    }
+    if !(imports.settings.is_empty() && imports.setting_values.is_empty()) {
+        let deprecated = (!imports.settings.is_empty()).then_some(DEPRECATED_SETTINGS);
+        let types: BTreeSet<&str> = imports
+            .settings
+            .iter()
+            .copied()
+            .chain(imports.setting_values.iter().map(String::as_str))
+            .collect();
+        let names: Vec<&str> = deprecated.into_iter().chain(types).collect();
+        let _ = writeln!(text, "from .settings import {}", names.join(", "));
+    }
+    if imports.models {
+        push_lazy_models(&mut text);
+    }
+    text.push_str(&body);
+    Ok(text)
+}
+
+fn push_client_imports(text: &mut String, imports: &Imports) {
     let handle = imports
         .handle
         .iter()
@@ -1151,29 +1182,12 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
             "from {SETTINGS_ON_WIRE_MODULE} import {SETTINGS_ON_WIRE}"
         );
     }
-    let events = imports.markers.contains(WARN_ENTRY);
-    if imports.models || events || !imports.settings.is_empty() {
-        text.push('\n');
-    }
-    if imports.models {
-        text.push_str("from . import models\n");
-    }
-    if events {
-        text.push_str("from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS\n");
-    }
-    if !(imports.settings.is_empty() && imports.setting_values.is_empty()) {
-        let deprecated = (!imports.settings.is_empty()).then_some(DEPRECATED_SETTINGS);
-        let types: BTreeSet<&str> = imports
-            .settings
-            .iter()
-            .copied()
-            .chain(imports.setting_values.iter().map(String::as_str))
-            .collect();
-        let names: Vec<&str> = deprecated.into_iter().chain(types).collect();
-        let _ = writeln!(text, "from .settings import {}", names.join(", "));
-    }
-    text.push_str(&body);
-    Ok(text)
+}
+
+fn push_lazy_models(text: &mut String) {
+    text.push_str(
+        "\nif TYPE_CHECKING:\n    from . import models\nelse:\n    class _LazyModels:\n        \"\"\"Defers importing `.models` until an attribute is accessed at runtime.\"\"\"\n\n        def __getattr__(self, name: str) -> Any:\n            from importlib import import_module\n\n            loaded = import_module(\".models\", __package__)\n            globals()[\"models\"] = loaded\n            return getattr(loaded, name)\n\n    models = _LazyModels()\n",
+    );
 }
 
 #[cfg(test)]

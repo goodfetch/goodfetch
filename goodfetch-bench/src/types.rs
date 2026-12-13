@@ -14,8 +14,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod provenance;
 mod rendered;
 
+pub use provenance::{
+    ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExcludedRecoveryTool,
+    ExecutableCacheEvidence, ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind,
+    RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, UnavoidableCleanStopWork,
+};
 pub use rendered::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
     ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
@@ -67,7 +73,7 @@ pub enum WorkloadKind {
 }
 
 /// Requested executable and data page-cache conditioning before a trial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PageCacheMode {
     /// Evict executable and data pages before the trial so code faults in cold.
@@ -583,6 +589,14 @@ pub struct MemorySample {
     /// Legacy lifetime maximum RSS (`ru_maxrss` / `VmHWM` / Win32 peak job memory);
     /// strictly separate from `sum(PSS)` and simultaneous working set.
     pub max_rss_bytes: Metric<u64>,
+    /// Idle baseline/history memory in bytes, preserved strictly separate from
+    /// simultaneous active `sum(PSS)`, group peak, and maximum child RSS (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub idle_memory_bytes: Metric<u64>,
+}
+
+const fn metric_not_applicable_u64() -> Metric<u64> {
+    Metric::NotApplicable
 }
 
 impl Default for MemorySample {
@@ -604,6 +618,7 @@ impl MemorySample {
             phys_footprint_bytes: Metric::NotApplicable,
             private_working_set_bytes: Metric::NotApplicable,
             max_rss_bytes: Metric::NotApplicable,
+            idle_memory_bytes: Metric::NotApplicable,
         }
     }
 }
@@ -1176,6 +1191,21 @@ impl WitnessEligibility {
             Self::Ineligible { reason } => Some(reason.as_str()),
         }
     }
+}
+
+/// Returns `true` when `arm` names a first-party Goodfetch Product arm
+/// (excluding `@previous` baseline arms).
+#[must_use]
+pub fn is_first_party_arm_name(arm: &str) -> bool {
+    matches!(
+        arm.trim().to_ascii_lowercase().as_str(),
+        "foxhound"
+            | "collie"
+            | "collie-guard-off"
+            | "goodfetch-foxhound"
+            | "goodfetch-collie"
+            | "goodfetch-collie-guard-off"
+    )
 }
 
 /// Returns `true` when `family` names a descriptive Proving ground site-ledger

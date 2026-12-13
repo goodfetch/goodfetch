@@ -28,14 +28,31 @@ pub async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
     }
 }
 
-/// Records `entry` in `run`'s Run trace as [`provenance`] does, counted on
-/// `row`: an entry a Shared path's unit writes, such as a navigation's
-/// judgement (ADR 0140).
+/// Records a Provenance entry built lazily by `build` in `trace`, skipping
+/// `build` completely when `provenance.log` is off or storage-critical stop
+/// halted tracing (ADR 0140's E5).
 ///
 /// # Cancel safety
 ///
-/// As [`provenance`]'s.
-pub(crate) async fn counted_provenance(run: &BrowserRun, row: Row, entry: serde_json::Value) {
+/// Dropping the future never stops a line being written once it began.
+pub async fn provenance_with(trace: &RunTrace, build: impl FnOnce() -> serde_json::Value) {
+    if let Err(error) = trace.provenance_with(build).await {
+        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
+    }
+}
+
+/// Records a Provenance entry built lazily by `build` in `run`'s Run trace as
+/// [`provenance_with`] does, counting `row` even when tracing is disabled so
+/// C4 bounds stay enforced while E5 formats nothing when off (ADR 0140).
+///
+/// # Cancel safety
+///
+/// As [`provenance_with`]'s.
+pub(crate) async fn counted_provenance_with(
+    run: &BrowserRun,
+    row: Row,
+    build: impl FnOnce() -> serde_json::Value,
+) {
     run.identity.metrics().counted_work().count(row);
-    provenance(&run.trace, entry).await;
+    provenance_with(&run.trace, build).await;
 }

@@ -109,6 +109,8 @@ The targets are measured on the owner's Mac, not used as a gate, and kept in the
 
 The 3 MB "tray binary" target of the grilling assumed a binary holding only the tray. The window is a second process of the same executable, so the target counts the whole executable.
 
+> Amendment (2026-12-13, Spec `#4669` / PR `#4952`): `kennel/crates/goodfetch-kennel` now also ships the `goodfetch-kennel-measure` measurement binary (`--mode standard|busy-crawl|rehearsal`), and `xtask/src/size/budget.rs` enforces a hard **4 MB** release ceiling (`KENNEL_ARCHIVE_CEILING`) on the compressed Kennel `.zip` release archive alongside the 6 MB raw executable ceiling.
+
 ### Tests
 
 - **The state module is pure.** It takes events in and gives a view model out, so most tests live there, with no toolkit and no socket.

@@ -1,7 +1,7 @@
 {
   "chromium/launch-args.json": {
-    "input": "bc4a91f379390f447affeb271299338a66677c1f60aa598b21b1e5e9c0da8f00",
-    "output": "287c1c3d65bf318647257a7693750aa77c9fc779c58fe2dbc3283fc73c8688a1",
+    "input": "ee1b62e89aec77dd19e9d58d49f29dc9c33f1d202748c08d30622f544a61f6cb",
+    "output": "f80d1846debf74ca63c5736a14b3ad4559976a7a3b02a145ff75a1cc7bfdfd2e",
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {

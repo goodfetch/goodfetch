@@ -32,12 +32,16 @@ use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
 use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
-use crate::human_input::{PageHumanInput, Point, Shapes, Viewport};
+use crate::human_input::{InputStyle, PageHumanInput, Point, ScrollStyle, Shapes, Viewport};
 use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started;
 use crate::page_owner::{PageOwner, tests as page_owner_tests};
 use crate::page_reads::Turn;
+use crate::page_value::{
+    Admission, DocumentJudgment, DocumentResponse, LeaseCheck, LeaseEnded, Navigation,
+    NavigationGate, PageValue, Permit, Sending,
+};
 
 /// Every step `check.js` waits on reads as the guard's `Step` of that
 /// name, so a step renamed in the script fails here rather than leave the
@@ -87,6 +91,14 @@ fn press_and_hold_checks_pointer_readiness_and_routes_human_input_counts() {
     assert_eq!(hold.commands(true), Row::ActionHumanInputCommands);
 }
 
+fn test_human_input(seed: u64) -> PageHumanInput {
+    PageHumanInput::with_style(
+        Entropy::seeded(seed),
+        Arc::new(Shapes::GhostCursor),
+        InputStyle::default(),
+    )
+}
+
 /// Drives `human::press_and_hold` over a scripted CDP connection, returning
 /// the sequence of `(event_type, buttons)` dispatched by `Input.dispatchMouseEvent`
 /// and whether `press_and_hold` succeeded.
@@ -102,7 +114,7 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<(), String>, Vec<(String
         "locator.press_and_hold",
         granted,
     );
-    let input = PageHumanInput::new(Entropy::seeded(42), Arc::new(Shapes::GhostCursor));
+    let input = test_human_input(42);
     let clock = Clock::system();
     let end = clock.now() + Duration::from_secs(5);
     let target = Point { x: 420.0, y: 260.0 };
@@ -224,6 +236,150 @@ fn press_and_hold_dispatches_approach_down_tremors_and_releases_on_error() {
         Some("mouseReleased"),
         "expected best-effort mouseReleased after drag error: {failed_events:?}"
     );
+}
+
+#[derive(Debug)]
+struct AdmitsAll;
+
+impl NavigationGate for AdmitsAll {
+    fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+        Box::pin(async { Ok(Permit::unlimited()) })
+    }
+
+    fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+        Box::pin(async {})
+    }
+
+    fn judge_document<'a>(&'a self, _response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn reads_document_body(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+struct ToggleLease(watch::Receiver<bool>);
+
+impl LeaseCheck for ToggleLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        if *self.0.borrow() {
+            Ok(())
+        } else {
+            Err(LeaseEnded::Lost)
+        }
+    }
+
+    fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
+        crate::errors::page_closed(&PageId(method.to_owned()))
+    }
+}
+
+/// When the page's lease ends mid-hold, both the tremor drag and the leased
+/// `pointer_up` fail without hitting CDP; `HeldPointer::drop` must stay armed
+/// and fire unleased `pointer_up_best_effort` at the last drag coordinate so
+/// the mouse button never stays stuck down and `C1.pending_orphans` stays 0.
+#[test]
+fn press_and_hold_releases_pointer_best_effort_when_lease_ends_mid_hold() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let (lease_tx, lease_rx) = watch::channel(true);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(PageValue::new(AdmitsAll, ToggleLease(lease_rx)), clock);
+        let (mut order, _asks) = GestureOrder::new();
+        let (tx, rx) = oneshot::channel();
+        order.ask(tx);
+        let granted = rx.await.expect("gesture turn granted");
+        let mut turn = Turn::granted(
+            CdpPage::of(&driver),
+            driver.worlds().clone(),
+            "locator.press_and_hold",
+            granted,
+        );
+        let input = test_human_input(42);
+        let end = clock.now() + Duration::from_secs(10);
+        let target = Point { x: 420.0, y: 260.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        let mut pressed = false;
+        let mut last_drag: Option<(f64, f64)> = None;
+        let mut released_at: Option<(f64, f64)> = None;
+        let outcome = {
+            let action = human::press_and_hold(
+                &mut turn,
+                Some(&input),
+                (target, viewport, Duration::from_secs(2)),
+                (&clock, end),
+            );
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchMouseEvent" {
+                            let kind = command["params"]["type"].as_str().unwrap();
+                            let x = command["params"]["x"].as_f64().unwrap();
+                            let y = command["params"]["y"].as_f64().unwrap();
+                            match kind {
+                                "mousePressed" => pressed = true,
+                                "mouseMoved" if pressed => {
+                                    last_drag = Some((x, y));
+                                    // Expire the lease after the first tremor drag so the next
+                                    // tremor drag and the leased `pointer_up` are both withheld.
+                                    let _ = lease_tx.send(false);
+                                }
+                                "mouseReleased" => released_at = Some((x, y)),
+                                _ => {}
+                            }
+                        }
+                        played.send(&[replay::answer(&command, json!({}))]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_err(), "expected lease loss error: {outcome:?}");
+        let expected_release = last_drag.expect("expected at least one tremor drag before expiry");
+
+        // Drain the unleased best-effort `mouseReleased` queued by `HeldPointer::drop`.
+        if released_at.is_none() {
+            let deadline = tokio::time::sleep(Duration::from_millis(250));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut deadline => break,
+                    () = &mut connection => break,
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchMouseEvent"
+                            && command["params"]["type"] == "mouseReleased"
+                        {
+                            released_at = Some((
+                                command["params"]["x"].as_f64().unwrap(),
+                                command["params"]["y"].as_f64().unwrap(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            released_at,
+            Some(expected_release),
+            "expected unleased best-effort mouseReleased at last drag coordinate"
+        );
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
 }
 
 enum ScriptedCheck {
@@ -920,7 +1076,7 @@ fn human_click_emits_hover_settle_and_press_dwell_using_clock() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.click").await;
-        let input = PageHumanInput::new(Entropy::seeded(7), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(7);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let end = clock.now() + Duration::from_secs(5);
         let target = Point { x: 320.0, y: 240.0 };
@@ -1001,7 +1157,7 @@ fn human_click_dropped_mid_dwell_releases_pointer_without_pending_orphans() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.click").await;
-        let input = PageHumanInput::new(Entropy::seeded(19), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(19);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let end = clock.now() + Duration::from_secs(5);
         let target = Point { x: 400.0, y: 220.0 };
@@ -1086,7 +1242,7 @@ fn human_fill_emits_split_key_dwell_and_verifies_value() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.fill").await;
-        let input = PageHumanInput::new(Entropy::seeded(3), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(3);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let end = clock.now() + Duration::from_secs(10);
 
@@ -1169,7 +1325,7 @@ fn human_press_sequentially_dropped_mid_dwell_releases_key_without_pending_orpha
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.press_sequentially").await;
-        let input = PageHumanInput::new(Entropy::seeded(5), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(5);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let end = clock.now() + Duration::from_secs(10);
 
@@ -1244,7 +1400,7 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.press_and_hold").await;
-        let input = PageHumanInput::new(Entropy::seeded(11), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(11);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let end = clock.now() + Duration::from_secs(10);
         let target = Point { x: 400.0, y: 300.0 };
@@ -1301,12 +1457,28 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
         let last_drag = *drag_points.last().expect("expected OU tremor drag moves");
         assert_ne!(last_drag, (target.x, target.y));
         assert_eq!(released_at, Some(last_drag));
+        let last_point = Point {
+            x: last_drag.0,
+            y: last_drag.1,
+        };
+        // Subsequent gestures continue from the final tremor coordinate.
+        let followup_scroll = input
+            .wheel_plan((0.0, 200.0), viewport, Duration::from_secs(1))
+            .await;
+        let scroll_dist = (followup_scroll.anchor.x - last_point.x)
+            .hypot(followup_scroll.anchor.y - last_point.y);
+        assert!(
+            scroll_dist <= 10.0,
+            "expected subsequent scroll anchor near final tremor {last_point:?}, got {:?}",
+            followup_scroll.anchor
+        );
+        let followup_click = input
+            .click_plan(last_point, viewport, Duration::from_secs(1))
+            .await;
         assert_eq!(
-            input.at().await,
-            Some(Point {
-                x: last_drag.0,
-                y: last_drag.1,
-            })
+            followup_click.approach.len(),
+            1,
+            "pointer already at final tremor coordinate needs no multi-step approach"
         );
         let work = driver.work().clone();
         drop((turn, driver, played));
@@ -1323,12 +1495,12 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, turn, _order) =
             scripted_turn("locator.scroll").await;
-        let input = PageHumanInput::with_persona(
+        let input = PageHumanInput::with_style(
             Entropy::seeded(23),
             Arc::new(Shapes::GhostCursor),
-            crate::human_input::InputPersona {
-                scroll: crate::human_input::ScrollStyle::TrackpadInertial,
-                ..crate::human_input::InputPersona::default()
+            InputStyle {
+                scroll: ScrollStyle::TrackpadInertial,
+                ..InputStyle::default()
             },
         );
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -1339,7 +1511,7 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
             height: 720.0,
         };
 
-        // First move pointer via a click plan so `input.at()` is anchored at `target`.
+        // First move pointer via a click plan so the tracked pointer sits at `target`.
         let _ = input
             .click_plan(target, viewport, Duration::from_secs(2))
             .await;
@@ -1414,12 +1586,12 @@ fn android_mobile_tap_emits_cdp_touch_contact_geometry() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.tap").await;
-        let input = PageHumanInput::with_persona(
+        let input = PageHumanInput::with_style(
             Entropy::seeded(31),
             Arc::new(Shapes::GhostCursor),
-            crate::human_input::InputPersona {
+            InputStyle {
                 mobile_touch: true,
-                ..crate::human_input::InputPersona::default()
+                ..InputStyle::default()
             },
         );
         let contact = input.touch_contact().await.expect("Android touch contact");
@@ -1476,7 +1648,7 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
     runtime.block_on(async {
         let (driver, mut played, mut connection, mut turn, _order) =
             scripted_turn("locator.click").await;
-        let input = PageHumanInput::new(Entropy::seeded(19), Arc::new(Shapes::GhostCursor));
+        let input = test_human_input(19);
         let opts = super::ClickOptions {
             button: super::MouseButton::Left,
             click_count: 1,

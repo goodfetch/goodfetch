@@ -443,6 +443,51 @@ impl Measured {
             .collect()
     }
 
+    /// Peak working-set bytes recorded for `scenario` on `product`, when
+    /// emitted by the `cgroup v2` / process-tree RSS probe (#4727).
+    pub(crate) fn working_set_bytes(&self, scenario: Scenario, product: Product) -> Vec<u64> {
+        self.peaks
+            .iter()
+            .filter(|peak| peak.product == product && peak.scenario == scenario)
+            .filter_map(|peak| peak.working_set_bytes)
+            .collect()
+    }
+
+    /// Metric labels recorded for `scenario` on `product` (e.g. `sum_pss`).
+    pub(crate) fn metrics(&self, scenario: Scenario, product: Product) -> Vec<&str> {
+        self.peaks
+            .iter()
+            .filter(|peak| peak.product == product && peak.scenario == scenario)
+            .filter_map(|peak| peak.metric.as_deref())
+            .collect()
+    }
+
+    /// Fallback disclosures (`(metric, reason)`) recorded for `scenario` on `product`.
+    pub(crate) fn fallback_disclosures(
+        &self,
+        scenario: Scenario,
+        product: Product,
+    ) -> Vec<(&str, Option<&str>)> {
+        self.peaks
+            .iter()
+            .filter(|peak| peak.product == product && peak.scenario == scenario)
+            .filter_map(|peak| {
+                peak.fallback_metric
+                    .as_deref()
+                    .map(|metric| (metric, peak.fallback_reason.as_deref()))
+            })
+            .collect()
+    }
+
+    /// Total disclosed invalid samples across peaks of `scenario` on `product`.
+    pub(crate) fn invalid_samples(&self, scenario: Scenario, product: Product) -> u64 {
+        self.peaks
+            .iter()
+            .filter(|peak| peak.product == product && peak.scenario == scenario)
+            .filter_map(|peak| peak.invalid_samples)
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Spider's median peak at `pages` pages and [`CONCURRENCY`] in flight
     /// in the latest `just compare` report, with its commit, if measured.
     pub(crate) fn spider_peak(&self, pages: u64) -> Option<(u64, &str)> {
@@ -720,6 +765,92 @@ mod tests {
                 .into_spider_report()
                 .expect("default report validates")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn measured_reads_additive_sum_pss_working_set_and_disclosure_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peaks_jsonl = format!(
+            "{}\n{}\n",
+            json!({
+                "product": "foxhound",
+                "platform": "linux-x64",
+                "scenario": "crawl-1000",
+                "bytes": 28_311_552,
+                "executable_bytes": 4_194_304,
+                "metric": "sum_pss",
+                "working_set_bytes": 26_214_400,
+                "cgroup_peak_bytes": 30_408_704,
+                "child_peak_bytes": 12_582_912,
+                "descendants_observed": 2,
+                "first_exchange_bytes": 8_388_608,
+                "first_delivered_result_bytes": 16_777_216,
+                "workload_peak_bytes": 28_311_552,
+            }),
+            json!({
+                "product": "collie",
+                "platform": "macos-arm64",
+                "scenario": "idle-attached-engine",
+                "bytes": 10_485_760,
+                "metric": "phys_footprint",
+                "working_set_bytes": 10_485_760,
+                "idle_bytes": 10_485_760,
+                "fallback_metric": "phys_footprint",
+                "fallback_reason": "macOS lacks Linux cgroup v2 sum_pss",
+                "invalid_samples": 1,
+                "invalid_sample_reason": "permission_denied_smaps_rollup",
+            }),
+        );
+        std::fs::write(dir.path().join(PEAKS), peaks_jsonl).expect("write peaks");
+
+        let measured = read(
+            dir.path(),
+            &dir.path().join("absent-spider.json"),
+            &dir.path().join("absent-gaps.toml"),
+            &[],
+        )
+        .expect("measured parses additive peaks");
+
+        assert_eq!(
+            measured.peaks(Scenario::Crawl1000, Product::Foxhound),
+            vec![28_311_552]
+        );
+        assert_eq!(
+            measured.working_set_bytes(Scenario::Crawl1000, Product::Foxhound),
+            vec![26_214_400]
+        );
+        assert_eq!(
+            measured.metrics(Scenario::Crawl1000, Product::Foxhound),
+            vec!["sum_pss"]
+        );
+        assert_eq!(
+            measured.fallback_disclosures(Scenario::Crawl1000, Product::Foxhound),
+            Vec::<(&str, Option<&str>)>::new()
+        );
+        assert_eq!(
+            measured.invalid_samples(Scenario::Crawl1000, Product::Foxhound),
+            0
+        );
+
+        assert_eq!(
+            measured.working_set_bytes(Scenario::IdleAttachedEngine, Product::Collie),
+            vec![10_485_760]
+        );
+        assert_eq!(
+            measured.metrics(Scenario::IdleAttachedEngine, Product::Collie),
+            vec!["phys_footprint"]
+        );
+        assert_eq!(
+            measured.fallback_disclosures(Scenario::IdleAttachedEngine, Product::Collie),
+            vec![(
+                "phys_footprint",
+                Some("macOS lacks Linux cgroup v2 sum_pss")
+            )]
+        );
+        assert_eq!(
+            measured.invalid_samples(Scenario::IdleAttachedEngine, Product::Collie),
+            1
         );
     }
 }

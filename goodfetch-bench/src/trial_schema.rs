@@ -15,7 +15,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::{
     DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
-    WitnessEligibility,
+    TrialProvenance, WitnessEligibility,
 };
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
@@ -40,6 +40,15 @@ pub struct PairingKey {
     pub host_id: String,
     /// Deterministic workload configuration digest preventing cross-workload pairing.
     pub workload_digest: String,
+    /// Declared workload size (for example page or item count) preventing cross-size collisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.) for this arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<String>,
+    /// Settings/controls profile label or digest distinguishing configurations beyond `guarantee_axis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
@@ -62,16 +71,25 @@ pub struct PairingKey {
 pub struct PlannedBlockJoinKey {
     /// Experiment / campaign identifier.
     pub experiment: String,
+    /// ADR 0025 family / scenario name preventing cross-family block collisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     /// Deterministic `HostIdentityHard` SHA-256 hash.
     pub host_hard_hash: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
     /// Deterministic workload digest.
     pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Settings/controls profile distinguishing configurations beyond `guarantee_axis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
     /// Active worker concurrency for the cell.
     pub concurrency: u32,
     /// Paired interleaved block ordinal (`0..B`).
@@ -251,6 +269,14 @@ pub struct Layer3TrialRecord {
     pub failed_reason: Option<String>,
     /// Externally measured whole-process-tree resource usage from `HostBackend`.
     pub usage: ProcessTreeUsage,
+    /// Optional separate client-process resource usage (for example a TypeScript
+    /// or Python driver process outside the engine tree) charged alongside `usage` (`#4789`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_usage: Option<ProcessTreeUsage>,
+    /// Optional external/third-party service charge in USD (proxy, API, or model fee),
+    /// kept strictly separate from normalized compute and dedicated host rental (`#4789`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_service_charge_usd: Option<crate::types::Metric<f64>>,
     /// Surviving child process count after teardown (`0` required).
     #[serde(default)]
     pub surviving_children: u32,
@@ -304,6 +330,10 @@ pub struct Layer3TrialRecord {
     /// observations (`#4779`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_witness: Option<ActionTrialVerdict>,
+    /// Auditable build, cache, sandbox, guarantee, recovery, version-track, and
+    /// default-pacing provenance (`#4790`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TrialProvenance>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic
@@ -315,12 +345,17 @@ pub struct CanonicalSortKey<'a> {
     pub host_id: &'a str,
     pub lifecycle: LifecycleKind,
     pub workload_digest: &'a str,
+    pub workload_size: Option<u64>,
     pub compile_axis: CompileAxis,
     pub guarantee_axis: GuaranteeAxis,
+    pub settings_profile: Option<&'a str>,
     pub concurrency: u32,
     pub block: u32,
     pub task: &'a str,
     pub arm: &'a str,
+    pub allocator: Option<&'a str>,
+    pub product_version: &'a str,
+    pub commit: &'a str,
     pub redo_generation: u32,
     pub attempt_id: &'a str,
 }
@@ -340,8 +375,38 @@ impl Layer3TrialRecord {
         crate::types::is_descriptive_site_ledger_family(&self.family)
     }
 
+    /// Returns `true` when an attached `action_witness` recorded an invalid
+    /// observation, plan-count mismatch, forced-dispatch contract violation,
+    /// site-contradicted success, or tool failure (`#4791`).
+    #[must_use]
+    pub fn has_action_witness_failure(&self) -> bool {
+        self.action_witness.as_ref().is_some_and(|v| {
+            !v.forced_dispatch_contract_ok
+                || v.totals.invalid_observation > 0
+                || !v.totals.reconciles_to_plan()
+                || v.totals.reported_success_contradicted_by_site > 0
+                || v.totals.tool_failed > 0
+        })
+    }
+
+    /// Returns `true` when this trial passed correctness, witness, and teardown
+    /// checks without failing or timing out, so its `verified_results` may enter
+    /// the verified delivery divisor (`#4789`).
+    #[must_use]
+    pub fn is_verified_delivery(&self) -> bool {
+        !self.timed_out
+            && self.same_work_ok
+            && self.oracle_ok
+            && self.witness_eligibility.is_eligible()
+            && !self.has_action_witness_failure()
+            && self.failed_reason.is_none()
+            && self.surviving_children == 0
+            && self.verified_results > 0
+    }
+
     /// Returns `true` when the trial failed, timed out, violated `same_work`,
-    /// failed the independent oracle, or leaked surviving child processes.
+    /// failed the independent oracle, failed action witness verification, or
+    /// leaked surviving child processes.
     ///
     /// Such blocks are never retried (`watch::retried` is deleted) and enter
     /// paired-block inference with worst rank alongside completion rate.
@@ -351,6 +416,7 @@ impl Layer3TrialRecord {
             || !self.same_work_ok
             || !self.oracle_ok
             || !self.witness_eligibility.is_eligible()
+            || self.has_action_witness_failure()
             || self.failed_reason.is_some()
             || self.surviving_children > 0
             || self.verified_results == 0
@@ -361,11 +427,14 @@ impl Layer3TrialRecord {
     pub fn planned_block_join_key(&self) -> PlannedBlockJoinKey {
         PlannedBlockJoinKey {
             experiment: self.key.campaign.clone(),
+            family: Some(self.family.clone()),
             host_hard_hash: self.key.host_id.clone(),
             lifecycle: self.lifecycle,
             workload_digest: self.key.workload_digest.clone(),
+            workload_size: self.key.workload_size,
             compile_axis: self.key.compile_axis,
             guarantee_axis: self.key.guarantee_axis,
+            settings_profile: self.key.settings_profile.clone(),
             concurrency: self.key.concurrency,
             block: self.key.block,
             task_id: self.key.task.clone(),
@@ -382,12 +451,17 @@ impl Layer3TrialRecord {
             host_id: self.key.host_id.as_str(),
             lifecycle: self.lifecycle,
             workload_digest: self.key.workload_digest.as_str(),
+            workload_size: self.key.workload_size,
             compile_axis: self.key.compile_axis,
             guarantee_axis: self.key.guarantee_axis,
+            settings_profile: self.key.settings_profile.as_deref(),
             concurrency: self.key.concurrency,
             block: self.key.block,
             task: self.key.task.as_str(),
             arm: self.key.arm.as_str(),
+            allocator: self.key.allocator.as_deref(),
+            product_version: self.key.product_version.as_str(),
+            commit: self.key.commit.as_str(),
             redo_generation: self.redo_generation,
             attempt_id: self.key.attempt_id.as_str(),
         }
@@ -463,8 +537,10 @@ struct RedoBlockKey<'a> {
     host_id: &'a str,
     lifecycle: LifecycleKind,
     workload_digest: &'a str,
+    workload_size: Option<u64>,
     compile_axis: CompileAxis,
     guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<&'a str>,
     concurrency: u32,
     block: u32,
 }
@@ -583,8 +659,10 @@ fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey<'_> {
         host_id: rec.key.host_id.as_str(),
         lifecycle: rec.lifecycle,
         workload_digest: rec.key.workload_digest.as_str(),
+        workload_size: rec.key.workload_size,
         compile_axis: rec.key.compile_axis,
         guarantee_axis: rec.key.guarantee_axis,
+        settings_profile: rec.key.settings_profile.as_deref(),
         concurrency: rec.key.concurrency,
         block: rec.key.block,
     }

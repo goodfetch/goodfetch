@@ -637,6 +637,7 @@ impl EgressRelay {
             .client_hello_of(&authority)
             .filter(terminate::mirrors)?;
         let mut stream = TcpStream::connect(self.address).await.ok()?;
+        enable_nodelay(&stream);
         let request = format!(
             "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {}\r\n\r\n",
             self.authorization
@@ -896,14 +897,24 @@ struct Tcp {
     local: Option<LocalBinding>,
 }
 
+/// Enables `TCP_NODELAY` on a relay socket so Nagle + delayed-ACK never stalls
+/// small HTTP/1.1 exchanges on loopback or upstream connections.
+pub(crate) fn enable_nodelay(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "could not enable TCP_NODELAY on relay socket");
+    }
+}
+
 impl Tcp {
     /// A TCP connection to `address`, from the Session's address of its
     /// family when it has local addresses.
     async fn tcp(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        match &self.local {
+        let stream = match &self.local {
             Some(local) => local.connect(address).await,
             None => TcpStream::connect(address).await,
-        }
+        }?;
+        enable_nodelay(&stream);
+        Ok(stream)
     }
 }
 
@@ -976,6 +987,22 @@ impl Network for Tcp {
     }
 }
 
+/// Configures an accepted browser TCP socket (`TCP_NODELAY`) and serves it
+/// through [`serve::serve`].
+async fn serve_browser<N, O>(
+    browser: TcpStream,
+    relaying: &Relaying,
+    network: &N,
+    observe: &O,
+) -> serve::Served
+where
+    N: Network,
+    O: Observe,
+{
+    enable_nodelay(&browser);
+    serve::serve(browser, relaying, network, observe).await
+}
+
 /// Accepts the browser's connections until `stop` or its Session's end, its
 /// Run's among them, each served on a task of its own.
 async fn accept(
@@ -1013,7 +1040,7 @@ async fn accept(
         record.spawn(async move {
             let (relaying, network) = &*relay;
             tokio::select! {
-                _ = serve::serve(browser, relaying, network, &*served) => {}
+                _ = serve_browser(browser, relaying, network, &*served) => {}
                 () = stop.cancelled() => {}
                 () = ending.cancelled() => {}
             }

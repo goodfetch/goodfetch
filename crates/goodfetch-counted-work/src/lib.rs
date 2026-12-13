@@ -494,6 +494,11 @@ rows! {
     /// set-up. Its Session's browser context is made as the Session opens,
     /// not in a page's opening.
     PageOpeningCommands => "C7.opening_commands", "page_opening", "opening_commands";
+    /// `C7.stealth_setup_commands`: a CDP command a `stealth` Session page's
+    /// opening awaits to apply its Fingerprint method (`emulate_opening` or
+    /// stealth init-script setup; ADR 0140, #4621), counted apart from
+    /// `C7.opening_commands` so `standard`'s ratchet stays unchanged.
+    StealthSetupCommands => "C7.stealth_setup_commands", "page_opening", "stealth_setup_commands";
     /// `C7.contexts_created`: a browser context a Session of the browser
     /// pool makes as it opens, once for the Session's life; a Borrowed
     /// browser's Session finds the default one and makes none.

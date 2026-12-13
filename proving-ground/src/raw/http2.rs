@@ -227,14 +227,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         };
         let request = arrived.request(stream, self.requests, context);
         self.requests += 1;
-        // A filler body is past the window the server never waits beyond,
-        // and a stalled one is HTTP/1.1's alone.
-        let answer = match settle(pages.answer(&request).await).await {
-            Answer::Filler { .. } | Answer::Stalled { .. } => {
-                Answer::Refuse(Refusal::Reset(ErrorCode::InternalError))
-            }
-            answer => answer,
-        };
+        let answer = http2_answer(settle(pages.answer(&request).await).await);
         match answer {
             Answer::Page(page) => {
                 self.page(stream, &page, page.body.len()).await?;
@@ -315,9 +308,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 context.delivered(request.recorded, None, 0, End::ConnectionClosed);
                 Ok(true)
             }
-            Answer::Filler { .. } | Answer::Stalled { .. } | Answer::Later(..) => {
+            Answer::Filler { .. }
+            | Answer::Stalled { .. }
+            | Answer::Slowloris { .. }
+            | Answer::Later(..) => {
                 unreachable!(
-                    "invariant: a filler or stalled body is reset above, and `settle` resolves every wait"
+                    "invariant: HTTP/1.1-only answers are reset above and `settle` resolves waits"
                 )
             }
         }
@@ -391,6 +387,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         bytes.extend_from_slice(payload);
         self.stream.write_all(&bytes).await?;
         self.stream.flush().await
+    }
+}
+
+/// Maps HTTP/1.1-only answers (`Filler`, `Stalled`, `Slowloris`) to an HTTP/2
+/// stream reset.
+fn http2_answer(answer: Answer) -> Answer {
+    match answer {
+        Answer::Filler { .. } | Answer::Stalled { .. } | Answer::Slowloris { .. } => {
+            Answer::Refuse(Refusal::Reset(ErrorCode::InternalError))
+        }
+        other => other,
     }
 }
 

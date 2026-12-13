@@ -29,6 +29,45 @@ pub(crate) struct Peak {
     /// highest sample while it ran; absent on an OS without `/proc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) executable_bytes: Option<u64>,
+    /// The resident-memory metric that produced `bytes` (e.g. `sum_pss`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metric: Option<String>,
+    /// Peak working-set bytes (`cgroup v2` `memory.current - inactive_file` on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) working_set_bytes: Option<u64>,
+    /// Kernel `cgroup v2` `memory.peak` group maximum in bytes, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cgroup_peak_bytes: Option<u64>,
+    /// Highest individual peak resident bytes of any non-root descendant process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) child_peak_bytes: Option<u64>,
+    /// Count of distinct non-root descendant PIDs observed alive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) descendants_observed: Option<u32>,
+    /// Simultaneous resident memory at first protocol exchange (`hello`), in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_exchange_bytes: Option<u64>,
+    /// Simultaneous resident memory at first delivered workload result, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_delivered_result_bytes: Option<u64>,
+    /// Simultaneous resident memory at settled idle checkpoint, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) idle_bytes: Option<u64>,
+    /// Peak simultaneous resident memory during active workload execution, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workload_peak_bytes: Option<u64>,
+    /// Fallback metric disclosed when a non-primary metric or collection path ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_metric: Option<String>,
+    /// Reason why a fallback metric or collection path was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_reason: Option<String>,
+    /// Count of invalid samples encountered while sampling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) invalid_samples: Option<u64>,
+    /// Human-readable disclosure of invalid samples encountered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) invalid_sample_reason: Option<String>,
 }
 
 pub(crate) fn read(path: &Path) -> Result<Vec<Peak>> {

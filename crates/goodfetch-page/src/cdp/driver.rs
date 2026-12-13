@@ -98,7 +98,7 @@ use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
-use super::launch::{Launcher, Window, launch};
+use super::launch::{LaunchMode, Launcher, Window, launch};
 use super::provider_limits::{PermitOutcome, ProviderLimits, ProviderPermit};
 use super::{FrameId, TargetId};
 use crate::browser_run::BrowserRun;
@@ -442,9 +442,17 @@ tokio::task_local! {
     /// Set `true` while a page opens: each command sent meanwhile, awaited in
     /// turn, counts on `C7.opening_commands` (ADR 0140). Set `false` inside
     /// per-Session relay authentication priming, which counts once per Session
-    /// on `C7.relay_auth_pages` (#1895). Work the opening spawns, which it
-    /// does not await, counts nothing there.
+    /// on `C7.relay_auth_pages` (#1895), and inside a `stealth` Session page's
+    /// Fingerprint method setup, which counts on `C7.stealth_setup_commands`
+    /// (#4621). Work the opening spawns, which it does not await, counts
+    /// nothing there.
     static OPENING: bool;
+
+    /// Set `true` while a `stealth` Session page applies its Fingerprint
+    /// method during opening (`emulate_opening` or stealth init-script setup):
+    /// each command sent meanwhile counts on `C7.stealth_setup_commands`
+    /// instead of `C7.opening_commands` (ADR 0140, #4621).
+    static STEALTH_SETUP: bool;
 
     /// Set while a page releases to become a Spare page: each command sent
     /// meanwhile counts on `C7.release_commands` (ADR 0143).
@@ -463,6 +471,14 @@ tokio::task_local! {
 pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F) -> F::Output {
     let opening = Box::pin(OPENING.scope(true, opening));
     tasks::counting_starts(work.clone(), Row::PageTasks, opening).await
+}
+
+/// Runs `setup`, a `stealth` Session page's Fingerprint method setup
+/// (`emulate_opening` or stealth init-script registration), counting each CDP
+/// command it sends on `C7.stealth_setup_commands` and excluding those
+/// commands from `C7.opening_commands` (ADR 0140, #4621).
+pub(crate) async fn counted_as_stealth_setup<F: Future>(setup: F) -> F::Output {
+    Box::pin(OPENING.scope(false, STEALTH_SETUP.scope(true, setup))).await
 }
 
 /// Runs `releasing`, a page's release work to become a Spare page, counting
@@ -917,6 +933,9 @@ impl Browser {
         }
         if OPENING.try_with(|&opening| opening).unwrap_or(false) {
             self.work.count(Row::PageOpeningCommands);
+        }
+        if STEALTH_SETUP.try_with(|&setup| setup).unwrap_or(false) {
+            self.work.count(Row::StealthSetupCommands);
         }
         if RELEASING.try_with(|()| ()).is_ok() {
             self.work.count(Row::PageReleaseCommands);
@@ -2327,6 +2346,7 @@ pub(crate) struct LocalBrowser {
     pins: Pins,
     number: u64,
     window: Window,
+    mode: LaunchMode,
     /// The browser's owner, beside its Run's Sessions (ADR 0146): it
     /// supervises the browser's process, reads its own events and holds
     /// every task started for it, so its stop closes the browser and ends
@@ -2363,7 +2383,7 @@ impl LocalBrowser {
         (run, launcher): (Arc<BrowserRun>, Launcher),
         home: Home,
         pins: Pins,
-        (number, window): (u64, Window),
+        (number, window, mode): (u64, Window, LaunchMode),
         authority: Option<Arc<Authority>>,
         (gpc, profile, user_agent): (
             bool,
@@ -2380,6 +2400,7 @@ impl LocalBrowser {
             pins,
             number,
             window,
+            mode,
             owner,
             close_browser: CancellationToken::new(),
             state,
@@ -2514,6 +2535,7 @@ impl Connect for LocalBrowser {
                     (
                         self.number,
                         self.window,
+                        self.mode,
                         self.authority.as_deref().map(Authority::spki_sha256),
                         self.gpc,
                         self.profile.as_ref(),

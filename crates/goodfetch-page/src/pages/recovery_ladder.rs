@@ -19,7 +19,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::client::{Client, ClientRequestError};
 use goodfetch_engine::events::Events;
 use goodfetch_engine::response_limits::Limits;
@@ -799,17 +798,20 @@ async fn record_recovery_success(
     recoveries: u32,
     recovered_login_error: Option<&str>,
 ) {
-    let mut entry = json!({
-        "action": "login_recovered",
-        "page_id": page_id,
-        "session_id": page.session,
-        "step": step.as_str(),
-        "recoveries": recoveries,
-    });
-    if let Some(error) = recovered_login_error {
-        entry["login_error"] = json!(error);
-    }
-    trace::counted_provenance(&page.run, Row::NavigationProvenanceEntries, entry).await;
+    trace::provenance_with(&page.run.trace, || {
+        let mut entry = json!({
+            "action": "login_recovered",
+            "page_id": page_id,
+            "session_id": page.session,
+            "step": step.as_str(),
+            "recoveries": recoveries,
+        });
+        if let Some(error) = recovered_login_error {
+            entry["login_error"] = json!(error);
+        }
+        entry
+    })
+    .await;
 }
 
 /// Reads the live main-frame URL (including any `#fragment`) and `loaderId`

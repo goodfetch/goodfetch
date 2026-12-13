@@ -12,7 +12,33 @@
         {
           "dataset": "archive",
           "fields": {
-            "title": { "locator": { "kind": "css", "selector": "h1" } }
+            "title": {
+              "locator": { "kind": "css", "selector": "h1" },
+              "fallbacks": [{ "kind": "css", "selector": "title" }]
+            },
+            "document_id": {
+              "locator": { "kind": "css", "selector": "article[data-id]" },
+              "attribute": "data-id"
+            },
+            "lead": {
+              "locator": { "kind": "css", "selector": "article p" },
+              "fallbacks": [
+                { "kind": "css", "selector": "main p" },
+                { "kind": "css", "selector": "p" }
+              ]
+            },
+            "paragraphs": {
+              "list": {
+                "locator": { "kind": "css", "selector": "article p" },
+                "fallbacks": [{ "kind": "css", "selector": "main p" }]
+              }
+            },
+            "outlinks": {
+              "list": {
+                "locator": { "kind": "css", "selector": "a[href]" },
+                "attribute": "href"
+              }
+            }
           }
         }
       ]
@@ -20,7 +46,33 @@
   ],
   "datasets": [
     {
-      "name": "archive"
+      "name": "archive",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": ["string", "null"] },
+          "document_id": { "type": ["string", "null"] },
+          "lead": { "type": ["string", "null"] },
+          "paragraphs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "outlinks": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
     }
-  ]
+  ],
+  "settings": {
+    "crawl": {
+      "max_requests": 100,
+      "max_depth": 2
+    },
+    "timeout": {
+      "navigation": 30000,
+      "first_byte": 10000
+    }
+  }
 }

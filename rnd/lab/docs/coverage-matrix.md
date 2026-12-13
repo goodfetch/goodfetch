@@ -26,7 +26,7 @@ This matrix keeps operational code, unqualified fixtures and experiments to be a
 
 ## Competitors to add
 
-Priority to **Chromey/chromiumoxide native Rust and chromedp/rod Go** to isolate the driver; **Crawlee AdaptivePlaywrightCrawler/Impit, Scrapy, Colly, Scrapling and Crawl4AI** for acquisition/parsing/pools; **agent-browser, Browser Use, Skyvern, Magnitude and AgentQL** for perception/agents. Firecrawl, Browserbase, Browserless, Steel, Spider Cloud, Zyte and the data collection providers belong to separate product/topology lanes. The versions, licenses and reasons for priority are in the [sourced shortlist](../../research/2026-10-07-lab-competitor-shortlist.md).
+Priority to **Chromey/chromiumoxide native Rust and chromedp/rod Go** to isolate the driver; **Crawlee AdaptivePlaywrightCrawler/Impit, Scrapy, Colly, Scrapling and Crawl4AI** for acquisition/parsing/pools; **agent-browser, Browser Use, Skyvern, Magnitude and AgentQL** for perception/agents. Firecrawl, Browserbase, Browserless, Steel, Spider Cloud, Zyte and the data collection providers belong to separate product/topology lanes. The versions, licenses and reasons for priority are in the [sourced shortlist](../../research/competition/archive/2026-10-07-lab-competitor-shortlist.md).
 
 A library listed in the research is not automatically installed or benchmarked. Adding a player according to a precise architectural question, with a real adapter and an oracle, avoids a catalog of packages without comparable experiments.
 

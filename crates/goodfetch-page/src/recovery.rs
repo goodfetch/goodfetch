@@ -51,11 +51,13 @@ use goodfetch_protocol::settings::{
     SESSION_PAGE_CHECK, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
+pub(crate) use crate::navigation_provenance::{
+    DeferredOrdinary, NavigationKey, build_weakly_checked_entry,
+};
 use crate::noindex;
 use crate::page_reads::Reads;
 use crate::trace;
@@ -65,9 +67,6 @@ use crate::walls::{self, WallObservation, WallPolicy};
 
 /// What the Page check reads of the document, in the guard's world.
 const READ: &str = include_str!("recovery/page_check.js");
-
-/// The Provenance action of a page the built-in detector judged.
-const WEAKLY_CHECKED: &str = "page_weakly_checked";
 
 /// The last path segments the built-in detector reads as a login page's,
 /// any extension aside.
@@ -343,12 +342,19 @@ pub(crate) struct DetectionPlan<'a> {
     pub(crate) markers: &'a [&'a str],
     pub(crate) consent: ConsentCheck<'a>,
     pub(crate) read_encoding: bool,
+    pub(crate) loader: Option<&'a str>,
 }
 
 /// The result of a navigation's one composed detection read (ADR 0140's C4).
 pub(crate) struct NavigationRead {
     read: Read,
     ran: bool,
+    loader: String,
+    /// Whether this detection plan requested a consent check (`ConsentCheck::On`)
+    /// paired with a downstream `consent_verdict` / `flush_deferred_provenance`
+    /// consumer. When `false` (`ConsentCheck::Off`), `by_built_in` must never
+    /// defer `pending_ordinary` because no verdict consumer will flush it.
+    check_consent: bool,
 }
 
 impl NavigationRead {
@@ -364,6 +370,12 @@ impl NavigationRead {
             .consent
             .as_deref()
             .is_some_and(|stands| stands != "none")
+    }
+
+    /// Updates the navigation's browser `loaderId` when `reclassify_replaced_document`
+    /// advances the judged response to a replacement document load.
+    pub(crate) fn set_loader(&mut self, loader: String) {
+        self.loader = loader;
     }
 
     /// Takes the decoded document encoding (`document.characterSet`) read
@@ -429,10 +441,19 @@ pub(crate) async fn detect(
         || check_password
         || needs_wall_read
         || check_consent;
+    let loader = plan
+        .loader
+        .or(match plan.consent {
+            ConsentCheck::On { loader, .. } => loader,
+            ConsentCheck::Off => None,
+        })
+        .map_or_else(|| response.request_id.clone(), str::to_owned);
     if !needs_detection && !plan.read_encoding {
         return Ok(NavigationRead {
             read: Read::default(),
             ran: false,
+            loader,
+            check_consent,
         });
     }
     if let ConsentCheck::On {
@@ -483,7 +504,12 @@ pub(crate) async fn detect(
         (Err(failure), Some(_)) => return Err(failure),
         (Err(_), None) => Read::default(),
     };
-    Ok(NavigationRead { read, ran: true })
+    Ok(NavigationRead {
+        read,
+        ran: true,
+        loader,
+        check_consent,
+    })
 }
 
 /// Judges the document `response` answered for `judging`'s navigation using
@@ -597,18 +623,25 @@ async fn by_built_in(
     } else {
         holds_login && detected.ran && detected.read.password
     };
-    trace::counted_provenance(
-        judging.run,
-        Row::NavigationProvenanceEntries,
-        json!({
-            "action": WEAKLY_CHECKED,
-            "page_id": judging.page_id,
-            "session_id": judging.session,
-            "url": response.url,
-            "verdict": if login { "login_page" } else { "passed" },
-        }),
-    )
-    .await;
+    let consent_detected = detected.check_consent
+        && (detected.consent_detected() || judging.owner.consent_walls().pending());
+    let key = NavigationKey::new(judging.page_id.clone(), detected.loader);
+    let deferred = DeferredOrdinary {
+        session_id: judging.session.0.clone(),
+        url: response.url.clone(),
+        verdict: if login { "login_page" } else { "passed" },
+    };
+    if consent_detected && !(login && holds_login) {
+        judging
+            .run
+            .navigation_provenance
+            .defer_ordinary(&key, deferred);
+    } else if let Some(site_prefs) = judging.run.navigation_provenance.claim_ordinary(&key) {
+        trace::counted_provenance_with(judging.run, Row::NavigationProvenanceEntries, || {
+            build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+        })
+        .await;
+    }
     if login {
         stop_refetch_if_cleared(judging, response, "login_page").await;
     }
@@ -621,6 +654,79 @@ async fn by_built_in(
         observe_detected_wall(judging, response, wall).await;
     }
     Ok(())
+}
+
+/// Flushes any deferred built-in detector ordinary C4 Provenance entry once
+/// the Consent prompt runner's verdict has settled (ADR 0140 Q4): emits the
+/// ordinary `page_weakly_checked` entry ONLY if no passive consent observation
+/// already claimed the navigation's single ordinary slot.
+pub(crate) async fn flush_deferred_provenance(
+    run: &BrowserRun,
+    page_id: &PageId,
+    loader: Option<&str>,
+) {
+    if let Some(loader) = loader {
+        let key = NavigationKey::new(page_id.clone(), loader);
+        if let Some((deferred, site_prefs)) =
+            run.navigation_provenance.flush_deferred_ordinary(&key)
+        {
+            trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+                build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+            })
+            .await;
+        }
+        if let Some(flushed) = run.navigation_provenance.flush_pending_failed(&key) {
+            trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+                crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
+            })
+            .await;
+        }
+        return;
+    }
+    for (key, deferred, site_prefs) in run.navigation_provenance.flush_deferred_for_page(page_id) {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+        })
+        .await;
+    }
+    for (key, flushed) in run
+        .navigation_provenance
+        .flush_pending_failed_for_page(page_id)
+    {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
+        })
+        .await;
+    }
+}
+
+pub(crate) use crate::navigation_provenance::PrunedPageProvenance;
+
+/// Writes any pending deferred ordinary or witnessed-failed Provenance entries
+/// drained from [`NavigationProvenance::drain_and_prune_page`] to `run.trace`,
+/// doing zero work when `pruned` is empty (ADR 0140 Q4 & E5).
+pub(crate) async fn emit_pruned_page_provenance(run: &BrowserRun, pruned: PrunedPageProvenance) {
+    for (key, deferred, site_prefs) in pruned.ordinary {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+        })
+        .await;
+    }
+    for (key, flushed) in pruned.failed {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
+        })
+        .await;
+    }
+}
+
+/// Atomically drains pending Provenance entries, removes `page_id`'s records,
+/// tombstones `page_id`, and writes any drained entries to `run.trace`.
+pub(crate) async fn flush_and_prune_page_provenance(run: &BrowserRun, page_id: &PageId) {
+    let pruned = run.navigation_provenance.drain_and_prune_page(page_id);
+    if !pruned.is_empty() {
+        emit_pruned_page_provenance(run, pruned).await;
+    }
 }
 
 /// Dispatches a Wall detected during Page check or built-in detection into

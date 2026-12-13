@@ -42,7 +42,7 @@ What `daemon run` writes to stdout, and what a Lambda function's or a Cloud Run 
 |---|---|---|
 | Compose | Docker's `local` logging driver | Set `logging: driver: local` on the Daemon's service in your Compose file. The `local` driver rotates and compresses, keeping 100 MB per container by default. Docker's default driver, `json-file`, never rotates. Run `goodfetch-collie init --deploy compose` to write `compose.yaml`, `operator-policy.toml` and `seccomp-profile.json` with `local` already set (see [Docker Compose](#docker-compose) below). Read the logs with `docker compose logs daemon`. |
 | systemd | journald | A unit that runs `daemon run` sends its stdout to journald by default (`StandardOutput=journal`), which caps its files at 10 % of their filesystem and at most 4 GiB (`SystemMaxUse` in `journald.conf`). This release ships no system unit: write your own, or wait for `goodfetch-collie init --deploy systemd`, which will write one, in a later release. Read the logs with `journalctl -u <your unit>`. |
-| Kubernetes | The node's container log files | The kubelet rotates each container's log at 10 MiB and keeps 5 files by default (`containerLogMaxSize`, `containerLogMaxFiles`). This release ships no Helm chart: run `daemon run` in a pod of your own, whose stdout the kubelet rotates; the chart, which will rely on that rotation, comes in a later release. Read the logs with `kubectl logs`. |
+| Kubernetes | The node's container log files | The kubelet rotates each container's log at 10 MiB and keeps 5 files by default (`containerLogMaxSize`, `containerLogMaxFiles`). The shared Helm chart (`packaging/helm/goodfetch/`, published per Product as an OCI chart) runs `daemon run` and relies on that kubelet rotation, as does any pod of your own running `daemon run`. Read the logs with `kubectl logs`. |
 | Cloud Run | Cloud Logging | Cloud Logging keeps a log bucket's entries for its retention period, 30 days for the `_Default` bucket. Change the bucket's retention to keep less or more. |
 | Lambda | Amazon CloudWatch Logs | A function's log group keeps its entries forever unless you set its retention. Set a retention period on the log group. |
 
@@ -68,6 +68,12 @@ env:
 
 On a node of any other kind the label is absent and the value is empty. `GOODFETCH_EKS_FARGATE_PROFILE` is the one deployment variable that may be empty, so the same pod spec works on every node. Without it, a pod on Fargate looks like any pod under Kubernetes' `RuntimeDefault` seccomp profile, and every browser launch is refused with `browser_sandbox_unavailable`. Don't let a browser without a sandbox open sites you don't trust.
 
+## Checking a file after a failed save
+
+Before replacement, a failed save leaves the previous file in place, or the path absent if there was no file. After replacement, synchronizing the parent directory can still fail. In that case the complete new file was installed, but a power cut could lose the change (ADR 0116).
+
+If you see `file_write_failed`, check the destination before retrying. For a file saved by your program over a Daemon connection, check the program's machine. Confirm the file belongs to this save before doing anything with it. Another writer may already have replaced it again. Avoid deleting it or repeating a browser action just because the save reported an error.
+
 ## When a Limit holds a Run already going
 
 A Limit set or raised while a Run is going (`usage set`, `usage raise`) holds the Run's next charge when the process that changed it is the one working the Run: the Daemon you asked, or a program's own engine. A Run another process works, such as an engine a program started itself while you ask the Daemon, reads the Limits again before it takes its next Slice, and `usage.ledger_read_interval` after its last read at the latest: one second unless you set it. Until then it charges only what its Slices already hold, and a Run no Limit held goes on for at most that interval.
@@ -80,6 +86,10 @@ version = "0.1"
 [settings.usage]
 ledger_read_interval = 100
 ```
+
+## Charges after an interrupted Run
+
+Check the Usage ledger before retrying work after a crash. A default Collie Run accounts for journaled charges and outstanding Reservations. If the state is unreadable, a whole outstanding Slice can remain charged for review. A stronger setting on resume cannot recover evidence lost before the restart.
 
 ## The age notice
 

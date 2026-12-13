@@ -91,7 +91,8 @@ pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
 pub(crate) use self::gestures::GestureWatch;
 use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
-use self::page_reader::PageReader;
+pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
+use self::page_reader::{ClosedShadowKey, PageReader};
 use self::permit_waits::PermitWaits;
 use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
 pub(crate) use self::targets::{mouse_event, pointer_click};
@@ -3734,6 +3735,53 @@ impl PageDriver {
     /// The Run's clock attached to this page when carrying a value.
     pub(crate) fn clock(&self) -> Option<Clock> {
         self.waits.as_ref().map(|waits| waits.clock())
+    }
+
+    /// The page's injected clock (the Run's clock when carrying a value, or
+    /// its browser's injected clock otherwise).
+    pub(crate) fn run_clock(&self) -> Clock {
+        self.waits
+            .as_ref()
+            .map_or_else(|| self.browser.clock, |waits| waits.clock())
+    }
+
+    /// Checks this page's per-page closed author shadow-root cache for
+    /// `(target, context)`, registering child `target` with [`PageReader`] first
+    /// so DOM/frame/detach events invalidate entries immediately.
+    pub(crate) fn check_closed_shadow(
+        &self,
+        target: Option<&TargetSession>,
+        context: i64,
+        mode: SyncMode,
+    ) -> ClosedShadowDecision {
+        if let Some(session) = target {
+            self.page_reader.watch_session(session);
+        }
+        let key = ClosedShadowKey {
+            session: target.map_or_else(|| self.session.0.clone(), |s| s.0.clone()),
+            context,
+        };
+        self.page_reader
+            .closed_shadow()
+            .check(&key, mode, self.run_clock().now())
+    }
+
+    /// Records the registered `(host_backend_id, root_backend_id)` pairs into
+    /// this page's closed author shadow-root cache unless invalidated in flight.
+    pub(crate) fn record_closed_shadow(
+        &self,
+        target: Option<&TargetSession>,
+        context: i64,
+        pairs: std::collections::BTreeSet<(i64, i64)>,
+        resync: &ClosedShadowResync,
+    ) {
+        let key = ClosedShadowKey {
+            session: target.map_or_else(|| self.session.0.clone(), |s| s.0.clone()),
+            context,
+        };
+        self.page_reader
+            .closed_shadow()
+            .record(key, pairs, resync, self.run_clock().now());
     }
 
     /// A Permit for one hop of a navigation through its Session's proxy,

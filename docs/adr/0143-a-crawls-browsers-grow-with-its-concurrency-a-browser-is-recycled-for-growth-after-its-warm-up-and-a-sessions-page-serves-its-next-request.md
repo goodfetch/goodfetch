@@ -10,6 +10,8 @@ On 2026-11-06, in `just compare`'s headless browser scenario (1,000 pages, 16 at
 
 scrapy-playwright and Spider run one browser and one context for the whole crawl and never recycle. The owner's answer to these findings (2026-11-06, verbatim): « mesurer quoi? on va changer. ». The design changes, and Foxhound's browser crawl must match those two tools or beat them, with every feature a setting that has a free off state.
 
+> Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` cited in the historical context above has been retired and replaced by `just bench compare` in `goodfetch-bench/`.
+
 ## Decision
 
 **A Session pool grows on demand.** `session.pool.growth` takes `on_demand`, the default, or `eager`, which is ADR 0006's #920 rule and Crawlee's.
@@ -78,6 +80,8 @@ scrapy-playwright and Spider run one browser and one context for the whole crawl
 - **A Session drawn at random only:** kept as `affinity: none`, not the default. On one host it is the same; across hosts it discards a warm HTTP cache and cookies a Session already holds.
 - **One browser per crawl** (scrapy-playwright, Spider): rejected as the default. At Foxhound's 57 CDP commands per page, one browser took 197 s, because its browser process answered each command in 40–290 ms. `governor.browser.contexts_per_process` still allows it.
   > Note (2026-11-10, from the consolidated review of 2026-11-10; an agent's reading of a default, not read by the owner): the 197 s figure is a single trial, taken at a 1-minute load of 76, in the research's batch 1, which ran at loads of 14 to 76 and was "used only for structure" (`.claude/handoff/wiki/research-browser-gap-20261106.md`, its results table and the line after it). It also rests on 57 CDP commands a page, which [#1892](https://github.com/goodfetch/goodfetch/issues/1892), [#1894](https://github.com/goodfetch/goodfetch/issues/1894) and [#2071](https://github.com/goodfetch/goodfetch/issues/2071) cut before [#2183](https://github.com/goodfetch/goodfetch/issues/2183) runs. The layout defaults this rejection supports (one browser per crawl rejected, `session_concurrency` unset) are read again at #2183, on the cut command count, before they are taken as measured.
+
+  > Clarified on 2026-12-12 ([#4778](https://github.com/goodfetch/goodfetch/issues/4778)). Keep elapsed opening time, CPU time and bytes read separate. The digest measurements give no wall-clock saving. The loaded one-browser trial cannot settle the default. Compare actual defaults, one intentional public identity with sixteen Pages, and sixteen isolated identities on comparable trials. A single browser process can still hold several Sessions with distinct contexts.
 - **Raising `contexts_per_process` alone:** rejected. It gives fewer browsers but still 100 contexts and 2.6 renderers per page.
 - **The Consent prompt runner as a Chrome extension's content script** (CDP `Extensions.loadUnpacked`), loaded once per browser: rejected. It needs `--enable-unsafe-extension-debugging`, a page can detect an extension, and Firefox and WebKit have no such path. It would also move the runner out of the guard's isolated world (ADR 0048).
 - **A warm-up read at a fixed page count:** rejected. A browser the governor fills later, as its targets rise, would still be recycled for normal growth.

@@ -19,6 +19,7 @@ baseline = [
     "ablation",
     "backend",
     "bricks",
+    "calibrate",
     "calibration",
     "compare",
     "competitor",
@@ -29,6 +30,7 @@ baseline = [
     "runner",
     "schema",
     "session",
+    "stats",
     "trial_schema",
     "types",
     "valgrind",
@@ -49,7 +51,7 @@ calibrate = [
 ]
 calibration = []
 chrome = []
-collie_actions = []
+collie_actions = ["types"]
 compare = [
     "ablation",
     "adapter",
@@ -70,6 +72,7 @@ compare = [
     "types",
     "validate",
     "views",
+    "witness",
 ]
 competitor = []
 extraction = [
@@ -83,7 +86,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema"]
+first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
 gate = ["identity", "types"]
 headroom = [
     "backend",
@@ -112,8 +115,8 @@ pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
-publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
-release_gate = ["calibration", "competitor", "stats", "trial_schema", "views"]
+publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "types", "views"]
+release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "types", "views"]
 runner = [
     "backend",
     "bricks",
@@ -141,13 +144,14 @@ validate = [
     "chrome",
     "collie_actions",
     "competitor",
-    "extraction",
     "proving_ground",
     "schema",
     "session",
     "types",
+    "witness",
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
+witness = ["adapter", "collie_actions", "competitor", "extraction", "gate", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

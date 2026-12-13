@@ -1,0 +1,74 @@
+{
+  "arm": "collie",
+  "expected_mode": "guard-on",
+  "adapter_ok": true,
+  "enforce_collie_provenance": true,
+  "planned_tasks": [
+    { "task": "actionability/1", "expectation": "expected_success" },
+    { "task": "actionability/2", "expectation": "expected_success" },
+    { "task": "actionability/8", "expectation": "expected_refusal" },
+    { "task": "actionability/9", "expectation": "expected_persistent_duplicate_refusal" },
+    { "task": "actionability/20", "expectation": "expected_success" }
+  ],
+  "summary": {
+    "guard_mode": "guard-on",
+    "force": false,
+    "actions_attempted": 8,
+    "actions_succeeded": 6,
+    "actionability_pages_ran": 5,
+    "actionability_pages_right": 5,
+    "actionability_results": [
+      {
+        "task": "actionability/1",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true
+      },
+      {
+        "task": "actionability/2",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true
+      },
+      {
+        "task": "actionability/8",
+        "tool_succeeded": false,
+        "tool_error_code": "deadline_exceeded",
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": true
+      },
+      {
+        "task": "actionability/9",
+        "tool_succeeded": false,
+        "tool_error_code": "target_not_unique",
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": true,
+        "unique_target_enforced": true
+      },
+      {
+        "task": "actionability/20",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 4,
+        "actions_succeeded": 4,
+        "oracle_observation_valid": true
+      }
+    ],
+    "provenance_unguarded_actions": 0,
+    "provenance_forced_missing_unguarded": 0,
+    "cdp_commands": 42
+  }
+}

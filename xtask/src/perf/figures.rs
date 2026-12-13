@@ -41,16 +41,18 @@ impl Recorded {
     }
 }
 
-/// Saves the head's figures of `rows` at `path`.
+/// Saves the head's measured figures of `rows` at `path`.
 pub(crate) fn save(path: &Path, rows: &[Row]) -> Result<()> {
     let figures = Figures {
         figures: rows
             .iter()
-            .map(|row| Recorded {
-                subject: row.measured.subject.clone(),
-                figure: row.measured.figure,
-                value: row.measured.head,
-                ceiling: row.limit.ceiling,
+            .filter_map(|row| {
+                row.measured.head_value().map(|value| Recorded {
+                    subject: row.measured.subject.clone(),
+                    figure: row.measured.figure,
+                    value,
+                    ceiling: row.limit.ceiling,
+                })
             })
             .collect(),
     };

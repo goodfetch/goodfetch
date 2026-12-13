@@ -12,9 +12,15 @@ This guide is for a person whose program performs actions that change the world 
 
 Undeclared calls run again whenever the code runs again (ADR 0003). Name the Run with a fixed Run ID when declaring Effects so a restart finds them in the Effect journal.
 
-- **Journalled by the program:** only code wrapped in `run.effect(key, body)`. On a restart under the same Run ID, or on a retried crawl handler attempt, `run.effect` returns the output kept in the Effect journal (`journal`) instead of running the body again.
+- **Journalled by the program:** only code wrapped in `run.effect(key, body)`. When the Effect journal has a completed result for the key, a restart of that Run or a retried handler attempt returns the saved output without running the body again.
 - **Journalled by the engine:** every action an AI decides (ADR 0010), a Plugin's Effect-class calls (ADR 0033), Paid fetches (ADR 0045), and a code-mode program's actions by position (ADR 0051).
 - **Not journalled:** a program's own undeclared calls (`locator.click()`, `page.request.post()`, `page.goto()`). Under ADR 0003's at-least-once delivery, they run again whenever handler or program code runs again.
+
+## Before the first send
+
+Before releasing the first covered command that could change the site, the engine commits a sent mark. It synchronizes that mark even when ordinary writes use `run_state.batch.sync: never`, as they do at `fast`. Only `sync: off` omits this synchronization. ADR 0142 requires the engine to withhold the command if a required write, sync or switch to synchronized mode fails. Verification of those failure cases is tracked in [#4885](https://github.com/goodfetch/goodfetch/issues/4885).
+
+The mark records a possible send. It cannot prove the site accepted an order. If the reply is lost, check the site's own order record before reconciling. The engine cannot observe an independent network call that the program makes outside its commands. With `sync: off`, a crash can also discard the local journal. Reusing the same Run ID alone cannot recover lost evidence.
 
 ## Naming the Run and choosing keys
 
@@ -26,5 +32,5 @@ Undeclared calls run again whenever the code runs again (ADR 0003). Name the Run
 ## Uncertain Effects, repeatable bodies and reconciliation
 
 - **Uncertain Effects:** if a body fails or is cut short after the engine sent a mutating command for it, and `repeatable` is `false` (the default), the Effect becomes uncertain (`effect_uncertain`, not retryable) and never runs again until a person reconciles it.
-- **Repeatable Effects:** pass `repeatable` when the body is safe to run again (for example, by passing `effect.idempotencyKey` / `effect.idempotency_key` as a site's `Idempotency-Key` header). A failed repeatable body propagates its original error and runs again on the next declaration with the same idempotency key.
-- **Reconciliation:** only a person reconciles an uncertain Effect (ADR 0029). After "it happened", the next declaration returns `reconciled` with no output, and in a crawl the request stays `failed` until `retryFailed`. After "it did not happen", the entry is dropped and the next declaration runs the body again with the same idempotency key.
+- **Repeatable Effects:** pass `repeatable` when the body is safe to run again (for example, by passing `effect.idempotencyKey` / `effect.idempotency_key` as a site's `Idempotency-Key` header). A failed repeatable body propagates its original error and runs again on the next declaration with the same `idempotencyKey`.
+- **Reconciliation:** only a person reconciles an uncertain Effect (ADR 0029). After "it happened", the next declaration returns `reconciled` with no output, and in a crawl the request stays `failed` until `retryFailed`. After "it did not happen", the entry is dropped and the next declaration runs the body again with the same `idempotencyKey`.

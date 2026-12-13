@@ -382,7 +382,7 @@ impl TableSchema {
         }
 
         let mut prepared = Vec::with_capacity(batch.records.len());
-        for record in &batch.records {
+        for record in batch.records.iter() {
             if mode != WriteMode::Append && record.key.is_none() {
                 return Err("record missing required key fields".to_owned());
             }

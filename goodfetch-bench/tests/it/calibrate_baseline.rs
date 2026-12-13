@@ -25,8 +25,8 @@ use goodfetch_bench::baseline::{
 use goodfetch_bench::bricks::{all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{
     AA_CALIBRATION_REPLICATES, CALIBRATE_REPORT_SCHEMA_VERSION, CalibrateAaRequest,
-    DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, ENVP_PADDING_SIZES_BYTES, decompose_variance,
-    run_calibrate_aa_with_backend,
+    DEFAULT_AA_BLOCKS, DEFAULT_AA_PROBE_BRICK, DEFAULT_AA_PROBE_SCALE, ENVP_PADDING_SIZES_BYTES,
+    decompose_variance, run_calibrate_aa_with_backend,
 };
 use goodfetch_bench::calibration::{
     MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL, ROPE_DELTA_COUNTED_WORK,
@@ -35,6 +35,7 @@ use goodfetch_bench::calibration::{
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, default_workspace_root};
 use goodfetch_bench::proving_ground::build_serve_command_args;
 use goodfetch_bench::release_gate::ReleaseGateDecisionKind;
+use goodfetch_bench::schema::{MicroError, WorkerFileOutput, WorkerOutput};
 use goodfetch_bench::session::{HostSessionParams, open_host_session};
 use goodfetch_bench::stats::{PairedStatsConfig, StandingVerdict};
 use goodfetch_bench::trial_schema::{InvalidationState, parse_ndjson};
@@ -47,6 +48,24 @@ use goodfetch_bench::types::{
 use goodfetch_bench::views::{ComputeRateCard, build_views};
 use goodfetch_bench::{HostBackend, HostIdentity, HostSystemMetadata, IdentityContext};
 
+#[derive(Clone, Debug)]
+enum MockWorkerOutBehavior {
+    /// Write a valid `WorkerFileOutput` whose `wall_ns` mirrors `wall_seconds`
+    /// (default for existing calibrate/baseline integration tests).
+    MirrorOuterWall,
+    /// Write a quiet `WorkerFileOutput` (`~25 ms`) while reporting huge noisy
+    /// outer `wall_seconds` (`25 ms` vs `150 ms`) to prove `calibrate-aa` uses
+    /// in-worker `wall_ns` rather than outer `systemd-run` wall time.
+    QuietWorkerWithNoisyOuter,
+    /// Write nothing to `--out`.
+    OmitFile,
+    /// Write a raw string payload to `--out` (e.g. corrupt JSON or legacy JSON).
+    RawPayload(String),
+    /// Write a valid `WorkerFileOutput` on the first call, then omit `--out` on
+    /// the second call so `run_aa_probe` must clear stale files between probes.
+    ValidThenOmit,
+}
+
 struct MockHostBackend {
     caps: HostCapabilities,
     probe: HostProbe,
@@ -54,6 +73,7 @@ struct MockHostBackend {
     termination: RunTermination,
     surviving_children: u32,
     biased_aa: bool,
+    worker_out: MockWorkerOutBehavior,
 }
 
 impl MockHostBackend {
@@ -106,7 +126,13 @@ impl MockHostBackend {
             termination: RunTermination::Exited { code: Some(0) },
             surviving_children: 0,
             biased_aa: false,
+            worker_out: MockWorkerOutBehavior::MirrorOuterWall,
         }
+    }
+
+    fn with_worker_out(mut self, worker_out: MockWorkerOutBehavior) -> Self {
+        self.worker_out = worker_out;
+        self
     }
 
     fn with_termination(mut self, termination: RunTermination) -> Self {
@@ -179,26 +205,66 @@ impl HostBackend for MockHostBackend {
             .expect("invariant: mock lock not poisoned");
         let idx = guard.len();
         guard.push(spec.args.clone());
-        let wall = if self.biased_aa {
-            if idx.is_multiple_of(2) { 0.050 } else { 0.090 }
-        } else {
-            let jitter = if idx.is_multiple_of(2) {
-                0.0005
+        let (outer_wall, worker_wall_ns) = if matches!(
+            self.worker_out,
+            MockWorkerOutBehavior::QuietWorkerWithNoisyOuter
+        ) {
+            let noisy_outer = if idx.is_multiple_of(2) { 0.025 } else { 0.150 };
+            let quiet_ns = if idx.is_multiple_of(2) {
+                25_020_000_u64
             } else {
-                -0.0005
+                24_980_000_u64
             };
-            0.050 + jitter + ((idx % 5) as f64) * 0.0001
+            (noisy_outer, quiet_ns)
+        } else {
+            let wall = if self.biased_aa {
+                if idx.is_multiple_of(2) { 0.050 } else { 0.090 }
+            } else {
+                let jitter = if idx.is_multiple_of(2) {
+                    0.0005
+                } else {
+                    -0.0005
+                };
+                0.050 + jitter + ((idx % 5) as f64) * 0.0001
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "positive mock wall seconds convert cleanly to integer nanoseconds"
+            )]
+            let wall_ns = (wall * 1_000_000_000.0).round().max(1.0) as u64;
+            (wall, wall_ns)
         };
+        if spec.args.first().map(String::as_str) == Some("__worker")
+            && let Some(out_path) = spec
+                .args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--out").then(|| Path::new(&pair[1])))
+        {
+            match &self.worker_out {
+                MockWorkerOutBehavior::MirrorOuterWall
+                | MockWorkerOutBehavior::QuietWorkerWithNoisyOuter => {
+                    write_mock_worker_file(out_path, worker_wall_ns);
+                }
+                MockWorkerOutBehavior::ValidThenOmit if idx == 0 => {
+                    write_mock_worker_file(out_path, worker_wall_ns);
+                }
+                MockWorkerOutBehavior::OmitFile | MockWorkerOutBehavior::ValidThenOmit => {}
+                MockWorkerOutBehavior::RawPayload(raw) => {
+                    std::fs::write(out_path, raw).expect("write raw mock worker_out");
+                }
+            }
+        }
         Ok(WorkloadRun {
             termination: self.termination,
             usage: ProcessTreeUsage {
-                wall_seconds: wall,
+                wall_seconds: outer_wall,
                 cpu: Metric::Measured(CpuUsage {
-                    user_seconds: wall * 0.8,
-                    system_seconds: wall * 0.1,
+                    user_seconds: outer_wall * 0.8,
+                    system_seconds: outer_wall * 0.1,
                 }),
                 peak_memory_bytes: Metric::Measured(32 * 1024 * 1024),
-                ram_gb_seconds: Metric::Measured(0.03 * wall),
+                ram_gb_seconds: Metric::Measured(0.03 * outer_wall),
                 memory_samples: 2,
                 memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
@@ -206,6 +272,28 @@ impl HostBackend for MockHostBackend {
             surviving_children: self.surviving_children,
         })
     }
+}
+
+fn mock_worker_output() -> WorkerOutput {
+    WorkerOutput {
+        family: "parse-extract".to_owned(),
+        case: "dom-query-tree".to_owned(),
+        units_completed: DEFAULT_AA_PROBE_SCALE,
+        unit_label: "pages".to_owned(),
+        counted_work: Metric::Measured(std::collections::BTreeMap::new()),
+        counting_vfs: Metric::NotApplicable,
+        tokio_runtime: None,
+        extra: std::collections::BTreeMap::new(),
+    }
+}
+
+fn write_mock_worker_file(out_path: &Path, wall_ns: u64) {
+    let payload = WorkerFileOutput {
+        output: mock_worker_output(),
+        wall_ns,
+    };
+    let encoded = serde_json::to_string(&payload).expect("serialize mock WorkerFileOutput");
+    std::fs::write(out_path, encoded).expect("write mock worker_out");
 }
 
 #[test]
@@ -720,6 +808,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         brief_out: Some(brief_path.clone()),
         json_out: Some(json_path.clone()),
         reproduction_command: "just bench baseline-0 --dry-run".to_owned(),
+        ..Baseline0Request::default()
     };
 
     let report = run_baseline_0_with_backend(&req, &backend).expect("baseline-0 dry-run");
@@ -1412,4 +1501,546 @@ fn checkpoint_metric_extraction_scopes_all_coordinates_and_rejects_duplicates() 
     let err_empty_host = extract_checkpoint_metrics(&[empty_host])
         .expect_err("empty host_hard_hash must fail closed");
     assert!(err_empty_host.to_string().contains("host_hard_hash"));
+}
+
+mod strict_plan_verification {
+    use super::*;
+    use goodfetch_bench::baseline::{
+        Baseline0PlanError, plan_baseline_0_campaign, verify_baseline_0_campaign_plan,
+    };
+    use goodfetch_bench::calibrate::{
+        CalibrationPlanError, IntraBinaryAaResult, MIN_CONFIRMATORY_CALIBRATION_BLOCKS,
+        evaluate_intra_binary_aa, run_calibration_self_checks, verify_strict_calibration_plan,
+    };
+    use goodfetch_bench::calibration::{
+        CalibrationConfig, RopeMarginClass, derive_calibration_params, save_calibration_to_path,
+    };
+
+    fn quiet_aa_result() -> IntraBinaryAaResult {
+        let clean_pairs = vec![
+            0.004, -0.003, 0.002, -0.004, 0.001, -0.002, 0.003, -0.001, 0.002, -0.003, 0.001,
+            -0.002, 0.004, -0.001, 0.000,
+        ];
+        evaluate_intra_binary_aa(&clean_pairs, 0.05, 0.05, 4791, 0)
+    }
+
+    fn low_noise_derived() -> goodfetch_bench::calibration::DerivedCalibrationParams {
+        derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        )
+    }
+
+    fn calibrated_cfg(blocks: u32) -> CalibrationConfig {
+        crate::common::calibrated_config(blocks)
+    }
+
+    #[test]
+    fn strict_calibration_plan_accepts_zero_of_299_and_twelve_block_floor() {
+        let aa = quiet_aa_result();
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        let floor = verify_strict_calibration_plan(&aa, &derived, &cfg, 100)
+            .expect("valid 0/299 + B=12 plan must pass");
+        assert_eq!(aa.replicates_tested, 299);
+        assert_eq!(aa.false_positives, 0);
+        assert!(aa.zero_false_positives_target_met);
+        assert_eq!(floor, MIN_CONFIRMATORY_CALIBRATION_BLOCKS);
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_fewer_than_299_replicates() {
+        let mut short_aa = quiet_aa_result();
+        short_aa.replicates_tested = 298;
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&short_aa, &derived, &cfg, 100),
+            Err(CalibrationPlanError::InsufficientReplicates {
+                tested: 298,
+                required: 299
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_nonzero_false_positives() {
+        let mut fp_aa = quiet_aa_result();
+        fp_aa.false_positives = 1;
+        fp_aa.zero_false_positives_target_met = false;
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&fp_aa, &derived, &cfg, 100),
+            Err(CalibrationPlanError::NonZeroFalsePositives {
+                false_positives: 1,
+                tested: 299
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_blocks_below_twelve_even_for_single_claim() {
+        let aa = quiet_aa_result();
+        let derived_m1 = derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            1,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let cfg_11 = calibrated_cfg(11);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_m1, &cfg_11, 1),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_raises_block_floor_for_planned_claims() {
+        let aa = quiet_aa_result();
+        let derived = low_noise_derived();
+        let cfg_12 = calibrated_cfg(12);
+        let cfg_14 = calibrated_cfg(14);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived, &cfg_12, 256),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 12,
+                required: 14,
+                claims_floor: 14,
+                ..
+            })
+        ));
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived, &cfg_14, 256)
+                .expect("B=14 meets m=256 floor"),
+            14
+        );
+    }
+
+    #[test]
+    fn strict_calibration_plan_raises_block_floor_for_variance_requirement() {
+        let aa = quiet_aa_result();
+        let derived_high_var = derive_calibration_params(
+            0.06,
+            Some(0.025),
+            0.015,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert!(derived_high_var.blocks > 14);
+
+        let cfg_14 = calibrated_cfg(14);
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg_14, 100),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 14,
+                required,
+                variance_blocks,
+                ..
+            }) if required == derived_high_var.blocks && variance_blocks == derived_high_var.blocks
+        ));
+
+        let cfg_ok = calibrated_cfg(derived_high_var.blocks);
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg_ok, 100)
+                .expect("B meeting variance requirement passes"),
+            derived_high_var.blocks
+        );
+    }
+
+    #[test]
+    fn calibration_self_check_flags_short_aa_replicates_and_sub_floor_blocks() {
+        let mut short_aa = quiet_aa_result();
+        short_aa.replicates_tested = 298;
+        let derived = low_noise_derived();
+        let cfg_11 = calibrated_cfg(11);
+
+        let backend = MockHostBackend::quiet_linux(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dry_report = run_calibrate_aa_with_backend(
+            &CalibrateAaRequest {
+                dry_run: true,
+                lock_path: Some(dir.path().join("cal.lock")),
+                ..CalibrateAaRequest::default()
+            },
+            &backend,
+        )
+        .expect("dry calibrate-aa");
+
+        let self_check = run_calibration_self_checks(
+            &dry_report.precheck,
+            &short_aa,
+            &dry_report.variance,
+            &derived,
+            &cfg_11,
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!self_check.passed);
+        assert!(!self_check.false_positive_rate_ok);
+        assert!(!self_check.derived_blocks_ge_floor);
+    }
+
+    #[test]
+    fn baseline_plan_verifier_enforces_calibration_zero_of_299_and_block_floors() {
+        let aa = quiet_aa_result();
+        let derived_high_var = derive_calibration_params(
+            0.06,
+            Some(0.025),
+            0.015,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let cfg = calibrated_cfg(derived_high_var.blocks);
+        let req = Baseline0Request::default();
+        let plan_ok = plan_baseline_0_campaign(&cfg, &req);
+
+        assert_eq!(
+            verify_baseline_0_campaign_plan(
+                &plan_ok,
+                &cfg,
+                Some(&aa),
+                100,
+                derived_high_var.blocks
+            )
+            .expect("calibrated plan meeting variance blocks passes"),
+            derived_high_var.blocks
+        );
+
+        let uncal_cfg = load_builtin_calibration();
+        let uncal_plan = plan_baseline_0_campaign(&uncal_cfg, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&uncal_plan, &uncal_cfg, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::UncalibratedOrInvalidConfig { .. })
+        ));
+
+        let cfg_11 = calibrated_cfg(11);
+        let plan_short = plan_baseline_0_campaign(&cfg_11, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_short, &cfg_11, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::InsufficientPlanBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+
+        let mut fp_aa = aa;
+        fp_aa.false_positives = 1;
+        fp_aa.zero_false_positives_target_met = false;
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_ok, &cfg, Some(&fp_aa), 100, 12),
+            Err(Baseline0PlanError::CalibrationPlan(
+                CalibrationPlanError::NonZeroFalsePositives { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn baseline_0_strict_run_rejects_missing_persisted_zero_of_299_or_insufficient_variance_blocks()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = MockHostBackend::quiet_linux(true);
+
+        // Missing persisted 0/299 A/A evidence fails closed when Baseline0Request::aa_evidence is None.
+        let mut missing_aa_cfg = calibrated_cfg(12);
+        missing_aa_cfg.aa_replicates_tested = None;
+        missing_aa_cfg.aa_false_positives = None;
+        missing_aa_cfg.aa_zero_false_positives_met = None;
+        let missing_aa_path = dir.path().join("missing-aa.toml");
+        save_calibration_to_path(&missing_aa_path, &missing_aa_cfg).expect("save missing-aa");
+
+        let err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                calibration_config: Some(missing_aa_path),
+                dry_run: false,
+                allow_dev_slot: false,
+                lock_path: Some(dir.path().join("b0-1.lock")),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("live strict baseline-0 without 0/299 evidence must fail closed");
+        assert!(
+            err.to_string().contains("299"),
+            "expected 0/299 replicate requirement error, got: {err}"
+        );
+
+        // Variance block requirement greater than calibrated blocks also fails closed.
+        let mut short_var_cfg = calibrated_cfg(12);
+        short_var_cfg.variance_blocks = Some(18);
+        let short_var_path = dir.path().join("short-var.toml");
+        save_calibration_to_path(&short_var_path, &short_var_cfg).expect("save short-var");
+
+        let var_err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                calibration_config: Some(short_var_path),
+                dry_run: false,
+                allow_dev_slot: false,
+                lock_path: Some(dir.path().join("b0-2.lock")),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("live strict baseline-0 below variance_blocks must fail closed");
+        assert!(
+            var_err.to_string().contains("18"),
+            "expected variance_blocks=18 floor error, got: {var_err}"
+        );
+    }
+}
+
+#[test]
+fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycles() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive_dir = dir.path().join("archive");
+    let _report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0-r2.lock")),
+            archive_dir: Some(archive_dir.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("dry-run produces template trials");
+    let trials = parse_ndjson(
+        &std::fs::read_to_string(archive_dir.join("trials.ndjson")).expect("read trials.ndjson"),
+    )
+    .expect("parse trials");
+    let template = build_views(&trials, &ComputeRateCard::default_public())
+        .expect("build views")
+        .into_iter()
+        .next()
+        .expect("at least one view");
+
+    let make_spider_view = |allocator: &str, throughput: f64| {
+        let mut v = template.clone();
+        "foxhound".clone_into(&mut v.product);
+        "raw".clone_into(&mut v.family);
+        "spider".clone_into(&mut v.arm);
+        v.compile_axis = CompileAxis::Peak;
+        v.guarantee_axis = GuaranteeAxis::Default;
+        v.allocator = Some(allocator.to_owned());
+        v.view1_raw.throughput_verified_per_sec = throughput;
+        v
+    };
+    let mut cold_collie = template.clone();
+    "collie".clone_into(&mut cold_collie.product);
+    "browser".clone_into(&mut cold_collie.family);
+    "collie".clone_into(&mut cold_collie.arm);
+    cold_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Cold;
+    cold_collie.view1_raw.throughput_verified_per_sec = 12.5;
+    let mut warm_collie = cold_collie.clone();
+    warm_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Warm;
+    warm_collie.view1_raw.throughput_verified_per_sec = 42.5;
+
+    let mut alt_profile = warm_collie.clone();
+    alt_profile.settings_profile = Some("custom-profile".to_owned());
+    alt_profile.view1_raw.throughput_verified_per_sec = 77.0;
+
+    let mut alt_size = warm_collie.clone();
+    alt_size.workload_size = Some(100);
+    alt_size.view1_raw.throughput_verified_per_sec = 88.0;
+
+    let views = vec![
+        make_spider_view("system", 210.0),
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("mimalloc", 260.0),
+        cold_collie,
+        warm_collie,
+        alt_profile,
+        alt_size,
+    ];
+    let metrics = extract_checkpoint_metrics(&views)
+        .expect("multi-allocator Spider and Cold/Warm lifecycle views must not collide");
+    assert_eq!(metrics.len(), views.len());
+    for expected_fragment in [
+        ".system.",
+        ".jemalloc.",
+        ".mimalloc.",
+        ".cold.",
+        ".warm.",
+        ".custom-profile.",
+        ".n100.",
+    ] {
+        assert!(
+            metrics.keys().any(|k| k.contains(expected_fragment)),
+            "expected checkpoint metric key fragment `{expected_fragment}` in {:?}",
+            metrics.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Identical duplicate views (including same allocator and lifecycle) must still fail closed.
+    let dup_err = extract_checkpoint_metrics(&[
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("jemalloc", 241.0),
+    ])
+    .expect_err("identical duplicate Spider allocator view must still fail closed");
+    assert!(dup_err.to_string().contains("duplicate checkpoint metric"));
+}
+
+#[test]
+fn calibrate_aa_uses_in_worker_wall_ns_ignoring_noisy_outer_wall_seconds() {
+    let backend = MockHostBackend::quiet_linux(true)
+        .with_worker_out(MockWorkerOutBehavior::QuietWorkerWithNoisyOuter);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = CalibrateAaRequest {
+        blocks: 12,
+        alpha: 0.05,
+        seed: 4178,
+        probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+        compare_binaries: Vec::new(),
+        dry_run: false,
+        allow_dev_slot: true,
+        lock_path: Some(dir.path().join("quiet-worker.lock")),
+        ..CalibrateAaRequest::default()
+    };
+
+    let report = run_calibrate_aa_with_backend(&req, &backend)
+        .expect("calibrate-aa succeeds using quiet in-worker wall_ns");
+
+    assert!(
+        report.self_check.passed,
+        "self-check must pass from quiet in-worker wall_ns despite noisy outer wall_seconds: {:?}",
+        report.self_check.failures
+    );
+    assert_eq!(report.intra_binary_aa.false_positives, 0);
+    assert!(
+        report.variance.sigma_exec < 0.01,
+        "expected tiny sigma_exec from in-worker wall_ns, got {}",
+        report.variance.sigma_exec
+    );
+    let recorded = backend
+        .recorded_args
+        .lock()
+        .expect("invariant: mock lock not poisoned");
+    assert!(
+        recorded.iter().all(|args| {
+            args.windows(2)
+                .any(|pair| pair == ["--scale", &DEFAULT_AA_PROBE_SCALE.to_string()])
+        }),
+        "default probe brick must pass --scale {DEFAULT_AA_PROBE_SCALE}, got {recorded:?}"
+    );
+}
+
+#[test]
+fn calibrate_aa_preserves_default_scale_for_non_default_probe_brick() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = CalibrateAaRequest {
+        blocks: 12,
+        alpha: 0.05,
+        seed: 4178,
+        probe_brick: "synthetic/cpu-bound".to_owned(),
+        compare_binaries: Vec::new(),
+        dry_run: false,
+        allow_dev_slot: true,
+        lock_path: Some(dir.path().join("custom-brick.lock")),
+        ..CalibrateAaRequest::default()
+    };
+
+    let _report = run_calibrate_aa_with_backend(&req, &backend)
+        .expect("calibrate-aa succeeds with non-default probe brick");
+
+    let recorded = backend
+        .recorded_args
+        .lock()
+        .expect("invariant: mock lock not poisoned");
+    assert!(!recorded.is_empty());
+    assert!(
+        recorded
+            .iter()
+            .all(|args| !args.iter().any(|arg| arg == "--scale")),
+        "non-default probe brick must keep its own default scale, got {recorded:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::missing_file(MockWorkerOutBehavior::OmitFile)]
+#[case::missing_wall_ns(MockWorkerOutBehavior::RawPayload(
+    serde_json::to_string(&mock_worker_output()).expect("serialize legacy WorkerOutput")
+))]
+#[case::corrupt_json(MockWorkerOutBehavior::RawPayload("{not valid json".to_owned()))]
+#[case::zero_wall_ns(MockWorkerOutBehavior::RawPayload(
+    serde_json::to_string(&WorkerFileOutput {
+        output: mock_worker_output(),
+        wall_ns: 0,
+    })
+    .expect("serialize zero wall_ns WorkerFileOutput")
+))]
+fn calibrate_aa_fails_closed_on_missing_or_invalid_worker_out(
+    #[case] behavior: MockWorkerOutBehavior,
+) {
+    let backend = MockHostBackend::quiet_linux(true).with_worker_out(behavior);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = CalibrateAaRequest {
+        blocks: 12,
+        alpha: 0.05,
+        seed: 4178,
+        probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+        compare_binaries: Vec::new(),
+        dry_run: false,
+        allow_dev_slot: true,
+        lock_path: Some(dir.path().join("fail-closed.lock")),
+        ..CalibrateAaRequest::default()
+    };
+
+    let err = run_calibrate_aa_with_backend(&req, &backend)
+        .expect_err("missing or invalid worker_out must fail closed");
+    assert!(
+        matches!(err, MicroError::WorkerFailed { .. }),
+        "expected MicroError::WorkerFailed, got {err:?}"
+    );
+}
+
+#[test]
+fn calibrate_aa_clears_stale_worker_out_between_probes() {
+    let backend =
+        MockHostBackend::quiet_linux(true).with_worker_out(MockWorkerOutBehavior::ValidThenOmit);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req = CalibrateAaRequest {
+        blocks: 12,
+        alpha: 0.05,
+        seed: 4178,
+        probe_brick: DEFAULT_AA_PROBE_BRICK.to_owned(),
+        compare_binaries: Vec::new(),
+        dry_run: false,
+        allow_dev_slot: true,
+        lock_path: Some(dir.path().join("stale-out.lock")),
+        ..CalibrateAaRequest::default()
+    };
+
+    let err = run_calibrate_aa_with_backend(&req, &backend)
+        .expect_err("second probe omitting worker_out must not reuse stale file from first probe");
+    assert!(
+        matches!(err, MicroError::WorkerFailed { .. }),
+        "expected MicroError::WorkerFailed on stale-clear failure, got {err:?}"
+    );
+    let recorded = backend
+        .recorded_args
+        .lock()
+        .expect("invariant: mock lock not poisoned");
+    assert_eq!(
+        recorded.len(),
+        2,
+        "first probe must succeed and second probe must fail closed before launching more probes"
+    );
 }

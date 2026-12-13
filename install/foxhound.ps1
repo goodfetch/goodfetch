@@ -31,9 +31,20 @@ try {
     $SumsPath = Join-Path $Scratch "SHA256SUMS"
     $ArchivePath = Join-Path $Scratch $Archive
 
+    $ConnectTimeout = if ($env:GOODFETCH_CONNECT_TIMEOUT) { $env:GOODFETCH_CONNECT_TIMEOUT } else { "15" }
+    $MaxTime = if ($env:GOODFETCH_MAX_TIME) { $env:GOODFETCH_MAX_TIME } else { "300" }
+    $CurlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+
     Write-Host "Downloading $Archive from $Base..."
-    Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile $SumsPath -UseBasicParsing
-    Invoke-WebRequest -Uri "$Base/$Archive" -OutFile $ArchivePath -UseBasicParsing
+    if ($CurlCmd) {
+        & $CurlCmd.Source -fsSL --connect-timeout $ConnectTimeout --max-time $MaxTime "$Base/SHA256SUMS" -o $SumsPath
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS (exit $LASTEXITCODE)" }
+        & $CurlCmd.Source -fsSL --connect-timeout $ConnectTimeout --max-time $MaxTime "$Base/$Archive" -o $ArchivePath
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download $Archive (exit $LASTEXITCODE)" }
+    } else {
+        Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile $SumsPath -TimeoutSec ([int]$MaxTime) -UseBasicParsing
+        Invoke-WebRequest -Uri "$Base/$Archive" -OutFile $ArchivePath -TimeoutSec ([int]$MaxTime) -UseBasicParsing
+    }
 
     $Expected = $null
     foreach ($Line in Get-Content -Path $SumsPath) {
@@ -51,7 +62,40 @@ try {
         throw "Checksum mismatch for $Archive (expected $Expected, got $Actual)"
     }
 
-    tar -xJf $ArchivePath -C $Scratch
+    $Extracted = $false
+    $PixzCmd = Get-Command "pixz" -ErrorAction SilentlyContinue
+    if ($PixzCmd) {
+        $TarPath = Join-Path $Scratch "$BinName.tar"
+        & $PixzCmd.Source -d -i $ArchivePath -o $TarPath
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $TarPath)) {
+            tar -xf $TarPath -C $Scratch
+            if ($LASTEXITCODE -eq 0) {
+                $Extracted = $true
+            }
+        }
+    }
+    if (-not $Extracted) {
+        $XzCmd = Get-Command "xz" -ErrorAction SilentlyContinue
+        if ($XzCmd) {
+            & $XzCmd.Source -T0 --version *> $null
+            if ($LASTEXITCODE -eq 0) {
+                & $XzCmd.Source -T0 -dkf $ArchivePath
+                $TarPath = Join-Path $Scratch "$BinName-$Target.tar"
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $TarPath)) {
+                    tar -xf $TarPath -C $Scratch
+                    if ($LASTEXITCODE -eq 0) {
+                        $Extracted = $true
+                    }
+                }
+            }
+        }
+    }
+    if (-not $Extracted) {
+        tar -xJf $ArchivePath -C $Scratch
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract $Archive (exit $LASTEXITCODE)"
+        }
+    }
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -Path (Join-Path $Scratch "$BinName.exe") -Destination (Join-Path $InstallDir "$BinName.exe") -Force
     Write-Host "Installed $BinName.exe to $(Join-Path $InstallDir "$BinName.exe")"

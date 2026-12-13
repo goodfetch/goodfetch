@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use goodfetch_protocol::catalog::Product;
 
-use super::budget::{Bytes, Kind};
+use super::budget::{Bytes, Kind, Subject};
 
 /// The Cargo profile the files were built with.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -38,7 +38,7 @@ struct Manifest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    product: Product,
+    product: Subject,
     kind: Kind,
     /// Required for every kind but a crate tarball, which has none.
     target: Option<String>,
@@ -62,8 +62,8 @@ impl Entry {
         }
     }
 
-    fn is_executable(&self) -> bool {
-        self.kind == Kind::Executable
+    fn is_product_executable(&self) -> bool {
+        self.kind == Kind::Executable && self.product.product().is_some()
     }
 
     fn into_executable(self, root: &Path) -> Result<Executable> {
@@ -71,9 +71,13 @@ impl Entry {
         let target = self
             .target
             .with_context(|| format!("{}: the file needs a target", self.path.display()))?;
+        let product = self
+            .product
+            .product()
+            .with_context(|| format!("{}: not a Product executable", self.path.display()))?;
         Ok(Executable {
             id: identifier(self.product, Some(&target), &name),
-            product: self.product,
+            product,
             target,
             path: root.join(&self.path),
         })
@@ -127,7 +131,7 @@ impl Entry {
 /// and with a "Size increase" section's line.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Measured {
-    pub(crate) product: Product,
+    pub(crate) product: Subject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target: Option<String>,
     pub(crate) kind: Kind,
@@ -143,7 +147,7 @@ impl Measured {
 
 /// A built file's identifier: `<product>/<target>/<name>`, or
 /// `<product>/<name>` for a crate tarball, which has no target.
-fn identifier(product: Product, target: Option<&str>, name: &str) -> String {
+fn identifier(product: Subject, target: Option<&str>, name: &str) -> String {
     match target {
         Some(target) => format!("{}/{target}/{name}", product.as_str()),
         None => format!("{}/{name}", product.as_str()),
@@ -197,7 +201,7 @@ pub(crate) fn executables(root: &Path, path: &Path) -> Result<Vec<Executable>> {
     read_manifest(root, path)?
         .files
         .into_iter()
-        .filter(Entry::is_executable)
+        .filter(Entry::is_product_executable)
         .map(|entry| entry.into_executable(root))
         .collect()
 }

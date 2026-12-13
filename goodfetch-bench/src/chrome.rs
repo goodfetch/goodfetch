@@ -408,7 +408,11 @@ fn validate_chrome_executable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ambient_expected_chrome_version() -> Option<String> {
+/// Returns the ambient expected Chrome `--version` pin from
+/// `GOODFETCH_EXPECTED_CHROME_VERSION` (or legacy `EXPECTED_CHROME_VERSION`),
+/// or `None` when unpinned.
+#[must_use]
+pub fn ambient_expected_chrome_version() -> Option<String> {
     std::env::var(EXPECTED_CHROME_VERSION_ENV)
         .ok()
         .map(|s| s.trim().to_owned())

@@ -80,6 +80,7 @@ fn build_windows_process_tree_usage(parts: WindowsUsageParts) -> crate::types::P
             phys_footprint_bytes: Metric::Unsupported,
             private_working_set_bytes: parts.private_working_set_bytes,
             max_rss_bytes: parts.max_rss_bytes,
+            idle_memory_bytes: Metric::NotApplicable,
         },
         processes_observed: parts.processes_observed.max(1),
         wall_seconds: parts.wall_seconds,

@@ -2307,3 +2307,537 @@ async fn auth_probe_challenges_without_credentials_and_answers_ok_with_credentia
         "auth probe must not record an egress refusal"
     );
 }
+
+/// Plain HTTP requests relayed by the egress relay strip every static
+/// hop-by-hop header (`connection`, `keep-alive`, `proxy-authorization`,
+/// `proxy-connection`, `te`, `trailer`, `trailers`, `upgrade`) and every header field
+/// nominated in `Connection` or `Proxy-Connection` (single, comma-separated,
+/// trimmed, mixed-case, and repeated), while preserving `Host`,
+/// `Content-Length`, `Transfer-Encoding`, and end-to-end headers.
+#[test]
+fn plain_http_requests_strip_static_and_connection_nominated_hop_by_hop_headers() {
+    let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER, SITE_ANSWER]));
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        concat!(
+            "POST http://192.31.196.1/submit HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection:  X-Hop-One , x-hop-two, Host, Content-Length, Transfer-Encoding \r\n",
+            "Connection: X-Hop-Three\r\n",
+            "Proxy-Connection: keep-alive, X-Proxy-Hop\r\n",
+            "Keep-Alive: timeout=5\r\n",
+            "TE: trailers\r\n",
+            "Trailer: X-Checksum\r\n",
+            "Trailers: X-Trailer\r\n",
+            "Upgrade: h2c\r\n",
+            "x-hop-one: leak-1\r\n",
+            "X-Hop-Two: leak-2\r\n",
+            "X-HOP-THREE: leak-3\r\n",
+            "x-proxy-hop: leak-4\r\n",
+            "Accept: text/html\r\n",
+            "Content-Length: 4\r\n",
+            "\r\n",
+            "body"
+        ),
+        authorization()
+    );
+
+    let (answer, _) = goodfetch_test_support::runtime()
+        .block_on(through(&request, b"", &relaying, &network, &told));
+
+    assert_eq!(answer, SITE_ANSWER);
+    assert_eq!(
+        network.heads(),
+        vec![
+            concat!(
+                "POST /submit HTTP/1.1\r\n",
+                "Host: 192.31.196.1\r\n",
+                "Accept: text/html\r\n",
+                "Content-Length: 4\r\n",
+                "\r\n",
+                "body"
+            )
+            .to_owned()
+        ]
+    );
+}
+
+/// Chunked `Transfer-Encoding` survives even when nominated in `Connection`,
+/// and RFC 9112 §6.3 smuggling combinations remain rejected on raw headers
+/// before hop-by-hop filtering.
+#[test]
+fn connection_nomination_preserves_chunked_framing_and_smuggling_rejections() {
+    let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER]));
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let chunked_request = format!(
+        concat!(
+            "POST http://192.31.196.1/chunk HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection: Transfer-Encoding, X-Secret-Hop\r\n",
+            "X-Secret-Hop: drop-me\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "2\r\nok\r\n0\r\n\r\n"
+        ),
+        authorization()
+    );
+
+    let (answer, _) = goodfetch_test_support::runtime().block_on(through(
+        &chunked_request,
+        b"",
+        &relaying,
+        &network,
+        &told,
+    ));
+    assert_eq!(answer, SITE_ANSWER);
+    assert_eq!(
+        network.heads(),
+        vec![
+            concat!(
+                "POST /chunk HTTP/1.1\r\n",
+                "Host: 192.31.196.1\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "\r\n",
+                "2\r\nok\r\n0\r\n\r\n"
+            )
+            .to_owned()
+        ]
+    );
+
+    // Request smuggling: both Content-Length and Transfer-Encoding must be
+    // rejected even if Connection attempts to nominate either header.
+    let smuggled = concat!(
+        "POST http://192.31.196.1/smuggle HTTP/1.1\r\n",
+        "Host: 192.31.196.1\r\n",
+        "Connection: Content-Length, Transfer-Encoding\r\n",
+        "Content-Length: 4\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "\r\n"
+    );
+    assert_eq!(
+        super::head::parse(smuggled.as_bytes()).unwrap_err(),
+        Unread::Malformed
+    );
+
+    // Differing Content-Length headers must still be rejected even if nominated.
+    let conflicting_cl = concat!(
+        "POST http://192.31.196.1/smuggle HTTP/1.1\r\n",
+        "Host: 192.31.196.1\r\n",
+        "Connection: Content-Length\r\n",
+        "Content-Length: 4\r\n",
+        "Content-Length: 5\r\n",
+        "\r\n"
+    );
+    assert_eq!(
+        super::head::parse(conflicting_cl.as_bytes()).unwrap_err(),
+        Unread::Malformed
+    );
+}
+
+/// Upstream `CONNECT` responses read by the egress relay strip static
+/// hop-by-hop headers, `Connection`- and `Proxy-Connection`-nominated headers,
+/// `Content-Length`, and `Transfer-Encoding`, while preserving non-nominated
+/// diagnostic headers and normalizing to `Content-Length: 0` + `Connection: close`.
+#[tokio::test]
+async fn upstream_connect_response_strips_static_and_connection_nominated_hop_headers() {
+    let raw = concat!(
+        "HTTP/1.1 502 Bad Gateway\r\n",
+        "Connection: X-Upstream-Hop , x-second-hop\r\n",
+        "Connection: X-Third-Hop\r\n",
+        "Proxy-Connection: X-Proxy-Hop\r\n",
+        "Keep-Alive: timeout=10\r\n",
+        "TE: trailers\r\n",
+        "Trailer: X-Checksum\r\n",
+        "Trailers: X-Trailer\r\n",
+        "Upgrade: h2c\r\n",
+        "X-Upstream-Hop: secret-1\r\n",
+        "X-SECOND-HOP: secret-2\r\n",
+        "x-third-hop: secret-3\r\n",
+        "x-proxy-hop: secret-4\r\n",
+        "Content-Length: 42\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Proxy-Status: provider; error=connection_refused\r\n",
+        "X-Error-Description: session expired\r\n",
+        "\r\n"
+    );
+    let mut cursor = std::io::Cursor::new(raw.as_bytes());
+    let answer = super::head::answer(&mut cursor).await.unwrap();
+
+    assert_eq!(answer.status, 502);
+    assert_eq!(
+        String::from_utf8(answer.to_browser).unwrap(),
+        concat!(
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "Proxy-Status: provider; error=connection_refused\r\n",
+            "X-Error-Description: session expired\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        )
+    );
+}
+
+/// Upstream TCP connections opened by the egress relay enable `TCP_NODELAY` so
+/// Nagle + Linux 40 ms delayed-ACK never stalls small HTTP/1.1 exchanges.
+#[tokio::test]
+async fn tcp_network_enables_tcp_nodelay_on_upstream_connections() {
+    use goodfetch_engine::dns::HostMapping;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let network = super::Tcp {
+        mapping: HostMapping::default(),
+        upstream: None,
+        upstream_tls: None,
+        judged: None,
+        local: None,
+    };
+
+    let (stream, accepted) = tokio::join!(network.tcp(address), listener.accept());
+    let stream = stream.unwrap();
+    let _accepted = accepted.unwrap();
+
+    assert!(
+        stream.nodelay().unwrap(),
+        "egress relay upstream TcpStream must enable TCP_NODELAY"
+    );
+}
+
+/// Serving an accepted browser TCP stream through `serve_browser` enables
+/// `TCP_NODELAY` on that socket before writing any HTTP/1.1 response.
+#[tokio::test]
+async fn accepted_browser_socket_enables_tcp_nodelay_on_serve() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (client_res, accepted_res) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let mut browser = client_res.unwrap();
+    let (relayed, _) = accepted_res.unwrap();
+
+    // Clone the OS socket handle to inspect `TCP_NODELAY` on the exact accepted
+    // descriptor before and after `serve_browser` runs.
+    let std_relayed = relayed.into_std().unwrap();
+    let observer = std_relayed.try_clone().unwrap();
+    let relayed = TcpStream::from_std(std_relayed).unwrap();
+    assert!(
+        !observer.nodelay().unwrap(),
+        "accepted loopback socket must start with TCP_NODELAY disabled"
+    );
+
+    let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER]));
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        "GET http://192.31.196.1/asset HTTP/1.1\r\nHost: 192.31.196.1\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n",
+        authorization()
+    );
+    let driving = async {
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        browser.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8(reply).unwrap()
+    };
+    let local = tokio::task::LocalSet::new();
+    let (reply, served) = local
+        .run_until(async {
+            tokio::join!(
+                driving,
+                super::serve_browser(relayed, &relaying, &network, &told)
+            )
+        })
+        .await;
+
+    assert_eq!(reply, SITE_ANSWER);
+    assert!(matches!(served, Served::Relayed { .. }), "{served:?}");
+    assert!(
+        observer.nodelay().unwrap(),
+        "egress relay accepted browser TcpStream must enable TCP_NODELAY"
+    );
+}
+
+/// Counting `AsyncWrite` wrapper around a `DuplexStream` used to verify whether
+/// `serve::answer` coalesces response headers + small bodies into a single write.
+struct CountingStream {
+    inner: DuplexStream,
+    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(polled, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// In-memory [`Network`] returning one owned byte response (complete or truncated)
+/// and closing its upstream stream.
+struct OwnedResponseNetwork {
+    response: Vec<u8>,
+}
+
+impl Network for OwnedResponseNetwork {
+    type Stream = DuplexStream;
+
+    async fn resolve(&self, host: &str, port: u16) -> Option<Resolved> {
+        let address = host.parse::<IpAddr>().ok()?;
+        Some(Resolved {
+            addresses: vec![SocketAddr::new(address, port)],
+        })
+    }
+
+    async fn connect(&self, _address: SocketAddr) -> io::Result<DuplexStream> {
+        let (near, mut far) = duplex(1 << 18);
+        let response = self.response.clone();
+        drop(tokio::task::spawn_local(async move {
+            let _ = read_head(&mut far).await;
+            let _ = far.write_all(&response).await;
+            let _ = far.shutdown().await;
+        }));
+        Ok(near)
+    }
+
+    async fn connect_upstream(&self) -> io::Result<DuplexStream> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+}
+
+/// Runs one plain HTTP/1.1 `GET` request through [`serve`] against `response`,
+/// returning the bytes received by the browser, the [`Served`] outcome, and the
+/// number of non-empty `poll_write` calls made to the browser stream.
+fn run_counting_plain_response(response: Vec<u8>) -> (String, Served, usize) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let network = OwnedResponseNetwork { response };
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        "GET http://192.31.196.1/asset HTTP/1.1\r\nHost: 192.31.196.1\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n",
+        authorization()
+    );
+    let (mut browser, relayed) = duplex(1 << 18);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counting = CountingStream {
+        inner: relayed,
+        writes: Arc::clone(&writes),
+    };
+    let driving = async {
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        browser.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8(answer).unwrap()
+    };
+    let local = tokio::task::LocalSet::new();
+    let (answer, served) =
+        goodfetch_test_support::runtime().block_on(local.run_until(async {
+            tokio::join!(driving, serve(counting, &relaying, &network, &told))
+        }));
+    (answer, served, writes.load(Ordering::Relaxed))
+}
+
+/// A small fixed-length (`<= 16 KiB`) HTTP/1.1 response whose body is already
+/// buffered with its headers is coalesced into a single browser write.
+#[test]
+fn small_fixed_length_response_coalesces_headers_and_buffered_body_into_one_write() {
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello world!";
+    let (answer, served, writes) = run_counting_plain_response(response.as_bytes().to_vec());
+
+    assert_eq!(answer, response);
+    assert_eq!(
+        served,
+        Served::Relayed {
+            up: "GET /asset HTTP/1.1\r\nHost: 192.31.196.1\r\n\r\n".len() as u64,
+            down: response.len() as u64,
+        }
+    );
+    assert_eq!(
+        writes, 1,
+        "small fixed-length response must coalesce headers + buffered body into 1 write, got {writes}"
+    );
+}
+
+/// A fixed-length HTTP/1.1 response larger than 16 KiB streams headers
+/// separately from its body rather than buffering the body.
+#[test]
+fn large_fixed_length_response_streams_headers_separately_from_body() {
+    let body = "x".repeat(20 * 1024);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (answer, served, writes) = run_counting_plain_response(response.as_bytes().to_vec());
+
+    assert_eq!(answer, response);
+    assert_eq!(
+        served,
+        Served::Relayed {
+            up: "GET /asset HTTP/1.1\r\nHost: 192.31.196.1\r\n\r\n".len() as u64,
+            down: response.len() as u64,
+        }
+    );
+    assert!(
+        writes >= 2,
+        "large fixed-length response (> 16 KiB) must stream headers separately, got {writes} write(s)"
+    );
+}
+
+/// A `Transfer-Encoding: chunked` HTTP/1.1 response streams headers separately
+/// from its chunked body.
+#[test]
+fn chunked_response_streams_headers_separately_from_chunks() {
+    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let (answer, served, writes) = run_counting_plain_response(response.as_bytes().to_vec());
+
+    assert_eq!(answer, response);
+    assert_eq!(
+        served,
+        Served::Relayed {
+            up: "GET /asset HTTP/1.1\r\nHost: 192.31.196.1\r\n\r\n".len() as u64,
+            down: response.len() as u64,
+        }
+    );
+    assert!(
+        writes >= 2,
+        "chunked response must stream headers separately from chunks, got {writes} write(s)"
+    );
+}
+
+/// When an origin declares a small `Content-Length`, writes only a partial body,
+/// and closes before completing it, the relay delivers the headers and every
+/// partial byte before closing so the browser reports a truncated body instead
+/// of an empty response (ADR 0118).
+#[test]
+fn truncated_small_fixed_length_response_delivers_headers_and_partial_body_before_closing() {
+    let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial-body";
+    let (answer, served, _writes) = run_counting_plain_response(truncated.as_bytes().to_vec());
+
+    assert_eq!(answer, truncated);
+    assert_eq!(served, Served::Failed);
+}
+
+/// In-memory [`Network`] that writes response headers, waits on `release_body`
+/// (which the browser signals only after receiving the headers), then writes
+/// the body — proving slow-trickle small fixed-length responses do not stall TTFB.
+struct SplitResponseNetwork {
+    head: Vec<u8>,
+    body: Vec<u8>,
+    release_body: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Network for SplitResponseNetwork {
+    type Stream = DuplexStream;
+
+    async fn resolve(&self, host: &str, port: u16) -> Option<Resolved> {
+        let address = host.parse::<IpAddr>().ok()?;
+        Some(Resolved {
+            addresses: vec![SocketAddr::new(address, port)],
+        })
+    }
+
+    async fn connect(&self, _address: SocketAddr) -> io::Result<DuplexStream> {
+        let (near, mut far) = duplex(1 << 16);
+        let head = self.head.clone();
+        let body = self.body.clone();
+        let release_body = std::sync::Arc::clone(&self.release_body);
+        drop(tokio::task::spawn_local(async move {
+            let _ = read_head(&mut far).await;
+            let _ = far.write_all(&head).await;
+            release_body.notified().await;
+            let _ = far.write_all(&body).await;
+            let _ = far.shutdown().await;
+        }));
+        Ok(near)
+    }
+
+    async fn connect_upstream(&self) -> io::Result<DuplexStream> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+}
+
+/// When an origin sends headers for a small fixed-length response before its
+/// body arrives, the relay forwards the headers immediately without waiting for
+/// the body.
+#[test]
+fn split_small_fixed_length_response_forwards_headers_before_body_arrives() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n";
+    let body = "hello world!";
+    let release_body = Arc::new(Notify::new());
+    let network = SplitResponseNetwork {
+        head: head.as_bytes().to_vec(),
+        body: body.as_bytes().to_vec(),
+        release_body: Arc::clone(&release_body),
+    };
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        "GET http://192.31.196.1/trickle HTTP/1.1\r\nHost: 192.31.196.1\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n",
+        authorization()
+    );
+    let (mut browser, relayed) = duplex(1 << 16);
+    let driving = async {
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let got_head = read_head(&mut browser).await;
+        assert_eq!(got_head, head);
+        // Only now release the origin's body bytes: if `answer` had awaited
+        // the body before flushing headers, `read_head` above would have stalled.
+        release_body.notify_one();
+        let mut got_body = vec![0_u8; body.len()];
+        browser.read_exact(&mut got_body).await.unwrap();
+        String::from_utf8(got_body).unwrap()
+    };
+    let local = tokio::task::LocalSet::new();
+    let (got_body, served) = goodfetch_test_support::runtime()
+        .block_on(local.run_until(async {
+            tokio::join!(driving, serve(relayed, &relaying, &network, &told))
+        }));
+
+    assert_eq!(got_body, body);
+    assert_eq!(
+        served,
+        Served::Relayed {
+            up: "GET /trickle HTTP/1.1\r\nHost: 192.31.196.1\r\n\r\n".len() as u64,
+            down: (head.len() + body.len()) as u64,
+        }
+    );
+}

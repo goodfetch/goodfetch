@@ -11,7 +11,6 @@
 //! judged the same way, so no document is read twice for it. A page later
 //! loaded on a domain blocking was learned off for is recorded too.
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
 use goodfetch_protocol::page::PageResponse;
@@ -24,6 +23,8 @@ use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
 use crate::interception::{self, Lists};
+use crate::navigation_provenance::NavigationKey;
+use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination, NavigationArrived};
 use crate::recovery;
 use crate::sessions::{OpenPage, PageEvent};
@@ -56,6 +57,15 @@ pub(super) struct FirstLoad<'a> {
     pub(super) consent_observed: ConsentObserved,
 }
 
+/// The second load's judged document returned by [`Pages::judged_again_opt`].
+struct RetriedLoad {
+    response: PageResponse,
+    loader: Option<String>,
+    judged: Result<(), CallError>,
+    block: Option<Block>,
+    consent_observed: ConsentObserved,
+}
+
 impl Pages {
     /// Answers the navigation of the page `page_id` whose first load is
     /// `first`: loaded once more with blocking off when blocking may have
@@ -77,8 +87,18 @@ impl Pages {
             touched,
             ..
         } = &first;
+        let loader_id = match &first.consent_observed {
+            ConsentObserved::Detected {
+                loader: Some(loader),
+            } => loader.clone(),
+            _ => page.owner.events().document().map_or_else(
+                || PageEvents::loader_of(&response.request_id).to_owned(),
+                |(loader, _, _)| loader,
+            ),
+        };
         let loaded = |domain| Loaded {
             page_id,
+            loader_id: &loader_id,
             session: &page.session,
             url: &response.url,
             domain,
@@ -92,12 +112,11 @@ impl Pages {
                 }
             }
             Lists::LearnedOff(domain) => {
-                trace::counted_provenance(
-                    &page.run,
-                    Row::NavigationProvenanceEntries,
-                    loaded(Some(&domain)).learned(),
-                )
-                .await;
+                let key = NavigationKey::new(page_id.clone(), loader_id.clone());
+                page.run
+                    .navigation_provenance
+                    .record_filter_list_learned(&key);
+                trace::provenance_with(&page.run.trace, || loaded(Some(&domain)).learned()).await;
             }
             Lists::Off => {}
         }
@@ -156,20 +175,57 @@ impl Pages {
         drop(lists_off);
         let reason = Reason::Challenge(block.clone());
         let passed = match &loaded {
-            Ok(Some((_, judged, retry_block, _))) => {
-                judged.is_ok() && passed(&reason, judged, retry_block.as_ref())
+            Ok(Some(retried)) => {
+                retried.judged.is_ok() && passed(&reason, &retried.judged, retried.block.as_ref())
             }
             _ => false,
         };
-        self.retried(page_id, page, first_url, reason, passed).await;
+        let retry_loader = match &loaded {
+            Ok(Some(retried)) => retried
+                .loader
+                .clone()
+                .unwrap_or_else(|| PageEvents::loader_of(&retried.response.request_id).to_owned()),
+            _ => page
+                .owner
+                .events()
+                .document()
+                .map(|(loader, _, _)| loader)
+                .unwrap_or_default(),
+        };
+        self.retried(page_id, page, &retry_loader, first_url, reason, passed)
+            .await;
         match loaded {
-            Ok(Some((response, judged, retry_block, consent_observed))) => {
+            Ok(Some(retried)) => {
+                let RetriedLoad {
+                    response,
+                    judged,
+                    block: retry_block,
+                    consent_observed,
+                    ..
+                } = *retried;
                 if passed {
                     Ok(ChallengeRetryResult::Cleared {
                         response,
                         consent_observed,
                     })
                 } else {
+                    if let ConsentObserved::Detected {
+                        loader: detected_loader,
+                    } = consent_observed
+                    {
+                        let walls = page.owner.consent_walls();
+                        match detected_loader.as_deref() {
+                            Some(consent_loader) => walls.detected_for(consent_loader),
+                            None => walls.detected(),
+                        }
+                        let (_, limit) = &page.action_timeout;
+                        let _ = walls.verdict(*limit, page.clock).await;
+                    } else if page.owner.consent_walls().pending() {
+                        let (_, limit) = &page.action_timeout;
+                        let _ = page.owner.consent_walls().verdict(*limit, page.clock).await;
+                    }
+                    recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader))
+                        .await;
                     Ok(ChallengeRetryResult::NotCleared {
                         response,
                         judged,
@@ -191,15 +247,7 @@ impl Pages {
         again: Destination<'_>,
         navigated: NavigationArrived,
         events: Option<&Events>,
-    ) -> Result<
-        Option<(
-            PageResponse,
-            Result<(), CallError>,
-            Option<Block>,
-            ConsentObserved,
-        )>,
-        CallError,
-    > {
+    ) -> Result<Option<Box<RetriedLoad>>, CallError> {
         let NavigationArrived {
             arrived: landed,
             read_encoding,
@@ -234,7 +282,13 @@ impl Pages {
             )
             .await?;
         let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
-        Ok(Some((response, judged, block, consent_observed)))
+        Ok(Some(Box::new(RetriedLoad {
+            response,
+            loader,
+            judged,
+            block,
+            consent_observed,
+        })))
     }
 
     /// Loads the page `page_id` once more with its Filter lists off, since
@@ -284,14 +338,38 @@ impl Pages {
         };
         drop(lists_off);
         let passed = match &loaded {
-            Ok(Some((_, judged, block, _))) => passed(&reason, judged, block.as_ref()),
+            Ok(Some(retried)) => passed(&reason, &retried.judged, retried.block.as_ref()),
             _ => false,
         };
-        self.retried(page_id, page, &first.response.url, reason, passed)
-            .await;
-        let Some((response, judged, block, consent_observed)) = loaded? else {
+        let retry_loader = match &loaded {
+            Ok(Some(retried)) => retried
+                .loader
+                .clone()
+                .unwrap_or_else(|| PageEvents::loader_of(&retried.response.request_id).to_owned()),
+            _ => PageEvents::loader_of(&first.response.request_id).to_owned(),
+        };
+        self.retried(
+            page_id,
+            page,
+            &retry_loader,
+            &first.response.url,
+            reason,
+            passed,
+        )
+        .await;
+        let Some(retried) = loaded? else {
             return Ok((Navigated { response: None }, ConsentObserved::None));
         };
+        let RetriedLoad {
+            response,
+            judged,
+            block,
+            consent_observed,
+            ..
+        } = *retried;
+        if judged.is_err() || block.is_some() {
+            recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader)).await;
+        }
         if let Some(block) = block {
             let received = self
                 .events(page_id)?
@@ -319,26 +397,21 @@ impl Pages {
         again: Destination<'_>,
         navigated: NavigationArrived,
         events: &Events,
-    ) -> Result<
-        Option<(
-            PageResponse,
-            Result<(), CallError>,
-            Option<Block>,
-            ConsentObserved,
-        )>,
-        CallError,
-    > {
+    ) -> Result<Option<Box<RetriedLoad>>, CallError> {
         self.judged_again_opt(page_id, page, again, navigated, Some(events))
             .await
     }
 
     /// Records in Provenance that the page `page_id`'s document at `url`
     /// was loaded once more with blocking off for `reason`, and whether that
-    /// load `passed`, which learns blocking off for its domain.
+    /// load `passed`, which learns blocking off for its domain. Accounted
+    /// separately from C4's ordinary and consent Provenance bounds (ADR 0047,
+    /// ADR 0140 Q4).
     async fn retried(
         &self,
         page_id: &PageId,
         page: &OpenPage,
+        loader_id: &str,
         url: &str,
         reason: Reason,
         passed: bool,
@@ -348,18 +421,18 @@ impl Pages {
         } else {
             interception::domain_key(url)
         };
+        let key = NavigationKey::new(page_id.clone(), loader_id);
+        page.run
+            .navigation_provenance
+            .record_filter_list_retry(&key);
         let loaded = Loaded {
             page_id,
+            loader_id,
             session: &page.session,
             url,
             domain: domain.as_deref(),
         };
-        trace::counted_provenance(
-            &page.run,
-            Row::NavigationProvenanceEntries,
-            loaded.retried(&reason, passed),
-        )
-        .await;
+        trace::provenance_with(&page.run.trace, || loaded.retried(&reason, passed)).await;
     }
 }
 
@@ -436,6 +509,7 @@ fn passed(reason: &Reason, judged: &Result<(), CallError>, block: Option<&Block>
 /// The page whose document a Provenance entry names.
 struct Loaded<'a> {
     page_id: &'a PageId,
+    loader_id: &'a str,
     session: &'a SessionId,
     /// Its document's URL.
     url: &'a str,
@@ -465,6 +539,7 @@ impl Loaded<'_> {
         json!({
             "action": BLOCKING_OFF,
             "page_id": self.page_id,
+            "loader_id": self.loader_id,
             "session_id": self.session,
             "url": self.url,
             "domain": self.domain,

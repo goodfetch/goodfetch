@@ -132,6 +132,8 @@ Limits that fail the merge gate. Generated from [`ci/quality-register.toml`](ci/
 | Generated code | current | `xtask codegen --check` (`just lint`) | merge gate |
 | Feature declarations | inventory current, every declaration known | `xtask features check` (Quick) and `just features-tests` (Pre-merge), [Feature coverage](#feature-coverage) | merge gate |
 | Quality register | no drift from ADR 0140 or `xtask perf`'s ceilings ([Rules](#rules)) | `xtask register check` (`just lint`) | merge gate |
+| MCP `tools/list` byte and `o200k_base` token ceilings | 0 profiles above pinned `tools/list` wire-byte or `o200k_base` token ceilings (`browser` ≤ 143,000 B / 36,000 tok; `crawl` ≤ 172,000 B / 44,000 tok; `full` ≤ 253,000 B / 64,000 tok; Spec #4664 / #4729) | `goodfetch-mcp::tests::per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed` (`just test quick`, `just quick`) | merge gate |
+| MCP zero inline base64 in text and `structuredContent` | 0 raw base64 image bytes in `ContentBlock::text` or `structuredContent` (image bytes live solely in `ContentBlock::image`; Spec #4664 / #4729) | `goodfetch-mcp::tests::zero_inline_base64_guard_passes_deduplicated_and_fails_closed_on_injected_base64` (`just test quick`, `just quick`) | merge gate |
 
 #### Counted work
 
@@ -191,9 +193,19 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `E5.file_opens` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `E6.transactions` | E6 | B1, B2 | `marginal_slope` | `counts_fast` | 0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share) | 0 | must not grow | 0 | — |
 | `E6.opens` | E6 | B1, B2 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `C2.closed_root_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 3 | 2 | must not grow | 0 | — |
+| `C5.cache_lookups` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.473 | must not grow | 0 | — |
+| `C5.cache_file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C5.cache_body_writes` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C5.body_reads` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.7 | must not grow | 0 | — |
+| `C5.charset_refetches` | C5 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
 | `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `F5.calls` | F5 | B1 | `marginal_slope` | `counts_fast` | 1 each | 1 | must not grow | 0 | — |
 | `F5.builds` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F6.opens` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F6.transactions` | F6 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `F6.writer_reads` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F6.postgres_round_trips_per_batch` | F6 | B1 | `marginal_slope` | `counts_fast` | ≤ 3 | 3 | must not grow | 0 | — |
 
 ### Measured, not yet enforced
 
@@ -252,7 +264,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, press 4, scroll_collect 1; human-like input and typing not run yet (#1018, #1022) | must not grow | 0 | — |
 | `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
-| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | 1 | 1.167 | must not grow | 0 | X12 |
+| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 ordinary per navigation (+1 only when the Consent prompt runner actually acted; Filter-list retries separate; ADR 0140 Q4) | 1 | must not grow | 0 | — |
 | `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C5.spawns` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C5.matches` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.667 | must not grow | 0 | — |
@@ -309,29 +321,20 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `F1.clean_up_instructions` | F1 | B4 | `marginal_slope` | `counts_deep` | at most 40 % of spec #2164's base, which is this row's first figure (#2191) | 887064.563 | must not grow | 0.5 % | — |
 | `F1.selector_compilation_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 90883 | must not grow | 0.5 % | — |
 | `F1.generic_set_instructions` | F1 | B4 | `per_run` | `counts_deep` | no cap (ratchet) | 3108954 | must not grow | 0.5 % | — |
-| `C2.closed_root_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 3 | not run yet (#726) | must not grow | 0 | — |
 | `C2.live_view_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | not run yet (#1683) | must not grow | 0 | — |
 | `E1.handled_page_wire_share` | E1 | B1 | `marginal_slope` | `counts_deep` | no cap (the owner reads it) | 11.524 | must not grow | 0.5 % | — |
-| `C5.cache_lookups` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
-| `C5.cache_file_opens` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
-| `C5.cache_body_writes` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#796) | must not grow | 0 | — |
-| `C5.body_reads` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1291) | must not grow | 0 | — |
-| `C5.charset_refetches` | C5 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1783) | must not grow | 0 | — |
 | `C5.pauses_at_defaults` | C5 | B2 | `marginal_slope` | `counts_fast` | no cap: a Filter list is a rule, and this path's contract counts per paused request | 1.167 | must not grow | 0 | — |
 | `C7.hop_pages_opened` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the rule of where `auto` sends its HTTP from | 0 | must not grow | 0 | — |
 | `C7.hop_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 4 | must not grow | 0 | — |
 | `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 2 | must not grow | 0 | — |
 | `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | must not grow | 0 | — |
 | `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | must not grow | 0 | — |
-| `F6.opens` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |
-| `F6.transactions` | F6 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1121) | must not grow | 0 | — |
-| `F6.writer_reads` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |
 | `C6.file_opens` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C6.compilations` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C6.spawns` | C6 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C6.acknowledgements` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C6.seals` | C6 | B2 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1646) | must not grow | 0 | — |
-| `drift.reference` | meta | perf | `marginal_slope` | `perf` | ≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13 and 2026-12-09) | pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate | must not grow | 0 | — |
+| `drift.reference` | meta | perf | `marginal_slope` | `perf` | ≤ 1.10 (re-pinned post-#4662/#4663/#4664 baseline, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` / `--gating` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13, 2026-12-09, and #4729) | pinned at `3b5471df0d`, post-#4662/#4663/#4664 baseline (`ci/perf-reference.toml`, #4729) | must not grow | 0 | — |
 | `frontier.heap_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0134) | 5.24 (#2169, with the batch's visits memory holds until they are written; 4.14 without memory) | must not grow | 0 | — |
 | `frontier.heap_growth_per_url` | meta | perf | `marginal_slope` | `perf` | ≤ 8 (ADR 0142) | 0.02 (#2169) | must not grow | 0 | — |
 | `frontier.heap_before_spill` | meta | perf | `marginal_slope` | `perf` | ≤ 95 (ADR 0142) | 85.89 (#2169) | must not grow | 0 | — |
@@ -346,7 +349,6 @@ Dated gaps between today's code and ADR 0140 contracts. Each expires automatical
 | ID | Rule | Path | Reason | Owner | Expires | Removed by |
 |---|---|---|---|---|---|---|
 | X3 | `F1.bytes_allocated` | F1 | 234.45 bytes allocated per body byte against ADR 0134's 2 | Jean-Baptiste Manillier | 2027-01-30 | #2289 names its ticket or the reason it stays; if it stays, as X1 |
-| X12 | `C4.provenance_entries` | C4 | a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens) | Jean-Baptiste Manillier | 2027-01-30 | no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1 |
 | X20 | ADR 0071's +5 % comparison, ADR 0134's ceilings, and ADR 0140's `drift.reference` | all | `GATING` is `Informational` on per-PR merges until #1933 flips it to `Enforced` (extended by the owner on 2026-11-10, grilling of G-09, Qc; extended to `drift.reference` on 2026-12-09, ADR 0140, while `drift-reference-not-measured` always fails). Per owner decision `D3` (2026-11-30, #4217), every `T3` `xtask perf` or `counts --deep` red triggers mandatory single-test/benchmark regression bisect (`just t3-triage`) and a milestone-blocking regression ticket, ending any non-blocking ambiguity (stale Exceptions X19 and X39 were retired/closed under #1899 and #2164) | Jean-Baptiste Manillier | 2027-01-30 | #1933 |
 | X41 | `E1.instructions`, `E1.bytes_allocated` | E1 | stdio cells `default` and `log_off` of B3 read over their limits under Callgrind/DHAT (`E1.instructions` 15264.2 / 15261.74 vs 14950.05; `E1.bytes_allocated` 2189.88 vs 2092.41); dedicated `E1.*.websocket` rows now hold WebSocket ceilings separately (#3629) | Jean-Baptiste Manillier | 2027-01-30 | #3628 |
 

@@ -220,3 +220,140 @@ fn the_json_at_the_depth_is_kept_as_its_innermost_record() {
 
     assert_eq!(kept["outcome"], "verified", "{kept}");
 }
+
+// --- Hostile DoS endpoints (`dos.test` and dedicated subhosts, #4680) ---
+
+#[rstest]
+#[case::subhost("slowloris.dos.test", "/")]
+#[case::dos_host("dos.test", "/slowloris")]
+fn slowloris_tarpit_trickles_headers_without_terminating_head(
+    #[case] host: &str,
+    #[case] path: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get_prefix(&proving_ground, host, path, 100);
+
+    let head = String::from_utf8_lossy(&arrived.bytes);
+    assert_eq!(arrived.status(), Some(200), "{head}");
+    assert!(
+        !arrived.bytes.windows(4).any(|window| window == b"\r\n\r\n"),
+        "Slowloris tarpit must never terminate the response head: {head}"
+    );
+    assert!(
+        head.contains("x-slowloris-pad-0: tarpit\r\n")
+            && head.contains("x-slowloris-pad-1: tarpit\r\n"),
+        "Slowloris tarpit must actively trickle header lines: {head}"
+    );
+    assert!(!arrived.closed_cleanly);
+}
+
+#[rstest]
+#[case::subhost("stalled-chunked.dos.test", "/")]
+#[case::dos_host("dos.test", "/stalled-chunked")]
+fn stalled_chunked_sends_first_chunk_then_stalls_without_terminating_chunk(
+    #[case] host: &str,
+    #[case] path: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get_within(
+        &proving_ground,
+        host,
+        path,
+        &[],
+        Some(std::time::Duration::from_millis(350)),
+    );
+
+    assert_eq!(arrived.status(), Some(200));
+    assert_eq!(
+        arrived.header("transfer-encoding").as_deref(),
+        Some("chunked")
+    );
+    let body = String::from_utf8_lossy(arrived.body());
+    assert!(
+        body.contains("<h1>stalled-chunked</h1>"),
+        "stalled chunked transfer must deliver an initial valid chunk: {body}"
+    );
+    assert!(
+        !arrived.body().ends_with(b"0\r\n\r\n"),
+        "stalled chunked transfer must omit the terminating zero chunk"
+    );
+    assert!(!arrived.closed_cleanly);
+}
+
+#[rstest]
+#[case::subhost("minified.dos.test", "/minified-5mib.html")]
+#[case::dos_host("dos.test", "/minified-5mib.html")]
+fn minified_html_endpoint_serves_exact_five_mib_single_line_html(
+    #[case] host: &str,
+    #[case] path: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get(&proving_ground, host, path, &[]);
+
+    assert_eq!(arrived.status(), Some(200));
+    assert_eq!(
+        arrived.header("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    let body = arrived.body();
+    assert_eq!(body.len(), 5 * 1024 * 1024);
+    assert!(!body.contains(&b'\n') && !body.contains(&b'\r'));
+    assert!(body.starts_with(b"<!doctype html>"));
+    assert!(body.ends_with(b"</html>"));
+}
+
+#[rstest]
+#[case::subhost("minified.dos.test", "/minified-5mib.json")]
+#[case::dos_host("dos.test", "/minified-5mib.json")]
+fn minified_json_endpoint_serves_exact_five_mib_single_line_valid_json(
+    #[case] host: &str,
+    #[case] path: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get(&proving_ground, host, path, &[]);
+
+    assert_eq!(arrived.status(), Some(200));
+    assert_eq!(
+        arrived.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    let body = arrived.body();
+    assert_eq!(body.len(), 5 * 1024 * 1024);
+    assert!(!body.contains(&b'\n') && !body.contains(&b'\r'));
+    let parsed: Value = serde_json::from_slice(body).expect("5 MiB minified JSON must parse");
+    assert_eq!(parsed["kind"], "minified-5mib");
+}
+
+#[rstest]
+#[case::subhost("robots.dos.test")]
+#[case::dos_host("dos.test")]
+fn oversized_hostile_robots_txt_exceeds_rfc_9309_cap(#[case] host: &str) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get(&proving_ground, host, "/robots.txt", &[]);
+
+    assert_eq!(arrived.status(), Some(200));
+    assert_eq!(arrived.body().len(), 2 * 1024 * 1024);
+    let text = std::str::from_utf8(arrived.body()).expect("hostile robots.txt is UTF-8");
+    assert!(text.starts_with("User-agent: *\nDisallow: /disallowed\n"));
+    assert!(text.contains("Disallow: /trap-000000/*/*/*/*/*/end$\n"));
+    assert!(text.ends_with("Disallow: /after-limit\n"));
+}
+
+#[test]
+fn robots_dos_subhost_serves_small_html_page_for_non_robots_paths() {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let arrived = raw_clients::get(&proving_ground, "robots.dos.test", "/page", &[]);
+
+    assert_eq!(arrived.status(), Some(200));
+    assert_eq!(
+        arrived.header("content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(arrived.body().len() < 1024);
+}

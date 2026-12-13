@@ -72,8 +72,9 @@ use super::party::relay_unreachable;
 use crate::egress_relay::answers::{AUTHENTICATE, ESTABLISHED, USERNAME, failed};
 use crate::egress_relay::deadlines::{HEAD_DEADLINE, within, within_or_none};
 use crate::egress_relay::head::{self, HEAD_LIMIT, Head, Target, Unread};
+use crate::egress_relay::leg::Leg;
 use crate::egress_relay::serve::{Met, socks5_request};
-use crate::egress_relay::{ByAuthority, Outcomes, authority_of, connect_deadline};
+use crate::egress_relay::{ByAuthority, Outcomes, authority_of, connect_deadline, enable_nodelay};
 use crate::proxy_provider::{Ahead, ProviderAnswer, ProxyUsage};
 
 /// How long the relay waits before it accepts again after an error that is
@@ -107,12 +108,24 @@ pub(crate) struct Credentials {
     pub(crate) password: SecretString,
 }
 
+/// TLS settings for an `https://` upstream HTTP proxy: its host name for SNI
+/// and certificate verification, and the shared rustls configuration built once
+/// when the Session opened from the Run's `Trust` (ADR 0042).
+pub(crate) struct UpstreamTls {
+    pub(crate) host: String,
+    pub(crate) config: Arc<rustls::ClientConfig>,
+}
+
 /// How the relay reaches the proxy.
 pub(crate) enum Mode {
     /// A SOCKS5 proxy, authenticating with these credentials, if any.
     Socks5 { credentials: Option<Credentials> },
-    /// An HTTP proxy, given this `Proxy-Authorization` value, if any.
-    Http { authorization: Option<SecretString> },
+    /// An HTTP or HTTPS proxy, given this `Proxy-Authorization` value, if any,
+    /// and TLS settings when the proxy scheme is `https://`.
+    Http {
+        authorization: Option<SecretString>,
+        tls: Option<UpstreamTls>,
+    },
 }
 
 /// The `Proxy-Authorization` value of `username` and `password`'s Basic
@@ -155,13 +168,33 @@ struct Upstream {
 }
 
 impl Upstream {
-    /// A connection to the first of the proxy's addresses that opens, each
+    /// A connection to the first of the proxy's addresses that opens (and, for
+    /// an `https://` HTTP proxy, completes its verified TLS handshake), each
     /// within the connect deadline; none when none opened.
-    async fn connect(&self) -> Option<TcpStream> {
+    async fn connect(&self) -> Option<Leg> {
+        let tls = match &self.mode {
+            Mode::Http { tls, .. } => tls.as_ref(),
+            Mode::Socks5 { .. } => None,
+        };
         for address in &self.addresses {
-            let connecting = TcpStream::connect(*address);
-            if let Ok(stream) = within(&self.clock, self.connect_deadline, connecting).await {
-                return Some(stream);
+            let connecting = async {
+                let tcp = TcpStream::connect(*address).await?;
+                enable_nodelay(&tcp);
+                match tls {
+                    Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config))
+                        .await
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                %error,
+                                proxy = %tls.host,
+                                "the proxy relay could not open TLS to the upstream proxy"
+                            );
+                        }),
+                    None => Ok(Leg::Plain(tcp)),
+                }
+            };
+            if let Ok(leg) = within(&self.clock, self.connect_deadline, connecting).await {
+                return Some(leg);
             }
         }
         None
@@ -348,6 +381,7 @@ fn one_connections(error: &std::io::Error) -> bool {
 /// client gave the relay's credentials; a client that sends no whole
 /// request head within [`HEAD_DEADLINE`] is dropped.
 async fn relay(mut client: TcpStream, upstream: &Upstream) {
+    enable_nodelay(&client);
     let reading = head::read(&mut client);
     let Some(read) = within_or_none(&upstream.clock, HEAD_DEADLINE, reading).await else {
         return;
@@ -382,7 +416,7 @@ async fn relay(mut client: TcpStream, upstream: &Upstream) {
         Mode::Socks5 { credentials } => {
             socks5(client, &head, &rest, upstream, credentials.as_ref()).await;
         }
-        Mode::Http { authorization } => {
+        Mode::Http { authorization, .. } => {
             let authorization = authorization
                 .as_ref()
                 .map(secrecy::ExposeSecret::expose_secret);
@@ -599,7 +633,7 @@ fn refused() -> std::io::Error {
 /// [`Tallied::cover_down`], and it reads and writes no byte they did not
 /// cover.
 struct Tallied {
-    stream: TcpStream,
+    stream: Leg,
     /// What the bytes sent to the proxy are charged ahead to.
     up: Option<Ahead>,
     /// What the bytes read from the proxy are charged ahead to.
@@ -607,7 +641,7 @@ struct Tallied {
 }
 
 impl Tallied {
-    fn new(stream: TcpStream, usage: Option<&Arc<ProxyUsage>>) -> Self {
+    fn new(stream: Leg, usage: Option<&Arc<ProxyUsage>>) -> Self {
         Self {
             stream,
             up: usage.map(ProxyUsage::ahead),
@@ -622,7 +656,8 @@ impl Tallied {
         {
             return Err(refused());
         }
-        self.write_all(bytes).await
+        self.write_all(bytes).await?;
+        self.flush().await
     }
 
     /// Charges ahead up to `bytes` the proxy is about to answer, read one
@@ -713,7 +748,7 @@ async fn pass(browser: TcpStream, proxy: Tallied) -> std::io::Result<()> {
         mut up,
         mut down,
     } = proxy;
-    let (mut from_proxy, mut to_proxy) = stream.into_split();
+    let (mut from_proxy, mut to_proxy) = tokio::io::split(stream);
     let (mut from_browser, mut to_browser) = browser.into_split();
     let upload = async {
         let mut chunk = vec![0; CHUNK];
@@ -740,6 +775,7 @@ async fn pass(browser: TcpStream, proxy: Tallied) -> std::io::Result<()> {
                 }
                 unsent = &unsent[written..];
             }
+            to_proxy.flush().await?;
         }
     };
     let download = async {

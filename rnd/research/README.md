@@ -1,101 +1,46 @@
-# Index of competitive research and benchmarks
+# Goodfetch Research Knowledge Base
 
-**Research of October 7, 2026.** This index brings together the market notes, technical analyses, audits of published benchmarks and conclusions used to design Goodfetch. The reports contain their sources, inspected versions/commits and limitations.
+This directory is the domain-structured R&D knowledge base for Goodfetch — covering **Foxhound** (crawling and extraction) and **Collie** (browser automation). It consolidates market studies, competitive intelligence, performance engineering wikis, anti-bot research, engine and driver architecture audits, SDK/API design evidence, test-harness studies, and engineering-method analyses.
 
-**Benchmark status:** the initial notes analyze public protocols and results. The following phase built the [local lab](../lab/README.md) and ran controlled campaigns on crawling, browser primitives and storage. These exploratory measurements qualify configurations on fixtures; they constitute neither a ranking of all the players listed nor proof of universal superiority.
+> **Boundary note:** Everything under `rnd/` is R&D research, desk evidence, and empirical measurement for design inspiration — it sets no product contract on its own. Authoritative product decisions and repository rules live in [`docs/adr/`](../../docs/adr/), [`GLOSSARY.md`](../../GLOSSARY.md), [`STYLE.md`](../../STYLE.md), [`TESTING.md`](../../TESTING.md), and [`AGENTS.md`](../../AGENTS.md). Retired private legal assessments from October 2026 remain outside the repository per ADR 0150; their public technical and governance conclusions are consolidated in the [Anti-Bot Reference Wiki](anti-bot-and-web-access/wiki/README.md).
 
-## 1. Overview documents
+## Research Domains
 
-- [Commercial mapping](2026-10-07-commercial-landscape.md): the market and service models.
-- [Stagehand / Crawlee / Spider comparison](2026-10-07-stagehand-crawlee-spider-comparison.md): differences in contracts and overlaps.
-- [Crawl, pools and workers matrix](2026-10-07-crawl-capability-matrix.md) and [agents, plans and repair matrix](2026-10-07-agent-capability-matrix.md): the consolidated capabilities.
-- [Audit of public benchmarks](2026-10-07-benchmark-audit-followup.md): how existing figures were produced.
-- [Performance and evidence protocol](2026-10-07-benchmark-and-runtime.md): the proposed comparison protocol.
+| Domain | Index | Files | Focus |
+| --- | --- | ---: | --- |
+| **1. Competition** | [`competition/README.md`](competition/README.md) | 47 | Foxhound and Collie competitive landscapes, hands-on comparative audits, codebase deep dives, Rust/OSS competitor reviews, Kennel competitors, and archived Oct 2026 baselines |
+| **2. Market & Cloud** | [`market-and-cloud/README.md`](market-and-cloud/README.md) | 38 | 421 coded market demand signals, GTM/marketing strategy, product packaging and positioning, Goodfetch Cloud architecture and unit economics, and hybrid burst design |
+| **3. Performance & Benchmarks** | [`performance-and-benchmarks/README.md`](performance-and-benchmarks/README.md) | 169 | Universal Performance Testing Wiki (26 core pages + cross-model review kit), 2026 SOTA performance suite gap audit, M1/M2 benchmark reports, peak-memory and thread-default studies, and historical performance archive |
+| **4. Anti-Bot & Web Access** | [`anti-bot-and-web-access/README.md`](anti-bot-and-web-access/README.md) | 16 | Anti-Bot Reference Wiki (14 pages across 9 technical/legal/governance domains), upgrade-edge analysis, and the `/antibot-watch` monitoring workflow |
+| **5. Architecture & Engines** | [`architecture-and-engines/README.md`](architecture-and-engines/README.md) | 77 | Crawler pipelines, frontier persistence, filter-list blocking, runtime state and sinks, browser drivers and interop, Kennel desktop architecture, and multi-model architecture reviews |
+| **6. AI, SDK & APIs** | [`ai-sdk-and-apis/README.md`](ai-sdk-and-apis/README.md) | 34 | Competitor consumer API evidence, multi-language SDK design guidelines, contractual SDK API specifications with 12 golden scenarios and writability checks, AI browser frameworks, LLM crates, and JS sandboxes |
+| **7. Testing & CI** | [`testing-and-ci/README.md`](testing-and-ci/README.md) | 18 | Merge-gate and test-harness deep bottleneck audits, SOTA CI harness research, L1/L2 resume blueprint, test-strategy literature and competitor surveys, and per-surface testing domains |
+| **8. Engineering Methods** | [`engineering-methods/README.md`](engineering-methods/README.md) | 21 | Maintainable agent-authored code controls, whole-tree slop audits, task granularity, cross-cutting LLM planning failure studies, agent skills evaluation, and operator tooling |
 
-The current product proposals are in the [consolidated report](../proposals/proposition-goodfetch.md) and the [R&D plan](../plan/rd-plan.md). They build on this research, without turning its conclusions into already demonstrated performance.
+*File counts include each domain's `README.md` (420 files across the 8 domains, plus this root index).*
 
-## 2. Market and competitor families
+## Embedded Reference Wikis & Local Lab
 
-| Report | Content |
+- **[Universal Application Performance Testing Wiki](performance-and-benchmarks/wiki/index.md)** (`performance-and-benchmarks/wiki/`, 26 core pages + cross-model review kit): cross-model triangulated engineering reference covering measurable dimensions, hardware/OS metrology, statistical rigor, language/runtime benchmarks, E2E blueprints, OSS tools catalog, playbooks, 76 benchmarking crimes, verification ledger, glossary, and primary bibliography.
+- **[Anti-Bot Reference Wiki](anti-bot-and-web-access/wiki/README.md)** (`anti-bot-and-web-access/wiki/`, 14 pages): nine-domain reference covering web-access governance, TLS/QUIC/HTTP fingerprinting, browser fingerprint consistency, CDP/automation protocol leaks, behavioral biometrics, IP/proxy infrastructure, WAFs and challenges, counter-techniques, measurement/legal governance, methodology, glossary, freshness changelog, and monitored sources (refreshed via [`/antibot-watch`](../../.agents/skills/antibot-watch/SKILL.md)).
+- **[Comparative Measurement Lab](../lab/README.md)** (`rnd/lab/`): runnable local benchmark harnesses, competitor fixtures, and October 2026 qualification campaigns ([qualification report](../lab/reports/qualification-2026-10-07.md), [workflow qualification](../lab/reports/workflow-2026-10-08.md)).
+
+## Latest Canonical Entry Points by Domain
+
+| Domain | Canonical Starting Points |
 | --- | --- |
-| [Commercial landscape](2026-10-07-commercial-landscape.md) | 64 players, products or families: hosted browsers, agents, collection/extraction, proxies, data platforms and RPA; Browserbase, Apify, Spider, Browser Use, ScrapingBee, Firecrawl and niche players; offerings, observed price units and OSS/cloud boundaries |
-| [Browser and agent frameworks](2026-10-07-browser-frameworks.md) | Stagehand, Browser Use, Skyvern, Magnitude, AgentQL, agent-browser, recorder/replay and alternatives; versions, architectures, licenses and limitations |
-| [Crawl engines](2026-10-07-crawl-engines.md) | Crawlee, Spider, Scrapy, Colly, Crawl4AI, Firecrawl, Scrapling and other engines; HTTP/browser, scheduling, workers, persistence and extraction |
-| [Platforms and services](2026-10-07-product-platform-options.md) | React/shadcn console, Vite/Next, native macOS, daemon/SDK/MCP, local/cloud and operations/monetization; Apify, Browserbase, Spider and Firecrawl references |
-| [Initially consolidated research and direction](2026-10-07-direction-goodfetch.md) | Synthesis of the market investigations and mechanisms adopted; extended by the current design dossier |
+| **Competition** | [Foxhound Comparative Audit (2026-12-12)](competition/2026-12-12-foxhound-comparative-audit/README.md) · [OSS Competitive Landscape (2026-12-02)](competition/2026-12-02-oss-competitors-landscape.md) · [Competitor Codebase Design (2026-10-18)](competition/2026-10-18-competitor-codebase-design.md) |
+| **Market & Cloud** | [Hybrid Burst (2026-10-24)](market-and-cloud/hybrid-burst/README.md) · [Goodfetch Cloud Architecture & Economics (2026-10-14)](market-and-cloud/cloud-economics/2026-10-14-goodfetch-cloud-architecture-and-economics.md) · [Market Demand Synthesis — 421 Signals](market-and-cloud/demand-421-signals/README.md) |
+| **Performance & Benchmarks** | [Performance Testing Wiki (26 pages)](performance-and-benchmarks/wiki/index.md) · [SOTA Perf Suite & 3-Model Gap Audit (2026-12-09)](performance-and-benchmarks/2026-12-09-sota-perf-suite-and-3model-gap-audit.md) · [M1/M2 Benchmark Report (2026-12-12)](performance-and-benchmarks/2026-12-12-m1-m2-benchmark-report.md) · [Perf Architecture Assessment (2026-12-12)](performance-and-benchmarks/2026-12-12-perf-architecture-assessment.md) |
+| **Anti-Bot & Web Access** | [Anti-Bot Reference Wiki (14 pages)](anti-bot-and-web-access/wiki/README.md) · [Anti-Bot Upgrade Edges (2026-12-08)](anti-bot-and-web-access/2026-12-08-anti-bot-upgrade-edges.md) |
+| **Architecture & Engines** | [Architecture Entropy Map (2026-12-01)](architecture-and-engines/audits/2026-12-01-arch-entropy-map.md) · [Filter Lists: Blocking Without Pause (2026-11-12)](architecture-and-engines/crawl-and-storage/2026-11-12-filter-lists-blocking-without-pause.md) · [Crawler Frontier Persistence (2026-11-06)](architecture-and-engines/crawl-and-storage/2026-11-06-crawler-frontier-persistence.md) · [Driver Interop (2026-10-14)](architecture-and-engines/browsers-and-drivers/2026-10-14-driver-interop.md) |
+| **AI, SDK & APIs** | [SDK API Specifications](ai-sdk-and-apis/sdk-api-specs/README.md) · [Consumer API Synthesis (2026-10-14)](ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md) · [SDK Design Guidelines (2026-10-14)](ai-sdk-and-apis/sdk-design/2026-10-14-sdk-design-guidelines.md) |
+| **Testing & CI** | [Merge Gate & Test Harness Deep Audit (2026-12-02)](testing-and-ci/2026-12-02-harness-deep-audit.md) · [SOTA CI & Test Harness Research (2026-12-02)](testing-and-ci/2026-12-02-sota-ci-harness.md) · [Resume L1/L2 Blueprint (2026-12-02)](testing-and-ci/2026-12-02-resume-l1l2-blueprint.md) |
+| **Engineering Methods** | [Maintainable Agent Code Best Practices (2026-11-25)](engineering-methods/2026-11-25-maintainable-agent-code.md) · [Existing Code Slop Pass (2026-11-25)](engineering-methods/2026-11-25-existing-code-slop-pass.md) · [LLM Planning Cross-Cutting Failures (2026-10-31)](engineering-methods/2026-10-31-llm-planning-cross-cutting-failures/report.md) |
 
-**Scope:** broad coverage, with no claim to worldwide exhaustiveness nor an audit of every option of every repository. Not all the players listed were examined to the same depth. The features of a commercial service are not presumed to be present in its public repository.
+## Related R&D Folders
 
-## 3. Detailed technical analyses
-
-| Report | Questions addressed |
-| --- | --- |
-| [Stagehand / Crawlee / Spider: in-depth comparison](2026-10-07-stagehand-crawlee-spider-comparison.md) | Determinism/AI, adaptive HTTP, storage, sessions, concurrency, StagehandCrawler integration, limits of the comparisons and recommendations |
-| [Crawl, resources and workers matrix](2026-10-07-crawl-capability-matrix.md) | Frontier, discovery, recrawl, queues, leases, retries, pools, autoscaling, workers, outputs and licenses; deep dives on Katana and StormCrawler |
-| [Agents, plans and repair matrix](2026-10-07-agent-capability-matrix.md) | Browser primitives, perception/vision, references, agents, compilation, cache, validation, repair, CLI/MCP and license/cloud boundaries |
-| [Stagehand contracts and alternatives](2026-10-07-stagehand-alternatives-followup.md) | Published Stagehand 4.1.0: calls, cache, self-heal and differences from Playwright; alternatives, replay and result quality |
-| [Crawlee and Spider contracts](2026-10-07-crawlee-spider-contracts-followup.md) | TS and Python queues/retries/storage, Stagehand integration, Spider modes, visited versus frontier, workers and published Rust agent |
-| [Engines, workers and browsers](2026-10-07-engines-workers-browsers.md) | Table of the languages, runtimes, processes, drivers and browsers actually used |
-| [Language and architecture: level of consensus](2026-10-07-language-architecture-evidence.md) | Observed convergences, absence of universal consensus, SDK language versus engine and topology |
-| [Runtime ADR](../adr/0001-runtime-language.md) | Rust/Tokio proposal with SDK and CDP; alternatives, consequences and required qualification |
-| [ADR-002 access, identity and stealth](../adr/0002-access-identity-stealth.md) | `identified` (default), `standard` and full opt-in `stealth` profiles; open source/cloud split, CAPTCHA tiers, safeguards and qualification |
-| [Audited Reddit testimonials](2026-10-07-reddit-evidence-followup.md) | Identified threads/comments, sessions/costs/reliability; testimonials distinguished from comparative evidence |
-
-## 3a. Market demand
-
-| Document | Content |
-| --- | --- |
-| [Market demand synthesis](market/README.md) | 421 coded public signals (GitHub, Reddit, HN, reviews, 2025–2026 reports), ranking of pain points, needs by segment, price signals, competitors' strengths and misses; linked to the decisions D-segment, D-pricing and D-feature-priority. Willingness to pay not measured: interviews to be conducted |
-
-## 4. Benchmarks: documents and level of evidence
-
-| Document | Benchmarks or measurements examined | Status in this research |
-| --- | --- | --- |
-| [Audit of public benchmarks](2026-10-07-benchmark-audit-followup.md) | Spider versus Colly, the Node `crawler` package and wget; Stagehand 3.2.1 / Browser Use / Sentinel agent benchmark; Markdown/RAG crawler benchmark; Stagehand evaluations | Inspection of public methods, code and results, pinned commits; Node expression verified and JSON totals recalculated; benchmark tasks not run |
-| [Stagehand, CDP and latency](2026-10-07-stagehand-cdp-latency.md) | Published 50-action flow, Stagehand v4 batch versus Playwright, RTT and placement | Reading of the maintainers' result; one published run, not reproduced; no generalization to all tasks |
-| [Performance, runtime and evidence protocol](2026-10-07-benchmark-and-runtime.md) | Lightpanda benchmark; publications on memory/compilation/repair; BrowserGym/WebArena/WorkArena; cost, reliability and metrics | Source analysis and protocol proposal; illustrative figures explicitly identified; no Goodfetch benchmark run |
-| [Crawl engines](2026-10-07-crawl-engines.md) | Arguments and microbenchmarks of transports/engines, notably Impit and Spider | Figures and configurations from the sources analyzed; no proof of an overall Goodfetch gain |
-
-**Central interpretation:** the experiments do not all provide the same service. An HTTP crawl, a Markdown conversion and a multi-step agent cannot be ranked from a single pages-per-second table. The dossier seeks to identify asymmetries and missing evidence, rather than to declare a universal winner.
-
-## 5. Validation and context notes
-
-| Document | Role |
-| --- | --- |
-| [Stagehand usage](stagehand-usage.md) | Complementary context note on usage modes |
-
-## 6. Currency of the conclusions
-
-The first market and framework notes kept a small-team/release-in-3–6-months hypothesis. Their opening notice specifies that this constraint has been removed. The [consolidated dossier](../proposals/proposition-goodfetch.md), the [architecture](../proposals/architecture.md) and the [R&D plan](../plan/rd-plan.md) are more recent; the initial documents remain useful for sources and historical reasoning.
-
-Price data, versions and offerings are dated as of the survey; a later decision must revalidate items likely to have changed. The `sources_reviewed` counters refer to requested search results, including duplicates/discarded items, and are not a number of independent, experimentally validated sources.
-
-## 7. Comparative lab proposal
-
-The following request favors a **measurement lab before the console**: isolated installation of competitors, primitives, stress tests and evidence-based choice of engine/driver/placement. The initial report was followed by an [executable implementation](../lab/README.md). The version/competitor notes below describe their prior research phase; current measurements and limitations are distinguished in the lab.
-
-| Document | Role |
-| --- | --- |
-| [Trio versions and evidence](2026-10-07-lab-engine-evidence.md) | Crawlee, Spider-rs and Stagehand re-verified; v3/v4 compatibility, features, placement and limits of the published figures |
-| [Competitor shortlist](2026-10-07-lab-competitor-shortlist.md) | Playwright/Puppeteer/CDP Rust/Go baselines, crawlers, agents, alternative browsers and services; local/cloud and licenses distinguished |
-| [Lab test engineering](2026-10-07-lab-testing-engineering.md) | 26 primary sources: oracles, conformance, isolation, open/closed load, statistics, faults, reproducibility and CI |
-| [Storage engineering](2026-10-07-lab-storage-engineering.md) | 16 primary sources: JSON/JSONL, SQLite WAL FULL/NORMAL, batching, producers versus writers, sync, integrity and crashes |
-| [Operational lab](../lab/README.md) | Installation, backends, commands, protocol, campaigns, outputs and limits of evidence |
-| [Local results and architecture to prototype](../lab/reports/qualification-2026-10-07.md) | Campaigns run, verified throughput, batching/contention, explicit failures and limits of the language conclusions |
-| [Experimental coverage](../lab/docs/coverage-matrix.md) | Operational code versus backlog; gates before adopting an architecture |
-
-## 8. Integrated qualification — October 8, 2026
-
-- [Contract and method: workflow and shared SQLite](2026-10-08-workflow-and-shared-sqlite.md).
-- [Executed results: 153 qualified cells](../lab/reports/workflow-2026-10-08.md), with Node/Rust sync/Go, idempotent recovery and comparison of the Crawlee pool wake-up.
-
-## 9. Later research — October 2026
-
-| Report | Content |
-| --- | --- |
-| [Goodfetch Cloud architecture and economics](reports/Goodfetch%20Cloud%20architecture%20and%20economics.md) | How comparable clouds are built and priced, the open-source layers around frameworks, AWS runtime, isolation, networking and billing, input costs (proxies, CAPTCHAs, models), workload profiles, unit economics and a revenue model; notes and a runnable model in [research_notes](research_notes/Goodfetch%20Cloud%20architecture%20and%20economics/) |
-| [Tabbed Claude Code interfaces](reports/Tabbed%20Claude%20Code%20interfaces.md) | Whether any plugin, mod, GUI, IDE integration or terminal gives each Claude Code sub-agent its own interactive tab, as of October 13, 2026; tooling for the project's agents, not product research; notes in [research_notes](research_notes/Tabbed%20Claude%20Code%20interfaces/) |
-| [Competitor codebase design](reports/Competitor%20codebase%20design.md) | How Crawlee (JS and Python), Scrapy, Playwright, Stagehand, Browser Use and Spider organize their code at their heads of October 15, 2026 (Spider's of October 1): paradigm, layering, design patterns, duplication, contracts, errors and quality machinery, with a cross-project scorecard, what Goodfetch's rules already cover and seven candidate gaps; one note per project in [research_notes](research_notes/Competitor%20codebase%20design/) |
-| [Spider and Foxhound in `just compare`'s HTTP cells](2026-11-06-spider-gap.md) | Why Foxhound ran 12–14 times slower than Spider 2.53.9 on 2026-11-06: instructions, system calls and threads per page, the run-state and Politeness actors, and what each spec #1838 ticket recovers; behind ADR 0142 |
-| [How crawlers keep their frontier and crawl state](2026-11-06-crawler-frontier-persistence.md) | Where Scrapy, Crawlee, Heritrix, Nutch, StormCrawler, Colly, Spider and Firecrawl keep their seen set and queue, when they write it and what a crash loses; behind ADR 0142 |
-| [Filter lists blocking with no pause per request](2026-11-12-filter-lists-blocking-without-pause.md) | Whether `Network.setBlockedURLs`, Chromium's subresource filter, an extension's declarative rules or host matching in the egress relay can give the engine's Filter list verdicts with no pause per request, read in Chromium 156.0.8078.4, `adblock` 0.13.3 and uBO Lite; none is exact, the closest is a declarative-rules extension; for #2436 |
+- [`rnd/lab/`](../lab/README.md) — Executable comparative lab, harnesses, and qualification reports.
+- [`rnd/proposals/`](../proposals/proposition-goodfetch.md) — Early product and architecture proposals.
+- [`rnd/plan/`](../plan/rd-plan.md) — Initial R&D plan.
+- [`rnd/adr/`](../adr/0001-runtime-language.md) — Early draft R&D ADRs (superseded by [`docs/adr/`](../../docs/adr/)).

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tracemalloc
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,13 +25,16 @@ import anyio
 import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client._file_saving import (
+    CHUNKS_AHEAD,
     FileSaving,
+    iter_decoded_base64_chunks,
     save_file,
     write_file_whole,
 )
 from goodfetch_collie_client.connection import ClientConnection
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
+    EngineOutputInvalidError,
     FileWriteFailedError,
     PathNotWritableError,
 )
@@ -317,6 +322,10 @@ class PlayedEngine(ByteStream):
             json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n"
         )
 
+    async def play_raw(self, payload: bytes) -> None:
+        """Sends the Client raw framed bytes in one transport burst."""
+        await self._to_client_send.send(payload)
+
 
 async def connected(engine: PlayedEngine) -> ClientConnection:
     """A Connection to `engine`, past its hello."""
@@ -525,3 +534,132 @@ async def test_allows_leading_and_intermediate_current_dir_segments(
 
     assert (tmp_path / "out.json").read_bytes() == b"{}"
     assert (tmp_path / "dir" / "nested.json").read_bytes() == b"[]"
+
+
+async def test_streams_multi_megabyte_base64_transfer_with_bounded_decode_peak(
+    tmp_path: Path,
+) -> None:
+    """Multi-megabyte transfers stream cleanly and decode in bounded slices."""
+    engine = PlayedEngine()
+    connection = await connected(engine)
+    path = tmp_path / "large.bin"
+    # 4 MiB across 8 x 512 KiB chunks, with varied bytes to check integrity.
+    chunk_size = 512 * 1024
+    total_chunks = 8
+    expected_hash = hashlib.sha256()
+    raw_chunks = [
+        bytes((i * 31 + j) & 0xFF for j in range(chunk_size))
+        for i in range(total_chunks)
+    ]
+    for raw in raw_chunks:
+        expected_hash.update(raw)
+
+    async def save() -> None:
+        await save_file(
+            connection,
+            "download.save_as",
+            {"download_id": "d-mb"},
+            path,
+            call="save_as",
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(save)
+        call = await engine.next()
+        credit = await engine.next()
+        assert credit["params"] == {"id": call["id"], "credits": CHUNKS_AHEAD}
+        offset = 0
+        for raw in raw_chunks:
+            await engine.play(chunk(call["id"], offset, raw))
+            offset += len(raw)
+        for _ in range(total_chunks):
+            assert (await engine.next())["params"] == {"id": call["id"], "credits": 1}
+        await engine.play({"id": call["id"], "result": {"written": False}})
+
+    written = path.read_bytes()
+    assert len(written) == chunk_size * total_chunks
+    assert hashlib.sha256(written).hexdigest() == expected_hash.hexdigest()
+    assert names_in(tmp_path) == ["large.bin"]
+    await connection.close()
+
+    # Decoding a single 3 MiB base64 payload must slice incrementally rather than
+    # allocating a single 3 MiB decoded bytes object at once.
+    big_raw = (b"0123456789abcdef" * 64) * (3 * 1024)
+    big_b64 = base64.b64encode(big_raw).decode("ascii")
+    sliced_path = tmp_path / "sliced.bin"
+    saving = await FileSaving.create(sliced_path, call="save_as")
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        await saving.write_base64(big_b64)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    await saving.finish()
+    assert sliced_path.read_bytes() == big_raw
+    # Full-payload decode would allocate >= 3 MiB; bounded slicing stays < 1 MiB.
+    assert peak_bytes < 1024 * 1024, f"base64 decode peak too high: {peak_bytes} B"
+
+
+async def test_rejects_unbounded_chunk_flood_past_credit_bound(
+    tmp_path: Path,
+) -> None:
+    """Flooding more than `CHUNKS_AHEAD` chunks without credits aborts cleanly."""
+    engine = PlayedEngine()
+    connection = await connected(engine)
+    path = tmp_path / "bounded.bin"
+    path.write_bytes(b"original")
+    error: BaseException | None = None
+
+    async def save() -> None:
+        nonlocal error
+        error = await failure(
+            save_file(
+                connection,
+                "download.save_as",
+                {"download_id": "d-flood"},
+                path,
+                call="save_as",
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(save)
+        call = await engine.next()
+        await engine.next()
+        # Deliver CHUNKS_AHEAD + 4 chunks in a single transport burst so the
+        # synchronous notification callback cannot drain before exceeding bound.
+        burst = b"".join(
+            (
+                json.dumps(
+                    {"jsonrpc": "2.0", **chunk(call["id"], idx * 4, b"abcd")},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode()
+            for idx in range(CHUNKS_AHEAD + 4)
+        )
+        await engine.play_raw(burst)
+        # Answer any cancel or finish so the task group terminates promptly.
+        await engine.play({"id": call["id"], "result": {"written": False}})
+
+    assert isinstance(error, EngineOutputInvalidError)
+    assert path.read_bytes() == b"original"
+    assert names_in(tmp_path) == ["bounded.bin"]
+    await connection.close()
+
+
+def test_iter_decoded_base64_chunks_matches_b64decode_across_edge_cases() -> None:
+    """Sliced decoding matches `base64.b64decode` on whitespace, padding, and empty."""
+    samples = [
+        b"",
+        b"a",
+        b"ab",
+        b"abc",
+        b"hello world! " * 37,
+    ]
+    for raw in samples:
+        encoded = base64.b64encode(raw).decode("ascii")
+        assert b"".join(iter_decoded_base64_chunks(encoded, slice_chars=12)) == raw
+        wrapped = "\n".join(encoded[i : i + 7] for i in range(0, len(encoded), 7))
+        assert b"".join(iter_decoded_base64_chunks(wrapped, slice_chars=8)) == raw

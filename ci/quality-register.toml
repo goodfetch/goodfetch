@@ -112,6 +112,23 @@ checked_by = ["xtask register check", "just lint"]
 checked_by_display = "`xtask register check` (`just lint`)"
 runs_at = "merge gate"
 
+[[enforced_check]]
+dimension = "MCP `tools/list` byte and `o200k_base` token ceilings"
+rule = "0 profiles above pinned `tools/list` wire-byte or `o200k_base` token ceilings (`browser` ≤ 143,000 B / 36,000 tok; `crawl` ≤ 172,000 B / 44,000 tok; `full` ≤ 253,000 B / 64,000 tok; Spec #4664 / #4729)"
+checked_by = ["just test quick", "just quick"]
+checked_by_display = "`goodfetch-mcp::tests::per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed` (`just test quick`, `just quick`)"
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "MCP zero inline base64 in text and `structuredContent`"
+rule = "0 raw base64 image bytes in `ContentBlock::text` or `structuredContent` (image bytes live solely in `ContentBlock::image`; Spec #4664 / #4729)"
+checked_by = ["just test quick", "just quick"]
+checked_by_display = "`goodfetch-mcp::tests::zero_inline_base64_guard_passes_deduplicated_and_fails_closed_on_injected_base64` (`just test quick`, `just quick`)"
+runs_at = "merge gate"
+
+# Deferred pending paused Spec #4665 (owner ruling not to block #4666 on #4665):
+# deterministic T1 `[[enforced_check]]` for AI multi-turn zero prompt-prefix SHA-256 mutations.
+
 [[exception]]
 id = "X3"
 rules = ["F1.bytes_allocated"]
@@ -120,15 +137,6 @@ reason = "234.45 bytes allocated per body byte against ADR 0134's 2"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
 removed_by = "#2289 names its ticket or the reason it stays; if it stays, as X1"
-
-[[exception]]
-id = "X12"
-rules = ["C4.provenance_entries"]
-path = "C4"
-reason = "a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1"
 
 [[exception]]
 id = "X20"
@@ -461,7 +469,7 @@ id = "F2.batches"
 path = "F2"
 family = "B1"
 unit = "runs"
-metric = "batches sealed early per Run, before their pages or their interval, beyond those of the calls no page makes again (0 at the per-attempt levels, where each write is its own batch)"
+metric = "batches sealed early per Run, before their planned pages, bytes or interval triggers, excluding explicit one-off calls classified separately (simultaneous planned triggers count once; 0 at the per-attempt levels, where each write is its own batch)"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "per_run"
@@ -1347,10 +1355,9 @@ metric = "Provenance entries per navigation"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
-contract = { max = 1, text = "1" }
-today = { value = 1.167 }
+contract = { max = 1, text = "≤ 1 ordinary per navigation (+1 only when the Consent prompt runner actually acted; Filter-list retries separate; ADR 0140 Q4)" }
+today = { value = 1 }
 tolerance = 0
-exception = "X12"
 checked_by = "`just counts --fast`"
 
 [[row]]
@@ -2397,13 +2404,13 @@ checked_by = "`just counts --deep`"
 id = "C2.closed_root_commands"
 path = "C2"
 family = "B2"
-unit = "reads"
+unit = "closed_root_reads"
 metric = "CDP commands per read in a document holding a closed shadow root"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 3, text = "≤ 3" }
-today = { not_run_yet = "#726" }
+today = { value = 2 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2441,11 +2448,11 @@ path = "C5"
 family = "B2"
 unit = "requests"
 metric = "Response cache lookups per request, `cache.mode` not `off` (0 when off)"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#796" }
+today = { value = 0.473 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2455,11 +2462,11 @@ path = "C5"
 family = "B2"
 unit = "hits"
 metric = "body files opened per cache hit (0 per miss)"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#796" }
+today = { value = 1 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2468,12 +2475,12 @@ id = "C5.cache_body_writes"
 path = "C5"
 family = "B2"
 unit = "stored_responses"
-metric = "body files written per stored response, the bodies' folder's making included (0 per hit, 0 when its body is stored already)"
-tier = "telemetry"
+metric = "body files written per stored response, marginal slope beside the one-time `bodies/` folder creation (0 per hit, 0 when its body is stored already)"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#796" }
+today = { value = 1 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2483,11 +2490,11 @@ path = "C5"
 family = "B2"
 unit = "recorded_responses"
 metric = "body reads per recorded response, a recording or WARC on (0 when off)"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#1291" }
+today = { value = 0.7 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2497,11 +2504,11 @@ path = "C5"
 family = "B2"
 unit = "documents"
 metric = "second GETs per document on the charset path (0 elsewhere)"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
-today = { not_run_yet = "#1783" }
+today = { value = 1 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2637,11 +2644,11 @@ path = "F6"
 family = "B1"
 unit = "batches"
 metric = "store opens and statement preparations per delivered batch"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { not_run_yet = "#1121" }
+today = { value = 0 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2651,11 +2658,11 @@ path = "F6"
 family = "B1"
 unit = "batches"
 metric = "transactions per delivered batch"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
-today = { not_run_yet = "#1121" }
+today = { value = 1 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2665,11 +2672,25 @@ path = "F6"
 family = "B1"
 unit = "batches"
 metric = "reads through the run file's writer per delivered batch"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { not_run_yet = "#1121" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
+id = "F6.postgres_round_trips_per_batch"
+path = "F6"
+family = "B1"
+unit = "batches"
+metric = "SQL round trips per steady-state PostgreSQL or Supabase Sink batch (ADR 0140, 2026-12-09; Spec #4663)"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 3, text = "≤ 3" }
+today = { value = 3 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2752,8 +2773,8 @@ metric = "every counted figure over the pinned reference build"
 tier = "telemetry"
 runs_at = "perf"
 scaling = "marginal_slope"
-contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13 and 2026-12-09)" }
-today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
+contract = { max = 1.1, text = "≤ 1.10 (re-pinned post-#4662/#4663/#4664 baseline, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (+5 % `budget::INCREASE_PERCENT` for benchmark figures, exact for non-benchmark entries); follows `budget::GATING` / `--gating` while `drift-reference-not-measured` always fails and `drift-reference-acceptance-unneeded` is informational (ADR 0140, notes of 2026-11-13, 2026-12-09, and #4729)" }
+today = { note = "pinned at `3b5471df0d`, post-#4662/#4663/#4664 baseline (`ci/perf-reference.toml`, #4729)" }
 tolerance = 0
 benchmark = "xtask perf"
 checked_by = "`just perf`"

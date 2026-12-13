@@ -6,7 +6,7 @@
 
 Build **a common web automation engine, with a durable crawl frontier, several means of accessing the site, reusable plans and explicit verification of results**. This engine serves the web console, the SDKs, the CLI, MCP, the macOS app and the hosted service.
 
-The consolidation sought is the union of capabilities and their contracts, rather than a merger of the Crawlee, Spider and Stagehand repositories. These projects have different state, recovery and session models; stacking their schedulers and caches would introduce competing responsibilities. The details of the verified differences are in the [collection](../research/2026-10-07-crawl-capability-matrix.md) and [automation/agents](../research/2026-10-07-agent-capability-matrix.md) matrices.
+The consolidation sought is the union of capabilities and their contracts, rather than a merger of the Crawlee, Spider and Stagehand repositories. These projects have different state, recovery and session models; stacking their schedulers and caches would introduce competing responsibilities. The details of the verified differences are in the [collection](../research/competition/archive/2026-10-07-crawl-capability-matrix.md) and [automation/agents](../research/competition/archive/2026-10-07-agent-capability-matrix.md) matrices.
 
 **Proposed choices: Rust + Tokio for the engine; native HTTP and Chromium/CDP for execution; Playwright for the reference and compatibility capabilities; TypeScript and Python for the SDKs; React/shadcn for the web; SwiftUI/AppKit for macOS.** Rust and CDP complement each other: the first is a host language/runtime, the second a browser control protocol. Neither this choice nor the research demonstrates Goodfetch performance superiority.
 
@@ -25,7 +25,7 @@ The product ambition includes all the requested functions. The development stage
 | Scrapling / Imprint / OpenAdapt Flow | Adaptive localization, recording, replay, evidence and drift tests | Versioned self-repair, causal trace, parameterized plans and tests | Similarity heuristics ≠ probability; generalization and maturity to be demonstrated |
 | Crawl4AI / Firecrawl / Katana | Content extraction, formats, dispatch, link/API discovery | Markdown/HTML/JSON, rule- or model-based extraction, advanced discovery | Distinguish SDK, open-source engine and proprietary service functions |
 
-Detailed sources and versions: [inspected comparison](../research/2026-10-07-stagehand-crawlee-spider-comparison.md), [Crawlee/Spider contracts](../research/2026-10-07-crawlee-spider-contracts-followup.md), [Stagehand/alternatives contracts](../research/2026-10-07-stagehand-alternatives-followup.md), [commercial landscape](../research/2026-10-07-commercial-landscape.md). This landscape lists 64 players/product families; it does not constitute an exhaustive verification of every function of every player. The matrices complement the catalog with the mechanisms that influence the design.
+Detailed sources and versions: [inspected comparison](../research/competition/archive/2026-10-07-stagehand-crawlee-spider-comparison.md), [Crawlee/Spider contracts](../research/competition/archive/2026-10-07-crawlee-spider-contracts-followup.md), [Stagehand/alternatives contracts](../research/competition/archive/2026-10-07-stagehand-alternatives-followup.md), [commercial landscape](../research/competition/archive/2026-10-07-commercial-landscape.md). This landscape lists 64 players/product families; it does not constitute an exhaustive verification of every function of every player. The matrices complement the catalog with the mechanisms that influence the design.
 
 ## 3. Overall architecture
 
@@ -70,7 +70,7 @@ The known path uses the sufficient means: authorized API or HTTP, deterministic 
 | SwiftUI/AppKit macOS app, separate daemon | Truly native interface, shared engine and lifecycle isolation | Rust FFI if a measurement justifies it over IPC; WebView/Tauri alone does not meet the native interface goal |
 | Apache-2.0 proposed for the framework | Developer adoption and building services around it | Copyleft possible if the distribution goal changes; dependencies keep their own licenses |
 
-The decisions are detailed in [the architecture](architecture.md) and the [sourced platform options](../research/2026-10-07-product-platform-options.md). The earlier Rust choice remains a [proposed ADR](../adr/0001-runtime-language.md), expanded here. There is no established universal consensus on the "best language".
+The decisions are detailed in [the architecture](architecture.md) and the [sourced platform options](../research/market-and-cloud/archive/2026-10-07-product-platform-options.md). The earlier Rust choice remains a [proposed ADR](../adr/0001-runtime-language.md), expanded here. There is no established universal consensus on the "best language".
 
 ## 5. The API and the product experience
 
@@ -92,7 +92,7 @@ Competitors already have several of the sought mechanisms: adaptive HTTP, action
 - **Shared resource control**: CPU, memory, HTTP, browsers, requests per domain, tokens and budgets do not compete in hidden schedulers.
 - **Simple agentic adoption**: typed tools, JSON CLI, standard MCP, negotiated schemas and capabilities, paginated/referenced results.
 
-These are design goals, not yet an established advantage. The main measure will be cost and latency per **actually verified** result, with coverage, freshness and failures published. [Existing evidence protocol](../research/2026-10-07-benchmark-and-runtime.md), [promotion gates](../plan/rd-plan.md#7-promotion-gates-without-invented-figures).
+These are design goals, not yet an established advantage. The main measure will be cost and latency per **actually verified** result, with coverage, freshness and failures published. [Existing evidence protocol](../research/performance-and-benchmarks/archive/2026-10-07-benchmark-and-runtime.md), [promotion gates](../plan/rd-plan.md#7-promotion-gates-without-invented-figures).
 
 ## 7. Open framework and monetizable services
 

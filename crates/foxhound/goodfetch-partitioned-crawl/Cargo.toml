@@ -28,12 +28,16 @@ goodfetch-memory-site.workspace = true
 goodfetch-session-pool.workspace = true
 goodfetch-simulation.workspace = true
 goodfetch-sink.workspace = true
+goodfetch-test-client.workspace = true
 goodfetch-test-support.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing-subscriber.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
+
+[package.metadata.goodfetch]
+runs = ["goodfetch-foxhound", "goodfetch-proving-ground"]
 
 [lints]
 workspace = true

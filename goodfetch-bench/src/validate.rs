@@ -44,9 +44,6 @@ use crate::competitor::{
     ScenarioCapability, default_registry_dir, default_scaffolds_dir, default_workspace_root,
     load_competitor_dir, resolve_competitor,
 };
-use crate::extraction::{
-    MIN_ARTICLE_EXTRACTION_F1, MIN_ARTICLE_EXTRACTION_RECALL, PageQualityScore, score_article_page,
-};
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
 use crate::session::native_backend;
@@ -501,7 +498,7 @@ fn run_warm_validation(
                     inject_expected_chrome_version_spec(&mut spec.extra, chrome);
                 }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
-                match session.run_trial(&attempt_id, &spec) {
+                match session.run_trial(backend, &attempt_id, &spec) {
                     Ok(exec) => {
                         let obs = pg.observations()?;
                         scenario_reports.push(evaluate_smoke_trial(
@@ -558,10 +555,17 @@ pub fn build_smoke_spec(
     let port = pg.address().port();
     let (seed_url, expected_pages, respect_robots, render_js, extract_main_content) =
         match KnownScenario::parse(scenario) {
-            Some(KnownScenario::Raw | KnownScenario::Handled | KnownScenario::Auto) => (
+            Some(KnownScenario::Raw | KnownScenario::Auto) => (
                 format!("http://realistic.localhost:{port}/sites/{pages}/1"),
                 pages,
                 false,
+                false,
+                false,
+            ),
+            Some(KnownScenario::Handled) => (
+                format!("http://article.localhost:{port}/sites/{pages}/1"),
+                pages,
+                guarantee_axis == GuaranteeAxis::Default,
                 false,
                 false,
             ),
@@ -674,11 +678,12 @@ fn evaluate_smoke_trial(
     observations: &Value,
     pg: &ProvingGroundHandle,
 ) -> ValidateScenarioReport {
-    let must_check_extraction = scenario == "extraction"
+    let needs_article_answers = scenario == "extraction"
+        || scenario == "handled"
         || cap
             .guarantees
             .contains(&DeclaredGuarantee::ExtractsMainContent);
-    let loaded_answers = if must_check_extraction && exec.output.is_some() {
+    let loaded_answers = if needs_article_answers && exec.output.is_some() {
         Some(
             pg.get_json::<ArticleAnswers>(&format!(
                 "{}/{}",
@@ -785,6 +790,7 @@ fn evaluate_smoke_trial_with_answers(
         cap,
         spec,
         exec,
+        observations,
         observed_requests.as_ref(),
         adapter_pages,
         observed_pages,
@@ -859,7 +865,31 @@ fn check_collie_smoke_same_work(
     if let Some(reason) = verdict.reason {
         violations.push(reason);
     }
-    verdict.ok
+    if !verdict.ok {
+        return false;
+    }
+    let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
+        &crate::collie_actions::collie_smoke_actionability_tasks()
+            .into_iter()
+            .take(usize::try_from(expected_pages).unwrap_or(5))
+            .collect::<Vec<_>>(),
+    );
+    let action_verdict =
+        crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
+            arm: competitor_name.to_owned(),
+            expected_mode,
+            planned_tasks,
+            adapter_ok: true,
+            summary: Some(summary.clone()),
+            enforce_collie_provenance: matches!(competitor_name, "collie" | "collie-guard-off"),
+        });
+    if !action_verdict.same_work_ok {
+        if let Some(reason) = action_verdict.failure_reason {
+            violations.push(reason);
+        }
+        return false;
+    }
+    true
 }
 
 #[expect(
@@ -872,6 +902,7 @@ fn check_guarantees(
     cap: &ScenarioCapability,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
+    observations: &Value,
     observed_requests: Option<&ReceivedRequests>,
     adapter_pages: u64,
     observed_pages: u64,
@@ -910,9 +941,14 @@ fn check_guarantees(
     }
 
     // `auto` legitimately launches a browser for adaptive sampling and must never fail
-    // `NoBrowserOnHttp`. `extraction` gates browser avoidance strictly on the manifest's
-    // declared `NoBrowserOnHttp` guarantee so browser-backed extractors (e.g. Collie) pass.
+    // `NoBrowserOnHttp`. `handled` on `Default` also uses automatic tier selection (`fetch.tier = "auto"`),
+    // while `handled` on `Matched` enforces HTTP-only work (`#4777`). `extraction` gates browser
+    // avoidance strictly on the manifest's declared `NoBrowserOnHttp` guarantee so browser-backed
+    // extractors (e.g. Collie) pass.
+    let handled_allows_auto_browser =
+        known == KnownScenario::Handled && spec.guarantee_axis == GuaranteeAxis::Default;
     let must_avoid_browser = known != KnownScenario::Auto
+        && !handled_allows_auto_browser
         && (matches!(
             known,
             KnownScenario::Raw
@@ -936,7 +972,9 @@ fn check_guarantees(
         known,
         spec,
         exec,
+        observations,
         observed_requests,
+        article_answers,
         adapter_pages,
         observed_pages,
         violations,
@@ -951,7 +989,7 @@ fn check_guarantees(
     if must_check_extraction && let Some(output) = &exec.output {
         match article_answers {
             Some(Ok(answers)) => {
-                if !check_extraction_oracle(output, answers, spec.expected_pages, violations) {
+                if !check_extraction_oracle(spec, output, answers, violations) {
                     guarantees_ok = false;
                 }
             }
@@ -973,112 +1011,172 @@ fn check_guarantees(
     guarantees_ok
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "specialized crawl validation combines scenario spec, execution, raw/parsed observations, article answers, and counts"
+)]
 fn check_specialized_crawl_contract(
     known: KnownScenario,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
+    raw_observations: &Value,
     observed_requests: Option<&ReceivedRequests>,
+    article_answers: Option<Result<&ArticleAnswers, &str>>,
     adapter_pages: u64,
     observed_pages: u64,
     violations: &mut Vec<String>,
 ) -> bool {
     match known {
-        KnownScenario::Raw => check_raw_contract(spec, observed_requests, violations),
-        KnownScenario::Realistic => check_realistic_contract(spec, observed_requests, violations),
-        KnownScenario::Handled => {
-            check_handled_contract(observed_requests, adapter_pages, observed_pages, violations)
+        KnownScenario::Raw | KnownScenario::Polite | KnownScenario::Realistic => {
+            check_raw_visit_contract(spec, exec, raw_observations, violations)
         }
+        KnownScenario::Handled => check_handled_contract(
+            spec,
+            exec,
+            raw_observations,
+            observed_requests,
+            article_answers,
+            adapter_pages,
+            observed_pages,
+            violations,
+        ),
         KnownScenario::Auto => check_auto_contract(exec, observed_requests, violations),
-        KnownScenario::Polite
-        | KnownScenario::Rendered
-        | KnownScenario::Extraction
-        | KnownScenario::Browser
-        | KnownScenario::Collie => true,
+        KnownScenario::Rendered => {
+            check_rendered_contract(spec, exec, raw_observations, violations)
+        }
+        KnownScenario::Extraction | KnownScenario::Browser | KnownScenario::Collie => true,
     }
 }
 
-fn check_raw_contract(
+fn check_rendered_contract(
     spec: &AdapterTrialSpec,
-    observed_requests: Option<&ReceivedRequests>,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
     violations: &mut Vec<String>,
 ) -> bool {
-    if !spec.respect_robots
-        && spec.guarantee_axis == GuaranteeAxis::Matched
-        && let Some(received) = observed_requests
-        && received.every().any(|r| r.target == "/robots.txt")
-    {
-        violations.push(
-            "raw guarantee failed: Proving ground observed `/robots.txt` fetch while `respect_robots=false`"
-                .to_owned(),
-        );
+    let Some(output) = &exec.output else {
         return false;
-    }
-    true
-}
-
-fn check_realistic_contract(
-    spec: &AdapterTrialSpec,
-    observed_requests: Option<&ReceivedRequests>,
-    violations: &mut Vec<String>,
-) -> bool {
-    if spec.expected_pages < REALISTIC_MIN_SMOKE_PAGES {
-        return true;
-    }
-    let Some(received) = observed_requests else {
-        return true;
     };
-    let moved_destinations: BTreeSet<String> = received
-        .of_the_case()
-        .filter(|r| r.host == "realistic.localhost" && r.status == Some(301))
-        .filter_map(|r| moved_redirect_destination(&r.target))
-        .collect();
-    if moved_destinations.is_empty() {
-        violations.push(
-            "realistic guarantee failed: Proving ground saw no 301 redirect on `/sites/<N>/moved/<page>`"
-                .to_owned(),
-        );
-        return false;
+    let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
+    let verdict = crate::witness::rendered::verify_rendered_trial(
+        &crate::witness::rendered::RenderedTrialInput {
+            spec,
+            adapter_ok: output.ok,
+            reported_pages: output.pages_fetched,
+            items: &output.items,
+            browser_launched: output.browser_launched,
+            observations: Some(raw_observations),
+            rendered_lifetime: output.rendered_lifetime.as_ref(),
+            contract: &contract,
+        },
+    );
+    if !verdict.ok {
+        if let Some(reason) = verdict.failure_reason {
+            violations.push(format!("rendered witness failed: {reason}"));
+        } else {
+            violations.push("rendered witness failed".to_owned());
+        }
     }
-    let resolved_moved = received.of_the_case().any(|r| {
-        r.host == "realistic.localhost"
-            && r.status == Some(200)
-            && moved_destinations.contains(r.target.as_str())
-    });
-    if !resolved_moved {
-        violations.push(
-            "realistic guarantee failed: Proving ground saw 301 redirect on `/sites/<N>/moved/<page>` without a 200 fetch of the redirected destination"
-                .to_owned(),
-        );
-        return false;
-    }
-    true
+    verdict.ok
 }
 
+fn check_raw_visit_contract(
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
+    violations: &mut Vec<String>,
+) -> bool {
+    let Some(output) = &exec.output else {
+        return false;
+    };
+    let verdict = crate::witness::raw_visit::evaluate_raw_visit_trial(
+        &crate::witness::raw_visit::RawVisitTrialInput {
+            scenario: &spec.scenario,
+            seed_url: &spec.seed_url,
+            expected_pages: spec.expected_pages,
+            respect_robots: spec.respect_robots,
+            adapter_ok: output.ok,
+            reported_pages: output.pages_fetched,
+            items: &output.items,
+            observations: Some(raw_observations),
+        },
+    );
+    if !verdict.ok {
+        let reason = verdict
+            .failure_reason
+            .unwrap_or_else(|| "raw-visit witness failed".to_owned());
+        violations.push(format!("{} guarantee failed: {reason}", spec.scenario));
+    }
+    verdict.ok
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handled contract checks 4xx/5xx responses, false success, and independent 20-field witness"
+)]
 fn check_handled_contract(
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
     observed_requests: Option<&ReceivedRequests>,
+    article_answers: Option<Result<&ArticleAnswers, &str>>,
     adapter_pages: u64,
     observed_pages: u64,
     violations: &mut Vec<String>,
 ) -> bool {
-    let Some(received) = observed_requests else {
-        return true;
-    };
     let mut ok = true;
-    let error_responses = received
-        .of_the_case()
-        .filter(|r| r.status.is_some_and(|code| code >= 400))
-        .count();
-    if error_responses > 0 {
-        ok = false;
-        violations.push(format!(
-            "handled guarantee failed: Proving ground observed {error_responses} 4xx/5xx response(s) on case requests"
-        ));
+    if let Some(received) = observed_requests {
+        let error_responses = received
+            .of_the_case()
+            .filter(|r| r.status.is_some_and(|code| code >= 400))
+            .count();
+        if error_responses > 0 {
+            ok = false;
+            violations.push(format!(
+                "handled guarantee failed: Proving ground observed {error_responses} 4xx/5xx response(s) on case requests"
+            ));
+        }
+        if adapter_pages > observed_pages {
+            ok = false;
+            violations.push(format!(
+                "handled guarantee failed: adapter reported {adapter_pages} page(s) while Proving ground observed only {observed_pages} distinct 200 page(s) (false success)"
+            ));
+        }
     }
-    if adapter_pages > observed_pages {
-        ok = false;
-        violations.push(format!(
-            "handled guarantee failed: adapter reported {adapter_pages} page(s) while Proving ground observed only {observed_pages} distinct 200 page(s) (false success)"
-        ));
+    if let Some(output) = &exec.output {
+        match article_answers {
+            Some(Ok(answers)) => {
+                let verdict = crate::witness::handled::verify_handled_trial(
+                    spec,
+                    output.ok,
+                    output.pages_fetched,
+                    &output.items,
+                    Some(raw_observations),
+                    Some(answers),
+                    output.handler_calls,
+                );
+                if !verdict.ok {
+                    ok = false;
+                    let reason = verdict
+                        .failure_reason
+                        .unwrap_or_else(|| "handled 20-field verification failed".to_owned());
+                    violations.push(format!("handled guarantee failed: {reason}"));
+                }
+            }
+            Some(Err(err)) => {
+                ok = false;
+                violations.push(format!(
+                    "handled guarantee failed: failed loading `/article-answers`: {err}"
+                ));
+            }
+            None => {
+                ok = false;
+                violations.push(
+                    "handled guarantee failed: missing `/article-answers` fixture (count-only check rejected)"
+                        .to_owned(),
+                );
+            }
+        }
     }
     ok
 }
@@ -1120,83 +1218,30 @@ fn check_auto_contract(
     ok
 }
 
-fn moved_redirect_destination(target: &str) -> Option<String> {
-    let rest = target.strip_prefix("/sites/")?;
-    let (size, page) = rest.split_once("/moved/")?;
-    if size.is_empty()
-        || page.is_empty()
-        || !size.bytes().all(|b| b.is_ascii_digit())
-        || !page.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    Some(format!("/sites/{size}/{page}"))
-}
-
 fn check_extraction_oracle(
+    spec: &AdapterTrialSpec,
     output: &crate::adapter::AdapterTrialOutput,
     answers: &ArticleAnswers,
-    expected_pages: u64,
     violations: &mut Vec<String>,
 ) -> bool {
-    let mut matched_pages = 0_u64;
-    let mut page_failures = Vec::new();
-    for answer in &answers.pages {
-        let mut best_for_path: Option<(bool, PageQualityScore)> = None;
-        let mut passed_page = false;
-        for item in &output.items {
-            if !item.url.ends_with(&answer.path) {
-                continue;
-            }
-            let title_ok = item
-                .title
-                .as_deref()
-                .is_some_and(|t| t.contains(&answer.title));
-            let score = score_article_page(item.main_text.as_deref().unwrap_or(""), answer);
-            if title_ok && score.meets_article_oracle() {
-                passed_page = true;
-                break;
-            }
-            let replace = match best_for_path {
-                None => true,
-                Some((prev_title, prev_score)) => {
-                    (title_ok && !prev_title)
-                        || (title_ok == prev_title && score.f1 > prev_score.f1)
-                }
-            };
-            if replace {
-                best_for_path = Some((title_ok, score));
-            }
+    let expected_format = match crate::witness::snapshot::ExtractionFormat::from_spec(spec) {
+        Ok(fmt) => Some(fmt),
+        Err(err) => {
+            violations.push(format!("extraction oracle invalid requested format: {err}"));
+            return false;
         }
-        if passed_page {
-            matched_pages += 1;
-        } else if page_failures.len() < 3 {
-            match best_for_path {
-                None => page_failures.push(format!("{}: missing item", answer.path)),
-                Some((false, score)) => page_failures.push(format!(
-                    "{}: title mismatch (body recall={:.2}, f1={:.2})",
-                    answer.path, score.recall, score.f1
-                )),
-                Some((true, score)) => page_failures.push(format!(
-                    "{}: main_text body below threshold (recall={:.2} < {:.2} or f1={:.2} < {:.2})",
-                    answer.path,
-                    score.recall,
-                    MIN_ARTICLE_EXTRACTION_RECALL,
-                    score.f1,
-                    MIN_ARTICLE_EXTRACTION_F1
-                )),
-            }
-        }
-    }
-    if matched_pages < expected_pages {
-        let detail = if page_failures.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", page_failures.join("; "))
-        };
-        violations.push(format!(
-            "extraction oracle matched only {matched_pages}/{expected_pages} article answers{detail}"
-        ));
+    };
+    let report = crate::witness::snapshot::verify_article_delivery(
+        &output.items,
+        answers,
+        spec.expected_pages,
+        expected_format,
+    );
+    if !report.ok {
+        let reason = report
+            .failure_reason
+            .unwrap_or_else(|| "extraction article delivery verification failed".to_owned());
+        violations.push(format!("extraction oracle failed: {reason}"));
         return false;
     }
     true
@@ -1251,15 +1296,12 @@ fn check_js_execution_guarantee(
 
 pub(crate) fn matches_scenario_host_name(scenario: &str, host: &str) -> bool {
     match KnownScenario::parse(scenario) {
-        Some(
-            KnownScenario::Raw
-            | KnownScenario::Realistic
-            | KnownScenario::Handled
-            | KnownScenario::Auto,
-        ) => host == "realistic.localhost",
+        Some(KnownScenario::Raw | KnownScenario::Realistic | KnownScenario::Auto) => {
+            host == "realistic.localhost"
+        }
         Some(KnownScenario::Polite) => host.starts_with("polite-") && host.ends_with(".localhost"),
         Some(KnownScenario::Rendered) => host == "rendered.localhost",
-        Some(KnownScenario::Extraction) => host == "article.localhost",
+        Some(KnownScenario::Extraction | KnownScenario::Handled) => host == "article.localhost",
         Some(KnownScenario::Browser) => host == "page-load.test",
         Some(KnownScenario::Collie) => host.ends_with(".actionability.test"),
         None => false,
@@ -1390,6 +1432,15 @@ mod tests {
 
     #[test]
     fn extraction_oracle_rejects_title_only_main_text() {
+        let pg = fake_pg();
+        let spec = build_smoke_spec(
+            "extraction",
+            &pg,
+            1,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
         let answers = sample_article_answers();
         let output = AdapterTrialOutput {
             ok: true,
@@ -1400,28 +1451,43 @@ mod tests {
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
                 main_text: Some("Oak Bench & Co.".to_owned()),
+                format: Some("text".to_owned()),
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 15,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
-        let ok = check_extraction_oracle(&output, &answers, 1, &mut violations);
+        let ok = check_extraction_oracle(&spec, &output, &answers, &mut violations);
         assert!(
             !ok,
             "title-only main_text must fail full reference body scoring"
         );
         assert!(
-            violations
-                .iter()
-                .any(|v| v.contains("main_text body below threshold")),
+            violations.iter().any(|v| v.contains("recall=")),
             "expected violation detailing body threshold failure, got {violations:?}"
         );
     }
 
     #[test]
     fn extraction_oracle_accepts_full_reference_paragraphs() {
+        let pg = fake_pg();
+        let spec = build_smoke_spec(
+            "extraction",
+            &pg,
+            1,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
         let answers = sample_article_answers();
         let full_body = format!(
             "{}\n\n{}\n\nSponsored offer from Harbourline Freight: extra ad line.",
@@ -1436,23 +1502,87 @@ mod tests {
                 url: "http://article.localhost:8080/sites/1/1".to_owned(),
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
-                main_text: Some(full_body),
+                main_text: Some(full_body.clone()),
+                format: Some("text".to_owned()),
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
         assert!(
-            check_extraction_oracle(&output, &answers, 1, &mut violations),
+            check_extraction_oracle(&spec, &output, &answers, &mut violations),
             "full article body must pass extraction oracle, violations={violations:?}"
         );
         assert_eq!(violations, Vec::<String>::new());
+
+        // Missing `format` must fail closed.
+        let mut missing_fmt = output.clone();
+        missing_fmt.items[0].format = None;
+        let mut fmt_violations = Vec::new();
+        assert!(!check_extraction_oracle(
+            &spec,
+            &missing_fmt,
+            &answers,
+            &mut fmt_violations
+        ));
+        assert!(
+            fmt_violations.iter().any(|v| v.contains("got `missing`")),
+            "expected missing format violation, got {fmt_violations:?}"
+        );
+
+        // Leaked boilerplate must fail closed.
+        let mut leaky = output.clone();
+        leaky.items[0].main_text = Some(format!("{full_body}\nTidewater Supply masthead"));
+        let mut leak_violations = Vec::new();
+        assert!(!check_extraction_oracle(
+            &spec,
+            &leaky,
+            &answers,
+            &mut leak_violations
+        ));
+        assert!(
+            leak_violations
+                .iter()
+                .any(|v| v.contains("leaked boilerplate")),
+            "expected boilerplate leak violation, got {leak_violations:?}"
+        );
+
+        // Duplicate item must fail closed.
+        let mut dup = output;
+        dup.items.push(dup.items[0].clone());
+        let mut dup_violations = Vec::new();
+        assert!(!check_extraction_oracle(
+            &spec,
+            &dup,
+            &answers,
+            &mut dup_violations
+        ));
+        assert!(
+            dup_violations.iter().any(|v| v.contains("duplicates")),
+            "expected duplicate violation, got {dup_violations:?}"
+        );
     }
 
     #[test]
     fn extraction_oracle_rejects_mismatched_title_even_with_full_body() {
+        let pg = fake_pg();
+        let spec = build_smoke_spec(
+            "extraction",
+            &pg,
+            1,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
         let answers = sample_article_answers();
         let output = AdapterTrialOutput {
             ok: true,
@@ -1463,19 +1593,29 @@ mod tests {
                 status: 200,
                 title: Some("Wrong Headline".to_owned()),
                 main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
+                format: Some("text".to_owned()),
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
             browser_launched: false,
             elapsed_ms: 1.0,
             collie_actions: None,
+            delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
         assert!(
-            !check_extraction_oracle(&output, &answers, 1, &mut violations),
+            !check_extraction_oracle(&spec, &output, &answers, &mut violations),
             "mismatched title must still fail extraction oracle"
         );
         assert!(
-            violations.iter().any(|v| v.contains("title mismatch")),
+            violations
+                .iter()
+                .any(|v| v.contains("did not match expected")),
             "expected title mismatch violation, got {violations:?}"
         );
     }
@@ -1532,6 +1672,10 @@ mod tests {
                 browser_launched,
                 elapsed_ms: 1.0,
                 collie_actions: None,
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         }
@@ -1614,7 +1758,7 @@ mod tests {
         ));
         assert!(matches_scenario_host(
             "handled",
-            "realistic.localhost",
+            "article.localhost",
             "/sites/5/1"
         ));
         assert!(matches_scenario_host(
@@ -1626,6 +1770,22 @@ mod tests {
             !matches_scenario_host("unknown-scenario", "realistic.localhost", "/sites/5/1"),
             "unknown scenario must fail closed instead of falling back to realistic.localhost"
         );
+    }
+
+    fn realistic_items(pages: u64) -> Vec<AdapterItem> {
+        (1..=pages)
+            .map(|i| AdapterItem {
+                url: format!("http://realistic.localhost:18080/sites/{pages}/{i}"),
+                status: 200,
+                title: None,
+                main_text: None,
+                format: None,
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
+                bytes: 128,
+            })
+            .collect()
     }
 
     #[test]
@@ -1640,12 +1800,13 @@ mod tests {
             Duration::from_secs(30),
         );
         let cap = cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]);
-        let exec = dummy_exec(5, false, Vec::new());
+        let exec = dummy_exec(5, false, realistic_items(5));
 
         let clean_obs = serde_json::json!({
             "requests": (1..=5)
                 .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            "unrecorded_requests": 0
         });
         let ok_report = evaluate_smoke_trial_with_answers(
             "foxhound", "raw", &cap, &spec, &exec, &clean_obs, None,
@@ -1656,11 +1817,40 @@ mod tests {
             ok_report.violations
         );
 
+        // Count-only adapter (empty items) must fail closed via raw-visit witness.
+        let count_only = evaluate_smoke_trial_with_answers(
+            "foxhound",
+            "raw",
+            &cap,
+            &spec,
+            &dummy_exec(5, false, Vec::new()),
+            &clean_obs,
+            None,
+        );
+        assert!(!count_only.passed && !count_only.guarantees_ok);
+
+        // Duplicate item hiding a missing page must fail closed.
+        let mut dup_items = realistic_items(4);
+        dup_items.push(dup_items[0].clone());
+        let dup_report = evaluate_smoke_trial_with_answers(
+            "foxhound",
+            "raw",
+            &cap,
+            &spec,
+            &dummy_exec(5, false, dup_items),
+            &clean_obs,
+            None,
+        );
+        assert!(!dup_report.passed && !dup_report.guarantees_ok);
+
         let mut with_robots = (1..=5)
             .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
             .collect::<Vec<_>>();
         with_robots.push(obs_req("realistic.localhost", "/robots.txt", 404));
-        let robots_obs = serde_json::json!({ "requests": with_robots });
+        let robots_obs = serde_json::json!({
+            "requests": with_robots,
+            "unrecorded_requests": 0
+        });
         let fail_report = evaluate_smoke_trial_with_answers(
             "foxhound",
             "raw",
@@ -1676,7 +1866,7 @@ mod tests {
             fail_report
                 .violations
                 .iter()
-                .any(|v| v.contains("/robots.txt")),
+                .any(|v| v.contains("/robots.txt") || v.contains("forbidden")),
             "raw trial fetching /robots.txt must fail with violation: {:?}",
             fail_report.violations
         );
@@ -1694,7 +1884,7 @@ mod tests {
             Duration::from_secs(30),
         );
         let cap = cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]);
-        let exec = dummy_exec(7, false, Vec::new());
+        let exec = dummy_exec(7, false, realistic_items(7));
 
         let mut with_redirect: Vec<Value> = (1..=6)
             .map(|i| obs_req("realistic.localhost", &format!("/sites/7/{i}"), 200))
@@ -1707,7 +1897,7 @@ mod tests {
             &cap,
             &spec,
             &exec,
-            &serde_json::json!({ "requests": with_redirect }),
+            &serde_json::json!({ "requests": with_redirect, "unrecorded_requests": 0 }),
             None,
         );
         assert!(
@@ -1725,7 +1915,7 @@ mod tests {
             &cap,
             &spec,
             &exec,
-            &serde_json::json!({ "requests": without_redirect }),
+            &serde_json::json!({ "requests": without_redirect, "unrecorded_requests": 0 }),
             None,
         );
         assert!(!fail_report.passed);
@@ -1747,7 +1937,7 @@ mod tests {
             &cap,
             &spec,
             &exec,
-            &serde_json::json!({ "requests": unresolved_redirect }),
+            &serde_json::json!({ "requests": unresolved_redirect, "unrecorded_requests": 0 }),
             None,
         );
         assert!(!unresolved_report.passed);
@@ -1756,10 +1946,29 @@ mod tests {
             unresolved_report
                 .violations
                 .iter()
-                .any(|v| v.contains("redirected destination")),
+                .any(|v| v.contains("missing") || v.contains("unexpected")),
             "realistic trial not resolving 301 destination must fail: {:?}",
             unresolved_report.violations
         );
+    }
+
+    fn sample_handled_item(answers: &ArticleAnswers) -> AdapterItem {
+        let fields: BTreeMap<String, Value> =
+            crate::witness::handled::expected_fields_for_article(answers, &answers.pages[0])
+                .into_iter()
+                .map(|(k, _, v)| (k.to_owned(), v.map_or(Value::Null, Value::String)))
+                .collect();
+        AdapterItem {
+            url: "http://article.localhost:18080/sites/1/1".to_owned(),
+            status: 200,
+            title: Some(answers.pages[0].title.clone()),
+            main_text: None,
+            format: Some("fields".to_owned()),
+            fields: Some(fields),
+            script_marker: None,
+            rendered_page: None,
+            bytes: 256,
+        }
     }
 
     #[test]
@@ -1768,88 +1977,73 @@ mod tests {
         let spec = build_smoke_spec(
             "handled",
             &pg,
-            5,
+            1,
             CompileAxis::Base,
             GuaranteeAxis::Matched,
             Duration::from_secs(30),
         );
+        assert!(spec.seed_url.contains("article.localhost:18080/sites/1/1"));
         let cap = cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]);
+        let answers = sample_article_answers();
         let clean_obs = serde_json::json!({
-            "requests": (1..=5)
-                .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
-                .collect::<Vec<_>>()
+            "requests": [obs_req("article.localhost", "/sites/1/1", 200)],
+            "unrecorded_requests": 0
         });
+        let valid_item = sample_handled_item(&answers);
+        let eval = |exec: &AdapterTrialExecution, obs: &Value| {
+            evaluate_smoke_trial_with_answers(
+                "foxhound",
+                "handled",
+                &cap,
+                &spec,
+                exec,
+                obs,
+                Some(Ok(&answers)),
+            )
+        };
 
-        let ok_report = evaluate_smoke_trial_with_answers(
-            "foxhound",
-            "handled",
-            &cap,
-            &spec,
-            &dummy_exec(5, false, Vec::new()),
-            &clean_obs,
-            None,
-        );
+        let ok_report = eval(&dummy_exec(1, false, vec![valid_item.clone()]), &clean_obs);
         assert!(
             ok_report.passed,
             "clean handled trial must pass: {:?}",
             ok_report.violations
         );
 
-        // False success: adapter reports 6 pages when Proving ground only observed 5.
-        let false_success = evaluate_smoke_trial_with_answers(
-            "foxhound",
-            "handled",
-            &cap,
-            &spec,
-            &dummy_exec(6, false, Vec::new()),
-            &clean_obs,
-            None,
-        );
-        assert!(!false_success.passed);
-        assert!(!false_success.guarantees_ok);
+        let count_only = eval(&dummy_exec(1, false, Vec::new()), &clean_obs);
+        assert!(!count_only.passed && !count_only.guarantees_ok);
+
+        let mut altered_item = valid_item.clone();
+        altered_item
+            .fields
+            .as_mut()
+            .expect("fields")
+            .insert("paragraph_2".to_owned(), serde_json::json!("tampered"));
+        let altered = eval(&dummy_exec(1, false, vec![altered_item]), &clean_obs);
+        assert!(!altered.passed);
+        assert!(altered.violations.iter().any(|v| v.contains("paragraph_2")));
+
+        let false_success = eval(&dummy_exec(2, false, vec![valid_item.clone()]), &clean_obs);
+        assert!(!false_success.passed && !false_success.guarantees_ok);
         assert!(
             false_success
                 .violations
                 .iter()
-                .any(|v| v.contains("false success")),
-            "expected false success violation, got {:?}",
-            false_success.violations
+                .any(|v| v.contains("false success"))
         );
 
-        // 4xx/5xx error response on case requests.
-        let mut with_error = (1..=5)
-            .map(|i| obs_req("realistic.localhost", &format!("/sites/5/{i}"), 200))
-            .collect::<Vec<_>>();
-        with_error.push(obs_req("realistic.localhost", "/sites/5/missing", 404));
-        let err_report = evaluate_smoke_trial_with_answers(
-            "foxhound",
-            "handled",
-            &cap,
-            &spec,
-            &dummy_exec(5, false, Vec::new()),
-            &serde_json::json!({ "requests": with_error }),
-            None,
-        );
-        assert!(!err_report.passed);
-        assert!(!err_report.guarantees_ok);
-        assert!(
-            err_report.violations.iter().any(|v| v.contains("4xx/5xx")),
-            "expected 4xx/5xx violation, got {:?}",
-            err_report.violations
-        );
+        let with_error = serde_json::json!({
+            "requests": [
+                obs_req("article.localhost", "/sites/1/1", 200),
+                obs_req("article.localhost", "/sites/1/missing", 404),
+            ],
+            "unrecorded_requests": 0
+        });
+        let err_report = eval(&dummy_exec(1, false, vec![valid_item.clone()]), &with_error);
+        assert!(!err_report.passed && !err_report.guarantees_ok);
+        assert!(err_report.violations.iter().any(|v| v.contains("4xx/5xx")));
 
-        // A3 violation: browser launched on handled.
-        let browser_report = evaluate_smoke_trial_with_answers(
-            "foxhound",
-            "handled",
-            &cap,
-            &spec,
-            &dummy_exec(5, true, Vec::new()),
-            &clean_obs,
-            None,
-        );
-        assert!(!browser_report.passed);
-        assert!(!browser_report.guarantees_ok);
+        let browser_report = eval(&dummy_exec(1, true, vec![valid_item]), &clean_obs);
+        assert!(!browser_report.passed && !browser_report.guarantees_ok);
     }
 
     #[test]
@@ -1964,7 +2158,15 @@ mod tests {
                 url: "http://article.localhost:18080/sites/1/1".to_owned(),
                 status: 200,
                 title: Some("Oak Bench & Co.".to_owned()),
-                main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
+                main_text: Some(format!(
+                    "{}\n\n{}",
+                    answers.pages[0].name,
+                    answers.pages[0].paragraphs.join("\n\n")
+                )),
+                format: Some("text".to_owned()),
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
         );

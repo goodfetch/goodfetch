@@ -305,6 +305,89 @@ fn brackets_inside_strings_are_no_nesting() {
     assert!(decode(line.as_bytes()).is_ok());
 }
 
+#[test]
+fn nesting_at_the_exact_limit_decodes() {
+    // Envelope object is depth 1, params array adds MAX_DEPTH - 1 levels -> total MAX_DEPTH.
+    let nested = format!(
+        "{}1{}",
+        "[".repeat(MAX_DEPTH - 1),
+        "]".repeat(MAX_DEPTH - 1)
+    );
+    let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":{nested}}}"#);
+
+    assert!(decode(line.as_bytes()).is_ok());
+}
+
+#[test]
+fn invalid_utf8_is_parse_error_and_deep_invalid_utf8_is_too_deep() {
+    let invalid_utf8 = b"{\"jsonrpc\":\"2.0\",\"method\":\"\xff\"}";
+    assert_eq!(
+        decode(invalid_utf8).unwrap_err().failure,
+        ProtocolFailure::ParseError
+    );
+
+    let mut deep_invalid_utf8 = vec![b'['; MAX_DEPTH + 1];
+    deep_invalid_utf8.push(0xff);
+    assert_eq!(
+        decode(&deep_invalid_utf8).unwrap_err().failure,
+        ProtocolFailure::MessageTooDeep
+    );
+}
+
+#[rstest]
+#[case::unescaped_control_char(b"{\"jsonrpc\":\"2.0\",\"method\":\"a\x01b\"}")]
+#[case::invalid_escape(br#"{"jsonrpc":"2.0","method":"a\qb"}"#)]
+#[case::truncated_unicode_escape(br#"{"jsonrpc":"2.0","method":"a\u123"}"#)]
+#[case::trailing_tokens(br#"{"jsonrpc":"2.0","method":"m"} extra"#)]
+#[case::leading_zero_number(br#"{"jsonrpc":"2.0","id":01,"method":"m"}"#)]
+#[case::trailing_comma_in_params(br#"{"jsonrpc":"2.0","id":1,"method":"m","params":[1,]}"#)]
+fn malformed_json_in_envelope_or_params_is_parse_error(#[case] line: &[u8]) {
+    assert_eq!(
+        decode(line).unwrap_err().failure,
+        ProtocolFailure::ParseError
+    );
+}
+
+#[rstest]
+#[case::lone_high_surrogate(br#"{"jsonrpc":"2.0","method":"a\uD800b"}"#)]
+#[case::lone_low_surrogate(br#"{"jsonrpc":"2.0","method":"a\uDC00b"}"#)]
+fn lone_surrogate_in_method_is_invalid_request(#[case] line: &[u8]) {
+    assert_eq!(
+        decode(line).unwrap_err().failure,
+        ProtocolFailure::InvalidRequest
+    );
+}
+
+#[test]
+fn valid_surrogate_pair_in_method_decodes() {
+    let Ok(Incoming::Notification(call)) =
+        decode(br#"{"jsonrpc":"2.0","method":"hi\uD83D\uDE00"}"#)
+    else {
+        panic!("expected notification");
+    };
+    assert_eq!(call.method(), "hi\u{1F600}");
+}
+
+#[rstest]
+#[case::lone_high_surrogate(br#""\uD800""#)]
+#[case::lone_low_surrogate(br#""\uDC00""#)]
+fn lone_surrogate_in_top_level_scalar_string_is_parse_error(#[case] line: &[u8]) {
+    assert_eq!(
+        decode(line).unwrap_err().failure,
+        ProtocolFailure::ParseError
+    );
+}
+
+#[test]
+fn lone_surrogate_inside_raw_params_keeps_raw_value_parity() {
+    let Ok(Incoming::Notification(call)) =
+        decode(br#"{"jsonrpc":"2.0","method":"test","params":{"s":"\uD800"}}"#)
+    else {
+        panic!("expected notification with raw params preserved");
+    };
+    assert_eq!(call.method(), "test");
+}
+
 mod json_rpc_framing {
     goodfetch_test_support::fuzz_replay!(super::super::fuzz_framing, "fuzz/json_rpc_framing");
 }

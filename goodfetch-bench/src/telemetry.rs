@@ -334,6 +334,7 @@ mod tests {
             phys_footprint_bytes: Metric::Unsupported,
             private_working_set_bytes: Metric::Unsupported,
             max_rss_bytes: Metric::NotApplicable,
+            idle_memory_bytes: Metric::NotApplicable,
         };
         let sample_json = serde_json::to_string(&sample).expect("serialize MemorySample");
         let parsed_sample: MemorySample =

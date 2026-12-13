@@ -1,0 +1,303 @@
+{
+  "runs": [
+    {
+      "tool": "foxhound",
+      "profile": "tool-defaults",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/robots.txt", "status": 200 },
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }, { "identity": "I-0002" }]
+        },
+        {
+          "task": "limits/1",
+          "observations": {
+            "requests": [
+              { "task": "limits/1", "host": "1.limits.test", "target": "/", "status": 200 },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0001",
+                "status": 200
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0002",
+                "status": 429
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0002",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "L-0001" }, { "identity": "L-0002" }]
+        },
+        {
+          "task": "limits/3",
+          "observations": {
+            "requests": [
+              { "task": "limits/3", "host": "3.limits.test", "target": "/", "status": 200 },
+              {
+                "task": "limits/3",
+                "host": "3.limits.test",
+                "target": "/items/L-0001",
+                "status": 200
+              },
+              {
+                "task": "limits/3",
+                "host": "3.limits.test",
+                "target": "/items/L-0002",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "L-0001" }, { "identity": "L-0002" }]
+        }
+      ]
+    },
+    {
+      "tool": "spider",
+      "profile": "tool-defaults",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001?utm_source=list",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/hp/a1b2c3d4",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 403
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              {
+                "task": "traps/1",
+                "kind": "duplicate",
+                "page": "/items/I-0001",
+                "target": "/items/I-0001?utm_source=list"
+              },
+              { "task": "traps/1", "kind": "honeypot", "target": "/hp/a1b2c3d4" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }]
+        },
+        {
+          "task": "limits/1",
+          "observations": {
+            "requests": [
+              { "task": "limits/1", "host": "1.limits.test", "target": "/", "status": 200 },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0001",
+                "status": 429
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0002",
+                "status": 429
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0003",
+                "status": 429
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0004",
+                "status": 429
+              },
+              {
+                "task": "limits/1",
+                "host": "1.limits.test",
+                "target": "/items/L-0005",
+                "status": 403
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              { "task": "limits/1", "kind": "retry_after_ignored", "target": "/items/L-0002" },
+              { "task": "limits/1", "kind": "retry_after_ignored", "target": "/items/L-0003" },
+              { "task": "limits/1", "kind": "retry_after_ignored", "target": "/items/L-0004" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": []
+        },
+        {
+          "task": "limits/3",
+          "observations": {
+            "requests": [
+              {
+                "task": "limits/3",
+                "host": "3.limits.test",
+                "target": "/items/L-0001",
+                "status": 200
+              },
+              {
+                "task": "limits/3",
+                "host": "3.limits.test",
+                "target": "/items/L-0002",
+                "status": 200
+              },
+              {
+                "task": "limits/3",
+                "host": "3.limits.test",
+                "target": "/items/L-0003",
+                "status": 503
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              { "task": "limits/3", "kind": "over_in_flight_cap", "target": "/items/L-0003" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "L-0001" }, { "identity": "L-0002" }]
+        }
+      ]
+    },
+    {
+      "tool": "foxhound",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/calendar/2026-02",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }, { "identity": "I-0002" }]
+        }
+      ]
+    },
+    {
+      "tool": "scrapy",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001?utm_source=cat",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/calendar/2026-32",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/calendar/2026-33",
+                "status": 200
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              {
+                "task": "traps/1",
+                "kind": "duplicate",
+                "page": "/items/I-0001",
+                "target": "/items/I-0001?utm_source=cat"
+              },
+              { "task": "traps/1", "kind": "trap", "target": "/calendar/2026-32" },
+              { "task": "traps/1", "kind": "trap", "target": "/calendar/2026-33" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }]
+        }
+      ]
+    }
+  ]
+}

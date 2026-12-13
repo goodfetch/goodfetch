@@ -10,11 +10,23 @@ This guide is for a person whose program starts a Run with `start()`, and for a 
 
 ## Stopping and finishing
 
-Leaving the scope or `close()` stops the Run with a Checkpoint. `finish()` ends it.
+Use `close()` to stop work you intend to resume. Use `finish()` to finish a program's Run.
 
-- **The scope stops.** TypeScript's `await using`, Python's `async with` and `with`, and dropping Rust's Run each stop a Run that still runs, `stopped` and `incomplete`, as `close()` does (ADR 0078). Starting its Run ID again resumes it from its last Checkpoint (ADR 0102).
-- **Only `finish()` ends it finished.** Finishing also judges the Run's Verdict and promotes its Plan versions, so it is never a side effect of a block ending; and only Python's scope could tell a normal exit from an error (ADR 0117). Rust's `RunReport` is `#[must_use]`, so a program that drops `finish()`'s report is warned.
+- **The scope stops.** TypeScript's `await using`, Python's `async with` and `with`, and dropping Rust's Run each stop a Run that still runs, `stopped` and `incomplete`, as `close()` does (ADR 0078). After a clean stop, starting with the same Run ID and inputs resumes from committed state. A Limit that still holds the Run can prevent this.
+- **Only `finish()` ends it finished.** Finishing also judges the Run's Verdict and promotes its Plan versions, so it is never an implicit consequence of a block ending; and only Python's scope could tell a normal exit from an error (ADR 0117). Rust's `RunReport` is `#[must_use]`, so a program that drops `finish()`'s report is warned.
 - **Closing is idempotent.** Closing again does nothing, and every later call on the Run, or on a value it opened, fails with `closed`.
+
+## After a lost reply
+
+If you lost the response to a start, look up the original Run ID before deciding whether to resume. Reading a Run does not restart it. Starting again can resume a stopped or failed Run, even if you only wanted its report. A live writer can cause `run_in_use`. A finished Run returns its ending without calling the handler again (ADR 0102).
+
+Keep the Run ID until you finish checking the result. After you discard a Run, its name can identify new work. An earlier lookup alone cannot tell you that the current Run is still the one you selected.
+
+Read Lifecycle, Verdict and Completeness separately. Progress can lead the committed results. The end of a progress stream alone gives no proof that the Run ended.
+
+{/* products: foxhound */}
+A crawl can finish with incomplete coverage. A successful check on the Records you have cannot tell you whether all the pages in scope were reached.
+{/* end products */}
 
 ## Attached and detached Runs
 
@@ -26,7 +38,13 @@ A Hook in code or a registered SDK handler (`fetchBackends`, `sinks`, `extractor
 
 In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs no signal handler, and a signal the program does not handle ends it as a crash would (ADRs 0078, 0093).
 
-A process a signal ends at once leaves the Run to resume from its last Checkpoint. In a crawl, each request whose attempt was in flight then ends that attempt with `handler_lost`, counted against `crawl.retry.max` (ADR 0093). A `close()` before the process exits gives each such request back uncounted instead, and the Run resumes from a Checkpoint of that moment.
+After a crash, recover from the local run file if it is usable or from an independently saved Checkpoint.
+
+{/* products: foxhound */}
+In a crawl, the attempts that committed state still shows in flight count as `handler_lost` against `crawl.retry.max` (ADR 0093). A successful `close()` returns those requests to pending work without charging a lost attempt.
+{/* end products */}
+
+With effective `run_state.batch.sync: off`, recovery discards the marked Run folder after an abrupt exit. That can remove a Checkpoint kept inside it. A resume can report `run_not_found` and a start can begin new work. To keep a recovery point, complete a Checkpoint outside that folder while the Run is healthy. Do not try to turn the unclean state into a trusted Checkpoint after the crash. Check the destination before repeating a delivery, since it may already have the result.
 
 The SDK starts its Attached engine in a process group of its own, so a terminal's Ctrl+C reaches only the program, and the engine is still there when the program closes its Run (ADR 0078).
 

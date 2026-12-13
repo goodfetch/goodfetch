@@ -123,6 +123,13 @@ if [[ -z $run ]]; then
   exit "$(cat "$run.status")"
 fi
 
+# Gate builds always disable Cargo incremental compilation so stale incremental
+# caches in merge-gate can never balloon to tens of gigabytes / ENOSPC, while
+# keeping the host fingerprint aligned with ci/gate-build-env.sh's default
+# `CARGO_INCREMENTAL=0`.
+export CARGO_INCREMENTAL=0
+unset SCCACHE_ALLOW_INCREMENTAL
+
 # Structured per-gate timing telemetry (`T-A0`, `M1`, ADR 0135): records every
 # invocation (passed, failed, pre-filter rejected, or stopped) into a shared
 # JSON Lines log using additive schema v2 so `xtask budgets --timings` reports
@@ -517,6 +524,25 @@ run_gate_xtask() {
     (cd "$worktree" && cargo run --quiet --locked --bin xtask -- "$@") 8>&-
   fi
 }
+prune_stale_incremental() {
+  local target_dir=""
+  if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+    if [[ $CARGO_TARGET_DIR == /* ]]; then
+      target_dir=$CARGO_TARGET_DIR
+    elif [[ -n ${worktree:-} ]]; then
+      target_dir="$worktree/$CARGO_TARGET_DIR"
+    else
+      target_dir=$CARGO_TARGET_DIR
+    fi
+  elif [[ -n ${worktree:-} ]]; then
+    target_dir="$worktree/target"
+  else
+    return 0
+  fi
+  if [[ -d "$target_dir/debug/incremental" ]]; then
+    rm -rf "$target_dir/debug/incremental"
+  fi
+}
 on_exit() {
   local status=$?
   trap '' TERM HUP INT
@@ -530,6 +556,7 @@ on_exit() {
     local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
     local on_merge_out="" on_merge_k="" on_merge_v="" seed_dir="" slots_remaining=""
     sweep_t0=$phase_cursor
+    prune_stale_incremental || true
     run_gate_xtask sweep-target --read-since "$started" --leave competitors --leave miri --leave loom || {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
@@ -1011,6 +1038,7 @@ keep_failed_gate() {
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
 # checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
+prune_stale_incremental
 gate_disk_probe=${GOODFETCH_GATE_TARGET_CACHE_DIR:-$worktree/target}
 gate_check_free_disk "$gate_disk_probe" "The gate's target/"
 
@@ -1157,6 +1185,7 @@ fi
 
 span_begin lead_in worktree-checkout
 gate_worktree_checkout "$head"
+prune_stale_incremental
 capture_target_pool_telemetry
 span_end 0
 

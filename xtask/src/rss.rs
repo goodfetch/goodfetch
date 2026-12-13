@@ -174,9 +174,8 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 &arguments.command,
                 &environment.goodfetch_variables,
             )?;
-            output::line(&format!("peak-bytes={}", resident.peak_bytes));
-            if let Some(bytes) = resident.executable_bytes {
-                output::line(&format!("executable-bytes={bytes}"));
+            for line in measure::format_probe_output(&resident) {
+                output::line(&line);
             }
             Ok(ExitCode::SUCCESS)
         }

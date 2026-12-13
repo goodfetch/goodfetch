@@ -21,13 +21,15 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 from goodfetch_collie_client._framing import object_members
-from goodfetch_collie_client.generated.models import ArtifactKind, Product
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from goodfetch_collie_client.generated.models import ArtifactKind, Product
 
 MAX_UNUSED_AGE = timedelta(days=30)
 """`browser_cache.max_unused_age`'s default: a gone executable counts for so long."""
@@ -36,11 +38,22 @@ BROWSERS_PATH_VARIABLE = "GOODFETCH_BROWSERS_PATH"
 
 U64_MAX = 2**64 - 1
 
-_ARTIFACT_KINDS = frozenset(kind.value for kind in ArtifactKind)
-"""Every kind of the Browser cache's artifacts, from the generated `ArtifactKind`."""
 
-_PRODUCTS = frozenset(product.value for product in Product)
-"""Every Product's mark, from the generated `Product`."""
+@cache
+def _artifact_kinds() -> frozenset[str]:
+    """Every Browser cache artifact kind, from the generated `ArtifactKind`."""
+    from goodfetch_collie_client.generated.models import ArtifactKind
+
+    return frozenset(kind.value for kind in ArtifactKind)
+
+
+@cache
+def _products() -> frozenset[str]:
+    """Every Product's mark, from the generated `Product`."""
+    from goodfetch_collie_client.generated.models import Product
+
+    return frozenset(product.value for product in Product)
+
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -63,7 +76,7 @@ _NUMBER = re.compile(r"[0-9]+")
 class PickedClient:
     """The Client whose executable is asked about."""
 
-    product: Product
+    product: Product | str
     """Its Product."""
     version: str
     """Its Product version."""
@@ -198,7 +211,7 @@ def _entry_of(value: object) -> _Entry | None:
         not isinstance(kind, str)
         or kind not in ("product_executable", "linked_program")
         or not isinstance(product, str)
-        or product not in _PRODUCTS
+        or product not in _products()
         or version is None
         or not isinstance(path, str)
         or not isinstance(size, int)
@@ -211,6 +224,8 @@ def _entry_of(value: object) -> _Entry | None:
         or (copy is not None and copy_id is None)
     ):
         return None
+    from goodfetch_collie_client.generated.models import Product
+
     return _Entry(
         kind=kind,
         product=Product(product),
@@ -230,11 +245,13 @@ def _artifact_id(value: object) -> _ArtifactId | None:
     kind, name, build = members.get("kind"), members.get("name"), members.get("build")
     if (
         not isinstance(kind, str)
-        or kind not in _ARTIFACT_KINDS
+        or kind not in _artifact_kinds()
         or not isinstance(name, str)
         or not isinstance(build, str)
     ):
         return None
+    from goodfetch_collie_client.generated.models import ArtifactKind
+
     return _ArtifactId(ArtifactKind(kind), name, build)
 
 
@@ -290,7 +307,7 @@ def _days_from_civil(year: int, month: int, day: int) -> int:
     return era * 146097 + day_of_era - 719468
 
 
-def _outranks(entry: _Entry, product: Product, version: _ProductVersion) -> bool:
+def _outranks(entry: _Entry, product: Product | str, version: _ProductVersion) -> bool:
     """Whether `entry` ranks above `product` at `version`: Foxhound, then newest."""
     by_product = _product_rank(entry.product) - _product_rank(product)
     return (
@@ -300,9 +317,9 @@ def _outranks(entry: _Entry, product: Product, version: _ProductVersion) -> bool
     )
 
 
-def _product_rank(product: Product) -> int:
+def _product_rank(product: Product | str) -> int:
     """Foxhound, which contains Collie, above Collie."""
-    return 1 if product is Product.foxhound else 0
+    return 1 if str(product) == "foxhound" else 0
 
 
 def _startable(entry: _Entry, cache: str, now: datetime) -> bool:

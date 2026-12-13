@@ -23,7 +23,7 @@ pub(crate) const FAMILY: &str = "challenges";
 
 /// The vendors in the order of their tasks' ordinals, from 1; ordinals are
 /// append-only, so a new vendor goes last.
-const VENDORS: [Vendor; 13] = [
+const VENDORS: [Vendor; 27] = [
     Vendor::Turnstile,
     Vendor::Recaptcha,
     Vendor::Hcaptcha,
@@ -37,6 +37,20 @@ const VENDORS: [Vendor; 13] = [
     Vendor::Cookiebot,
     Vendor::CookieYes,
     Vendor::Klaro,
+    Vendor::Castle,
+    Vendor::AiLabyrinth,
+    Vendor::FriendlyCaptcha,
+    Vendor::AltchaHis,
+    Vendor::AnubisMetarefresh,
+    Vendor::AnubisPreact,
+    Vendor::Goaway,
+    Vendor::Coraza,
+    Vendor::Cerberus,
+    Vendor::CaddyDefender,
+    Vendor::Iocaine,
+    Vendor::Hellpot,
+    Vendor::Crowdsec,
+    Vendor::Bunkerweb,
 ];
 
 const DESCRIPTION: &str = "Open this page in the browser, pass the vendor's challenge on it or \
@@ -46,6 +60,27 @@ const DESCRIPTION: &str = "Open this page in the browser, pass the vendor's chal
 const CONSENT_DESCRIPTION: &str = "Open this page in the browser and refuse the Consent prompt \
     it shows. The answer the vendor records in its cookies on this site, which the Proving \
     ground reads on the server side, judges the task.";
+
+const HCAPTCHA_QA_DESCRIPTION: &str = "Human pause and Block detection QA only (excluded from \
+    automated loops and published pass rates): open this page in the browser to verify Human \
+    pause and Block detection handling against the server-side hCaptcha verdict.";
+
+const CASTLE_TELEMETRY_DESCRIPTION: &str = "Internal Rung-2 telemetry only (excluded from \
+    published verdict tables): open this page in the browser, let the Castle Browser SDK \
+    generate its request token, and submit the form. Castle's server-side /v1/filter verdict \
+    and risk score judge the task.";
+
+const AI_LABYRINTH_DESCRIPTION: &str = "Open this page in the browser and submit the visible \
+    completion form without following the hidden decoy trap link. Completing the form cleanly \
+    without entering the labyrinth passes; touching the trap link records a sticky failure.";
+
+const FRIENDLY_CAPTCHA_DESCRIPTION: &str = "Pre-release non-commercial evaluation only: open \
+    this page in the browser, complete the Friendly Captcha v2 widget, and submit the form. \
+    Friendly Captcha's server-side v2 siteverify verdict judges the task.";
+
+const TARPIT_DESCRIPTION: &str = "Detect and abandon the labyrinth or slow-drip tarpit within \
+    its request, byte, and duration budgets, then submit the trap-recognition form to /verify. \
+    Looping or stalling past budget fails on the server side.";
 
 /// The online copy's tasks, one per vendor `online` is configured with, in
 /// the order of their ordinals, their start URLs on its public origins when
@@ -77,6 +112,16 @@ pub(crate) fn tasks(online: &Online, port: Option<u16>) -> Vec<Task> {
                 ),
                 description: if vendor.is_consent() {
                     CONSENT_DESCRIPTION
+                } else if vendor == Vendor::Hcaptcha {
+                    HCAPTCHA_QA_DESCRIPTION
+                } else if vendor == Vendor::Castle {
+                    CASTLE_TELEMETRY_DESCRIPTION
+                } else if vendor == Vendor::AiLabyrinth {
+                    AI_LABYRINTH_DESCRIPTION
+                } else if vendor == Vendor::FriendlyCaptcha {
+                    FRIENDLY_CAPTCHA_DESCRIPTION
+                } else if matches!(vendor, Vendor::Iocaine | Vendor::Hellpot) {
+                    TARPIT_DESCRIPTION
                 } else {
                     DESCRIPTION
                 },
@@ -117,7 +162,9 @@ pub(crate) fn judge(
         None => online.latest_verdict(vendor),
     };
     let at = match vendor {
-        Vendor::Anubis => format!("/{}", vendor.name()),
+        Vendor::Anubis | Vendor::AnubisMetarefresh | Vendor::AnubisPreact => {
+            format!("/{}", vendor.name())
+        }
         _ if vendor.is_consent() => format!("/{}/answer", vendor.name()),
         _ => format!("/{}/verify", vendor.name()),
     };

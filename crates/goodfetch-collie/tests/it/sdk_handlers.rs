@@ -777,27 +777,27 @@ fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials
     );
 }
 
-/// An SDK Proxy provider returning an `https://` server URL is refused with
-/// `proxy_handler_failed` (since the Session's loopback relay speaks no TLS)
-/// and never leaks its returned `password` unmasked (ADRs 0015, 0021, 0067).
+/// An SDK Proxy provider returning a rejected proxy scheme (`socks4://`) is
+/// refused with `proxy_handler_failed` and never leaks its returned `password`
+/// unmasked (ADRs 0015, 0021, 0067).
 ///
 /// Covers: plugin-kind:proxy, error:proxy_handler_failed
 #[test]
-fn rust_proxy_provider_sdk_handler_rejects_https_and_masks_password() {
+fn rust_proxy_provider_sdk_handler_rejects_invalid_scheme_and_masks_password() {
     let env = TestEnv::new();
-    let canary = "sdk-proxy-https-canary-secret-9917";
+    let canary = "sdk-proxy-socks4-canary-secret-9917";
 
     let err = real_time_runtime().block_on(async {
-        let collie = Collie::connect(env_options(&env).proxy_provider("https_proxy"))
+        let collie = Collie::connect(env_options(&env).proxy_provider("bad_scheme_proxy"))
             .await
             .unwrap();
-        let mut proxy_stream = collie.proxy_requests("https_proxy").unwrap();
+        let mut proxy_stream = collie.proxy_requests("bad_scheme_proxy").unwrap();
         let run = collie.start().await.unwrap();
 
         let (page_res, ()) = tokio::join!(run.new_page(), async {
             let call = proxy_stream.next().await.unwrap().unwrap();
             call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
-                server: "https://proxy.example:8443".to_owned(),
+                server: "socks4://proxy.example:1080".to_owned(),
                 username: Some("alice".to_owned()),
                 password: Some(canary.to_owned()),
             })
@@ -813,10 +813,89 @@ fn rust_proxy_provider_sdk_handler_rejects_https_and_masks_password() {
     let details: goodfetch_protocol::plugin::kinds::ProxyHandlerFailedDetails = err
         .details()
         .expect("proxy_handler_failed must carry typed details");
-    assert_eq!(details.handler, "https_proxy");
+    assert_eq!(details.handler, "bad_scheme_proxy");
     assert!(!err.message().contains(canary), "canary leaked in message");
     assert!(
         !format!("{details:?}").contains(canary),
         "canary leaked in details"
+    );
+}
+
+/// An SDK Proxy provider returning an `https://` server URL is accepted by the
+/// Session loopback proxy relay, verified against `tls.trusted_cas` (ADR 0042),
+/// and relays navigation traffic inside TLS (spec #4615, ticket #4625).
+///
+/// Covers: plugin-kind:proxy, setting:tls.trusted_cas
+#[test]
+fn rust_proxy_provider_sdk_handler_accepts_https_proxy_with_trusted_ca() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let tls_addr: std::net::SocketAddr = proving_ground.description().fixtures.proxies["open_tls"]
+        .parse()
+        .unwrap();
+    let tls_host = "tls-proxy.test";
+    let ca_path = proving_ground.description().ca.display().to_string();
+    let mut config = proving_ground_toml(&proving_ground);
+    let _ = writeln!(config, "[settings.tls.trusted_cas]");
+    let _ = writeln!(config, "\"{tls_host}\" = [{}]", json!(ca_path));
+    env.user_configuration(&config);
+
+    let cache = browser_cache(&env).unwrap();
+    let proxy_server = format!("https://{tls_host}:{}", tls_addr.port());
+    let target_url = proving_ground.url("scope.test", "/storage?mark=sdk-https-4625");
+
+    let mut env_map: BTreeMap<OsString, OsString> = env
+        .env()
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    env_map.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        cache.as_os_str().to_owned(),
+    );
+
+    let status = real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            ConnectOptions::default()
+                .environment(env_map)
+                .proxy_provider("https_proxy"),
+        )
+        .await
+        .unwrap();
+        let mut proxy_stream = collie.proxy_requests("https_proxy").unwrap();
+        let run = collie.start().await.unwrap();
+
+        let (page_res, ()) = tokio::join!(run.new_page(), async {
+            let call = proxy_stream.next().await.unwrap().unwrap();
+            call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
+                server: proxy_server.clone(),
+                username: None,
+                password: None,
+            })
+            .unwrap();
+        });
+        let page = page_res.unwrap();
+        let response = page.goto(&target_url).await.unwrap().unwrap();
+        let status = response.status();
+        let _ = run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        status
+    });
+
+    assert_eq!(status, 200);
+    let relayed = proving_ground.observations().unwrap()["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|relay| {
+            relay["outcome"] == json!("relayed")
+                && relay["proxy"] == json!("open_tls")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains("mark=sdk-https-4625"))
+        });
+    assert!(
+        relayed,
+        "Proving ground must observe the request relayed through the https:// open_tls proxy"
     );
 }

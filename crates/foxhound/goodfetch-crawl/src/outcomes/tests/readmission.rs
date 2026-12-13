@@ -128,7 +128,7 @@ fn end_each(connection: &Connection, end: impl Fn(usize) -> First) {
         let ended = match end(index) {
             First::Succeeds => {
                 let ended_at = ended_at();
-                work_items::commit(
+                work_items::commit_counting(
                     connection,
                     id,
                     epoch,
@@ -146,6 +146,7 @@ fn end_each(connection: &Connection, end: impl Fn(usize) -> First) {
                     },
                     &mut Changed::default(),
                 )
+                .map(|bytes| bytes.is_some())
             }
             First::Fails => work_items::end(
                 connection,

@@ -666,13 +666,13 @@ mod tests {
             },
             dataset: "items".to_owned(),
             declared_schema: None,
-            records: vec![Delivered {
+            records: Arc::from([Delivered {
                 delivery_id: DeliveryId::new("run-1", "toy-sink", "items", 1),
                 number: 1,
                 committed_at: "2026-11-29T00:00:00Z".to_owned(),
                 value: json!({ "sku": "k-1" }),
                 key: None,
-            }],
+            }]),
         }
     }
 

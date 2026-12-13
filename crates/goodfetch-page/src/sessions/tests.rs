@@ -169,6 +169,18 @@ const POOLED_SOURCE_ORIGIN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
+    name: "test.teardown_flushes_late_failed",
+    description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
+    ..STOPPED_OPEN
+};
+
+const RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE: Operation = Operation {
+    name: "test.run_stop_flushes_open_page_provenance",
+    description: "Verifies run.stop() teardown flushes pending deferred ordinary and witnessed-failed provenance for open pages.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -668,6 +680,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CANCELLED_BORROWED_OPEN,
                     cancelled_borrowed_open,
+                ))
+                .with_handler(Handler::new(
+                    &TEARDOWN_FLUSHES_LATE_FAILED,
+                    teardown_flushes_late_failed,
+                ))
+                .with_handler(Handler::new(
+                    &RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE,
+                    run_stop_flushes_open_page_provenance,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -2965,4 +2985,254 @@ fn recorded_source_blob_preserves_source_authority_and_consent_scope() {
             .as_array()
             .is_some_and(|arr| arr.len() == 1)
     );
+}
+
+async fn teardown_flushes_late_failed(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+
+    let page_id = PageId("page-late-fail".to_owned());
+    let life = PageLife::new(page_id.clone(), None, watch::channel(0).1);
+    let nav = crate::navigation_provenance::NavigationKey::new(page_id.clone(), "loader-late-fail");
+
+    // 1. Ordinary already claimed after the first pass settled.
+    assert!(browser.navigation_provenance.claim_ordinary(&nav).is_some());
+
+    // 2. Late recheck() witnessed Failed arrives with no heuristic fallback and
+    //    NO manual flush call before page teardown.
+    browser.navigation_provenance.record_witness(
+        &nav,
+        crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    let decision = browser.navigation_provenance.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late-recheck".to_owned(),
+        crate::navigation_provenance::ConsentOutcomeKind::Failed,
+        "Onetrust".to_owned(),
+        crate::navigation_provenance::ConsentVerification::Unverified,
+    );
+    assert_eq!(decision.slot, None);
+
+    // 3. Real page teardown via `page_ended` (no manual flush).
+    let closed = life.end(&Ending::Closed(
+        goodfetch_protocol::connection::ClosedValue::Page,
+    ))?;
+    let confirmed = life.end(&Ending::Destroyed)?;
+    let _ = closed;
+    sessions.page_ended(&browser, &life, confirmed).await;
+
+    // 4. Late in-flight outcome after teardown must NOT resurrect a 2nd Ordinary.
+    let late_after_close = browser.navigation_provenance.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late-recheck".to_owned(),
+        crate::navigation_provenance::ConsentOutcomeKind::Left,
+        "heuristic".to_owned(),
+        crate::navigation_provenance::ConsentVerification::Unknown,
+    );
+
+    let_go(&run).await;
+    Ok(json!({
+        "late_after_close_slot": late_after_close.slot,
+    }))
+}
+
+/// Regression for Bugs 3 & 4: a late `recheck()` witnessed `Failed` outcome
+/// with no fallback must flush into `ConsentExtra` on page teardown without
+/// any manual flush call, and a late `recorded()` after teardown must never
+/// emit a 2nd `Ordinary` C4 entry for the same `NavigationKey`.
+#[test]
+fn late_recheck_failed_flushes_on_page_teardown_without_manual_flush() {
+    let env = TestEnv::new();
+    let run_id = "teardown-flushes-late-failed";
+    let reply = call(
+        &env,
+        "test.teardown_flushes_late_failed",
+        json!({ "run_id": run_id }),
+    );
+    assert_eq!(
+        reply["result"]["late_after_close_slot"],
+        json!(null),
+        "late outcome after page teardown must never emit a 2nd Ordinary slot: {reply}"
+    );
+
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let prov_path = Home::new(env.home().to_owned())
+        .runs(&version)
+        .join(run_id)
+        .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    let text = std::fs::read_to_string(&prov_path)
+        .unwrap_or_else(|err| panic!("provenance.jsonl missing at {}: {err}", prov_path.display()));
+    let failed_entries: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["action"] == json!("consent")
+                && entry["loader_id"] == json!("loader-late-fail")
+                && entry["answer"] == json!("failed")
+        })
+        .collect();
+    assert_eq!(
+        failed_entries.len(),
+        1,
+        "page teardown must flush late witnessed Failed into ConsentExtra: {text}"
+    );
+    assert_eq!(failed_entries[0]["slot"], json!("consent_extra"));
+    assert_eq!(failed_entries[0]["witnessed_intervention"], json!(true));
+    assert_eq!(failed_entries[0]["proves_visitor_choice"], json!(false));
+}
+
+async fn run_stop_flushes_open_page_provenance(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let opening = Opening {
+        run: Some(Product::Collie),
+        settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+        ..Opening::default()
+    };
+    let (settings, _) = context.engine().settings().open(opening).await.unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let emulation = super::SessionEmulation::default();
+    let position = sessions
+        .open_held(
+            &browser,
+            &fresh_source(),
+            (&STANDARD, &emulation),
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let session = super::session_id(run.identity.id(), position);
+    let opened = sessions
+        .new_page(
+            &session,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let page_id = opened.page_id;
+
+    // 1. Pending deferred ordinary provenance on nav 1 (not flushed yet).
+    let nav_ordinary = crate::navigation_provenance::NavigationKey::new(
+        page_id.clone(),
+        "loader-run-stop-ordinary",
+    );
+    browser.navigation_provenance.defer_ordinary(
+        &nav_ordinary,
+        crate::navigation_provenance::DeferredOrdinary {
+            session_id: session.0.clone(),
+            url: "https://example.test/open-on-stop".to_owned(),
+            verdict: "ok",
+        },
+    );
+
+    // 2. Pending witnessed Failed provenance on nav 2 (not flushed yet).
+    let nav_failed =
+        crate::navigation_provenance::NavigationKey::new(page_id.clone(), "loader-run-stop-failed");
+    assert!(
+        browser
+            .navigation_provenance
+            .claim_ordinary(&nav_failed)
+            .is_some()
+    );
+    browser.navigation_provenance.record_witness(
+        &nav_failed,
+        crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    let decision = browser.navigation_provenance.record_consent_outcome(
+        &nav_failed,
+        "main".to_owned(),
+        "https://example.test/open-on-stop-failed".to_owned(),
+        crate::navigation_provenance::ConsentOutcomeKind::Failed,
+        "Onetrust".to_owned(),
+        crate::navigation_provenance::ConsentVerification::Unverified,
+    );
+    assert_eq!(decision.slot, None);
+
+    // End the Run WITHOUT closing the page or session first (triggers `leave_with`
+    // `stopping.cancelled()` teardown).
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(json!({ "page_id": page_id.0 }))
+}
+
+/// Regression for R4 Bug 3: `run.stop()` (`leave_with` / `stopping.cancelled()`
+/// teardown) must flush and prune pending deferred ordinary and witnessed-failed
+/// provenance for every open page ended by `open.pages.end()`.
+#[test]
+fn run_stop_flushes_pending_provenance_for_open_pages() {
+    let env = TestEnv::new();
+    let run_id = "run-stop-flushes-open-page";
+    let reply = call_live(
+        &env,
+        "test.run_stop_flushes_open_page_provenance",
+        json!({ "run_id": run_id }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let prov_path = Home::new(env.home().to_owned())
+        .runs(&version)
+        .join(run_id)
+        .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    let text = std::fs::read_to_string(&prov_path)
+        .unwrap_or_else(|err| panic!("provenance.jsonl missing at {}: {err}", prov_path.display()));
+    let entries: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let ordinary_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry["action"] == json!("page_weakly_checked")
+                && entry["loader_id"] == json!("loader-run-stop-ordinary")
+        })
+        .collect();
+    assert_eq!(
+        ordinary_entries.len(),
+        1,
+        "run.stop() must flush deferred ordinary provenance for open pages: {text}"
+    );
+    let failed_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry["action"] == json!("consent")
+                && entry["loader_id"] == json!("loader-run-stop-failed")
+                && entry["answer"] == json!("failed")
+        })
+        .collect();
+    assert_eq!(
+        failed_entries.len(),
+        1,
+        "run.stop() must flush witnessed Failed provenance for open pages: {text}"
+    );
+    assert_eq!(failed_entries[0]["slot"], json!("consent_extra"));
+    assert_eq!(failed_entries[0]["witnessed_intervention"], json!(true));
 }

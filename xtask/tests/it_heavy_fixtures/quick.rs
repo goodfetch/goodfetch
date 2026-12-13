@@ -634,14 +634,15 @@ echo "cargo $*" >>"{calls}"
 
 /// The hook's static steps for a push of `head` to `spec/<n>`: the floor
 /// guard and the scan for secrets over what the push adds to `origin/main`,
-/// then the fast `xtask` static checks (`modules`, `received-requests`,
-/// `mask-writers`, `interrupted-locks`, `wording`, `register check`,
-/// `no-retry`, and `test-tiers`).
-fn spec_static_steps(head: &str) -> [String; 10] {
+/// then the fast `xtask` static checks (`modules`, `dependency-direction`,
+/// `received-requests`, `mask-writers`, `interrupted-locks`, `wording`,
+/// `register check`, `no-retry`, and `test-tiers`).
+fn spec_static_steps(head: &str) -> [String; 11] {
     [
         format!("floor-guard origin/main {head} base=unset"),
         format!("commit-leaks  {head} base=unset"),
         "cargo run --quiet --bin xtask -- modules".to_owned(),
+        "cargo run --quiet --bin xtask -- dependency-direction".to_owned(),
         "cargo run --quiet --bin xtask -- received-requests".to_owned(),
         "cargo run --quiet --bin xtask -- mask-writers".to_owned(),
         "cargo run --quiet --bin xtask -- interrupted-locks".to_owned(),
@@ -903,6 +904,7 @@ fn a_push_to_a_pr_branch_checks_its_commits_and_static_steps_and_runs_no_quick(
 #[case::the_floor_guard("floor-guard")]
 #[case::a_secret("commit-leaks")]
 #[case::the_module_check("modules")]
+#[case::the_dependency_direction_check("dependency-direction")]
 #[case::the_received_requests_check("received-requests")]
 #[case::the_mask_writers_check("mask-writers")]
 #[case::the_test_tiers_check("test-tiers")]
@@ -922,6 +924,174 @@ fn a_push_to_a_spec_branch_whose_static_step_fails_is_refused(#[case] failing: &
     calls.extend(spec_static_steps(&head));
     assert_eq!(run.calls, calls);
     assert!(run.stderr.contains("error: "), "{}", run.stderr);
+}
+
+fn drift_hook_stand_in(workspace: &Workspace) -> PathBuf {
+    let stand_in = hook_stand_in(workspace);
+    let calls_path = stand_in.join("calls");
+    let just = format!(
+        r#"#!/bin/sh
+if [ "${{GOODFETCH_STEPS_LIST:-}}" = 1 ]; then
+  if [ "$1" = lint-drift ]; then
+    echo "xtask -- modules  # xtask-modules"
+    echo "xtask -- codegen --check  # xtask-codegen"
+    echo "xtask -- clients check  # xtask-clients"
+    echo "xtask -- compat check  # xtask-compat"
+    echo "xtask -- api-check  # xtask-api-check"
+    exit 0
+  fi
+  if [ "$1" = lint ]; then
+    echo "xtask -- containment  # xtask-containment"
+    exit 0
+  fi
+fi
+echo "$* base=${{GOODFETCH_QUICK_BASE-unset}}" >>"{calls}"
+"#,
+        calls = calls_path.display(),
+    );
+    let just_path = stand_in.join("just");
+    std::fs::write(&just_path, just).unwrap();
+    std::fs::set_permissions(&just_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for tool in ["pnpm", "uv"] {
+        let p = stand_in.join(tool);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stand_in
+}
+
+#[test]
+fn a_relay_push_on_a_pr_branch_keeps_fast_checks_and_skips_only_heavy_drift_and_xtask_tests() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = drift_hook_stand_in(&workspace);
+    let calls_path = stand_in.join("calls");
+
+    let (first, _) = two_commits(&workspace);
+    // Touch a file inside `drift_paths` (without matching `copies_paths`).
+    workspace.write("compat/README.md", b"# compat\n");
+    let head = workspace.commit_all();
+    let refs = format!("refs/heads/ticket {head} refs/heads/spec/607 {first}\n");
+
+    // 1. Default (without GOODFETCH_RELAY_PUSH): runs heavy compat, clients, and `just test quick xtask`.
+    let normal = pre_push(&workspace, &stand_in, &refs);
+    assert_eq!(normal.code, Some(0), "{}{}", normal.stdout, normal.stderr);
+    for expected in [
+        "cargo run --quiet --bin xtask -- dependency-direction",
+        "cargo run --quiet --bin xtask -- compat check",
+        "cargo run --quiet --bin xtask -- clients check",
+    ] {
+        assert!(
+            normal.calls.iter().any(|c| c == expected),
+            "default push must run `{expected}`: {:?}",
+            normal.calls
+        );
+    }
+    assert!(
+        normal
+            .calls
+            .iter()
+            .any(|c| c.starts_with("test quick xtask ")),
+        "{:?}",
+        normal.calls
+    );
+
+    // 2. Opt-in relay push (`GOODFETCH_RELAY_PUSH=1`): keeps all commit/static/fast-drift checks,
+    //    skips ONLY heavy `xtask-compat`, `xtask-clients`, and `just test quick xtask`.
+    std::fs::remove_file(&calls_path).unwrap();
+    let relay = pre_push_with_env(
+        &workspace,
+        &stand_in,
+        &refs,
+        &[("GOODFETCH_RELAY_PUSH", "1")],
+    );
+    assert_eq!(relay.code, Some(0), "{}{}", relay.stdout, relay.stderr);
+    for required in [
+        format!("dco  {head} base=unset"),
+        format!("commit-messages  {head} base=unset"),
+        format!("floor-guard origin/main {head} base=unset"),
+        format!("commit-leaks  {head} base=unset"),
+        "cargo run --quiet --bin xtask -- modules".to_owned(),
+        "cargo run --quiet --bin xtask -- dependency-direction".to_owned(),
+        "cargo run --quiet --bin xtask -- codegen --check".to_owned(),
+        "cargo run --quiet --bin xtask -- api-check".to_owned(),
+        "cargo run --quiet --bin xtask -- containment".to_owned(),
+    ] {
+        assert!(
+            relay.calls.contains(&required),
+            "relay push must still run `{required}`: {:?}",
+            relay.calls
+        );
+    }
+    for skipped in [
+        "cargo run --quiet --bin xtask -- compat check",
+        "cargo run --quiet --bin xtask -- clients check",
+    ] {
+        assert!(
+            !relay.calls.iter().any(|c| c == skipped),
+            "relay push must skip heavy `{skipped}`: {:?}",
+            relay.calls
+        );
+    }
+    assert!(
+        !relay
+            .calls
+            .iter()
+            .any(|c| c.starts_with("test quick xtask ")),
+        "relay push must skip heavy `just test quick xtask`: {:?}",
+        relay.calls
+    );
+    assert!(
+        relay.stdout.contains("GOODFETCH_RELAY_PUSH=1"),
+        "{}",
+        relay.stdout
+    );
+}
+
+#[test]
+fn a_relay_push_targeting_main_or_with_invalid_value_is_refused_fail_closed() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = hook_stand_in(&workspace);
+    let (first, head) = two_commits(&workspace);
+
+    let on_main = pre_push_with_env(
+        &workspace,
+        &stand_in,
+        &format!("refs/heads/main {head} refs/heads/main {first}\n"),
+        &[("GOODFETCH_RELAY_PUSH", "1")],
+    );
+    assert_eq!(
+        on_main.code,
+        Some(1),
+        "{}{}",
+        on_main.stdout,
+        on_main.stderr
+    );
+    assert!(
+        on_main.stderr.contains("GOODFETCH_RELAY_PUSH=1") && on_main.stderr.contains("main"),
+        "{}",
+        on_main.stderr
+    );
+    assert!(on_main.calls.is_empty(), "{:?}", on_main.calls);
+
+    let invalid = pre_push_with_env(
+        &workspace,
+        &stand_in,
+        &format!("refs/heads/ticket {head} refs/heads/spec/607 {first}\n"),
+        &[("GOODFETCH_RELAY_PUSH", "yes")],
+    );
+    assert_eq!(
+        invalid.code,
+        Some(1),
+        "{}{}",
+        invalid.stdout,
+        invalid.stderr
+    );
+    assert!(
+        invalid.stderr.contains("GOODFETCH_RELAY_PUSH"),
+        "{}",
+        invalid.stderr
+    );
+    assert!(invalid.calls.is_empty(), "{:?}", invalid.calls);
 }
 
 /// The checkout static checks read the checkout, so a push to `spec/<n>` of

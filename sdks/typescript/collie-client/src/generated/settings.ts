@@ -252,7 +252,7 @@ const SPELLING: Spelling = {
       url: "url",
     }],
   }],
-  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "remote_fetch_vendor": "remoteFetchVendor", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     degradedMax: "degraded_max",
     delegation: "delegation",
@@ -269,7 +269,7 @@ const SPELLING: Spelling = {
     kind: "kind",
     password: "password",
     provider: "provider",
-    providers: "providers",
+    providers: { setting: "providers", value: { values: { fields: { "sticky_ip_lock": "stickyIpLock" } } } },
     server: "server",
     stickyLifetime: "sticky_lifetime",
     username: "username",

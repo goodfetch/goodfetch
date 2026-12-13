@@ -17,10 +17,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from goodfetch_collie_client.generated.errors import SettingInvalidError
-from goodfetch_collie_client.generated.models import RunLimit
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from goodfetch_collie_client.generated.models import RunLimit
 
 __all__ = ["Limits", "Money", "Prices"]
 
@@ -105,6 +106,8 @@ def limit_list(limits: Limits | None) -> list[RunLimit]:
     """
     if limits is None:
         return []
+    from goodfetch_collie_client.generated.models import RunLimit
+
     counts = [
         RunLimit(usage_kind=kind, amount=_count(f"limits.{kind}", value))
         for kind, value in _given(limits)
@@ -188,6 +191,8 @@ def _price(key: str, kind: str, value: object) -> RunLimit:
             f"`{amount}` is more millionths of {currency} than the wire carries",
             "Give a smaller amount.",
         )
+    from goodfetch_collie_client.generated.models import RunLimit
+
     return RunLimit(usage_kind=kind, currency=currency, amount=millionths)
 
 

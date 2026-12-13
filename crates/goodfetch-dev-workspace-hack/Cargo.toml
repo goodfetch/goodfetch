@@ -27,13 +27,15 @@ aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
-anyhow = { version = "1", default-features = false, features = ["std"] }
+anyhow = { version = "1" }
 arrow-array = { version = "60", default-features = false, features = ["ffi"] }
 arrow-data = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false, features = ["ffi"] }
 base64 = { version = "0.23" }
+base64ct = { version = "1", default-features = false, features = ["alloc"] }
 bit-set = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
+block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bstr = { version = "1" }
 byteorder = { version = "1" }
 bytes = { version = "1", features = ["serde"] }
@@ -53,7 +55,7 @@ data-encoding = { version = "2" }
 der = { version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
 derive_more = { version = "2", features = ["add", "add_assign", "as_ref"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
 dom_query = { version = "0.28", features = ["atomic", "mini_selector"] }
 duckdb = { version = "1", default-features = false, features = ["json", "vtab"] }
 ecdsa = { version = "0.17", features = ["algorithm", "getrandom", "pem", "std"] }
@@ -114,7 +116,8 @@ once_cell = { version = "1", features = ["critical-section"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["internal-logs", "logs", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["experimental_metrics_custom_reader", "logs", "trace"] }
 p256 = { version = "0.14", features = ["ecdh"] }
-pbkdf2 = { version = "0.13" }
+pbkdf2-594e8ee84c453af0 = { package = "pbkdf2", version = "0.13" }
+pbkdf2-5ef9efb8ec2df382 = { package = "pbkdf2", version = "0.12" }
 percent-encoding = { version = "2" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.11", default-features = false, features = ["std"] }
@@ -152,7 +155,6 @@ smallvec = { version = "1", default-features = false, features = ["const_new"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 spki = { version = "0.8", default-features = false, features = ["pem", "std"] }
 stable_deref_trait = { version = "1" }
-string_cache = { version = "0.9", default-features = false, features = ["serde_support"] }
 subtle = { version = "2", features = ["const-generics"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 tempfile = { version = "3" }
@@ -175,7 +177,6 @@ unic-langid = { version = "0.9" }
 unicode-normalization = { version = "0.1" }
 url = { version = "2" }
 uuid = { version = "1", features = ["serde", "v4"] }
-web_atoms = { version = "0.2", default-features = false, features = ["serde"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc", "either"] }
 yoke = { version = "0.8", default-features = false, features = ["alloc", "derive"] }

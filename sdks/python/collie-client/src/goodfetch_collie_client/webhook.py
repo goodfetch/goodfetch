@@ -35,16 +35,14 @@ from pydantic import ValidationError
 
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.generated.errors import ProgramError, WebhookInvalidError
-from goodfetch_collie_client.generated.models import (
-    NotificationPayload,
-    WebhookInvalidReason,
-)
 from goodfetch_collie_client.goodfetch_error import runtime_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from goodfetch_collie_client.generated.models import NotificationPayload
 
 __all__ = ["verify_webhook"]
 
@@ -63,20 +61,20 @@ _OPERATION: Final = "verify_webhook"
 
 _FORMAT: Final = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
-_FIXES: Final[Mapping[WebhookInvalidReason, str]] = {
-    WebhookInvalidReason.signature: (
+_FIXES: Final[Mapping[str, str]] = {
+    "signature": (
         "Answer the call with an error; when every delivery fails, pass the"
         " channel's `webhook.secret`, and the previous one too while it rotates."
     ),
-    WebhookInvalidReason.timestamp: (
+    "timestamp": (
         "Answer the call with an error; when every delivery fails, check the"
         " receiver's clock."
     ),
-    WebhookInvalidReason.malformed: (
+    "malformed": (
         "Answer the call with an error; when every delivery fails, update the"
         " SDK to one that reads the engine's payload."
     ),
-    WebhookInvalidReason.missing_header: (
+    "missing_header": (
         "Pass the request's headers as received; a call without them is no"
         " `webhook` delivery."
     ),
@@ -124,14 +122,14 @@ def verify_webhook(
     call = _Call.read(headers)
     if not (call.timestamp.isascii() and call.timestamp.isdigit()):
         raise _invalid(
-            WebhookInvalidReason.timestamp,
+            "timestamp",
             f"`{_TIMESTAMP}` is no Unix time in seconds",
         )
     now = math.floor((datetime.now(UTC) if at is None else at).timestamp())
     seconds = tolerance // timedelta(seconds=1)
     if abs(now - int(call.timestamp)) > seconds:
         raise _invalid(
-            WebhookInvalidReason.timestamp,
+            "timestamp",
             f"the call was signed more than {seconds} seconds from now:"
             " a delayed or replayed call",
         )
@@ -139,7 +137,7 @@ def verify_webhook(
     message = f"{call.id}.{call.timestamp}.".encode() + raw
     if not trusted.signed(message, call.signature):
         raise _invalid(
-            WebhookInvalidReason.signature,
+            "signature",
             f"no signature of `{_SIGNATURE}` matches a secret given",
         )
     return _payload_of(raw)
@@ -169,7 +167,7 @@ class _Call:
             value = found.get(name)
             if value is None:
                 raise _invalid(
-                    WebhookInvalidReason.missing_header,
+                    "missing_header",
                     f"the call has no `{name}` header",
                 )
             return value
@@ -292,10 +290,8 @@ def _payload_of(body: bytes) -> NotificationPayload:
             body.decode("utf-8"), parse_constant=_refuse_constant
         )
     except ValueError:
-        raise _invalid(WebhookInvalidReason.malformed, "the body is no JSON") from None
-    no_payload = _invalid(
-        WebhookInvalidReason.malformed, "the body is no Notification payload"
-    )
+        raise _invalid("malformed", "the body is no JSON") from None
+    no_payload = _invalid("malformed", "the body is no Notification payload")
     members = object_members(value)
     if members is None:
         raise no_payload
@@ -314,9 +310,11 @@ def _payload_of(body: bytes) -> NotificationPayload:
         raise no_payload
     if int(version[1]) != _FORMAT_MAJOR:
         raise _invalid(
-            WebhookInvalidReason.malformed,
+            "malformed",
             f"the body's `format` is {form}, a major this SDK does not read",
         )
+    from goodfetch_collie_client.generated.models import NotificationPayload
+
     try:
         return NotificationPayload.model_validate(value)
     except ValidationError:
@@ -361,7 +359,7 @@ def _refused(reason: str, fix: str) -> ProgramError:
     )
 
 
-def _invalid(reason: WebhookInvalidReason, what_failed: str) -> WebhookInvalidError:
+def _invalid(reason: str, what_failed: str) -> WebhookInvalidError:
     """`webhook_invalid` for `reason`, saying what failed."""
     fix = _FIXES[reason]
     return WebhookInvalidError(
@@ -369,5 +367,5 @@ def _invalid(reason: WebhookInvalidReason, what_failed: str) -> WebhookInvalidEr
             f"{what_failed}, so it is no verified `webhook` delivery", fix=fix
         ),
         fix=fix,
-        details={"reason": reason.value},
+        details={"reason": reason},
     )

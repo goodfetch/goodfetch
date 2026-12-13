@@ -21,7 +21,9 @@ pub(crate) fn render(rows: &[Row]) -> String {
             row.measured
                 .base
                 .map_or_else(|| "—".to_owned(), |base| value(figure, base)),
-            value(figure, row.measured.head),
+            row.measured
+                .head_value()
+                .map_or_else(|| "—".to_owned(), |head| value(figure, head)),
             change(row).unwrap_or_else(|| "—".to_owned()),
             limit(row),
             verdict(row.verdict),
@@ -82,5 +84,7 @@ fn verdict(verdict: Verdict) -> &'static str {
         Verdict::Tripped => "over",
         Verdict::Accepted => "accepted",
         Verdict::OverCeiling => "over its ceiling",
+        Verdict::Removed => "removed",
+        Verdict::Missing => "missing",
     }
 }

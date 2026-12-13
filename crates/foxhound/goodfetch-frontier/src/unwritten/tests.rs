@@ -1144,6 +1144,97 @@ fn unwritten_visits_spill_and_evict_bytes_are_deterministic_when_seeded() {
     assert_eq!(first, second);
 }
 
+/// Under memory pressure, [`UnwrittenVisits::evict_committed`] evicts committed
+/// resident entries while keeping uncommitted pending writes intact in memory;
+/// clearing pressure lets committed entries stay within budget again (#4780).
+#[test]
+fn pressure_evicts_committed_entries_while_preserving_unwritten_pending_state() {
+    let file = run_file();
+    let commits = Arc::new(AtomicU64::new(0));
+    let invariants = within(1 << 20, &commits);
+    invariants.fill_memory(&file.reader).unwrap();
+
+    // Commit two visits so they become resident in memory.
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/c1", "1");
+    seed(&file.writer, &invariants, "http://shop.test/c2", "2");
+    commit(&file, &commits, 1);
+
+    // Write one uncommitted visit in the open batch (not committed yet).
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/pending", "3");
+
+    let unwritten = invariants.unwritten().unwrap();
+    let bytes_before = unwritten.bytes();
+    assert!(bytes_before > 0);
+
+    // Apply memory pressure: committed entries are evicted, pending entry stays.
+    unwritten.budget().set_pressure(true);
+    unwritten.evict_committed();
+    let bytes_under_pressure = unwritten.bytes();
+    assert!(
+        bytes_under_pressure < bytes_before,
+        "committed entries must be evicted under pressure ({bytes_under_pressure} < {bytes_before})"
+    );
+
+    // Pending entry is still answered from memory (no_file has no tables).
+    assert!(matches!(
+        visited(&no_file(), &invariants, "http://shop.test/pending"),
+        Ok(Seen::Visited(_))
+    ));
+    // Committed entry fell through memory and must consult the run file.
+    assert!(visited(&no_file(), &invariants, "http://shop.test/c1").is_err());
+    assert!(matches!(
+        visited(&file.reader, &invariants, "http://shop.test/c1"),
+        Ok(Seen::Visited(_))
+    ));
+
+    // Commit the pending entry and release pressure: future committed entries
+    // are retained within budget again.
+    commit(&file, &commits, 2);
+    unwritten.evict_committed();
+    assert_eq!(unwritten.bytes(), 0);
+
+    unwritten.budget().set_pressure(false);
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/after", "4");
+    commit(&file, &commits, 3);
+    assert!(matches!(
+        visited(&no_file(), &invariants, "http://shop.test/after"),
+        Ok(Seen::Visited(_))
+    ));
+}
+
+/// At zero memory budget with an active batch, committed entries leave memory
+/// on commit and are consulted in the run file while uncommitted entries in an
+/// open batch temporarily cross the zero budget and stay readable (#4780).
+#[test]
+fn zero_budget_reads_committed_from_file_and_pending_from_memory() {
+    let file = run_file();
+    let commits = Arc::new(AtomicU64::new(0));
+    let invariants = holding(&commits);
+
+    // Committed batch leaves memory at budget 0.
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/committed", "1");
+    commit(&file, &commits, 1);
+    assert_eq!(invariants.unwritten().unwrap().bytes(), 0);
+    assert!(visited(&no_file(), &invariants, "http://shop.test/committed").is_err());
+    assert!(matches!(
+        visited(&file.reader, &invariants, "http://shop.test/committed"),
+        Ok(Seen::Visited(_))
+    ));
+
+    // Uncommitted batch crosses budget 0 and stays readable from memory.
+    file.writer.execute_batch("BEGIN").unwrap();
+    seed(&file.writer, &invariants, "http://shop.test/unwritten", "2");
+    assert!(invariants.unwritten().unwrap().bytes() > 0);
+    assert!(matches!(
+        visited(&no_file(), &invariants, "http://shop.test/unwritten"),
+        Ok(Seen::Visited(_))
+    ));
+}
+
 mod learned;
 mod lookups;
 mod opened;

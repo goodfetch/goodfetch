@@ -129,6 +129,18 @@ pub(crate) struct Row {
     /// executable's own file-backed pages: the median of the peaks' samples,
     /// absent where they were not sampled (outside Linux).
     pub(crate) executable_pages: Option<String>,
+    /// Resident-memory metric label recorded by the RSS probe (e.g. `sum_pss`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metric: Option<String>,
+    /// Median peak working-set bytes recorded by the RSS probe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) working_set: Option<String>,
+    /// Fallback disclosure when the RSS probe used a non-primary metric or path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_disclosure: Option<String>,
+    /// Total invalid samples disclosed by the RSS probe, when non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) invalid_samples: Option<u64>,
     pub(crate) verdict: Verdict,
     /// For a miss, how far the figure is from its target.
     pub(crate) gap: Option<String>,
@@ -334,6 +346,34 @@ fn executable_pages(target: Target, product: Product, measured: &Measured) -> Op
     median(measured.executable_bytes(scenario, product)).map(mebibytes)
 }
 
+fn rss_metadata(
+    target: Target,
+    product: Product,
+    measured: &Measured,
+) -> (Option<String>, Option<String>, Option<String>, Option<u64>) {
+    let Some(scenario) = target.scenario() else {
+        return (None, None, None, None);
+    };
+    let metric = measured
+        .metrics(scenario, product)
+        .first()
+        .copied()
+        .map(str::to_owned);
+    let working_set = median(measured.working_set_bytes(scenario, product)).map(mebibytes);
+    let disclosures: Vec<String> = measured
+        .fallback_disclosures(scenario, product)
+        .into_iter()
+        .map(|(m, reason)| match reason {
+            Some(why) => format!("{m}: {why}"),
+            None => m.to_owned(),
+        })
+        .collect();
+    let fallback_disclosure = (!disclosures.is_empty()).then(|| disclosures.join("; "));
+    let invalid = measured.invalid_samples(scenario, product);
+    let invalid_samples = (invalid > 0).then_some(invalid);
+    (metric, working_set, fallback_disclosure, invalid_samples)
+}
+
 /// Every target's row on each Product it is measured on.
 pub(crate) fn rows(measured: &Measured) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -350,6 +390,8 @@ pub(crate) fn rows(measured: &Measured) -> Vec<Row> {
                 .as_ref()
                 .and_then(|_| measured.write_up(target.name(), product))
                 .map(str::to_owned);
+            let (metric, working_set, fallback_disclosure, invalid_samples) =
+                rss_metadata(target, product, measured);
             rows.push(Row {
                 target: target.name(),
                 title: target.title(),
@@ -359,6 +401,10 @@ pub(crate) fn rows(measured: &Measured) -> Vec<Row> {
                     .map_or_else(|| target.stated(), Figure::value),
                 figure: figure.as_ref().map(Figure::figure),
                 executable_pages: executable_pages(target, product, measured),
+                metric,
+                working_set,
+                fallback_disclosure,
+                invalid_samples,
                 verdict,
                 gap,
                 write_up,

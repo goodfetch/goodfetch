@@ -1,6 +1,6 @@
 ## Goodfetch Chromium
 
-Decided in [ADR 0074](../adr/0074-the-goodfetch-chromium-is-gated-where-it-is-built-against-a-control-build-of-the-same-revision.md). Suites are those of [Suites, commands and time budgets](suites-commands-and-time-budgets.md); Live checks, diagnostic runs and the results store are those of [Flaky tests and Live checks](flaky-tests-and-live-checks.md).
+Decided in [ADR 0074](../adr/0074-the-goodfetch-chromium-is-gated-where-it-is-built-against-a-control-build-of-the-same-revision.md). Suites are those of [Suites, commands and time budgets](suites-commands-and-time-budgets.md); Live checks, diagnostic runs and the results store are those of [Flaky tests and Live checks](flaky-tests-and-live-checks.md). Authoritative exact sign-flip / Monte Carlo TOST and 95% CI formulas live in `goodfetch-bench/src/stats.rs`.
 
 ### The Chromium build gate
 
@@ -66,7 +66,7 @@ Decided in [ADR 0074](../adr/0074-the-goodfetch-chromium-is-gated-where-it-is-bu
   - `PageValues::read(&observations)` gathers each surface's values from every `ProbeContext` and from the headers of its report requests, and `identity_report` compares them with the main frame's: a differing value, or a context that reported nothing, makes it inconsistent. A context's `null` says it lacks the surface and is left out; a language list is compared with `Accept-Language` as Chromium expands it (`en-US` is sent as `en-US,en`).
   - `proving_ground.codec_samples(&codecs)` lists the sample each claimed codec decodes (`CodecSample::path()` on `CODECS_HOST`), refusing a codec without one, and `proving_ground.font_samples(&families)` the font page for the listed families (`path` on `FONTS_HOST`) with each family it measures and the result it expects, listed families first, then every other host font.
   - `NetLog::read(path)` lists every socket a `--log-net-log` launch connected (each TCP connection attempt and connected UDP socket, with its address), and refuses a file cut short, as a killed browser leaves it: interrupt the browser so it writes the file whole.
-- **Check the CDP protocol in the Quick suite:** every method, event and parameter the driver uses is in the committed protocol JSON, `chromium/protocol.json`. `xtask chromium protocol check` reads the driver's use from `goodfetch-page`'s source, test code left out: each generated binding it names, with the parameters it sets and the ones the binding requires, and each method it sends by name.
+- **Check the CDP protocol in the Quick suite:** every method, event and parameter the driver uses is in the committed protocol JSON (`chromium/protocol.json`, falling back to `crates/goodfetch-cdp/protocol.json` when `chromium/protocol.json` is absent). `xtask chromium protocol check` reads the driver's use from `goodfetch-page`'s source, test code left out: each generated binding it names, with the parameters it sets and the ones the binding requires, and each method it sends by name.
 - **Fail on any crash dump:** each test that launches the build gives it a crash-dump folder in the test's Goodfetch home.
 - **Smoke the signed bytes** in the release pipeline, on every OS, before publishing: launch, the CDP handshake, the renderer sandbox check and one stealth fixture.
   _Why:_ signing changes the bytes, and a wrong macOS entitlement breaks a renderer while every signature check passes.

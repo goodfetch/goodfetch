@@ -72,15 +72,6 @@ fn the_bundle_carries_autoconsents_files_unmodified_and_the_runner() {
     assert!(source.contains(include_str!("../../consent/runner.js")));
 }
 
-/// Regression for R4 Bug 1: when pass 1 already ran heuristics (`heuristicsRan`
-/// is `true`) and emitted the first `settled`, and that same `AutoConsent`
-/// instance later fires `popupFound` -> `optOutResult { result: false }`,
-/// `fallBack()` must still call `settle(generation)` so `pendingFailed` emits a
-/// flushing `settled` instead of stranding `pending_failed_extra` on the live
-/// document. Extra `report` retries with no `pendingFailed` must not emit
-/// spurious `settled` messages, and an in-flight `heuristicLook` must not
-/// settle prematurely.
-/// Covers: story:5-100
 const LATE_CMP_HARNESS: &str = r#"
 const vm = require("node:vm");
 const fs = require("node:fs");
@@ -272,6 +263,15 @@ function makeEnv({ asyncHeuristic = false } = {}) {
 });
 "#;
 
+/// Regression for R4 Bug 1: when pass 1 already ran heuristics (`heuristicsRan`
+/// is `true`) and emitted the first `settled`, and that same `AutoConsent`
+/// instance later fires `popupFound` -> `optOutResult { result: false }`,
+/// `fallBack()` must still call `settle(generation)` so `pendingFailed` emits a
+/// flushing `settled` instead of stranding `pending_failed_extra` on the live
+/// document. Extra `report` retries with no `pendingFailed` must not emit
+/// spurious `settled` messages, and an in-flight `heuristicLook` must not
+/// settle prematurely.
+/// Covers: story:5-100
 #[test]
 #[expect(
     clippy::disallowed_methods,

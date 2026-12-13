@@ -144,6 +144,12 @@ impl Frames {
         self.loaders.get(&(session.clone(), frame.clone())).cloned()
     }
 
+    /// The page's current main-frame navigation key, if committed.
+    pub(super) fn main_navigation(&self) -> Option<&NavigationKey> {
+        self.owning_navigations
+            .get(&(self.page_session.clone(), self.page_main_frame.clone()))
+    }
+
     /// The owning main-frame navigation key snapshotted for `frame`'s current
     /// document, if known.
     pub(super) fn navigation_of(
@@ -241,12 +247,22 @@ impl Frames {
             .retain(|(owner, _), _| owner != session);
     }
 
-    /// `frame` of `session` detached.
-    pub(super) fn forget_frame(&mut self, session: &TargetSession, frame: &FrameId) {
-        let key = (session.clone(), frame.clone());
-        self.contexts.remove(&key);
-        self.loaders.remove(&key);
-        self.owning_navigations.remove(&key);
+    /// `frame` of `session` detached. When `removed` is `true` (not a
+    /// cross-process `swap`), also forgets any out-of-process target session
+    /// still holding `frame` so an in-flight `Failed` outcome arriving before
+    /// `Target.detachedFromTarget` sees the frame is gone and flushes
+    /// immediately.
+    pub(super) fn forget_frame(&mut self, session: &TargetSession, frame: &FrameId, removed: bool) {
+        if removed {
+            self.contexts.retain(|(_, id), _| id != frame);
+            self.loaders.retain(|(_, id), _| id != frame);
+            self.owning_navigations.retain(|(_, id), _| id != frame);
+        } else {
+            let key = (session.clone(), frame.clone());
+            self.contexts.remove(&key);
+            self.loaders.remove(&key);
+            self.owning_navigations.remove(&key);
+        }
     }
 
     /// The owners between `frame` and the page, innermost first: each

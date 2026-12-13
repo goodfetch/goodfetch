@@ -2997,3 +2997,438 @@ fn child_frame_navigation_flushes_replaced_document_pending_failed() {
         assert_eq!(matches[0]["slot"], json!("consent_extra"));
     });
 }
+
+/// Sends an in-flight `Message::Eval` followed by `Message::Outcome(Failed)` on
+/// `child_session`, holds the spawned `Runtime.evaluate` command so
+/// `oopif_session`'s `listen` task passes `frames.frame_of` and parks inside
+/// `drain_in_flight`, and returns the held CDP command for later release.
+async fn park_oopif_failed_in_flight(
+    h: &mut Harness,
+    child_session: &str,
+    context: i64,
+    url: &str,
+    eval_id: u64,
+) -> Value {
+    h.played
+        .send(&[
+            session_event(
+                child_session,
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "eval",
+                        "id": eval_id,
+                        "snippet": "EVAL_ONETRUST_1",
+                        "code": "true",
+                    })
+                    .to_string(),
+                    "executionContextId": context,
+                }),
+            ),
+            session_event(
+                child_session,
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "outcome",
+                        "url": url,
+                        "action": "failed",
+                        "rule": "Sourcepoint",
+                        "verified": false,
+                    })
+                    .to_string(),
+                    "executionContextId": context,
+                }),
+            ),
+        ])
+        .await;
+    let eval_cmd = h.next_command().await;
+    assert_eq!(eval_cmd["method"], "Runtime.evaluate");
+    assert_eq!(eval_cmd["sessionId"], child_session);
+    // Let the current-thread runtime poll `child_session`'s `listen` loop past
+    // `frames.frame_of` into `drain_in_flight` before the caller detaches it.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    eval_cmd
+}
+
+/// Drives the test harness's `connection` and `engine` futures while yielding
+/// until `condition` becomes `true`, failing if it never holds within 128 polls.
+async fn pump_until(h: &mut Harness, mut condition: impl FnMut(&Harness) -> bool, what: &str) {
+    for _ in 0..128 {
+        if condition(h) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut h.engine => panic!("engine ended unexpectedly while waiting for {what}"),
+            () = &mut h.connection => panic!("CDP connection ended unexpectedly while waiting for {what}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert!(condition(h), "timed out waiting for {what}");
+}
+
+/// Releases the held `Runtime.evaluate` command from `park_oopif_failed_in_flight`,
+/// answers the resulting `ANSWER` callback, and pumps until `outcomes` reaches
+/// `expected_outcomes` (proving `recorded()` actually ran after detach).
+async fn release_parked_oopif_eval(
+    h: &mut Harness,
+    eval_cmd: &Value,
+    nav: &crate::navigation_provenance::NavigationKey,
+    expected_outcomes: usize,
+) {
+    h.played
+        .send(&[session_answer(
+            eval_cmd,
+            &json!({ "result": { "type": "undefined" } }),
+        )])
+        .await;
+    let answer_cmd = h.next_command().await;
+    assert_eq!(answer_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[session_answer(
+            &answer_cmd,
+            &json!({ "result": { "type": "boolean", "value": true } }),
+        )])
+        .await;
+    pump_until(
+        h,
+        |h| {
+            h.live.run.navigation_provenance.snapshot()[nav]
+                .outcomes
+                .len()
+                >= expected_outcomes
+        },
+        "OOPIF in-flight Failed to reach recorded() after detach",
+    )
+    .await;
+}
+
+fn assert_single_failed_consent_extra(
+    env: &TestEnv,
+    run_id: &goodfetch_protocol::run::RunId,
+    loader_id: &str,
+    expected_outcomes: Option<usize>,
+) {
+    let entries = read_provenance_entries(env, run_id);
+    let matches: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry["action"] == json!("consent")
+                && entry["loader_id"] == json!(loader_id)
+                && entry["answer"] == json!("failed")
+        })
+        .collect();
+    assert_eq!(matches.len(), 1, "{entries:?}");
+    assert_eq!(matches[0]["slot"], json!("consent_extra"));
+    if let Some(count) = expected_outcomes {
+        assert_eq!(
+            matches[0]["outcomes"].as_array().map(Vec::len),
+            Some(count),
+            "ordered outcomes must match: {matches:?}"
+        );
+    }
+}
+
+/// Sends an in-flight `Message::Click` followed by `Message::Outcome(Failed)`
+/// on `child_session`, answers `guard::check_element` so `click()` advances to
+/// `DOM.getFrameOwner` on the parent (main) session, and returns that held
+/// main-session command. Because `DOM.getFrameOwner` runs on the main session,
+/// `Target.detachedFromTarget(child_session)` cannot abort it, keeping
+/// `child_session` deterministically parked in `drain_in_flight` until after
+/// `react_detached` finishes.
+async fn park_oopif_failed_behind_parent_owner_lookup(
+    h: &mut Harness,
+    child_session: &str,
+    context: i64,
+    url: &str,
+    click_id: u64,
+) -> Value {
+    h.played
+        .send(&[
+            session_event(
+                child_session,
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({ "kind": "click", "id": click_id, "handle": 1 }).to_string(),
+                    "executionContextId": context,
+                }),
+            ),
+            session_event(
+                child_session,
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "outcome",
+                        "url": url,
+                        "action": "failed",
+                        "rule": "Sourcepoint",
+                        "verified": false,
+                    })
+                    .to_string(),
+                    "executionContextId": context,
+                }),
+            ),
+        ])
+        .await;
+    let eval_cmd = h.next_command().await;
+    assert_eq!(eval_cmd["method"], "Runtime.evaluate");
+    h.played
+        .send(&[session_answer(
+            &eval_cmd,
+            &json!({ "result": { "type": "object", "objectId": "oopif-click-handle" } }),
+        )])
+        .await;
+    let check_cmd = h.next_command().await;
+    assert_eq!(check_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[session_answer(
+            &check_cmd,
+            &json!({ "result": { "type": "object", "value": { "state": "armed", "x": 10.0, "y": 10.0 } } }),
+        )])
+        .await;
+    let owner_cmd = h.next_command().await;
+    assert_eq!(owner_cmd["method"], "DOM.getFrameOwner");
+    // Let the current-thread runtime poll `child_session`'s `listen` loop past
+    // `frames.frame_of` into `drain_in_flight` before the caller detaches it.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    owner_cmd
+}
+
+fn record_delivered_input(
+    h: &Harness,
+    nav: &crate::navigation_provenance::NavigationKey,
+    frame_id: &str,
+) {
+    h.live.run.navigation_provenance.record_witness(
+        nav,
+        crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+            frame_id: frame_id.to_owned(),
+        },
+    );
+}
+
+/// Regression for R5 OOPIF detach vs in-flight `Failed` race: when `main_session`
+/// processes `Target.detachedFromTarget` and `Page.frameDetached` while
+/// `oopif_session` is parked in `drain_in_flight` (after `frames.frame_of` and
+/// before `recorded()`), `recorded()` must see the frame is no longer tracked
+/// and flush `pending_failed_extra[oopif_frame]` immediately so no zombie entry
+/// starves the still-live main frame's `Message::Settled`.
+#[test]
+fn oopif_in_flight_failed_after_target_detached_does_not_starve_main_settled() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+        start_main_frame(&mut h, "loader-oopif-r5-race", WALL_URL, 271).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-oopif-r5-race",
+        );
+        assert!(h.live.run.navigation_provenance.claim_ordinary(&nav).is_some());
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-r5",
+            "oopif-frame-r5",
+            "loader-oopif-r5",
+            "https://cmp.consent.test/iframe-r5",
+            272,
+        )
+        .await;
+
+        record_delivered_input(&h, &nav, FRAME);
+        record_delivered_input(&h, &nav, "oopif-frame-r5");
+        h.played
+            .send(&[
+                binding_called(
+                    271,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "failed",
+                        "rule": "Onetrust",
+                        "verified": false,
+                    }),
+                ),
+                binding_called(271, &json!({ "kind": "sheet", "id": 91, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 91).await;
+
+        let held_owner = park_oopif_failed_behind_parent_owner_lookup(
+            &mut h,
+            "oopif-session-r5",
+            272,
+            "https://cmp.consent.test/iframe-r5",
+            92,
+        )
+        .await;
+
+        // Main session detaches the OOPIF while its Outcome(Failed) is parked.
+        h.played
+            .send(&[
+                replay::event(
+                    "Target.detachedFromTarget",
+                    json!({ "sessionId": "oopif-session-r5" }),
+                ),
+                replay::event(
+                    "Page.frameDetached",
+                    json!({ "frameId": "oopif-frame-r5", "reason": "remove" }),
+                ),
+                binding_called(271, &json!({ "kind": "sheet", "id": 93, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 93).await;
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].outcomes.len(),
+            1,
+            "OOPIF Failed must still be parked until held owner lookup finishes"
+        );
+
+        // Fail the held `DOM.getFrameOwner` (frame gone), dropping InFlightGuard
+        // and resuming OOPIF's parked Failed AFTER detach completed on main_session.
+        h.played
+            .send(&[json!({
+                "id": held_owner["id"],
+                "sessionId": held_owner["sessionId"],
+                "error": { "code": -32000, "message": "Frame detached" },
+            })])
+            .await;
+        pump_until(
+            &mut h,
+            |h| h.live.run.navigation_provenance.snapshot()[&nav].outcomes.len() >= 2,
+            "OOPIF in-flight Failed to reach recorded() after detach",
+        )
+        .await;
+
+        settle_and_await_verdict(
+            &mut h,
+            "loader-oopif-r5-race",
+            &[binding_called(271, &json!({ "kind": "settled" }))],
+        )
+        .await;
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "in-flight OOPIF Failed after detach must not leave a zombie entry that starves main frame Settled"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+        assert_single_failed_consent_extra(&env, &run_id, "loader-oopif-r5-race", Some(2));
+    });
+}
+
+/// Regression for R5 OOPIF `Page.frameDetached(reason: "remove")` vs in-flight
+/// `Failed` race: when the main frame already settled and `main_session`
+/// processes `Page.frameDetached(reason: "remove")` for an OOPIF BEFORE
+/// `Target.detachedFromTarget` while `oopif_session` is parked in
+/// `drain_in_flight`, resuming `recorded()` must flush the OOPIF's witnessed
+/// `Failed` into `ConsentExtra` immediately rather than stranding it.
+#[test]
+fn oopif_in_flight_failed_after_frame_detached_remove_flushes_immediately() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-oopif-r5-remove", WALL_URL, 281).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-oopif-r5-remove",
+        );
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+        settle_and_await_verdict(
+            &mut h,
+            "loader-oopif-r5-remove",
+            &[binding_called(281, &json!({ "kind": "settled" }))],
+        )
+        .await;
+
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-r5-2",
+            "oopif-frame-r5-2",
+            "loader-oopif-r5-2",
+            "https://cmp.consent.test/iframe-r5-2",
+            282,
+        )
+        .await;
+
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: "oopif-frame-r5-2".to_owned(),
+            },
+        );
+        let held_eval = park_oopif_failed_in_flight(
+            &mut h,
+            "oopif-session-r5-2",
+            282,
+            "https://cmp.consent.test/iframe-r5-2",
+            94,
+        )
+        .await;
+
+        // Send ONLY `Page.frameDetached(reason: "remove")` on main_session before
+        // `Target.detachedFromTarget` while OOPIF is parked in `drain_in_flight`.
+        h.played
+            .send(&[
+                replay::event(
+                    "Page.frameDetached",
+                    json!({ "frameId": "oopif-frame-r5-2", "reason": "remove" }),
+                ),
+                binding_called(281, &json!({ "kind": "sheet", "id": 95, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 95).await;
+
+        release_parked_oopif_eval(&mut h, &held_eval, &nav, 1).await;
+        // Let `emit_flushed_failed` run to completion on the current-thread runtime.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "in-flight OOPIF Failed after FrameDetached(remove) must flush immediately instead of stranding"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        // Subsequent Target.detachedFromTarget must remain an idempotent no-op.
+        h.played
+            .send(&[
+                replay::event(
+                    "Target.detachedFromTarget",
+                    json!({ "sessionId": "oopif-session-r5-2" }),
+                ),
+                binding_called(281, &json!({ "kind": "sheet", "id": 96, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 96).await;
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1
+        );
+
+        h.finish().await;
+        assert_single_failed_consent_extra(&env, &run_id, "loader-oopif-r5-remove", None);
+    });
+}

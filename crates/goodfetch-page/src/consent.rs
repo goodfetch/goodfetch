@@ -86,8 +86,8 @@ use crate::guard::{self, Element, Readiness};
 use crate::hiding::{ConsentSheetOutcome, Sheets};
 use crate::interception::{ConsentHandling, domain_key};
 use crate::navigation_provenance::{
-    ConsentOutcomeKind, ConsentVerification, FlushedFailedConsent, NavigationKey,
-    NavigationProvenance, ProvenanceActor, RunnerInterventionWitness,
+    ConsentEmissionDecision, ConsentOutcomeKind, ConsentVerification, FlushedFailedConsent,
+    NavigationKey, NavigationProvenance, ProvenanceActor, RunnerInterventionWitness,
     build_flushed_failed_consent_entry, is_final_hide_sheet, is_vendor_state_changing_snippet,
 };
 use crate::page_children::{Child, ChildKind, OnChild};
@@ -487,8 +487,8 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 });
             }
         }
-        ConsentEvent::FrameDetached { frame } => {
-            react_frame_detached(shared, session, &frame).await;
+        ConsentEvent::FrameDetached { frame, removed } => {
+            react_frame_detached(shared, session, &frame, removed).await;
         }
         ConsentEvent::BindingCalled {
             name,
@@ -523,11 +523,21 @@ async fn react_detached(shared: &Arc<Shared>, detached: &TargetSession) {
 
 /// Flushes any pending witnessed `Failed` consent outcome for `frame` before
 /// forgetting its frame and stylesheet state.
-async fn react_frame_detached(shared: &Arc<Shared>, session: &TargetSession, frame: &FrameId) {
+async fn react_frame_detached(
+    shared: &Arc<Shared>,
+    session: &TargetSession,
+    frame: &FrameId,
+    removed: bool,
+) {
     let mut to_emit = Vec::new();
     {
         let mut frames = shared.frames.lock().await;
-        for nav in frames.navigations_of_frame(session, frame) {
+        let navs = if removed {
+            frames.navigations_of_frame(session, frame)
+        } else {
+            frames.navigation_of(session, frame).into_iter().collect()
+        };
+        for nav in navs {
             if let Some(flushed) = shared
                 .navigation_provenance
                 .flush_pending_failed_for_frame(&nav, frame)
@@ -535,7 +545,7 @@ async fn react_frame_detached(shared: &Arc<Shared>, session: &TargetSession, fra
                 to_emit.push((nav, flushed));
             }
         }
-        frames.forget_frame(session, frame);
+        frames.forget_frame(session, frame, removed);
     }
     shared.sheets.forget_frame(session, frame);
     for (nav, flushed) in to_emit {
@@ -966,6 +976,51 @@ async fn record_accepted_wall(
     Some((domain, approval.layer))
 }
 
+/// Records `outcome` in `navigation_provenance`, serializing `Action::Failed`
+/// against `shared.frames` so a concurrent OOPIF detach or navigation cannot
+/// interleave a zombie `pending_failed_extra` entry. Drops `shared.frames`
+/// before returning so no lock is held across `.await`.
+async fn record_outcome_decision(
+    shared: &Shared,
+    frame: &Frame,
+    outcome: &Outcome,
+    verification: ConsentVerification,
+) -> (ConsentEmissionDecision, Option<FlushedFailedConsent>) {
+    if outcome.action != Action::Failed {
+        let decision = shared.navigation_provenance.record_consent_outcome(
+            &frame.navigation,
+            frame.id.clone(),
+            outcome.url.clone(),
+            map_outcome_kind(outcome.action),
+            outcome.rule.clone(),
+            verification,
+        );
+        return (decision, None);
+    }
+    let frames = shared.frames.lock().await;
+    let decision = shared.navigation_provenance.record_consent_outcome(
+        &frame.navigation,
+        frame.id.clone(),
+        outcome.url.clone(),
+        ConsentOutcomeKind::Failed,
+        outcome.rule.clone(),
+        verification,
+    );
+    let frame_stale = frames.context(&frame.session, &frame.id) != Some(frame.context)
+        || frames
+            .main_navigation()
+            .is_some_and(|current| current != &frame.navigation);
+    let flushed = if decision.slot.is_none() && frame_stale {
+        shared
+            .navigation_provenance
+            .flush_pending_failed_for_frame(&frame.navigation, &frame.id)
+    } else {
+        None
+    };
+    drop(frames);
+    (decision, flushed)
+}
+
 /// Records `outcome`, what the runner did with a prompt of `frame`'s
 /// document, in the Run trace's Provenance through the canonical C4 owner
 /// (`navigation_provenance`), preserving Audit log and Run index obligations
@@ -1000,14 +1055,12 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     }
 
     let verification = ConsentVerification::from(outcome.verified);
-    let decision = shared.navigation_provenance.record_consent_outcome(
-        &frame.navigation,
-        frame.id.clone(),
-        outcome.url.clone(),
-        map_outcome_kind(outcome.action),
-        outcome.rule.clone(),
-        verification,
-    );
+    let (decision, flushed_failed) =
+        record_outcome_decision(shared, frame, outcome, verification).await;
+    if let Some(flushed) = flushed_failed {
+        emit_flushed_failed(shared, &frame.navigation, &flushed).await;
+        return;
+    }
     let Some(slot) = decision.slot else {
         return;
     };

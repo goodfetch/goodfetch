@@ -85,9 +85,10 @@ pub trait HostBackend: Send + Sync {
     }
 
     /// Captures a mid-block or post-block [`HostProbe`] snapshot where
-    /// OS-supported cgroup-scoped telemetry (Linux CPU and I/O PSI) subtracts
-    /// pressure induced by the harness's own cgroup and SUT scopes while
-    /// preserving external host contention (#4743).
+    /// OS-supported cgroup-scoped telemetry (Linux CPU and I/O PSI) measures
+    /// external host cgroups outside the harness's own `goodfetch-{bench,warm}-*`
+    /// SUT scopes so SUT-induced pressure passes while external host contention
+    /// remains strictly enforced (#4743).
     ///
     /// Defaults to [`HostBackend::probe`] when `reserved_cores` is empty and
     /// [`HostBackend::probe_reserved_cores`] otherwise.

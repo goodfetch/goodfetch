@@ -601,10 +601,10 @@ pub fn evaluate_block_start_with_topology(
 /// `invalidated_host` onto `identity` if the quiet contract broke mid-block.
 ///
 /// Expects a mid-block probe from [`crate::HostBackend::probe_mid_block`],
-/// where OS-supported cgroup-scoped CPU and I/O PSI have already excluded
-/// pressure induced by the harness's own cgroup and SUT scopes (#4743). Both
-/// scoped `cpu_psi_some_avg10` and `io_psi_some_avg10` remain strictly enforced
-/// alongside `cpu_idle_percent`, `memory_psi_some_avg10`,
+/// where OS-supported cgroup-scoped CPU and I/O PSI measure external host
+/// cgroups outside the harness's own `goodfetch-{bench,warm}-*` SUT scopes
+/// (#4743). Both scoped `cpu_psi_some_avg10` and `io_psi_some_avg10` remain
+/// strictly enforced alongside `cpu_idle_percent`, `memory_psi_some_avg10`,
 /// `memory_available_percent`, `disk_busy_percent`, `thermal_state`,
 /// `active_conflicting_processes`, and `reserved_cores_idle_percent` so genuine
 /// external contention trips `invalidated_host` while SUT-induced pressure
@@ -1202,12 +1202,13 @@ mod tests {
     }
 
     #[test]
-    fn mid_block_enforces_scoped_cpu_and_io_psi_alongside_all_other_checks_and_block_start() {
+    fn mid_block_ignores_self_induced_cpu_psi_ema_while_enforcing_all_other_checks_and_block_start()
+    {
         let thresholds = QuietThresholds::default();
         let request = strict_request();
         let identity = test_strict_identity();
 
-        // (a) Mid-block passes when SUT-induced CPU & I/O PSI have been scoped
+        // (a) Mid-block passes when self-induced CPU & I/O PSI have been scoped
         //     out by `HostBackend::probe_mid_block` (external PSI <= 2.0%).
         let mut scoped_quiet = quiet_probe();
         scoped_quiet.cpu_psi_some_avg10 = Some(0.0);

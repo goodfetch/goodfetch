@@ -1,5 +1,8 @@
 //! Pure, cross-platform parsers for Linux `/proc`, `/sys`, and `cgroup v2`
 //! files (#4153). Compiled and unit-tested on every OS.
+//!
+//! Size: one concern, the pure cross-platform Linux `/proc`, `/sys`, PSI,
+//! cgroup v2, and process-conflict parsers plus their co-located unit tests.
 
 use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ThermalState};
 
@@ -93,83 +96,42 @@ pub fn parse_psi_some_metrics(raw: &str) -> Option<PsiSomeMetrics> {
     })
 }
 
-/// Computes the effective 10-second PSI `avg10` contribution of a short-lived
-/// benchmark scope right before teardown (or a brand-new live scope whose own
-/// 2-second PSI ticker has not fired yet) (#4743).
+/// Computes the effective 10-second PSI `avg10` pressure of an external Linux
+/// cgroup by combining its kernel-maintained `avg10` EMA with a rate bound from
+/// its cumulative `total=<usec>` delta since a previous probe snapshot (#4743).
 ///
-/// Linux PSI updates per-cgroup `avg10` every 2 seconds, so a `<2s` scope can
-/// accumulate hundreds of milliseconds in `total=<usec>` (which DOES feed the
-/// host-wide `/proc/pressure/*` 10-second EMA) while its own `avg10` still
-/// reads `0.00`. For scopes with lifetime `<= 4.0s`, this combines `avg10` with
-/// the continuous 10-second impulse `total_usec / 100_000.0` (10s window =
-/// `10_000_000` µs -> `* 100%`). Longer-lived scopes (`> 4.0s`) use `avg10`
-/// strictly so historical stalls never over-subtract.
+/// Linux updates each cgroup's `avg10` on an independent 2-second timer, so a
+/// newly started or freshly spiking external cgroup can still read `avg10=0.00`
+/// for up to 2 seconds while `total=<usec>` has already jumped. Computing
+/// `delta_usec / (elapsed_secs.max(10.0) * 10_000.0)` converts a cumulative
+/// stall delta into an exact 10-second-window percentage for short intervals
+/// (`elapsed_secs <= 10s`) and an average stall rate over longer intervals
+/// without ever inflating steady sub-threshold activity.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "short-lived scope PSI stall microseconds fit comfortably within f64 precision"
+    reason = "cgroup PSI stall microsecond deltas fit cleanly inside f64"
 )]
 #[must_use]
-pub fn effective_cold_scope_psi_avg10(metrics: PsiSomeMetrics, lifetime_secs: f64) -> f64 {
-    let avg10 = if metrics.avg10.is_finite() {
-        metrics.avg10.clamp(0.0, 100.0)
+pub fn effective_external_cgroup_psi_avg10(
+    current: PsiSomeMetrics,
+    prev_total_usec: Option<u64>,
+    elapsed_secs: f64,
+) -> f64 {
+    let avg10 = if current.avg10.is_finite() {
+        current.avg10.clamp(0.0, 100.0)
     } else {
         0.0
     };
-    if lifetime_secs.is_finite() && (0.0..=4.0).contains(&lifetime_secs) {
-        let impulse = ((metrics.total_usec as f64) / 100_000.0).clamp(0.0, 100.0);
-        avg10.max(impulse)
-    } else {
-        avg10
+    if let Some(prev) = prev_total_usec
+        && elapsed_secs.is_finite()
+        && elapsed_secs >= 0.0
+    {
+        let delta_usec = current.total_usec.saturating_sub(prev);
+        let window_secs = elapsed_secs.max(10.0);
+        let rate_pct = ((delta_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0);
+        return avg10.max(rate_pct);
     }
-}
-
-/// Decays a recorded PSI `avg10` contribution over `elapsed_secs` using Linux
-/// PSI's 10-second exponential moving average time constant (`exp(-dt / 10)`).
-#[must_use]
-pub fn decayed_psi_avg10(initial_avg10: f64, elapsed_secs: f64) -> f64 {
-    if !initial_avg10.is_finite() || initial_avg10 <= 0.0 || !elapsed_secs.is_finite() {
-        return 0.0;
-    }
-    let dt = elapsed_secs.max(0.0);
-    (initial_avg10 * (-dt / 10.0).exp()).clamp(0.0, 100.0)
-}
-
-/// Subtracts benchmark-owned cgroup PSI `avg10` contributions from host-wide
-/// PSI `avg10`, clamping at `0.0` so SUT-induced pressure clears while external
-/// host pressure remains visible.
-#[must_use]
-pub fn subtract_scoped_psi_avg10(
-    host_avg10: Option<f64>,
-    own_contributions: &[f64],
-) -> Option<f64> {
-    let host = host_avg10?;
-    if !host.is_finite() {
-        return Some(host);
-    }
-    let own_sum: f64 = own_contributions
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .sum();
-    Some((host - own_sum).max(0.0))
-}
-
-/// Extracts the creation UNIX-epoch nanosecond timestamp embedded in a
-/// `goodfetch-bench-<pid>-<stamp>` or `goodfetch-warm-<pid>-<seq>-<stamp>`
-/// scope directory name owned by `self_pid`.
-#[must_use]
-pub fn parse_goodfetch_scope_stamp_nanos(scope_name: &str, self_pid: u32) -> Option<u128> {
-    let base = scope_name.strip_suffix(".scope").unwrap_or(scope_name);
-    let bench_prefix = format!("goodfetch-bench-{self_pid}-");
-    if let Some(rest) = base.strip_prefix(&bench_prefix) {
-        return rest.parse::<u128>().ok();
-    }
-    let warm_prefix = format!("goodfetch-warm-{self_pid}-");
-    if let Some(rest) = base.strip_prefix(&warm_prefix) {
-        let (_, stamp) = rest.split_once('-')?;
-        return stamp.parse::<u128>().ok();
-    }
-    None
+    avg10
 }
 
 /// Parses `/proc/<pid>/smaps_rollup` into `sum_pss_bytes`, `sum_uss_bytes`
@@ -533,20 +495,13 @@ pub fn is_same_or_descendant_cgroup(cgroup_path: &str, parent_cgroup: &str) -> b
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Returns `true` when `proc_cgroup` belongs to the benchmark harness's own
-/// cgroup (when `self_cgroup != "/"`) or one of its sibling
+/// Returns `true` when `proc_cgroup` lies inside one of `self_pid`'s own
 /// `goodfetch-{bench,warm}-<self_pid>-*` SUT scopes.
+///
+/// Unlike unconditional `self_cgroup` matching, this never excludes unrelated
+/// peer processes sharing a session or service cgroup with the harness (#4743).
 #[must_use]
-pub fn is_own_cgroup_or_sibling_scope(
-    proc_cgroup: &str,
-    self_cgroup: Option<&str>,
-    self_pid: u32,
-) -> bool {
-    if let Some(self_cg) = self_cgroup
-        && is_same_or_descendant_cgroup(proc_cgroup, self_cg)
-    {
-        return true;
-    }
+pub fn is_own_goodfetch_scope_path(proc_cgroup: &str, self_pid: u32) -> bool {
     proc_cgroup
         .split('/')
         .any(|segment| is_own_goodfetch_scope_segment(segment, self_pid))
@@ -568,7 +523,11 @@ const CONFLICTING_EXACT_BINARIES: &[&str] = &[
     "cc1",
     "cc1plus",
     "ld",
+    "ld.bfd",
+    "ld.gold",
     "ld.lld",
+    "ld.mold",
+    "ld64.lld",
     "lld",
     "mold",
     "gold",
@@ -576,6 +535,7 @@ const CONFLICTING_EXACT_BINARIES: &[&str] = &[
     "g++",
     "clang",
     "clang++",
+    "sccache",
     "cmake",
     "ninja",
     "make",
@@ -664,6 +624,19 @@ const CONFLICTING_INTERPRETER_TOOLS: &[&str] = &[
     "fuzz-nightly",
 ];
 
+/// Package manager script subcommands (`pnpm test`, `npm run build`, etc.)
+/// recognized as conflicting host builds, test runs, linters, or benchmarks.
+const CONFLICTING_PACKAGE_SCRIPTS: &[&str] = &[
+    "test",
+    "build",
+    "lint",
+    "typecheck",
+    "check",
+    "bench",
+    "e2e",
+    "coverage",
+];
+
 fn argv_basename(arg: &str) -> &str {
     let base = arg.rsplit('/').next().unwrap_or(arg);
     base.strip_prefix('-').unwrap_or(base)
@@ -680,9 +653,33 @@ fn strip_script_extension(name: &str) -> &str {
     name
 }
 
+fn is_versioned_suffix(rest: &str) -> bool {
+    let mut bytes = rest.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 fn match_exact_binary(name: &str) -> Option<&'static str> {
-    if name == "valgrind.bin" || name.starts_with("memcheck-") || name.starts_with("dhat-") {
+    if name == "valgrind.bin"
+        || name.starts_with("memcheck-")
+        || name.starts_with("dhat-")
+        || name.starts_with("callgrind-")
+        || name.starts_with("cachegrind-")
+        || name.starts_with("massif-")
+    {
         return Some("valgrind");
+    }
+    for (prefix, canonical) in [
+        ("gcc-", "gcc"),
+        ("g++-", "g++"),
+        ("clang-", "clang"),
+        ("clang++-", "clang++"),
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && is_versioned_suffix(rest)
+        {
+            return Some(canonical);
+        }
     }
     CONFLICTING_EXACT_BINARIES
         .iter()
@@ -690,33 +687,82 @@ fn match_exact_binary(name: &str) -> Option<&'static str> {
         .find(|&candidate| candidate == name)
 }
 
+fn is_lsp_server_invocation(tool: &str, tool_args: &[String]) -> bool {
+    match tool {
+        "tsc" | "tsgo" | "oxlint" => tool_args
+            .iter()
+            .any(|arg| arg == "--lsp" || arg == "--language-server"),
+        "ruff" => {
+            // Only `ruff server` (first positional subcommand), never `ruff check server.py`.
+            let first_subcmd = tool_args
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .map(String::as_str);
+            first_subcmd == Some("server")
+        }
+        "biome" => {
+            // Only `biome lsp-proxy` (first positional subcommand), never `biome check lsp-proxy.ts`.
+            let first_subcmd = tool_args
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .map(String::as_str);
+            first_subcmd == Some("lsp-proxy")
+        }
+        "pyright" => tool_args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--lsp" | "--stdio" | "--node-ipc" | "--socket"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn match_interpreter_tool_name(candidate_name: &str) -> Option<&'static str> {
+    CONFLICTING_INTERPRETER_TOOLS
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == candidate_name)
+}
+
 fn match_interpreter_tool(arg: &str) -> Option<&'static str> {
     let base = argv_basename(arg);
     let stem = strip_script_extension(base);
-    if let Some(found) = CONFLICTING_INTERPRETER_TOOLS
-        .iter()
-        .copied()
-        .find(|&candidate| candidate == stem)
-    {
+    if let Some(found) = match_interpreter_tool_name(stem) {
         return Some(found);
     }
-    // Handle `node .../node_modules/<tool>/cli.js` (e.g. `playwright/cli.js`).
-    let mut prev_was_node_modules = false;
+    // Handle `node .../node_modules/<tool>/cli.js` and scoped
+    // `node .../node_modules/@<scope>/<pkg>/...` (e.g. `@playwright/test/cli.js`,
+    // `@vitest/runner/index.js`, `@biomejs/biome/bin/biome`).
+    let mut after_node_modules = 0u8;
     for segment in arg.split('/') {
-        if prev_was_node_modules {
-            if let Some(found) = CONFLICTING_INTERPRETER_TOOLS
-                .iter()
-                .copied()
-                .find(|&candidate| candidate == segment)
-            {
+        if after_node_modules == 1 {
+            if let Some(found) = match_interpreter_tool_name(segment) {
                 return Some(found);
             }
-            prev_was_node_modules = false;
+            if let Some(scoped) = segment.strip_prefix('@') {
+                if let Some(found) = match_interpreter_tool_name(scoped) {
+                    return Some(found);
+                }
+                // Scoped package `@org/<pkg>`: also inspect `<pkg>` on the next segment.
+                after_node_modules = 2;
+                continue;
+            }
+            after_node_modules = 0;
+        } else if after_node_modules == 2 {
+            if let Some(found) = match_interpreter_tool_name(segment) {
+                return Some(found);
+            }
+            after_node_modules = 0;
         } else if segment == "node_modules" {
-            prev_was_node_modules = true;
+            after_node_modules = 1;
         }
     }
     None
+}
+
+fn classify_matched_tool(tool: &'static str, tool_args: &[String]) -> Option<String> {
+    (!is_lsp_server_invocation(tool, tool_args)).then(|| tool.to_owned())
 }
 
 fn is_python_interpreter(base: &str) -> bool {
@@ -728,6 +774,16 @@ fn is_python_interpreter(base: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn split_env_s_tokens(raw: &str, tail: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(['"', '\'']).to_owned())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    out.extend(tail.iter().cloned());
+    out
+}
+
 fn classify_env_wrapper(rest: &[String], comm: Option<&str>) -> Option<String> {
     let mut i = 0;
     while i < rest.len() {
@@ -735,6 +791,18 @@ fn classify_env_wrapper(rest: &[String], comm: Option<&str>) -> Option<String> {
         if arg == "--" {
             i += 1;
             break;
+        }
+        if matches!(arg, "-S" | "--split-string") {
+            let split_raw = rest.get(i + 1)?;
+            let expanded = split_env_s_tokens(split_raw, rest.get(i + 2..).unwrap_or(&[]));
+            return classify_env_wrapper(&expanded, comm);
+        }
+        if let Some(split_raw) = arg
+            .strip_prefix("--split-string=")
+            .or_else(|| arg.strip_prefix("-S").filter(|s| !s.is_empty()))
+        {
+            let expanded = split_env_s_tokens(split_raw, rest.get(i + 1..).unwrap_or(&[]));
+            return classify_env_wrapper(&expanded, comm);
         }
         if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
             i += 2;
@@ -753,6 +821,33 @@ fn classify_env_wrapper(rest: &[String], comm: Option<&str>) -> Option<String> {
     }
 }
 
+fn is_node_value_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-r" | "--require"
+            | "--loader"
+            | "--experimental-loader"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--max-old-space-size"
+            | "--max-semi-space-size"
+            | "--max-http-header-size"
+            | "--stack-size"
+            | "--v8-pool-size"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--title"
+            | "--diagnostic-dir"
+            | "--cpu-prof-dir"
+            | "--cpu-prof-name"
+            | "--heap-prof-dir"
+            | "--heap-prof-name"
+            | "--heapsnapshot-signal"
+    )
+}
+
 fn classify_node_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -760,10 +855,7 @@ fn classify_node_args(args: &[String]) -> Option<String> {
         if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
             return None;
         }
-        if matches!(
-            arg,
-            "-r" | "--require" | "--loader" | "--import" | "-C" | "--conditions"
-        ) {
+        if is_node_value_option(arg) {
             i += 2;
             continue;
         }
@@ -775,25 +867,32 @@ fn classify_node_args(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        return match_interpreter_tool(arg).map(str::to_owned);
+        return match_interpreter_tool(arg)
+            .and_then(|tool| classify_matched_tool(tool, &args[i + 1..]));
     }
-    args.get(i)
-        .and_then(|arg| match_interpreter_tool(arg))
-        .map(str::to_owned)
+    args.get(i).and_then(|arg| {
+        match_interpreter_tool(arg)
+            .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])))
+    })
 }
 
 fn classify_python_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "-c" {
+        if arg == "-c" || arg.starts_with("-c") {
             return None;
         }
         if arg == "-m" {
-            return args
-                .get(i + 1)
-                .and_then(|module| match_interpreter_tool(module))
-                .map(str::to_owned);
+            let module = args.get(i + 1)?;
+            let root_mod = module.split('.').next().unwrap_or(module);
+            return match_interpreter_tool(root_mod)
+                .and_then(|tool| classify_matched_tool(tool, args.get(i + 2..).unwrap_or(&[])));
+        }
+        if let Some(attached) = arg.strip_prefix("-m").filter(|s| !s.is_empty()) {
+            let root_mod = attached.split('.').next().unwrap_or(attached);
+            return match_interpreter_tool(root_mod)
+                .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])));
         }
         if matches!(arg, "-W" | "-X") {
             i += 2;
@@ -803,7 +902,8 @@ fn classify_python_args(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        return match_interpreter_tool(arg).map(str::to_owned);
+        return match_interpreter_tool(arg)
+            .and_then(|tool| classify_matched_tool(tool, &args[i + 1..]));
     }
     None
 }
@@ -812,35 +912,63 @@ fn classify_shell_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "-c" {
-            return None;
-        }
-        if arg == "-o" || arg == "+o" {
-            i += 2;
-            continue;
-        }
         if arg == "--" {
             i += 1;
             break;
         }
-        if arg.starts_with('-') || arg.starts_with('+') {
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() >= 2 {
+            let flags = &arg[1..];
+            if flags.contains('c') {
+                return None;
+            }
+            if flags.ends_with('o') {
+                i += 2;
+                continue;
+            }
             i += 1;
             continue;
         }
-        return match_interpreter_tool(arg).map(str::to_owned);
+        if arg.starts_with('+') && arg.len() >= 2 {
+            if arg.ends_with('o') {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        return match_interpreter_tool(arg)
+            .and_then(|tool| classify_matched_tool(tool, &args[i + 1..]));
     }
-    args.get(i)
-        .and_then(|arg| match_interpreter_tool(arg))
-        .map(str::to_owned)
+    args.get(i).and_then(|arg| {
+        match_interpreter_tool(arg)
+            .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])))
+    })
 }
 
 fn classify_just_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--set" {
+            i += 3;
+            continue;
+        }
         if matches!(
             arg,
-            "-f" | "--justfile" | "-d" | "--working-directory" | "--set" | "--dotenv-path"
+            "-f" | "--justfile"
+                | "-d"
+                | "--working-directory"
+                | "--dotenv-path"
+                | "--dotenv-filename"
+                | "--shell"
+                | "--shell-arg"
+                | "--color"
+                | "--chooser"
+                | "--tempdir"
         ) {
             i += 2;
             continue;
@@ -856,11 +984,37 @@ fn classify_just_args(args: &[String]) -> Option<String> {
     None
 }
 
-fn classify_package_runner_args(args: &[String]) -> Option<String> {
+fn is_package_runner_value_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-p" | "--package"
+            | "-C"
+            | "--dir"
+            | "--filter"
+            | "--python"
+            | "--with"
+            | "--with-editable"
+            | "--with-requirements"
+            | "--from"
+            | "--directory"
+            | "--project"
+            | "--index-url"
+            | "--extra-index-url"
+            | "--extra"
+            | "--group"
+            | "--only-group"
+            | "--no-group"
+            | "--env-file"
+            | "--prefix"
+    )
+}
+
+fn classify_package_runner_args(runner: &str, args: &[String]) -> Option<String> {
+    let is_js_pkg_manager = matches!(runner, "pnpm" | "npm" | "yarn");
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if matches!(arg, "-p" | "--package" | "-C" | "--dir" | "--filter") {
+        if is_package_runner_value_option(arg) {
             i += 2;
             continue;
         }
@@ -876,11 +1030,22 @@ fn classify_package_runner_args(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        return match_interpreter_tool(arg).map(str::to_owned);
+        if is_js_pkg_manager && CONFLICTING_PACKAGE_SCRIPTS.contains(&arg) {
+            return Some(runner.to_owned());
+        }
+        return classify_conflicting_process(&args[i..], None).or_else(|| {
+            match_interpreter_tool(arg).and_then(|tool| classify_matched_tool(tool, &args[i + 1..]))
+        });
     }
-    args.get(i)
-        .and_then(|arg| match_interpreter_tool(arg))
-        .map(str::to_owned)
+    args.get(i).and_then(|arg| {
+        if is_js_pkg_manager && CONFLICTING_PACKAGE_SCRIPTS.contains(&arg.as_str()) {
+            return Some(runner.to_owned());
+        }
+        classify_conflicting_process(&args[i..], None).or_else(|| {
+            match_interpreter_tool(arg)
+                .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])))
+        })
+    })
 }
 
 /// Classifies a live non-kernel Linux process from its parsed `/proc/<pid>/cmdline`
@@ -890,12 +1055,12 @@ fn classify_package_runner_args(args: &[String]) -> Option<String> {
 pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> Option<String> {
     let argv0 = cmdline.first()?;
     let base = argv_basename(argv0);
+    let rest = &cmdline[1..];
 
     if let Some(matched) = match_exact_binary(base) {
-        return Some(matched.to_owned());
+        return classify_matched_tool(matched, rest);
     }
 
-    let rest = &cmdline[1..];
     let matched = match base {
         "env" => classify_env_wrapper(rest, comm),
         "node" | "nodejs" => classify_node_args(rest),
@@ -903,7 +1068,7 @@ pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> O
         "bash" | "sh" | "dash" | "zsh" => classify_shell_args(rest),
         "just" => classify_just_args(rest),
         "npx" | "pnpx" | "bunx" | "uv" | "uvx" | "pnpm" | "npm" | "yarn" => {
-            classify_package_runner_args(rest)
+            classify_package_runner_args(base, rest)
         }
         _ => None,
     };
@@ -913,7 +1078,8 @@ pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> O
 
     // Fallback: match exact binary name from `comm` (for symlinks or `/proc/self/exe`
     // invocations where `argv[0]` was rewritten, while still requiring non-empty cmdline).
-    comm.and_then(match_exact_binary).map(str::to_owned)
+    comm.and_then(match_exact_binary)
+        .and_then(|matched| classify_matched_tool(matched, rest))
 }
 
 #[cfg(test)]
@@ -922,13 +1088,12 @@ mod tests {
     use crate::platform::linux::parse::{
         CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, PsiSomeMetrics,
         classify_conflicting_process, classify_thermal_millicelsius, compute_cpu_idle_percent,
-        compute_disk_busy_percent, compute_reserved_cores_idle_percent, decayed_psi_avg10,
-        effective_cold_scope_psi_avg10, format_allowed_cpus, is_own_cgroup_or_sibling_scope,
-        parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
-        parse_goodfetch_scope_stamp_nanos, parse_meminfo, parse_proc_cmdline,
-        parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
-        parse_proc_stat_summary, parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
-        subtract_scoped_psi_avg10,
+        compute_disk_busy_percent, compute_reserved_cores_idle_percent,
+        effective_external_cgroup_psi_avg10, format_allowed_cpus, is_own_goodfetch_scope_path,
+        is_same_or_descendant_cgroup, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
+        parse_meminfo, parse_proc_cmdline, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu,
+        parse_proc_stat_per_cpu, parse_proc_stat_summary, parse_psi_some_avg10,
+        parse_psi_some_metrics, parse_smaps_rollup,
     };
     use crate::types::Metric;
     use crate::types::ThermalState;
@@ -1072,46 +1237,42 @@ mod tests {
     }
 
     #[test]
-    fn matches_own_cgroup_and_sibling_goodfetch_scopes_strictly() {
-        let self_cg = Some("/user.slice/user-1000.slice/session-1.scope");
-        assert!(is_own_cgroup_or_sibling_scope(
-            "/user.slice/user-1000.slice/session-1.scope",
-            self_cg,
+    fn matches_own_goodfetch_scopes_without_excluding_shared_self_cgroup() {
+        // Own sibling warm/bench scopes (matching self_pid) are excluded; other PID's scopes are not.
+        assert!(is_own_goodfetch_scope_path(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-500-1-12345.scope",
             500,
         ));
-        assert!(is_own_cgroup_or_sibling_scope(
+        assert!(is_own_goodfetch_scope_path(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-bench-500-99999.scope",
+            500,
+        ));
+        assert!(!is_own_goodfetch_scope_path(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-5001-1-12345.scope",
+            500,
+        ));
+        // Shared session/service cgroups must never match as own SUT scopes.
+        assert!(!is_own_goodfetch_scope_path(
+            "/user.slice/user-1000.slice/session-812.scope",
+            500,
+        ));
+        assert!(!is_own_goodfetch_scope_path("/", 500));
+
+        // Segment-boundary checks for `is_same_or_descendant_cgroup`.
+        let self_cg = "/user.slice/user-1000.slice/session-1.scope";
+        assert!(is_same_or_descendant_cgroup(self_cg, self_cg));
+        assert!(is_same_or_descendant_cgroup(
             "/user.slice/user-1000.slice/session-1.scope/leaf",
             self_cg,
-            500,
         ));
-        assert!(!is_own_cgroup_or_sibling_scope(
+        assert!(!is_same_or_descendant_cgroup(
             "/user.slice/user-1000.slice/session-10.scope",
             self_cg,
-            500,
         ));
-        // Own sibling warm/bench scopes (matching self_pid) are excluded; other PID's scopes are not.
-        assert!(is_own_cgroup_or_sibling_scope(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-500-1-12345.scope",
-            self_cg,
-            500,
-        ));
-        assert!(is_own_cgroup_or_sibling_scope(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-bench-500-99999.scope",
-            self_cg,
-            500,
-        ));
-        assert!(!is_own_cgroup_or_sibling_scope(
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-5001-1-12345.scope",
-            self_cg,
-            500,
-        ));
-        // Root cgroup `/` must never exclude unrelated cgroups on the host.
-        assert!(!is_own_cgroup_or_sibling_scope(
+        assert!(!is_same_or_descendant_cgroup(
             "/user.slice/user-1000.slice/session-2.scope",
-            Some("/"),
-            500,
+            "/",
         ));
-        assert!(!is_own_cgroup_or_sibling_scope("/", Some("/"), 500));
     }
 
     #[test]
@@ -1200,7 +1361,210 @@ mod tests {
     }
 
     #[test]
-    fn parses_psi_metrics_and_computes_cold_impulse_decay_and_scoped_subtraction() {
+    fn excludes_idle_lsp_daemons_while_flagging_batch_linters_and_typecheckers() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+
+        // Persistent idle LSP daemons must NEVER trigger host-conflict invalidation.
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["/opt/tools/lib/tsc", "--lsp", "--stdio"]),
+                Some("tsc")
+            ),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["tsgo", "--lsp", "--stdio"]), Some("tsgo")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["node", "/repo/node_modules/.bin/tsc", "--lsp", "--stdio"]),
+                Some("node"),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/usr/bin/ruff", "server"]), Some("ruff")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["python3", "-m", "ruff", "server"]), Some("python3")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["uv", "run", "ruff", "server"]), Some("uv")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["biome", "lsp-proxy"]), Some("biome")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["npx", "biome", "lsp-proxy"]), Some("npx")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["oxlint", "--lsp"]), Some("oxlint")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["node", "/repo/node_modules/.bin/oxlint", "--lsp"]),
+                Some("node"),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/usr/bin/rust-analyzer"]), Some("rust-analyzer")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["pyright-langserver", "--stdio"]),
+                Some("pyright-langser"),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["node", "/opt/pyright/dist/pyright-langserver.js", "--stdio"]),
+                Some("node"),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/proc/self/exe", "--lsp", "--stdio"]), Some("tsc")),
+            None
+        );
+
+        // Real batch compiler/linter runs MUST still be flagged.
+        assert_eq!(
+            classify_conflicting_process(&s(&["tsc", "--noEmit"]), Some("tsc")),
+            Some("tsc".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["tsgo", "--project", "tsconfig.json"]), Some("tsgo")),
+            Some("tsgo".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["ruff", "check", "server.py"]), Some("ruff")),
+            Some("ruff".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["biome", "check", "."]), Some("biome")),
+            Some("biome".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["oxlint", "src/"]), Some("oxlint")),
+            Some("oxlint".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["pyright", "src/"]), Some("pyright")),
+            Some("pyright".to_owned())
+        );
+    }
+
+    #[test]
+    fn closes_classifier_bypasses_for_shells_wrappers_runners_compilers_and_valgrind() {
+        let cases: &[(&[&str], Option<&str>, &str)] = &[
+            (
+                &["bash", "-euo", "pipefail", "ci/merge-pr.sh", "4967"],
+                Some("bash"),
+                "merge-pr",
+            ),
+            (
+                &["just", "--set", "KEY", "VALUE", "merge", "4743"],
+                Some("just"),
+                "just",
+            ),
+            (
+                &["node", "/repo/node_modules/@playwright/test/cli.js", "test"],
+                Some("node"),
+                "playwright",
+            ),
+            (
+                &["node", "/repo/node_modules/@vitest/runner/index.js"],
+                Some("node"),
+                "vitest",
+            ),
+            (
+                &[
+                    "node",
+                    "/repo/node_modules/@biomejs/biome/bin/biome",
+                    "check",
+                ],
+                Some("node"),
+                "biome",
+            ),
+            (
+                &["python3", "-mpytest", "tests/"],
+                Some("python3"),
+                "pytest",
+            ),
+            (&["env", "-S", "cargo build"], Some("env"), "cargo"),
+            (
+                &["/usr/bin/env", "-S", "RUST_LOG=debug cargo test"],
+                Some("env"),
+                "cargo",
+            ),
+            (
+                &["uv", "run", "--python", "3.12", "pytest", "tests/"],
+                Some("uv"),
+                "pytest",
+            ),
+            (
+                &["uv", "run", "--with", "foo", "pytest"],
+                Some("uv"),
+                "pytest",
+            ),
+            (
+                &[
+                    "node",
+                    "--max-old-space-size",
+                    "4096",
+                    "/repo/node_modules/vitest/vitest.mjs",
+                    "run",
+                ],
+                Some("node"),
+                "vitest",
+            ),
+            (&["pnpm", "test"], Some("pnpm"), "pnpm"),
+            (&["pnpm", "build"], Some("pnpm"), "pnpm"),
+            (&["npm", "run", "build"], Some("npm"), "npm"),
+            (&["yarn", "test"], Some("yarn"), "yarn"),
+            (&["/usr/bin/gcc-13", "-O2", "a.c"], None, "gcc"),
+            (&["/usr/bin/clang-18", "-O2", "a.c"], None, "clang"),
+            (&["/usr/bin/ld.bfd", "a.o"], None, "ld.bfd"),
+            (&["/usr/bin/ld.mold", "a.o"], None, "ld.mold"),
+            (&["/usr/bin/sccache", "rustc"], None, "sccache"),
+            (
+                &["/usr/libexec/valgrind/callgrind-amd64-linux"],
+                None,
+                "valgrind",
+            ),
+            (
+                &["/usr/libexec/valgrind/cachegrind-amd64-linux"],
+                None,
+                "valgrind",
+            ),
+            (
+                &["/usr/libexec/valgrind/massif-amd64-linux"],
+                None,
+                "valgrind",
+            ),
+        ];
+        for &(argv, comm, expected) in cases {
+            let cmdline: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            assert_eq!(
+                classify_conflicting_process(&cmdline, comm),
+                Some(expected.to_owned()),
+                "bypass regression for argv={argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_psi_metrics_and_computes_external_cgroup_delta_rate() {
         let raw =
             "some avg10=1.25 avg60=0.50 avg300=0.10 total=350000\nfull avg10=0.50 total=100000\n";
         assert_eq!(
@@ -1212,54 +1576,33 @@ mod tests {
         );
         assert_eq!(parse_psi_some_metrics("full avg10=1.00 total=100\n"), None);
 
-        // Short <2s cold scope where kernel avg10 hasn't ticked yet uses total_usec impulse.
-        let unticked = PsiSomeMetrics {
+        // Unticked external burst (<2s ticker window): avg10=0.00 yet delta_total=350ms -> 3.50%.
+        let unticked_ext = PsiSomeMetrics {
             avg10: 0.0,
-            total_usec: 350_000,
+            total_usec: 1_350_000,
         };
-        assert!((effective_cold_scope_psi_avg10(unticked, 0.9) - 3.5).abs() < 1e-9);
-        // When kernel avg10 already exceeds impulse, keep avg10 without double-counting.
+        assert!(
+            (effective_external_cgroup_psi_avg10(unticked_ext, Some(1_000_000), 1.5) - 3.5).abs()
+                < 1e-9
+        );
+        // Without a baseline snapshot, pre-existing lifetime `total_usec` must NOT inflate avg10.
+        assert!((effective_external_cgroup_psi_avg10(unticked_ext, None, 1.5) - 0.0).abs() < 1e-9);
+        // Over a long 30s interval, steady 1.0% stalls (300ms total) stay at 1.0%, never 3.0%.
+        let steady_long = PsiSomeMetrics {
+            avg10: 0.9,
+            total_usec: 1_300_000,
+        };
+        assert!(
+            (effective_external_cgroup_psi_avg10(steady_long, Some(1_000_000), 30.0) - 1.0).abs()
+                < 1e-9
+        );
+        // When kernel avg10 already exceeds the delta rate, keep avg10.
         let ticked = PsiSomeMetrics {
             avg10: 4.2,
-            total_usec: 350_000,
+            total_usec: 1_100_000,
         };
-        assert!((effective_cold_scope_psi_avg10(ticked, 2.5) - 4.2).abs() < 1e-9);
-        // Long-lived scope (>4s) must rely strictly on avg10, never stale lifetime total_usec.
-        let long_lived = PsiSomeMetrics {
-            avg10: 0.4,
-            total_usec: 5_000_000,
-        };
-        assert!((effective_cold_scope_psi_avg10(long_lived, 30.0) - 0.4).abs() < 1e-9);
-
-        // 10s exponential decay matches Linux PSI EXP_10 time constant.
-        assert!((decayed_psi_avg10(4.0, 0.0) - 4.0).abs() < 1e-9);
-        assert!((decayed_psi_avg10(4.0, 10.0) - 4.0 * (-1.0_f64).exp()).abs() < 1e-9);
-        assert_eq!(decayed_psi_avg10(0.0, 5.0), 0.0);
-
-        // Scoped subtraction clamps at 0.0 for SUT-only pressure and preserves external spikes.
-        assert_eq!(subtract_scoped_psi_avg10(None, &[1.0]), None);
-        assert_eq!(subtract_scoped_psi_avg10(Some(3.5), &[4.2]), Some(0.0));
-        let remaining = subtract_scoped_psi_avg10(Some(6.8), &[3.2, 0.4]).expect("remaining");
-        assert!((remaining - 3.2).abs() < 1e-9);
-
-        // Scope creation timestamp extraction for young live-scope impulse handling.
-        assert_eq!(
-            parse_goodfetch_scope_stamp_nanos("goodfetch-bench-500-1700000000000000000.scope", 500),
-            Some(1_700_000_000_000_000_000)
-        );
-        assert_eq!(
-            parse_goodfetch_scope_stamp_nanos(
-                "goodfetch-warm-500-3-1700000000000000000.scope",
-                500
-            ),
-            Some(1_700_000_000_000_000_000)
-        );
-        assert_eq!(
-            parse_goodfetch_scope_stamp_nanos(
-                "goodfetch-warm-999-3-1700000000000000000.scope",
-                500
-            ),
-            None
+        assert!(
+            (effective_external_cgroup_psi_avg10(ticked, Some(1_000_000), 2.5) - 4.2).abs() < 1e-9
         );
     }
 }

@@ -64,7 +64,7 @@ The core forms well-separated modules in a common product; the initial architect
 7. **Models and caches:** optional models for discovery, ambiguity and repair. Perception cache, plan cache and data cache have distinct invalidations. A valid plan can run without new inference.
 8. **Placement:** keep workers and browsers close, sessions reused under an isolated identity, independent operations grouped and concurrency bounded. The SDK does not have a second implementation of the engine.
 
-These choices are inspired by responsibilities present in the references, without attributing to them a guarantee they do not have. See [inspected contracts](../research/2026-10-07-crawlee-spider-contracts-followup.md) and [Stagehand/alternatives](../research/2026-10-07-stagehand-alternatives-followup.md).
+These choices are inspired by responsibilities present in the references, without attributing to them a guarantee they do not have. See [inspected contracts](../research/competition/archive/2026-10-07-crawlee-spider-contracts-followup.md) and [Stagehand/alternatives](../research/competition/archive/2026-10-07-stagehand-alternatives-followup.md).
 
 ## Consequences and trade-offs
 
@@ -72,7 +72,7 @@ The product has a single execution semantics, local and remote, with distributio
 
 The Rust choice must not shift effort away from the dominant costs. The first performance goal is to avoid an unnecessary render or decision, then redundant screenshots and round trips; profiling decides CPU optimization. The memory safety of the core does not prove the correctness of the recipe, of the extraction or of the effects on the site.
 
-The features already present at competitors — adaptive HTTP, script cache, repair, verification — remain references. Goodfetch's differentiation must lie in their common contract, their portability, their diagnostics and the cost per actually correct result. [In-depth comparison](../research/2026-10-07-stagehand-crawlee-spider-comparison.md).
+The features already present at competitors — adaptive HTTP, script cache, repair, verification — remain references. Goodfetch's differentiation must lie in their common contract, their portability, their diagnostics and the cost per actually correct result. [In-depth comparison](../research/competition/archive/2026-10-07-stagehand-crawlee-spider-comparison.md).
 
 ## Qualification actions
 
@@ -82,4 +82,4 @@ The features already present at competitors — adaptive HTTP, script cache, rep
 - [ ] Measure total CPU/memory, cold/warm startup, latency, RPC, LLM calls and the cost of all attempts.
 - [ ] Test DOM drift, changing data, expired auth and interruption between effect, validation and acknowledgment.
 
-The promotion gates for a backend rest on **equivalent quality and reliability with a measured gain**. No universal ranking of languages and no quantified Goodfetch gain is established by this ADR. [Audit of public benchmarks](../research/2026-10-07-benchmark-audit-followup.md).
+The promotion gates for a backend rest on **equivalent quality and reliability with a measured gain**. No universal ranking of languages and no quantified Goodfetch gain is established by this ADR. [Audit of public benchmarks](../research/performance-and-benchmarks/archive/2026-10-07-benchmark-audit-followup.md).

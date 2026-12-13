@@ -1,5 +1,13 @@
 # One egress policy for every request, one rule for every listening endpoint
 
+## Which configuration names a service (2026-12-12)
+
+The endpoint rule below and the 26 November clarification require an explicit service destination in a trusted configuration field. A help URL in the same settings, a manifest claim or a Plugin default grants no authority over its origin. Recheck the actual destination at every hop. This narrows the interpretation of a matching value in the Plugin rule. Otherwise, a documentation link could silently authorize an unrelated recipient.
+
+For a process Plugin performing a requested search, apply the selected service's destination restrictions as well as ordinary network policy. A public page that the engine may visit need not be entitled to receive the query. See ADR 0033 and [#4772](https://github.com/goodfetch/goodfetch/issues/4772).
+
+## Decision
+
 The engine sorts outgoing connections into two classes. Addresses a page can reach (start URLs, redirects, discovered links, browser subresources, workers, WebSockets) may not reach private, loopback, link-local, cloud-metadata or IPv4-mapped ranges unless a run allowlists them for tests or an intranet. The check is made on the IP resolved at connect time, so that on a direct connection DNS rebinding cannot slip through. Endpoints the operator configures (sinks, webhooks, Model providers such as Ollama on localhost, vaults, proxies) may use private ranges locally. Goodfetch Cloud switches on a "no private endpoints" policy that forbids it, which is what stops a tenant's webhook URL from reaching the cloud's internal network (Firecrawl's CVE-2025-57818). Every endpoint the engine opens (MCP Streamable HTTP, the JSON-RPC daemon, the Console, the live view, raw CDP) binds to loopback by default, checks `Host` and `Origin`, and requires a per-launch random token; remote exposure needs TLS and a token, and OAuth 2.1 for remote MCP as the MCP specification defines. The engine reaches its own browsers over a pipe, never a debugging port. Decided in [Security and compliance model](https://github.com/goodfetch/goodfetch/issues/73).
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.

@@ -4,7 +4,7 @@ When a program saves a file, the path ends up holding either the whole file or w
 
 **What this answers.**
 - Golden scenario 05's failure point 7, "the export fails (disk full, path not writable)". It scored **generic** in all three Goodfetch programs: [ADR 0103](0103-a-handler-pushes-records-staged-with-its-attempt-into-datasets-its-crawl-declares-and-a-reader-never-slows-the-crawl.md) gives `run.export` and `saveAs` no Error code for a write that fails, and ADR 0079's groups left open which group each failure belongs to.
-- The pain coverage matrix's rows P48 (failure semantics, shown by scenario 05) and P53 (files, saving downloads among them), and pain 10 of the [research on competitors' APIs](https://github.com/goodfetch/goodfetch/blob/research/consumer-api/rnd/research/2026-10-14-consumer-api.md) (stringly errors).
+- The pain coverage matrix's rows P48 (failure semantics, shown by scenario 05) and P53 (files, saving downloads among them), and pain 10 of the [research on competitors' APIs](../../rnd/research/ai-sdk-and-apis/consumer-api/2026-10-14-consumer-api.md) (stringly errors).
 
 **Competitors, re-read at tagged releases on 2026-10-15.** None gives a failed write a code of its own: each passes the OS error through, and Scrapy only logs it.
 - **Playwright 1.64.0.** `Download.saveAs(path)` creates missing parent folders. It then has the server `copyFile` to the path (a local browser), or streams the bytes into `fs.createWriteStream(path)` in the client (a remote one). A failure rejects with Node's own file error, and the remote path leaves what was written ([client/artifact.ts](https://github.com/microsoft/playwright/blob/v1.64.0/packages/playwright-core/src/client/artifact.ts#L38-L52), [artifactDispatcher.ts](https://github.com/microsoft/playwright/blob/v1.64.0/packages/playwright-core/src/server/dispatchers/artifactDispatcher.ts#L53-L65)).
@@ -138,3 +138,9 @@ Failure point 7 becomes **typed** in all three languages, with no change to the 
   - pain 23 (`rel-incorrect-incomplete`) cites it for files that are never left partial.
 - **Other tickets of the map.** [Close the pain coverage matrix](https://github.com/goodfetch/goodfetch/issues/485) receives P48's and P53's filled rows and scenario 05's failure point 7, now typed.
 - **The `prototype/sdk-api` sketch** holds the two classes in its `results` files for each language, with `saveAs`'s notes in its `output`, `page` and `run` files.
+
+## Installation and power loss (2026-12-12)
+
+[#4881](https://github.com/goodfetch/goodfetch/issues/4881) narrows the guarantee that a failed save preserves the prior destination to failures **before replacement**. The writer stages the complete file in a hidden sibling. On critical engine storage refuse a new file before writing. Preserve the existing distinction between path and storage errors.
+
+If replacement succeeds and synchronizing the parent directory then fails, the complete file has been installed. Report `file_write_failed` with the destination side (`program` for a program path), completed replacement and unconfirmed survival of a power cut. An unsupported directory sync follows the existing platform rule. Never roll back or retry automatically, since a later writer may already have replaced the file. Apply this boundary to Attached writes and each SDK's Daemon saves. A save error cannot erase the primary Run outcome.

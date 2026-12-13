@@ -7,7 +7,7 @@ Each changes what a program can rely on:
 - `waitForLoadState` (ADR 0080) and the navigation gate (ADR 0087) assume a navigation fires its events;
 - `extract` (ADR 0091) copies values from the elements it finds.
 
-The [Common pitfalls catalog](https://github.com/goodfetch/goodfetch/issues/547) found all four, rows B10, B13, B20 and B21 of its [`pitfalls.md`](https://github.com/goodfetch/goodfetch/blob/prototype/sdk-api/sdk-api-sketch/pitfalls.md), from items 3.2, 3.11, 3.13 and 3.21 of the [common pitfalls research](https://github.com/goodfetch/goodfetch/blob/research/common-pitfalls/rnd/research/2026-10-16-common-pitfalls.md).
+The [Common pitfalls catalog](https://github.com/goodfetch/goodfetch/issues/547) found all four, rows B10, B13, B20 and B21 of its [`pitfalls.md`](../../rnd/research/ai-sdk-and-apis/sdk-api-specs/pitfalls.md), from items 3.2, 3.11, 3.13 and 3.21 of the [common pitfalls research](../../rnd/research/competition/2026-10-16-common-pitfalls.md).
 
 The decisions were made in [Page states the page API leaves open](https://github.com/goodfetch/goodfetch/issues/552), on the map [The SDK API of Collie and Foxhound](https://github.com/goodfetch/goodfetch/issues/461), every answer by the agent on the owner's delegation. The evidence is primary sources read on 2026-10-16:
 - Playwright 1.64.1's docs and source;

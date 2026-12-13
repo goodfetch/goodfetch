@@ -41,11 +41,11 @@ High-cost traps (full rules and exceptions in [`STYLE.md`](STYLE.md)):
 
 When merging a PR, running a gate, or changing gate/CI settings, read [`docs/testing/merging.md`](docs/testing/merging.md).
 
-- **Tiered gates (`T0`–`T4`, Spec `#4187`):** implementers run touched-package quick checks (or `just test-slice`) plus `just counts --fast` on Shared paths, leaving full-workspace gates to `just merge`. `just deslop-please` is on-demand only (host coordinator shim skips it unless `GOODFETCH_RUN_DESLOP=1`); neither `just preflight` nor `just batch-check` is required before `just merge`.
-- **One spec = one branch (`spec/<n>`) = one PR = one gate:** commit each ticket locally on `spec/<n>` (push on `[relay]` or end-of-PR), list one `Closes #<n>` line per closed issue in the PR body, and run `code-review` + fresh `disprove` at end-of-spec before `just merge` (plus mid-spec every ~8–10 tickets on `15+` ticket specs). Split into two PRs only when another spec actively needs the code now.
-- **Merge only via `just merge <number>`:** `xtask affected` emits `docs`, `quick`, or `full`, which `just merge` maps to `docs`, `quick` (`T1`), or `t2` (`T2` no-new-red ratchet). `--full` (`T3`), `--quick` (`T1` override), and `--past-cap` are owner-only (`t3-debt` still counts `--quick` merges toward `T3`). Event-driven `T3` safety net (`just t3-run` / `just t3-triage`, zero server crons, `D3` regression bisect) tracks `N/10 merges since last green T3`. Merge stacked PRs bottom-first.
+- **Implementer vs gate split:** implementers run touched-package quick checks (or `just test-slice`) plus `just counts --fast` on Shared paths ([Checks by role](docs/testing/checks-by-role.md)); leave full-workspace gates to `just merge`. `just deslop-please` is on-demand only (`GOODFETCH_RUN_DESLOP=1`).
+- **One spec = one branch (`spec/<n>`) = one PR = one gate:** commit each ticket locally on `spec/<n>` (push on `[relay]` or end-of-PR), run `code-review` + fresh `disprove` at end-of-spec (plus mid-spec every ~8–10 tickets on `15+` ticket specs), and split into two PRs only when another spec actively needs the code now.
+- **Merge only via `just merge <number>`:** merge stacked PRs bottom-first; `--full` (`T3`) and `--quick` (`T1` override) are owner-only (`--past-cap` is an advisory compatibility note only). Event-driven `T3` safety net (`just t3-run` / `just t3-triage`, zero server crons) tracks merges since last green `T3`.
 - **Closing keywords:** keep closing keywords out of commit messages; put every closed issue on its own `Closes #<n>` line in the PR body (`just merge` refuses mismatches before locking).
-- **GitHub Actions & settings:** Release suite (`just release-ci`) is the only active workflow; keep all others disabled unless an ADR enables one (`xtask nextest-parity` in `just lint-documents` / `just lint` enforces `.config/nextest.toml` parity with `docs/testing/`). Change repository settings in the same PR as their doc/ADR edit, never after.
+- **GitHub Actions & settings:** Release suite (`just release-ci`) is the only active workflow; keep all others disabled unless an ADR enables one. Change repository settings in the same PR as their doc/ADR edit, never after.
 
 ## Authorship
 
@@ -75,8 +75,7 @@ Where a skill differs from Goodfetch's ADRs, `STYLE.md`, or `TESTING.md` (e.g., 
 
 - **Swarm coordinators:** on the coordinator host (when present), read `.claude/handoff/owner-standing-rules.md` at session start and after every compaction.
 - **Repository override of Pocock skills & `~/.agents/docs/pocock-overrides.md`:** agent work follows Matt Pocock's skills as written (ADR 0133), except where [Checks by role](docs/testing/checks-by-role.md) overrides test scope, ready gates, and concurrency:
-  - Implementer concurrency is 3 to 9 (set dynamically in host-local `.claude/handoff/run/slot-target` from CPU, memory, and storage pressure; overrides `pocock-overrides.md`'s 3–5 cap).
-  - The full `T3` gate runs only on the owner's `--full`.
+  - Implementer concurrency is 3 to 15 (set dynamically in host-local `.claude/handoff/run/slot-target` from CPU, memory, and storage pressure; raised from 9 on 2026-12-07).
   - A `/implement-spec` run uses one implementer for the whole spec in one slot worktree instead of per-ticket implementers and mergers (ADR 0133, 2026-11-11). See [Implementation loop](docs/agents/issue-tracker.md#implementation-loop).
 
 ### Issue tracker

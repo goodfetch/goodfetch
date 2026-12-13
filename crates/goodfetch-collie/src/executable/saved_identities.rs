@@ -714,7 +714,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     }
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
+    goodfetch_engine::durable::persist(temp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

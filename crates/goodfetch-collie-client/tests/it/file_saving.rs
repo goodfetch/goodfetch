@@ -161,6 +161,49 @@ fn a_repeat_write_replaces_the_file_whole() {
 }
 
 #[test]
+fn a_repeat_write_replaces_the_file_while_a_reader_holds_it_open() {
+    use std::io::Read as _;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("report.csv");
+    let before = b"a longer file that held something else";
+    let after = b"replacement contents";
+    std::fs::write(&path, before).unwrap();
+
+    let mut reading = std::fs::File::open(&path).unwrap();
+    let mut begun = [0_u8; 8];
+    reading.read_exact(&mut begun).unwrap();
+
+    let mut saving = FileSaving::create(&path, CALL).unwrap();
+    saving.write(after).unwrap();
+    saving.finish().unwrap();
+
+    let mut read = begun.to_vec();
+    reading.read_to_end(&mut read).unwrap();
+    assert_eq!(read, before);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    assert_eq!(names(folder.path()), ["report.csv"]);
+}
+
+#[test]
+fn a_finish_whose_rename_fails_removes_its_partial_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("report.csv");
+
+    let mut saving = FileSaving::create(&path, CALL).unwrap();
+    saving.write(b"payload").unwrap();
+    // Create a directory at the destination after `create` checked it so
+    // `finish` reaches the rename step and fails there.
+    std::fs::create_dir(&path).unwrap();
+
+    saving
+        .finish()
+        .expect_err("renaming the temporary file over a directory must fail");
+
+    assert_eq!(names(folder.path()), ["report.csv"]);
+}
+
+#[test]
 fn a_saving_dropped_before_it_finishes_removes_its_partial_file() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("report.csv");

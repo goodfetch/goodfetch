@@ -6,6 +6,7 @@
     reason = "loopback tests write Lead Daemon TOML files from the test thread"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use goodfetch_protocol::browser_cache::BROWSER_EXECUTABLE_PATH;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::group::{
     CONTROL_STATE_PUSH, ControlStateSnapshot, LeadEpoch, PEER_PROTOCOL_VERSION,
-    PeerControlStatePushParams, PeerControlStatePushResult,
+    PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
+    PeerControlStateSyncResult, WireStoredLimit,
 };
 use goodfetch_protocol::run::{LimitScope, LimitSetter};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_NAVIGATION};
@@ -25,14 +27,14 @@ use serde_json::json;
 use super::super::loopback::{clock_at, identity, name, now};
 use super::super::{PeerServices, Peering, ask_peer};
 use super::{replicate_control_state, sync_control_state};
-use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
+use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION};
 use crate::group::identity::KeptIdentity;
 use crate::group::store::{self, Certified, Joining, STORE};
 use crate::group::{CERTIFICATE_LIFETIME, GroupAuthority, GroupMemberKey};
 use crate::home::Home;
 use crate::ledger::Ledger;
 use crate::settings::{Settings, SettingsFiles};
-use crate::sync::{AtomicU64, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, Ordering};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::transport::listen_peer;
 use crate::user_store::UserStore;
@@ -88,11 +90,11 @@ async fn start_lead_node(clock: crate::clock::Clock) -> PeerNode {
         .unwrap(),
     );
     peering.hydrate_control_state().await;
-    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     owner.spawn(replicate_control_state(
         Arc::clone(&peering),
         owner.part("control state replication"),
     ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     PeerNode {
         _env: env,
         owner,
@@ -461,7 +463,6 @@ async fn start_sync_only_lead_node(clock: crate::clock::Clock) -> (PeerNode, Led
             vec![kept.name.clone()],
             clock,
             PeerServices {
-                settings: Some(settings.clone()),
                 ledger: Some(ledger.clone()),
                 owner: Some(Arc::clone(&owner)),
                 ..PeerServices::default()
@@ -662,6 +663,55 @@ async fn wait_for_store_version_within(
     });
 }
 
+struct StallingListener {
+    address: String,
+    owner: TaskOwner,
+    stall: Arc<AtomicBool>,
+    dropped_count: Arc<AtomicU64>,
+    stalled_count: Arc<AtomicU64>,
+}
+
+impl StallingListener {
+    async fn start(initial_stall: bool) -> Self {
+        let listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let address = listener.local_address().unwrap().to_string();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let token = owner.token().clone();
+        let stall = Arc::new(AtomicBool::new(initial_stall));
+        let dropped_count = Arc::new(AtomicU64::new(0));
+        let stalled_count = Arc::new(AtomicU64::new(0));
+        let stall_clone = Arc::clone(&stall);
+        let dropped_clone = Arc::clone(&dropped_count);
+        let stalled_clone = Arc::clone(&stalled_count);
+        owner.spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    accepted = listener.accept() => {
+                        if let Ok(stream) = accepted {
+                            if stall_clone.load(Ordering::Acquire) {
+                                stalled_clone.fetch_add(1, Ordering::Relaxed);
+                                held.push(stream);
+                            } else {
+                                dropped_clone.fetch_add(1, Ordering::Relaxed);
+                                drop(stream);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            address,
+            owner,
+            stall,
+            dropped_count,
+            stalled_count,
+        }
+    }
+}
+
 /// An unreachable/stalling peer sorted first in the member list must not stall
 /// either disk publication on the Lead Daemon or push replication to healthy
 /// peers sorted after it (within the first round or on subsequent updates).
@@ -670,32 +720,10 @@ fn healthy_peer_replication_and_publication_do_not_stall_behind_dead_peer() {
     real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let lead = start_lead_node(clock).await;
-
-        // Listener that accepts TCP connections and stalls before TLS handshake
-        // for the full `peer_opening_timeout` (10 s default).
-        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
-        let stall_addr = stalling.local_address().unwrap().to_string();
-        let stall_owner = TaskOwner::root(BlockingPolicy::Inline);
-        let stall_token = stall_owner.token().clone();
-        let accepted_count = Arc::new(AtomicU64::new(0));
-        let accepted_clone = Arc::clone(&accepted_count);
-        stall_owner.spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                tokio::select! {
-                    () = stall_token.cancelled() => return,
-                    accepted = stalling.accept() => {
-                        if let Ok(stream) = accepted {
-                            accepted_clone.fetch_add(1, Ordering::Relaxed);
-                            held.push(stream);
-                        }
-                    }
-                }
-            }
-        });
+        let stalling = StallingListener::start(true).await;
 
         // Register the dead peer with a name sorting before the healthy peer.
-        let _dead = admit_member(&lead, "aaa-dead", stall_addr).await;
+        let _dead = admit_member(&lead, "aaa-dead", stalling.address.clone()).await;
         let healthy = start_push_only_worker_node(&lead, "zzz-healthy", clock).await;
 
         let policy_v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 41000\n";
@@ -707,7 +735,7 @@ fn healthy_peer_replication_and_publication_do_not_stall_behind_dead_peer() {
         let fast_budget = Duration::from_secs(3);
         wait_for_store_version_within(&healthy, STORE_OPERATOR_POLICY, 1, fast_budget).await;
         tokio::time::timeout(fast_budget, async {
-            while accepted_count.load(Ordering::Relaxed) == 0 {
+            while stalling.stalled_count.load(Ordering::Relaxed) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -741,7 +769,7 @@ fn healthy_peer_replication_and_publication_do_not_stall_behind_dead_peer() {
             .await
             .expect("Lead Daemon stop should cancel in-flight control-state pushes promptly");
         healthy.owner.stop().await;
-        stall_owner.stop().await;
+        stalling.owner.stop().await;
     });
 }
 
@@ -752,32 +780,13 @@ fn control_state_push_fan_out_bounds_concurrent_in_flight_pushes() {
     real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let lead = start_lead_node(clock).await;
-
-        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
-        let stall_addr = stalling.local_address().unwrap().to_string();
-        let stall_owner = TaskOwner::root(BlockingPolicy::Inline);
-        let stall_token = stall_owner.token().clone();
-        let accepted_count = Arc::new(AtomicU64::new(0));
-        let accepted_clone = Arc::clone(&accepted_count);
-        stall_owner.spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                tokio::select! {
-                    () = stall_token.cancelled() => return,
-                    accepted = stalling.accept() => {
-                        if let Ok(stream) = accepted {
-                            accepted_clone.fetch_add(1, Ordering::Relaxed);
-                            held.push(stream);
-                        }
-                    }
-                }
-            }
-        });
+        let stalling = StallingListener::start(true).await;
 
         let cap = super::MAX_CONCURRENT_CONTROL_PUSHES;
         let cap_u64 = u64::try_from(cap).unwrap();
         for index in 0..(cap + 4) {
-            let _ = admit_member(&lead, &format!("dead-{index:02}"), stall_addr.clone()).await;
+            let _ =
+                admit_member(&lead, &format!("dead-{index:02}"), stalling.address.clone()).await;
         }
 
         let policy_v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 43000\n";
@@ -787,7 +796,7 @@ fn control_state_push_fan_out_bounds_concurrent_in_flight_pushes() {
 
         let fast_budget = Duration::from_secs(3);
         tokio::time::timeout(fast_budget, async {
-            while accepted_count.load(Ordering::Relaxed) < cap_u64 {
+            while stalling.stalled_count.load(Ordering::Relaxed) < cap_u64 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -797,7 +806,7 @@ fn control_state_push_fan_out_bounds_concurrent_in_flight_pushes() {
         // Give the runtime time to attempt any excess spawns if unbounded.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
-            accepted_count.load(Ordering::Relaxed),
+            stalling.stalled_count.load(Ordering::Relaxed),
             cap_u64,
             "in-flight control-state pushes must stay capped at MAX_CONCURRENT_CONTROL_PUSHES"
         );
@@ -805,6 +814,317 @@ fn control_state_push_fan_out_bounds_concurrent_in_flight_pushes() {
         tokio::time::timeout(fast_budget, lead.owner.stop())
             .await
             .expect("Lead Daemon stop should cancel capped in-flight pushes promptly");
-        stall_owner.stop().await;
+        stalling.owner.stop().await;
     });
+}
+
+/// When `>= MAX_CONCURRENT_CONTROL_PUSHES` dead peers are retrying and stalling
+/// for `peer_opening_timeout` (10 s), reserved non-retrying slots ensure a
+/// healthy peer still receives fresh updates immediately without waiting 10 s.
+#[test]
+fn healthy_peer_receives_updates_immediately_when_many_dead_peers_retry() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = start_lead_node(clock).await;
+        let stalling = StallingListener::start(false).await;
+
+        let dead_count = super::MAX_CONCURRENT_CONTROL_PUSHES;
+        let dead_count_u64 = u64::try_from(dead_count).unwrap();
+        for index in 0..dead_count {
+            let _ =
+                admit_member(&lead, &format!("dead-{index:02}"), stalling.address.clone()).await;
+        }
+
+        let policy_v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 44000\n";
+        std::fs::create_dir_all(lead.settings.files().operator_policy().parent().unwrap()).unwrap();
+        std::fs::write(lead.settings.files().operator_policy(), policy_v1).unwrap();
+        lead.settings.notify_written();
+
+        // Phase 1: let every dead peer fail its first attempt quickly so all 16
+        // transition into retrying state.
+        let fast_budget = Duration::from_secs(3);
+        tokio::time::timeout(fast_budget, async {
+            while stalling.dropped_count.load(Ordering::Relaxed) < dead_count_u64 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 16 dead peers should fail their initial push quickly");
+
+        // Phase 2: switch the listener to stall indefinitely and wait for the
+        // retry wave to occupy retrying slots.
+        stalling.stall.store(true, Ordering::Release);
+        tokio::time::timeout(fast_budget, async {
+            while stalling.stalled_count.load(Ordering::Relaxed) < 8 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retrying dead peers should launch retry pushes");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // While the retrying dead peers remain stalled, a healthy peer receiving
+        // a new update must complete immediately without waiting 10 s.
+        let healthy = start_push_only_worker_node(&lead, "zzz-healthy", clock).await;
+        let policy_v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 45000\n";
+        std::fs::write(lead.settings.files().operator_policy(), policy_v2).unwrap();
+        lead.settings.notify_written();
+
+        wait_for_store_version_within(&healthy, STORE_OPERATOR_POLICY, 2, Duration::from_secs(2))
+            .await;
+        assert_eq!(
+            stalling.stalled_count.load(Ordering::Relaxed),
+            8,
+            "retrying pushes must stay capped strictly below MAX_CONCURRENT_CONTROL_PUSHES"
+        );
+
+        tokio::time::timeout(fast_budget, lead.owner.stop())
+            .await
+            .expect("Lead Daemon stop should cancel retrying pushes promptly");
+        healthy.owner.stop().await;
+        stalling.owner.stop().await;
+    });
+}
+
+async fn start_replicated_ledger_lead_node(clock: crate::clock::Clock) -> (PeerNode, Ledger) {
+    let env = TestEnv::new();
+    let id = identity();
+    let home = Home::new(env.home().to_path_buf());
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let settings = Settings::new(
+        SettingsFiles::of(&home, &id.product_version),
+        Product::Collie,
+        owner.part("settings"),
+    );
+    settings.set_group_member(Some("lead".to_owned()));
+    let ledger = Ledger::at(home.usage_ledger(), None);
+    ledger.set_own_redirect_member(Some("lead".to_owned()));
+    let store = UserStore::open(
+        home.per_major(&id.product_version).join(STORE.file()),
+        &STORE,
+        None,
+        Arc::clone(&owner),
+    );
+    let listener = listen_peer("127.0.0.1:0").await.unwrap();
+    let address = listener.local_address().unwrap().to_string();
+    let mut authority = GroupAuthority::create(now()).unwrap();
+    let kept = KeptIdentity::lead(&mut authority, &name("lead"), address, now()).unwrap();
+    let epoch = store::form(&store, authority.kept(), kept.clone(), now())
+        .await
+        .unwrap()
+        .unwrap();
+    let peering = Arc::new(
+        Peering::new(
+            id,
+            store.clone(),
+            &kept,
+            epoch,
+            vec![kept.name.clone()],
+            clock,
+            PeerServices {
+                ledger: Some(ledger.clone()),
+                owner: Some(Arc::clone(&owner)),
+                ..PeerServices::default()
+            },
+        )
+        .unwrap(),
+    );
+    peering.hydrate_control_state().await;
+    owner.spawn(replicate_control_state(
+        Arc::clone(&peering),
+        owner.part("control state replication"),
+    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+    let lead = PeerNode {
+        _env: env,
+        owner,
+        settings,
+        peering,
+        kept,
+        store,
+        authority: Some(authority),
+    };
+    (lead, ledger)
+}
+
+fn parse_usage_limit_count(result: &PeerControlStateSyncResult) -> Option<(u64, usize)> {
+    let snapshot = result
+        .snapshots
+        .iter()
+        .find(|snap| snap.store == STORE_USAGE_LIMITS)?;
+    let content = snapshot.content.as_deref()?;
+    let limits: Vec<WireStoredLimit> = serde_json::from_str(content).unwrap();
+    Some((snapshot.version, limits.len()))
+}
+
+/// Concurrent background publication and `group.control_state.sync` RPCs must
+/// never let a stale ledger read publish an older `usage_limits` snapshot at a
+/// higher version.
+#[test]
+fn concurrent_publish_and_sync_never_regress_usage_limits() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, ledger) = start_replicated_ledger_lead_node(clock).await;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let sync_owner = TaskOwner::root(BlockingPolicy::Threads);
+        let (obs_tx, mut obs_rx) = tokio::sync::mpsc::channel::<(u64, usize)>(16_384);
+        for _ in 0..8 {
+            let peering = Arc::clone(&lead.peering);
+            let done_flag = Arc::clone(&done);
+            let tx = obs_tx.clone();
+            sync_owner.spawn(async move {
+                while !done_flag.load(Ordering::Acquire) {
+                    let params = PeerControlStateSyncParams {
+                        protocol_version: PEER_PROTOCOL_VERSION,
+                        product: Product::Collie,
+                        product_version: identity().product_version,
+                        lead_epoch: LeadEpoch::new(1),
+                        versions: BTreeMap::new(),
+                    };
+                    let reply = peering
+                        .answer_control_state_sync(PEER_PROTOCOL_VERSION, params)
+                        .await
+                        .unwrap();
+                    if let Some(pair) = parse_usage_limit_count(&reply) {
+                        let _ = tx.send(pair).await;
+                    }
+                }
+            });
+        }
+        drop(obs_tx);
+
+        let ts = Timestamp::try_from(now()).unwrap();
+        let total_limits = 40_usize;
+        for index in 0..total_limits {
+            let amount = 100 + u64::try_from(index).unwrap();
+            ledger
+                .add_limit(&make_limit(PERSON, &format!("user-{index:02}"), amount), ts)
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        done.store(true, Ordering::Release);
+        sync_owner.stop().await;
+
+        let mut observed_by_version: BTreeMap<u64, usize> = BTreeMap::new();
+        while let Some((version, count)) = obs_rx.recv().await {
+            if let Some(&existing) = observed_by_version.get(&version) {
+                assert_eq!(
+                    existing, count,
+                    "version {version} must always map to the same usage_limits count"
+                );
+            } else {
+                observed_by_version.insert(version, count);
+            }
+        }
+
+        let final_params = PeerControlStateSyncParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: Product::Collie,
+            product_version: identity().product_version,
+            lead_epoch: LeadEpoch::new(1),
+            versions: BTreeMap::new(),
+        };
+        let final_reply = lead
+            .peering
+            .answer_control_state_sync(PEER_PROTOCOL_VERSION, final_params)
+            .await
+            .unwrap();
+        let (final_version, final_count) =
+            parse_usage_limit_count(&final_reply).expect("final sync must include usage_limits");
+        observed_by_version.insert(final_version, final_count);
+
+        let mut prev_count = 0_usize;
+        for (version, count) in &observed_by_version {
+            assert!(
+                *count >= prev_count,
+                "usage_limits regressed from {prev_count} to {count} at version {version}: {observed_by_version:?}"
+            );
+            prev_count = *count;
+        }
+        assert_eq!(
+            final_count, total_limits,
+            "final usage_limits snapshot must include every added limit without stale overwrite"
+        );
+
+        lead.owner.stop().await;
+    });
+}
+
+/// Removing a Group member wakes control-state replication to prune its
+/// acknowledged versions so a fresh member rejoining under the same name
+/// receives existing control-state snapshots via push.
+#[test]
+fn departed_member_rejoining_with_same_name_receives_existing_policy_push() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = start_lead_node(clock).await;
+
+        let policy_v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 46000\n";
+        std::fs::create_dir_all(lead.settings.files().operator_policy().parent().unwrap()).unwrap();
+        std::fs::write(lead.settings.files().operator_policy(), policy_v1).unwrap();
+        lead.settings.notify_written();
+
+        let fast_budget = Duration::from_secs(3);
+        let worker_first = start_push_only_worker_node(&lead, "worker-rejoin", clock).await;
+        wait_for_store_version_within(&worker_first, STORE_OPERATOR_POLICY, 1, fast_budget).await;
+        worker_first.owner.stop().await;
+
+        // Remove the member from the group store and notify Peering, then allow
+        // the replicator to wake and prune departed member state before rejoin.
+        let _ = store::revoke(&lead.store, "worker-rejoin".to_owned(), now())
+            .await
+            .unwrap();
+        lead.peering.on_member_removed("worker-rejoin");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Rejoin with the same name and empty local state without writing a new
+        // policy version: the Lead Daemon must push version 1 again.
+        let worker_rejoined = start_push_only_worker_node(&lead, "worker-rejoin", clock).await;
+        wait_for_store_version_within(
+            &worker_rejoined,
+            STORE_OPERATOR_POLICY,
+            1,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        worker_rejoined.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// Per-peer control-state push retry backoff doubles on consecutive failures
+/// and caps cleanly without overflow.
+#[test]
+fn control_push_retry_backoff_doubles_and_caps() {
+    let base = Duration::from_millis(200);
+    assert_eq!(
+        super::retry_backoff_delay(base, 1),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, 2),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, 3),
+        Duration::from_millis(800)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, 4),
+        Duration::from_millis(1_600)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, 8),
+        Duration::from_millis(25_600)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, 9),
+        Duration::from_millis(25_600)
+    );
+    assert_eq!(
+        super::retry_backoff_delay(base, u32::MAX),
+        Duration::from_millis(25_600)
+    );
 }

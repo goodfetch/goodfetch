@@ -15,7 +15,9 @@
 //!   snapshots newer than its persisted versions (`group.control_state.sync`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
@@ -27,7 +29,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::settings::SettingsLayer;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -50,11 +52,86 @@ const SETTINGS_STORES: [(&str, SettingsLayer); 2] = [
 /// in flight from the Lead Daemon at once.
 const MAX_CONCURRENT_CONTROL_PUSHES: usize = 16;
 
+/// Maximum number of concurrent in-flight pushes that retrying peers may
+/// occupy, strictly below [`MAX_CONCURRENT_CONTROL_PUSHES`] so fresh healthy
+/// peers and updates always have reserved push slots.
+const MAX_RETRYING_CONTROL_PUSHES: usize = MAX_CONCURRENT_CONTROL_PUSHES / 2;
+
+/// Maximum exponent applied to `peer_control_retry` during per-peer
+/// exponential backoff (`2^7 = 128x`, ~25.6 s at the default 200 ms base).
+const MAX_CONTROL_PUSH_BACKOFF_SHIFT: u32 = 7;
+
+/// Maximum queued `group.control_state.sync` refresh requests waiting on the
+/// Lead Daemon's single-owner control-state publisher task.
+const MAX_CONTROL_REFRESH_WAITERS: usize = 64;
+
+type ControlRefreshReply = oneshot::Sender<Result<(), CallError>>;
+
+/// Registration state for the Lead Daemon's single-owner control-state
+/// publisher task.
+#[derive(Default)]
+pub(super) enum ControlRefreshSlot {
+    /// No background publisher was started (isolated sync-only unit tests).
+    #[default]
+    Unstarted,
+    /// Background publisher task owns all control-state reads and publishes.
+    Active {
+        generation: u64,
+        tx: mpsc::Sender<ControlRefreshReply>,
+    },
+    /// Background publisher task stopped (Lead Daemon shutdown or group leave).
+    Stopped { generation: u64 },
+}
+
+struct ControlRefreshGuard {
+    peering: Arc<Peering>,
+    generation: u64,
+}
+
+impl Drop for ControlRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(mut slot) = self.peering.control_refresh.lock_on_drop()
+            && matches!(
+                *slot,
+                ControlRefreshSlot::Active { generation, .. } if generation == self.generation
+            )
+        {
+            *slot = ControlRefreshSlot::Stopped {
+                generation: self.generation,
+            };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PushPriority {
+    /// Peer has no unrecovered push failure and may use any free push slot.
+    Fresh,
+    /// Peer failed its previous push and is capped at
+    /// [`MAX_RETRYING_CONTROL_PUSHES`] concurrent slots.
+    Retrying,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetryBackoff {
+    consecutive_failures: u32,
+    retry_after: Instant,
+}
+
 #[derive(Default)]
 struct PushState {
     acked: BTreeMap<String, BTreeMap<String, u64>>,
-    in_flight: BTreeSet<String>,
-    retry_after: BTreeMap<String, Instant>,
+    in_flight: BTreeMap<String, PushPriority>,
+    retries: BTreeMap<String, RetryBackoff>,
+}
+
+impl PushState {
+    fn retrying_in_flight(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|&&priority| priority == PushPriority::Retrying)
+            .count()
+    }
 }
 
 struct PushOutcome {
@@ -67,7 +144,8 @@ struct PendingPush {
     member_name: String,
     peer_address: String,
     snapshots: Vec<ControlStateSnapshot>,
-    retrying: bool,
+    priority: PushPriority,
+    retry_after: Option<Instant>,
 }
 
 /// Runs on the Lead Daemon until `owner` stops: watches settings file changes
@@ -75,12 +153,25 @@ struct PendingPush {
 /// Operator policy and user configuration, and pushes unacknowledged snapshots
 /// to every Group member over mutual TLS.
 ///
+/// Registers the single-owner control-state refresh channel synchronously so
+/// incoming `group.control_state.sync` RPCs serialize through the publisher
+/// task immediately.
+///
 /// # Cancel safety
 ///
-/// Dropping the future stops further pushes; each snapshot already persisted
-/// and acknowledged stays durable.
-pub(super) async fn replicate_control_state(peering: Arc<Peering>, owner: TaskOwner) {
-    peering.run_replicate_control_state(owner).await;
+/// Dropping the future stops further pushes and marks the refresh channel
+/// stopped; each snapshot already persisted and acknowledged stays durable.
+pub(super) fn replicate_control_state(
+    peering: Arc<Peering>,
+    owner: TaskOwner,
+) -> impl Future<Output = ()> + Send {
+    let (refresh_tx, refresh_rx) = mpsc::channel(MAX_CONTROL_REFRESH_WAITERS);
+    let guard = peering.register_control_refresh(refresh_tx);
+    async move {
+        peering
+            .run_replicate_control_state(owner, refresh_rx, guard)
+            .await;
+    }
 }
 
 /// Runs on a non-lead Group member at join or startup: asks the Lead Daemon
@@ -96,7 +187,33 @@ pub(super) async fn sync_control_state(peering: Arc<Peering>, owner: TaskOwner) 
 }
 
 impl Peering {
-    async fn run_replicate_control_state(self: Arc<Self>, owner: TaskOwner) {
+    fn register_control_refresh(
+        self: &Arc<Self>,
+        tx: mpsc::Sender<ControlRefreshReply>,
+    ) -> ControlRefreshGuard {
+        let mut slot = self.control_refresh.lock();
+        let next_generation = match *slot {
+            ControlRefreshSlot::Unstarted => 1,
+            ControlRefreshSlot::Active { generation, .. }
+            | ControlRefreshSlot::Stopped { generation } => generation.wrapping_add(1),
+        };
+        *slot = ControlRefreshSlot::Active {
+            generation: next_generation,
+            tx,
+        };
+        drop(slot);
+        ControlRefreshGuard {
+            peering: Arc::clone(self),
+            generation: next_generation,
+        }
+    }
+
+    async fn run_replicate_control_state(
+        self: Arc<Self>,
+        owner: TaskOwner,
+        refresh_rx: mpsc::Receiver<ControlRefreshReply>,
+        refresh_guard: ControlRefreshGuard,
+    ) {
         let changes = self
             .services
             .settings
@@ -111,6 +228,8 @@ impl Peering {
             owner.child_token(),
             changes,
             ledger_changes,
+            refresh_rx,
+            refresh_guard,
         ));
         let (done_tx, mut done_rx) = mpsc::channel(MAX_CONCURRENT_CONTROL_PUSHES);
         let mut state = PushState::default();
@@ -145,21 +264,68 @@ impl Peering {
         cancel: CancellationToken,
         mut changes: Option<tokio::sync::broadcast::Receiver<()>>,
         mut ledger_changes: Option<tokio::sync::broadcast::Receiver<()>>,
+        mut refresh_rx: mpsc::Receiver<ControlRefreshReply>,
+        _refresh_guard: ControlRefreshGuard,
     ) {
+        let mut pending_waiters = Vec::new();
         loop {
             if cancel.is_cancelled() {
                 return;
             }
-            self.sync_settings_from_disk().await;
-            self.sync_usage_limits().await;
+            // Drain waiters queued before reading disk/SQLite so every waiter
+            // observes a snapshot read strictly after its request arrived.
+            while let Ok(waiter) = refresh_rx.try_recv() {
+                pending_waiters.push(waiter);
+            }
+            let result = self.refresh_control_stores_once().await;
+            for waiter in pending_waiters.drain(..) {
+                let _ = waiter.send(result.clone());
+            }
             let recv_change = recv_broadcast(&mut changes);
             let recv_ledger = recv_broadcast(&mut ledger_changes);
             tokio::select! {
                 () = cancel.cancelled() => return,
+                received = refresh_rx.recv() => {
+                    match received {
+                        Some(waiter) => pending_waiters.push(waiter),
+                        None => return,
+                    }
+                }
                 () = recv_change => {}
                 () = recv_ledger => {}
             }
         }
+    }
+
+    async fn refresh_control_stores_once(&self) -> Result<(), CallError> {
+        let settings_result = self.sync_settings_from_disk().await;
+        let limits_result = self.sync_usage_limits().await;
+        settings_result.and(limits_result)
+    }
+
+    async fn refresh_control_state(&self) -> Result<(), CallError> {
+        let refresh_tx = {
+            let slot = self.control_refresh.lock();
+            match &*slot {
+                ControlRefreshSlot::Unstarted => None,
+                ControlRefreshSlot::Active { tx, .. } => Some(tx.clone()),
+                ControlRefreshSlot::Stopped { .. } => {
+                    return Err(internal(&"control-state publisher has stopped"));
+                }
+            }
+        };
+        let Some(tx) = refresh_tx else {
+            // Isolated unit tests may serve `group.control_state.sync` without
+            // spawning `replicate_control_state`.
+            return self.refresh_control_stores_once().await;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(reply_tx)
+            .await
+            .map_err(|_| internal(&"control-state publisher has stopped"))?;
+        reply_rx
+            .await
+            .map_err(|_| internal(&"control-state publisher stopped before refreshing"))?
     }
 
     async fn handle_push_outcome(&self, outcome: PushOutcome, state: &mut PushState) {
@@ -169,7 +335,7 @@ impl Peering {
                 if answered.lead_epoch > outcome.lead_epoch {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
-                state.retry_after.remove(&outcome.member);
+                state.retries.remove(&outcome.member);
                 let member_acked = state.acked.entry(outcome.member).or_default();
                 for (store_name, version) in answered.versions {
                     let slot = member_acked.entry(store_name).or_insert(0);
@@ -179,13 +345,26 @@ impl Peering {
                 }
             }
             Err(error) => {
+                let consecutive_failures = state
+                    .retries
+                    .get(&outcome.member)
+                    .map_or(1, |prev| prev.consecutive_failures.saturating_add(1));
+                let delay =
+                    retry_backoff_delay(self.waits().peer_control_retry, consecutive_failures);
                 tracing::debug!(
                     %error,
                     member = %outcome.member,
+                    consecutive_failures,
+                    retry_in_ms = delay.as_millis(),
                     "control-state push to Group member failed; will retry"
                 );
-                let retry_at = self.clock.now() + self.waits().peer_control_retry;
-                state.retry_after.insert(outcome.member, retry_at);
+                state.retries.insert(
+                    outcome.member,
+                    RetryBackoff {
+                        consecutive_failures,
+                        retry_after: self.clock.now() + delay,
+                    },
+                );
             }
         }
     }
@@ -265,21 +444,28 @@ impl Peering {
 
     /// Reads Operator policy and user configuration from disk on the Lead
     /// Daemon and publishes a new version for whichever file changed.
-    pub(super) async fn sync_settings_from_disk(&self) {
+    pub(super) async fn sync_settings_from_disk(&self) -> Result<(), CallError> {
         let Some(settings) = self.services.settings.clone() else {
-            return;
+            return Ok(());
         };
+        let mut first_error: Option<CallError> = None;
         for (store_name, layer) in SETTINGS_STORES {
             let text = match settings.read_file_text(layer).await {
                 Ok(text) => text,
                 Err(error) => {
                     tracing::warn!(%error, store = store_name, "could not read settings file for replication");
+                    first_error.get_or_insert_with(|| internal(&error));
                     continue;
                 }
             };
             if let Err(error) = self.publish_control_store(store_name, text).await {
                 tracing::warn!(%error, store = store_name, "could not publish control-state store");
+                first_error.get_or_insert(error);
             }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -309,16 +495,25 @@ impl Peering {
         prune_departed_members(&members, &self.name, state);
         let now = self.clock.now();
         let (mut ready, next_retry) = self.collect_ready_pushes(members, state, now).await;
-        // Prioritize peers without a recent failure so healthy peers never
-        // starve behind retrying dead peers when at the concurrency cap.
-        ready.sort_by_key(|push| push.retrying);
+        // Prioritize fresh peers ahead of retrying peers, and among retrying
+        // peers dispatch those whose backoff expired earliest.
+        ready.sort_by_key(|push| (push.priority, push.retry_after));
 
         let kept = Arc::new(kept);
+        let mut retrying_in_flight = state.retrying_in_flight();
         for push in ready {
             if state.in_flight.len() >= MAX_CONCURRENT_CONTROL_PUSHES {
                 break;
             }
-            state.in_flight.insert(push.member_name.clone());
+            if push.priority == PushPriority::Retrying {
+                if retrying_in_flight >= MAX_RETRYING_CONTROL_PUSHES {
+                    break;
+                }
+                retrying_in_flight += 1;
+            }
+            state
+                .in_flight
+                .insert(push.member_name.clone(), push.priority);
             self.spawn_peer_push(owner, Arc::clone(&kept), lead_epoch, push, done_tx.clone());
         }
         next_retry
@@ -334,30 +529,35 @@ impl Peering {
         let mut ready = Vec::new();
         let replicated = self.control_state.lock().await;
         for member in members {
-            if member.name == self.name || state.in_flight.contains(&member.name) {
+            if member.name == self.name || state.in_flight.contains_key(&member.name) {
                 continue;
             }
             let member_acked = state.acked.entry(member.name.clone()).or_default();
             let snapshots = replicated.snapshots_newer_than(member_acked);
             if snapshots.is_empty() {
-                state.retry_after.remove(&member.name);
+                state.retries.remove(&member.name);
                 continue;
             }
-            if let Some(&deadline) = state.retry_after.get(&member.name)
-                && deadline > now
+            if let Some(backoff) = state.retries.get(&member.name)
+                && backoff.retry_after > now
             {
+                let deadline = backoff.retry_after;
                 next_retry = Some(match next_retry {
                     Some(current) => current.min(deadline),
                     None => deadline,
                 });
                 continue;
             }
-            let retrying = state.retry_after.contains_key(&member.name);
+            let (priority, retry_after) = match state.retries.get(&member.name) {
+                Some(backoff) => (PushPriority::Retrying, Some(backoff.retry_after)),
+                None => (PushPriority::Fresh, None),
+            };
             ready.push(PendingPush {
                 member_name: member.name,
                 peer_address: member.peer_address,
                 snapshots,
-                retrying,
+                priority,
+                retry_after,
             });
         }
         (ready, next_retry)
@@ -497,8 +697,7 @@ impl Peering {
     ) -> Result<PeerControlStateSyncResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
         let _ = self.require_confirmed_lead()?;
-        self.sync_settings_from_disk().await;
-        self.sync_usage_limits().await;
+        self.refresh_control_state().await?;
         let snapshots = self
             .control_state
             .lock()
@@ -512,18 +711,25 @@ impl Peering {
     }
 }
 
+fn retry_backoff_delay(base: Duration, consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures
+        .saturating_sub(1)
+        .min(MAX_CONTROL_PUSH_BACKOFF_SHIFT);
+    base.saturating_mul(1_u32 << shift)
+}
+
 fn prune_departed_members(members: &[store::Member], own_name: &str, state: &mut PushState) {
     let active_names: BTreeSet<&str> = members
         .iter()
         .filter(|member| member.name != own_name)
         .map(|member| member.name.as_str())
         .collect();
-    state
-        .acked
-        .retain(|name, _| active_names.contains(name.as_str()) || state.in_flight.contains(name));
-    state
-        .retry_after
-        .retain(|name, _| active_names.contains(name.as_str()) || state.in_flight.contains(name));
+    state.acked.retain(|name, _| {
+        active_names.contains(name.as_str()) || state.in_flight.contains_key(name)
+    });
+    state.retries.retain(|name, _| {
+        active_names.contains(name.as_str()) || state.in_flight.contains_key(name)
+    });
 }
 
 async fn recv_broadcast(receiver: &mut Option<tokio::sync::broadcast::Receiver<()>>) {

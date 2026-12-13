@@ -227,24 +227,49 @@ impl Peering {
 
     /// Publishes the Lead Daemon's current non-redirect Limit rows into the
     /// `usage_limits` read-mostly control-state store whenever they change.
-    pub(super) async fn sync_usage_limits(&self) {
+    pub(super) async fn sync_usage_limits(&self) -> Result<(), CallError> {
         let Some(ledger) = &self.services.ledger else {
-            return;
+            return Ok(());
         };
         let ledger = ledger.clone();
-        let Ok(limits) = self
+        let limits = match self
             .run_blocking(move || ledger.non_redirect_limits())
             .await
-        else {
-            return;
+        {
+            Ok(limits) => limits,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    store = STORE_USAGE_LIMITS,
+                    "could not read usage limits for replication"
+                );
+                return Err(internal(&error));
+            }
         };
         let wire: Vec<WireStoredLimit> = limits.iter().map(to_wire_limit).collect();
-        let Ok(json) = serde_json::to_string(&wire) else {
-            return;
+        let json = match serde_json::to_string(&wire) {
+            Ok(json) => json,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    store = STORE_USAGE_LIMITS,
+                    "could not serialize usage limits for replication"
+                );
+                return Err(internal(&error));
+            }
         };
-        let _ = self
+        if let Err(error) = self
             .publish_control_store(STORE_USAGE_LIMITS, Some(json))
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %error,
+                store = STORE_USAGE_LIMITS,
+                "could not publish control-state store"
+            );
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Reads the cached `usage_limits` snapshot replicated from the Lead Daemon.

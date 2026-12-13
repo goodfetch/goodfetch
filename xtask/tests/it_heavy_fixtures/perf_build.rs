@@ -1629,7 +1629,7 @@ fn startup_isolated_cargo(workspace: &Workspace) -> (std::path::PathBuf, std::pa
         "crates/foxhound/goodfetch-foxhound",
         "heap::crawl::in_memory",
         None,
-        &[metric("Total bytes", None, Some(100_000))],
+        &[metric("TotalBytes", None, Some(100_000))],
     );
     std::fs::write(folder.join("collie-base.jsonl"), format!("{collie_base}\n")).unwrap();
     std::fs::write(
@@ -1895,7 +1895,11 @@ fn perf_build_and_run_isolate_startup_binaries_per_side_and_in_admission() {
         ],
         &stale_env,
     );
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        ran.stdout, ran.stderr
+    );
 
     let rows = parse_startup_cargo_calls(&log_path);
     let side_targets = [

@@ -21,7 +21,7 @@ A destination's name does not fix what it can guarantee. AWS S3 and R2 have cond
 
 A run can require a minimum class and is refused before it starts if a Sink cannot meet it. No surveyed product fences sink writes with a run epoch; the closest are Kafka transactions and Snowpipe Streaming channels, which fence a producer or channel but not a resumed run. Users' two most frequent complaints are silent failure and duplicates. Decided in [Export connectors and integrations catalog](https://github.com/goodfetch/goodfetch/issues/88).
 
-Evidence: [sinks, notifications and integrations research](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/README.md), including [delivery best practice](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/g-best-practice.md) and [65 coded user pains](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/f-user-pains.md).
+Evidence: [sinks, notifications and integrations research](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/README.md), including [delivery best practice](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/g-best-practice.md) and [65 coded user pains](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/f-user-pains.md).
 
 ## Considered Options
 
@@ -137,3 +137,11 @@ They share one interface and one conformance suite, and earn the class they pass
 - a schema change in mid-run
 
 It runs on every pull request against emulators and containers: LocalStack or RustFS rather than the archived MinIO, Azurite, fake-gcs, Kafka, MongoDB, Elasticsearch. It runs nightly against real accounts, which the owner approves case by case, for Snowflake, BigQuery, Sheets, Drive, Pinecone and the other SaaS destinations.
+
+## Batch replacement and missing Records (2026-12-12)
+
+[#4869](https://github.com/goodfetch/goodfetch/issues/4869) supersedes the #1133 note permitting SQLite replacement regardless of Completeness. Bind the full selection and target version at preparation. Publish in one transaction only after a finished, complete Run with a non-rejected Verdict, a successful final commit and every required delivery accounted for without rejection. Require evidence that any declared useful minimum passed. A complete empty selection can qualify. Changes alone, staged rows or matching counts cannot establish completeness.
+
+Check the expected target version atomically at publication, including delayed delivery and recovery. If B publishes while A waits, A reports a conflict and leaves B intact. Repeating A after a lost acknowledgement must recover its actual outcome without replacing a later publication. Preserve the existing Run fence, Dataset-scoped keys, Record commit times and per-delivery identity. The dated Receipt in [#4766](https://github.com/goodfetch/goodfetch/issues/4766) distinguishes staged, visible, withheld, conflicting, failed and unknown outcomes without adding a delivery guarantee.
+
+Soft deletion in a batch crawl keeps its existing prerequisites. Also require proof of any declared minimum of useful documents. A definitive failure to fetch or parse an admitted sitemap or syndication source makes coverage incomplete even when sources overlap and the minimum passes. This prevents soft deletion and automatic Baseline selection. Keep the missing Records, counts and reason visible. Reevaluate at each actual ending. No implicit minimum or new general veto on a review reason follows. Ordinary deliveries and the Continuous crawl rule for a proven gone URL stay unchanged.

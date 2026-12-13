@@ -90,6 +90,8 @@ How others do it, checked against their sources (`sources.md`, `sources-round3.m
 - **Visited identities** are kept for the Run's life by default. Under `crawl.continuous.forget_after`, an identity not seen for that long is forgotten, and a source that announces its URL again then adds it as new. The Run trace keeps its 1 GB cap.
 - **Clean-up rules.** Under `clean_up.follow_latest`, on by default in a Continuous crawl and off elsewhere, the Run adopts a newly published Clean-up rules version at its next Safe point. It records the version and date in its report, and change tracking says when a Record's comparison crosses that switch, as ADR 0036 already does across a Baseline.
 
+**Counting useful documents (2026-12-12).** When the Run declares a minimum under ADR 0102, retain only the identity evidence needed to count a qualifying final URL once through revisits, retention and `forget_after`. Forgetting the visit can admit a new request without making the same document count twice. Keep the evidence subject to erasure and durability. It extends no content retention and creates no tracking set with the check off. See [#4847](https://github.com/goodfetch/goodfetch/issues/4847).
+
 ### Presets
 
 - **`crawl.continuous.preset`** is `news`, `monitoring`, `archive` or `custom` (the default). It is a named overlay of default values on ADR 0028's layers: every key it sets can be overridden, and `config explain` names the preset as a value's origin. No crawler checked ships named presets; their norm is templates (Scrapy, Crawlee, StormCrawler's archetypes) and overlays (Heritrix's sheets, StormCrawler's layered YAML). Each preset therefore also comes with a template Recipe.

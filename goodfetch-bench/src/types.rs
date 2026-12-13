@@ -14,6 +14,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod rendered;
+
+pub use rendered::{
+    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
+    ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
+    RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition, SessionReuseScope,
+    SessionRotationSettings, ViewportSize,
+};
+
 /// Execution class governing host isolation, locking, and publishability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1053,4 +1062,137 @@ pub struct WorkloadRun {
     pub usage: ProcessTreeUsage,
     /// Count of surviving descendant PIDs detected after teardown (must be `0`).
     pub surviving_children: u32,
+}
+
+/// Lifecycle delivery timing milestones recorded from trial start (`#4775`, `#4776`).
+///
+/// Keeps first result, last consumed result, mandatory close completion, and
+/// steady-state delivery rate strictly distinct so batch-at-end vs streaming
+/// delivery and close cost stay auditable.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeliveryTiming {
+    /// Elapsed milliseconds from trial start to first delivered result at the consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_result_ms: Option<f64>,
+    /// Elapsed milliseconds from trial start to last consumed result at the consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consumed_ms: Option<f64>,
+    /// Elapsed milliseconds from trial start through mandatory client/engine close.
+    pub close_completed_ms: f64,
+    /// Steady-state delivery rate (`(verified_results - 1) / ((last - first) / 1000)`),
+    /// retained separately from start-to-first-result and close overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_rate_per_sec: Option<f64>,
+}
+
+impl DeliveryTiming {
+    /// Constructs a [`DeliveryTiming`] and computes `steady_rate_per_sec` from
+    /// `verified_results` when `first_result_ms` and `last_consumed_ms` define
+    /// a strictly positive finite steady-state span.
+    #[must_use]
+    pub fn from_milestones(
+        first_result_ms: Option<f64>,
+        last_consumed_ms: Option<f64>,
+        close_completed_ms: f64,
+        verified_results: u64,
+    ) -> Self {
+        let steady_rate_per_sec =
+            compute_steady_rate_per_sec(verified_results, first_result_ms, last_consumed_ms);
+        Self {
+            first_result_ms,
+            last_consumed_ms,
+            close_completed_ms,
+            steady_rate_per_sec,
+        }
+    }
+
+    /// Returns a copy with `steady_rate_per_sec` recomputed against `verified_results`.
+    #[must_use]
+    pub fn with_verified_steady_rate(mut self, verified_results: u64) -> Self {
+        self.steady_rate_per_sec = compute_steady_rate_per_sec(
+            verified_results,
+            self.first_result_ms,
+            self.last_consumed_ms,
+        );
+        self
+    }
+}
+
+/// Computes steady-state delivery rate in results per second across the window
+/// from first received result to last consumed result (`#4776`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "verified result count fits well within f64 mantissa precision for rate computation"
+)]
+pub fn compute_steady_rate_per_sec(
+    verified_results: u64,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
+) -> Option<f64> {
+    if verified_results < 2 {
+        return None;
+    }
+    let first = first_result_ms?;
+    let last = last_consumed_ms?;
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last <= first {
+        return None;
+    }
+    let span_secs = (last - first) / 1_000.0;
+    if !span_secs.is_finite() || span_secs <= 0.0 {
+        return None;
+    }
+    Some(((verified_results - 1) as f64) / span_secs)
+}
+
+/// Witness eligibility status separating an unsupported witness from a passing
+/// or failing verified run (`#4776`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WitnessEligibility {
+    /// Independent witness is supported for this scenario and observation mode.
+    #[default]
+    Eligible,
+    /// Witness cannot independently verify this trial (for example unsupported
+    /// graph or legacy observation schema); the trial cannot claim success or rank.
+    Ineligible {
+        /// Human-readable reason the witness is unsupported.
+        reason: String,
+    },
+}
+
+impl WitnessEligibility {
+    /// Returns `true` when the witness is supported and eligible for scoring.
+    #[must_use]
+    pub const fn is_eligible(&self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+
+    /// Returns the ineligibility reason when unsupported.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Eligible => None,
+            Self::Ineligible { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Returns `true` when `family` names a descriptive Proving ground site-ledger
+/// observation pass (`#2439`, `#4883`) that MUST stay strictly separate from
+/// reference timing (`views`), measured targets (`targets_summary`),
+/// comparative `Standings` (`stats`), and `release-gate` regressions.
+#[must_use]
+pub fn is_descriptive_site_ledger_family(family: &str) -> bool {
+    matches!(
+        family.trim().to_ascii_lowercase().as_str(),
+        "hostile"
+            | "hostile-16"
+            | "site-ledger"
+            | "site-ledger-defaults"
+            | "site-ledger-traps-16"
+            | "site_ledger"
+            | "site_ledger_defaults"
+            | "site_ledger_traps_16"
+    )
 }

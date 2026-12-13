@@ -6453,6 +6453,10 @@
                       },
                       "type": "array"
                     },
+                    "remote_fetch_vendor": {
+                      "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+                      "type": "boolean"
+                    },
                     "secret_values": {
                       "description": "The Secret references whose value it may receive.",
                       "items": {
@@ -6476,10 +6480,6 @@
                     },
                     "target_connections": {
                       "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-                      "type": "boolean"
-                    },
-                    "unblocker": {
-                      "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
                       "type": "boolean"
                     }
                   },
@@ -14460,6 +14460,10 @@
                       },
                       "type": "array"
                     },
+                    "remote_fetch_vendor": {
+                      "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+                      "type": "boolean"
+                    },
                     "secret_values": {
                       "description": "The Secret references whose value it may receive.",
                       "items": {
@@ -14483,10 +14487,6 @@
                     },
                     "target_connections": {
                       "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-                      "type": "boolean"
-                    },
-                    "unblocker": {
-                      "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
                       "type": "boolean"
                     }
                   },

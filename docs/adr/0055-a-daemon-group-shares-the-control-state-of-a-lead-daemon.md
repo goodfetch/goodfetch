@@ -92,3 +92,9 @@ How comparable self-hosted tools run several instances:
 - With more than one pod, the chart refuses to render unless a Politeness store is set or `politeness_sharing: per_daemon` is set in its Operator policy (ADR 0053), and unless a shared Secret provider is set.
   > Amended by [ADR 0086](0086-a-crawl-obeys-robots-txt-and-sends-one-request-at-a-time-per-domain-by-default-and-pressing-harder-is-recorded.md): the key is `politeness.sharing`.
 - **Goodfetch Cloud** keeps its own gateway, ledger and index per Tenant (ADRs 0001 and 0031); a Daemon group is the self-hosted form of the same operations.
+
+## Confirmation across promotion (2026-12-12)
+
+For [#4768](https://github.com/goodfetch/goodfetch/issues/4768), confirm webhook registration or revocation only once a successor can recover the change after loss of the Lead Daemon. For [#4767](https://github.com/goodfetch/goodfetch/issues/4767), protect a keyed start's reservation and job identity before launching work. If protection is unavailable, wait or refuse. Promotion from an older backup must neither revive delivery to a revoked endpoint nor allow a second start or disclose an unresolved ID. Cached authority alone cannot prove current permission.
+
+Only the Group member holding the selected Session issues and checks a Live view redirect token over the authenticated peer path. Keep it in memory for one Session and one use within one minute. A restart loses it. After a move the Client reconnects through the group and retries once. Without a reachable advertised address the group forwards the stream. No group-wide key or extra authority follows. Keep credentials out of Notification links.

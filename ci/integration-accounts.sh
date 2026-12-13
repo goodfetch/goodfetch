@@ -12,8 +12,8 @@
 # and exports the Daemon's token in GOODFETCH_INTEGRATION_DAEMON_TOKEN.
 set -euo pipefail
 
-CLOUDFLARED_VERSION=2026.10.7
-CLOUDFLARED_SHA256=1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872
+CLOUDFLARED_VERSION=2026.12.0
+CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-target/cloudflared/cloudflared}"
 DAEMON_BIN="${DAEMON_BIN:-target/debug/goodfetch-collie}"
 XTASK_BIN="${XTASK_BIN:-target/debug/xtask}"

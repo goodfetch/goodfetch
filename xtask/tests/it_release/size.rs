@@ -142,23 +142,197 @@ fn oci_manifest(config: u64, layers: &[u64]) -> String {
     )
 }
 
-#[test]
-fn oci_image_has_no_ceiling() {
+#[rstest]
+#[case::kennel_executable_5_9_mb_passes(
+    "kennel",
+    "aarch64-apple-darwin",
+    "executable",
+    "goodfetch-kennel",
+    5_900_000
+)]
+#[case::kennel_executable_exactly_6_mb_passes(
+    "kennel",
+    "aarch64-apple-darwin",
+    "executable",
+    "goodfetch-kennel",
+    6_000_000
+)]
+#[case::kennel_zip_archive_within_4_mb_passes(
+    "kennel",
+    "aarch64-apple-darwin",
+    "release-archive",
+    "goodfetch-kennel-0.1.0-aarch64-apple-darwin.zip",
+    3_900_000
+)]
+#[case::oci_slim_within_150_mb_passes("collie", LINUX_X64, "oci-image", "collie-slim", 150_000_000)]
+#[case::oci_default_within_600_mb_passes(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-default",
+    600_000_000
+)]
+#[case::oci_latest_alias_within_600_mb_passes(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-latest",
+    600_000_000
+)]
+#[case::oci_node_within_700_mb_passes("collie", LINUX_X64, "oci-image", "collie-node", 700_000_000)]
+#[case::oci_python_within_700_mb_passes(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-python",
+    700_000_000
+)]
+#[case::oci_full_within_1100_mb_passes(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-full",
+    1_100_000_000
+)]
+#[case::chromium_archive_within_250_mb_passes(
+    "collie",
+    LINUX_X64,
+    "browser-archive",
+    "goodfetch-chromium-linux-x64.tar.xz",
+    250_000_000
+)]
+fn kennel_oci_and_chromium_within_ceilings_pass(
+    #[case] product: &str,
+    #[case] target: &str,
+    #[case] kind: &str,
+    #[case] name: &str,
+    #[case] bytes: u64,
+) {
     let workspace = Workspace::from_fixture("empty");
     write_files(
         &workspace,
         "release",
-        &[built("foxhound", "oci-image", "foxhound-latest", 0)],
-    );
-    workspace.write(
-        "dist/foxhound/foxhound-latest",
-        oci_manifest(1_500, &[400_000_000, 500_000_000]).as_bytes(),
+        &[Built {
+            product,
+            target: Some(target),
+            kind,
+            name,
+            bytes,
+        }],
     );
 
     let outcome = size(&workspace, "ceilings", &[]);
 
-    assert_eq!(outcome.findings(), vec![]);
-    assert_eq!(outcome.code, 0);
+    assert_eq!(
+        outcome.findings(),
+        vec![],
+        "stdout:\n{}\nstderr:\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 0, "stderr:\n{}", outcome.stderr);
+}
+
+#[rstest]
+#[case::kennel_executable_6_1_mb_fails(
+    "kennel",
+    "aarch64-apple-darwin",
+    "executable",
+    "goodfetch-kennel",
+    6_100_000
+)]
+#[case::kennel_zip_archive_over_4_mb_fails(
+    "kennel",
+    "aarch64-apple-darwin",
+    "release-archive",
+    "goodfetch-kennel-0.1.0-aarch64-apple-darwin.zip",
+    4_100_000
+)]
+#[case::oci_slim_over_150_mb_fails("collie", LINUX_X64, "oci-image", "collie-slim", 150_000_001)]
+#[case::oci_default_over_600_mb_fails(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-default",
+    600_000_001
+)]
+#[case::oci_latest_alias_over_600_mb_fails(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-latest",
+    600_000_001
+)]
+#[case::oci_node_over_700_mb_fails("collie", LINUX_X64, "oci-image", "collie-node", 700_000_001)]
+#[case::oci_python_over_700_mb_fails(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-python",
+    700_000_001
+)]
+#[case::oci_full_over_1100_mb_fails(
+    "foxhound",
+    LINUX_X64,
+    "oci-image",
+    "foxhound-full",
+    1_100_000_001
+)]
+#[case::chromium_archive_over_250_mb_fails(
+    "collie",
+    LINUX_X64,
+    "browser-archive",
+    "goodfetch-chromium-linux-x64.tar.xz",
+    250_000_001
+)]
+fn kennel_oci_and_chromium_over_ceilings_fail_closed(
+    #[case] product: &str,
+    #[case] target: &str,
+    #[case] kind: &str,
+    #[case] name: &str,
+    #[case] bytes: u64,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    write_files(
+        &workspace,
+        "release",
+        &[Built {
+            product,
+            target: Some(target),
+            kind,
+            name,
+            bytes,
+        }],
+    );
+
+    let outcome = size(&workspace, "ceilings", &[]);
+
+    let subject = format!("{product}/{target}/{name}");
+    assert_eq!(outcome.findings(), vec![finding("over-ceiling", &subject)]);
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn unknown_oci_tag_fails_closed_in_ceilings_mode() {
+    let workspace = Workspace::from_fixture("empty");
+    write_files(
+        &workspace,
+        "release",
+        &[built(
+            "foxhound",
+            "oci-image",
+            "foxhound-experimental",
+            10_000_000,
+        )],
+    );
+
+    let outcome = size(&workspace, "ceilings", &[]);
+
+    assert_eq!(
+        outcome.code, 2,
+        "unknown OCI tag must error fail-closed:\n{}",
+        outcome.stdout
+    );
 }
 
 #[test]

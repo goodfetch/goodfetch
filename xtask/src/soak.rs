@@ -822,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn run_fails_fast_when_configured_test_tools_manifest_is_unparseable() {
+    fn run_fails_fast_when_configured_test_tools_manifest_is_unparsable() {
         let dir = tempfile::tempdir().expect("creates tempdir");
         let (cargo, marker) = sentinel_cargo_stub(dir.path());
         let cmd = Command::Collie(SoakArgs {
@@ -836,7 +836,7 @@ mod tests {
         let invalid = dir.path().join("bad-tools.json");
         std::fs::write(&invalid, "{ not valid json").expect("writes invalid manifest");
         let env = env_in(dir.path(), &cargo, Some(&invalid));
-        let err = run(&cmd, &env).expect_err("unparseable GOODFETCH_TEST_TOOLS must fail fast");
+        let err = run(&cmd, &env).expect_err("unparsable GOODFETCH_TEST_TOOLS must fail fast");
         let message = format!("{err:#}");
         assert!(
             message.contains("GOODFETCH_TEST_TOOLS"),

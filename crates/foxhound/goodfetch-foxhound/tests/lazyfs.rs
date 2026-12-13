@@ -5,6 +5,7 @@
 //! `kind(test) & test(/^lazyfs::/)` filter automatically selects this suite in
 //! `lazyfs-smoke` / `just lazyfs-test` and excludes it from non-FUSE `T1`,
 //! `T2`, and `nextest-t3` runs without altering `.config/nextest.toml`.
+#![cfg(target_os = "linux")]
 #![expect(
     clippy::unwrap_used,
     reason = "integration tests assert protocol and SQLite state directly"

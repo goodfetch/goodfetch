@@ -271,6 +271,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C5.entries` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C7.pool_walks` | C7 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C7.opening_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 13 | must not grow | 0 | — |
+| `C7.stealth_setup_commands` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | B2 0, B2 stealth_pool 4, B2 stealth_pool_js_injection 1 | must not grow | 0 | — |
 | `C7.page_tasks` | C7 | B2 | `marginal_slope` | `counts_fast` | no cap (ratchet) | 11 | must not grow | 0 | — |
 | `C7.relay_auth_pages` | C7 | B2 | `per_run` | `counts_fast` | ≤ 1 | 1 | must not grow | 0 | — |
 | `C7.cache_digests` | C7 | B2 | `per_run` | `counts_fast` | 0 | 0 | must not grow | 0 | — |

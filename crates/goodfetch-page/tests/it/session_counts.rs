@@ -1225,6 +1225,66 @@ fn a_planted_unit_adds_one_an_opening_command_a_command() {
     );
 }
 
+/// `C7.stealth_setup_commands` counts `stealth` Fingerprint method setup
+/// commands (`emulate_opening` for `basic`, init-script registration for
+/// `js_injection`, and `0` for `none` or `standard`) while leaving
+/// `C7.opening_commands` unchanged at `13` per opened page (ADR 0140, #4621).
+#[test]
+fn stealth_setup_commands_count_per_fingerprint_method_without_changing_opening_commands() {
+    let standard = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!(standard.work.read(Row::StealthSetupCommands), 0);
+    assert_eq!(
+        standard.work.read(Row::PageOpeningCommands),
+        13 * standard.pages_opened
+    );
+
+    let stealth_settings = |method: &str| {
+        Map::from_iter([
+            (
+                "browser".to_owned(),
+                json!({ "access_mode": "stealth", "headless": true }),
+            ),
+            (
+                "stealth".to_owned(),
+                json!({
+                    "fingerprint_method": method,
+                    "generated_identity": true,
+                    "human_input": false,
+                }),
+            ),
+            ("egress".to_owned(), json!({ "offline": true })),
+        ])
+    };
+
+    for (method, expected_setup) in [("basic", 4u64), ("js_injection", 1), ("none", 0)] {
+        let counted = run_in(Browsers::Pool, stealth_settings(method), None);
+        assert_eq!(
+            counted.work.read(Row::StealthSetupCommands),
+            expected_setup * counted.pages_opened,
+            "method={method}"
+        );
+        assert_eq!(
+            counted.work.read(Row::PageOpeningCommands),
+            13 * counted.pages_opened,
+            "method={method} must not change C7.opening_commands"
+        );
+    }
+}
+
+/// A plant adds one unit of `C7.stealth_setup_commands` per command the
+/// browser reads (ADR 0140, #4621).
+#[test]
+fn a_planted_unit_adds_one_stealth_setup_command_a_command() {
+    let unplanted = run_in(Browsers::Pool, Map::new(), None);
+
+    let planted = run_in(Browsers::Pool, Map::new(), Some(Row::StealthSetupCommands));
+
+    assert_eq!(
+        planted.work.read(Row::StealthSetupCommands),
+        unplanted.work.read(Row::StealthSetupCommands) + planted.commands
+    );
+}
+
 /// In a `stealth` Session with `stealth.human_input` off, `C3.commands`'
 /// standard click, fill and press figures are unchanged and human-like
 /// input counts zero commands (ADR 0140, #1018).

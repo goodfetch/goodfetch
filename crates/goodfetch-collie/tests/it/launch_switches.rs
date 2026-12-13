@@ -1,9 +1,10 @@
 //! Real-browser proof of the Chromium launch switches reconciled against
-//! Playwright 1.64.1 on the pinned Chrome for Testing build (issue 2330):
-//! exercises `launch.test/ipc-flood` (`--disable-ipc-flooding-protection`),
+//! Playwright 1.65.2 on the pinned Chrome for Testing build (issues 2330 and
+//! 4621): exercises `launch.test/ipc-flood` (`--disable-ipc-flooding-protection`),
 //! `launch.test/popup` (`--disable-popup-blocking`), and `launch.test/repost`
-//! (`--disable-prompt-on-repost`), both with Collie's launched browser and
-//! against a raw pinned Chrome launched without those switches.
+//! (`--disable-prompt-on-repost`), comparing `standard` launches, `stealth`
+//! launches (which omit the five page-observable automation switches), and a
+//! raw pinned Chrome launched without those switches.
 #![expect(
     clippy::disallowed_methods,
     reason = "the test launches a comparison Chrome process and polls its debugging port on its own thread, never an async worker"
@@ -17,9 +18,9 @@ use goodfetch_test_client::Attached;
 use goodfetch_test_support::{
     ProvingGround, TestEnv, browser_cache, chrome_headless, reported_debugging_port,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::page::{opened, started};
+use crate::page::{opened, started, started_with};
 
 const SEED: u64 = 2330;
 
@@ -215,5 +216,57 @@ fn reconciled_launch_switches_pass_ipc_flood_popup_and_repost_on_pinned_chromium
         ),
         (false, "blocked", 0, &json!(200), 2),
         "observed raw Chrome 156 without switches: {without_switches:?}"
+    );
+}
+
+/// On the pinned Chrome for Testing build, a `stealth` launch omits the five
+/// page-observable automation switches (including
+/// `--disable-ipc-flooding-protection` and `--disable-popup-blocking`; issue
+/// 4621), so 500 `history.replaceState` calls throttle before `#i=499` and an
+/// unprompted `window.open` popup is blocked with zero `/popup-target`
+/// requests, while reloading a `POST` form (`/repost`) still resubmits cleanly.
+#[test]
+fn stealth_launch_switches_omit_ipc_flood_and_popup_blocking_on_pinned_chromium() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let settings = Map::from_iter([
+        (
+            "browser".to_owned(),
+            json!({ "access_mode": "stealth", "headless": true }),
+        ),
+        (
+            "stealth".to_owned(),
+            json!({ "generated_identity": false, "human_input": false }),
+        ),
+        ("egress".to_owned(), json!({ "offline": true })),
+    ]);
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "stealth-switches",
+        &settings,
+        |_| {},
+    );
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "stealth-switches" })));
+    let stealth = run_cases(&mut engine, &page.page_id, &proving_ground, 10);
+    let _ = engine.ask(40, "run.finish", &json!({ "run_id": "stealth-switches" }));
+    let _ = engine.finish();
+
+    assert_ne!(
+        stealth.ipc_hash, "#i=499",
+        "stealth launch should omit --disable-ipc-flooding-protection: {stealth:?}"
+    );
+    assert_eq!(
+        (
+            stealth.popup_result.as_str(),
+            stealth.popup_target_requests,
+            &stealth.repost_reload_status,
+            stealth.repost_post_count,
+        ),
+        ("blocked", 0, &json!(200), 2),
+        "stealth launch should omit --disable-popup-blocking while keeping /repost working: {stealth:?}"
     );
 }

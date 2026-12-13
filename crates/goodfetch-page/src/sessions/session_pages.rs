@@ -44,7 +44,7 @@ use super::{
     OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
     interception_run, wait_deadline,
 };
-use crate::cdp::driver::{PageDriver, SessionEgress};
+use crate::cdp::driver::{PageDriver, SessionEgress, counted_as_stealth_setup};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -545,11 +545,15 @@ impl Sessions {
         let (run, settings) = (&open.run, &open.settings);
         let page = &taken_in.page.clone();
         // A `stealth` Session's page shows its Fingerprint method's values
-        // before anything else reaches it (ADR 0035).
+        // before anything else reaches it (ADR 0035), counted on
+        // `C7.stealth_setup_commands` apart from `C7.opening_commands` (#4621).
         let fingerprint_script = if let Some(fingerprint) = &open.fingerprint {
-            fingerprint
-                .mask(&CdpPage::of(driver), (run, session, page), &open.injections)
-                .await?
+            counted_as_stealth_setup(fingerprint.mask(
+                &CdpPage::of(driver),
+                (run, session, page),
+                &open.injections,
+            ))
+            .await?
         } else {
             None
         };

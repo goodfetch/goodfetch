@@ -1501,6 +1501,20 @@ tolerance = 0
 checked_by = "`just counts --fast`"
 
 [[row]]
+id = "C7.stealth_setup_commands"
+path = "C7"
+family = "B2"
+unit = "pages_opened"
+metric = "CDP commands awaited per page target created to apply a `stealth` Session's Fingerprint method (`emulate_opening` or stealth init-script setup; 0 when `stealth` is off or `fingerprint_method: none`, measured per built method when on; ADR 0140, #4621)"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap (ratchet)" }
+today = { by_family = { B2 = 0 }, by_cell = { "B2/stealth_pool" = 4, "B2/stealth_pool_js_injection" = 1 } }
+tolerance = 0
+checked_by = "`just counts --fast`"
+
+[[row]]
 id = "C7.contexts_created"
 path = "C7"
 family = "B2"

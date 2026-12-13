@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 189] = [
+static ROWS: [Row; 190] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -656,6 +656,16 @@ static ROWS: [Row; 189] = [
         family: "B2",
         unit: "pages_opened",
         happens: true,
+        valgrind: None,
+    },
+    // CDP commands awaited per page target created to apply a `stealth`
+    // Session's Fingerprint method (`emulate_opening` or stealth init-script
+    // setup; ADR 0140, #4621): 0 when `stealth` is off or `none`.
+    Row {
+        name: "C7.stealth_setup_commands",
+        family: "B2",
+        unit: "pages_opened",
+        happens: false,
         valgrind: None,
     },
     // A Session's browser context, made as it opens in the pool; the

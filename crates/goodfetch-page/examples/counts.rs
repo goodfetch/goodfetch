@@ -132,6 +132,22 @@ const STEALTH_HUMAN_INPUT_ON: &str = "stealth_human_input_on";
 /// `C3.commands.human_input` counted work (ADR 0140, #4619).
 const STEALTH_HUMAN_INPUT_OFF: &str = "stealth_human_input_off";
 
+/// A `stealth` pool Session with `fingerprint_method: basic` and
+/// `generated_identity: true`, measuring `C7.stealth_setup_commands`
+/// (`emulate_opening` overrides) while keeping `C7.opening_commands` unchanged
+/// (ADR 0140, #4621).
+const STEALTH_POOL: &str = "stealth_pool";
+
+/// A `stealth` pool Session with `fingerprint_method: js_injection` and
+/// `generated_identity: true`, measuring `C7.stealth_setup_commands` (one
+/// opening init-script registration; ADR 0140, #4621).
+const STEALTH_POOL_JS_INJECTION: &str = "stealth_pool_js_injection";
+
+/// A `stealth` pool Session with `fingerprint_method: none` and
+/// `generated_identity: true`, verifying zero `C7.stealth_setup_commands`
+/// (ADR 0140, #4621).
+const STEALTH_POOL_NONE: &str = "stealth_pool_none";
+
 /// A Borrowed cell whose document holds a closed author shadow root, verifying
 /// navigation-generation closed-shadow caching (`C2.closed_root_commands <= 3`,
 /// spec #4662, #4698).
@@ -261,6 +277,7 @@ fn cells() -> Vec<Cell> {
     cells.extend(proxied_cells());
     cells.push(gated_observer_cell());
     cells.extend(stealth_human_input_cells());
+    cells.extend(stealth_pool_cells());
     cells.extend(closed_ticket_cells());
     cells
 }
@@ -352,7 +369,11 @@ fn pool_cells() -> [Cell; 7] {
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
-            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+            counts_none_of: &[
+                Row::CacheDigests,
+                Row::PageReleaseCommands,
+                Row::StealthSetupCommands,
+            ],
         },
         // Same pool Session with `crawl.browser.page_reuse: false`: one target
         // opened per request (ADR 0143).
@@ -540,6 +561,66 @@ fn stealth_human_input_cells() -> [Cell; 2] {
                 Row::CacheDigests,
                 Row::PageReleaseCommands,
                 Row::ActionHumanInputCommands,
+            ],
+        },
+    ]
+}
+
+/// Stealth pool Session cells measuring `C7.stealth_setup_commands` across
+/// every built Fingerprint method (`basic`, `js_injection`, and `none`) while
+/// leaving `C7.opening_commands` unchanged (ADR 0140, #4621).
+fn stealth_pool_cells() -> [Cell; 3] {
+    [
+        Cell {
+            name: STEALTH_POOL,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "browser": { "access_mode": "stealth", "headless": true },
+                "stealth": {
+                    "fingerprint_method": "basic",
+                    "generated_identity": true,
+                    "human_input": false,
+                },
+                "egress": { "offline": true },
+            }),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        Cell {
+            name: STEALTH_POOL_JS_INJECTION,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "browser": { "access_mode": "stealth", "headless": true },
+                "stealth": {
+                    "fingerprint_method": "js_injection",
+                    "generated_identity": true,
+                    "human_input": false,
+                },
+                "egress": { "offline": true },
+            }),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        Cell {
+            name: STEALTH_POOL_NONE,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "browser": { "access_mode": "stealth", "headless": true },
+                "stealth": {
+                    "fingerprint_method": "none",
+                    "generated_identity": true,
+                    "human_input": false,
+                },
+                "egress": { "offline": true },
+            }),
+            removes: &[],
+            counts_none_of: &[
+                Row::CacheDigests,
+                Row::PageReleaseCommands,
+                Row::StealthSetupCommands,
             ],
         },
     ]
@@ -1482,6 +1563,14 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
         assert!(
             human_attempts > 0 && human_commands > 0,
             "the cell {} ran {human_attempts} human-like input attempts with {human_commands} commands",
+            cell.name
+        );
+    }
+    if matches!(cell.name, STEALTH_POOL | STEALTH_POOL_JS_INJECTION) {
+        let stealth_setup = session.work.read(Row::StealthSetupCommands);
+        assert!(
+            stealth_setup > 0,
+            "the cell {} ran zero C7.stealth_setup_commands",
             cell.name
         );
     }

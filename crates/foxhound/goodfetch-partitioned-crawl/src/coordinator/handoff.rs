@@ -157,10 +157,12 @@ impl PeerExtensionHandler for PublishMapHandler {
                 for domain in req.hold_incoming_domains {
                     let domain_lock = state.domain_handoff_lock(&target_run_id, &domain);
                     let _domain_guard = domain_lock.lock().await;
-                    state.record_held_incoming_epochs(
+                    let from_member = req.hold_incoming_from.get(&domain).cloned();
+                    state.record_held_incoming_fences(
                         &target_run_id,
                         req.map.map_epoch,
-                        [domain.clone()],
+                        [(domain.clone(), from_member)],
+                        false,
                     );
                     state
                         .hold_incoming_domains_if_live(&target_run_id, vec![domain])
@@ -202,6 +204,7 @@ impl PeerExtensionHandler for DrainDomainsHandler {
                 reconcile_withdrawn_target_moves(
                     &state,
                     &run_index,
+                    &req.crawl_id,
                     &req.source_run_id,
                     req.map_epoch,
                     req.moves,
@@ -286,6 +289,7 @@ async fn install_offline_adopted_domain(
 async fn commit_handoff_snapshot_or_offline(
     state: &State,
     target_run_id: &RunId,
+    from_member: &str,
     map_epoch: u64,
     snapshot: DomainHandoffSnapshot,
     initially_live: bool,
@@ -298,7 +302,12 @@ async fn commit_handoff_snapshot_or_offline(
             .await?
         {
             HandoffInstall::Installed(installed) => {
-                state.record_held_incoming_epochs(target_run_id, map_epoch, [domain_key]);
+                state.record_held_incoming_fences(
+                    target_run_id,
+                    map_epoch,
+                    [(domain_key, Some(from_member.to_owned()))],
+                    true,
+                );
                 Ok(Some(installed))
             }
             HandoffInstall::TargetNotLive if offline_adopt_eligible => Ok(
@@ -417,6 +426,7 @@ async fn handle_handoff_domain(
     let installed = match commit_handoff_snapshot_or_offline(
         state,
         &req.to_run_id,
+        &req.from_member,
         req.map_epoch,
         req.snapshot.clone(),
         initially_live,
@@ -500,12 +510,21 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                     &req.target_run_id,
                     &req.domain_key,
                     req.map_epoch,
+                ) && !state.has_newer_draining_out(
+                    &req.target_run_id,
+                    &req.domain_key,
+                    req.map_epoch,
+                ) && !state.domain_moved_away_at_newer_epoch(
+                    &req.crawl_id,
+                    &req.target_run_id,
+                    &req.domain_key,
+                    req.map_epoch,
                 ) {
                     state
-                        .unfence_domain_if_live(
+                        .activate_domain_if_live(
                             &req.target_run_id,
                             req.domain_key.clone(),
-                            Some(req.map_epoch),
+                            req.map_epoch,
                         )
                         .await?;
                 }
@@ -586,8 +605,16 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
             if let Some(new_map) = published_map {
                 trace_publish_map(new_map.map_epoch);
                 state.persist_record_async(updated_record.clone()).await;
+                let hold_from_by_member = hold_sources_from_member(&hold_by_member, &req.member);
                 if let Some(peer) = state.peer() {
-                    broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
+                    broadcast_publish_map(
+                        &peer,
+                        &req.crawl_id,
+                        &new_map,
+                        &hold_by_member,
+                        &hold_from_by_member,
+                    )
+                    .await;
                 }
                 wake_or_spawn_added_handoff_reconciler(&state, &req.crawl_id, None);
             }
@@ -821,7 +848,14 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                 state.persist_record_async(updated_record).await;
                 let mut hold_by_member = BTreeMap::new();
                 hold_by_member.insert(target.member.clone(), vec![req.domain_key]);
-                broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
+                broadcast_publish_map(
+                    &peer,
+                    &req.crawl_id,
+                    &new_map,
+                    &hold_by_member,
+                    &BTreeMap::new(),
+                )
+                .await;
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
                     map: Some(new_map),
                     target: Some(target),
@@ -915,7 +949,7 @@ async fn commit_and_broadcast_drained_owner(
         // The domain was already installed, activated, and unfenced on `target`
         // by `drain_ended_owner_to_live_target`, so pass an empty hold map to
         // avoid re-fencing it after activation (#4478).
-        broadcast_publish_map(peer, crawl_id, &new_map, &BTreeMap::new()).await;
+        broadcast_publish_map(peer, crawl_id, &new_map, &BTreeMap::new(), &BTreeMap::new()).await;
     }
     Ok(Some(ResolveForwardOwnerResponse {
         map: Some(new_map),
@@ -1438,13 +1472,47 @@ async fn read_source_refetch_stops(
         })
 }
 
+async fn cleanup_reowned_source_domain(
+    state: &State,
+    source_run_id: &RunId,
+    domain_key: &str,
+    map_epoch: u64,
+    cleanup: &SourceCleanup,
+) -> bool {
+    if !matches!(cleanup, SourceCleanup::Live) {
+        return true;
+    }
+    let preserve_held_incoming =
+        state.has_newer_held_incoming(source_run_id, domain_key, map_epoch);
+    if let Err(error) = state
+        .clear_draining_out_if_live(
+            source_run_id,
+            domain_key.to_owned(),
+            map_epoch,
+            preserve_held_incoming,
+        )
+        .await
+    {
+        tracing::warn!(
+            run_id = %source_run_id,
+            domain = %domain_key,
+            map_epoch,
+            %error,
+            "failed clearing stale draining_out fence on re-owned live source; keeping PendingActivate for retry"
+        );
+        return false;
+    }
+    true
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "cleanup helper needs source identifiers, epoch for held_incoming preservation, refetch-stop flag, cleanup mode, and transferred areas"
+    reason = "cleanup helper needs crawl/source identifiers, epoch guards, refetch-stop flag, cleanup mode, and transferred areas"
 )]
 async fn cleanup_acked_source_domain(
     state: &State,
     run_index: &RunIndex,
+    crawl_id: &RunId,
     source_run_id: &RunId,
     domain_key: &str,
     map_epoch: u64,
@@ -1452,6 +1520,15 @@ async fn cleanup_acked_source_domain(
     cleanup: &SourceCleanup,
     transferred_areas: Vec<String>,
 ) -> bool {
+    let domain_lock = state.domain_handoff_lock(source_run_id, domain_key);
+    let _domain_guard = domain_lock.lock().await;
+    if state.has_newer_draining_out(source_run_id, domain_key, map_epoch) {
+        return true;
+    }
+    if state.domain_reassigned_to_source_since(crawl_id, source_run_id, domain_key, map_epoch) {
+        return cleanup_reowned_source_domain(state, source_run_id, domain_key, map_epoch, cleanup)
+            .await;
+    }
     if had_refetch_stops
         && let Err(error) = run_index
             .remove_refetch_stop(source_run_id, domain_key)
@@ -1466,14 +1543,13 @@ async fn cleanup_acked_source_domain(
     }
     match cleanup {
         SourceCleanup::Live => {
-            let domain_lock = state.domain_handoff_lock(source_run_id, domain_key);
-            let _domain_guard = domain_lock.lock().await;
             let preserve_held_incoming =
                 state.has_newer_held_incoming(source_run_id, domain_key, map_epoch);
             if let Err(error) = state
                 .commit_drained_domain_if_live(
                     source_run_id,
                     domain_key.to_owned(),
+                    map_epoch,
                     preserve_held_incoming,
                 )
                 .await
@@ -1613,6 +1689,7 @@ async fn activate_and_cleanup_acked_move(
     let cleaned = cleanup_acked_source_domain(
         ctx.state,
         ctx.run_index,
+        ctx.crawl_id,
         ctx.source_run_id,
         &mv.domain_key,
         ctx.map_epoch,
@@ -1648,7 +1725,11 @@ async fn finish_acked_or_unacked_move(
         );
         if ctx.rollback_live {
             ctx.state
-                .rollback_drained_domains_if_live(ctx.source_run_id, vec![mv.domain_key])
+                .rollback_drained_domains_if_live(
+                    ctx.source_run_id,
+                    vec![mv.domain_key],
+                    ctx.map_epoch,
+                )
                 .await;
         }
         return None;
@@ -1656,7 +1737,11 @@ async fn finish_acked_or_unacked_move(
     if matches!(ctx.cleanup, SourceCleanup::Live)
         && let Err(error) = ctx
             .state
-            .mark_draining_out_durable_if_live(ctx.source_run_id, mv.domain_key.clone())
+            .mark_draining_out_durable_if_live(
+                ctx.source_run_id,
+                mv.domain_key.clone(),
+                ctx.map_epoch,
+            )
             .await
     {
         tracing::warn!(
@@ -1669,7 +1754,11 @@ async fn finish_acked_or_unacked_move(
         );
         if ctx.rollback_live {
             ctx.state
-                .rollback_drained_domains_if_live(ctx.source_run_id, vec![mv.domain_key])
+                .rollback_drained_domains_if_live(
+                    ctx.source_run_id,
+                    vec![mv.domain_key],
+                    ctx.map_epoch,
+                )
                 .await;
         }
         return None;
@@ -1733,11 +1822,16 @@ async fn rollback_live_if_enabled(
     state: &State,
     rollback_live: bool,
     source_run_id: &RunId,
+    map_epoch: u64,
     domains: impl IntoIterator<Item = String>,
 ) {
     if rollback_live {
         state
-            .rollback_drained_domains_if_live(source_run_id, domains.into_iter().collect())
+            .rollback_drained_domains_if_live(
+                source_run_id,
+                domains.into_iter().collect(),
+                map_epoch,
+            )
             .await;
     }
 }
@@ -1765,12 +1859,19 @@ async fn fence_and_export_handoff_source(
         }
     }
     match export_handoff_source(state, source_run_id, domains.to_vec(), clock).await {
-        Ok(source) => Ok(source.into_parts()),
+        Ok(source) => {
+            let parts = source.into_parts();
+            if matches!(parts.0, SourceCleanup::Live) {
+                state.record_draining_out_epochs(source_run_id, map_epoch, domains.iter().cloned());
+            }
+            Ok(parts)
+        }
         Err(error) => {
             rollback_live_if_enabled(
                 state,
                 origin == HandoffOrigin::Rebalance,
                 source_run_id,
+                map_epoch,
                 domains.iter().cloned(),
             )
             .await;
@@ -1782,6 +1883,7 @@ async fn fence_and_export_handoff_source(
 async fn reconcile_withdrawn_target_moves(
     state: &State,
     run_index: &RunIndex,
+    crawl_id: &RunId,
     source_run_id: &RunId,
     map_epoch: u64,
     moves: Vec<crate::handoff::DomainMove>,
@@ -1810,11 +1912,13 @@ async fn reconcile_withdrawn_target_moves(
             }) => {
                 // Withdrawn target already durably acked `PEER_HANDOFF_DOMAIN`:
                 // commit source cleanup so this Partition clears `__goodfetch_draining_out`
-                // without double-fetching; the withdrawn target's volume holds the
-                // transferred work items for `runs adopt` (#4512).
+                // without double-fetching (or clear only stale `draining_out` when
+                // the domain was reassigned/re-adopted back to this source at a newer
+                // epoch, #4512).
                 if cleanup_acked_source_domain(
                     state,
                     run_index,
+                    crawl_id,
                     source_run_id,
                     &mv.domain_key,
                     map_epoch,
@@ -1831,12 +1935,26 @@ async fn reconcile_withdrawn_target_moves(
             None => {
                 // Withdrawn target never acked `PEER_HANDOFF_DOMAIN` from this source:
                 // this Partition still holds the authoritative pending items, so lift
-                // any `held_incoming` fence applied by `on_member_removed` (#4512).
+                // ONLY a `PublishMap` `held_incoming` fence placed by that withdrawn
+                // target's removal — never a newer epoch's fence from another member
+                // or an installed snapshot awaiting `ActivateDomain` (#4512).
                 let domain_lock = state.domain_handoff_lock(source_run_id, &mv.domain_key);
                 let _domain_guard = domain_lock.lock().await;
-                state
-                    .unfence_domain_if_live(source_run_id, mv.domain_key.clone(), None)
-                    .await?;
+                if let Some(lift_epoch) = state.can_lift_withdrawn_target_hold(
+                    crawl_id,
+                    source_run_id,
+                    &mv.domain_key,
+                    &mv.to_member,
+                    map_epoch,
+                ) {
+                    state
+                        .unfence_domain_if_live(
+                            source_run_id,
+                            mv.domain_key.clone(),
+                            Some(lift_epoch),
+                        )
+                        .await?;
+                }
                 reconciled.push(mv.domain_key);
             }
         }
@@ -1927,6 +2045,7 @@ async fn send_and_finish_fresh_move(
                     ctx.state,
                     ctx.rollback_live,
                     ctx.source_run_id,
+                    ctx.map_epoch,
                     std::mem::take(remaining_domains),
                 )
                 .await;
@@ -1953,6 +2072,7 @@ async fn send_and_finish_fresh_move(
                 ctx.state,
                 ctx.rollback_live,
                 ctx.source_run_id,
+                ctx.map_epoch,
                 std::mem::take(remaining_domains),
             )
             .await;
@@ -2038,7 +2158,14 @@ async fn execute_domain_handoffs(
         trace_drain_inflight(&mv.domain_key, &from_member, map_epoch);
         let Some(snapshot) = by_domain.remove(&mv.domain_key) else {
             remaining_domains.remove(&mv.domain_key);
-            rollback_live_if_enabled(state, rollback_live, source_run_id, [mv.domain_key]).await;
+            rollback_live_if_enabled(
+                state,
+                rollback_live,
+                source_run_id,
+                map_epoch,
+                [mv.domain_key],
+            )
+            .await;
             continue;
         };
         if let Some(done_domain) = send_and_finish_fresh_move(
@@ -2104,17 +2231,49 @@ async fn activate_acked_domain(
     Err(last_err.expect("invariant: activate_acked_domain ran at least one attempt"))
 }
 
+fn hold_sources_from_member(
+    hold_by_member: &BTreeMap<String, Vec<String>>,
+    from_member: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    hold_by_member
+        .iter()
+        .map(|(target_member, domains)| {
+            let sources = domains
+                .iter()
+                .map(|domain| (domain.clone(), from_member.to_owned()))
+                .collect();
+            (target_member.clone(), sources)
+        })
+        .collect()
+}
+
+fn hold_sources_from_moves(
+    target_member: &str,
+    moves: &[crate::handoff::DomainMove],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let sources = moves
+        .iter()
+        .map(|mv| (mv.domain_key.clone(), mv.from_member.clone()))
+        .collect();
+    BTreeMap::from([(target_member.to_owned(), sources)])
+}
+
 async fn broadcast_publish_map(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     new_map: &PartitionMap,
     hold_by_member: &BTreeMap<String, Vec<String>>,
+    hold_from_by_member: &BTreeMap<String, BTreeMap<String, String>>,
 ) {
     for slot in &new_map.slots {
         let req = PublishMapRequest {
             crawl_id: crawl_id.clone(),
             map: new_map.clone(),
             hold_incoming_domains: hold_by_member
+                .get(&slot.member)
+                .cloned()
+                .unwrap_or_default(),
+            hold_incoming_from: hold_from_by_member
                 .get(&slot.member)
                 .cloned()
                 .unwrap_or_default(),
@@ -2298,7 +2457,15 @@ async fn rebalance_crawl_for_added_member(
 
     let mut hold_by_member = BTreeMap::new();
     hold_by_member.insert(new_slot.member.clone(), held_for_new.clone());
-    broadcast_publish_map(&ctx.peer, &record.crawl_id, &committed_map, &hold_by_member).await;
+    let hold_from_by_member = hold_sources_from_moves(&new_slot.member, &moves);
+    broadcast_publish_map(
+        &ctx.peer,
+        &record.crawl_id,
+        &committed_map,
+        &hold_by_member,
+        &hold_from_by_member,
+    )
+    .await;
     drain_and_activate_added_domains(
         state,
         ctx,
@@ -2538,9 +2705,10 @@ async fn run_added_drain_batch(
                 crawl_id: crawl_id.clone(),
                 map: map.clone(),
                 hold_incoming_domains: Vec::new(),
+                hold_incoming_from: BTreeMap::new(),
                 target_run_id: None,
             };
-            let _ = peer
+            let published = peer
                 .call_member_extension(
                     from_member.to_owned(),
                     from_addr.to_owned(),
@@ -2548,6 +2716,9 @@ async fn run_added_drain_batch(
                     serde_json::to_value(&req).expect("invariant: PublishMapRequest encodes"),
                 )
                 .await;
+            if published.is_err() && reconcile_withdrawn_target {
+                continue;
+            }
         }
         let drain_req = DrainDomainsRequest {
             crawl_id: crawl_id.clone(),
@@ -2986,7 +3157,15 @@ impl GroupMembershipHook for PartitionMembershipHook {
                 };
                 trace_publish_map(new_map.map_epoch);
                 state.persist_record_async(updated).await;
-                broadcast_publish_map(&ctx.peer, &record.crawl_id, &new_map, &hold_by_member).await;
+                let hold_from_by_member = hold_sources_from_member(&hold_by_member, &member);
+                broadcast_publish_map(
+                    &ctx.peer,
+                    &record.crawl_id,
+                    &new_map,
+                    &hold_by_member,
+                    &hold_from_by_member,
+                )
+                .await;
                 wake_or_spawn_added_handoff_reconciler(&state, &record.crawl_id, Some(&ctx));
             }
         })

@@ -358,6 +358,17 @@ struct ReconcilerTable {
     active: BTreeMap<RunId, (u64, tokio::sync::watch::Sender<ReconcileControl>)>,
 }
 
+/// Tracked `held_incoming` fence metadata for `(partition_run_id, domain_key)`
+/// so delayed activations, older-epoch drained-source cleanups, and unacked
+/// withdrawn-target reconciliations never lift a newer epoch's or different
+/// source's `held_incoming` fence (#4512).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldIncomingFence {
+    map_epoch: u64,
+    from_member: Option<String>,
+    snapshot_installed: bool,
+}
+
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
 /// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
 /// queries observe a single consistent snapshot without nested locks.
@@ -418,12 +429,18 @@ struct CrawlRegistry {
     /// `run.resume` and auto-resume preserve the Run's durability/spill policy
     /// (#4478), bounded by [`MAX_PARTITION_RUN_ENTRIES`] (#4426).
     durability_policies: BTreeMap<RunId, ForwardDurabilityPolicy>,
-    /// Highest `map_epoch` that placed a `held_incoming` fence on
+    /// Highest `map_epoch` and source metadata for an active `held_incoming`
+    /// fence on `(partition_run_id, domain_key)`, bounded by
+    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations, older-epoch
+    /// drained-source cleanups, and unacked withdrawn-target reconciliations
+    /// never lift a newer epoch's `held_incoming` fence (#4512).
+    held_incoming_fences: BTreeMap<(RunId, String), HeldIncomingFence>,
+    /// Highest `map_epoch` that placed a `draining_out` fence on
     /// `(partition_run_id, domain_key)`, bounded by
-    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations or older-epoch
-    /// drained-source cleanups never lift a newer epoch's `held_incoming` fence
-    /// (#4512).
-    held_incoming_epochs: BTreeMap<(RunId, String), u64>,
+    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations never clear a
+    /// newer epoch's outbound drain and newer activations safely clear stale
+    /// older-epoch `draining_out` fences (#4512).
+    draining_out_epochs: BTreeMap<(RunId, String), u64>,
 }
 
 impl CrawlRegistry {
@@ -484,7 +501,9 @@ impl CrawlRegistry {
             self.outbound_handoffs.retain(|key, _| {
                 !part_ids.contains(&key.source_run_id) && !part_ids.contains(&key.to_run_id)
             });
-            self.held_incoming_epochs
+            self.held_incoming_fences
+                .retain(|(run_id, _), _| !part_ids.contains(run_id));
+            self.draining_out_epochs
                 .retain(|(run_id, _), _| !part_ids.contains(run_id));
         }
         if removed_record.is_some() || !part_ids.is_empty() {
@@ -1065,7 +1084,129 @@ impl State {
         self.registry.read().activated_domains.contains(key)
     }
 
-    fn record_held_incoming_epochs(
+    fn record_held_incoming_fences(
+        &self,
+        run_id: &RunId,
+        map_epoch: u64,
+        domains: impl IntoIterator<Item = (String, Option<String>)>,
+        snapshot_installed: bool,
+    ) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            held_incoming_fences,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        for (domain_key, from_member) in domains {
+            let key = (run_id.clone(), domain_key);
+            if !held_incoming_fences.contains_key(&key)
+                && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+            {
+                held_incoming_fences.retain(|(rid, _), _| by_partition_run.contains_key(rid));
+                while held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                    let Some(victim) = held_incoming_fences
+                        .iter()
+                        .min_by_key(|(_, fence)| fence.map_epoch)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    held_incoming_fences.remove(&victim);
+                }
+            }
+            let incoming = HeldIncomingFence {
+                map_epoch,
+                from_member,
+                snapshot_installed,
+            };
+            held_incoming_fences
+                .entry(key)
+                .and_modify(|existing| {
+                    if incoming.map_epoch > existing.map_epoch {
+                        *existing = incoming.clone();
+                    } else if incoming.map_epoch == existing.map_epoch {
+                        existing.snapshot_installed |= incoming.snapshot_installed;
+                        if incoming.from_member.is_some()
+                            && (incoming.snapshot_installed || existing.from_member.is_none())
+                        {
+                            existing.from_member.clone_from(&incoming.from_member);
+                        }
+                    }
+                })
+                .or_insert(incoming);
+        }
+    }
+
+    fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+        self.registry
+            .read()
+            .held_incoming_fences
+            .get(&(run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|fence| fence.map_epoch > map_epoch)
+    }
+
+    /// Returns `Some(lift_epoch)` when `reconcile_withdrawn_target_moves`'s
+    /// unacked (`None`) branch for `(source_run_id -> withdrawn_member,
+    /// domain_key, map_epoch)` may safely lift a `PublishMap` `held_incoming`
+    /// fence on `source_run_id`: refuses if a newer outbound handoff or
+    /// `draining_out` exists, if `domain_key` moved away from `source_run_id`
+    /// at a newer epoch, if a real snapshot was installed, or if the active
+    /// `held_incoming` fence came from a newer epoch with a different or
+    /// unknown source member (#4512).
+    fn can_lift_withdrawn_target_hold(
+        &self,
+        crawl_id: &RunId,
+        source_run_id: &RunId,
+        domain_key: &str,
+        withdrawn_member: &str,
+        map_epoch: u64,
+    ) -> Option<u64> {
+        let registry = self.registry.read();
+        if registry.outbound_handoffs.keys().any(|key| {
+            key.source_run_id == *source_run_id
+                && key.domain_key == domain_key
+                && key.map_epoch > map_epoch
+        }) {
+            return None;
+        }
+        if registry
+            .draining_out_epochs
+            .get(&(source_run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
+        {
+            return None;
+        }
+        if registry.known.get(crawl_id).is_some_and(|record| {
+            record.map.map_epoch > map_epoch
+                && record.map.owner_of(domain_key).run_id != *source_run_id
+        }) {
+            return None;
+        }
+        let fence = registry
+            .held_incoming_fences
+            .get(&(source_run_id.clone(), domain_key.to_owned()))?;
+        if fence.map_epoch <= map_epoch {
+            return Some(map_epoch);
+        }
+        if fence.snapshot_installed {
+            return None;
+        }
+        (fence.from_member.as_deref() == Some(withdrawn_member)).then_some(fence.map_epoch)
+    }
+
+    fn clear_held_incoming_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
+        let mut registry = self.registry.write();
+        let key = (run_id.clone(), domain_key.to_owned());
+        let should_remove = registry
+            .held_incoming_fences
+            .get(&key)
+            .is_some_and(|fence| max_epoch.is_none_or(|limit| fence.map_epoch <= limit));
+        if should_remove {
+            registry.held_incoming_fences.remove(&key);
+        }
+    }
+
+    fn record_draining_out_epochs(
         &self,
         run_id: &RunId,
         map_epoch: u64,
@@ -1073,52 +1214,106 @@ impl State {
     ) {
         let mut registry = self.registry.write();
         let CrawlRegistry {
-            held_incoming_epochs,
+            draining_out_epochs,
             by_partition_run,
             ..
         } = &mut *registry;
         for domain_key in domains {
             let key = (run_id.clone(), domain_key);
-            if !held_incoming_epochs.contains_key(&key)
-                && held_incoming_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+            if !draining_out_epochs.contains_key(&key)
+                && draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
             {
-                held_incoming_epochs.retain(|(rid, _), _| by_partition_run.contains_key(rid));
-                while held_incoming_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-                    let Some(victim) = held_incoming_epochs
+                draining_out_epochs.retain(|(rid, _), _| by_partition_run.contains_key(rid));
+                while draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                    let Some(victim) = draining_out_epochs
                         .iter()
                         .min_by_key(|(_, epoch)| **epoch)
                         .map(|(k, _)| k.clone())
                     else {
                         break;
                     };
-                    held_incoming_epochs.remove(&victim);
+                    draining_out_epochs.remove(&victim);
                 }
             }
-            held_incoming_epochs
+            draining_out_epochs
                 .entry(key)
                 .and_modify(|existing| *existing = (*existing).max(map_epoch))
                 .or_insert(map_epoch);
         }
     }
 
-    fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+    fn has_newer_draining_out(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
         self.registry
             .read()
-            .held_incoming_epochs
+            .draining_out_epochs
             .get(&(run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|&held_epoch| held_epoch > map_epoch)
+            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
     }
 
-    fn clear_held_incoming_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
+    fn clear_draining_out_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
         let mut registry = self.registry.write();
         let key = (run_id.clone(), domain_key.to_owned());
         let should_remove = registry
-            .held_incoming_epochs
+            .draining_out_epochs
             .get(&key)
-            .is_some_and(|&held_epoch| max_epoch.is_none_or(|limit| held_epoch <= limit));
+            .is_some_and(|&draining_epoch| max_epoch.is_none_or(|limit| draining_epoch <= limit));
         if should_remove {
-            registry.held_incoming_epochs.remove(&key);
+            registry.draining_out_epochs.remove(&key);
         }
+    }
+
+    /// Returns `true` when `source_run_id` re-acquired (or is re-adopting)
+    /// `domain_key` at a strictly newer `map_epoch` than `map_epoch`, so
+    /// delayed epoch-`map_epoch` source cleanup MUST NOT delete `source_run_id`'s
+    /// live `work_items`, `visited`, `payloads`, `partition_domain_state`, or
+    /// `refetch_stops` (#4512).
+    fn domain_reassigned_to_source_since(
+        &self,
+        crawl_id: &RunId,
+        source_run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> bool {
+        let registry = self.registry.read();
+        if registry.known.get(crawl_id).is_some_and(|record| {
+            record.map.map_epoch > map_epoch
+                && record.map.owner_of(domain_key).run_id == *source_run_id
+        }) {
+            return true;
+        }
+        if registry
+            .held_incoming_fences
+            .get(&(source_run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|fence| fence.map_epoch > map_epoch)
+        {
+            return true;
+        }
+        registry.activated_domains.iter().any(|key| {
+            key.target_run_id == *source_run_id
+                && key.domain_key == domain_key
+                && key.map_epoch > map_epoch
+        })
+    }
+
+    /// Returns `true` when `crawl_id`'s current map advanced past `map_epoch`
+    /// and assigned `domain_key` to a Partition other than `run_id`, so a
+    /// delayed `ActivateDomain` for `map_epoch` must not unfence `domain_key`
+    /// or clear a newer outbound drain on `run_id` (#4512).
+    fn domain_moved_away_at_newer_epoch(
+        &self,
+        crawl_id: &RunId,
+        run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> bool {
+        self.registry
+            .read()
+            .known
+            .get(crawl_id)
+            .is_some_and(|record| {
+                record.map.map_epoch > map_epoch
+                    && record.map.owner_of(domain_key).run_id != *run_id
+            })
     }
 
     fn record_activated(&self, key: ActivatedHandoffKey) -> bool {
@@ -1358,7 +1553,10 @@ impl State {
         registry.durability_policies.remove(part_run_id);
         registry.run_folders.remove(part_run_id);
         registry
-            .held_incoming_epochs
+            .held_incoming_fences
+            .retain(|(run_id, _), _| run_id != part_run_id);
+        registry
+            .draining_out_epochs
             .retain(|(run_id, _), _| run_id != part_run_id);
     }
 
@@ -1881,25 +2079,86 @@ impl State {
         }
     }
 
+    async fn activate_domain_if_live(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+        map_epoch: u64,
+    ) -> Result<(), CallError> {
+        match self
+            .runtime
+            .activate_domain(run_id, domain_key.clone())
+            .await
+        {
+            Ok(()) => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn clear_draining_out_if_live(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+        map_epoch: u64,
+        preserve_held_incoming: bool,
+    ) -> Result<(), CallError> {
+        match self
+            .runtime
+            .clear_draining_out_domain(run_id, domain_key.clone(), preserve_held_incoming)
+            .await
+        {
+            Ok(()) => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn mark_draining_out_durable_if_live(
         &self,
         run_id: &RunId,
         domain_key: String,
+        map_epoch: u64,
     ) -> Result<(), CallError> {
         match self
             .runtime
-            .mark_draining_out_durable(run_id, domain_key)
+            .mark_draining_out_durable(run_id, domain_key.clone())
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.record_draining_out_epochs(run_id, map_epoch, [domain_key]);
+                Ok(())
+            }
             Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
             Err(error) => Err(error),
         }
     }
 
-    async fn rollback_drained_domains_if_live(&self, run_id: &RunId, domains: Vec<String>) {
+    async fn rollback_drained_domains_if_live(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+        map_epoch: u64,
+    ) {
         if domains.is_empty() {
             return;
+        }
+        for domain in &domains {
+            self.clear_draining_out_epoch(run_id, domain, Some(map_epoch));
         }
         if let Err(error) = self.runtime.rollback_drained_domains(run_id, domains).await
             && error.code() != RUN_NOT_FOUND.name
@@ -1916,6 +2175,7 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        map_epoch: u64,
         preserve_held_incoming: bool,
     ) -> Result<(), CallError> {
         let result = if preserve_held_incoming {
@@ -1929,12 +2189,14 @@ impl State {
         };
         match result {
             Ok(()) => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
                 if !preserve_held_incoming {
                     self.clear_held_incoming_epoch(run_id, &domain_key, None);
                 }
                 Ok(())
             }
             Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
                 if !preserve_held_incoming {
                     self.clear_held_incoming_epoch(run_id, &domain_key, None);
                 }
@@ -3000,10 +3262,15 @@ async fn start_prepared_partition(
     let part_run_id = prepared.run_id.clone();
 
     if !prepared.initial_held_domains.is_empty() {
-        state.record_held_incoming_epochs(
+        state.record_held_incoming_fences(
             &part_run_id,
             prepared.map.map_epoch,
-            prepared.initial_held_domains.iter().cloned(),
+            prepared
+                .initial_held_domains
+                .iter()
+                .cloned()
+                .map(|domain| (domain, None)),
+            false,
         );
     }
 
@@ -4423,6 +4690,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: stale_map_e1,
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -4442,6 +4710,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: dup_map_e2.clone(),
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -4468,6 +4737,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: map_e3.clone(),
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -6058,6 +6328,7 @@ mod tests {
                     crawl_id: published_id.clone(),
                     map: published_map,
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),

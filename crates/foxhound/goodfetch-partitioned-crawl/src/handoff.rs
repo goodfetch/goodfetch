@@ -193,6 +193,12 @@ pub struct PublishMapRequest {
     /// acknowledgement).
     #[serde(default)]
     pub hold_incoming_domains: Vec<String>,
+    /// Source member (`domain_key -> from_member`) whose removal or handoff
+    /// placed each `hold_incoming_domains` fence, so stale withdrawn-target
+    /// reconciliation only lifts holds placed by that same withdrawn member
+    /// (#4512).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hold_incoming_from: BTreeMap<String, String>,
     /// Target Partition Run ID on this member, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_run_id: Option<RunId>,

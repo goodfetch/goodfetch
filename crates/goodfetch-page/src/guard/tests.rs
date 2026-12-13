@@ -2212,3 +2212,14 @@ fn track_forced_dispatch_tracks_and_fires_on_cancel_only_after_forced_dispatch()
         assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     });
 }
+
+/// `CLICK_EVENTS` includes `auxclick` so middle-click interception suppresses
+/// the full event sequence before any retry (#4783).
+#[test]
+fn click_events_includes_auxclick() {
+    assert!(
+        super::check::CLICK_EVENTS.contains(&"auxclick"),
+        "CLICK_EVENTS must include auxclick: {:?}",
+        super::check::CLICK_EVENTS
+    );
+}

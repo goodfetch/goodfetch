@@ -38,6 +38,10 @@ pub(crate) struct GestureWatch {
     /// engine navigation (`page.goto`, `page.reload`, history) that supersedes
     /// the gesture's uncommitted navigation is detected (#4783).
     navigation_generation: u64,
+    /// Snapshot of `PageDriver::cross_document_started` when the gesture began,
+    /// so `superseded_before_start` triggers only on a confirmed cross-document
+    /// engine navigation (never `#hash`, `javascript:`, or refused `goto`).
+    cross_document_generation: u64,
     /// Whether the connection ended, which sends no more events.
     ended: bool,
 }
@@ -116,6 +120,7 @@ impl PageDriver {
             events: self.events(),
             navigation: Navigation::of(self.frame.clone()),
             navigation_generation: *self.started.borrow(),
+            cross_document_generation: *self.cross_document_started.borrow(),
             ended: false,
         }
     }
@@ -172,12 +177,18 @@ impl PageDriver {
             return Ok(());
         };
         let call = Call::Action { operation };
-        let mut started = self.started.subscribe();
-        let mut superseded_before_start = *started.borrow() > watch.navigation_generation
-            && !watch.navigation.has_started_cross_document();
+        let mut cross_started = self.cross_document_started.subscribe();
         let settled = async {
+            // Drain any events already received by `PageReader` / `watch.events`
+            // before evaluating `superseded_before_start`, so a navigation that
+            // already started or committed before a concurrent engine `goto` is
+            // never misclassified as superseded before start (#4783).
+            watch.during(std::future::ready(())).await;
+            let mut superseded_before_start = *cross_started.borrow()
+                > watch.cross_document_generation
+                && !watch.navigation.has_started_cross_document();
             let end = loop {
-                let superseded = *started.borrow() > watch.navigation_generation;
+                let superseded = *self.started.borrow() > watch.navigation_generation;
                 if let Some(end) = watch
                     .navigation
                     .requested_end(superseded, superseded_before_start)
@@ -204,9 +215,12 @@ impl PageDriver {
                             .await
                             .non_retryable());
                     },
-                    changed = started.changed(), if !superseded => {
-                        if changed.is_ok() && !watch.navigation.has_started_cross_document() {
-                            superseded_before_start = true;
+                    changed = cross_started.changed(), if !superseded_before_start => {
+                        if changed.is_ok() {
+                            watch.during(std::future::ready(())).await;
+                            if !watch.navigation.has_started_cross_document() {
+                                superseded_before_start = true;
+                            }
                         }
                     }
                 }
@@ -218,7 +232,7 @@ impl PageDriver {
                 RequestedEnd::Committed => self.finish_gesture_barrier(&mut watch, &call).await,
                 RequestedEnd::AbortedOrStopped => {
                     self.finish_gesture_barrier(&mut watch, &call).await?;
-                    let superseded = *started.borrow() > watch.navigation_generation;
+                    let superseded = *self.started.borrow() > watch.navigation_generation;
                     match watch
                         .navigation
                         .requested_end(superseded, superseded_before_start)

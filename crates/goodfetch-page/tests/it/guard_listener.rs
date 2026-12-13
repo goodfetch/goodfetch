@@ -658,6 +658,59 @@ fn delivered_press_with_intercepted_release_stops_non_retryably_while_early_supp
             (true, &json!([1, 1])),
             "proved early suppression must retry within deadline and land once: {retried} {retry_counts}"
         );
+
+        // 3. Middle-click (`auxclick`) intercepted by a transient cover must
+        //    also suppress `auxclick` on the cover before retrying and landing
+        //    once on the target button (#4783).
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '<button id=\"mid-btn\" style=\"position:fixed;left:40px;top:40px;width:160px;height:48px\">Middle</button>';
+                        globalThis.coverAuxClicks = 0;
+                        globalThis.targetAuxClicks = 0;
+                        let coveredOnce = false;
+                        const btn = document.getElementById('mid-btn');
+                        btn.addEventListener('pointerover', () => {
+                            if (coveredOnce) return;
+                            coveredOnce = true;
+                            const cover = document.createElement('div');
+                            cover.id = 'mid-cover';
+                            cover.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999';
+                            cover.addEventListener('auxclick', () => { globalThis.coverAuxClicks += 1; });
+                            document.body.appendChild(cover);
+                            setTimeout(() => cover.remove(), 120);
+                        });
+                        btn.addEventListener('auxclick', () => { globalThis.targetAuxClicks += 1; });
+                    }",
+                }),
+            )
+            .await;
+
+        let mid_retried = program
+            .call(
+                "locator.click",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#mid-btn" },
+                    "button": "middle",
+                }),
+            )
+            .await;
+        let mid_counts = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => [globalThis.coverAuxClicks, globalThis.targetAuxClicks]" }),
+            )
+            .await;
+        assert_eq!(
+            (
+                mid_retried.get("result").is_some(),
+                &mid_counts["result"]["value"],
+            ),
+            (true, &json!([0, 1])),
+            "middle-click interception must suppress auxclick on cover and retry cleanly: {mid_retried} {mid_counts}"
+        );
     });
 }
 

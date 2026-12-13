@@ -324,11 +324,12 @@ const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
   const types = [
     "pointerdown", "pointerup", "pointermove", "pointerenter",
     "mousedown", "mouseup", "mousemove", "mouseenter",
-    "click", "dblclick", "contextmenu", "touchstart", "touchend",
+    "click", "auxclick", "dblclick", "contextmenu", "touchstart", "touchend",
   ];
   const early =
-    (document.readyState === "loading" && !document.body) ||
-    (location.href === "about:blank" && document.scripts.length === 0);
+    document.readyState === "loading" &&
+    !document.documentElement &&
+    document.scripts.length === 0;
   const hook = { early, types, active: null };
   const dispatch = (event) => {
     const active = hook.active;
@@ -3140,6 +3141,11 @@ pub(crate) struct PageShared {
     /// How many navigations the engine started on the page, by which one
     /// the browser cancelled is known to be superseded.
     started: Arc<watch::Sender<u64>>,
+    /// How many cross-document navigations the engine confirmed with the
+    /// browser (`Page.navigate` returning a loader/download, `Page.reload`,
+    /// or `Page.navigateToHistoryEntry`), excluding same-document `#hash`,
+    /// `javascript:`, and refused `page.goto` calls (#4783).
+    cross_document_started: Arc<watch::Sender<u64>>,
     /// How many navigation calls wait on the page now: a request the
     /// navigation gate refuses raises from them, or else is recorded.
     navigating: Arc<watch::Sender<u32>>,
@@ -3205,6 +3211,7 @@ impl PageDriver {
                 context,
                 frame,
                 started: Arc::new(watch::Sender::new(0)),
+                cross_document_started: Arc::new(watch::Sender::new(0)),
                 navigating: Arc::new(watch::Sender::new(0)),
                 other_code: Arc::new(watch::Sender::new(0)),
                 value: RequestValue::new(PageValue::empty()),
@@ -4122,6 +4129,16 @@ impl PageDriver {
         });
         let started = Arc::clone(&self.started);
         move || *started.borrow() > generation
+    }
+
+    /// Marks that an engine navigation actually started a cross-document load
+    /// in the browser (never called for `#hash`, `javascript:`, or refused
+    /// `page.goto`), so `settle_gesture` only flags `superseded_before_start`
+    /// on a real superseding cross-document navigation (#4783).
+    pub(crate) fn cross_document_navigation_started(&self) {
+        self.cross_document_started.send_modify(|started| {
+            *started += 1;
+        });
     }
 
     /// A navigation call waiting on the page from now until it is dropped:

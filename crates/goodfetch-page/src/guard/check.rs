@@ -67,13 +67,14 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 
-/// The events of a click/dblclick/right-click the interception listener checks.
-pub(crate) const CLICK_EVENTS: [&str; 7] = [
+/// The events of a click/dblclick/middle-click/right-click the interception listener checks.
+pub(crate) const CLICK_EVENTS: [&str; 8] = [
     "pointerdown",
     "mousedown",
     "pointerup",
     "mouseup",
     "click",
+    "auxclick",
     "dblclick",
     "contextmenu",
 ];

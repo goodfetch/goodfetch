@@ -57,6 +57,7 @@ async fn requested_once_answered() -> Option<String> {
         events: reader.events_on(&session),
         navigation: Navigation::of(FRAME.to_owned()),
         navigation_generation: 0,
+        cross_document_generation: 0,
         ended: false,
     };
     let (_, (), requested, ()) = tokio::join!(
@@ -519,6 +520,7 @@ fn during_epilogue_yields_when_cross_document_navigation_starts_while_command_is
             events: reader.events_on(&session),
             navigation: Navigation::of(FRAME.to_owned()),
             navigation_generation: 0,
+            cross_document_generation: 0,
             ended: false,
         };
         let (_, (), epilogue_result, requested, ()) = tokio::join!(
@@ -559,5 +561,160 @@ fn during_epilogue_yields_when_cross_document_navigation_starts_while_command_is
             "held renderer epilogue must yield early once cross-document navigation starts"
         );
         assert_eq!(observed_requested, requested);
+    });
+}
+
+/// `settle_gesture` drains pending `watch.events` before evaluating
+/// `superseded_before_start` (so an already-committed loader queued in
+/// `watch.events` is never misreported as `navigation_interrupted`) and does
+/// not treat a non-cross-document / `#hash` / `javascript:` / refused
+/// `page.goto` bump to `started` before `FrameStartedNavigating` as
+/// superseding the gesture's navigation (#4783).
+#[test]
+fn settle_gesture_drains_committed_events_and_ignores_non_cross_document_goto_before_start() {
+    use crate::cdp::driver::PageDriver;
+
+    runtime().block_on(async {
+        // Case A: L1 started & committed in `watch.events` before `settle_gesture`
+        // enters, and a concurrent `page.goto` bumped `started`.
+        {
+            let ((connection, driver), mut browser) = replay::connected();
+            let page = PageDriver::played(connection);
+            let mut watch = page.watch_gesture();
+            let req = frame_requested_event(ACTION);
+            let raw_req = goodfetch_cdp::RawEvent::new(
+                req["method"].as_str().expect("method"),
+                &req["params"],
+            );
+            watch.navigation.feed(&raw_req);
+
+            let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (_, (), outcome, ()) = tokio::join!(
+                driver.run(),
+                page.page_reader.clone().reading(None),
+                async {
+                    let _ = delivered_rx.await;
+                    page.page_reader.caught_up().await;
+                    let _ = page.navigation_started();
+                    page.cross_document_navigation_started();
+                    let res = page.settle_gesture(watch, "locator.click").await;
+                    drop(page);
+                    res
+                },
+                async {
+                    assert!(
+                        browser
+                            .send(&[
+                                frame_started_event("L1", ACTION),
+                                frame_navigated_event("L1", ACTION),
+                            ])
+                            .await
+                    );
+                    let _ = delivered_tx.send(());
+                    let barrier = browser.command().await;
+                    assert_eq!(barrier["method"], "Runtime.getIsolateId");
+                    assert!(
+                        browser
+                            .send(&[replay::answer(&barrier, json!({ "id": "iso-1" }))])
+                            .await
+                    );
+                    browser.hold().await;
+                }
+            );
+            assert!(
+                outcome.is_ok(),
+                "already-committed navigation queued in watch.events must not be misreported as interrupted: {outcome:?}"
+            );
+        }
+
+        // Case B: a concurrent `#hash` / `javascript:` / refused `page.goto`
+        // bumped `started` before `/b`'s `FrameStartedNavigating` arrived, then
+        // `/b` starts and commits normally.
+        {
+            let ((connection, driver), mut browser) = replay::connected();
+            let page = PageDriver::played(connection);
+            let mut watch = page.watch_gesture();
+            let req = frame_requested_event(ACTION);
+            let raw_req = goodfetch_cdp::RawEvent::new(
+                req["method"].as_str().expect("method"),
+                &req["params"],
+            );
+            watch.navigation.feed(&raw_req);
+            // Non-cross-document / refused `page.goto` bumps `started` without
+            // starting a cross-document browser navigation.
+            let _ = page.navigation_started();
+
+            let (_, (), outcome, ()) = tokio::join!(
+                driver.run(),
+                page.page_reader.clone().reading(None),
+                async {
+                    let res = page.settle_gesture(watch, "locator.click").await;
+                    drop(page);
+                    res
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    assert!(
+                        browser
+                            .send(&[
+                                frame_started_event("L1", ACTION),
+                                frame_navigated_event("L1", ACTION),
+                            ])
+                            .await
+                    );
+                    let barrier = browser.command().await;
+                    assert_eq!(barrier["method"], "Runtime.getIsolateId");
+                    assert!(
+                        browser
+                            .send(&[replay::answer(&barrier, json!({ "id": "iso-2" }))])
+                            .await
+                    );
+                    browser.hold().await;
+                }
+            );
+            assert!(
+                outcome.is_ok(),
+                "non-cross-document / refused goto before start must not falsely interrupt gesture nav: {outcome:?}"
+            );
+        }
+
+        // Case C: a confirmed cross-document engine navigation before the
+        // gesture's cross-document load starts still reports
+        // `navigation_interrupted`.
+        {
+            let ((connection, driver), mut browser) = replay::connected();
+            let page = PageDriver::played(connection);
+            let mut watch = page.watch_gesture();
+            let req = frame_requested_event(ACTION);
+            let raw_req = goodfetch_cdp::RawEvent::new(
+                req["method"].as_str().expect("method"),
+                &req["params"],
+            );
+            watch.navigation.feed(&raw_req);
+            let _ = page.navigation_started();
+            page.cross_document_navigation_started();
+
+            let (_, (), outcome, ()) = tokio::join!(
+                driver.run(),
+                page.page_reader.clone().reading(None),
+                async {
+                    let res = page.settle_gesture(watch, "locator.click").await;
+                    drop(page);
+                    res
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    assert!(
+                        browser
+                            .send(&[frame_started_event("L2", "https://site.test/other")])
+                            .await
+                    );
+                    browser.hold().await;
+                }
+            );
+            let error = outcome.expect_err("real cross-doc engine nav before start must interrupt");
+            assert_eq!(error.code(), "navigation_interrupted");
+            assert!(!error.retryable());
+        }
     });
 }

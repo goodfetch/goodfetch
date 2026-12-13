@@ -8,7 +8,7 @@ use goodfetch_protocol::page::WaitUntil;
 use goodfetch_test_support::runtime;
 use serde_json::{Value, json};
 
-use super::{Arrived, Ended, Expected, Followed, Navigation};
+use super::{Arrived, Ended, Expected, Followed, Navigation, RequestedEnd};
 use crate::cdp::driver::page_reader::PageReader;
 use crate::cdp::driver::replay::{self, SESSION};
 
@@ -126,6 +126,58 @@ fn a_before_unload_dialog_dismissed_ends_the_requested_navigation(
     }
 
     assert_eq!(navigation.requested_ended(), ended);
+}
+
+/// A cross-document navigation (`<a href="/b" onclick="history.pushState(...)">`)
+/// that also triggered `navigatedWithinDocument` must wait for the cross-document
+/// loader to commit instead of returning `EndedWithoutDocument` early, and an
+/// already-committed loader must report `Committed` even if
+/// `superseded_before_start` was flagged (#4783).
+#[test]
+fn requested_end_prioritizes_cross_document_and_committed_over_within_document_and_early_supersede()
+{
+    let mut navigation = Navigation::of(FRAME.to_owned());
+    let within = event(
+        "Page.navigatedWithinDocument",
+        json!({ "frameId": FRAME, "url": "https://site.test/#x", "navigationType": "history" }),
+    );
+    let committed = event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": FRAME,
+                "loaderId": "loader-b",
+                "url": "https://site.test/b",
+                "domainAndRegistry": "site.test",
+                "securityOrigin": "https://site.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    );
+
+    navigation.feed(&requested());
+    navigation.feed(&within);
+    navigation.feed(&started());
+    assert_eq!(
+        navigation.requested_end(false, false),
+        None,
+        "uncommitted cross-document nav must not end early because of within_document"
+    );
+
+    navigation.feed(&committed);
+    assert_eq!(
+        navigation.requested_end(false, false),
+        Some(RequestedEnd::Committed)
+    );
+    assert_eq!(
+        navigation.requested_end(true, true),
+        Some(RequestedEnd::Committed),
+        "already-committed loader must never be misreported as Interrupted"
+    );
 }
 
 /// A URL the URL Standard reads as `javascript:` runs a script in the

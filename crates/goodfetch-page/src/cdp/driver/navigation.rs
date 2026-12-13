@@ -519,7 +519,7 @@ impl Navigation {
         if self.crashed {
             return Some(RequestedEnd::Crashed);
         }
-        if self.within_document || self.download.is_some() || self.unload == Unload::Stayed {
+        if self.download.is_some() || self.unload == Unload::Stayed {
             return Some(RequestedEnd::EndedWithoutDocument);
         }
         let mut cross = self
@@ -527,12 +527,16 @@ impl Navigation {
             .iter()
             .filter(|(_, within)| !within)
             .map(|(loader, _)| loader);
-        let first = cross.next()?;
-        if superseded_before_start {
-            return Some(RequestedEnd::Interrupted);
-        }
+        let Some(first) = cross.next() else {
+            return self
+                .within_document
+                .then_some(RequestedEnd::EndedWithoutDocument);
+        };
         if self.committed.contains(first) {
             return Some(RequestedEnd::Committed);
+        }
+        if superseded_before_start {
+            return Some(RequestedEnd::Interrupted);
         }
         let has_later = cross.next().is_some();
         let first_aborted = self

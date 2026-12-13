@@ -21,7 +21,7 @@ A destination's name does not fix what it can guarantee. AWS S3 and R2 have cond
 
 A run can require a minimum class and is refused before it starts if a Sink cannot meet it. No surveyed product fences sink writes with a run epoch; the closest are Kafka transactions and Snowpipe Streaming channels, which fence a producer or channel but not a resumed run. Users' two most frequent complaints are silent failure and duplicates. Decided in [Export connectors and integrations catalog](https://github.com/goodfetch/goodfetch/issues/88).
 
-Evidence: [sinks, notifications and integrations research](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/README.md), including [delivery best practice](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/g-best-practice.md) and [65 coded user pains](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/f-user-pains.md).
+Evidence: [sinks, notifications and integrations research](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/README.md), including [delivery best practice](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/g-best-practice.md) and [65 coded user pains](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/f-user-pains.md).
 
 ## Considered Options
 

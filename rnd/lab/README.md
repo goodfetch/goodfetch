@@ -239,7 +239,7 @@ node tools/qualification-current.ts
 - p95/p99 with a few dozen samples remain exploratory. The zero-failure bound assumes independent/representative Bernoulli trials; this corpus does not establish them. No production SLO is announced.
 - Do not run several campaigns or compilations in parallel when interpreting performance. The construction trials sometimes coexisted with a compilation; they serve primarily for qualification and must be repeated on a stable host.
 
-See the [coverage matrix](docs/coverage-matrix.md), the [adapter protocol](docs/protocol.md), the [general best practices](../research/2026-10-07-lab-testing-engineering.md) and those for [storage](../research/2026-10-07-lab-storage-engineering.md). The [sourced shortlist](../research/2026-10-07-lab-competitor-shortlist.md) distinguishes the competitors to add from the installed backends.
+See the [coverage matrix](docs/coverage-matrix.md), the [adapter protocol](docs/protocol.md), the [general best practices](../research/testing-and-ci/2026-10-07-lab-testing-engineering.md) and those for [storage](../research/architecture-and-engines/crawl-and-storage/archive/2026-10-07-lab-storage-engineering.md). The [sourced shortlist](../research/competition/archive/2026-10-07-lab-competitor-shortlist.md) distinguishes the competitors to add from the installed backends.
 
 ## Adding an experiment
 

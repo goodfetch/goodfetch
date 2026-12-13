@@ -5,7 +5,9 @@
 //! Proving ground on port 0 (ADRs 0062 and 0063).
 //! Covers: story:2-80
 
+use goodfetch_test_support::TestEnv;
 use regex::Regex;
+use rstest::rstest;
 use serde_json::Value;
 
 use crate::proving_ground::ProvingGround;
@@ -186,6 +188,10 @@ fn serve_rejects_zero_workers() {
 
 #[test]
 fn serve_refuses_allow_reset_peer_on_online_copy() {
+    let env = TestEnv::new();
+    let config_path = env.folder().join("online.toml");
+    std::fs::write(&config_path, "[klaro]\n").expect("write minimal online config");
+
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
         .args([
             "serve",
@@ -193,6 +199,8 @@ fn serve_refuses_allow_reset_peer_on_online_copy() {
             "4741",
             "--copy",
             "online",
+            "--online-config",
+            &config_path.display().to_string(),
             "--address",
             goodfetch_test_support::LOOPBACK_PORT_0,
             "--network-profile",
@@ -217,30 +225,35 @@ fn serve_refuses_allow_reset_peer_on_online_copy() {
     );
 }
 
-#[test]
-fn serve_refuses_invalid_allow_reset_peer_addresses() {
-    for bad_ip in ["0.0.0.0", "::", "224.0.0.1", "255.255.255.255"] {
-        let mut args = goodfetch_test_support::serve_arguments(
-            4741,
-            goodfetch_test_support::LOOPBACK_PORT_0,
-            goodfetch_test_support::UNSHAPED,
-        )
-        .to_vec();
-        args.extend(["--allow-reset-peer".to_owned(), bad_ip.to_owned()]);
+#[rstest]
+#[case::ipv4_unspecified("0.0.0.0")]
+#[case::ipv6_unspecified("::")]
+#[case::ipv4_multicast("224.0.0.1")]
+#[case::ipv4_broadcast("255.255.255.255")]
+#[case::ipv4_mapped_unspecified("::ffff:0.0.0.0")]
+#[case::ipv4_mapped_multicast("::ffff:224.0.0.1")]
+#[case::ipv4_mapped_broadcast("::ffff:255.255.255.255")]
+fn serve_refuses_invalid_allow_reset_peer_addresses(#[case] bad_ip: &str) {
+    let mut args = goodfetch_test_support::serve_arguments(
+        4741,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--allow-reset-peer".to_owned(), bad_ip.to_owned()]);
 
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
-            .args(&args)
-            .env_clear()
-            .output()
-            .expect("the Proving ground starts");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+        .args(&args)
+        .env_clear()
+        .output()
+        .expect("the Proving ground starts");
 
-        assert!(
-            !output.status.success(),
-            "expected --allow-reset-peer {bad_ip} to fail, stdout={:?}, stderr={:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    assert!(
+        !output.status.success(),
+        "expected --allow-reset-peer {bad_ip} to fail, stdout={:?}, stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -263,15 +276,8 @@ fn serve_accepts_allow_reset_peer_on_local_copy_and_keeps_loopback_reset() {
         Some(1)
     );
 
-    let reset = crate::clients::raw(
-        proving_ground.address(),
-        format!(
-            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(reset.status(), 204);
+    let reset = proving_ground.reset_observations();
+    assert_eq!(reset.status, 204, "{}", reset.body);
     assert_eq!(
         proving_ground.observations()["requests"]
             .as_array()

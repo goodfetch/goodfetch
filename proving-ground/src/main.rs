@@ -151,9 +151,7 @@ fn run(serve: &Serve) -> Result<()> {
         (Copy::Online, None, None) => bail!("the online copy needs --online-config"),
         (Copy::Local, Some(_), _) => bail!("the local copy takes no --online-config"),
         (Copy::Local, None, peer) => CopyState::Local {
-            allowed_reset_peer: peer
-                .map(|ip| AllowedResetPeer::new(ip).map_err(anyhow::Error::msg))
-                .transpose()?,
+            allowed_reset_peer: peer.map(AllowedResetPeer::new).transpose()?,
         },
     };
     runtime.block_on(shape_and_serve(

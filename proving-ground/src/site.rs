@@ -13,7 +13,6 @@
 
 use crate::interface::{OBSERVATIONS_RESET_ROUTE, ROUTES};
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use hyper::body::Bytes;
@@ -51,7 +50,7 @@ use crate::login::canaries::{self, Canaries, Plant};
 use crate::login::{self, Logins};
 use crate::model::{self, Answers, FakeModel, Subject, Verbs};
 use crate::observation::{self, Observations, Recorded, Report};
-use crate::online::{self, Online};
+use crate::online;
 use crate::oracle::{self, Finding, Submission};
 use crate::page_load;
 use crate::payments::{self, Payments};
@@ -70,64 +69,9 @@ use crate::task::{Task, TaskList};
 use crate::version::VERSION;
 use crate::websub::WebSubHub;
 
-/// A validated unicast peer IP explicitly allowed to reset observations
-/// under `--copy local` (for example the host-side `veth` IP in symmetric
-/// `veth`/`IFB` shaping).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AllowedResetPeer(IpAddr);
+mod copy;
 
-impl AllowedResetPeer {
-    pub(crate) fn new(ip: IpAddr) -> Result<Self, &'static str> {
-        if ip.is_unspecified() {
-            return Err("an allowed reset peer must not be an unspecified address");
-        }
-        if ip.is_multicast() {
-            return Err("an allowed reset peer must not be a multicast address");
-        }
-        if matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
-            return Err("an allowed reset peer must not be a broadcast address");
-        }
-        Ok(Self(ip))
-    }
-
-    pub(crate) const fn ip(self) -> IpAddr {
-        self.0
-    }
-}
-
-/// Which copy the site serves and its observations-reset authorization policy.
-/// Modeling the two copies as variants makes allowing a non-loopback reset
-/// peer on `--copy online` unrepresentable.
-pub(crate) enum CopyState {
-    Local {
-        allowed_reset_peer: Option<AllowedResetPeer>,
-    },
-    Online(Box<Online>),
-}
-
-impl CopyState {
-    pub(crate) fn online(&self) -> Option<&Online> {
-        match self {
-            Self::Local { .. } => None,
-            Self::Online(online) => Some(online),
-        }
-    }
-
-    pub(crate) fn allows_observations_reset(&self, peer: IpAddr) -> bool {
-        if peer.is_loopback() {
-            return true;
-        }
-        match self {
-            Self::Local {
-                allowed_reset_peer: Some(allowed),
-            } => peer == allowed.ip(),
-            Self::Local {
-                allowed_reset_peer: None,
-            }
-            | Self::Online(_) => false,
-        }
-    }
-}
+pub(crate) use copy::{AllowedResetPeer, CopyState};
 
 /// The site of one `serve`: its seed and the port it bound.
 pub(crate) struct Site {
@@ -995,10 +939,13 @@ fn pem_reply(pem: &str) -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use rstest::rstest;
 
     use super::*;
     use crate::observation::ObservationMode;
+    use crate::online::Online;
 
     fn test_site(copy: CopyState) -> (Site, Arc<Observations>) {
         let seed = 4741;
@@ -1050,38 +997,10 @@ mod tests {
         assert_eq!(observations.reports_of("catalog/1").len(), 1);
     }
 
-    #[test]
-    fn allowed_reset_peer_rejects_unspecified_multicast_and_broadcast() {
-        assert!(AllowedResetPeer::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).is_err());
-        assert!(AllowedResetPeer::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED)).is_err());
-        assert!(AllowedResetPeer::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))).is_err());
-        assert!(AllowedResetPeer::new(IpAddr::V6("ff02::1".parse().unwrap())).is_err());
-        assert!(AllowedResetPeer::new(IpAddr::V4(Ipv4Addr::BROADCAST)).is_err());
-
-        let veth_peer = IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1));
-        assert_eq!(AllowedResetPeer::new(veth_peer).unwrap().ip(), veth_peer);
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        assert_eq!(AllowedResetPeer::new(loopback).unwrap().ip(), loopback);
-        let ula = IpAddr::V6("fd00::1".parse().unwrap());
-        assert_eq!(AllowedResetPeer::new(ula).unwrap().ip(), ula);
-    }
-
-    #[test]
-    fn local_without_allowed_peer_refuses_non_loopback_and_allows_loopback() {
-        let (site, observations) = test_site(CopyState::Local {
-            allowed_reset_peer: None,
-        });
-        record_sample_observation(&observations);
-
-        let refused = send_reset(
-            &site,
-            &Method::POST,
-            OBSERVATIONS_RESET_ROUTE,
-            IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1)),
-        );
-        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    fn assert_reset_refused(reply: &Reply, observations: &Observations) {
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap(),
             serde_json::json!({ "error": "observations_reset_refused" })
         );
         assert_eq!(
@@ -1089,125 +1008,165 @@ mod tests {
             1,
             "refused reset must not clear observations"
         );
+    }
 
-        let allowed = send_reset(
-            &site,
-            &Method::POST,
-            OBSERVATIONS_RESET_ROUTE,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        );
-        assert_eq!(allowed.status, StatusCode::NO_CONTENT);
-        assert!(observations.reports_of("catalog/1").is_empty());
+    use copy::AllowedResetPeerError;
+
+    #[rstest]
+    #[case::ipv4_unspecified("0.0.0.0", AllowedResetPeerError::Unspecified)]
+    #[case::ipv6_unspecified("::", AllowedResetPeerError::Unspecified)]
+    #[case::ipv4_multicast("224.0.0.1", AllowedResetPeerError::Multicast)]
+    #[case::ipv6_multicast("ff02::1", AllowedResetPeerError::Multicast)]
+    #[case::ipv4_broadcast("255.255.255.255", AllowedResetPeerError::Broadcast)]
+    #[case::ipv4_mapped_unspecified("::ffff:0.0.0.0", AllowedResetPeerError::Unspecified)]
+    #[case::ipv4_mapped_multicast("::ffff:224.0.0.1", AllowedResetPeerError::Multicast)]
+    #[case::ipv4_mapped_broadcast("::ffff:255.255.255.255", AllowedResetPeerError::Broadcast)]
+    fn allowed_reset_peer_rejects_non_unicast_addresses(
+        #[case] raw_ip: &str,
+        #[case] expected: AllowedResetPeerError,
+    ) {
+        let ip: IpAddr = raw_ip.parse().unwrap();
+        assert_eq!(AllowedResetPeer::new(ip), Err(expected));
+    }
+
+    #[rstest]
+    #[case::ipv4_veth("10.201.1.1", "10.201.1.1")]
+    #[case::ipv4_loopback("127.0.0.1", "127.0.0.1")]
+    #[case::ipv6_ula("fd00::1", "fd00::1")]
+    #[case::ipv4_mapped_veth("::ffff:10.201.1.1", "10.201.1.1")]
+    fn allowed_reset_peer_accepts_and_canonicalizes_unicast_addresses(
+        #[case] raw_ip: &str,
+        #[case] expected_canonical: &str,
+    ) {
+        let ip: IpAddr = raw_ip.parse().unwrap();
+        let expected: IpAddr = expected_canonical.parse().unwrap();
+        assert_eq!(AllowedResetPeer::new(ip).unwrap().ip(), expected);
     }
 
     #[test]
-    fn local_with_allowed_veth_peer_allows_veth_and_loopback_but_refuses_other_peers() {
+    fn local_without_allowed_peer_refuses_non_loopback_reset() {
+        let (site, observations) = test_site(CopyState::Local {
+            allowed_reset_peer: None,
+        });
+        record_sample_observation(&observations);
+
+        let reply = send_reset(
+            &site,
+            &Method::POST,
+            OBSERVATIONS_RESET_ROUTE,
+            IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1)),
+        );
+        assert_reset_refused(&reply, &observations);
+    }
+
+    #[rstest]
+    #[case::ipv4_loopback("127.0.0.1")]
+    #[case::ipv6_loopback("::1")]
+    #[case::ipv4_mapped_loopback("::ffff:127.0.0.1")]
+    fn local_without_allowed_peer_allows_loopback_reset(#[case] raw_peer: &str) {
+        let (site, observations) = test_site(CopyState::Local {
+            allowed_reset_peer: None,
+        });
+        record_sample_observation(&observations);
+
+        let reply = send_reset(
+            &site,
+            &Method::POST,
+            OBSERVATIONS_RESET_ROUTE,
+            raw_peer.parse().unwrap(),
+        );
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        assert!(observations.reports_of("catalog/1").is_empty());
+    }
+
+    #[rstest]
+    #[case::post_same_subnet(Method::POST, OBSERVATIONS_RESET_ROUTE, "10.201.1.2")]
+    #[case::post_external(Method::POST, OBSERVATIONS_RESET_ROUTE, "192.0.2.99")]
+    #[case::delete_external(Method::DELETE, ROUTES.observations, "192.0.2.99")]
+    fn local_with_allowed_veth_peer_refuses_unauthorized_peers(
+        #[case] method: Method,
+        #[case] path: &str,
+        #[case] raw_peer: &str,
+    ) {
         let allowed_veth = IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1));
-        let unauthorized_same_subnet = IpAddr::V4(Ipv4Addr::new(10, 201, 1, 2));
-        let unauthorized_external = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
         let (site, observations) = test_site(CopyState::Local {
             allowed_reset_peer: Some(AllowedResetPeer::new(allowed_veth).unwrap()),
         });
-
-        // Unauthorized non-loopback peers are refused on both POST and DELETE.
         record_sample_observation(&observations);
-        for (method, path, peer) in [
-            (
-                Method::POST,
-                OBSERVATIONS_RESET_ROUTE,
-                unauthorized_same_subnet,
-            ),
-            (
-                Method::POST,
-                OBSERVATIONS_RESET_ROUTE,
-                unauthorized_external,
-            ),
-            (Method::DELETE, ROUTES.observations, unauthorized_external),
-        ] {
-            let reply = send_reset(&site, &method, path, peer);
-            assert_eq!(
-                reply.status,
-                StatusCode::FORBIDDEN,
-                "{method} {path} {peer}"
-            );
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap(),
-                serde_json::json!({ "error": "observations_reset_refused" })
-            );
-        }
-        assert_eq!(
-            observations.reports_of("catalog/1").len(),
-            1,
-            "unauthorized reset attempts must preserve observations"
-        );
 
-        // Explicitly allowed veth peer succeeds on POST /observations/reset.
-        let post_ok = send_reset(&site, &Method::POST, OBSERVATIONS_RESET_ROUTE, allowed_veth);
-        assert_eq!(post_ok.status, StatusCode::NO_CONTENT);
-        assert!(observations.reports_of("catalog/1").is_empty());
+        let reply = send_reset(&site, &method, path, raw_peer.parse().unwrap());
+        assert_reset_refused(&reply, &observations);
+    }
 
-        // Explicitly allowed veth peer also succeeds on DELETE /observations.
+    #[rstest]
+    #[case::post_veth_peer("10.201.1.1", Method::POST, OBSERVATIONS_RESET_ROUTE, "10.201.1.1")]
+    #[case::delete_veth_peer("10.201.1.1", Method::DELETE, ROUTES.observations, "10.201.1.1")]
+    #[case::post_ipv4_mapped_veth_peer(
+        "10.201.1.1",
+        Method::POST,
+        OBSERVATIONS_RESET_ROUTE,
+        "::ffff:10.201.1.1"
+    )]
+    #[case::post_ipv4_peer_when_configured_as_ipv4_mapped(
+        "::ffff:10.201.1.1",
+        Method::POST,
+        OBSERVATIONS_RESET_ROUTE,
+        "10.201.1.1"
+    )]
+    #[case::post_ipv6_loopback("10.201.1.1", Method::POST, OBSERVATIONS_RESET_ROUTE, "::1")]
+    #[case::post_ipv4_mapped_loopback(
+        "10.201.1.1",
+        Method::POST,
+        OBSERVATIONS_RESET_ROUTE,
+        "::ffff:127.0.0.1"
+    )]
+    fn local_with_allowed_veth_peer_allows_configured_peer_and_loopback(
+        #[case] configured_peer: &str,
+        #[case] method: Method,
+        #[case] path: &str,
+        #[case] incoming_peer: &str,
+    ) {
+        let allowed = AllowedResetPeer::new(configured_peer.parse().unwrap()).unwrap();
+        let (site, observations) = test_site(CopyState::Local {
+            allowed_reset_peer: Some(allowed),
+        });
         record_sample_observation(&observations);
-        let delete_ok = send_reset(&site, &Method::DELETE, ROUTES.observations, allowed_veth);
-        assert_eq!(delete_ok.status, StatusCode::NO_CONTENT);
-        assert!(observations.reports_of("catalog/1").is_empty());
 
-        // Loopback remains allowed alongside the configured veth peer.
-        record_sample_observation(&observations);
-        let loopback_ok = send_reset(
-            &site,
-            &Method::POST,
-            OBSERVATIONS_RESET_ROUTE,
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-        );
-        assert_eq!(loopback_ok.status, StatusCode::NO_CONTENT);
+        let reply = send_reset(&site, &method, path, incoming_peer.parse().unwrap());
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
         assert!(observations.reports_of("catalog/1").is_empty());
     }
 
-    #[test]
-    fn online_copy_refuses_all_non_loopback_resets_and_allows_loopback() {
+    #[rstest]
+    #[case::post_veth_peer(Method::POST, OBSERVATIONS_RESET_ROUTE, "10.201.1.1")]
+    #[case::post_external(Method::POST, OBSERVATIONS_RESET_ROUTE, "192.0.2.99")]
+    #[case::delete_veth_peer(Method::DELETE, ROUTES.observations, "10.201.1.1")]
+    fn online_copy_refuses_non_loopback_resets(
+        #[case] method: Method,
+        #[case] path: &str,
+        #[case] raw_peer: &str,
+    ) {
         let config = online::Config::parse("[klaro]\n").expect("valid minimal online config");
         let online = Online::new(&config, |_| None).expect("online state builds");
         let (site, observations) = test_site(CopyState::Online(Box::new(online)));
         record_sample_observation(&observations);
 
-        for (method, path, peer) in [
-            (
-                Method::POST,
-                OBSERVATIONS_RESET_ROUTE,
-                IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1)),
-            ),
-            (
-                Method::POST,
-                OBSERVATIONS_RESET_ROUTE,
-                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
-            ),
-            (
-                Method::DELETE,
-                ROUTES.observations,
-                IpAddr::V4(Ipv4Addr::new(10, 201, 1, 1)),
-            ),
-        ] {
-            let refused = send_reset(&site, &method, path, peer);
-            assert_eq!(
-                refused.status,
-                StatusCode::FORBIDDEN,
-                "online {method} {path} {peer}"
-            );
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap(),
-                serde_json::json!({ "error": "observations_reset_refused" })
-            );
-        }
-        assert_eq!(observations.reports_of("catalog/1").len(), 1);
+        let reply = send_reset(&site, &method, path, raw_peer.parse().unwrap());
+        assert_reset_refused(&reply, &observations);
+    }
 
-        let loopback_ok = send_reset(
-            &site,
-            &Method::POST,
-            OBSERVATIONS_RESET_ROUTE,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        );
-        assert_eq!(loopback_ok.status, StatusCode::NO_CONTENT);
+    #[rstest]
+    #[case::ipv4_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    #[case::ipv6_loopback(IpAddr::V6(Ipv6Addr::LOCALHOST))]
+    #[case::ipv4_mapped_loopback("::ffff:127.0.0.1".parse().unwrap())]
+    fn online_copy_allows_loopback_reset(#[case] peer: IpAddr) {
+        let config = online::Config::parse("[klaro]\n").expect("valid minimal online config");
+        let online = Online::new(&config, |_| None).expect("online state builds");
+        let (site, observations) = test_site(CopyState::Online(Box::new(online)));
+        record_sample_observation(&observations);
+
+        let reply = send_reset(&site, &Method::POST, OBSERVATIONS_RESET_ROUTE, peer);
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
         assert!(observations.reports_of("catalog/1").is_empty());
     }
 }

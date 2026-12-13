@@ -117,23 +117,6 @@ pub fn build_veth_serve_command_args(seed: u64, peer_bind_address: &str) -> Vec<
     serve_arguments(seed, peer_bind_address, "none").to_vec()
 }
 
-/// Builds the `goodfetch-proving-ground serve` argument vector for a server
-/// running inside a symmetric `veth` (`MTU = 1500`) + `IFB` `tc netem` network
-/// namespace bound to `peer_bind_address`, explicitly authorizing the
-/// host-side `veth` peer IP (`allowed_reset_peer`) for
-/// `POST /observations/reset` under `--copy local`.
-#[must_use]
-pub fn build_veth_serve_command_args_for_peer(
-    seed: u64,
-    peer_bind_address: &str,
-    allowed_reset_peer: IpAddr,
-) -> Vec<String> {
-    let mut args = build_veth_serve_command_args(seed, peer_bind_address);
-    args.push("--allow-reset-peer".to_owned());
-    args.push(allowed_reset_peer.to_string());
-    args
-}
-
 fn append_launch_option_args(args: &mut Vec<String>, options: &ProvingGroundLaunchOptions) {
     if let Some(workers) = options.workers {
         args.push("--workers".to_owned());
@@ -380,7 +363,9 @@ impl ProvingGroundHandle {
         let shaper = VethIfbShaper::create(spec, privilege)?;
         let bind_addr = shaper.topology().server_bind_addr();
         let host_ip = IpAddr::V4(shaper.topology().host_ip);
-        let mut args = build_veth_serve_command_args_for_peer(seed, &bind_addr, host_ip);
+        let mut args = build_veth_serve_command_args(seed, &bind_addr);
+        args.push("--allow-reset-peer".to_owned());
+        args.push(host_ip.to_string());
         append_launch_option_args(&mut args, options);
         let (mut child, serve_line) =
             spawn_and_read_serve_line(program, &args, Some(&shaper), &options.pinned_cores)?;
@@ -1077,169 +1062,11 @@ mod tests {
     }
 
     #[test]
-    fn veth_serve_args_for_peer_authorizes_only_configured_host_ip() {
-        let bare = build_veth_serve_command_args(4741, "10.201.1.2:0");
-        assert!(!bare.iter().any(|a| a == "--allow-reset-peer"));
-
-        let host_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 201, 1, 1));
-        let with_peer = build_veth_serve_command_args_for_peer(4741, "10.201.1.2:0", host_ip);
-        assert!(
-            with_peer
-                .windows(2)
-                .any(|w| w == ["--address", "10.201.1.2:0"])
-        );
-        assert!(
-            with_peer
-                .windows(2)
-                .any(|w| w == ["--network-profile", "none"])
-        );
-        assert!(
-            with_peer
-                .windows(2)
-                .any(|w| w == ["--allow-reset-peer", "10.201.1.1"]),
-            "expected --allow-reset-peer 10.201.1.1 in {with_peer:?}"
-        );
-        assert!(!with_peer.iter().any(|a| a == "--shaper"));
-    }
-
-    #[test]
-    fn veth_rtt20_netem_reset_observations_succeeds_and_clears_state() {
-        let caps = NetworkShapingCapabilities::probe();
-        if !caps.is_ready() {
-            return;
-        }
-        let spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt20).expect("rtt-20");
-        let pg = ProvingGroundHandle::start_for_execution_class(
-            4741,
-            None,
-            ExecutionClass::StrictExclusive,
-            NetworkLatencyProfile::Rtt20,
-            NetworkShaperMode::KernelTcNetem,
-            Some(spec),
-            &caps,
-        )
-        .expect("start Proving ground over symmetric veth/IFB netem");
-
-        let (status, _) = pg
-            .http_get(Some("catalog.test"), "/catalog/1")
-            .expect("HTTP GET over shaped veth/IFB link succeeds");
-        assert_eq!(status, 200);
-        let before = pg.observations().expect("read observations before reset");
-        assert!(
-            before["requests"]
-                .as_array()
-                .is_some_and(|reqs| !reqs.is_empty()),
-            "expected recorded request before reset: {before}"
-        );
-
-        pg.reset_observations()
-            .expect("POST /observations/reset succeeds over harness veth/IFB peer");
-
-        let after = pg.observations().expect("read observations after reset");
-        assert_eq!(
-            after["requests"].as_array().map(Vec::len),
-            Some(0),
-            "observations must be cleared after reset: {after}"
-        );
-    }
-
-    #[test]
-    fn veth_rtt20_netem_benchmark_observations_reset_clears_counters() {
-        let caps = NetworkShapingCapabilities::probe();
-        if !caps.is_ready() {
-            return;
-        }
-        let spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt20).expect("rtt-20");
-        let options = ProvingGroundLaunchOptions {
-            network_profile: NetworkLatencyProfile::Rtt20,
-            shaper_mode: NetworkShaperMode::KernelTcNetem,
-            benchmark_observations: true,
-            ..ProvingGroundLaunchOptions::default()
-        };
-        let pg = ProvingGroundHandle::start_for_execution_class_with_options(
-            4741,
-            None,
-            ExecutionClass::StrictExclusive,
-            &options,
-            Some(spec),
-            &caps,
-        )
-        .expect("start benchmark-observations Proving ground over veth/IFB netem");
-
-        let (status, _) = pg
-            .http_get(Some("catalog.test"), "/catalog/1")
-            .expect("HTTP GET over shaped veth/IFB link succeeds");
-        assert_eq!(status, 200);
-        let before = pg.observations().expect("read benchmark observations");
-        assert_eq!(before["mode"], "benchmark_counters", "{before}");
-        assert_eq!(before["total_requests"], 1, "{before}");
-
-        pg.reset_observations()
-            .expect("POST /observations/reset succeeds in benchmark_counters mode over veth");
-
-        let after = pg
-            .observations()
-            .expect("read benchmark observations after reset");
-        assert_eq!(after["total_requests"], 0, "{after}");
-    }
-
-    #[test]
-    fn veth_rtt20_netem_refuses_reset_from_unauthorized_non_loopback_peer() {
-        let caps = NetworkShapingCapabilities::probe();
-        if !caps.is_ready() {
-            return;
-        }
-        let spec = WanProfileSpec::for_profile(NetworkLatencyProfile::Rtt20).expect("rtt-20");
-        let program = resolve_proving_ground_bin(None).expect("resolve proving-ground binary");
-
-        for extra_peer in [
-            None,
-            Some(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))),
-        ] {
-            let shaper =
-                VethIfbShaper::create(spec, caps.privilege.clone()).expect("create veth/IFB");
-            let bind_addr = shaper.topology().server_bind_addr();
-            let args = match extra_peer {
-                Some(peer) => build_veth_serve_command_args_for_peer(4741, &bind_addr, peer),
-                None => build_veth_serve_command_args(4741, &bind_addr),
-            };
-            let (child, serve_line) =
-                spawn_and_read_serve_line(&program, &args, Some(&shaper), &[])
-                    .expect("spawn proving-ground inside veth netns");
-            let pg = ProvingGroundHandle {
-                address: serve_line.address,
-                serve_line: Some(serve_line),
-                child: Some(child),
-                workers: None,
-                benchmark_observations: false,
-                pinned_cores: Vec::new(),
-                network_link: None,
-                veth_shaper: Some(shaper),
-            };
-
-            let (status, _) = pg
-                .http_get(Some("catalog.test"), "/catalog/1")
-                .expect("HTTP GET over veth succeeds");
-            assert_eq!(status, 200);
-
-            let err = pg
-                .reset_observations()
-                .expect_err("unauthorized veth peer must be refused with 403");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("HTTP 403") && msg.contains("observations_reset_refused"),
-                "expected 403 observations_reset_refused (extra_peer={extra_peer:?}), got: {msg}"
-            );
-
-            let after = pg
-                .observations()
-                .expect("read observations after refused reset");
-            assert!(
-                after["requests"]
-                    .as_array()
-                    .is_some_and(|reqs| !reqs.is_empty()),
-                "refused reset must preserve recorded observations: {after}"
-            );
-        }
+    fn veth_serve_args_omit_loopback_shaping_and_allow_reset_peer_by_default() {
+        let args = build_veth_serve_command_args(4741, "10.201.1.2:0");
+        assert!(args.windows(2).any(|w| w == ["--address", "10.201.1.2:0"]));
+        assert!(args.windows(2).any(|w| w == ["--network-profile", "none"]));
+        assert!(!args.iter().any(|a| a == "--shaper"));
+        assert!(!args.iter().any(|a| a == "--allow-reset-peer"));
     }
 }

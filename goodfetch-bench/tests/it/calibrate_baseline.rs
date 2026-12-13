@@ -1717,3 +1717,94 @@ mod strict_plan_verification {
         );
     }
 }
+
+#[test]
+fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycles() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive_dir = dir.path().join("archive");
+    let _report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0-r2.lock")),
+            archive_dir: Some(archive_dir.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("dry-run produces template trials");
+    let trials = parse_ndjson(
+        &std::fs::read_to_string(archive_dir.join("trials.ndjson")).expect("read trials.ndjson"),
+    )
+    .expect("parse trials");
+    let template = build_views(&trials, &ComputeRateCard::default_public())
+        .expect("build views")
+        .into_iter()
+        .next()
+        .expect("at least one view");
+
+    let make_spider_view = |allocator: &str, throughput: f64| {
+        let mut v = template.clone();
+        "foxhound".clone_into(&mut v.product);
+        "raw".clone_into(&mut v.family);
+        "spider".clone_into(&mut v.arm);
+        v.compile_axis = CompileAxis::Peak;
+        v.guarantee_axis = GuaranteeAxis::Default;
+        v.allocator = Some(allocator.to_owned());
+        v.view1_raw.throughput_verified_per_sec = throughput;
+        v
+    };
+    let mut cold_collie = template.clone();
+    "collie".clone_into(&mut cold_collie.product);
+    "browser".clone_into(&mut cold_collie.family);
+    "collie".clone_into(&mut cold_collie.arm);
+    cold_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Cold;
+    cold_collie.view1_raw.throughput_verified_per_sec = 12.5;
+    let mut warm_collie = cold_collie.clone();
+    warm_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Warm;
+    warm_collie.view1_raw.throughput_verified_per_sec = 42.5;
+
+    let mut alt_profile = warm_collie.clone();
+    alt_profile.settings_profile = Some("custom-profile".to_owned());
+    alt_profile.view1_raw.throughput_verified_per_sec = 77.0;
+
+    let mut alt_size = warm_collie.clone();
+    alt_size.workload_size = Some(100);
+    alt_size.view1_raw.throughput_verified_per_sec = 88.0;
+
+    let views = vec![
+        make_spider_view("system", 210.0),
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("mimalloc", 260.0),
+        cold_collie,
+        warm_collie,
+        alt_profile,
+        alt_size,
+    ];
+    let metrics = extract_checkpoint_metrics(&views)
+        .expect("multi-allocator Spider and Cold/Warm lifecycle views must not collide");
+    assert_eq!(metrics.len(), views.len());
+    for expected_fragment in [
+        ".system.",
+        ".jemalloc.",
+        ".mimalloc.",
+        ".cold.",
+        ".warm.",
+        ".custom-profile.",
+        ".n100.",
+    ] {
+        assert!(
+            metrics.keys().any(|k| k.contains(expected_fragment)),
+            "expected checkpoint metric key fragment `{expected_fragment}` in {:?}",
+            metrics.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Identical duplicate views (including same allocator and lifecycle) must still fail closed.
+    let dup_err = extract_checkpoint_metrics(&[
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("jemalloc", 241.0),
+    ])
+    .expect_err("identical duplicate Spider allocator view must still fail closed");
+    assert!(dup_err.to_string().contains("duplicate checkpoint metric"));
+}

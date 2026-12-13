@@ -73,11 +73,20 @@ struct SpiderGuaranteeScope<'a> {
 }
 type VersionTrackScope<'a> = (&'a str, CompileAxis, GuaranteeAxis, u32);
 
+#[derive(Clone, Copy)]
+struct BinaryOwnerRecord<'a> {
+    first_arm: &'a str,
+    first_axis: CompileAxis,
+    first_party: bool,
+    all_declared: bool,
+    seen_distinct_arm: bool,
+}
+
 struct AuditAccumulator<'a> {
     violations: Vec<ProvenanceViolation>,
     excluded_tools: Vec<ExcludedRecoveryTool>,
     seen_excluded: BTreeSet<(String, String)>,
-    binary_owners: BTreeMap<String, (&'a str, CompileAxis, bool)>,
+    binary_owners: BTreeMap<String, BinaryOwnerRecord<'a>>,
     pair_sandboxes: BTreeMap<PlannedBlockJoinKey, Vec<(&'a str, SandboxCondition)>>,
     pair_matched_guarantees: BTreeMap<PlannedBlockJoinKey, Vec<(&'a str, BTreeSet<String>)>>,
     pair_cache_states: BTreeMap<PlannedBlockJoinKey, BTreeSet<CacheStatePair>>,
@@ -262,31 +271,71 @@ impl<'a> AuditAccumulator<'a> {
                     .filter(|s| !s.is_empty())
             });
         if let Some(identity) = bin_key {
-            if let Some((prev_arm, prev_axis, prev_declared)) = self.binary_owners.get_mut(identity)
-            {
-                let distinct_owner = *prev_arm != base_arm || *prev_axis != rec.key.compile_axis;
-                if distinct_owner && (!*prev_declared || !prov.declared_shared_binary) {
-                    let prev_arm_str = *prev_arm;
-                    let prev_axis_val = *prev_axis;
-                    self.push_violation(
-                        ProvenanceViolationKind::UndeclaredBinaryReuse,
-                        rec.key.arm.clone(),
-                        rec.family.clone(),
-                        format!(
-                            "undeclared binary reuse: `{identity}` was used for both `{prev_arm_str}:{}` and `{base_arm}:{}`",
-                            prev_axis_val.label(),
-                            rec.key.compile_axis.label()
-                        ),
-                    );
-                } else if !distinct_owner {
-                    *prev_declared &= prov.declared_shared_binary;
-                }
+            self.check_binary_reuse(rec, base_arm, first_party, prov, identity);
+        }
+    }
+
+    fn check_binary_reuse(
+        &mut self,
+        rec: &'a Layer3TrialRecord,
+        base_arm: &'a str,
+        first_party: bool,
+        prov: &TrialProvenance,
+        identity: &str,
+    ) {
+        let violation_msg = if let Some(owner) = self.binary_owners.get_mut(identity) {
+            if owner.first_axis != rec.key.compile_axis {
+                Some(format!(
+                    "undeclared binary reuse across compile axes: `{identity}` was used for both `{}:{}` and `{base_arm}:{}`",
+                    owner.first_arm,
+                    owner.first_axis.label(),
+                    rec.key.compile_axis.label()
+                ))
+            } else if owner.first_arm != base_arm {
+                owner.seen_distinct_arm = true;
+                let invalid = owner.first_party != first_party
+                    || !owner.all_declared
+                    || !prov.declared_shared_binary;
+                owner.all_declared &= prov.declared_shared_binary;
+                invalid.then(|| {
+                    format!(
+                        "undeclared binary reuse: `{identity}` was used for both `{}:{}` and `{base_arm}:{}`",
+                        owner.first_arm,
+                        owner.first_axis.label(),
+                        rec.key.compile_axis.label()
+                    )
+                })
             } else {
-                self.binary_owners.insert(
-                    identity.to_owned(),
-                    (base_arm, rec.key.compile_axis, prov.declared_shared_binary),
-                );
+                let invalid = owner.seen_distinct_arm && !prov.declared_shared_binary;
+                owner.all_declared &= prov.declared_shared_binary;
+                invalid.then(|| {
+                    format!(
+                        "undeclared binary reuse: `{identity}` was shared with another arm on `{}` without `declared_shared_binary` on `{base_arm}:{}`",
+                        owner.first_axis.label(),
+                        rec.key.compile_axis.label()
+                    )
+                })
             }
+        } else {
+            self.binary_owners.insert(
+                identity.to_owned(),
+                BinaryOwnerRecord {
+                    first_arm: base_arm,
+                    first_axis: rec.key.compile_axis,
+                    first_party,
+                    all_declared: prov.declared_shared_binary,
+                    seen_distinct_arm: false,
+                },
+            );
+            None
+        };
+        if let Some(msg) = violation_msg {
+            self.push_violation(
+                ProvenanceViolationKind::UndeclaredBinaryReuse,
+                rec.key.arm.clone(),
+                rec.family.clone(),
+                msg,
+            );
         }
     }
 

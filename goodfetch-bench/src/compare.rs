@@ -2428,7 +2428,7 @@ fn build_trial_provenance(
         binary_target_triple,
         binary_path,
         binary_sha256,
-        declared_shared_binary: false,
+        declared_shared_binary: first_party && shipped_for_axis.is_some(),
         used_linked_fallback,
         undeclared_binary_reuse: false,
         requested_executable_cache: Some(requested_cache),
@@ -5810,6 +5810,191 @@ done\n",
                 .failed_reason
                 .as_deref()
                 .is_some_and(|r| r.contains("rendered_lifetime"))
+        );
+    }
+
+    fn test_host_with_shipped_binaries(base_sha: &str, peak_sha: &str) -> HostIdentity {
+        let make =
+            |axis: CompileAxis, path: &str, sha256: &str, allocator: &str| VerifiedShippedBinary {
+                axis,
+                path: PathBuf::from(path),
+                sha256: sha256.to_owned(),
+                build_info: ShippedBinaryBuildInfo {
+                    target_triple: crate::types::SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+                    profile: if axis == CompileAxis::Base {
+                        "release".to_owned()
+                    } else {
+                        "release-peak".to_owned()
+                    },
+                    allocator: allocator.to_owned(),
+                    pgo_corpus_sha256: (axis == CompileAxis::Peak)
+                        .then(|| "sha256:heldout-pgo".to_owned()),
+                    symbol_ordering: axis == CompileAxis::Peak,
+                    commit_sha: "707f6eabbf".to_owned(),
+                    tree_dirty: false,
+                },
+            };
+        let mut host = test_host_identity();
+        ShippedBinariesMetadata {
+            base: Some(make(
+                CompileAxis::Base,
+                "/opt/goodfetch/goodfetch-base",
+                base_sha,
+                "system",
+            )),
+            peak: Some(make(
+                CompileAxis::Peak,
+                "/opt/goodfetch/goodfetch-peak",
+                peak_sha,
+                "mimalloc",
+            )),
+        }
+        .record_into_host(&mut host)
+        .expect("record shipped binaries");
+        host
+    }
+
+    fn test_minimal_ok_spec_and_exec() -> (AdapterTrialSpec, AdapterTrialExecution) {
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://127.0.0.1:8080/page/0".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 1,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.1,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 1,
+                items: Vec::new(),
+                browser_launched: false,
+                elapsed_ms: 100.0,
+                collie_actions: None,
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
+            }),
+            diagnostic: None,
+        };
+        (spec, exec)
+    }
+
+    #[test]
+    fn r1_first_party_arms_sharing_shipped_axis_binary_pass_provenance_and_cross_axis_fails() {
+        let ws = default_workspace_root();
+        let reg = default_registry_dir(&ws);
+        let fox_comp = load_competitor_dir(&reg.join("foxhound"), &ws).expect("load foxhound");
+        let collie_comp = load_competitor_dir(&reg.join("collie"), &ws).expect("load collie");
+        let req = test_compare_request(ws, "raw", "foxhound", 1, 4749);
+        let host =
+            test_host_with_shipped_binaries("sha256:base-shipped-bin", "sha256:peak-shipped-bin");
+        let (spec, exec) = test_minimal_ok_spec_and_exec();
+
+        let mut records = Vec::new();
+        for axis in [CompileAxis::Base, CompileAxis::Peak] {
+            for (comp, arm, scenario) in [
+                (&fox_comp, "foxhound", "raw"),
+                (&collie_comp, "collie", "browser"),
+                (&collie_comp, "collie-guard-off", "collie"),
+            ] {
+                let mut rec = build_trial_record(
+                    &req,
+                    "707f6eabbf",
+                    &host,
+                    comp,
+                    arm,
+                    scenario,
+                    axis,
+                    GuaranteeAxis::Matched,
+                    0,
+                    &format!("{arm}-{}-b0", axis.label()),
+                    &spec,
+                    &exec,
+                    None,
+                    None,
+                    &InvalidationState::Valid,
+                );
+                assert!(
+                    rec.provenance
+                        .as_ref()
+                        .expect("prov")
+                        .declared_shared_binary,
+                    "first-party shipped binary on `{arm}:{}` must declare shared binary usage",
+                    axis.label()
+                );
+                rec.provenance
+                    .as_mut()
+                    .expect("prov")
+                    .declared_guarantees
+                    .clear();
+                records.push(rec);
+            }
+        }
+        let audit = crate::views::audit_trials_provenance(
+            &records,
+            crate::types::ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            audit.claim_eligible && audit.violations.is_empty(),
+            "first-party arms sharing the shipped binary on the same compile axis must pass provenance audit: {:?}",
+            audit.violations
+        );
+
+        // Reusing the SAME shipped binary digest across Base and Peak must still fail closed.
+        let bad_host = test_host_with_shipped_binaries(
+            "sha256:duplicate-across-axes",
+            "sha256:duplicate-across-axes",
+        );
+        let cross_records: Vec<_> = [CompileAxis::Base, CompileAxis::Peak]
+            .into_iter()
+            .map(|axis| {
+                build_trial_record(
+                    &req,
+                    "707f6eabbf",
+                    &bad_host,
+                    &fox_comp,
+                    "foxhound",
+                    "raw",
+                    axis,
+                    GuaranteeAxis::Matched,
+                    0,
+                    &format!("fox-{}-b0", axis.label()),
+                    &spec,
+                    &exec,
+                    None,
+                    None,
+                    &InvalidationState::Valid,
+                )
+            })
+            .collect();
+        let cross_axis_audit = crate::views::audit_trials_provenance(
+            &cross_records,
+            crate::types::ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            !cross_axis_audit.claim_eligible
+                && cross_axis_audit.violations.iter().any(|v| {
+                    v.kind == crate::types::ProvenanceViolationKind::UndeclaredBinaryReuse
+                }),
+            "reusing identical shipped binary across Base and Peak must fail closed even with declared_shared_binary: {:?}",
+            cross_axis_audit.violations
         );
     }
 }

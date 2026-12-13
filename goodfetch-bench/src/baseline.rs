@@ -1629,9 +1629,10 @@ fn synthesize_baseline_0_layer3_trials(
 }
 
 /// Extracts E-Divisive checkpoint metrics keyed by every experimental coordinate
-/// `(campaign, host_hard_hash, compile_axis, guarantee_axis, concurrency,
-/// network_profile, product, family, arm)` so RTT profiles, hosts, axes, and
-/// concurrencies never overwrite one another (`#4448`).
+/// `(campaign, host_hard_hash, compile_axis, guarantee_axis, lifecycle,
+/// concurrency, network_profile, product, family, arm, allocator,
+/// settings_profile, workload_size)` so RTT profiles, hosts, axes, lifecycles,
+/// allocators, and concurrencies never overwrite one another (`#4448`, `#4749`).
 ///
 /// # Errors
 ///
@@ -1649,17 +1650,36 @@ pub fn extract_checkpoint_metrics(
                 view.campaign, view.family, view.arm
             )));
         }
+        let allocator = view
+            .allocator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let settings_profile = view
+            .settings_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let workload_size = view
+            .workload_size
+            .map_or_else(|| "n-any".to_owned(), |n| format!("n{n}"));
         let key = format!(
-            "baseline0.{}.{}.{}.{}.c{}.{}.{}.{}.{}.verified_per_sec",
+            "baseline0.{}.{}.{}.{}.{}.c{}.{}.{}.{}.{}.{}.{}.{}.verified_per_sec",
             view.campaign,
             view.host_hard_hash,
             view.compile_axis.label(),
             view.guarantee_axis.label(),
+            view.lifecycle.label(),
             view.concurrency,
             view.network_profile.proving_ground_arg(),
             view.product,
             view.family,
             view.arm,
+            allocator,
+            settings_profile,
+            workload_size,
         );
         match metrics.entry(key) {
             Entry::Occupied(existing) => {

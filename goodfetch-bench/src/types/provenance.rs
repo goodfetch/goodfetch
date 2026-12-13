@@ -160,7 +160,8 @@ pub struct TrialProvenance {
     /// Content SHA-256 digest of the measured binary (detects undeclared reuse across axes/arms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_sha256: Option<String>,
-    /// `true` only when sharing one binary across distinct axes/arms was explicitly declared.
+    /// `true` only when sharing one binary across distinct sibling arms on the same compile axis
+    /// was explicitly declared (cross-axis `Base`/`Peak` reuse is always rejected).
     #[serde(default)]
     pub declared_shared_binary: bool,
     /// `true` when the trial fell back to an in-process linked engine instead of a shipped binary.

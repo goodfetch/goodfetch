@@ -8306,3 +8306,191 @@ mod adversarial_disproval_regressions {
         );
     }
 }
+
+mod round2_disproval_regressions {
+    use crate::common::TrialBuilder;
+    use goodfetch_bench::competitor::CompileAxis;
+    use goodfetch_bench::types::{ExecutionClass, ProvenanceViolationKind};
+    use goodfetch_bench::views::audit_trials_provenance;
+
+    #[test]
+    fn r1_shared_binary_same_axis_first_party_passes_while_cross_axis_mixed_and_trailing_fail() {
+        // 1. First-party sibling arms sharing one shipped binary on the same compile axis pass.
+        let mut fox = TrialBuilder::new("raw", "foxhound", "foxhound", 0)
+            .compile_axis(CompileAxis::Base)
+            .build();
+        let mut collie = TrialBuilder::new("browser", "collie", "collie", 0)
+            .compile_axis(CompileAxis::Base)
+            .build();
+        let mut guard_off = TrialBuilder::new("collie", "collie", "collie-guard-off", 0)
+            .compile_axis(CompileAxis::Base)
+            .build();
+        for rec in [&mut fox, &mut collie, &mut guard_off] {
+            let prov = rec.provenance.as_mut().expect("prov");
+            prov.binary_sha256 = Some("sha256:shipped-base-bin".to_owned());
+            prov.declared_shared_binary = true;
+            prov.declared_guarantees.clear();
+        }
+        let ok_audit = audit_trials_provenance(
+            &[fox.clone(), collie.clone(), guard_off],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            ok_audit.claim_eligible && ok_audit.violations.is_empty(),
+            "first-party sibling arms sharing one Base binary must pass: {:?}",
+            ok_audit.violations
+        );
+
+        // 2. Cross-axis (Base vs Peak) reuse fails closed even when both declare shared binary.
+        let mut peak_fox = fox.clone();
+        peak_fox.key.compile_axis = CompileAxis::Peak;
+        peak_fox.key.attempt_id = "peak-reuse".to_owned();
+        let cross_axis =
+            audit_trials_provenance(&[fox.clone(), peak_fox], ExecutionClass::StrictExclusive);
+        assert!(
+            !cross_axis.claim_eligible
+                && cross_axis
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == ProvenanceViolationKind::UndeclaredBinaryReuse),
+            "Base and Peak sharing identical binary must fail even with bilateral declared_shared_binary: {:?}",
+            cross_axis.violations
+        );
+
+        // 3. First-party and rival sharing identical binary on same axis fails closed.
+        let mut rival = TrialBuilder::new("raw", "foxhound", "scrapy", 0)
+            .compile_axis(CompileAxis::Base)
+            .build();
+        let rival_prov = rival.provenance.as_mut().expect("prov");
+        rival_prov.binary_sha256 = Some("sha256:shipped-base-bin".to_owned());
+        rival_prov.declared_shared_binary = true;
+        rival_prov.declared_guarantees.clear();
+        let mixed = audit_trials_provenance(&[fox.clone(), rival], ExecutionClass::StrictExclusive);
+        assert!(
+            !mixed.claim_eligible
+                && mixed
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == ProvenanceViolationKind::UndeclaredBinaryReuse),
+            "first-party and rival sharing identical binary must fail closed: {:?}",
+            mixed.violations
+        );
+
+        // 4. Trailing undeclared trial from the first arm after sharing fails closed.
+        let mut trailing_undeclared = fox.clone();
+        trailing_undeclared.key.attempt_id = "block-1".to_owned();
+        trailing_undeclared.key.block = 1;
+        trailing_undeclared
+            .provenance
+            .as_mut()
+            .expect("prov")
+            .declared_shared_binary = false;
+        let trailing = audit_trials_provenance(
+            &[fox, collie, trailing_undeclared],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            !trailing.claim_eligible
+                && trailing
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == ProvenanceViolationKind::UndeclaredBinaryReuse),
+            "trailing undeclared trial after binary sharing must fail closed: {:?}",
+            trailing.violations
+        );
+    }
+
+    #[test]
+    fn r3_core_competitor_manifests_match_declared_guarantees_on_paired_scenarios() {
+        use goodfetch_bench::competitor::{
+            CompetitorTier, GuaranteeAxis, default_registry_dir, default_workspace_root,
+            discover_competitors,
+        };
+        use std::collections::BTreeSet;
+
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws)
+            .expect("discover committed competitors");
+        let core: Vec<_> = all
+            .into_iter()
+            .filter(|c| c.manifest.tier == CompetitorTier::Core)
+            .collect();
+        assert!(
+            !core.is_empty(),
+            "expected committed core competitors in registry"
+        );
+
+        for scenario in [
+            "raw",
+            "polite",
+            "realistic",
+            "handled",
+            "browser",
+            "collie",
+            "rendered",
+        ] {
+            let supporting: Vec<(&str, BTreeSet<String>)> = core
+                .iter()
+                .filter_map(|comp| {
+                    let cap = comp.manifest.scenarios.get(scenario)?;
+                    cap.supported.then(|| {
+                        let set: BTreeSet<String> = cap
+                            .guarantees
+                            .iter()
+                            .map(|g| g.label().to_owned())
+                            .collect();
+                        (comp.manifest.name.as_str(), set)
+                    })
+                })
+                .collect();
+            assert!(
+                supporting.len() >= 2,
+                "expected at least 2 core competitors supporting `{scenario}`, got {supporting:?}"
+            );
+            let (first_arm, first_set) = &supporting[0];
+            assert!(
+                !first_set.is_empty(),
+                "core scenario `{scenario}` arm `{first_arm}` must declare non-empty guarantees"
+            );
+            for (arm, set) in &supporting[1..] {
+                assert_eq!(
+                    set, first_set,
+                    "core scenario `{scenario}` declared guarantee mismatch between `{first_arm}` and `{arm}`"
+                );
+            }
+        }
+
+        // End-to-end provenance parity across all core browser competitors under Matched.
+        let browser_trials: Vec<_> = core
+            .iter()
+            .filter_map(|comp| {
+                let cap = comp.manifest.scenarios.get("browser")?;
+                if !cap.supported {
+                    return None;
+                }
+                let mut rec = TrialBuilder::new("browser", "collie", &comp.manifest.name, 0)
+                    .compile_axis(CompileAxis::Base)
+                    .guarantee_axis(GuaranteeAxis::Matched)
+                    .build();
+                let prov = rec.provenance.as_mut().expect("prov");
+                prov.declared_guarantees = cap
+                    .guarantees
+                    .iter()
+                    .map(|g| g.label().to_owned())
+                    .collect();
+                Some(rec)
+            })
+            .collect();
+        assert_eq!(
+            browser_trials.len(),
+            3,
+            "expected collie, playwright, and puppeteer-stagehand on core browser scenario"
+        );
+        let audit = audit_trials_provenance(&browser_trials, ExecutionClass::StrictExclusive);
+        assert!(
+            audit.claim_eligible && audit.violations.is_empty(),
+            "core browser competitors under Matched must pass provenance guarantee parity: {:?}",
+            audit.violations
+        );
+    }
+}

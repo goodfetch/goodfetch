@@ -64,7 +64,7 @@ When an action has already reached the site (for example a click, form fill, scr
 ### Handling `session_persistence_failed`
 
 ```ts
-import { SessionPersistenceFailedError } from "@goodfetch/collie";
+import { SessionPersistenceFailedError } from "{{npm}}";
 
 try {
   await page.click("#submit");
@@ -80,7 +80,7 @@ try {
 ```
 
 ```python
-from goodfetch_collie import SessionPersistenceFailedError
+from goodfetch_collie_client.generated.errors import SessionPersistenceFailedError
 
 try:
     await page.click("#submit")

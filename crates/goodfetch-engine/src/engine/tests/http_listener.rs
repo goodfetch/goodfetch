@@ -1830,12 +1830,7 @@ fn get_events_withholds_held_scope_telemetry_from_sse_as_model_surface() {
     );
 }
 
-/// `POST /v1/rpc` projects `session_persistence_failed` with the same typed
-/// non-retryable JSON-RPC classification (`-32004`, `retryable: false`,
-/// `input_dispatched: true`, `recovery_confirmed: false`) as attached/socket
-/// callers, keeping pre-input refusals distinct (#4785).
-#[test]
-fn http_rpc_projects_session_persistence_failed_as_non_retryable() {
+fn session_persistence_http_contribution() -> Contribution {
     use goodfetch_protocol::page::SessionId;
     use goodfetch_protocol::page::session::{
         SESSION_NOT_SAVABLE, SESSION_PERSISTENCE_FAILED, SessionNotSavableDetails,
@@ -1875,9 +1870,7 @@ fn http_rpc_projects_session_persistence_failed_as_non_retryable() {
         arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
     };
 
-    let env = TestEnv::new();
-    let (options, http_dialer) = with_http_listener();
-    let contribution = Contribution::new("test-session-persistence-http")
+    Contribution::new("test-session-persistence-http")
         .with_handler(Handler::new(
             &OP_FAIL_PERSIST,
             |_params: Value, _ctx: CallContext| async move {
@@ -1909,8 +1902,23 @@ fn http_rpc_projects_session_persistence_failed_as_non_retryable() {
                     },
                 ))
             },
-        ));
-    let eng = engine_with(Product::Collie, Some(contribution));
+        ))
+}
+
+/// `POST /v1/rpc` projects `session_persistence_failed` with the same typed
+/// non-retryable JSON-RPC classification (`-32006`, `retryable: false`,
+/// `input_dispatched: true`, `recovery_confirmed: false`) as attached/socket
+/// callers, keeping pre-input refusals distinct (#4785).
+#[test]
+fn http_rpc_projects_session_persistence_failed_as_non_retryable() {
+    use goodfetch_protocol::page::session::SESSION_PERSISTENCE_FAILED;
+
+    let env = TestEnv::new();
+    let (options, http_dialer) = with_http_listener();
+    let eng = engine_with(
+        Product::Collie,
+        Some(session_persistence_http_contribution()),
+    );
     let (_, ((persist_status, persist_body), (refusal_status, refusal_body))) =
         served(&eng, &env, options, |_socket_dialer| async move {
             let (s1, _, b1) = send_http(

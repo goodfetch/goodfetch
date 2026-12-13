@@ -20,6 +20,10 @@
     reason = "test code, where STYLE.md allows unwrap"
 )]
 #![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#![expect(
     clippy::too_many_lines,
     reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
 )]
@@ -345,6 +349,7 @@ fn read_provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Covers: error:session_persistence_failed
 #[test]
 fn post_input_capture_failure_reports_non_retryable_without_repeating_action() {
     let _env = TestEnv::new();
@@ -498,6 +503,7 @@ fn post_input_capture_failure_reports_non_retryable_without_repeating_action() {
     );
 }
 
+/// Covers: error:session_persistence_failed
 #[test]
 fn post_input_storage_failure_reports_non_retryable_and_distinguishes_durable_from_observed() {
     let _env = TestEnv::new();
@@ -658,6 +664,7 @@ fn post_input_storage_failure_reports_non_retryable_and_distinguishes_durable_fr
     );
 }
 
+/// Covers: error:session_persistence_failed
 #[test]
 fn post_input_encryption_failure_reports_non_retryable_without_repeating_action() {
     let _env = TestEnv::new();
@@ -821,6 +828,7 @@ fn post_input_encryption_failure_reports_non_retryable_without_repeating_action(
     );
 }
 
+/// Covers: error:session_persistence_failed
 #[test]
 fn consent_scope_restart_loss_withholds_unsafe_save_and_retains_saved_identity() {
     let _env = TestEnv::new();
@@ -1071,6 +1079,7 @@ fn consent_scope_restart_loss_withholds_unsafe_save_and_retains_saved_identity()
     }
 }
 
+/// Covers: error:session_persistence_failed, error:session_not_savable, error:domain_not_allowed
 #[test]
 fn failed_explicit_save_retains_previous_saved_identity_and_keeps_pre_input_refusals_distinct() {
     let _env = TestEnv::new();

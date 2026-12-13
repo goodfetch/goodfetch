@@ -91,14 +91,20 @@
 //! Size: one concern, the online copy's vendor dispatch, Siteverify/ALTCHA/
 //! Anubis/edge verifiers, and verdict storage.
 
+mod ai_labyrinth;
+mod castle;
 mod config;
 mod consent;
 mod edge;
+mod friendly_captcha;
 mod recaptcha;
 mod trial;
 
+use self::ai_labyrinth::AiLabyrinth;
+use self::castle::Castle;
 pub(crate) use self::config::Config;
 use self::edge::EdgeVendor;
+use self::friendly_captcha::FriendlyCaptcha;
 use self::recaptcha::Recaptcha;
 use self::trial::TrialVerdicts;
 
@@ -179,6 +185,9 @@ pub(crate) enum Vendor {
     #[serde(rename = "cookieyes")]
     CookieYes,
     Klaro,
+    Castle,
+    AiLabyrinth,
+    FriendlyCaptcha,
 }
 
 impl Vendor {
@@ -207,6 +216,9 @@ impl Vendor {
             Self::Cookiebot => "cookiebot",
             Self::CookieYes => "cookieyes",
             Self::Klaro => "klaro",
+            Self::Castle => "castle",
+            Self::AiLabyrinth => "ai_labyrinth",
+            Self::FriendlyCaptcha => "friendly_captcha",
         }
     }
 }
@@ -397,6 +409,9 @@ enum Check {
     Anubis { key: Vec<u8> },
     Edge(EdgeVendor),
     Consent(consent::Prompt),
+    Castle(Castle),
+    AiLabyrinth(AiLabyrinth),
+    FriendlyCaptcha(FriendlyCaptcha),
 }
 
 impl Check {
@@ -408,6 +423,9 @@ impl Check {
             Self::Anubis { .. } => Vendor::Anubis,
             Self::Edge(edge) => edge.vendor(),
             Self::Consent(prompt) => prompt.vendor(),
+            Self::Castle(_) => Vendor::Castle,
+            Self::AiLabyrinth(_) => Vendor::AiLabyrinth,
+            Self::FriendlyCaptcha(_) => Vendor::FriendlyCaptcha,
         }
     }
 }
@@ -518,6 +536,21 @@ impl Online {
             checks.push(Check::Edge(edge));
         }
         checks.extend(consent::prompts(config).map(Check::Consent));
+        if let Some(section) = &config.castle {
+            checks.push(Check::Castle(Castle::new(
+                section,
+                read("castle", &section.secret_env)?,
+            )));
+        }
+        if config.ai_labyrinth.is_some() {
+            checks.push(Check::AiLabyrinth(AiLabyrinth::new()));
+        }
+        if let Some(section) = &config.friendly_captcha {
+            checks.push(Check::FriendlyCaptcha(FriendlyCaptcha::new(
+                section,
+                read("friendly_captcha", &section.secret_env)?,
+            )));
+        }
         let edge_secret = match &config.edge {
             Some(section) => Some(read("edge", &section.secret_env)?),
             None => None,
@@ -549,8 +582,13 @@ impl Online {
                 Check::Siteverify(siteverify) => {
                     siteverify.replayed.lock().clear();
                 }
-                Check::Recaptcha(_) | Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => {
-                }
+                Check::AiLabyrinth(labyrinth) => labyrinth.reset(),
+                Check::Recaptcha(_)
+                | Check::Anubis { .. }
+                | Check::Edge(_)
+                | Check::Consent(_)
+                | Check::Castle(_)
+                | Check::FriendlyCaptcha(_) => {}
             }
         }
     }
@@ -612,13 +650,23 @@ impl Online {
                 return Some((prompt.page(trial.as_deref()), None));
             }
             (Check::Consent(prompt), &Method::GET, Some("answer")) => prompt.answer(headers),
-            (Check::Consent(_), _, None | Some("answer")) => {
-                return Some((method_not_allowed(), None));
-            }
             (Check::Anubis { key }, &Method::GET, None) => anubis(key, headers),
-            (Check::Anubis { .. }, _, None) => return Some((method_not_allowed(), None)),
             (Check::Altcha(altcha), &Method::GET, Some("challenge")) => {
                 return Some((altcha.challenge(), None));
+            }
+            (Check::AiLabyrinth(_), &Method::GET, None) => {
+                return Some((AiLabyrinth::page(trial.as_deref()), None));
+            }
+            (Check::AiLabyrinth(labyrinth), &Method::GET, Some("trap")) => {
+                let (reply, mut trap_verdict) = labyrinth.enter_trap(trial.as_deref());
+                trap_verdict.trial.clone_from(&trial);
+                self.record_verdict(trial, &trap_verdict);
+                return Some((reply, Some(trap_verdict)));
+            }
+            (Check::Consent(_), _, None | Some("answer"))
+            | (Check::Anubis { .. }, _, None)
+            | (Check::AiLabyrinth(_), _, Some("trap")) => {
+                return Some((method_not_allowed(), None));
             }
             (Check::Anubis { .. } | Check::Consent(_), _, Some(_)) => return None,
             (_, &Method::GET, None) => return Some((page(check, trial.as_deref()), None)),
@@ -640,12 +688,38 @@ impl Online {
                 }
                 Check::Altcha(altcha) => altcha.verify(exchange::form_value(form(), "altcha")),
                 Check::Edge(edge) => self.edge(*edge, headers),
+                Check::Castle(castle) => {
+                    match exchange::form_value(form(), "castle_request_token")
+                        .filter(|token| !token.is_empty())
+                    {
+                        Some(token) => castle.verify(&self.client, &token, headers).await,
+                        None => Verdict::new(Vendor::Castle, Outcome::Failed, "missing_token"),
+                    }
+                }
+                Check::AiLabyrinth(labyrinth) => labyrinth.verify(trial.as_deref()),
+                Check::FriendlyCaptcha(friendly_captcha) => {
+                    match exchange::form_value(form(), "frc-captcha-response")
+                        .filter(|token| !token.is_empty())
+                    {
+                        Some(token) => friendly_captcha.verify(&self.client, &token).await,
+                        None => {
+                            Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "missing_token")
+                        }
+                    }
+                }
                 Check::Anubis { .. } | Check::Consent(_) => return None,
             },
             (_, _, None | Some("verify")) => return Some((method_not_allowed(), None)),
             _ => return None,
         };
         verdict.trial.clone_from(&trial);
+        self.record_verdict(trial, &verdict);
+        Some((verdict_page(&verdict), Some(verdict)))
+    }
+
+    /// Stores `verdict` in the per-trial bounded LRU when `trial` is set, else
+    /// replaces the vendor's latest unscoped verdict.
+    fn record_verdict(&self, trial: Option<String>, verdict: &Verdict) {
         if let Some(trial_id) = trial {
             self.trials
                 .lock()
@@ -655,7 +729,6 @@ impl Online {
             latest.retain(|kept| kept.vendor != verdict.vendor);
             latest.push(verdict.clone());
         }
-        Some((verdict_page(&verdict), Some(verdict)))
     }
 
     /// Asks the vendor's endpoint about `token`.
@@ -1070,7 +1143,11 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
         Check::Siteverify(siteverify) => siteverify.vendor.widget(&siteverify.site_key),
         Check::Recaptcha(recaptcha) => recaptcha.widget(),
         Check::Altcha(_) => altcha_widget(&suffix),
-        Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => String::new(),
+        Check::Castle(castle) => castle.widget(),
+        Check::FriendlyCaptcha(friendly_captcha) => friendly_captcha.widget(),
+        Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) | Check::AiLabyrinth(_) => {
+            String::new()
+        }
     };
     let mut page = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title></head><body>"
@@ -1092,6 +1169,31 @@ fn verdict_page(verdict: &Verdict) -> Reply {
     Reply::html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{outcome}</title></head><body><p id=\"verdict\">{outcome}</p></body></html>"
     ))
+}
+
+/// Reads an upstream vendor's HTTP response body up to [`ANSWER_LIMIT`],
+/// returning a fail-closed `Inconclusive` verdict on oversized or broken reads.
+pub(super) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    vendor: Vendor,
+) -> std::result::Result<Vec<u8>, Verdict> {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= ANSWER_LIMIT => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(bytes),
+            Ok(Some(_)) => {
+                return Err(Verdict::new(
+                    vendor,
+                    Outcome::Inconclusive,
+                    "answer_too_large",
+                ));
+            }
+            Err(_) => return Err(Verdict::new(vendor, Outcome::Inconclusive, "unreachable")),
+        }
+    }
 }
 
 /// `text` escaped for an HTML attribute.

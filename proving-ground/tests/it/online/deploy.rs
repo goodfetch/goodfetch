@@ -509,3 +509,51 @@ mode = "checkbox"
         );
     }
 }
+
+#[test]
+fn tier_a2_secrets_are_scoped_to_proving_ground_online_and_allowlisted_for_deploy_only() {
+    let workflow = workflow();
+    let passed: Vec<(&str, &str)> = workflow["jobs"]
+        .as_object()
+        .expect("`jobs` is a map")
+        .values()
+        .filter(|job| environment(job) == Some(ENVIRONMENT))
+        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
+        .filter_map(|step| step["env"].as_object())
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+        .collect();
+
+    let secrets_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/secrets.toml");
+    let secrets_table: toml::Table =
+        toml::from_str(&read(&secrets_path)).expect("ci/secrets.toml is TOML");
+    let entries = secrets_table["secret"]
+        .as_array()
+        .expect("`secret` is an array");
+
+    for name in [
+        "PROVING_GROUND_CASTLE_SECRET",
+        "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET",
+    ] {
+        let from_environment = format!("${{{{ secrets.{name} }}}}");
+        assert!(
+            passed.contains(&(name, from_environment.as_str())),
+            "workflow must pass `{name}` inside the protected `{ENVIRONMENT}` job"
+        );
+        let entry = entries
+            .iter()
+            .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("ci/secrets.toml must register `{name}`"));
+        let jobs: Vec<&str> = entry["jobs"]
+            .as_array()
+            .expect("`jobs` is an array")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(
+            jobs,
+            vec!["proving-ground-online.yml#deploy"],
+            "ci/secrets.toml must scope `{name}` to proving-ground-online.yml#deploy alone"
+        );
+    }
+}

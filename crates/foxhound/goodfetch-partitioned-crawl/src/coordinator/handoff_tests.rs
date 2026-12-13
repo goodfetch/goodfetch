@@ -2843,6 +2843,379 @@ async fn reconcile_withdrawn_target_unacked_preserves_newer_epoch_held_incoming(
     .await;
 }
 
+fn make_moving_handoff_item(url: &str) -> goodfetch_crawl::partition::DomainHandoffItem {
+    goodfetch_crawl::partition::DomainHandoffItem {
+        url: url.to_owned(),
+        label: "page".to_owned(),
+        payload: None,
+        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+        body: None,
+        key: None,
+        priority: 0,
+        forefront: false,
+        depth: 0,
+        domain_key: "moving.test".to_owned(),
+    }
+}
+
+async fn install_moving_handoff_from(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    target_run_id: &RunId,
+    from_member: &str,
+    from_partition: u32,
+    map_epoch: u64,
+    snapshot: DomainHandoffSnapshot,
+) -> HandoffDomainResponse {
+    let raw = session
+        .extension(PEER_HANDOFF_DOMAIN)
+        .handle(
+            from_member.to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(HandoffDomainRequest {
+                crawl_id: crawl_id.clone(),
+                from_partition,
+                from_member: from_member.to_owned(),
+                to_partition: 0,
+                to_run_id: target_run_id.clone(),
+                to_member: "lead".to_owned(),
+                map_epoch,
+                sender_run_epoch: 1,
+                snapshot,
+                refetch_stops: Vec::new(),
+                adopted: true,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    serde_json::from_value(raw).unwrap()
+}
+
+async fn publish_single_slot_map_without_holds(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    map_epoch: u64,
+) {
+    let req = PublishMapRequest {
+        crawl_id: crawl_id.clone(),
+        map: PartitionMap::new(
+            map_epoch,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: source_run_id.clone(),
+                peer_address: "lead:9671".to_owned(),
+            }],
+        ),
+        hold_incoming_domains: Vec::new(),
+        hold_incoming_from: BTreeMap::new(),
+        target_run_id: None,
+    };
+    session
+        .extension(PEER_PUBLISH_MAP)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(req).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn reconcile_unacked_withdrawn_move(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    to_member: &str,
+    to_partition: u32,
+    to_run_id: &RunId,
+    map_epoch: u64,
+) -> DrainDomainsResponse {
+    let raw = session
+        .extension(PEER_DRAIN_DOMAINS)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(DrainDomainsRequest {
+                crawl_id: crawl_id.clone(),
+                source_run_id: source_run_id.clone(),
+                source_partition: 0,
+                map_epoch,
+                moves: vec![DomainMove {
+                    domain_key: "moving.test".to_owned(),
+                    from_partition: 0,
+                    from_member: "lead".to_owned(),
+                    from_run_id: source_run_id.clone(),
+                    to_partition,
+                    to_member: to_member.to_owned(),
+                    to_run_id: to_run_id.clone(),
+                    to_peer_address: format!("{to_member}:9671"),
+                    map_epoch,
+                }],
+                reconcile_withdrawn_target: true,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    serde_json::from_value(raw).unwrap()
+}
+
+/// Regression for #4512 (Disprove R3 #1a): in `reconcile_withdrawn_target_moves`'s
+/// `None` branch, a fence with `fence.map_epoch <= map_epoch` can never belong
+/// to `withdrawn_member`'s later withdrawal (it belongs to an earlier unactivated
+/// incoming handoff, e.g. epoch 2 `worker-b -> lead`). Even when epoch-4
+/// `on_member_removed("worker-c")`'s `PublishMap` drops and `run_added_drain_batch`
+/// follows up with `PublishMap(epoch 4, hold_incoming_domains: [])` +
+/// `DrainDomains(map_epoch: 3, reconcile_withdrawn_target: true)`, `lead` MUST
+/// NEVER lift `worker-b`'s epoch-2 fence.
+#[rstest::rstest]
+#[case::publish_map_hold(false)]
+#[case::snapshot_installed(true)]
+#[tokio::test]
+async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
+    #[case] snapshot_installed: bool,
+) {
+    let crawl_id = RunId::parse("reconcile-r3-1a-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-r3-1a-p0").unwrap();
+    let withdrawn_c_run_id = RunId::parse("reconcile-r3-1a-p2").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: if snapshot_installed { 4521 } else { 4520 },
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            // Step 1: Epoch 2 `worker-b -> lead` places an unactivated fence.
+            if snapshot_installed {
+                let ack = install_moving_handoff_from(
+                    &session,
+                    &crawl_id,
+                    &source_run_id,
+                    "worker-b",
+                    1,
+                    2,
+                    DomainHandoffSnapshot {
+                        domain_key: "moving.test".to_owned(),
+                        seen_fingerprints: Vec::new(),
+                        pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
+                        domain_state: BTreeMap::new(),
+                    },
+                )
+                .await;
+                assert!(ack.acked);
+            } else {
+                publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 2, "worker-b")
+                    .await;
+            }
+
+            // Step 2: Epoch 3 `worker-c` joined (unacked) and withdrew at epoch 4;
+            // `on_member_removed`'s hold PublishMap dropped, so `run_added_drain_batch`
+            // sends bare PublishMap(epoch 4) + epoch-3 withdrawn-target reconcile.
+            publish_single_slot_map_without_holds(&session, &crawl_id, &source_run_id, 4).await;
+            let reconciled = reconcile_unacked_withdrawn_move(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                "worker-c",
+                2,
+                &withdrawn_c_run_id,
+                3,
+            )
+            .await;
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+
+            // Epoch-2 fence from `worker-b` MUST remain intact.
+            let fenced_err = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e4")])
+                .await
+                .expect_err(
+                    "epoch-3 withdrawn-target reconcile MUST NOT lift older epoch-2 held_incoming fence",
+                );
+            assert_eq!(fenced_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert_eq!(*session.moving_fetches.lock(), 0);
+            if snapshot_installed {
+                assert_eq!(
+                    count_sentinel(&session.run_file, "moving.test", "__goodfetch_held_incoming"),
+                    1,
+                    "epoch-2 durable __goodfetch_held_incoming sentinel must survive"
+                );
+            }
+
+            // Step 3: `worker-b`'s epoch-2 activation lifts its fence cleanly.
+            activate_moving_from(&session, &crawl_id, &source_run_id, "worker-b", 1, 2).await;
+            let admitted = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-after-b")])
+                .await
+                .expect("epoch-2 activation from worker-b must unfence moving.test");
+            assert_eq!(admitted, 1);
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
+/// Regression for #4512 (Disprove R3 #1b): when epoch-2 `worker-b -> lead`
+/// placed an unactivated `held_incoming` fence (with or without an installed
+/// snapshot) and epoch-4 `on_member_removed("worker-c")`'s `PublishMap` arrives
+/// with `hold_incoming_from: {"moving.test": "worker-c"}`, `record_held_incoming_fences`
+/// MUST preserve the prior unactivated source & `snapshot_installed` provenance so
+/// epoch-3 `reconcile_withdrawn_target_moves` (`None` branch for `worker-c`) does
+/// NOT overwrite and lift `worker-b`'s unactivated fence.
+#[rstest::rstest]
+#[case::prior_publish_map_hold(false)]
+#[case::prior_snapshot_installed(true)]
+#[tokio::test]
+async fn reconcile_withdrawn_target_unacked_preserves_prior_unactivated_source_provenance(
+    #[case] prior_snapshot_installed: bool,
+) {
+    let crawl_id = RunId::parse("reconcile-r3-1b-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-r3-1b-p0").unwrap();
+    let withdrawn_c_run_id = RunId::parse("reconcile-r3-1b-p2").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: if prior_snapshot_installed { 4523 } else { 4522 },
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            // Step 1: Epoch 2 `worker-b -> lead` places an unactivated fence.
+            if prior_snapshot_installed {
+                let ack = install_moving_handoff_from(
+                    &session,
+                    &crawl_id,
+                    &source_run_id,
+                    "worker-b",
+                    1,
+                    2,
+                    DomainHandoffSnapshot {
+                        domain_key: "moving.test".to_owned(),
+                        seen_fingerprints: Vec::new(),
+                        pending: vec![make_moving_handoff_item("https://moving.test/from-b")],
+                        domain_state: BTreeMap::new(),
+                    },
+                )
+                .await;
+                assert!(ack.acked);
+            } else {
+                publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 2, "worker-b")
+                    .await;
+            }
+
+            // Step 2: Epoch 4 `worker-c` withdrawal PublishMap arrives with
+            // `hold_incoming_from: {"moving.test": "worker-c"}`.
+            publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 4, "worker-c")
+                .await;
+
+            // Step 3: Epoch 3 withdrawn-target reconcile (`None` branch for `worker-c`)
+            // MUST NOT lift the fence because `worker-b`'s prior unactivated fence is
+            // still pending activation.
+            let reconciled = reconcile_unacked_withdrawn_move(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                "worker-c",
+                2,
+                &withdrawn_c_run_id,
+                3,
+            )
+            .await;
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+
+            let fenced_err = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e4")])
+                .await
+                .expect_err(
+                    "epoch-4 PublishMap from worker-c MUST NOT erase prior unactivated epoch-2 worker-b provenance",
+                );
+            assert_eq!(fenced_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert_eq!(*session.moving_fetches.lock(), 0);
+            if prior_snapshot_installed {
+                assert_eq!(
+                    count_sentinel(&session.run_file, "moving.test", "__goodfetch_held_incoming"),
+                    1,
+                    "epoch-2 durable __goodfetch_held_incoming sentinel must survive"
+                );
+            }
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
+/// Positive control for #4512: when `worker-c` is the sole unactivated
+/// `PublishMap` source at epoch 4 (`> map_epoch = 3`) with no snapshot installed,
+/// epoch-3 `reconcile_withdrawn_target_moves` (`None` branch) lifts the fence cleanly.
+#[tokio::test]
+async fn reconcile_withdrawn_target_unacked_lifts_sole_withdrawn_source_hold() {
+    let crawl_id = RunId::parse("reconcile-r3-1pos-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-r3-1pos-p0").unwrap();
+    let withdrawn_c_run_id = RunId::parse("reconcile-r3-1pos-p2").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4524,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 4, "worker-c")
+                .await;
+            let reconciled = reconcile_unacked_withdrawn_move(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                "worker-c",
+                2,
+                &withdrawn_c_run_id,
+                3,
+            )
+            .await;
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+
+            let admitted = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-sole")])
+                .await
+                .expect("sole withdrawn-target PublishMap hold must be lifted");
+            assert_eq!(admitted, 1);
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
 /// Regression for #4512 (Disprove #208 #4): if a concurrent map epoch bump or
 /// crawl removal beats `rebalance_crawl_for_added_member` after `new_slot` was
 /// already prepared and started on the added member, Lead MUST send best-effort

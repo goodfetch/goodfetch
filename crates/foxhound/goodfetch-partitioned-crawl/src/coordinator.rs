@@ -358,6 +358,38 @@ struct ReconcilerTable {
     active: BTreeMap<RunId, (u64, tokio::sync::watch::Sender<ReconcileControl>)>,
 }
 
+/// Unactivated source provenance accumulated across `held_incoming` fence
+/// placements on `(partition_run_id, domain_key)` until the fence is lifted
+/// or activated (#4512).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FenceSourceProvenance {
+    /// Every still-unactivated fence placement came from this single member.
+    Single(String),
+    /// At least one still-unactivated fence placement had an unknown source
+    /// (`None`) or multiple distinct members placed unactivated fences.
+    MultipleOrUnknown,
+}
+
+impl FenceSourceProvenance {
+    fn from_option(from_member: Option<String>) -> Self {
+        match from_member {
+            Some(member) => Self::Single(member),
+            None => Self::MultipleOrUnknown,
+        }
+    }
+
+    fn merge(&mut self, incoming: Option<String>) {
+        match (&*self, incoming) {
+            (Self::Single(existing), Some(member)) if *existing == member => {}
+            _ => *self = Self::MultipleOrUnknown,
+        }
+    }
+
+    fn is_sole_member(&self, member: &str) -> bool {
+        matches!(self, Self::Single(sole) if sole == member)
+    }
+}
+
 /// Tracked `held_incoming` fence metadata for `(partition_run_id, domain_key)`
 /// so delayed activations, older-epoch drained-source cleanups, and unacked
 /// withdrawn-target reconciliations never lift a newer epoch's or different
@@ -365,8 +397,9 @@ struct ReconcilerTable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeldIncomingFence {
     map_epoch: u64,
-    from_member: Option<String>,
-    snapshot_installed: bool,
+    earliest_epoch: u64,
+    sources: FenceSourceProvenance,
+    snapshot_installed_epoch: Option<u64>,
 }
 
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
@@ -1114,26 +1147,28 @@ impl State {
                     held_incoming_fences.remove(&victim);
                 }
             }
-            let incoming = HeldIncomingFence {
-                map_epoch,
-                from_member,
-                snapshot_installed,
-            };
+            let snapshot_installed_epoch = snapshot_installed.then_some(map_epoch);
+            let incoming_from = from_member;
             held_incoming_fences
                 .entry(key)
                 .and_modify(|existing| {
-                    if incoming.map_epoch > existing.map_epoch {
-                        *existing = incoming.clone();
-                    } else if incoming.map_epoch == existing.map_epoch {
-                        existing.snapshot_installed |= incoming.snapshot_installed;
-                        if incoming.from_member.is_some()
-                            && (incoming.snapshot_installed || existing.from_member.is_none())
-                        {
-                            existing.from_member.clone_from(&incoming.from_member);
-                        }
+                    existing.map_epoch = existing.map_epoch.max(map_epoch);
+                    existing.earliest_epoch = existing.earliest_epoch.min(map_epoch);
+                    if let Some(installed_epoch) = snapshot_installed_epoch {
+                        existing.snapshot_installed_epoch = Some(
+                            existing
+                                .snapshot_installed_epoch
+                                .map_or(installed_epoch, |prev| prev.max(installed_epoch)),
+                        );
                     }
+                    existing.sources.merge(incoming_from.clone());
                 })
-                .or_insert(incoming);
+                .or_insert_with(|| HeldIncomingFence {
+                    map_epoch,
+                    earliest_epoch: map_epoch,
+                    sources: FenceSourceProvenance::from_option(incoming_from),
+                    snapshot_installed_epoch,
+                });
         }
     }
 
@@ -1185,13 +1220,13 @@ impl State {
         let fence = registry
             .held_incoming_fences
             .get(&(source_run_id.clone(), domain_key.to_owned()))?;
-        if fence.map_epoch <= map_epoch {
-            return Some(map_epoch);
-        }
-        if fence.snapshot_installed {
+        if fence.earliest_epoch <= map_epoch || fence.snapshot_installed_epoch.is_some() {
             return None;
         }
-        (fence.from_member.as_deref() == Some(withdrawn_member)).then_some(fence.map_epoch)
+        fence
+            .sources
+            .is_sole_member(withdrawn_member)
+            .then_some(fence.map_epoch)
     }
 
     fn clear_held_incoming_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {

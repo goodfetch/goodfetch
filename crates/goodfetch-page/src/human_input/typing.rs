@@ -260,7 +260,7 @@ fn maybe_slip(entropy: &mut Entropy, ch: char, layout: KeyboardLayout) -> Option
 
 /// Adjacent keys on a standard QWERTY layout for lowercase ASCII letters
 /// and digits.
-pub(super) const fn qwerty_neighbours(ch: char) -> Option<&'static str> {
+const fn qwerty_neighbours(ch: char) -> Option<&'static str> {
     match ch {
         'a' => Some("qwsz"),
         'b' => Some("vghn"),
@@ -307,7 +307,7 @@ pub(super) const fn qwerty_neighbours(ch: char) -> Option<&'static str> {
 
 /// Adjacent keys on a French AZERTY layout for lowercase ASCII letters and
 /// digits (static compile-time lookup, zero runtime allocation).
-pub(super) const fn azerty_neighbours(ch: char) -> Option<&'static str> {
+const fn azerty_neighbours(ch: char) -> Option<&'static str> {
     match ch {
         'a' => Some("zq"),
         'b' => Some("vngh"),

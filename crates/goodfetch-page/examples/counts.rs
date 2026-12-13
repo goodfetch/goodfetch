@@ -866,7 +866,7 @@ fn units(cell: &Counted) -> Map<String, Value> {
             json!(session.attempts.values().sum::<u64>()),
         ),
     ]);
-    for kind in ["click", "fill", "press", "human_input"] {
+    for kind in ["click", "fill", "press", "scroll_collect", "human_input"] {
         units.insert(
             format!("{kind}_attempts"),
             json!(session.attempts.get(kind).copied().unwrap_or(0)),

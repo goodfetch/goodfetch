@@ -15,11 +15,18 @@ use rstest::rstest;
 use serde_json::json;
 
 use super::recordings::{CURSORY_FILE, cursory_pin, replacement_path};
-use super::typing::{azerty_neighbours, qwerty_neighbours};
 use super::{
-    EVENTS_PER_GESTURE, HumanInput, InputPersona, KeyKind, KeyboardLayout, Keystroke, Point,
+    EVENTS_PER_GESTURE, HumanInput, InputStyle, KeyKind, KeyboardLayout, Keystroke, Point,
     Recordings, RecordingsError, ScrollStyle, Shapes, TREMOR_RADIUS, Viewport,
 };
+
+fn default_input(seed: u64, recorded: bool) -> HumanInput {
+    HumanInput::with_style(
+        Entropy::seeded(seed),
+        shapes(recorded),
+        InputStyle::default(),
+    )
+}
 
 /// Replays a typing plan into a buffer, applying `Backspace` to the last
 /// typed character.
@@ -123,9 +130,9 @@ proptest! {
         budget in 0..3_000_u64,
     ) {
         let budget = Duration::from_millis(budget);
-        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(recorded));
+        let mut input = default_input(seed, recorded);
         for target in [targets.0, targets.1] {
-            let moves = input.path_to(target, VIEWPORT, budget);
+            let moves = input.click_plan(target, VIEWPORT, budget).approach;
 
             prop_assert!(!moves.is_empty() && moves.len() <= EVENTS_PER_GESTURE);
             prop_assert_eq!(moves[moves.len() - 1].to, target);
@@ -148,15 +155,15 @@ proptest! {
         budget in 0..3_000_u64,
     ) {
         let budget = Duration::from_millis(budget);
-        let persona = InputPersona {
+        let style = InputStyle {
             scroll: if trackpad {
                 ScrollStyle::TrackpadInertial
             } else {
                 ScrollStyle::MouseWheel
             },
-            ..InputPersona::default()
+            ..InputStyle::default()
         };
-        let plan = HumanInput::with_persona(Entropy::seeded(seed), shapes(false), persona)
+        let plan = HumanInput::with_style(Entropy::seeded(seed), shapes(false), style)
             .wheel_plan(delta, VIEWPORT, budget);
 
         prop_assert!((0.0..VIEWPORT.width).contains(&plan.anchor.x));
@@ -178,7 +185,7 @@ proptest! {
         budget in 0..5_000_u64,
     ) {
         let budget = Duration::from_millis(budget);
-        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false)).typing(&text, budget);
+        let strokes = default_input(seed, false).typing(&text, budget);
 
         prop_assert_eq!(replay(&strokes), text);
         prop_assert!(
@@ -205,7 +212,7 @@ proptest! {
     ) {
         let hold = Duration::from_millis(hold);
         let budget = Duration::from_millis(budget);
-        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(recorded));
+        let mut input = default_input(seed, recorded);
         let plan = input.press_and_hold(target, hold, VIEWPORT, budget);
 
         prop_assert!(!plan.approach.is_empty());
@@ -239,8 +246,7 @@ fn typing_makes_and_corrects_neighbouring_key_slips() {
     let text = "the quick brown fox jumps over the lazy dog 1234567890";
     let mut saw_slip = false;
     for seed in 0..20 {
-        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .typing(text, Duration::from_secs(30));
+        let strokes = default_input(seed, false).typing(text, Duration::from_secs(30));
         assert_eq!(replay(&strokes), text);
         if strokes
             .iter()
@@ -263,8 +269,7 @@ fn digit_typing_slips_only_to_digits() {
     let text = "012345678901234567890123456789";
     let mut saw_slip = false;
     for seed in 0..20 {
-        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .typing(text, Duration::from_secs(5));
+        let strokes = default_input(seed, false).typing(text, Duration::from_secs(5));
         assert_eq!(replay(&strokes), text, "seed {seed}");
         for stroke in &strokes {
             match stroke.kind {
@@ -329,10 +334,12 @@ fn a_long_move_is_not_a_straight_line(#[values(true, false)] recorded: bool) {
     let from = Point { x: 100.0, y: 600.0 };
     let to = Point { x: 900.0, y: 200.0 };
     for seed in 0..20 {
-        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(recorded));
-        input.path_to(from, VIEWPORT, Duration::from_secs(2));
+        let mut input = default_input(seed, recorded);
+        input.click_plan(from, VIEWPORT, Duration::from_secs(2));
 
-        let moves = input.path_to(to, VIEWPORT, Duration::from_secs(2));
+        let moves = input
+            .click_plan(to, VIEWPORT, Duration::from_secs(2))
+            .approach;
 
         let points: Vec<Point> = moves.iter().map(|step| step.to).collect();
         assert!(bow(from, &points) > 5.0, "seed {seed}: {points:?}");
@@ -345,11 +352,13 @@ fn a_long_move_is_not_a_straight_line(#[values(true, false)] recorded: bool) {
 #[rstest]
 fn a_seed_gives_one_path(#[values(true, false)] recorded: bool) {
     let path = |seed| {
-        HumanInput::new(Entropy::seeded(seed), shapes(recorded)).path_to(
-            Point { x: 640.0, y: 360.0 },
-            VIEWPORT,
-            Duration::from_secs(1),
-        )
+        default_input(seed, recorded)
+            .click_plan(
+                Point { x: 640.0, y: 360.0 },
+                VIEWPORT,
+                Duration::from_secs(1),
+            )
+            .approach
     };
 
     assert_eq!(path(7), path(7));
@@ -378,9 +387,9 @@ fn unusable_recordings_are_refused(#[case] file: Vec<u8>, #[case] expected: &str
 /// safe band (`[-0.325, 0.325]`), and avoid exact dead-center `(0, 0)`.
 #[test]
 fn click_offsets_are_deterministic_and_inside_inner_safe_band() {
-    let first = HumanInput::new(Entropy::seeded(11), shapes(false)).click_offsets();
-    let again = HumanInput::new(Entropy::seeded(11), shapes(false)).click_offsets();
-    let other = HumanInput::new(Entropy::seeded(12), shapes(false)).click_offsets();
+    let first = default_input(11, false).click_offsets();
+    let again = default_input(11, false).click_offsets();
+    let other = default_input(12, false).click_offsets();
 
     assert_eq!(first, again);
     assert_ne!(first, other);
@@ -405,7 +414,7 @@ fn click_offsets_are_deterministic_and_inside_inner_safe_band() {
 fn click_plan_has_hover_settle_and_press_dwell_within_budget() {
     let target = Point { x: 400.0, y: 300.0 };
     for seed in 0..30 {
-        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(false));
+        let mut input = default_input(seed, false);
         let generous = Duration::from_secs(5);
         let plan = input.click_plan(target, VIEWPORT, generous);
         assert!(!plan.approach.is_empty() && plan.approach.len() <= EVENTS_PER_GESTURE);
@@ -432,8 +441,7 @@ fn click_plan_has_hover_settle_and_press_dwell_within_budget() {
         assert!(total <= generous, "seed {seed}: total={total:?}");
 
         let tight = Duration::from_millis(80);
-        let tight_plan = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .click_plan(target, VIEWPORT, tight);
+        let tight_plan = default_input(seed, false).click_plan(target, VIEWPORT, tight);
         let tight_total: Duration = tight_plan
             .approach
             .iter()
@@ -454,8 +462,7 @@ fn click_plan_has_hover_settle_and_press_dwell_within_budget() {
 #[test]
 fn typing_strokes_carry_log_normal_dwell_within_budget() {
     for seed in 0..20 {
-        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .typing("hello world", Duration::from_secs(30));
+        let strokes = default_input(seed, false).typing("hello world", Duration::from_secs(30));
         assert_eq!(replay(&strokes), "hello world");
         for stroke in &strokes {
             assert!(
@@ -467,8 +474,7 @@ fn typing_strokes_carry_log_normal_dwell_within_budget() {
         }
 
         let tight = Duration::from_millis(100);
-        let tight_strokes =
-            HumanInput::new(Entropy::seeded(seed), shapes(false)).typing("hello world", tight);
+        let tight_strokes = default_input(seed, false).typing("hello world", tight);
         let total: Duration = tight_strokes
             .iter()
             .map(|stroke| stroke.after + stroke.dwell)
@@ -485,8 +491,7 @@ fn typing_emits_right_skewed_ex_gaussian_flights_and_bounded_digraph_overlap() {
     let mut flights_ms = Vec::new();
     let mut overlap_count = 0usize;
     for seed in 0..40 {
-        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .typing(text, Duration::from_secs(60));
+        let strokes = default_input(seed, false).typing(text, Duration::from_secs(60));
         assert_eq!(replay(&strokes), text);
         for pair in strokes.windows(2) {
             let (prev, curr) = (pair[0], pair[1]);
@@ -558,16 +563,33 @@ fn typing_selects_azerty_neighbours_for_french_locales_and_qwerty_otherwise() {
     );
     assert_eq!(KeyboardLayout::from_locale(None), KeyboardLayout::Qwerty);
 
-    // Characters whose adjacent keys differ distinctly between AZERTY and QWERTY.
+    // Characters whose adjacent keys differ distinctly between AZERTY and QWERTY,
+    // checked against independent physical keyboard neighbour sets.
     let probe = "aaaaaaaaaaammmmmmmmmmmzzzzzzzzzzzqqqqqqqqqqqwwwwwwwwwww";
+    let expected_azerty = |ch: char| match ch {
+        'a' => "zq",
+        'm' => "lp",
+        'z' => "aeqs",
+        'q' => "aswz",
+        'w' => "qxs",
+        other => panic!("unexpected probe char {other:?}"),
+    };
+    let expected_qwerty = |ch: char| match ch {
+        'a' => "qwsz",
+        'm' => "njk",
+        'z' => "asx",
+        'q' => "wa",
+        'w' => "qase",
+        other => panic!("unexpected probe char {other:?}"),
+    };
     let mut azerty_slips = Vec::new();
     let mut qwerty_slips = Vec::new();
     for seed in 0..30 {
-        let az_persona = InputPersona {
+        let az_style = InputStyle {
             keyboard: KeyboardLayout::Azerty,
-            ..InputPersona::default()
+            ..InputStyle::default()
         };
-        let az = HumanInput::with_persona(Entropy::seeded(seed), shapes(false), az_persona)
+        let az = HumanInput::with_style(Entropy::seeded(seed), shapes(false), az_style)
             .typing(probe, Duration::from_secs(60));
         assert_eq!(replay(&az), probe);
         for trio in az.windows(3) {
@@ -575,7 +597,7 @@ fn typing_selects_azerty_neighbours_for_french_locales_and_qwerty_otherwise() {
                 && let (KeyKind::Character(wrong), KeyKind::Character(intended)) =
                     (trio[0].kind, trio[2].kind)
             {
-                let allowed = azerty_neighbours(intended).unwrap();
+                let allowed = expected_azerty(intended);
                 assert!(
                     allowed.contains(wrong),
                     "AZERTY slip {wrong:?} not in {allowed:?} for {intended:?}"
@@ -583,15 +605,14 @@ fn typing_selects_azerty_neighbours_for_french_locales_and_qwerty_otherwise() {
                 azerty_slips.push((intended, wrong));
             }
         }
-        let qw = HumanInput::new(Entropy::seeded(seed), shapes(false))
-            .typing(probe, Duration::from_secs(60));
+        let qw = default_input(seed, false).typing(probe, Duration::from_secs(60));
         assert_eq!(replay(&qw), probe);
         for trio in qw.windows(3) {
             if matches!(trio[1].kind, KeyKind::Backspace)
                 && let (KeyKind::Character(wrong), KeyKind::Character(intended)) =
                     (trio[0].kind, trio[2].kind)
             {
-                let allowed = qwerty_neighbours(intended).unwrap();
+                let allowed = expected_qwerty(intended);
                 assert!(
                     allowed.contains(wrong),
                     "QWERTY slip {wrong:?} not in {allowed:?} for {intended:?}"
@@ -626,7 +647,7 @@ fn press_and_hold_tremor_is_ou_correlated_and_updates_tracked_pointer() {
     let mut pairs_x = Vec::new();
     let mut saw_shifted_release = false;
     for seed in 0..30 {
-        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(false));
+        let mut input = default_input(seed, false);
         let plan = input.press_and_hold(
             target,
             Duration::from_secs(4),
@@ -674,16 +695,16 @@ fn press_and_hold_tremor_is_ou_correlated_and_updates_tracked_pointer() {
 
 /// Human-like scrolling anchors near the tracked pointer coordinate rather
 /// than the fixed viewport center, and emits inertial deceleration curves for
-/// macOS/trackpad personas.
+/// macOS trackpad Identity profiles.
 #[test]
 fn wheel_scroll_anchors_near_pointer_and_decelerates_on_trackpad() {
     let tracked = Point { x: 240.0, y: 180.0 };
-    let persona = InputPersona {
+    let style = InputStyle {
         scroll: ScrollStyle::TrackpadInertial,
-        ..InputPersona::default()
+        ..InputStyle::default()
     };
-    let mut input = HumanInput::with_persona(Entropy::seeded(17), shapes(false), persona);
-    input.path_to(tracked, VIEWPORT, Duration::from_secs(2));
+    let mut input = HumanInput::with_style(Entropy::seeded(17), shapes(false), style);
+    input.click_plan(tracked, VIEWPORT, Duration::from_secs(2));
     let plan = input.wheel_plan((0.0, 900.0), VIEWPORT, Duration::from_secs(2));
 
     assert!(
@@ -704,7 +725,7 @@ fn wheel_scroll_anchors_near_pointer_and_decelerates_on_trackpad() {
 
     // Without a prior pointer move, anchor initializes to an interior point
     // off exact viewport center and updates `at()`.
-    let mut fresh = HumanInput::new(Entropy::seeded(29), shapes(false));
+    let mut fresh = default_input(29, false);
     let fresh_plan = fresh.wheel_plan((0.0, 400.0), VIEWPORT, Duration::from_secs(2));
     assert_ne!(fresh_plan.anchor, Point { x: 640.0, y: 360.0 });
     assert_eq!(fresh.at(), Some(fresh_plan.anchor));
@@ -717,9 +738,11 @@ fn wheel_scroll_anchors_near_pointer_and_decelerates_on_trackpad() {
 fn ghost_cursor_fallback_uses_minimum_jerk_easing_and_non_uniform_timing() {
     let from = Point { x: 120.0, y: 440.0 };
     let to = Point { x: 420.0, y: 220.0 }; // 372 px (<= 500 px): single curve without overshoot
-    let mut input = HumanInput::new(Entropy::seeded(13), shapes(false));
-    input.path_to(from, VIEWPORT, Duration::from_secs(2));
-    let moves = input.path_to(to, VIEWPORT, Duration::from_secs(2));
+    let mut input = default_input(13, false);
+    input.click_plan(from, VIEWPORT, Duration::from_secs(2));
+    let moves = input
+        .click_plan(to, VIEWPORT, Duration::from_secs(2))
+        .approach;
 
     assert!(moves.len() >= 10 && moves.len() <= EVENTS_PER_GESTURE);
     assert_eq!(moves.last().unwrap().to, to);
@@ -751,18 +774,19 @@ fn ghost_cursor_fallback_uses_minimum_jerk_easing_and_non_uniform_timing() {
     );
 }
 
-/// Android mobile stealth personas emit bounded, varied touch contact geometry
-/// (`radiusX`, `radiusY`, `force`); desktop personas emit `None`.
+/// Android mobile stealth Identity profiles emit bounded, varied touch contact
+/// geometry (`radiusX`, `radiusY`, `force`); desktop Identity profiles emit
+/// `None`.
 #[test]
 fn mobile_touch_contact_geometry_is_bounded_and_varied_for_android_only() {
-    let mut desktop = HumanInput::new(Entropy::seeded(7), shapes(false));
+    let mut desktop = default_input(7, false);
     assert_eq!(desktop.touch_contact(), None);
 
-    let android = InputPersona {
+    let android = InputStyle {
         mobile_touch: true,
-        ..InputPersona::default()
+        ..InputStyle::default()
     };
-    let mut mobile = HumanInput::with_persona(Entropy::seeded(7), shapes(false), android);
+    let mut mobile = HumanInput::with_style(Entropy::seeded(7), shapes(false), android);
     let first = mobile
         .touch_contact()
         .expect("Android mobile touch contact");
@@ -776,7 +800,7 @@ fn mobile_touch_contact_geometry_is_bounded_and_varied_for_android_only() {
         assert!((0.25..=0.85).contains(&contact.force), "{contact:?}");
     }
     // Determinism per seed.
-    let again = HumanInput::with_persona(Entropy::seeded(7), shapes(false), android)
+    let again = HumanInput::with_style(Entropy::seeded(7), shapes(false), android)
         .touch_contact()
         .unwrap();
     assert_eq!(first, again);

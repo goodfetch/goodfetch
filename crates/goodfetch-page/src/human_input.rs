@@ -205,22 +205,23 @@ pub(crate) enum ScrollStyle {
     /// Discrete mouse-wheel bursts with varied notch weights and pauses.
     #[default]
     MouseWheel,
-    /// Inertial deceleration curve matching macOS / trackpad personas.
+    /// Inertial deceleration curve matching macOS trackpad Identity profiles.
     TrackpadInertial,
 }
 
-/// Per-Session behavioral persona attributes read by [`HumanInput`].
-/// Optional ambient non-target drift remains off by default so per-action
-/// command counts stay deterministic and bounded.
+/// Per-Session input style attributes derived from the Session's Identity
+/// profile and read by [`HumanInput`]. Optional ambient non-target drift
+/// remains off by default so per-action command counts stay deterministic and
+/// bounded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct InputPersona {
+pub(crate) struct InputStyle {
     pub(crate) keyboard: KeyboardLayout,
     pub(crate) scroll: ScrollStyle,
     pub(crate) mobile_touch: bool,
 }
 
 /// Bounded fingertip contact geometry attached to native CDP touch events on
-/// Android mobile stealth personas.
+/// Android mobile stealth Identity profiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TouchContact {
     pub(crate) radius_x: f64,
@@ -350,9 +351,9 @@ impl Plan {
     }
 
     /// Creates a page's human-like input handle seeded by `entropy`,
-    /// sharing this Session's shapes and behavioral `persona`.
-    pub(crate) fn for_page(&self, entropy: Entropy, persona: InputPersona) -> PageHumanInput {
-        PageHumanInput::with_persona(entropy, Arc::clone(&self.shapes), persona)
+    /// sharing this Session's shapes and input `style`.
+    pub(crate) fn for_page(&self, entropy: Entropy, style: InputStyle) -> PageHumanInput {
+        PageHumanInput::with_style(entropy, Arc::clone(&self.shapes), style)
     }
 }
 
@@ -362,18 +363,9 @@ impl Plan {
 pub(crate) struct PageHumanInput(Arc<Mutex<HumanInput>>);
 
 impl PageHumanInput {
-    #[cfg(test)]
-    pub(crate) fn new(entropy: Entropy, shapes: Arc<Shapes>) -> Self {
-        Self::with_persona(entropy, shapes, InputPersona::default())
-    }
-
-    pub(crate) fn with_persona(
-        entropy: Entropy,
-        shapes: Arc<Shapes>,
-        persona: InputPersona,
-    ) -> Self {
-        Self(Arc::new(Mutex::new(HumanInput::with_persona(
-            entropy, shapes, persona,
+    pub(crate) fn with_style(entropy: Entropy, shapes: Arc<Shapes>, style: InputStyle) -> Self {
+        Self(Arc::new(Mutex::new(HumanInput::with_style(
+            entropy, shapes, style,
         ))))
     }
 
@@ -419,38 +411,24 @@ impl PageHumanInput {
             .await
             .press_and_hold(to, hold, viewport, budget)
     }
-
-    #[cfg(test)]
-    pub(crate) async fn at(&self) -> Option<Point> {
-        self.0.lock().await.at()
-    }
 }
 
 /// The human-like input of one page: its entropy, where its paths take
-/// their shapes from, its Session persona, and where its pointer is.
+/// their shapes from, its Session input style, and where its pointer is.
 #[derive(Debug)]
 pub(crate) struct HumanInput {
     entropy: Entropy,
     shapes: Arc<Shapes>,
-    persona: InputPersona,
+    style: InputStyle,
     at: Option<Point>,
 }
 
 impl HumanInput {
-    #[cfg(test)]
-    pub(crate) fn new(entropy: Entropy, shapes: Arc<Shapes>) -> Self {
-        Self::with_persona(entropy, shapes, InputPersona::default())
-    }
-
-    pub(crate) fn with_persona(
-        entropy: Entropy,
-        shapes: Arc<Shapes>,
-        persona: InputPersona,
-    ) -> Self {
+    pub(crate) fn with_style(entropy: Entropy, shapes: Arc<Shapes>, style: InputStyle) -> Self {
         Self {
             entropy,
             shapes,
-            persona,
+            style,
             at: None,
         }
     }
@@ -535,14 +513,6 @@ impl HumanInput {
         }
     }
 
-    /// The moves from the pointer to `to` within `viewport`, whose delays
-    /// add up to `budget` at most, the last one exactly on `to`; the
-    /// pointer is then at `to`.
-    #[cfg(test)]
-    pub(crate) fn path_to(&mut self, to: Point, viewport: Viewport, budget: Duration) -> Vec<Move> {
-        self.path_to_capped(to, viewport, budget, EVENTS_PER_GESTURE)
-    }
-
     fn path_to_capped(
         &mut self,
         to: Point,
@@ -567,8 +537,8 @@ impl HumanInput {
     }
 
     /// Plans cursor-anchored wheel notches that scroll the page by `delta`,
-    /// emitting inertial deceleration curves for macOS/trackpad personas or
-    /// varied burst cadence for discrete mouse wheels, within
+    /// emitting inertial deceleration curves for macOS trackpad Identity
+    /// profiles or varied burst cadence for discrete mouse wheels, within
     /// [`EVENTS_PER_GESTURE`] and `budget`.
     pub(crate) fn wheel_plan(
         &mut self,
@@ -578,7 +548,7 @@ impl HumanInput {
     ) -> ScrollPlan {
         let anchor = self.scroll_anchor(viewport);
         let longest = delta.0.abs().max(delta.1.abs());
-        let mut notches = match self.persona.scroll {
+        let mut notches = match self.style.scroll {
             ScrollStyle::TrackpadInertial => self.trackpad_notches(delta, longest),
             ScrollStyle::MouseWheel => self.mouse_wheel_notches(delta, longest),
         };
@@ -697,9 +667,9 @@ impl HumanInput {
     }
 
     /// Deterministic bounded fingertip contact geometry for Android mobile
-    /// stealth touch events, or `None` on desktop personas.
+    /// stealth touch events, or `None` on desktop Identity profiles.
     pub(crate) fn touch_contact(&mut self) -> Option<TouchContact> {
-        if !self.persona.mobile_touch {
+        if !self.style.mobile_touch {
             return None;
         }
         let radius_x = (TOUCH_RADIUS_X_MEDIAN_PX
@@ -722,7 +692,7 @@ impl HumanInput {
     /// from the Session's keyboard layout, their delays adding up to at most
     /// `budget`.
     pub(crate) fn typing(&mut self, text: &str, budget: Duration) -> Vec<Keystroke> {
-        typing::plan(&mut self.entropy, text, self.persona.keyboard, budget)
+        typing::plan(&mut self.entropy, text, self.style.keyboard, budget)
     }
 
     /// A press-and-hold on `to` held for `hold` inside `viewport`, with

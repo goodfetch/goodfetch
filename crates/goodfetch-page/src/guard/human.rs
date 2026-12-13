@@ -181,8 +181,9 @@ pub(super) async fn press_and_hold(
                     pointer_guard.move_to(current);
                 }
                 Err(error) => {
-                    let _ = turn.pointer_up(current.x, current.y).await;
-                    pointer_guard.disarm();
+                    if turn.pointer_up(current.x, current.y).await.is_ok() {
+                        pointer_guard.disarm();
+                    }
                     return Err(error);
                 }
             }
@@ -256,35 +257,29 @@ async fn dispatch_strokes(
             continue;
         };
 
-        if let Some((mut prev_held, overlap_rem)) = pending_up.take() {
-            // Bounded digraph overlap: press the next key down while the
-            // previous key is still held, with both keys guarded by `HeldKey`.
-            let mut held = HeldKey::arm(turn.cdp(), key);
-            turn.key_down(&held.key).await?;
-            pace(clock, end, overlap_rem).await;
-            turn.key_up(&prev_held.key).await?;
-            prev_held.disarm();
-            let remaining_dwell = stroke.dwell.saturating_sub(overlap_rem);
-            if !next_overlap.is_zero() && next_overlap < remaining_dwell {
-                pace(clock, end, remaining_dwell.saturating_sub(next_overlap)).await;
-                pending_up = Some((held, next_overlap));
+        let (mut held, remaining_dwell) =
+            if let Some((mut prev_held, overlap_rem)) = pending_up.take() {
+                // Bounded digraph overlap: press the next key down while the
+                // previous key is still held, with both keys guarded by `HeldKey`.
+                let held = HeldKey::arm(turn.cdp(), key);
+                turn.key_down(&held.key).await?;
+                pace(clock, end, overlap_rem).await;
+                turn.key_up(&prev_held.key).await?;
+                prev_held.disarm();
+                (held, stroke.dwell.saturating_sub(overlap_rem))
             } else {
-                pace(clock, end, remaining_dwell).await;
-                turn.key_up(&held.key).await?;
-                held.disarm();
-            }
+                pace(clock, end, stroke.after).await;
+                let held = HeldKey::arm(turn.cdp(), key);
+                turn.key_down(&held.key).await?;
+                (held, stroke.dwell)
+            };
+        if !next_overlap.is_zero() && next_overlap < remaining_dwell {
+            pace(clock, end, remaining_dwell.saturating_sub(next_overlap)).await;
+            pending_up = Some((held, next_overlap));
         } else {
-            pace(clock, end, stroke.after).await;
-            let mut held = HeldKey::arm(turn.cdp(), key);
-            turn.key_down(&held.key).await?;
-            if !next_overlap.is_zero() && next_overlap < stroke.dwell {
-                pace(clock, end, stroke.dwell.saturating_sub(next_overlap)).await;
-                pending_up = Some((held, next_overlap));
-            } else {
-                pace(clock, end, stroke.dwell).await;
-                turn.key_up(&held.key).await?;
-                held.disarm();
-            }
+            pace(clock, end, remaining_dwell).await;
+            turn.key_up(&held.key).await?;
+            held.disarm();
         }
     }
     if let Some((mut prev_held, rem)) = pending_up.take() {

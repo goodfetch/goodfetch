@@ -422,12 +422,12 @@ impl Sessions {
                     .fingerprint
                     .as_ref()
                     .is_some_and(FingerprintPlan::is_android_mobile);
-                let persona = crate::human_input::InputPersona {
+                let style = crate::human_input::InputStyle {
                     keyboard: crate::human_input::KeyboardLayout::from_locale(locale),
                     scroll,
                     mobile_touch,
                 };
-                Some(plan.for_page(run.entropy.fork().await, persona))
+                Some(plan.for_page(run.entropy.fork().await, style))
             }
             None => None,
         };

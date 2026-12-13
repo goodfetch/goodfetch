@@ -31,5 +31,5 @@ maintainer_corrected = false
 
 [[competitor]]
 name = "firecrawl"
-config_digest = "sha256:02f868a57b5da5c40d47422deab96e9cc9ff65fb0034a825bb82d0a3981ed3bf"
+config_digest = "sha256:d2395730b6d598401b735908bc772703ac3a70d4a54fe75c2e1eb7725f42c175"
 maintainer_corrected = false

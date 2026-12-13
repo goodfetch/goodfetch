@@ -380,6 +380,105 @@ pub fn foxhound_settings_for_scenario(
     }
 }
 
+/// Verifies that a Foxhound `GuaranteeAxis::Default` settings object preserves
+/// every normal-work control intact while permitting ONLY the declared pacing
+/// override (`politeness.domain.delay` and `politeness.domain.concurrency`,
+/// `#4790`).
+///
+/// # Errors
+///
+/// Returns every weakened non-pacing control or undeclared pacing drift found.
+pub fn validate_foxhound_default_settings_preserve_normal_work(
+    settings: &Value,
+    expected_override: &crate::types::DefaultPacingOverride,
+) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    if !expected_override.normal_work_preserved
+        || !expected_override.weakened_non_pacing_controls.is_empty()
+    {
+        violations.push(format!(
+            "Default pacing override declares weakened non-pacing controls: {:?}",
+            expected_override.weakened_non_pacing_controls
+        ));
+    }
+
+    if settings
+        .pointer("/run_state/durability")
+        .and_then(Value::as_str)
+        != Some("batch")
+    {
+        violations.push(format!(
+            "Default must preserve normal run_state.durability=`batch`, found {:?}",
+            settings.pointer("/run_state/durability")
+        ));
+    }
+    if settings
+        .pointer("/site_preferences/respect_robots_txt")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        violations.push(format!(
+            "Default must preserve site_preferences.respect_robots_txt=true, found {:?}",
+            settings.pointer("/site_preferences/respect_robots_txt")
+        ));
+    }
+    if settings
+        .pointer("/politeness/sharing")
+        .and_then(Value::as_str)
+        != Some("shared")
+    {
+        violations.push(format!(
+            "Default must preserve politeness.sharing=`shared`, found {:?}",
+            settings.pointer("/politeness/sharing")
+        ));
+    }
+    for (ptr, label) in [
+        ("/fetch/block_classification", "fetch.block_classification"),
+        ("/frontier/learning", "frontier.learning"),
+        ("/provenance/log", "provenance.log"),
+        ("/dataset/records", "dataset.records"),
+        ("/filter_lists/ads", "filter_lists.ads"),
+        ("/filter_lists/trackers", "filter_lists.trackers"),
+        ("/filter_lists/annoyances", "filter_lists.annoyances"),
+    ] {
+        if settings.pointer(ptr).and_then(Value::as_bool) != Some(true) {
+            violations.push(format!(
+                "Default must preserve normal work control `{label}` = true, found {:?}",
+                settings.pointer(ptr)
+            ));
+        }
+    }
+
+    if let Some(delay) = expected_override.declared_delay_ms
+        && settings
+            .pointer("/politeness/domain/delay")
+            .and_then(Value::as_u64)
+            != Some(delay)
+    {
+        violations.push(format!(
+            "Default politeness.domain.delay {:?} does not match declared override {delay}",
+            settings.pointer("/politeness/domain/delay")
+        ));
+    }
+    if let Some(conc) = expected_override.declared_domain_concurrency
+        && settings
+            .pointer("/politeness/domain/concurrency")
+            .and_then(Value::as_u64)
+            != Some(u64::from(conc))
+    {
+        violations.push(format!(
+            "Default politeness.domain.concurrency {:?} does not match declared override {conc}",
+            settings.pointer("/politeness/domain/concurrency")
+        ));
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
 /// Resolved Collie scenario settings proving fixes `A6`-`A7` and `#2440`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollieScenarioSettings {

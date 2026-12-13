@@ -7,6 +7,9 @@
 //! OS-aware structured argv commands (zero POSIX/bash shell wrappers), explicit
 //! 2-axis profile mappings (`Base | Peak` x `Default | Matched`), and an explicit
 //! per-scenario capability matrix with verified `NotSupported` reasons.
+//!
+//! Size: one concern — declarative `competitor.toml` manifest schema, build vs
+//! guarantee separation validation, registry discovery, and unit tests.
 #![expect(
     clippy::disallowed_methods,
     reason = "goodfetch-bench reads competitor manifests and probes local toolchains synchronously (STYLE.md)"
@@ -433,6 +436,29 @@ pub struct ScenarioCapability {
     pub max_concurrency: Option<u32>,
 }
 
+/// Build/allocator variant declared orthogonally to guarantee selection (`#4790`).
+///
+/// Allows a competitor such as Spider to expose `system`, `jemalloc`, and
+/// `mimalloc` builds under identical guarantees rather than overloading
+/// `Default` vs `Matched` to switch allocators.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildAllocatorVariant {
+    /// Declared allocator (`system`, `jemalloc`, `mimalloc`, etc.).
+    pub allocator: String,
+    /// Compile axis this build variant belongs to (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Standing classification (`main` or `supplementary`).
+    #[serde(default)]
+    pub row_class: RowClass,
+    /// Extra structured arguments appended to `build_cmd` for this variant.
+    #[serde(default)]
+    pub build_args: Vec<String>,
+    /// Optional human disclosure explaining this build/allocator variant.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
 /// Complete declarative `competitor.toml` manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,8 +490,25 @@ pub struct CompetitorManifest {
     pub run_cmd: OsCommand,
     /// Orthogonal 2-axis profile mappings.
     pub profiles: TwoAxisProfiles,
+    /// Explicit build/allocator variants orthogonal to guarantee selection (`#4790`).
+    #[serde(default)]
+    pub build_variants: Vec<BuildAllocatorVariant>,
+    /// Workload-preselected documented primary allocator map (`scenario -> allocator`, `#4790`).
+    #[serde(default)]
+    pub primary_allocator_by_workload: BTreeMap<String, String>,
     /// Explicit per-scenario capability matrix.
     pub scenarios: BTreeMap<String, ScenarioCapability>,
+}
+
+impl CompetitorManifest {
+    /// Returns the workload-preselected documented primary allocator for `workload`,
+    /// if declared in `primary_allocator_by_workload` (`#4790`).
+    #[must_use]
+    pub fn documented_primary_allocator(&self, workload: &str) -> Option<&str> {
+        self.primary_allocator_by_workload
+            .get(workload.trim())
+            .map(String::as_str)
+    }
 }
 
 /// A loaded competitor manifest paired with its on-disk directory.
@@ -592,34 +635,8 @@ pub fn validate_manifest(
     check_os_command("build_cmd", &manifest.build_cmd, false, &mut violations);
     check_os_command("run_cmd", &manifest.run_cmd, true, &mut violations);
 
-    validate_profile(
-        "profiles.base_matched",
-        CompileAxis::Base,
-        &manifest.profiles.base_matched,
-        &mut violations,
-    );
-    if let Some(base_default) = &manifest.profiles.base_default {
-        validate_profile(
-            "profiles.base_default",
-            CompileAxis::Base,
-            base_default,
-            &mut violations,
-        );
-    }
-    validate_profile(
-        "profiles.peak_matched",
-        CompileAxis::Peak,
-        &manifest.profiles.peak_matched,
-        &mut violations,
-    );
-    if let Some(peak_default) = &manifest.profiles.peak_default {
-        validate_profile(
-            "profiles.peak_default",
-            CompileAxis::Peak,
-            peak_default,
-            &mut violations,
-        );
-    }
+    validate_two_axis_profiles(&manifest.profiles, &mut violations);
+    validate_build_variants(manifest, &mut violations);
 
     if manifest.scenarios.is_empty() {
         violations.push("scenarios capability matrix must not be empty".to_owned());
@@ -692,6 +709,94 @@ fn check_os_command(
                 ));
             }
         }
+    }
+}
+
+fn validate_two_axis_profiles(profiles: &TwoAxisProfiles, violations: &mut Vec<String>) {
+    validate_profile(
+        "profiles.base_matched",
+        CompileAxis::Base,
+        &profiles.base_matched,
+        violations,
+    );
+    if let Some(base_default) = &profiles.base_default {
+        validate_profile(
+            "profiles.base_default",
+            CompileAxis::Base,
+            base_default,
+            violations,
+        );
+        validate_build_guarantee_orthogonality(
+            "base",
+            base_default,
+            &profiles.base_matched,
+            violations,
+        );
+    }
+    validate_profile(
+        "profiles.peak_matched",
+        CompileAxis::Peak,
+        &profiles.peak_matched,
+        violations,
+    );
+    if let Some(peak_default) = &profiles.peak_default {
+        validate_profile(
+            "profiles.peak_default",
+            CompileAxis::Peak,
+            peak_default,
+            violations,
+        );
+        validate_build_guarantee_orthogonality(
+            "peak",
+            peak_default,
+            &profiles.peak_matched,
+            violations,
+        );
+    }
+}
+
+fn validate_build_variants(manifest: &CompetitorManifest, violations: &mut Vec<String>) {
+    for (idx, variant) in manifest.build_variants.iter().enumerate() {
+        if variant.allocator.trim().is_empty() {
+            violations.push(format!(
+                "build_variants[{idx}].allocator must be declared and non-empty"
+            ));
+        }
+    }
+    if !manifest.build_variants.is_empty() {
+        for (workload, primary) in &manifest.primary_allocator_by_workload {
+            if !manifest
+                .build_variants
+                .iter()
+                .any(|v| v.allocator == *primary)
+            {
+                violations.push(format!(
+                    "primary_allocator_by_workload.{workload} = `{primary}` does not match any declared build_variants allocator"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_build_guarantee_orthogonality(
+    axis_label: &str,
+    default_profile: &ProfileMapping,
+    matched_profile: &ProfileMapping,
+    violations: &mut Vec<String>,
+) {
+    if default_profile.allocator != matched_profile.allocator
+        || default_profile.pgo != matched_profile.pgo
+        || default_profile.symbol_ordering != matched_profile.symbol_ordering
+    {
+        violations.push(format!(
+            "profiles.{axis_label}_default and profiles.{axis_label}_matched must share identical build settings (allocator/pgo/symbol_ordering); guarantee selection must stay separate from build selection (default=({}, {:?}, {}), matched=({}, {:?}, {}))",
+            default_profile.allocator,
+            default_profile.pgo,
+            default_profile.symbol_ordering,
+            matched_profile.allocator,
+            matched_profile.pgo,
+            matched_profile.symbol_ordering
+        ));
     }
 }
 
@@ -1042,6 +1147,8 @@ mod tests {
                     notes: None,
                 },
             },
+            build_variants: Vec::new(),
+            primary_allocator_by_workload: BTreeMap::new(),
             scenarios,
         }
     }

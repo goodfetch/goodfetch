@@ -14,8 +14,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod provenance;
 mod rendered;
 
+pub use provenance::{
+    ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExcludedRecoveryTool,
+    ExecutableCacheEvidence, ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind,
+    RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, UnavoidableCleanStopWork,
+};
 pub use rendered::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
     ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
@@ -67,7 +73,7 @@ pub enum WorkloadKind {
 }
 
 /// Requested executable and data page-cache conditioning before a trial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PageCacheMode {
     /// Evict executable and data pages before the trial so code faults in cold.

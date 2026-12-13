@@ -110,6 +110,7 @@ fn make_trial(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: None,
+        provenance: None,
     }
 }
 
@@ -2483,6 +2484,7 @@ lifecycles = ["cold", "warm"]
             witness_eligibility: WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: None,
+            provenance: None,
         }
     }
 
@@ -2531,7 +2533,7 @@ lifecycles = ["cold", "warm"]
                 host_id,
                 "spider",
                 "2.53.9",
-                "mimalloc",
+                "jemalloc",
                 100,
                 "matched-http",
                 16,
@@ -2561,7 +2563,7 @@ lifecycles = ["cold", "warm"]
                 host_id,
                 "spider",
                 "2.53.9",
-                "mimalloc",
+                "jemalloc",
                 10_000,
                 "matched-http",
                 16,
@@ -2592,7 +2594,7 @@ lifecycles = ["cold", "warm"]
                     host_hard_hash: Some(host_id.to_owned()),
                     settings_profile: Some("matched-http".to_owned()),
                     candidate_allocator: Some("mimalloc".to_owned()),
-                    rival_allocator: Some("mimalloc".to_owned()),
+                    rival_allocator: Some("jemalloc".to_owned()),
                     candidate_build: Some(COMMIT_SHA.to_owned()),
                     rival_build: Some("2.53.9".to_owned()),
                 },
@@ -2611,7 +2613,7 @@ lifecycles = ["cold", "warm"]
                     host_hard_hash: Some(host_id.to_owned()),
                     settings_profile: Some("matched-http".to_owned()),
                     candidate_allocator: Some("mimalloc".to_owned()),
-                    rival_allocator: Some("mimalloc".to_owned()),
+                    rival_allocator: Some("jemalloc".to_owned()),
                     candidate_build: Some(COMMIT_SHA.to_owned()),
                     rival_build: Some("2.53.9".to_owned()),
                 },
@@ -3161,6 +3163,7 @@ mod literal_margins_and_reliability_4788 {
             witness_eligibility: WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: None,
+            provenance: None,
         }
     }
 
@@ -3920,6 +3923,7 @@ lifecycles = ["cold", "warm"]
                 100.0,
             );
             spider.key.host_id.clone_from(&host_hash);
+            spider.key.allocator = Some("jemalloc".to_owned());
             trials.push(fox);
             trials.push(spider);
         }
@@ -3939,7 +3943,7 @@ lifecycles = ["cold", "warm"]
                 host_hard_hash: Some(host_hash),
                 settings_profile: Some("matched-default".to_owned()),
                 candidate_allocator: Some("mimalloc".to_owned()),
-                rival_allocator: Some("mimalloc".to_owned()),
+                rival_allocator: Some("jemalloc".to_owned()),
                 candidate_build: Some(COMMIT_SHA.to_owned()),
                 rival_build: Some("2.53.9".to_owned()),
             }],
@@ -4150,6 +4154,7 @@ mod proportional_peak_cost_and_fixed_rate_4789 {
             witness_eligibility: WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: None,
+            provenance: None,
         }
     }
 
@@ -4598,6 +4603,664 @@ mod proportional_peak_cost_and_fixed_rate_4789 {
                 - 25.0)
                 .abs()
                 < 1e-9
+        );
+    }
+}
+
+/// Ticket `#4790` — Shipped Linux musl binary provenance, build vs guarantee
+/// separation, Spider HTTP allocator completeness, cache independence, declared
+/// guarantees, clean-stop accounting, recovery exclusion, version-track
+/// separation, and Default pacing override preservation.
+mod provenance_and_config_4790 {
+    use super::*;
+    use goodfetch_bench::baseline::{
+        Baseline0Request, build_baseline_0_layer3_compare_request, plan_baseline_0_campaign,
+    };
+    use goodfetch_bench::compare::{
+        ShippedBinaryBuildInfo, verify_requested_shipped_binaries, verify_shipped_binary,
+    };
+    use goodfetch_bench::competitor::{CompileAxis, LifecycleKind};
+    use goodfetch_bench::types::{
+        DocumentCacheState, ExecutableCacheEvidence, ExecutionClass, NetworkLatencyProfile,
+        PageCacheMode, ProvenanceViolationKind, SHIPPED_LINUX_MUSL_TARGET, SandboxCondition,
+        TrialProvenance,
+    };
+    use goodfetch_bench::views::audit_trials_provenance;
+
+    #[cfg(unix)]
+    fn write_stub_binary(
+        dir: &std::path::Path,
+        name: &str,
+        info: &ShippedBinaryBuildInfo,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        let payload = serde_json::to_string(info).expect("serialize build info");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            payload.replace('\'', "'\\''")
+        );
+        std::fs::write(&path, script).expect("write stub binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub binary");
+        path
+    }
+
+    fn musl_provenance(sha: &str, path: &str) -> TrialProvenance {
+        TrialProvenance {
+            binary_target_triple: Some(SHIPPED_LINUX_MUSL_TARGET.to_owned()),
+            binary_path: Some(path.to_owned()),
+            binary_sha256: Some(sha.to_owned()),
+            declared_shared_binary: false,
+            used_linked_fallback: false,
+            undeclared_binary_reuse: false,
+            requested_executable_cache: Some(PageCacheMode::Cold),
+            executable_cache_evidence: ExecutableCacheEvidence::Verified {
+                applied: PageCacheMode::Cold,
+                method: "posix_fadvise_dontneed".to_owned(),
+            },
+            document_cache_state: Some(DocumentCacheState::Cold),
+            expected_browser_sandbox: None,
+            observed_browser_sandbox: None,
+            declared_guarantees: vec!["no-browser-on-http".to_owned()],
+            required_guarantees: vec!["no-browser-on-http".to_owned()],
+            unavoidable_clean_stop_work: None,
+            recovery_capability: None,
+            version_track: None,
+            default_pacing_override: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end #4790 provenance test exercises shipped musl binary, wrong target, linked fallback, reuse, cache, and sandbox in one fixture"
+    )]
+    fn shipped_musl_binary_provenance_rejects_wrong_target_linked_fallback_reuse_cache_and_sandbox()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let head = "1111111111111111111111111111111111111111";
+
+        let base_musl = ShippedBinaryBuildInfo {
+            allocator: "system".to_owned(),
+            profile: "release".to_owned(),
+            pgo_corpus_sha256: None,
+            symbol_ordering: false,
+            target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+            commit_sha: head.to_owned(),
+            tree_dirty: false,
+        };
+        let peak_musl = ShippedBinaryBuildInfo {
+            allocator: "mimalloc".to_owned(),
+            pgo_corpus_sha256: Some("a".repeat(64)),
+            symbol_ordering: true,
+            ..base_musl.clone()
+        };
+        let wrong_target_gnu = ShippedBinaryBuildInfo {
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            ..base_musl.clone()
+        };
+
+        let base_bin = write_stub_binary(tmp.path(), "foxhound-base-musl", &base_musl);
+        let peak_bin = write_stub_binary(tmp.path(), "foxhound-peak-musl", &peak_musl);
+        let gnu_bin = write_stub_binary(tmp.path(), "foxhound-base-gnu", &wrong_target_gnu);
+
+        // 1. Valid shipped Linux musl binaries pass publishable verification.
+        let verified =
+            verify_requested_shipped_binaries(Some(&base_bin), Some(&peak_bin), head, true)
+                .expect("shipped musl base+peak must pass publishable check");
+        assert_eq!(
+            verified
+                .base
+                .as_ref()
+                .expect("base")
+                .build_info
+                .target_triple,
+            SHIPPED_LINUX_MUSL_TARGET
+        );
+
+        // 2. Wrong target (glibc instead of shipped musl) is rejected for publishable runs
+        //    but preserved for exploratory (publishable = false) runs.
+        let wrong_err = verify_shipped_binary(&gnu_bin, CompileAxis::Base, head, true)
+            .expect_err("wrong target triple must fail closed for publishable claims")
+            .to_string();
+        assert!(
+            wrong_err.contains(SHIPPED_LINUX_MUSL_TARGET),
+            "expected musl target diagnostic, got: {wrong_err}"
+        );
+        let exploratory_gnu = verify_shipped_binary(&gnu_bin, CompileAxis::Base, head, false)
+            .expect("exploratory run must preserve non-musl binary metadata");
+        assert_eq!(
+            exploratory_gnu.build_info.target_triple,
+            "x86_64-unknown-linux-gnu"
+        );
+
+        // 3. Baseline0Request threads external base_bin / peak_bin and lifecycle into CompareRequest.
+        let cal = goodfetch_bench::calibration::load_builtin_calibration();
+        let req = Baseline0Request {
+            base_bin: Some(base_bin.clone()),
+            peak_bin: Some(peak_bin.clone()),
+            lifecycle: LifecycleKind::Cold,
+            ..Baseline0Request::default()
+        };
+        let plan = plan_baseline_0_campaign(&cal, &req);
+        let cmp_req = build_baseline_0_layer3_compare_request(
+            &req,
+            &plan,
+            NetworkLatencyProfile::Rtt0,
+            tmp.path().join("layer3.ndjson"),
+        );
+        assert_eq!(cmp_req.base_bin.as_deref(), Some(base_bin.as_path()));
+        assert_eq!(cmp_req.peak_bin.as_deref(), Some(peak_bin.as_path()));
+        assert_eq!(cmp_req.lifecycle, LifecycleKind::Cold);
+
+        // 4. Trial-level provenance audit accepts clean shipped musl evidence.
+        let mut clean_fh = make_trial("raw", "foxhound", "foxhound", 4, 0, "t0", 100.0, 100.0, 100);
+        clean_fh.provenance = Some(musl_provenance(
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "/opt/goodfetch/bin/foxhound-peak-musl",
+        ));
+        let clean_audit =
+            audit_trials_provenance(&[clean_fh.clone()], ExecutionClass::StrictExclusive);
+        assert!(
+            clean_audit.claim_eligible,
+            "clean musl trial must be eligible: {:?}",
+            clean_audit.violations
+        );
+        assert!(clean_audit.publishable);
+        assert_eq!(clean_audit.violations, Vec::new());
+
+        // 5. Wrong target, linked fallback, undeclared binary reuse, missing executable cache
+        //    evidence, and mismatched browser sandbox all reject publishable claims while
+        //    preserving exploratory evidence under DevIsolated.
+        let mut wrong_target_trial = clean_fh.clone();
+        wrong_target_trial
+            .provenance
+            .as_mut()
+            .expect("prov")
+            .binary_target_triple = Some("x86_64-unknown-linux-gnu".to_owned());
+        let wt_strict = audit_trials_provenance(
+            &[wrong_target_trial.clone()],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!wt_strict.claim_eligible);
+        assert!(
+            wt_strict
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::WrongBinaryTarget)
+        );
+        let wt_dev = audit_trials_provenance(&[wrong_target_trial], ExecutionClass::DevIsolated);
+        assert!(!wt_dev.publishable);
+        assert_eq!(wt_dev.preserved_exploratory_trials, 1);
+
+        let mut linked_trial = clean_fh.clone();
+        linked_trial
+            .provenance
+            .as_mut()
+            .expect("prov")
+            .used_linked_fallback = true;
+        let lf_strict =
+            audit_trials_provenance(&[linked_trial.clone()], ExecutionClass::StrictExclusive);
+        assert!(!lf_strict.claim_eligible);
+        assert!(
+            lf_strict
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::LinkedFallbackDisallowed)
+        );
+        let lf_dev = audit_trials_provenance(&[linked_trial], ExecutionClass::DevIsolated);
+        assert_eq!(lf_dev.preserved_exploratory_trials, 1);
+
+        // Undeclared binary reuse across Base and Peak compile axes with the same binary sha256.
+        let mut base_reuse = clean_fh.clone();
+        base_reuse.key.compile_axis = CompileAxis::Base;
+        base_reuse.key.attempt_id = "base-reuse".to_owned();
+        let reuse_strict = audit_trials_provenance(
+            &[clean_fh.clone(), base_reuse],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!reuse_strict.claim_eligible);
+        assert!(
+            reuse_strict
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::UndeclaredBinaryReuse),
+            "reusing identical binary digest across Base and Peak must be rejected: {:?}",
+            reuse_strict.violations
+        );
+
+        // Missing executable cache evidence when Cold page cache is requested.
+        let mut missing_cache = clean_fh.clone();
+        missing_cache
+            .provenance
+            .as_mut()
+            .expect("prov")
+            .executable_cache_evidence = ExecutableCacheEvidence::Missing {
+            reason: "drop_caches not confirmed".to_owned(),
+        };
+        let mc_strict = audit_trials_provenance(&[missing_cache], ExecutionClass::StrictExclusive);
+        assert!(!mc_strict.claim_eligible);
+        assert!(
+            mc_strict
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MissingExecutableCacheEvidence)
+        );
+
+        // Mismatched browser sandbox between paired arms (Full vs Disabled).
+        let mut sb_cand = make_trial(
+            "rendered", "foxhound", "foxhound", 4, 0, "t0", 120.0, 120.0, 50,
+        );
+        let mut sb_cand_prov = musl_provenance(
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "/opt/goodfetch/bin/foxhound-peak-musl",
+        );
+        sb_cand_prov.expected_browser_sandbox = Some(SandboxCondition::Full);
+        sb_cand_prov.observed_browser_sandbox = Some(SandboxCondition::Full);
+        sb_cand.provenance = Some(sb_cand_prov);
+
+        let mut sb_rival = make_trial(
+            "rendered",
+            "playwright",
+            "playwright",
+            4,
+            0,
+            "t0",
+            110.0,
+            110.0,
+            50,
+        );
+        sb_rival.key.attempt_id = "playwright-sb-mismatch".to_owned();
+        let mut sb_rival_prov = musl_provenance(
+            "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "/opt/playwright/node",
+        );
+        sb_rival_prov.binary_target_triple = None;
+        sb_rival_prov.expected_browser_sandbox = Some(SandboxCondition::Full);
+        sb_rival_prov.observed_browser_sandbox = Some(SandboxCondition::Disabled);
+        sb_rival.provenance = Some(sb_rival_prov);
+
+        let sb_strict =
+            audit_trials_provenance(&[sb_cand, sb_rival], ExecutionClass::StrictExclusive);
+        assert!(!sb_strict.claim_eligible);
+        assert!(
+            sb_strict
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MismatchedBrowserSandbox),
+            "mismatched browser sandbox must fail closed: {:?}",
+            sb_strict.violations
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end #4790 Spider test exercises build/guarantee separation, all three allocators, primary preselection, and cache independence"
+    )]
+    fn spider_build_separated_from_guarantees_shows_all_three_allocators_and_preselects_primary() {
+        use goodfetch_bench::competitor::{
+            GuaranteeAxis, RowClass, TargetOs, default_registry_dir, default_workspace_root,
+            load_competitor_dir, validate_manifest,
+        };
+        use goodfetch_bench::stats::{
+            ClaimsManifest, PreRegisteredClaim, PrimaryMetric, audit_spider_http_claims_primary,
+        };
+        use goodfetch_bench::views::spider_documented_primary_allocator;
+
+        let ws = default_workspace_root();
+        let spider =
+            load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws).expect("spider");
+
+        // 1. Build selection is strictly separated from guarantee selection:
+        //    Peak x Default and Peak x Matched must share identical build settings.
+        let peak_default = spider
+            .manifest
+            .profiles
+            .peak_default
+            .as_ref()
+            .expect("spider peak_default");
+        let peak_matched = &spider.manifest.profiles.peak_matched;
+        assert_eq!(peak_default.allocator, peak_matched.allocator);
+        assert_eq!(peak_default.pgo, peak_matched.pgo);
+        assert_eq!(peak_default.symbol_ordering, peak_matched.symbol_ordering);
+
+        // Mutating peak_default to a different allocator than peak_matched must be rejected
+        // by validate_manifest because guarantee selection must never switch builds.
+        let mut conflated = spider.manifest.clone();
+        conflated
+            .profiles
+            .peak_default
+            .as_mut()
+            .expect("peak_default")
+            .allocator = "mimalloc".to_owned();
+        let err = validate_manifest(&conflated, &spider.dir, &ws)
+            .expect_err("divergent allocator between peak_default and peak_matched must fail");
+        assert!(
+            err.iter().any(|m| m.contains("guarantee")),
+            "expected build/guarantee separation diagnostic, got: {err:?}"
+        );
+
+        // 2. All three allocators (system, jemalloc, mimalloc) are declared as build variants
+        //    under identical guarantees and resolve to distinct target directories.
+        let variant_names: Vec<&str> = spider
+            .manifest
+            .build_variants
+            .iter()
+            .map(|v| v.allocator.as_str())
+            .collect();
+        assert_eq!(variant_names, vec!["system", "jemalloc", "mimalloc"]);
+        assert!(
+            spider
+                .manifest
+                .build_variants
+                .iter()
+                .all(|v| v.row_class == RowClass::Main)
+        );
+        let os = TargetOs::current();
+        let sys_argv =
+            spider
+                .manifest
+                .run_cmd
+                .resolve_argv_with_allocator(os, &spider.dir, &ws, "system");
+        let je_argv =
+            spider
+                .manifest
+                .run_cmd
+                .resolve_argv_with_allocator(os, &spider.dir, &ws, "jemalloc");
+        let mi_argv =
+            spider
+                .manifest
+                .run_cmd
+                .resolve_argv_with_allocator(os, &spider.dir, &ws, "mimalloc");
+        assert_ne!(sys_argv, je_argv);
+        assert_ne!(sys_argv, mi_argv);
+        assert_ne!(je_argv, mi_argv);
+
+        // 3. Workload-preselected documented primary: jemalloc for pure HTTP crawls,
+        //    mimalloc for parsing/extraction HTTP crawls.
+        assert_eq!(
+            spider.manifest.documented_primary_allocator("raw"),
+            Some("jemalloc")
+        );
+        assert_eq!(
+            spider.manifest.documented_primary_allocator("polite"),
+            Some("jemalloc")
+        );
+        assert_eq!(
+            spider.manifest.documented_primary_allocator("handled"),
+            Some("mimalloc")
+        );
+        assert_eq!(
+            spider.manifest.documented_primary_allocator("extraction"),
+            Some("mimalloc")
+        );
+        assert_eq!(spider_documented_primary_allocator("raw"), "jemalloc");
+        assert_eq!(spider_documented_primary_allocator("handled"), "mimalloc");
+
+        // 4. Claimed Spider HTTP rows lacking one of {system, jemalloc, mimalloc} under identical
+        //    guarantees are rejected; showing all 3 under identical guarantees passes.
+        let mk_spider = |alloc: &str, axis: CompileAxis, sha: &str| {
+            let mut t = make_trial("raw", "spider", "spider", 4, 0, "t0", 100.0, 100.0, 100);
+            t.key.compile_axis = axis;
+            t.key.guarantee_axis = GuaranteeAxis::Matched;
+            t.key.allocator = Some(alloc.to_owned());
+            t.key.attempt_id = format!("spider-{alloc}");
+            let mut p = musl_provenance(sha, &format!("/opt/spider-{alloc}"));
+            p.binary_target_triple = None;
+            t.provenance = Some(p);
+            t
+        };
+        let sp_sys = mk_spider("system", CompileAxis::Base, "sha256:sys1");
+        let sp_je = mk_spider("jemalloc", CompileAxis::Peak, "sha256:je1");
+        let sp_mi = mk_spider("mimalloc", CompileAxis::Peak, "sha256:mi1");
+
+        let incomplete = audit_trials_provenance(
+            &[sp_sys.clone(), sp_je.clone()],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!incomplete.claim_eligible);
+        assert!(
+            incomplete
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet)
+        );
+
+        let complete =
+            audit_trials_provenance(&[sp_sys, sp_je, sp_mi], ExecutionClass::StrictExclusive);
+        assert!(
+            complete.claim_eligible,
+            "all 3 spider allocators under identical guarantees must pass: {:?}",
+            complete.violations
+        );
+
+        // 5. Primary Spider claim with wrong allocator (mimalloc on pure-crawl `raw`) is rejected.
+        let wrong_primary_manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("raw-primary".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "spider".to_owned(),
+                family: "raw".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: Some(100),
+                workload_digest: None,
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: None,
+                settings_profile: None,
+                candidate_allocator: Some("mimalloc".to_owned()),
+                rival_allocator: Some("mimalloc".to_owned()),
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks: Vec::new(),
+        };
+        let wrong_primary_violations = audit_spider_http_claims_primary(&wrong_primary_manifest);
+        assert!(
+            wrong_primary_violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::WrongSpiderPrimaryAllocator),
+            "raw pure-crawl Spider primary must require jemalloc: {wrong_primary_violations:?}"
+        );
+
+        let mut right_primary_manifest = wrong_primary_manifest;
+        right_primary_manifest.claims[0].rival_allocator = Some("jemalloc".to_owned());
+        assert_eq!(
+            audit_spider_http_claims_primary(&right_primary_manifest),
+            Vec::new()
+        );
+
+        // 6. Cold, warm, and document-cache states stay independent (mixing cold vs warm
+        //    document cache within the same paired block is rejected).
+        let mut dc_cold = make_trial("raw", "foxhound", "foxhound", 4, 0, "t0", 100.0, 100.0, 100);
+        dc_cold.provenance = Some(musl_provenance("sha256:dc1", "/opt/fh-peak"));
+        let mut dc_warm = make_trial("raw", "scrapy", "scrapy", 4, 0, "t0", 100.0, 100.0, 100);
+        let mut warm_prov = musl_provenance("sha256:dc2", "/opt/scrapy");
+        warm_prov.binary_target_triple = None;
+        warm_prov.document_cache_state = Some(DocumentCacheState::Warm);
+        dc_warm.provenance = Some(warm_prov);
+        let mixed_cache =
+            audit_trials_provenance(&[dc_cold, dc_warm], ExecutionClass::StrictExclusive);
+        assert!(!mixed_cache.claim_eligible);
+        assert!(
+            mixed_cache
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MixedCacheStates)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end #4790 guarantee test exercises declared guarantees, clean-stop totals, recovery exclusion, version tracks, and Default pacing override"
+    )]
+    fn guarantees_clean_stop_recovery_exclusion_version_tracks_and_default_pacing_override() {
+        use goodfetch_bench::competitor::GuaranteeAxis;
+        use goodfetch_bench::first_party::{
+            EngineTransportMode, foxhound_settings_for_scenario,
+            validate_foxhound_default_settings_preserve_normal_work,
+        };
+        use goodfetch_bench::types::{
+            ComparisonVersionTrack, DefaultPacingOverride, RecoveryCapability,
+            UnavoidableCleanStopWork,
+        };
+
+        // 1. Missing required guarantee fails closed.
+        let mut missing_g = make_trial(
+            "polite", "foxhound", "foxhound", 4, 0, "t0", 100.0, 100.0, 100,
+        );
+        let mut p_g = musl_provenance("sha256:g1", "/opt/fh-peak");
+        p_g.required_guarantees = vec![
+            "respects-robots-txt".to_owned(),
+            "clean-stop-drain".to_owned(),
+        ];
+        p_g.declared_guarantees = vec!["respects-robots-txt".to_owned()];
+        missing_g.provenance = Some(p_g);
+        let g_audit = audit_trials_provenance(&[missing_g], ExecutionClass::StrictExclusive);
+        assert!(
+            g_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MissingDeclaredGuarantees)
+        );
+
+        // 2. Unavoidable extra clean-stop work in a simple visit must be counted in totals
+        //    (included_in_totals == true and wall_ms >= extra_wall_ms).
+        let mut counted_cs =
+            make_trial("raw", "foxhound", "foxhound", 4, 0, "t0", 125.0, 125.0, 100);
+        let mut p_cs_ok = musl_provenance("sha256:cs1", "/opt/fh-peak");
+        p_cs_ok.unavoidable_clean_stop_work = Some(UnavoidableCleanStopWork {
+            extra_wall_ms: 15.0,
+            extra_cpu_seconds: 0.01,
+            extra_io_ops: 2,
+            included_in_totals: true,
+            reason: "mandatory run-state batch flush on clean stop".to_owned(),
+        });
+        counted_cs.provenance = Some(p_cs_ok);
+        assert!(
+            audit_trials_provenance(&[counted_cs.clone()], ExecutionClass::StrictExclusive)
+                .claim_eligible
+        );
+
+        let mut excluded_cs = counted_cs;
+        excluded_cs
+            .provenance
+            .as_mut()
+            .expect("prov")
+            .unavoidable_clean_stop_work
+            .as_mut()
+            .expect("cs")
+            .included_in_totals = false;
+        let cs_audit = audit_trials_provenance(&[excluded_cs], ExecutionClass::StrictExclusive);
+        assert!(
+            cs_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::ExcludedCleanStopWork)
+        );
+
+        // 3. Tool lacking required recovery is recorded in excluded_tools and rejected from ranking.
+        let mut no_rec = make_trial(
+            "recovery", "rival-x", "rival-x", 4, 0, "t0", 50.0, 50.0, 100,
+        );
+        let mut p_nr = musl_provenance("sha256:nr1", "/opt/rival-x");
+        p_nr.binary_target_triple = None;
+        p_nr.recovery_capability = Some(RecoveryCapability::Lacking {
+            required: "crash-resume-checkpoint".to_owned(),
+            reason: "in-memory frontier cannot resume after clean or crash stop".to_owned(),
+        });
+        no_rec.provenance = Some(p_nr);
+        let rec_audit = audit_trials_provenance(&[no_rec], ExecutionClass::StrictExclusive);
+        assert!(!rec_audit.claim_eligible);
+        assert_eq!(rec_audit.excluded_tools.len(), 1);
+        assert_eq!(rec_audit.excluded_tools[0].arm, "rival-x");
+        assert!(
+            rec_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::LackingRequiredRecovery)
+        );
+
+        // 4. Mixing historical and functional versions is rejected fail-closed.
+        let mut hist = make_trial("raw", "foxhound", "foxhound", 4, 0, "t0", 100.0, 100.0, 100);
+        let mut p_hist = musl_provenance("sha256:v1", "/opt/fh-hist");
+        p_hist.version_track = Some(ComparisonVersionTrack::Historical);
+        hist.provenance = Some(p_hist);
+        let mut func = make_trial("raw", "spider", "spider", 4, 0, "t0", 90.0, 90.0, 100);
+        let mut p_func = musl_provenance("sha256:v2", "/opt/sp-func");
+        p_func.binary_target_triple = None;
+        p_func.version_track = Some(ComparisonVersionTrack::Functional);
+        func.provenance = Some(p_func);
+        let vt_audit = audit_trials_provenance(&[hist, func], ExecutionClass::StrictExclusive);
+        assert!(
+            vt_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MixedVersionTrack)
+        );
+
+        // 5. Default preserves all normal work with ONLY the declared pacing override.
+        let hosts = vec!["realistic.localhost".to_owned()];
+        let default_settings = foxhound_settings_for_scenario(
+            "raw",
+            GuaranteeAxis::Default,
+            "127.0.0.1",
+            &hosts,
+            16,
+            EngineTransportMode::Attached,
+        );
+        let pacing_only = DefaultPacingOverride {
+            declared_delay_ms: Some(0),
+            declared_domain_concurrency: Some(16),
+            normal_work_preserved: true,
+            weakened_non_pacing_controls: Vec::new(),
+        };
+        validate_foxhound_default_settings_preserve_normal_work(
+            &default_settings.settings_json,
+            &pacing_only,
+        )
+        .expect(
+            "Default Foxhound settings must preserve all normal work with pacing-only override",
+        );
+
+        // Weakening a non-pacing control (e.g. turning durability off at Default) must fail.
+        let mut weakened_settings = default_settings.settings_json.clone();
+        weakened_settings["run_state"]["durability"] = serde_json::json!("off");
+        let weakened_errs = validate_foxhound_default_settings_preserve_normal_work(
+            &weakened_settings,
+            &pacing_only,
+        )
+        .expect_err("weakening run_state.durability at Default must fail closed");
+        assert!(
+            weakened_errs.iter().any(|e| e.contains("durability")),
+            "expected durability diagnostic, got: {weakened_errs:?}"
+        );
+
+        let mut bad_default_trial = make_trial(
+            "raw", "foxhound", "foxhound", 16, 0, "t0", 100.0, 100.0, 100,
+        );
+        bad_default_trial.key.guarantee_axis = GuaranteeAxis::Default;
+        let mut p_def = musl_provenance("sha256:def1", "/opt/fh-peak");
+        p_def.default_pacing_override = Some(DefaultPacingOverride {
+            declared_delay_ms: Some(0),
+            declared_domain_concurrency: Some(16),
+            normal_work_preserved: false,
+            weakened_non_pacing_controls: vec!["run_state.durability=off".to_owned()],
+        });
+        bad_default_trial.provenance = Some(p_def);
+        let def_audit =
+            audit_trials_provenance(&[bad_default_trial], ExecutionClass::StrictExclusive);
+        assert!(
+            def_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::UnauthorizedDefaultWorkWeakening)
         );
     }
 }

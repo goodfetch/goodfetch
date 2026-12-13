@@ -362,6 +362,15 @@ pub fn verify_shipped_binary(
                 build_info.profile
             )));
         }
+        if build_info.target_triple != crate::types::SHIPPED_LINUX_MUSL_TARGET {
+            return Err(MicroError::InvalidArgument(format!(
+                "publishable compare refuses `{}` shipped binary `{}` built for wrong target `{}` (required shipped Linux musl target `{}`)",
+                axis.label(),
+                canonical_bin.display(),
+                build_info.target_triple,
+                crate::types::SHIPPED_LINUX_MUSL_TARGET
+            )));
+        }
         match axis {
             CompileAxis::Base => {
                 if build_info.pgo_corpus_sha256.is_some() {
@@ -424,6 +433,15 @@ pub fn verify_requested_shipped_binaries(
     let peak = peak_bin
         .map(|path| verify_shipped_binary(path, CompileAxis::Peak, expected_head, publishable))
         .transpose()?;
+    if publishable
+        && let (Some(base_v), Some(peak_v)) = (&base, &peak)
+        && base_v.path == peak_v.path
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "publishable compare refuses undeclared binary reuse: `--base-bin` and `--peak-bin` resolve to the same executable `{}`",
+            base_v.path.display()
+        )));
+    }
     Ok(ShippedBinariesMetadata { base, peak })
 }
 
@@ -856,6 +874,33 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         &commit_sha,
         execution_class.publishable(),
     )?;
+    if execution_class.publishable() {
+        let first_party_needs_axis = |axis: CompileAxis| {
+            selected.iter().any(|comp| {
+                matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
+                    && axes.iter().any(|&(compile, guarantee)| {
+                        compile == axis
+                            && comp.manifest.profiles.get(compile, guarantee).is_some()
+                            && scenarios.iter().any(|scenario| {
+                                comp.manifest
+                                    .scenarios
+                                    .get(scenario.as_str())
+                                    .is_some_and(|cap| cap.supported)
+                            })
+                    })
+            })
+        };
+        if first_party_needs_axis(CompileAxis::Base) && shipped_binaries.base.is_none() {
+            return Err(MicroError::InvalidArgument(
+                "publishable compare refuses linked fallback for first-party `base` axis: supply a verified shipped Linux musl executable via `--base-bin` (or opt into `--allow-dev-slot` for exploratory evidence)".to_owned(),
+            ));
+        }
+        if first_party_needs_axis(CompileAxis::Peak) && shipped_binaries.peak.is_none() {
+            return Err(MicroError::InvalidArgument(
+                "publishable compare refuses linked fallback for first-party `peak` axis: supply a verified shipped Linux musl executable via `--peak-bin` (or opt into `--allow-dev-slot` for exploratory evidence)".to_owned(),
+            ));
+        }
+    }
     let needs_canonical_chrome = axes.iter().any(|&(compile, guarantee)| {
         scenarios.iter().any(|scenario| {
             selected.iter().any(|comp| {
@@ -2125,6 +2170,7 @@ pub(crate) fn build_trial_record(
             .as_ref()
             .and_then(|o| o.rendered_lifetime.clone()),
         action_witness: w.action_witness,
+        provenance: None,
     }
 }
 

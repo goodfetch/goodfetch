@@ -669,6 +669,7 @@ fn synthetic_collie_trial_with_axes(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: Some(action_witness),
+        provenance: None,
     }
 }
 

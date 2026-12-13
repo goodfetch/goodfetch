@@ -14,15 +14,20 @@
 //! Size: one cohesive concern — ADR 0025 3+1 views, separated memory histories,
 //! external service charges, and per-origin fixed-rate work accounting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
-use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
-use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
+use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
+use crate::types::{
+    ComparisonVersionTrack, DocumentCacheState, ExcludedRecoveryTool, ExecutableCacheEvidence,
+    ExecutionClass, Metric, MissingReason, NetworkLatencyProfile, PageCacheMode, ProvenanceAudit,
+    ProvenanceViolation, ProvenanceViolationKind, RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET,
+    SandboxCondition, is_first_party_arm_name,
+};
 
 /// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
 ///
@@ -925,6 +930,549 @@ pub fn evaluate_fixed_rate_work(
         verified_results,
         includes_client_processes: resources.includes_client_processes,
         all_origin_policies_respected,
+    }
+}
+
+/// Canonical set of Spider HTTP allocators required under identical guarantees
+/// for any claimed Spider HTTP row (`#4790`).
+pub const SPIDER_REQUIRED_HTTP_ALLOCATORS: [&str; 3] = ["system", "jemalloc", "mimalloc"];
+
+/// Returns the workload-preselected documented primary allocator for Spider HTTP
+/// rows (`#4790`, Spider README):
+/// - Pure crawl workloads (`raw`, `polite`, `realistic`, `scale`): `"jemalloc"`
+/// - Parsing / extraction workloads (`handled`, `extraction`, `auto`): `"mimalloc"`
+#[must_use]
+pub fn spider_documented_primary_allocator(workload: &str) -> &'static str {
+    match workload.trim().to_ascii_lowercase().as_str() {
+        "handled" | "extraction" | "auto" => "mimalloc",
+        _ => "jemalloc",
+    }
+}
+
+/// Returns `true` when `family` is a Spider HTTP workload requiring the full
+/// `{system, jemalloc, mimalloc}` allocator set under identical guarantees.
+#[must_use]
+pub fn is_spider_http_workload(family: &str) -> bool {
+    matches!(
+        family.trim().to_ascii_lowercase().as_str(),
+        "raw" | "polite" | "realistic" | "handled" | "extraction" | "auto" | "scale"
+    )
+}
+
+/// Audits build provenance, executable and document cache independence, browser
+/// sandbox parity, declared guarantees, clean-stop accounting, required recovery
+/// exclusions, version-track separation, Default pacing overrides, and Spider
+/// HTTP allocator completeness across raw trials (`#4790`).
+///
+/// Under [`ExecutionClass::StrictExclusive`], any violation makes the claim
+/// ineligible (`claim_eligible = false`, `publishable = false`). Under
+/// [`ExecutionClass::DevIsolated`], exploratory trials remain preserved
+/// (`preserved_exploratory_trials > 0`, `publishable = false`) alongside all
+/// findings.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single canonical provenance audit enforces every #4790 invariant coherently across publish and release-gate"
+)]
+pub fn audit_trials_provenance(
+    trials: &[Layer3TrialRecord],
+    execution_class: ExecutionClass,
+) -> ProvenanceAudit {
+    type CacheStatePair = (Option<PageCacheMode>, Option<DocumentCacheState>);
+    type SpiderGuaranteeScope<'a> = (&'a str, GuaranteeAxis, LifecycleKind, &'a str, u32);
+
+    let active: Vec<&Layer3TrialRecord> = trials
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .collect();
+
+    let mut violations: Vec<ProvenanceViolation> = Vec::new();
+    let mut excluded_tools: Vec<ExcludedRecoveryTool> = Vec::new();
+    let mut seen_excluded: BTreeSet<(String, String)> = BTreeSet::new();
+
+    // Track binary identity -> (arm, compile_axis, declared_shared_binary) to detect
+    // undeclared binary reuse across distinct axes or products.
+    let mut binary_owners: BTreeMap<String, (&str, CompileAxis, bool)> = BTreeMap::new();
+    // Track per-pair sandbox, guarantees, cache state, and version track across arms.
+    let mut pair_sandboxes: BTreeMap<PlannedBlockJoinKey, Vec<(&str, SandboxCondition)>> =
+        BTreeMap::new();
+    let mut pair_matched_guarantees: BTreeMap<PlannedBlockJoinKey, Vec<(&str, BTreeSet<String>)>> =
+        BTreeMap::new();
+    let mut pair_cache_states: BTreeMap<PlannedBlockJoinKey, BTreeSet<CacheStatePair>> =
+        BTreeMap::new();
+    let mut family_version_tracks: BTreeMap<
+        (&str, CompileAxis, GuaranteeAxis, u32),
+        BTreeSet<ComparisonVersionTrack>,
+    > = BTreeMap::new();
+    // Track Spider HTTP allocators under identical guarantees whenever provenance is present.
+    let mut spider_http_allocators: BTreeMap<SpiderGuaranteeScope<'_>, BTreeSet<String>> =
+        BTreeMap::new();
+
+    for rec in &active {
+        let base_arm = rec
+            .key
+            .arm
+            .strip_suffix("@previous")
+            .unwrap_or(rec.key.arm.as_str());
+        let first_party = is_first_party_arm_name(base_arm);
+
+        // Check rendered_lifetime page-cache mismatch even when provenance is absent.
+        if let Some(lt) = &rec.rendered_lifetime
+            && lt.requested_page_cache != PageCacheMode::Unchanged
+            && lt.applied_page_cache != lt.requested_page_cache
+        {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "arm `{}` requested executable page cache `{}` but applied `{}`",
+                    rec.key.arm,
+                    lt.requested_page_cache.label(),
+                    lt.applied_page_cache.label()
+                ),
+            });
+        }
+
+        let Some(prov) = &rec.provenance else {
+            continue;
+        };
+
+        // 1. Shipped Linux musl target for first-party binaries.
+        if first_party
+            && let Some(target) = prov.binary_target_triple.as_deref()
+            && target != SHIPPED_LINUX_MUSL_TARGET
+        {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::WrongBinaryTarget,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "first-party arm `{}` ran binary target `{target}` instead of shipped Linux musl target `{SHIPPED_LINUX_MUSL_TARGET}`",
+                    rec.key.arm
+                ),
+            });
+        }
+
+        // 2. Linked fallback disallowed for publishable claims.
+        if prov.used_linked_fallback {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::LinkedFallbackDisallowed,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "arm `{}` fell back to in-process linked execution instead of the verified shipped binary",
+                    rec.key.arm
+                ),
+            });
+        }
+
+        // 3. Undeclared binary reuse (explicit flag or duplicate digest/path across distinct axes/arms).
+        if prov.undeclared_binary_reuse {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::UndeclaredBinaryReuse,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "arm `{}` recorded undeclared binary reuse across build axes or products",
+                    rec.key.arm
+                ),
+            });
+        }
+        let bin_key = prov
+            .binary_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                prov.binary_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(identity) = bin_key {
+            if let Some(&(prev_arm, prev_axis, prev_declared)) = binary_owners.get(identity) {
+                let distinct_owner = prev_arm != base_arm || prev_axis != rec.key.compile_axis;
+                if distinct_owner && !prev_declared && !prov.declared_shared_binary {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::UndeclaredBinaryReuse,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "undeclared binary reuse: `{identity}` was used for both `{prev_arm}:{}` and `{base_arm}:{}`",
+                            prev_axis.label(),
+                            rec.key.compile_axis.label()
+                        ),
+                    });
+                }
+            } else {
+                binary_owners.insert(
+                    identity.to_owned(),
+                    (base_arm, rec.key.compile_axis, prov.declared_shared_binary),
+                );
+            }
+        }
+
+        // 4. Executable cache evidence.
+        match &prov.executable_cache_evidence {
+            ExecutableCacheEvidence::Missing { reason } => {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` is missing executable cache evidence: {reason}",
+                        rec.key.arm
+                    ),
+                });
+            }
+            ExecutableCacheEvidence::Mismatched { requested, applied } => {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` executable cache mismatch: requested `{}`, applied `{}`",
+                        rec.key.arm,
+                        requested.label(),
+                        applied.label()
+                    ),
+                });
+            }
+            ExecutableCacheEvidence::Verified { applied, method } => {
+                if method.trim().is_empty() {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "arm `{}` reported verified executable cache without naming verification method",
+                            rec.key.arm
+                        ),
+                    });
+                } else if let Some(req) = prov.requested_executable_cache
+                    && req != PageCacheMode::Unchanged
+                    && *applied != req
+                {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "arm `{}` requested executable cache `{}`, but evidence verified `{}`",
+                            rec.key.arm,
+                            req.label(),
+                            applied.label()
+                        ),
+                    });
+                }
+            }
+            ExecutableCacheEvidence::NotRequired => {
+                if let Some(req) = prov.requested_executable_cache
+                    && req != PageCacheMode::Unchanged
+                {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "arm `{}` requested executable cache `{}` without verification evidence",
+                            rec.key.arm,
+                            req.label()
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 5. Browser sandbox parity (per-trial contract and cross-arm pairing).
+        let observed_sb = prov
+            .observed_browser_sandbox
+            .clone()
+            .or_else(|| rec.rendered_lifetime.as_ref().map(|lt| lt.sandbox.clone()));
+        if let Some(expected_sb) = &prov.expected_browser_sandbox {
+            match &observed_sb {
+                Some(obs) if obs == expected_sb => {}
+                Some(obs) => {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "arm `{}` browser sandbox mismatch: expected `{expected_sb:?}`, observed `{obs:?}`",
+                            rec.key.arm
+                        ),
+                    });
+                }
+                None => {
+                    violations.push(ProvenanceViolation {
+                        kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
+                        arm: rec.key.arm.clone(),
+                        family: rec.family.clone(),
+                        message: format!(
+                            "arm `{}` missing observed browser sandbox evidence (expected `{expected_sb:?}`)",
+                            rec.key.arm
+                        ),
+                    });
+                }
+            }
+        }
+        let join_key = rec.planned_block_join_key();
+        if let Some(obs) = observed_sb {
+            pair_sandboxes
+                .entry(join_key.clone())
+                .or_default()
+                .push((rec.key.arm.as_str(), obs));
+        }
+
+        // 6. Declared guarantees vs required guarantees & matched pair parity.
+        let declared_set: BTreeSet<String> = prov
+            .declared_guarantees
+            .iter()
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        for req_g in &prov.required_guarantees {
+            let norm = req_g.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !declared_set.contains(&norm) {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::MissingDeclaredGuarantees,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` omitted required guarantee `{req_g}` from declared_guarantees",
+                        rec.key.arm
+                    ),
+                });
+            }
+        }
+        if rec.key.guarantee_axis == GuaranteeAxis::Matched && !declared_set.is_empty() {
+            pair_matched_guarantees
+                .entry(join_key.clone())
+                .or_default()
+                .push((rec.key.arm.as_str(), declared_set));
+        }
+
+        // 7. Unavoidable extra clean-stop work must be included in reported totals.
+        if let Some(cs) = &prov.unavoidable_clean_stop_work {
+            if !cs.included_in_totals {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` excluded unavoidable clean-stop work ({}) from simple-visit totals",
+                        rec.key.arm, cs.reason
+                    ),
+                });
+            } else if cs.extra_wall_ms.is_finite()
+                && cs.extra_wall_ms > 0.0
+                && rec.wall_ms + 1e-9 < cs.extra_wall_ms
+            {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` reported wall_ms={:.3} smaller than unavoidable clean-stop extra_wall_ms={:.3}",
+                        rec.key.arm, rec.wall_ms, cs.extra_wall_ms
+                    ),
+                });
+            } else if let Some(cpu) = rec
+                .usage
+                .cpu
+                .copied_value()
+                .map(crate::types::CpuUsage::total_seconds)
+                && cs.extra_cpu_seconds.is_finite()
+                && cs.extra_cpu_seconds > 0.0
+                && cpu + 1e-9 < cs.extra_cpu_seconds
+            {
+                violations.push(ProvenanceViolation {
+                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    message: format!(
+                        "arm `{}` reported cpu_seconds={cpu:.4} smaller than unavoidable clean-stop extra_cpu_seconds={:.4}",
+                        rec.key.arm, cs.extra_cpu_seconds
+                    ),
+                });
+            }
+        }
+
+        // 8. Required recovery capability: exclude tools lacking required recovery.
+        if let Some(RecoveryCapability::Lacking { required, reason }) = &prov.recovery_capability {
+            if seen_excluded.insert((rec.key.arm.clone(), rec.family.clone())) {
+                excluded_tools.push(ExcludedRecoveryTool {
+                    arm: rec.key.arm.clone(),
+                    family: rec.family.clone(),
+                    required: required.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::LackingRequiredRecovery,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "arm `{}` lacks required recovery `{required}` ({reason}) and must be excluded from comparative ranking",
+                    rec.key.arm
+                ),
+            });
+        }
+
+        // 9. Historical vs functional version-track separation.
+        if let Some(track) = prov.version_track {
+            family_version_tracks
+                .entry((
+                    rec.family.as_str(),
+                    rec.key.compile_axis,
+                    rec.key.guarantee_axis,
+                    rec.key.concurrency,
+                ))
+                .or_default()
+                .insert(track);
+        }
+
+        // 10. Default pacing override must preserve all non-pacing normal work.
+        if rec.key.guarantee_axis == GuaranteeAxis::Default
+            && let Some(ovr) = &prov.default_pacing_override
+            && (!ovr.normal_work_preserved || !ovr.weakened_non_pacing_controls.is_empty())
+        {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::UnauthorizedDefaultWorkWeakening,
+                arm: rec.key.arm.clone(),
+                family: rec.family.clone(),
+                message: format!(
+                    "arm `{}` at Default weakened non-pacing normal work (normal_work_preserved={}, weakened={:?})",
+                    rec.key.arm, ovr.normal_work_preserved, ovr.weakened_non_pacing_controls
+                ),
+            });
+        }
+
+        // 11. Independent cold/warm executable cache & document-cache state tracking per pair.
+        if prov.requested_executable_cache.is_some() || prov.document_cache_state.is_some() {
+            pair_cache_states
+                .entry(join_key)
+                .or_default()
+                .insert((prov.requested_executable_cache, prov.document_cache_state));
+        }
+
+        // 12. Spider HTTP allocator set tracking under identical guarantees.
+        if base_arm.eq_ignore_ascii_case("spider")
+            && is_spider_http_workload(&rec.family)
+            && let Some(alloc) = rec.key.allocator.as_deref()
+        {
+            spider_http_allocators
+                .entry((
+                    rec.family.as_str(),
+                    rec.key.guarantee_axis,
+                    rec.lifecycle,
+                    rec.key.workload_digest.as_str(),
+                    rec.key.concurrency,
+                ))
+                .or_default()
+                .insert(alloc.trim().to_ascii_lowercase());
+        }
+    }
+
+    // Cross-arm pair checks.
+    for (join_key, entries) in pair_sandboxes {
+        if let Some((_, first)) = entries.first()
+            && let Some((other_arm, other_sb)) = entries.iter().find(|(_, sb)| sb != first)
+        {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
+                arm: (*other_arm).to_owned(),
+                family: join_key.family.clone().unwrap_or_default(),
+                message: format!(
+                    "paired block {} has mismatched browser sandbox states (`{first:?}` vs `{other_sb:?}`)",
+                    join_key.block
+                ),
+            });
+        }
+    }
+
+    for (join_key, entries) in pair_matched_guarantees {
+        if let Some((first_arm, first_set)) = entries.first()
+            && let Some((other_arm, other_set)) = entries.iter().find(|(_, s)| s != first_set)
+        {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::MissingDeclaredGuarantees,
+                arm: (*other_arm).to_owned(),
+                family: join_key.family.clone().unwrap_or_default(),
+                message: format!(
+                    "matched pair block {} has unequal declared guarantees (`{first_arm}`={first_set:?} vs `{other_arm}`={other_set:?})",
+                    join_key.block
+                ),
+            });
+        }
+    }
+
+    for (join_key, states) in pair_cache_states {
+        if states.len() > 1 {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::MixedCacheStates,
+                arm: "pair".to_owned(),
+                family: join_key.family.clone().unwrap_or_default(),
+                message: format!(
+                    "block {} mixes independent executable/document cache states: {states:?}",
+                    join_key.block
+                ),
+            });
+        }
+    }
+
+    for ((family, compile_axis, guarantee_axis, concurrency), tracks) in family_version_tracks {
+        if tracks.len() > 1 {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::MixedVersionTrack,
+                arm: "all".to_owned(),
+                family: family.to_owned(),
+                message: format!(
+                    "family `{family}` ({}/{}/c{concurrency}) mixes historical and functional versions: {tracks:?}",
+                    compile_axis.label(),
+                    guarantee_axis.label()
+                ),
+            });
+        }
+    }
+
+    for ((family, guarantee_axis, lifecycle, _, concurrency), observed) in spider_http_allocators {
+        let missing: Vec<&str> = SPIDER_REQUIRED_HTTP_ALLOCATORS
+            .iter()
+            .copied()
+            .filter(|req| !observed.contains(*req))
+            .collect();
+        if !missing.is_empty() {
+            violations.push(ProvenanceViolation {
+                kind: ProvenanceViolationKind::IncompleteSpiderAllocatorSet,
+                arm: "spider".to_owned(),
+                family: family.to_owned(),
+                message: format!(
+                    "claimed Spider HTTP row `{family}` ({}/{}/c{concurrency}) must show all of {:?} under identical guarantees; missing {missing:?}",
+                    guarantee_axis.label(),
+                    lifecycle.label(),
+                    SPIDER_REQUIRED_HTTP_ALLOCATORS
+                ),
+            });
+        }
+    }
+
+    let claim_eligible = violations.is_empty();
+    let publishable = execution_class.publishable() && claim_eligible;
+    let preserved_exploratory_trials = if execution_class == ExecutionClass::DevIsolated {
+        active.len()
+    } else {
+        0
+    };
+
+    ProvenanceAudit {
+        execution_class,
+        publishable,
+        claim_eligible,
+        preserved_exploratory_trials,
+        violations,
+        excluded_tools,
     }
 }
 

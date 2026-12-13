@@ -39,12 +39,13 @@ use crate::competitor::{
 use crate::identity::HostIdentity;
 use crate::stats::{
     ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison,
-    StandingVerdict, WilsonInterval, compare_campaign_claims, wilson_ci95,
+    StandingVerdict, WilsonInterval, audit_spider_http_claims_primary, compare_campaign_claims,
+    wilson_ci95,
 };
 use crate::trial_schema::{
     Layer3TrialRecord, RedoInvalidationReason, parse_ndjson, serialize_ndjson,
 };
-use crate::views::{CellThreePlusOneViews, build_views};
+use crate::views::{CellThreePlusOneViews, audit_trials_provenance, build_views};
 
 /// Schema version for `bench/results/<id>/summary.json`.
 pub const PUBLISHED_SUMMARY_SCHEMA_VERSION: &str = "goodfetch-bench.published.summary.v1";
@@ -141,6 +142,13 @@ pub enum PublishError {
     #[error("invalid claims or paired trial evidence: {reason}")]
     InvalidClaimsEvidence {
         /// Specific manifest or pairing rejection detail.
+        reason: String,
+    },
+
+    /// Required build, cache, sandbox, guarantee, recovery, or version-track provenance failed (`#4790`).
+    #[error("missing or invalid provenance: {reason}")]
+    InvalidProvenance {
+        /// Specific provenance rejection detail.
         reason: String,
     },
 
@@ -2049,6 +2057,16 @@ pub fn publish_run_with_git(
     //     whichever tools returned) and recompute every Standing exclusively
     //     from raw trials.ndjson in one unified Holm-Bonferroni pass (#4787).
     let claims_manifest = resolve_claims_manifest(req, &report)?;
+    let spider_primary_violations = audit_spider_http_claims_primary(&claims_manifest);
+    if !spider_primary_violations.is_empty() {
+        let reasons: Vec<String> = spider_primary_violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.kind.label(), v.message))
+            .collect();
+        return Err(PublishError::InvalidProvenance {
+            reason: reasons.join("; "),
+        });
+    }
     let mut stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(report.execution_class)
         .with_rate_card(report.rate_card.clone())
@@ -2436,7 +2454,20 @@ fn validate_report_and_trials(
     }
 
     let trial_blocks_by_cell = validate_active_trials(&active_trials)?;
-    validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)
+    validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)?;
+
+    let provenance_audit = audit_trials_provenance(trials, report.execution_class);
+    if !provenance_audit.claim_eligible {
+        let reasons: Vec<String> = provenance_audit
+            .violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.kind.label(), v.message))
+            .collect();
+        return Err(PublishError::InvalidProvenance {
+            reason: reasons.join("; "),
+        });
+    }
+    Ok(())
 }
 
 type CellBlockKey<'a> = (

@@ -720,6 +720,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         brief_out: Some(brief_path.clone()),
         json_out: Some(json_path.clone()),
         reproduction_command: "just bench baseline-0 --dry-run".to_owned(),
+        ..Baseline0Request::default()
     };
 
     let report = run_baseline_0_with_backend(&req, &backend).expect("baseline-0 dry-run");

@@ -323,6 +323,12 @@ pub struct Baseline0Request {
     pub brief_out: Option<PathBuf>,
     /// Optional full Baseline 0 JSON report output path.
     pub json_out: Option<PathBuf>,
+    /// Optional shipped `Base` executable verified via `--build-info-json` (`#4790`).
+    pub base_bin: Option<PathBuf>,
+    /// Optional shipped `Peak` executable verified via `--build-info-json` (`#4790`).
+    pub peak_bin: Option<PathBuf>,
+    /// Layer 3 adapter lifecycle (`cold` or `warm`, `#4790`).
+    pub lifecycle: LifecycleKind,
     /// Exact reproduction command stamped into the report and `HostIdentity`.
     pub reproduction_command: String,
 }
@@ -341,6 +347,9 @@ impl Default for Baseline0Request {
             checkpoint_out: None,
             brief_out: None,
             json_out: None,
+            base_bin: None,
+            peak_bin: None,
+            lifecycle: LifecycleKind::Warm,
             reproduction_command: "just bench baseline-0".to_owned(),
         }
     }
@@ -1207,7 +1216,7 @@ pub fn build_baseline_0_layer3_compare_request(
         warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
         pages: 10,
         concurrency: 4,
-        lifecycle: LifecycleKind::Warm,
+        lifecycle: req.lifecycle,
         include_base_default: false,
         allow_dev_slot: req.allow_dev_slot,
         quiet_cores: Vec::new(),
@@ -1219,8 +1228,8 @@ pub fn build_baseline_0_layer3_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
-        base_bin: None,
-        peak_bin: None,
+        base_bin: req.base_bin.clone(),
+        peak_bin: req.peak_bin.clone(),
         registry_dir: None,
         workspace_root: None,
         proving_ground_bin: None,
@@ -1394,6 +1403,7 @@ fn synthesize_baseline_0_layer3_trials(
                     witness_eligibility: crate::types::WitnessEligibility::Eligible,
                     rendered_lifetime: None,
                     action_witness: None,
+                    provenance: None,
                 });
             }
         }

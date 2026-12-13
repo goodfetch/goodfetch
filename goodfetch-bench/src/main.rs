@@ -703,6 +703,15 @@ struct Baseline0Args {
     /// Optional full Baseline 0 JSON report output path.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Optional shipped `Base` executable verified via `--build-info-json` (`#4790`).
+    #[arg(long)]
+    base_bin: Option<PathBuf>,
+    /// Optional shipped `Peak` executable verified via `--build-info-json` (`#4790`).
+    #[arg(long)]
+    peak_bin: Option<PathBuf>,
+    /// Layer 3 adapter lifecycle (`cold` or `warm`; default: `warm`).
+    #[arg(long, default_value = "warm")]
+    lifecycle: String,
     /// Optional lock file override.
     #[arg(long, hide = true)]
     lock_path: Option<PathBuf>,
@@ -833,6 +842,14 @@ fn run_certify_headroom_cli(args: CertifyHeadroomArgs) -> ExitCode {
 }
 
 fn run_baseline_0_cli(args: Baseline0Args) -> ExitCode {
+    let lifecycle = match args.lifecycle.as_str() {
+        "cold" => LifecycleKind::Cold,
+        "warm" => LifecycleKind::Warm,
+        other => {
+            eprintln!("error: invalid `--lifecycle {other}` (expected `cold` or `warm`)");
+            return ExitCode::from(2);
+        }
+    };
     let req = Baseline0Request {
         candidate_version: args.candidate_version,
         commit: args.commit,
@@ -845,6 +862,9 @@ fn run_baseline_0_cli(args: Baseline0Args) -> ExitCode {
         checkpoint_out: args.checkpoint_out,
         brief_out: args.brief_out,
         json_out: args.json,
+        base_bin: args.base_bin,
+        peak_bin: args.peak_bin,
+        lifecycle,
         reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
     };
     match run_baseline_0(&req) {

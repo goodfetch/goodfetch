@@ -330,6 +330,7 @@ fn make_trial(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: None,
+        provenance: None,
     }
 }
 

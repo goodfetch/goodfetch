@@ -274,6 +274,79 @@ pub struct ClaimsManifest {
     pub planned_blocks: Vec<PlannedBlockJoinKey>,
 }
 
+/// Validates that any pre-registered `Peak` Spider HTTP primary claim declaring
+/// `rival_allocator` uses Spider's workload-preselected documented primary
+/// allocator (`jemalloc` for pure crawls; `mimalloc` for parsing/extraction
+/// crawls; `#4790`).
+///
+/// When a manifest explicitly declares all three sibling allocators (`system`,
+/// `jemalloc`, `mimalloc`) for the same `(family, guarantee_axis, concurrency)`
+/// scope, sibling disclosure rows are allowed alongside the preselected primary.
+#[must_use]
+pub fn audit_spider_http_claims_primary(
+    manifest: &ClaimsManifest,
+) -> Vec<crate::types::ProvenanceViolation> {
+    let mut violations = Vec::new();
+    let mut allocs_by_scope: BTreeMap<(&str, GuaranteeAxis, u32), BTreeSet<String>> =
+        BTreeMap::new();
+    for claim in &manifest.claims {
+        if claim.rival_arm.eq_ignore_ascii_case("spider")
+            && crate::views::is_spider_http_workload(&claim.family)
+            && let Some(alloc) = claim.rival_allocator.as_deref()
+        {
+            allocs_by_scope
+                .entry((
+                    claim.family.as_str(),
+                    claim.guarantee_axis,
+                    claim.concurrency,
+                ))
+                .or_default()
+                .insert(alloc.trim().to_ascii_lowercase());
+        }
+    }
+
+    for claim in &manifest.claims {
+        if !claim.rival_arm.eq_ignore_ascii_case("spider")
+            || claim.compile_axis != CompileAxis::Peak
+            || !crate::views::is_spider_http_workload(&claim.family)
+        {
+            continue;
+        }
+        let Some(alloc) = claim
+            .rival_allocator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let scope_allocs = allocs_by_scope.get(&(
+            claim.family.as_str(),
+            claim.guarantee_axis,
+            claim.concurrency,
+        ));
+        let all_three_disclosed = scope_allocs.is_some_and(|set| {
+            crate::views::SPIDER_REQUIRED_HTTP_ALLOCATORS
+                .iter()
+                .all(|req| set.contains(*req))
+        });
+        let expected_primary = crate::views::spider_documented_primary_allocator(&claim.family);
+        if !all_three_disclosed && !alloc.eq_ignore_ascii_case(expected_primary) {
+            violations.push(crate::types::ProvenanceViolation {
+                kind: crate::types::ProvenanceViolationKind::WrongSpiderPrimaryAllocator,
+                arm: claim.rival_arm.clone(),
+                family: claim.family.clone(),
+                message: format!(
+                    "Spider HTTP claim `{}` on `{}` selected `rival_allocator = {alloc}` instead of workload-preselected documented primary `{expected_primary}`",
+                    claim.resolved_id(),
+                    claim.family
+                ),
+            });
+        }
+    }
+    violations
+}
+
 /// Fail-closed pairing and manifest validation errors (`#4444`, `#4787`).
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2420,6 +2493,7 @@ mod tests {
             witness_eligibility: crate::types::WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: None,
+            provenance: None,
         }
     }
 

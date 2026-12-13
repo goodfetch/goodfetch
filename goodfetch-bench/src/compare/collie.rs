@@ -1309,6 +1309,7 @@ mod tests {
             witness_eligibility: crate::types::WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: witness,
+            provenance: None,
         }
     }
 

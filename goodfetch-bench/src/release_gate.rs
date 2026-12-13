@@ -28,10 +28,10 @@ use crate::calibration::{
 use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
 use crate::stats::{
     ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, StandingComparison,
-    StandingVerdict, compare_campaign_claims,
+    StandingVerdict, audit_spider_http_claims_primary, compare_campaign_claims,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
-use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
+use crate::views::{CellThreePlusOneViews, ComputeRateCard, audit_trials_provenance, build_views};
 
 /// Schema version stamped on every `release-gate` JSON decision.
 pub const RELEASE_GATE_SCHEMA_VERSION: &str = "goodfetch-bench.release-gate.v1";
@@ -487,6 +487,19 @@ pub fn evaluate_release_gate_input(
         &mut saw_insufficient,
         &mut saw_hard_failure,
     );
+    let provenance_audit = audit_trials_provenance(
+        &input.candidate_trials,
+        crate::types::ExecutionClass::StrictExclusive,
+    );
+    for violation in &provenance_audit.violations {
+        saw_hard_failure = true;
+        blocking.push(BlockingReason {
+            product: violation.arm.clone(),
+            family_or_capability: violation.family.clone(),
+            kind: format!("provenance_{}", violation.kind.label()),
+            message: violation.message.clone(),
+        });
+    }
     let action_outcomes = check_action_witness_outcomes(
         &active_candidates,
         &mut blocking,
@@ -1254,6 +1267,15 @@ fn evaluate_standings_and_regressions(
         });
 
     let all_standings = if let Some(manifest) = &input.claims_manifest {
+        for violation in audit_spider_http_claims_primary(manifest) {
+            *saw_hard_failure = true;
+            blocking.push(BlockingReason {
+                product: violation.arm,
+                family_or_capability: violation.family,
+                kind: format!("provenance_{}", violation.kind.label()),
+                message: violation.message,
+            });
+        }
         let comparative_records = filter_comparative_records_for_manifest(
             &prepared.combined,
             &input.required_products,

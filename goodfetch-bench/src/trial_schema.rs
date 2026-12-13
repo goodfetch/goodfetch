@@ -15,7 +15,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::{
     DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
-    WitnessEligibility,
+    TrialProvenance, WitnessEligibility,
 };
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
@@ -330,6 +330,10 @@ pub struct Layer3TrialRecord {
     /// observations (`#4779`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_witness: Option<ActionTrialVerdict>,
+    /// Auditable build, cache, sandbox, guarantee, recovery, version-track, and
+    /// default-pacing provenance (`#4790`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TrialProvenance>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic

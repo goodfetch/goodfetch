@@ -66,6 +66,36 @@ impl GestureWatch {
         }
     }
 
+    /// Runs the post-input renderer epilogue (`disarm` / `settled`) while
+    /// reading main-frame navigation events. Returns `Some(done)` when the
+    /// epilogue answers first, or `None` once the main frame has already
+    /// started a requested cross-document navigation: Chromium holds
+    /// renderer-bound CDP commands from a navigation's start until it
+    /// finishes, so awaiting the epilogue further would block inside
+    /// `timeout.action` and hold the page's turn instead of handing off to
+    /// `settle_gesture` (#4783).
+    pub(crate) async fn during_epilogue<T>(
+        &mut self,
+        epilogue: impl Future<Output = T>,
+    ) -> Option<T> {
+        let reader = self.reader.clone();
+        let mut epilogue = std::pin::pin!(reader.after_events(epilogue));
+        loop {
+            if self.navigation.requested().is_some() && self.navigation.has_started_cross_document()
+            {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                event = self.events.next(), if !self.ended => match event {
+                    Some(event) => self.navigation.feed(&event),
+                    None => self.ended = true,
+                },
+                done = &mut epilogue => return Some(done),
+            }
+        }
+    }
+
     /// Whether the main frame showed any navigation signal during this watch.
     pub(crate) fn has_navigated(&self) -> bool {
         self.navigation.has_navigated()

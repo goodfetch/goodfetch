@@ -503,3 +503,61 @@ fn settle_gesture_reports_supersession_timeout_and_crash_non_retryably() {
         assert!(!disconnected.retryable());
     });
 }
+
+/// When Chromium starts a requested cross-document navigation and holds the
+/// post-input renderer epilogue (`Runtime.callFunctionOn`), `during_epilogue`
+/// yields `None` immediately so the guard drops the Page turn and hands off
+/// to `settle_gesture` instead of stalling inside `timeout.action` (#4783).
+#[test]
+fn during_epilogue_yields_when_cross_document_navigation_starts_while_command_is_held() {
+    runtime().block_on(async {
+        let ((connection, driver), mut browser) = replay::connected();
+        let session = SessionId(SESSION.to_owned());
+        let reader = PageReader::new(&connection, &session);
+        let mut watch = GestureWatch {
+            reader: reader.clone(),
+            events: reader.events_on(&session),
+            navigation: Navigation::of(FRAME.to_owned()),
+            navigation_generation: 0,
+            ended: false,
+        };
+        let (_, (), epilogue_result, requested, ()) = tokio::join!(
+            driver.run(),
+            reader.reading(None),
+            async {
+                let res = watch
+                    .during_epilogue(connection.send_raw(
+                        "Runtime.callFunctionOn",
+                        Some(&session),
+                        json!({}),
+                        Duration::from_secs(30),
+                    ))
+                    .await;
+                let req = watch.navigation.requested().map(str::to_owned);
+                drop(connection);
+                (res, req)
+            },
+            async { Some(ACTION.to_owned()) },
+            async {
+                let _held_command = browser.command().await;
+                assert!(
+                    browser
+                        .send(&[
+                            frame_requested_event(ACTION),
+                            frame_started_event("L1", ACTION),
+                        ])
+                        .await
+                );
+                // Intentionally never answer `_held_command` (simulating
+                // Chromium holding renderer commands during navigation).
+                browser.hold().await;
+            }
+        );
+        let (res, observed_requested) = epilogue_result;
+        assert!(
+            res.is_none(),
+            "held renderer epilogue must yield early once cross-document navigation starts"
+        );
+        assert_eq!(observed_requested, requested);
+    });
+}

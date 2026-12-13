@@ -1227,30 +1227,15 @@ async fn perform_focused(
             events,
             delay,
         } => {
-            request.sent.mark(request.operation).await?;
-            dispatched.store(true, Ordering::Release);
-            mark_forced_dispatch(request.force);
-            let mut watch = page.watch_gesture();
-            let call = Call::Action {
-                operation: request.operation,
-            };
-            Box::pin(watch.during(async {
-                if delay.is_zero() {
-                    turn.press_keys(events).await?;
-                } else {
-                    let cdp = CdpPage::of(page);
-                    cdp.keys_going((Press::Down, keys), turn.devices(), &call)
-                        .await?;
-                    timing.0.sleep(*delay).await;
-                    let mut reversed = keys.clone();
-                    reversed.reverse();
-                    cdp.keys_going((Press::Up, &reversed), turn.devices(), &call)
-                        .await?;
-                }
-                settled(turn).await
-            }))
-            .await?;
-            Ok(FocusedOutcome::Settle(Box::new(watch)))
+            dispatch_press(
+                page,
+                turn,
+                request,
+                (keys, events, *delay),
+                timing.0,
+                dispatched,
+            )
+            .await
         }
         Action::PressSequentially { text, delay } => {
             type_sequentially(
@@ -1283,6 +1268,45 @@ async fn perform_focused(
         }
         _ => Err(mismatched(&"focused")),
     }
+}
+
+/// Dispatches a focused key press and runs its post-input epilogue under a
+/// [`GestureWatch`] so any started cross-document navigation settles outside
+/// `timeout.action` (#4783).
+async fn dispatch_press(
+    page: &PageDriver,
+    turn: &mut Turn,
+    request: &Request<'_>,
+    (keys, events, delay): (&[keys::Key], &KeyPress, Duration),
+    clock: &Clock,
+    dispatched: &AtomicBool,
+) -> Result<FocusedOutcome, CallError> {
+    request.sent.mark(request.operation).await?;
+    dispatched.store(true, Ordering::Release);
+    mark_forced_dispatch(request.force);
+    let mut watch = page.watch_gesture();
+    let call = Call::Action {
+        operation: request.operation,
+    };
+    Box::pin(watch.during(async {
+        if delay.is_zero() {
+            turn.press_keys(events).await
+        } else {
+            let cdp = CdpPage::of(page);
+            cdp.keys_going((Press::Down, keys), turn.devices(), &call)
+                .await?;
+            clock.sleep(delay).await;
+            let mut reversed = keys.to_vec();
+            reversed.reverse();
+            cdp.keys_going((Press::Up, &reversed), turn.devices(), &call)
+                .await
+        }
+    }))
+    .await?;
+    if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
+        res?;
+    }
+    Ok(FocusedOutcome::Settle(Box::new(watch)))
 }
 
 /// Types `text` character by character as trusted keyboard input with optional
@@ -1443,13 +1467,13 @@ async fn perform_pointer(
             mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
-            let outcome = if single_left
+            if single_left
                 && !forced
                 && let Some(input) = &request.human_input
             {
                 if opts.delay.is_zero() {
                     let clicked = human::click(turn, input, (target, viewport), timing);
-                    Box::pin(watch.during(clicked)).await?
+                    Box::pin(watch.during(clicked)).await?;
                 } else {
                     let held = human::press_and_hold(
                         turn,
@@ -1457,20 +1481,14 @@ async fn perform_pointer(
                         (target, viewport, opts.delay),
                         timing,
                     );
-                    Box::pin(watch.during(held)).await?
+                    Box::pin(watch.during(held)).await?;
                 }
             } else {
-                let clicked = dispatch_click(
-                    page,
-                    turn,
-                    (target.x, target.y),
-                    *opts,
-                    forced,
-                    timing.0,
-                    &call,
-                );
-                Box::pin(watch.during(clicked)).await?
-            };
+                let clicked =
+                    dispatch_click(page, turn, (target.x, target.y), *opts, timing.0, &call);
+                Box::pin(watch.during(clicked)).await?;
+            }
+            let outcome = finish_pointer(&mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Check(_) => {
@@ -1483,11 +1501,11 @@ async fn perform_pointer(
                 turn,
                 (target.x, target.y),
                 ClickOptions::default(),
-                forced,
                 timing.0,
                 &call,
             );
-            let outcome = Box::pin(watch.during(clicked)).await?;
+            Box::pin(watch.during(clicked)).await?;
+            let outcome = finish_pointer(&mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Tap => {
@@ -1507,18 +1525,11 @@ async fn perform_pointer(
                 None
             };
             let mut watch = page.watch_gesture();
-            let tapped = async {
-                CdpPage::of(page)
-                    .touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call)
-                    .await?;
-                if forced {
-                    settled(turn).await?;
-                    Ok(DisarmOutcome::Landed)
-                } else {
-                    landed(turn).await
-                }
-            };
-            let outcome = Box::pin(watch.during(tapped)).await?;
+            let cdp = CdpPage::of(page);
+            let tapped =
+                cdp.touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call);
+            Box::pin(watch.during(tapped)).await?;
+            let outcome = finish_pointer(&mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Hover => {
@@ -1526,18 +1537,10 @@ async fn perform_pointer(
             dispatched.store(true, Ordering::Release);
             mark_forced_dispatch(forced);
             let mut watch = page.watch_gesture();
-            let hovered = async {
-                CdpPage::of(page)
-                    .mouse_move(((target.x, target.y), 1), turn.devices(), &call)
-                    .await?;
-                if forced {
-                    settled(turn).await?;
-                    Ok(DisarmOutcome::Landed)
-                } else {
-                    landed(turn).await
-                }
-            };
-            let outcome = Box::pin(watch.during(hovered)).await?;
+            let cdp = CdpPage::of(page);
+            let hovered = cdp.mouse_move(((target.x, target.y), 1), turn.devices(), &call);
+            Box::pin(watch.during(hovered)).await?;
+            let outcome = finish_pointer(&mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, false)
         }
         Action::PressAndHold(hold) => {
@@ -1551,24 +1554,45 @@ async fn perform_pointer(
                 (target, viewport, *hold),
                 timing,
             );
-            let outcome = Box::pin(watch.during(action)).await?;
+            Box::pin(watch.during(action)).await?;
+            let outcome = finish_pointer(&mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         _ => Err(mismatched(&"armed")),
     }
 }
 
-/// Dispatches a pointer click with `opts` at `(x, y)` and reads where it
-/// landed (or settles without disarming when `forced`).
+/// Runs the post-input epilogue (`settled` for forced gestures, `landed` for
+/// guarded gestures) under [`GestureWatch::during_epilogue`], yielding early
+/// with [`DisarmOutcome::Missing`] if a requested cross-document navigation
+/// has already started and Chromium is holding renderer commands (#4783).
+async fn finish_pointer(
+    watch: &mut GestureWatch,
+    turn: &mut Turn,
+    forced: bool,
+) -> Result<DisarmOutcome, CallError> {
+    if forced {
+        if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
+            res?;
+        }
+        Ok(DisarmOutcome::Landed)
+    } else {
+        match Box::pin(watch.during_epilogue(landed(turn))).await {
+            Some(res) => res,
+            None => Ok(DisarmOutcome::Missing),
+        }
+    }
+}
+
+/// Dispatches a pointer click with `opts` at `(x, y)`.
 async fn dispatch_click(
     page: &PageDriver,
     turn: &mut Turn,
     (x, y): (f64, f64),
     opts: ClickOptions,
-    forced: bool,
     clock: &Clock,
     call: &Call,
-) -> Result<DisarmOutcome, CallError> {
+) -> Result<(), CallError> {
     if opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero() {
         turn.pointer_click(x, y).await?;
     } else if opts.delay.is_zero() {
@@ -1593,12 +1617,7 @@ async fn dispatch_click(
                 .await?;
         }
     }
-    if forced {
-        settled(turn).await?;
-        Ok(DisarmOutcome::Landed)
-    } else {
-        landed(turn).await
-    }
+    Ok(())
 }
 
 /// An element another engine script handed the guard, by its handle in the

@@ -27,7 +27,7 @@ use super::check::compact::compact_bundle_into;
 use super::check::{
     CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
 };
-use super::{Acted, Action, DisarmOutcome, Request, SLICE, SentMark, Window, act, human};
+use super::{Acted, Action, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
 use crate::dialogs::Dialogs;
@@ -90,9 +90,7 @@ fn press_and_hold_checks_pointer_readiness_and_routes_human_input_counts() {
 /// Drives `human::press_and_hold` over a scripted CDP connection, returning
 /// the sequence of `(event_type, buttons)` dispatched by `Input.dispatchMouseEvent`
 /// and whether `press_and_hold` succeeded.
-async fn run_press_and_hold(
-    fail_drag: bool,
-) -> (Result<DisarmOutcome, String>, Vec<(String, i64)>) {
+async fn run_press_and_hold(fail_drag: bool) -> (Result<(), String>, Vec<(String, i64)>) {
     let (driver, mut played, mut connection) = played_page();
     let (mut order, _asks) = GestureOrder::new();
     let (tx, rx) = oneshot::channel();
@@ -188,7 +186,7 @@ async fn run_press_and_hold(
 fn press_and_hold_dispatches_approach_down_tremors_and_releases_on_error() {
     let runtime = goodfetch_test_support::runtime();
     let (ok, events) = runtime.block_on(run_press_and_hold(false));
-    assert!(matches!(ok, Ok(DisarmOutcome::Landed)), "{ok:?}");
+    assert!(ok.is_ok(), "{ok:?}");
     let down_pos = events
         .iter()
         .position(|(kind, _)| kind == "mousePressed")
@@ -963,7 +961,7 @@ fn human_click_emits_hover_settle_and_press_dwell_using_clock() {
                 }
             }
         };
-        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
+        assert!(outcome.is_ok(), "{outcome:?}");
         let down_idx = events
             .iter()
             .position(|(kind, ..)| kind == "mousePressed")
@@ -1299,7 +1297,7 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
                 }
             }
         };
-        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
+        assert!(outcome.is_ok(), "{outcome:?}");
         let last_drag = *drag_points.last().expect("expected OU tremor drag moves");
         assert_ne!(last_drag, (target.x, target.y));
         assert_eq!(released_at, Some(last_drag));
@@ -1535,7 +1533,7 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
                 }
             }
         };
-        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
+        assert!(outcome.is_ok(), "{outcome:?}");
         let down_idx = events
             .iter()
             .position(|(k, _, _)| k == "mousePressed")

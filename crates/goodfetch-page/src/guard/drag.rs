@@ -240,9 +240,12 @@ pub(super) async fn run(
             }
             cdp.pointer_up(tx, ty, &call).await?;
             released = true;
-            settled(&mut turn).await
+            Ok::<_, CallError>(())
         }))
         .await?;
+        if let Some(res) = Box::pin(watch.during_epilogue(settled(&mut turn))).await {
+            res?;
+        }
         Ok(watch)
     }
     .await;

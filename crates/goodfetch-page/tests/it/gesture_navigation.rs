@@ -18,6 +18,11 @@ use crate::handler_page::with_handler_page;
 /// The navigation test whose page links to `/b`.
 const HISTORY: &str = "2.navigation.test";
 
+/// The incidents family's host whose second page (`/catalog/2`) answers only
+/// after 8 seconds on the server (counting against `timeout.navigation`, unlike
+/// a `RecordingGate::hold` permit wait).
+const SLOW: &str = "6.incidents.test";
+
 /// A click on a link, or Enter pressed on it, answers once the navigation
 /// it started committed, so the next call acts on the document it reached:
 /// going back at once returns to the page the action left. The gate holds
@@ -281,25 +286,56 @@ fn a_navigation_a_dismissed_beforeunload_cancels_ends_the_clicks_wait() {
     );
 }
 
-/// While a click waits for the held navigation it started, the Page turn is
-/// released for concurrent reads (`page.evaluate`), and superseding that
+/// While a click (guarded or forced) waits for the held navigation it started,
+/// Route answers (`route.continue`) and the Page turn (`page.mouse.move`) are
+/// unblocked while `settle_gesture` observes navigation, and superseding that
 /// uncommitted navigation with `page.goto` fails the click with
 /// `navigation_interrupted` (`retryable: false`) (#4783).
-/// Covers: operation:locator.click, operation:page.goto, error:navigation_interrupted
-#[test]
-fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_and_allows_reads() {
+/// Covers: operation:locator.click, operation:page.route, operation:route.continue, operation:page.mouse.move, operation:page.goto, error:navigation_interrupted
+#[rstest]
+#[case::guarded(false)]
+#[case::forced(true)]
+fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_and_releases_turn(
+    #[case] force: bool,
+) {
     let gate = RecordingGate::new();
     gate.hold("/b", Duration::from_secs(10));
     with_handler_page(&gate, Map::new(), async |program| {
         program.goto(HISTORY, "/").await;
         let page = program.page.clone();
 
+        // Register a Route on `/b` so we verify Route answers run concurrently
+        // while `settle_gesture` observes the navigation.
+        let _route_sub = program
+            .request(
+                "page.route",
+                &json!({
+                    "page_id": page,
+                    "url": { "kind": "glob", "pattern": "**/b" },
+                }),
+            )
+            .await;
+
         let click = program
             .request(
                 "locator.click",
-                &json!({ "locator": { "page_id": page, "selector": "#next" } }),
+                &json!({
+                    "locator": { "page_id": page, "selector": "#next" },
+                    "force": force,
+                }),
             )
             .await;
+
+        // Concurrent Route answer runs and completes while the click waits.
+        let route_req = program.until_request("route.handle").await;
+        let continued = program
+            .call(
+                "route.continue",
+                &json!({ "route_id": route_req["params"]["route_id"] }),
+            )
+            .await;
+        assert!(continued.get("result").is_some(), "{continued}");
+        program.reply(&route_req, json!({})).await;
 
         // Wait until the click's navigation to `/b` is held at the gate.
         for _ in 0..250 {
@@ -308,15 +344,17 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(
+            gate.waits().iter().any(|w| w.url.ends_with("/b")),
+            "expected `/b` to be held at the navigation gate"
+        );
 
-        // Concurrent read succeeds while `settle_gesture` observes navigation.
-        let read = program
-            .on_page(
-                "page.evaluate",
-                json!({ "function": "() => location.pathname" }),
-            )
+        // Concurrent Page turn acquisition succeeds immediately while
+        // `settle_gesture` observes the held navigation (turn was dropped).
+        let moved = program
+            .on_page("page.mouse.move", json!({ "x": 10.0, "y": 10.0 }))
             .await;
-        assert_eq!(read["result"]["value"], json!("/"), "{read}");
+        assert!(moved.get("result").is_some(), "{moved}");
 
         // Concurrent `page.goto` supersedes `/b` before it commits.
         let goto_url = program.proving_ground.url(HISTORY, "/");
@@ -332,7 +370,7 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
                 acted["error"]["data"]["retryable"].as_bool(),
             ),
             (Some("navigation_interrupted"), Some(false)),
-            "superseded gesture navigation must return navigation_interrupted: {acted}"
+            "superseded gesture navigation must return navigation_interrupted (force={force}): {acted}"
         );
     });
 }
@@ -345,14 +383,16 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
 #[test]
 fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_cleanly() {
     let gate = RecordingGate::new();
-    gate.hold("/b", Duration::from_secs(5));
     let mut settings = Map::new();
+    // `timeout.navigation` (1800 ms) exceeds `timeout.action + SLICE` (1300 ms)
+    // so only a settlement running outside the action deadline can report
+    // `waited_for: navigation` under `timeout.navigation`.
     settings.insert(
         "timeout".to_owned(),
-        json!({ "action": 400, "navigation": 800 }),
+        json!({ "action": 300, "navigation": 1800 }),
     );
     with_handler_page(&gate, settings, async |program| {
-        program.goto(HISTORY, "/").await;
+        program.goto(SLOW, "/catalog/1").await;
         let page = program.page.clone();
 
         // 1. Same-document `#section` navigation ends cleanly without timeout.
@@ -378,24 +418,27 @@ fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_c
             .await;
         assert!(same_doc.get("result").is_some(), "{same_doc}");
 
-        // 2. Held `/b` navigation expires at `timeout.navigation` with
-        //    non-retryable `deadline_exceeded` (`waited_for: navigation`) + `observed`.
+        // 2. Slow `/catalog/2` navigation (8 s server delay) expires at
+        //    `timeout.navigation` with non-retryable `deadline_exceeded`
+        //    (`waited_for: navigation`, `limit.key: timeout.navigation`) + `observed`.
         let timed_out = program
             .call(
                 "locator.click",
-                &json!({ "locator": { "page_id": page, "selector": "#next" } }),
+                &json!({ "locator": { "page_id": page, "selector": "a[rel=\"next\"]" } }),
             )
             .await;
         assert_eq!(
             (
                 timed_out["error"]["data"]["code"].as_str(),
                 timed_out["error"]["data"]["waited_for"].as_str(),
+                timed_out["error"]["data"]["limit"]["key"].as_str(),
                 timed_out["error"]["data"]["retryable"].as_bool(),
                 timed_out["error"]["data"]["observed"].is_string(),
             ),
             (
                 Some("deadline_exceeded"),
                 Some("navigation"),
+                Some("timeout.navigation"),
                 Some(false),
                 true,
             ),

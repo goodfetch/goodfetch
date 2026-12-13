@@ -10,7 +10,6 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::{DisarmOutcome, landed};
 use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
 use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
@@ -104,13 +103,13 @@ async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
 
 /// Moves the pointer along a human-like curve onto `target`, pauses briefly to
 /// settle on hover, presses and holds for a log-normal mechanical dwell before
-/// releasing (with a cancel-safe drop guard), then reads where the click landed.
+/// releasing (with a cancel-safe drop guard).
 pub(super) async fn click(
     turn: &mut Turn,
     input: &PageHumanInput,
     (target, viewport): (Point, Viewport),
     (clock, end): (&Clock, tokio::time::Instant),
-) -> Result<DisarmOutcome, CallError> {
+) -> Result<(), CallError> {
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
@@ -125,7 +124,7 @@ pub(super) async fn click(
     pace(clock, end, plan.press_dwell).await;
     turn.pointer_up(target.x, target.y).await?;
     held.disarm();
-    landed(turn).await
+    Ok(())
 }
 
 /// Scrolls the viewport by `delta` using cursor-anchored human-like wheel
@@ -151,14 +150,13 @@ pub(super) async fn scroll(
 
 /// Presses and holds `target` for `hold`, using human-like approach and
 /// correlated Ornstein–Uhlenbeck micro-tremors when `input` is present,
-/// releasing at the final tremor coordinate without snap-back, then reads
-/// where it landed.
+/// releasing at the final tremor coordinate without snap-back.
 pub(super) async fn press_and_hold(
     turn: &mut Turn,
     input: Option<&PageHumanInput>,
     (target, viewport, hold): (Point, Viewport, Duration),
     (clock, end): (&Clock, tokio::time::Instant),
-) -> Result<DisarmOutcome, CallError> {
+) -> Result<(), CallError> {
     let remaining = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_HOLD_CAP);
@@ -198,7 +196,7 @@ pub(super) async fn press_and_hold(
         turn.pointer_up(target.x, target.y).await?;
         pointer_guard.disarm();
     }
-    landed(turn).await
+    Ok(())
 }
 
 /// Resolves a [`KeyKind`] to a keyboard [`KeyPress`] when it maps to a

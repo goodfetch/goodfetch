@@ -2300,8 +2300,8 @@ impl Pages {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
             mut block,
-            consent_observed,
-            read,
+            mut consent_observed,
+            mut read,
         } = self
             .detect_navigation(
                 page,
@@ -2312,6 +2312,7 @@ impl Pages {
             )
             .await?;
         if block.is_none() {
+            let initial_request_id = response.request_id.clone();
             block = self
                 .reclassify_replaced_document(
                     page,
@@ -2321,6 +2322,13 @@ impl Pages {
                     read.markers(),
                 )
                 .await;
+            if response.request_id != initial_request_id {
+                let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
+                read.set_loader(replacement_loader.clone());
+                if let ConsentObserved::Detected { loader } = &mut consent_observed {
+                    *loader = Some(replacement_loader);
+                }
+            }
         }
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         let navigated = if let Some(block) = block {
@@ -3088,8 +3096,7 @@ impl Pages {
                     || error.code()
                         == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name =>
             {
-                trace::provenance(
-                    &page.run.trace,
+                trace::provenance_with(&page.run.trace, || {
                     serde_json::json!({
                         "action": "wall_ask_declined",
                         "page_id": page_id,
@@ -3100,8 +3107,8 @@ impl Pages {
                             kind: ask.kind,
                             vendor: None,
                         },
-                    }),
-                )
+                    })
+                })
                 .await;
                 Ok(())
             }
@@ -3122,11 +3129,15 @@ impl Pages {
         read_encoding: bool,
     ) -> Result<DetectedNavigation, CallError> {
         let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        let resolved_loader = loader.or_else(|| Some(PageEvents::loader_of(&response.request_id)));
         let consent = if ConsentHandling::of(&page.run.identity) == ConsentHandling::Off {
             recovery::ConsentCheck::Off
         } else {
             let (_, wait_limit) = page.action_timeout;
-            recovery::ConsentCheck::On { loader, wait_limit }
+            recovery::ConsentCheck::On {
+                loader: resolved_loader,
+                wait_limit,
+            }
         };
         let mut read = recovery::detect(
             judging,
@@ -3135,6 +3146,7 @@ impl Pages {
                 markers: block_plan.markers,
                 consent,
                 read_encoding,
+                loader: resolved_loader,
             },
         )
         .await?;
@@ -3143,7 +3155,7 @@ impl Pages {
         }
         let consent_observed = if read.consent_detected() {
             ConsentObserved::Detected {
-                loader: loader.map(str::to_owned),
+                loader: resolved_loader.map(str::to_owned),
             }
         } else {
             ConsentObserved::None
@@ -3176,16 +3188,20 @@ impl Pages {
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
-        if let ConsentObserved::Detected { loader } = consent_observed {
-            match loader {
-                Some(loader) => walls.detected_for(&loader),
+        let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
+            match loader.as_deref() {
+                Some(loader) => walls.detected_for(loader),
                 None => walls.detected(),
             }
-        }
+            loader
+        } else {
+            None
+        };
         let (_, limit) = &page.action_timeout;
         if !walls.verdict(*limit, page.clock).await {
             tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
         }
+        recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
         if let Some((domain, wall)) = walls.take_ask() {
             let before = crate::consent::snapshot_consent_state(&page.driver).await;
             let paused = match Box::pin(self.pause_with_origin(
@@ -3270,6 +3286,7 @@ impl Pages {
                 markers: block_plan.markers,
                 consent: recovery::ConsentCheck::Off,
                 read_encoding: false,
+                loader: Some(PageEvents::loader_of(&response.request_id)),
             },
         )
         .await
@@ -3328,7 +3345,7 @@ impl Pages {
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
                     let form = context.map_or(Form::Catalog, CallContext::form);
-                    Box::pin(self.run_challenge_ladder(
+                    let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
                         page_id,
                         page,
                         Destination::Url(&requested),
@@ -3338,6 +3355,13 @@ impl Pages {
                         form,
                     ))
                     .await?;
+                    if let Err(error) = self
+                        .consent_verdict(page_id, page, consent_observed, context)
+                        .await
+                    {
+                        page.owner.interception().discard_cached_navigation();
+                        return Err(error);
+                    }
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
                 }
@@ -3355,6 +3379,13 @@ impl Pages {
                         context,
                     ))
                     .await?;
+                    if let Err(error) = self
+                        .consent_verdict(page_id, page, ConsentObserved::None, context)
+                        .await
+                    {
+                        page.owner.interception().discard_cached_navigation();
+                        return Err(error);
+                    }
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
                 }
@@ -3692,18 +3723,20 @@ async fn record_page_blocking(
     } else {
         0
     };
-    trace::provenance(
-        &page.run.trace,
+    let loader_id = PageEvents::loader_of(&response.request_id);
+    trace::provenance_with(&page.run.trace, || {
         serde_json::json!({
             "action": "page_blocking",
             "page_id": page_id,
+            "loader_id": loader_id,
             "session_id": &page.session,
             "url": &response.url,
+            "actor": crate::navigation_provenance::ProvenanceActor::OrdinaryFiltering,
             "blocking": blocking,
             "clean_up_rules": blocking.then(|| interception.blocking_version()).flatten(),
             "blocked_requests": blocked_requests,
-        }),
-    )
+        })
+    })
     .await;
 }
 
@@ -3742,8 +3775,7 @@ async fn record_scriptlets_for_url(
         return;
     };
     if !applied.built_in.is_empty() {
-        trace::provenance(
-            &page.run.trace,
+        trace::provenance_with(&page.run.trace, || {
             serde_json::json!({
                 "action": "page_scriptlets",
                 "page_id": page_id,
@@ -3751,15 +3783,14 @@ async fn record_scriptlets_for_url(
                 "url": url,
                 "source": "filter_lists",
                 "invocations": applied.built_in,
-            }),
-        )
+            })
+        })
         .await;
     }
     if !applied.extra.is_empty()
         && let Some(layer) = applied.extra_layer
     {
-        trace::provenance(
-            &page.run.trace,
+        trace::provenance_with(&page.run.trace, || {
             serde_json::json!({
                 "action": "page_scriptlets",
                 "page_id": page_id,
@@ -3768,9 +3799,9 @@ async fn record_scriptlets_for_url(
                 "source": "extra",
                 "configured_by": layer.as_str(),
                 "layer": layer,
-                "invocations": applied.extra,
-            }),
-        )
+                "invocations": &applied.extra,
+            })
+        })
         .await;
         let origin = goodfetch_engine::audit::Origin {
             actor: goodfetch_protocol::audit::Actor::Engine,
@@ -3818,16 +3849,31 @@ async fn record_consent_pause_accepted(
         .document_url(&crate::errors::Call::Document)
         .await
         .unwrap_or_else(|_| format!("https://{domain}/"));
-    trace::provenance(
-        &page.run.trace,
-        serde_json::json!({
+    let loader_id = page.owner.events().document().map(|(loader, _, _)| loader);
+    if let Some(loader) = &loader_id {
+        page.run.navigation_provenance.record_non_runner(
+            &crate::navigation_provenance::NavigationKey::new(page_id.clone(), loader.clone()),
+            crate::navigation_provenance::NonRunnerEvent {
+                actor: crate::navigation_provenance::ProvenanceActor::Person,
+                kind: "accepted_by_person".to_owned(),
+                detail: Some(domain.to_owned()),
+            },
+        );
+    }
+    trace::provenance_with(&page.run.trace, || {
+        let mut entry = serde_json::json!({
             "action": "consent",
             "page_id": page_id,
             "url": url,
+            "actor": crate::navigation_provenance::ProvenanceActor::Person,
             "answer": "accepted_by_person",
             "domain": domain,
-        }),
-    )
+        });
+        if let Some(loader) = &loader_id {
+            entry["loader_id"] = serde_json::json!(loader);
+        }
+        entry
+    })
     .await;
     let origin = goodfetch_engine::audit::Origin {
         actor: person.map_or(goodfetch_protocol::audit::Actor::Engine, |name| {

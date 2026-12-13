@@ -450,3 +450,245 @@ fn perf_script_uses_goodfetch_xtask_bin_and_falls_back_on_directory_or_missing()
         "perf drift-scan\n"
     );
 }
+
+fn seed_otava_series(workspace: &Workspace, series: &std::path::Path) {
+    let noise: [f64; 18] = [
+        -2.0, 1.5, -1.0, 2.0, -1.5, 1.0, -2.5, 1.5, -0.5, 1.0, -1.5, 2.0, -1.0, 1.5, -2.0, 0.5,
+        -1.0, 1.5,
+    ];
+    for (i, delta) in noise.iter().enumerate() {
+        let base = if i < 10 { 1000.0 } else { 1040.0 };
+        let value = base + delta;
+        let outcome = workspace.xtask(&[
+            "perf",
+            "checkpoint",
+            "--commit",
+            &format!("otava-{i:02}"),
+            "--metric",
+            &format!("engine/dispatch Ir={value:.2}"),
+            "--series",
+            series.to_str().unwrap(),
+        ]);
+        assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    }
+}
+
+/// Ticket #4722: `xtask perf drift-scan` dispatches to external Apache Otava
+/// (`GOODFETCH_OTAVA_BIN`) with `OTAVA_CONFIG` YAML + per-`HostIdentityHard`
+/// isolation, and fails closed when `--detector otava` is missing.
+#[test]
+fn drift_scan_wires_external_otava_and_fails_closed_when_missing() {
+    let workspace = Workspace::from_fixture("empty");
+    let series = workspace
+        .path()
+        .join("controlled-reports/performance-series/host/perf-checkpoints.jsonl");
+    seed_otava_series(&workspace, &series);
+
+    let otava_log = workspace.path().join("otava-invocations.log");
+    let fake_otava = workspace.path().join("fake-otava");
+    std::fs::write(
+        &fake_otava,
+        format!(
+            "#!/bin/sh\nset -eu\necho \"$* | cfg=$OTAVA_CONFIG\" >>\"{}\"\ntest -f \"$OTAVA_CONFIG\"\nprintf '{{\"goodfetch_series\":[{{\"time\":1767225610,\"attributes\":{{\"commit\":\"otava-10\"}},\"changes\":[{{\"metric\":\"m_0\",\"index\":10,\"forward_change_percent\":\"4\",\"backward_change_percent\":\"-4\",\"magnitude\":\"0.040000\",\"mean_before\":\"1000.000000\",\"stddev_before\":\"1.500000\",\"mean_after\":\"1040.000000\",\"stddev_after\":\"1.500000\",\"pvalue\":\"0.000260\"}}]}}]}}\\n'\n",
+            otava_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_otava, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let otava_out = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--detector",
+            "otava",
+            "--fdr",
+            "bh",
+            "--json",
+        ])
+        .env("GOODFETCH_OTAVA_BIN", &fake_otava)
+        .output()
+        .unwrap();
+    assert_eq!(
+        otava_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&otava_out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&otava_out.stdout).expect("valid ScanReport JSON");
+    assert_eq!(report["detector"], "apache-otava-0.8.1-incubating");
+    assert_eq!(report["otava_version"], "0.8.1-incubating");
+    assert_eq!(report["permutations"], 3839);
+    assert_eq!(
+        report["metrics"][0]["change_points"][0]["commit"],
+        "otava-10"
+    );
+    let parsed_pvalue = report["metrics"][0]["change_points"][0]["p_value"]
+        .as_f64()
+        .expect("string pvalue decoded to f64");
+    assert!((parsed_pvalue - 0.000_26).abs() < 1e-9, "{parsed_pvalue}");
+    let log_text = std::fs::read_to_string(&otava_log).unwrap();
+    assert!(
+        log_text.contains("analyze goodfetch_series --output json --p-value 0.05"),
+        "expected real Apache Otava CLI flags in log: {log_text}"
+    );
+    assert!(log_text.contains("cfg="), "{log_text}");
+
+    // `--detector auto` must also enforce the >= 3,839 permutations floor when Otava is found.
+    let auto_low = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--detector",
+            "auto",
+            "--permutations",
+            "100",
+        ])
+        .env("GOODFETCH_OTAVA_BIN", &fake_otava)
+        .output()
+        .unwrap();
+    assert_ne!(
+        auto_low.status.code(),
+        Some(0),
+        "--detector auto must fail closed when Otava is available and permutations < 3839"
+    );
+
+    let missing = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--detector",
+            "otava",
+        ])
+        .env(
+            "GOODFETCH_OTAVA_BIN",
+            workspace.path().join("no-such-otava"),
+        )
+        .output()
+        .unwrap();
+    assert_ne!(
+        missing.status.code(),
+        Some(0),
+        "missing external otava binary must fail closed under --detector otava"
+    );
+}
+
+/// Ticket #4722: `xtask perf drift-scan --gate-timings` reports longitudinal
+/// gate-timing drift and cost-per-merge on demand without mutating the timings
+/// log.
+#[test]
+fn drift_scan_gate_timings_reports_cost_per_merge_read_only() {
+    use std::fmt::Write as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    let timings = workspace.path().join("goodfetch-gate-timings.jsonl");
+    let mut lines = String::new();
+    for i in 0..18_u64 {
+        let secs = if i < 10 { 80 + (i % 3) } else { 150 + (i % 3) };
+        let outcome = if i % 6 == 0 { "fail" } else { "pass" };
+        let exit = i32::from(outcome == "fail");
+        let _ = writeln!(
+            lines,
+            r#"{{"schema_version":2,"recorded_at":"2026-12-13T11:{i:02}:00Z","pr":{pr},"head":"gt-{i:02}","gate":"quick","outcome":"{outcome}","exit_status":{exit},"pre_filter_seconds":2,"lock_wait_seconds":1,"compile_seconds":20,"link_seconds":5,"compat_check_seconds":2,"request_to_verdict_seconds":{secs}}}"#,
+            pr = 6000 + i
+        );
+    }
+    std::fs::write(&timings, &lines).unwrap();
+    let before = std::fs::read(&timings).unwrap();
+
+    let gt_out = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf",
+            "drift-scan",
+            "--series",
+            workspace
+                .path()
+                .join("empty-series.jsonl")
+                .to_str()
+                .unwrap(),
+            "--gate-timings",
+            timings.to_str().unwrap(),
+            "--detector",
+            "builtin",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        gt_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&gt_out.stderr)
+    );
+    assert_eq!(
+        before,
+        std::fs::read(&timings).unwrap(),
+        "drift-scan --gate-timings must be read-only"
+    );
+    let gt_report: serde_json::Value =
+        serde_json::from_slice(&gt_out.stdout).expect("valid gate-timings JSON");
+    assert_eq!(gt_report["cost_per_merge"]["attempts"], 18);
+    assert_eq!(gt_report["cost_per_merge"]["passed_merges"], 15);
+    assert_eq!(gt_report["cost_per_merge"]["failed_attempts"], 3);
+    let single_wall = gt_report["cost_per_merge"]["total_wall_seconds"]
+        .as_f64()
+        .expect("total_wall_seconds");
+
+    // Ingesting the timings via `perf checkpoint --gate-timings` and then passing
+    // `--gate-timings` again to `perf drift-scan` must NOT double-count attempts or wall seconds.
+    let persisted = workspace.path().join("ingested-series.jsonl");
+    let cp_out = workspace.xtask(&[
+        "perf",
+        "checkpoint",
+        "--gate-timings",
+        timings.to_str().unwrap(),
+        "--series",
+        persisted.to_str().unwrap(),
+    ]);
+    assert_eq!(cp_out.code, 0, "{}\n{}", cp_out.stdout, cp_out.stderr);
+
+    let dedup_out = workspace
+        .command(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf",
+            "drift-scan",
+            "--series",
+            persisted.to_str().unwrap(),
+            "--gate-timings",
+            timings.to_str().unwrap(),
+            "--detector",
+            "builtin",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dedup_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dedup_out.stderr)
+    );
+    let dedup_report: serde_json::Value =
+        serde_json::from_slice(&dedup_out.stdout).expect("valid dedup gate-timings JSON");
+    assert_eq!(dedup_report["cost_per_merge"]["attempts"], 18);
+    assert_eq!(dedup_report["cost_per_merge"]["passed_merges"], 15);
+    assert_eq!(dedup_report["cost_per_merge"]["failed_attempts"], 3);
+    let dedup_wall = dedup_report["cost_per_merge"]["total_wall_seconds"]
+        .as_f64()
+        .expect("dedup total_wall_seconds");
+    assert!(
+        (dedup_wall - single_wall).abs() < 1e-6,
+        "double-counted wall_seconds: {dedup_wall} vs {single_wall}"
+    );
+}

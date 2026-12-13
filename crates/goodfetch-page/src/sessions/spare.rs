@@ -183,6 +183,7 @@ pub(super) fn park_spare_page(
     page: &OpenPage,
     page_id: &PageId,
     options: ReleaseOptions,
+    pruned: crate::recovery::PrunedPageProvenance,
 ) {
     page.admission().set_spare(true);
     page.life.renamed(page_id.clone(), None);
@@ -217,7 +218,13 @@ pub(super) fn park_spare_page(
         ready: ready_rx,
     };
     if let Err(spare) = open.spares.push(spare) {
-        close_spare_page(open, *spare, Some(SpareCloseReason::SessionRetired), None);
+        close_spare_page_with_provenance(
+            open,
+            *spare,
+            Some(SpareCloseReason::SessionRetired),
+            None,
+            pruned,
+        );
         return;
     }
     spawn_spare_release_task(
@@ -229,6 +236,7 @@ pub(super) fn park_spare_page(
         ready_tx,
         self_nav,
         self_nav_tripped,
+        pruned,
     );
 }
 
@@ -339,14 +347,34 @@ pub(super) fn close_spare_page(
     reason: Option<SpareCloseReason>,
     evicting: Option<EvictingGuard>,
 ) {
+    close_spare_page_with_provenance(
+        open,
+        spare,
+        reason,
+        evicting,
+        crate::recovery::PrunedPageProvenance::default(),
+    );
+}
+
+fn close_spare_page_with_provenance(
+    open: &Arc<Session>,
+    spare: SparePage,
+    reason: Option<SpareCloseReason>,
+    evicting: Option<EvictingGuard>,
+    pruned: crate::recovery::PrunedPageProvenance,
+) {
     if let Some(reason) = reason {
         record_spare_close(&open.run, &spare.page.session, &spare.last_page_id, reason);
     }
     close_spare_parts(&spare);
     let effect = spare.page.life.end(&Ending::Closed(ClosedValue::Page));
     let span = open.run.identity.span().clone();
+    let run = Arc::clone(&open.run);
     open.owner.spawn(
         async move {
+            if !pruned.is_empty() {
+                crate::recovery::emit_pruned_page_provenance(&run, pruned).await;
+            }
             if matches!(effect, Ok(PageEffect::Close)) {
                 spare.page.driver.close().await;
                 let _ = spare.page.life.end(&Ending::Destroyed);
@@ -379,6 +407,7 @@ fn spawn_spare_release_task(
     ready_tx: watch::Sender<Option<bool>>,
     self_nav: Arc<Notify>,
     self_nav_tripped: Arc<std::sync::atomic::AtomicBool>,
+    pruned: crate::recovery::PrunedPageProvenance,
 ) {
     let release_owner = page.owner.clone();
     let release_driver = page.driver.clone();
@@ -389,6 +418,9 @@ fn spawn_spare_release_task(
     // cleanup is never missed on a `live` Spare page (ADR 0143).
     let doc_baseline = page.owner.events().document_generation();
     page.owner.tasks().spawn(async move {
+        if !pruned.is_empty() {
+            crate::recovery::emit_pruned_page_provenance(&open_session.run, pruned).await;
+        }
         let cleaned = counted_as_releasing(async {
             if !release_owner.init_scripts().remove_for_release().await {
                 return false;

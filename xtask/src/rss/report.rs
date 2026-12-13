@@ -24,14 +24,27 @@ use super::scenario::Scenario;
 
 const MIB: u64 = 1024 * 1024;
 
-/// One Product's scenario on one platform: its highest peak and its
-/// ceiling, when one is committed.
+/// One Product's scenario on one platform: its highest peak, additive
+/// measurement metadata (`sum_pss`, working set, phase peaks, fallback/invalid
+/// disclosures), and its ceiling when committed.
 pub(crate) struct Row {
     pub(crate) product: Product,
     pub(crate) platform: Platform,
     pub(crate) scenario: Scenario,
     pub(crate) peak: u64,
     pub(crate) ceiling: Option<u64>,
+    pub(crate) metric: Option<String>,
+    pub(crate) working_set_bytes: Option<u64>,
+    pub(crate) cgroup_peak_bytes: Option<u64>,
+    pub(crate) child_peak_bytes: Option<u64>,
+    pub(crate) first_exchange_bytes: Option<u64>,
+    pub(crate) first_delivered_result_bytes: Option<u64>,
+    pub(crate) idle_bytes: Option<u64>,
+    pub(crate) workload_peak_bytes: Option<u64>,
+    pub(crate) fallback_metric: Option<String>,
+    pub(crate) fallback_reason: Option<String>,
+    pub(crate) invalid_samples: Option<u64>,
+    pub(crate) invalid_sample_reason: Option<String>,
 }
 
 impl Row {
@@ -42,17 +55,31 @@ impl Row {
     fn over(&self) -> bool {
         self.ceiling.is_some_and(|ceiling| self.peak > ceiling)
     }
+
+    fn has_disclosures(&self) -> bool {
+        self.metric.is_some()
+            || self.working_set_bytes.is_some()
+            || self.fallback_metric.is_some()
+            || self.fallback_reason.is_some()
+            || self.invalid_samples.is_some_and(|n| n > 0)
+            || self.invalid_sample_reason.is_some()
+    }
 }
 
 /// A row per Product, platform and scenario, holding the highest of its
-/// peaks.
+/// peaks alongside that peak's additive metric and disclosure metadata.
 pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
-    let mut highest: BTreeMap<ceilings::Key, u64> = BTreeMap::new();
+    let mut highest: BTreeMap<ceilings::Key, &Peak> = BTreeMap::new();
     for peak in peaks {
-        let entry = highest
-            .entry((peak.product, peak.platform, peak.scenario))
-            .or_default();
-        *entry = (*entry).max(peak.bytes);
+        let key = (peak.product, peak.platform, peak.scenario);
+        highest
+            .entry(key)
+            .and_modify(|existing| {
+                if peak.bytes > existing.bytes {
+                    *existing = peak;
+                }
+            })
+            .or_insert(peak);
     }
     highest
         .into_iter()
@@ -60,8 +87,20 @@ pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
             product: key.0,
             platform: key.1,
             scenario: key.2,
-            peak,
+            peak: peak.bytes,
             ceiling: ceilings.and_then(|ceilings| ceilings.get(key)),
+            metric: peak.metric.clone(),
+            working_set_bytes: peak.working_set_bytes,
+            cgroup_peak_bytes: peak.cgroup_peak_bytes,
+            child_peak_bytes: peak.child_peak_bytes,
+            first_exchange_bytes: peak.first_exchange_bytes,
+            first_delivered_result_bytes: peak.first_delivered_result_bytes,
+            idle_bytes: peak.idle_bytes,
+            workload_peak_bytes: peak.workload_peak_bytes,
+            fallback_metric: peak.fallback_metric.clone(),
+            fallback_reason: peak.fallback_reason.clone(),
+            invalid_samples: peak.invalid_samples,
+            invalid_sample_reason: peak.invalid_sample_reason.clone(),
         })
         .collect()
 }
@@ -111,6 +150,51 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
             mebibytes(row.peak),
         );
     }
+    if rows.iter().any(Row::has_disclosures) {
+        text.push_str("\n### Probe metrics and disclosures\n\n");
+        for row in rows.iter().filter(|row| row.has_disclosures()) {
+            let mut parts = Vec::new();
+            if let Some(metric) = &row.metric {
+                parts.push(format!("metric=`{metric}`"));
+            }
+            if let Some(ws) = row.working_set_bytes {
+                parts.push(format!("working-set={}", mebibytes(ws)));
+            }
+            if let Some(cg_peak) = row.cgroup_peak_bytes {
+                parts.push(format!("cgroup-peak={}", mebibytes(cg_peak)));
+            }
+            if let Some(child_peak) = row.child_peak_bytes {
+                parts.push(format!("child-peak={}", mebibytes(child_peak)));
+            }
+            if let Some(bytes) = row.first_exchange_bytes {
+                parts.push(format!("first-exchange={}", mebibytes(bytes)));
+            }
+            if let Some(bytes) = row.first_delivered_result_bytes {
+                parts.push(format!("first-delivered-result={}", mebibytes(bytes)));
+            }
+            if let Some(bytes) = row.idle_bytes {
+                parts.push(format!("idle={}", mebibytes(bytes)));
+            }
+            if let Some(bytes) = row.workload_peak_bytes {
+                parts.push(format!("workload-peak={}", mebibytes(bytes)));
+            }
+            if let Some(fb) = &row.fallback_metric {
+                parts.push(format!(
+                    "fallback=`{fb}` ({})",
+                    row.fallback_reason.as_deref().unwrap_or("disclosed")
+                ));
+            } else if let Some(reason) = &row.fallback_reason {
+                parts.push(format!("fallback=({reason})"));
+            }
+            if let Some(count) = row.invalid_samples.filter(|&n| n > 0) {
+                parts.push(format!(
+                    "invalid-samples={count} ({})",
+                    row.invalid_sample_reason.as_deref().unwrap_or("disclosed")
+                ));
+            }
+            let _ = writeln!(text, "- `{}`: {}", row.subject(), parts.join(", "));
+        }
+    }
     text.push_str(
         "\nA Performance target informs the owner test and never fails a change (ADR 0134).\n",
     );
@@ -118,8 +202,8 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
 }
 
 /// One test case per row, `rss <product> <scenario>`, failed when the peak
-/// is over its ceiling; its properties hold the peak, the ceiling and the
-/// target in bytes.
+/// is over its ceiling; its properties hold the peak, the ceiling, the target
+/// in bytes, and any additive metric, working-set, phase, or disclosure fields.
 pub(crate) fn write_junit(path: &Path, rows: &[Row]) -> Result<()> {
     let failures = rows.iter().filter(|row| row.over()).count();
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -141,27 +225,7 @@ pub(crate) fn write_junit(path: &Path, rows: &[Row]) -> Result<()> {
             row.scenario.name()
         );
         xml.push_str("      <properties>\n");
-        let _ = writeln!(
-            xml,
-            "        <property name=\"platform\" value=\"{}\"/>",
-            row.platform.name()
-        );
-        let _ = writeln!(
-            xml,
-            "        <property name=\"peak-bytes\" value=\"{}\"/>",
-            row.peak
-        );
-        if let Some(ceiling) = row.ceiling {
-            let _ = writeln!(
-                xml,
-                "        <property name=\"ceiling-bytes\" value=\"{ceiling}\"/>"
-            );
-        }
-        let _ = writeln!(
-            xml,
-            "        <property name=\"target-bytes\" value=\"{}\"/>",
-            row.scenario.target_bytes()
-        );
+        write_junit_properties(&mut xml, row);
         xml.push_str("      </properties>\n");
         if let Some(ceiling) = row.ceiling.filter(|_| row.over()) {
             let message = format!(
@@ -180,6 +244,80 @@ pub(crate) fn write_junit(path: &Path, rows: &[Row]) -> Result<()> {
     }
     xml.push_str("  </testsuite>\n</testsuites>\n");
     write(path, xml.as_bytes())
+}
+
+fn write_junit_properties(xml: &mut String, row: &Row) {
+    let _ = writeln!(
+        xml,
+        "        <property name=\"platform\" value=\"{}\"/>",
+        row.platform.name()
+    );
+    let _ = writeln!(
+        xml,
+        "        <property name=\"peak-bytes\" value=\"{}\"/>",
+        row.peak
+    );
+    if let Some(metric) = &row.metric {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"metric\" value=\"{}\"/>",
+            escape(metric)
+        );
+    }
+    for (name, value) in [
+        ("working-set-bytes", row.working_set_bytes),
+        ("cgroup-peak-bytes", row.cgroup_peak_bytes),
+        ("child-peak-bytes", row.child_peak_bytes),
+        ("first-exchange-bytes", row.first_exchange_bytes),
+        (
+            "first-delivered-result-bytes",
+            row.first_delivered_result_bytes,
+        ),
+        ("idle-bytes", row.idle_bytes),
+        ("workload-peak-bytes", row.workload_peak_bytes),
+    ] {
+        if let Some(bytes) = value {
+            let _ = writeln!(xml, "        <property name=\"{name}\" value=\"{bytes}\"/>");
+        }
+    }
+    if let Some(fallback) = &row.fallback_metric {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"fallback-metric\" value=\"{}\"/>",
+            escape(fallback)
+        );
+    }
+    if let Some(reason) = &row.fallback_reason {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"fallback-reason\" value=\"{}\"/>",
+            escape(reason)
+        );
+    }
+    if let Some(count) = row.invalid_samples.filter(|&n| n > 0) {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"invalid-samples\" value=\"{count}\"/>"
+        );
+    }
+    if let Some(reason) = &row.invalid_sample_reason {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"invalid-sample-reason\" value=\"{}\"/>",
+            escape(reason)
+        );
+    }
+    if let Some(ceiling) = row.ceiling {
+        let _ = writeln!(
+            xml,
+            "        <property name=\"ceiling-bytes\" value=\"{ceiling}\"/>"
+        );
+    }
+    let _ = writeln!(
+        xml,
+        "        <property name=\"target-bytes\" value=\"{}\"/>",
+        row.scenario.target_bytes()
+    );
 }
 
 /// Each row as a resident-memory figure with its ceiling, the subject

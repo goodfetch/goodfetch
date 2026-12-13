@@ -855,3 +855,148 @@ fn foxhound_size_limit_entries_are_declared_and_trip_at_five_kb() {
     assert_eq!(accepted.findings(), vec![], "{}", accepted.stdout);
     assert_eq!(accepted.code, 0, "{}", accepted.stderr);
 }
+
+#[test]
+fn removed_base_benchmark_renders_removed_and_fails_until_explicitly_waived() {
+    let workspace = Workspace::from_fixture("empty");
+    let kept = summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::push",
+        &[metric("Ir", None, Some(1_000_000))],
+    );
+    let gone = summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::obsolete",
+        &[metric("Ir", None, Some(500_000))],
+    );
+    workspace.write("perf/base.jsonl", format!("{kept}\n{gone}\n").as_bytes());
+    workspace.write("perf/head.jsonl", format!("{kept}\n").as_bytes());
+
+    let outcome = compare(&workspace, &["--gungraun-base", "perf/base.jsonl"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "performance-removed",
+            "goodfetch-frontier/instructions::frontier::obsolete instructions"
+        )]
+    );
+    assert!(
+        outcome.stdout.contains(
+            "| goodfetch-frontier/instructions::frontier::obsolete | instructions | 500000 | — | — | +5% | removed |"
+        ),
+        "expected explicit removed row in table:\n{}",
+        outcome.stdout
+    );
+
+    let github = pull_request(
+        "## Performance change\n\n- goodfetch-frontier/instructions::frontier::obsolete instructions: removed, superseded by push_batch\n",
+        &format!("Performance change accepted for {HEAD_SHA}."),
+    );
+    let waived =
+        compare_for_pull_request(&workspace, &github, &["--gungraun-base", "perf/base.jsonl"]);
+    assert_eq!(waived.findings(), vec![], "{}", waived.stdout);
+    assert_eq!(waived.code, 0, "{}", waived.stderr);
+    assert!(
+        waived.stdout.contains(
+            "| goodfetch-frontier/instructions::frontier::obsolete | instructions | 500000 | — | — | +5% | accepted |"
+        ),
+        "expected accepted row after waiver:\n{}",
+        waived.stdout
+    );
+}
+
+#[test]
+fn missing_head_benchmark_renders_missing_and_fails_until_explicitly_waived() {
+    let workspace = Workspace::from_fixture("empty");
+    let base = summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::push",
+        &[metric("Ir", None, Some(1_000_000))],
+    );
+    let broken_head = summary(
+        "crates/foxhound/goodfetch-frontier",
+        "instructions::frontier::push",
+        &[metric("Ir", None, None)],
+    );
+    workspace.write("perf/base.jsonl", format!("{base}\n").as_bytes());
+    workspace.write("perf/head.jsonl", format!("{broken_head}\n").as_bytes());
+
+    let expected_arg = "goodfetch-frontier/instructions::frontier::never_ran instructions";
+    let extra = [
+        "--gungraun-base",
+        "perf/base.jsonl",
+        "--expected",
+        expected_arg,
+    ];
+    let outcome = compare(&workspace, &extra);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding(
+                "performance-missing",
+                "goodfetch-frontier/instructions::frontier::never_ran instructions"
+            ),
+            finding(
+                "performance-missing",
+                "goodfetch-frontier/instructions::frontier::push instructions"
+            ),
+        ]
+    );
+    assert!(
+        outcome.stdout.contains(
+            "| goodfetch-frontier/instructions::frontier::push | instructions | 1000000 | — | — | +5% | missing |"
+        ),
+        "expected explicit missing row for broken head:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains(
+            "| goodfetch-frontier/instructions::frontier::never_ran | instructions | — | — | — | +5% | missing |"
+        ),
+        "expected explicit missing row for --expected figure:\n{}",
+        outcome.stdout
+    );
+
+    // A `removed` waiver must not satisfy a `missing` verdict.
+    let wrong_waiver = pull_request(
+        "## Performance change\n\n\
+         - goodfetch-frontier/instructions::frontier::push instructions: removed, wrong status\n\
+         - goodfetch-frontier/instructions::frontier::never_ran instructions: removed, wrong status\n",
+        &format!("Performance change accepted for {HEAD_SHA}."),
+    );
+    let rejected = compare_for_pull_request(&workspace, &wrong_waiver, &extra);
+    assert_eq!(rejected.code, 1, "{}", rejected.stdout);
+
+    // Explicit `missing` waivers with reasons allow exit 0.
+    let valid_waiver = pull_request(
+        "## Performance change\n\n\
+         - goodfetch-frontier/instructions::frontier::push instructions: missing, platform lacks valgrind\n\
+         - goodfetch-frontier/instructions::frontier::never_ran instructions: missing, skipped in fixture\n",
+        &format!("Performance change accepted for {HEAD_SHA}."),
+    );
+    let waived = compare_for_pull_request(&workspace, &valid_waiver, &extra);
+    assert_eq!(waived.findings(), vec![], "{}", waived.stdout);
+    assert_eq!(waived.code, 0, "{}", waived.stderr);
+}
+
+#[test]
+fn size_limit_absolute_ceiling_breach_in_head_report_fails_closed() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("perf/head.jsonl", b"");
+    workspace.write(
+        "perf/size-head.json",
+        br#"[{"name":"collie-client","passed":false,"size":90000,"sizeLimit":83968}]"#,
+    );
+
+    let outcome = compare(&workspace, &["--size-head", "perf/size-head.json"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "size-limit-ceiling",
+            "size-limit/collie-client brotli"
+        )]
+    );
+}

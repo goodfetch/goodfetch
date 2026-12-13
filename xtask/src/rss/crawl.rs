@@ -195,6 +195,39 @@ impl Client {
         }
     }
 
+    /// Sends the call `id` and reads until its reply, marking
+    /// `Phase::FirstDeliveredResult` on the first crawl progress/result
+    /// notification observed before the final reply. Returns `(result,
+    /// saw_first_result)` so callers only emit a fallback mark when the engine
+    /// sent no notifications before replying.
+    fn call_observing_notifications(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: &Value,
+        on_phase: &mut dyn FnMut(Phase),
+    ) -> Result<(Value, bool)> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let mut saw_first_result = false;
+        loop {
+            let message = self.next(method)?;
+            if message["method"] == "crawl_request.handle" {
+                bail!("a code-free crawl sent its program {message}");
+            }
+            if message["id"] == id {
+                if message.get("error").is_some() {
+                    bail!("{method} failed: {message}");
+                }
+                return Ok((message["result"].clone(), saw_first_result));
+            }
+            if !saw_first_result && message.get("method").is_some() {
+                saw_first_result = true;
+                on_phase(Phase::FirstDeliveredResult);
+                on_phase(Phase::Workload);
+            }
+        }
+    }
+
     /// Ends the input, so the engine exits, and reads its output to its
     /// end.
     pub(crate) fn close(self) -> Result<()> {
@@ -208,10 +241,30 @@ impl Client {
     }
 }
 
+/// Execution phases reported by a scenario driver to the RSS probe (#4727).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Right after the first protocol exchange (`hello`).
+    FirstExchange,
+    /// Right after the first delivered workload result.
+    FirstDeliveredResult,
+    /// Settled idle checkpoint.
+    Idle,
+    /// Active workload execution.
+    Workload,
+}
+
 /// Opens with `hello`, starts a code-free crawl of the site on the `http`
 /// tier, waits for its Run to finish complete, and ends the input.
-pub(crate) fn crawl(stdin: ChildStdin, stdout: ChildStdout, site: &Site<'_>) -> Result<()> {
+pub(crate) fn crawl(
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    site: &Site<'_>,
+    on_phase: &mut dyn FnMut(Phase),
+) -> Result<()> {
     let mut engine = Client::open(stdin, stdout, ReadFailure::Reported)?;
+    on_phase(Phase::FirstExchange);
+    on_phase(Phase::Workload);
     let concurrency = site.concurrency;
     let run_settings = json!({
         "network": { "resolve": { HOST: [site.ip()] } },
@@ -238,7 +291,15 @@ pub(crate) fn crawl(stdin: ChildStdin, stdout: ChildStdout, site: &Site<'_>) -> 
             "settings": run_settings,
         }),
     )?;
-    let report = engine.call("finish", "run.finish", &json!({ "run_id": "crawl" }))?;
+    let (report, saw_first_result) = engine.call_observing_notifications(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": "crawl" }),
+        on_phase,
+    )?;
+    if !saw_first_result {
+        on_phase(Phase::FirstDeliveredResult);
+    }
     if report["lifecycle"] != "finished" || report["completeness"] != "complete" {
         bail!("Foxhound's crawl did not finish complete: {report}");
     }

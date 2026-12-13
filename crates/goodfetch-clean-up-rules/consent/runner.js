@@ -98,34 +98,52 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       waiting.set(requests, resolve);
       send({ ...message, id: requests });
     });
-  const report = (outcome) => send({ kind: "outcome", url: location.href, ...outcome });
+  const report = (outcome) => {
+    pendingFailed = outcome.action === "failed";
+    send({ kind: "outcome", url: location.href, ...outcome });
+  };
 
   // The document's first detection pass and wall test, which the engine
   // waits on (ADR 0048): `detected` once the pass found a vendor's prompt, a
   // pre-hide rule's or a prompt the heuristics know, and `settled` once the
   // pass ended, so a navigation's call waits for the verdict and live hiding
-  // starts only after it.
+  // starts only after it. A later pass (`recheck()` / `restart()`) emits
+  // `settled` again only when it left an unresolved `failed` outcome with no
+  // fallback so the engine flushes `ConsentExtra` without adding traffic on
+  // ordinary passes.
   let firstDetected = false;
   let firstSettled = false;
+  let pendingFailed = false;
   const detected = () => {
     if (firstDetected || firstSettled) return;
     firstDetected = true;
     send({ kind: "detected" });
   };
-  const settle = () => {
-    if (firstSettled) return;
-    firstSettled = true;
-    send({ kind: "settled" });
+  const settle = (generation) => {
+    if (!firstSettled) {
+      firstSettled = true;
+      pendingFailed = false;
+      send({ kind: "settled" });
+    } else if (pendingFailed && (generation === undefined || generation === passes)) {
+      pendingFailed = false;
+      send({ kind: "settled" });
+    }
   };
 
   // The invisible style sheet the engine keeps for this document: pre-hiding
   // while a prompt is being looked for, and every rule that hides one.
   const hiding = { prehide: "", pending: "", rules: new Map(), synced: "" };
-  const sync = async () => {
+  let syncing = Promise.resolve();
+  const sync = () => {
     const text = [hiding.prehide, ...hiding.rules.values()].filter(Boolean).join("\n");
-    if (text === hiding.synced) return;
+    if (text === hiding.synced) return syncing;
     hiding.synced = text;
-    await request({ kind: "sheet", text });
+    const sent = request({ kind: "sheet", text });
+    syncing = Promise.all([syncing, sent]).then(
+      () => undefined,
+      () => undefined,
+    );
+    return syncing;
   };
   const hide = (key, rule) => {
     hiding.rules.set(key, rule);
@@ -192,6 +210,17 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   };
   HTMLElement.prototype.click = function click() {
     void trusted(this);
+  };
+  // Drains any fire-and-forget trusted clicks or hiding-sheet syncs begun
+  // during a rule step so binding messages and engine witnesses settle before
+  // reporting an outcome.
+  const settlePending = async () => {
+    for (;;) {
+      const clickDone = clicking;
+      const syncDone = syncing;
+      await Promise.all([clickDone.catch(() => false), syncDone.catch(() => undefined)]);
+      if (clickDone === clicking && syncDone === syncing) return;
+    }
   };
 
   // The `autoconsent-*` elements autoconsent's code writes are never put in
@@ -337,10 +366,18 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     const generation = passes;
     let found = false;
     let heuristicsRan = false;
+    let heuristicsRunning = false;
     const fallBack = () => {
-      if (heuristicsRan || generation !== passes) return;
+      if (generation !== passes) return;
+      if (heuristicsRan) {
+        if (!heuristicsRunning) settle(generation);
+        return;
+      }
       heuristicsRan = true;
-      void heuristicPass(generation);
+      heuristicsRunning = true;
+      void heuristicPass(generation, () => {
+        heuristicsRunning = false;
+      });
     };
     const fromAutoconsent = async (message) => {
       if (generation !== passes) return;
@@ -356,22 +393,31 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           if (answering) acting = true;
           else {
             report({ action: "left", rule: message.cmp });
-            settle();
+            settle(generation);
           }
           break;
         case "optOutResult":
-          acting = false;
           if (!message.result) {
+            await settlePending();
+            if (generation !== passes) return;
+            acting = false;
             report({ action: "failed", rule: message.cmp });
             fallBack();
           }
           break;
         case "autoconsentDone":
+          await settlePending();
+          if (generation !== passes) return;
           acting = false;
           report({ action: message.isCosmetic ? "hidden" : "refused", rule: message.cmp });
-          settle();
+          settle(generation);
           break;
         case "report":
+          if (message.state.lifecycle === "optOutSucceeded") {
+            await settlePending();
+            if (generation !== passes) return;
+            acting = false;
+          }
           if (
             !found &&
             (message.state.findCmpAttempts >= 2 || message.state.lifecycle === "nothingDetected")
@@ -533,11 +579,12 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     return false;
   };
 
-  const heuristicPass = async (generation) => {
+  const heuristicPass = async (generation, onDone) => {
     try {
       await heuristicLook(generation);
     } finally {
-      settle();
+      onDone();
+      settle(generation);
     }
   };
   const heuristicLook = async (generation) => {

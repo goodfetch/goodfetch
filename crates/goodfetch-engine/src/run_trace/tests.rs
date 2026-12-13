@@ -331,6 +331,97 @@ fn a_run_with_its_provenance_log_off_writes_no_provenance_entry() {
     );
 }
 
+/// With `provenance.log` off (or after storage-critical stop), `provenance_with`
+/// skips invoking its builder altogether so zero formatting work occurs
+/// (`E5.formatting_off == 0`, `E5.file_opens == 0`, `E5.spawns == 0`; ADR 0140,
+/// #4751); when active, it formats once and writes through the one writer.
+#[test]
+fn provenance_with_skips_formatting_when_trace_is_inactive() {
+    let off_env = TestEnv::new();
+    let off_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let off_work = CountedWork::default();
+    let off_trace = RunTrace::new(
+        Arc::clone(&off_owner),
+        off_env.folder(),
+        joined(Redaction::On),
+        off_work.clone(),
+        false,
+    );
+    let mut off_formatted = 0u64;
+
+    goodfetch_test_support::runtime().block_on(async {
+        assert!(!off_trace.accepts_provenance());
+        off_trace
+            .provenance_with(|| {
+                off_formatted += 1;
+                json!({ "action": "never_built" })
+            })
+            .await
+            .unwrap();
+        off_owner.stop().await;
+    });
+
+    assert_eq!(off_formatted, 0);
+    assert!(!off_env.folder().join(RUN_TRACE_PROVENANCE).exists());
+    assert_eq!(
+        [
+            Row::RunTraceRunFileOpens,
+            Row::RunTraceFileOpens,
+            Row::RunTraceRunSpawns,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| off_work.read(row)),
+        [0, 0, 0, 0, 0]
+    );
+
+    let on_env = TestEnv::new();
+    let on_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let on_work = CountedWork::default();
+    let on_trace = trace(&on_owner, &on_env, Redaction::On, &on_work);
+    let mut on_formatted = 0u64;
+
+    goodfetch_test_support::runtime().block_on(async {
+        assert!(on_trace.accepts_provenance());
+        on_trace
+            .provenance_with(|| {
+                on_formatted += 1;
+                json!({ "action": "built_once", "step": 1 })
+            })
+            .await
+            .unwrap();
+        on_trace
+            .stop_for_storage(
+                on_env.folder().join("trace"),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        assert!(!on_trace.accepts_provenance());
+        on_trace
+            .provenance_with(|| {
+                on_formatted += 1;
+                json!({ "action": "after_stop" })
+            })
+            .await
+            .unwrap();
+        on_owner.stop().await;
+    });
+
+    assert_eq!(on_formatted, 1);
+    assert_eq!(
+        [
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| on_work.read(row)),
+        [0, 0, 0]
+    );
+    let written = std::fs::read_to_string(on_env.folder().join(RUN_TRACE_PROVENANCE)).unwrap();
+    assert!(written.contains("built_once"), "{written}");
+    assert!(!written.contains("after_stop"), "{written}");
+}
+
 /// A file the writer cannot write is closed: the entry that failed reports
 /// it, and the next entry opens the file again and is on file. That open is
 /// the entry's work, on `E5.file_opens`, beside the Run's first one.

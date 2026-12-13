@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::figure::{Figure, Measured};
+use super::figure::{Figure, HeadValue, Measured};
 
 /// The summary format `xtask perf` reads.
 const VERSION: &str = "7";
@@ -104,6 +104,12 @@ pub(crate) fn source(subject: &str) -> Option<Source<'_>> {
 /// Every gated figure of every benchmark in `head_paths`, joined with the
 /// base's matching `(benchmark_id, figure)` `new` figure from `base_paths`
 /// (amended ADR 0071). Benchmarks the base lacks have `base: None`.
+///
+/// A benchmark or figure present in `base_paths` that disappears from
+/// `head_paths` is emitted with [`HeadValue::Removed`] (or
+/// [`HeadValue::Missing`] when the benchmark itself still appears in
+/// `head_paths` without that figure). A head metric entry whose `new` value
+/// is absent is emitted with [`HeadValue::Missing`].
 pub(crate) fn read_joined(
     base_paths: &[impl AsRef<Path>],
     head_paths: &[impl AsRef<Path>],
@@ -124,17 +130,24 @@ pub(crate) fn read_joined(
         }
     }
     let mut measured = Vec::new();
+    let mut seen_head: BTreeSet<(String, Figure)> = BTreeSet::new();
+    let mut head_subjects: BTreeSet<String> = BTreeSet::new();
     for summary in summaries(head_paths)? {
         let subject = benchmark_id(&summary);
+        head_subjects.insert(subject.clone());
+        let mut emitted = false;
         for profile in &summary.profiles {
             for (key, figure) in Figure::BENCHMARK {
                 let Some(result) = profile.data.total.metrics.get(key) else {
                     continue;
                 };
-                let Some(head) = count(result.values.new.as_ref(), &subject, key)? else {
-                    continue;
-                };
+                emitted = true;
+                seen_head.insert((subject.clone(), figure));
                 let base = base_figures.get(&(subject.clone(), figure)).copied();
+                let head = match count(result.values.new.as_ref(), &subject, key)? {
+                    Some(value) => HeadValue::Measured(value),
+                    None => HeadValue::Missing,
+                };
                 measured.push(Measured {
                     subject: subject.clone(),
                     figure,
@@ -143,31 +156,77 @@ pub(crate) fn read_joined(
                 });
             }
         }
+        if !emitted && !base_figures.keys().any(|(sub, _)| sub == &subject) {
+            let figure = if summary.module_path.starts_with("heap::") {
+                Figure::TotalBytes
+            } else {
+                Figure::Instructions
+            };
+            seen_head.insert((subject.clone(), figure));
+            measured.push(Measured {
+                subject,
+                figure,
+                base: None,
+                head: HeadValue::Missing,
+            });
+        }
+    }
+    for ((subject, figure), base_value) in base_figures {
+        if !seen_head.contains(&(subject.clone(), figure)) {
+            let head = if head_subjects.contains(&subject) {
+                HeadValue::Missing
+            } else {
+                HeadValue::Removed
+            };
+            measured.push(Measured {
+                subject,
+                figure,
+                base: Some(base_value),
+                head,
+            });
+        }
     }
     Ok(measured)
 }
 
-/// Every gated figure of every benchmark in the files at `paths`; a figure
-/// the head lacks is not measured.
+/// Every gated figure of every benchmark in the files at `paths`; a metric
+/// entry whose `new` value is absent is emitted with [`HeadValue::Missing`].
 pub(crate) fn read(paths: &[impl AsRef<Path>]) -> Result<Vec<Measured>> {
     let mut measured = Vec::new();
     for summary in summaries(paths)? {
         let subject = benchmark_id(&summary);
+        let mut emitted = false;
         for profile in &summary.profiles {
             for (key, figure) in Figure::BENCHMARK {
                 let Some(result) = profile.data.total.metrics.get(key) else {
                     continue;
                 };
-                let Some(head) = count(result.values.new.as_ref(), &subject, key)? else {
-                    continue;
+                emitted = true;
+                let base = count(result.values.old.as_ref(), &subject, key)?;
+                let head = match count(result.values.new.as_ref(), &subject, key)? {
+                    Some(value) => HeadValue::Measured(value),
+                    None => HeadValue::Missing,
                 };
                 measured.push(Measured {
                     subject: subject.clone(),
                     figure,
-                    base: count(result.values.old.as_ref(), &subject, key)?,
+                    base,
                     head,
                 });
             }
+        }
+        if !emitted {
+            let figure = if summary.module_path.starts_with("heap::") {
+                Figure::TotalBytes
+            } else {
+                Figure::Instructions
+            };
+            measured.push(Measured {
+                subject,
+                figure,
+                base: None,
+                head: HeadValue::Missing,
+            });
         }
     }
     Ok(measured)

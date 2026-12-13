@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::mask::{Masks, Redaction};
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::trap_links::{self, Mark, Seen, Sight};
 use goodfetch_frontier::{
@@ -32,12 +35,12 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::links::{Chosen, Reading};
+use super::links::{Chosen, Reading, mark_suspected};
 use crate::invariants::{Invariants, fixture};
 use crate::labels::Fragments;
 use crate::run_state::admission::{LinksBatch, LinksRequest, enqueue as add, links as admit_links};
-use crate::staging::Staging;
-use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file};
+use crate::staging::{Marked, Staging};
+use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file, run_folder};
 use crate::work_items;
 
 /// A run file in memory under a `same_domain` scope, holding the seed
@@ -923,4 +926,171 @@ fn malformed_html_base_hidden_ancestors_later_reveal_and_structural_reader_fallb
         mark_of("https://shop.test/catalog/menu-item"),
         Some(Mark::Revealable)
     );
+}
+
+/// `mark_suspected` writes `trap_link_suspected` Provenance entries when
+/// `provenance.log` is on and exits early without opening or spawning the trace
+/// writer when `provenance.log` is off (#4887).
+///
+/// Covers: setting:provenance.log, operation:crawl_request.enqueue_links
+#[test]
+fn mark_suspected_respects_provenance_log_setting() {
+    let env = TestEnv::new();
+    let suspected = vec![
+        Marked {
+            id: "2".to_owned(),
+            url: "https://shop.test/hidden".to_owned(),
+            mark: Mark::Hidden,
+        },
+        Marked {
+            id: "3".to_owned(),
+            url: "https://shop.test/menu".to_owned(),
+            mark: Mark::Revealable,
+        },
+    ];
+
+    let off_dir = env.home().join("trace-off");
+    let on_dir = env.home().join("trace-on");
+    let work_off = CountedWork::default();
+    let work_on = CountedWork::default();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let masks = Masks::new();
+        let trace_off = RunTrace::new(
+            Arc::clone(&owner),
+            &off_dir,
+            masks.for_run(Redaction::On),
+            work_off.clone(),
+            false,
+        );
+        mark_suspected(&trace_off, "1", &suspected).await;
+
+        let trace_on = RunTrace::new(
+            Arc::clone(&owner),
+            &on_dir,
+            masks.for_run(Redaction::On),
+            work_on.clone(),
+            true,
+        );
+        mark_suspected(&trace_on, "1", &suspected).await;
+
+        drop(trace_off);
+        drop(trace_on);
+        owner.stop().await;
+    });
+
+    assert!(
+        !off_dir.join("trace").join("provenance.jsonl").exists(),
+        "provenance.log=false must not create provenance.jsonl"
+    );
+    assert_eq!(
+        (
+            work_off.read(Row::RunTraceFileOpens),
+            work_off.read(Row::RunTraceRunFileOpens),
+            work_off.read(Row::RunTraceSpawns),
+            work_off.read(Row::RunTraceRunSpawns),
+        ),
+        (0, 0, 0, 0),
+        "provenance.log=false must not open or spawn the RunTrace writer"
+    );
+
+    let logged: Vec<Value> = std::fs::read_to_string(on_dir.join("trace").join("provenance.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        logged,
+        vec![
+            json!({
+                "action": trap_links::SUSPECTED_ACTION,
+                "crawl_request_id": "2",
+                "url": "https://shop.test/hidden",
+                "from": "1",
+                "revealable": false,
+            }),
+            json!({
+                "action": trap_links::SUSPECTED_ACTION,
+                "crawl_request_id": "3",
+                "url": "https://shop.test/menu",
+                "from": "1",
+                "revealable": true,
+            }),
+        ]
+    );
+}
+
+/// A code-free crawl with `provenance.log: false` and `dataset.records: false`
+/// still stores suspected trap marks (`Hidden` and `Revealable`) in `run.sqlite`
+/// without creating `trace/provenance.jsonl` (#4887).
+///
+/// Covers: setting:provenance.log, setting:dataset.records, operation:crawl_request.enqueue_links
+#[test]
+fn suspected_trap_marks_persist_when_provenance_log_and_records_are_off() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/" => Page::html(
+            "<!doctype html><html><head></head><body>\
+            <div style=\"display:none\"><a href=\"/hidden\">hidden</a></div>\
+            <details><div hidden><a href=\"/menu\">menu</a></div></details>\
+            </body></html>",
+        ),
+        _ => Page::html("<!doctype html><html><head></head><body><p>leaf</p></body></html>"),
+    });
+    let engine = engine_with(site.tiers());
+    let report = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "suspected-prov-off",
+                        "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+                        "datasets": [],
+                        "extraction": { "formats": {}, "follow": "scope" },
+                        "settings": {
+                            "dataset": { "records": false },
+                            "provenance": { "log": false },
+                            "frontier": { "learning": false },
+                            "fetch": { "tier": "http" },
+                            "crawl": { "handler": { "concurrency": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "suspected-prov-off" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await["result"]
+                .clone()
+        },
+    )
+    .0;
+
+    assert_eq!(report["requests"]["succeeded"], json!(3), "{report}");
+    assert!(
+        !run_folder(&env, "suspected-prov-off")
+            .join("trace")
+            .join("provenance.jsonl")
+            .exists()
+    );
+    let conn = run_file(&env, "suspected-prov-off");
+    let mark_of = |url: &str| {
+        let id: String = conn
+            .query_row("SELECT id FROM work_items WHERE url = ?1", [url], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        trap_links::suspected(&conn, &id).unwrap()
+    };
+    assert_eq!(mark_of("https://shop.test/hidden"), Some(Mark::Hidden));
+    assert_eq!(mark_of("https://shop.test/menu"), Some(Mark::Revealable));
 }

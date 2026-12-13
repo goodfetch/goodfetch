@@ -696,6 +696,9 @@ impl Judged {
 /// (`revealable`, followed on every tier) (ADR 0035), once that attempt
 /// committed: a discarded attempt marks nothing.
 pub(crate) async fn mark_suspected(trace: &RunTrace, from: &str, suspected: &[Marked]) {
+    if !trace.logs_provenance() {
+        return;
+    }
     for Marked { id, url, mark } in suspected {
         let entry = serde_json::json!({
             "action": trap_links::SUSPECTED_ACTION,

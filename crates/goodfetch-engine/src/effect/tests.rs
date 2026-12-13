@@ -5,16 +5,24 @@
 //! keeps the book and the Effect journal in step under races.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_protocol::connection::CALL_CANCELLED;
-use goodfetch_protocol::effect::{EffectAttempt, EffectCloseParams, EffectOpenParams};
+use goodfetch_protocol::effect::{
+    EffectAttempt, EffectCloseParams, EffectClosed, EffectOpenParams,
+};
 use goodfetch_protocol::run::{CrawlRequestRef, RunId};
 use tokio_util::sync::CancellationToken;
 
+use super::journal::{
+    Declared, SECRET_BYTES, TABLES, declare, interrupted, mark_sent, row as journal_row,
+};
+use super::lifecycle::EffectEvent;
 use super::{
-    Body, BodyActivity, Book, CloseClaim, Effects, KeyReservation, MarkScope, Owner,
-    ReconcileClaim, Reconciliation, SentMark, SettleStep, Shelf,
+    Attempt, Body, BodyActivity, Book, CloseClaim, CloseReconcileInput, Effects, KeyReservation,
+    MarkScope, Owner, ReconcileClaim, Reconciliation, SentMark, SettleStep, Shelf,
+    close_after_aborted_mark, record_settled_observed,
 };
 use crate::client::Client;
 use crate::clock::Clock;
@@ -22,8 +30,57 @@ use crate::composition::CallContext;
 use crate::metrics::Metrics;
 use crate::run_identity::{Parts, RunIdentity};
 use crate::run_state::RunState;
-use crate::runs::{ActiveEffects, SendWindow};
+use crate::runs::{ActiveEffects, ObservedEffectState, SendWindow};
+use crate::sync::AtomicU64;
 use crate::tasks::{BlockingPolicy, TaskOwner};
+
+struct CountingWrites {
+    ended: AtomicU64,
+}
+
+impl CountingWrites {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ended: AtomicU64::new(0),
+        })
+    }
+}
+
+impl crate::staging::AttemptWrites for CountingWrites {
+    fn stage(
+        &self,
+        _: &str,
+        _: u64,
+        _: crate::staging::StagedWrite,
+    ) -> Result<crate::staging::StagedKey, crate::staging::Unstaged> {
+        unreachable!()
+    }
+
+    fn staged(
+        &self,
+        _: &str,
+        _: u64,
+        _: &str,
+    ) -> Result<crate::staging::StagedKey, crate::staging::Unstaged> {
+        unreachable!()
+    }
+
+    fn begin_effect(&self, id: &str, _: u64) -> Result<CrawlRequestRef, crate::staging::Unstaged> {
+        Ok(CrawlRequestRef {
+            id: id.to_owned(),
+            url: "https://example.test".to_owned(),
+            label: "default".to_owned(),
+        })
+    }
+
+    fn end_effect(&self, _: &str, _: u64) {
+        self.ended.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn holds(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
 
 /// A body of `entry` declared outside any attempt, nothing sent for it.
 fn body(entry: i64) -> Body {
@@ -217,14 +274,20 @@ fn marking_sent_coordinates_concurrent_marks_close_settle_and_swap_remove() {
 
     // Abort body 3 (simulating a failed mark) and finish bodies 1 & 2.
     let since = UNIX_EPOCH + Duration::from_secs(42);
-    book.finish_marking(&[1, 2], "page.click", since);
+    book.finish_marking(
+        &[1, 2],
+        &[
+            (1, "page.click".to_owned(), since),
+            (2, "page.click".to_owned(), since),
+        ],
+    );
     book.abort_marking(&[3]);
 
-    // Bodies 1 & 2 are now Sent; body 3 reverted to Open and can be claimed.
+    // Bodies 1 & 2 are now Sent; body 3 is MarkingUncertain and can be claimed.
     let retry = book.begin_marking(MarkScope::All);
     assert_eq!(retry.entries, vec![3]);
     assert!(!retry.wait_for_others);
-    book.finish_marking(&[3], "page.lend", since);
+    book.finish_marking(&[3], &[(3, "page.lend".to_owned(), since)]);
 
     // Closing body 1 now carries its synced SentMark.
     let CloseClaim::Claimed(snapshot) = book.begin_closing(1) else {
@@ -319,42 +382,7 @@ fn declaring_and_reconciling_coordinate_without_holding_book_lock() {
 /// marks remaining bodies and waits for the attempt's in-flight mark.
 #[test]
 fn external_driver_waits_for_attempt_scoped_in_flight_mark() {
-    struct FakeWrites;
-    impl crate::staging::AttemptWrites for FakeWrites {
-        fn stage(
-            &self,
-            _: &str,
-            _: u64,
-            _: crate::staging::StagedWrite,
-        ) -> Result<crate::staging::StagedKey, crate::staging::Unstaged> {
-            unreachable!()
-        }
-        fn staged(
-            &self,
-            _: &str,
-            _: u64,
-            _: &str,
-        ) -> Result<crate::staging::StagedKey, crate::staging::Unstaged> {
-            unreachable!()
-        }
-        fn begin_effect(
-            &self,
-            id: &str,
-            _: u64,
-        ) -> Result<CrawlRequestRef, crate::staging::Unstaged> {
-            Ok(CrawlRequestRef {
-                id: id.to_owned(),
-                url: "https://example.test".to_owned(),
-                label: "default".to_owned(),
-            })
-        }
-        fn end_effect(&self, _: &str, _: u64) {}
-        fn holds(&self, _: &str, _: u64) -> bool {
-            true
-        }
-    }
-
-    let writes: std::sync::Arc<dyn crate::staging::AttemptWrites> = std::sync::Arc::new(FakeWrites);
+    let writes: Arc<dyn crate::staging::AttemptWrites> = CountingWrites::new();
     let (client, _handle) = Client::new();
     let a1 = EffectAttempt {
         crawl_request_id: "req-1".to_owned(),
@@ -557,4 +585,327 @@ fn free_key_waits_on_judged_without_holding_book_lock_and_respects_cancel() {
         drop(guard_c);
         assert!(shelf.book.lock().idle());
     });
+}
+
+fn memory_journal() -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    for statement in TABLES.statements {
+        connection.execute_batch(statement).unwrap();
+    }
+    connection
+}
+
+/// Regression test: an idle `Shelf` whose `Arc` is still held by a concurrent
+/// caller must not be evicted by another Run's `Effects::shelf` call, while
+/// once every caller drops its `Arc`, eviction still reclaims the idle shelf.
+#[test]
+fn shelf_is_not_evicted_while_another_caller_holds_an_arc() {
+    let effects = Effects::default();
+    let run_1 = RunId::parse("run-1").unwrap();
+    let run_2 = RunId::parse("run-2").unwrap();
+
+    let shelf_1 = effects.shelf(&run_1, None);
+    assert!(shelf_1.book.lock().idle());
+
+    // Another Run triggers `shelves.retain` while `shelf_1` is still idle
+    // (before T1 locks `shelf_1.book`).
+    let _shelf_2 = effects.shelf(&run_2, None);
+    let looked_up = effects
+        .shelf_of(&run_1)
+        .expect("live Arc<Shelf> must not be evicted");
+    assert!(Arc::ptr_eq(&shelf_1, &looked_up));
+
+    // Once every external `Arc` is dropped, the idle shelf is reclaimed.
+    drop(looked_up);
+    drop(shelf_1);
+    let _ = effects.shelf(&run_2, None);
+    assert!(effects.shelf_of(&run_1).is_none());
+}
+
+/// Regression test: when a `settle_run` future is dropped mid-write
+/// (`BodyActivity::Settling { active: false }`), a subsequent `open` on the
+/// same key drops the abandoned body (decrementing `ActiveEffects` and ending
+/// its attempt effect) and reserves `declaring` instead of hanging forever.
+#[test]
+fn abandoned_settle_releases_body_on_next_open_without_hanging() {
+    let writes = CountingWrites::new();
+    let writes_dyn: Arc<dyn crate::staging::AttemptWrites> = Arc::clone(&writes) as _;
+    let (client_a, _handle_a) = Client::new();
+    let owner_a = Owner {
+        client: client_a,
+        attempt: Some(Attempt {
+            writes: writes_dyn,
+            id: EffectAttempt {
+                crawl_request_id: "req-1".to_owned(),
+                lease_epoch: 1,
+            },
+        }),
+    };
+    let (client_b, _handle_b) = Client::new();
+    let owner_b = Owner {
+        client: client_b,
+        attempt: None,
+    };
+
+    let active = ActiveEffects::default();
+    let mut book = Book::new(active.clone());
+    book.push_body(Body {
+        entry: 1,
+        request: Some(CrawlRequestRef {
+            id: "req-1".to_owned(),
+            url: "https://example.test".to_owned(),
+            label: "default".to_owned(),
+        }),
+        key: "pay".to_owned(),
+        repeatable: false,
+        activity: BodyActivity::Open,
+        owner: owner_a.clone(),
+    });
+    assert_eq!(active.count(), 1);
+
+    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![1]));
+    book.abandon_settling(&[1]);
+    assert!(!book.has_live_body());
+
+    // Another owner (or even Owner A retrying) must not hang or get `Reused`.
+    let KeyReservation::Reserved {
+        ticket,
+        dropped_dead: Some(gone),
+    } = book.try_reserve_key("req-1", "pay", &owner_b)
+    else {
+        panic!("expected abandoned settle body to be released and key reserved");
+    };
+    assert_eq!(active.count(), 0);
+    gone.end_effect();
+    assert_eq!(writes.ended.load(Ordering::Relaxed), 1);
+    book.finish_declaring(ticket);
+
+    // Same-owner retry after an abandoned settle also reserves cleanly.
+    book.push_body(Body {
+        entry: 2,
+        request: Some(CrawlRequestRef {
+            id: "req-1".to_owned(),
+            url: "https://example.test".to_owned(),
+            label: "default".to_owned(),
+        }),
+        key: "pay-2".to_owned(),
+        repeatable: false,
+        activity: BodyActivity::Open,
+        owner: owner_a.clone(),
+    });
+    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![2]));
+    book.abandon_settling(&[2]);
+    assert!(matches!(
+        book.try_reserve_key("req-1", "pay-2", &owner_a),
+        KeyReservation::Reserved {
+            dropped_dead: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(active.count(), 0);
+}
+
+/// Regression test: if `mark_sent` commits `state = 'sent'` in SQLite and its
+/// caller future is dropped (`MarkingGuard::drop` -> `MarkingUncertain`), a
+/// subsequent `close(Threw)` reconciles against SQLite and transitions the row
+/// to `uncertain` with the committed `(first_command, since)` instead of
+/// deleting the committed `sent` row.
+#[test]
+fn aborted_marking_keeps_committed_sent_row_on_close_fail() {
+    let connection = memory_journal();
+    let Declared::Perform { entry, .. } =
+        declare(&connection, None, "charge", false, &[7_u8; SECRET_BYTES]).unwrap()
+    else {
+        panic!("expected Perform");
+    };
+
+    let mut book = Book::new(ActiveEffects::default());
+    book.push_body(Body {
+        entry,
+        request: None,
+        key: "charge".to_owned(),
+        repeatable: false,
+        activity: BodyActivity::Open,
+        owner: Owner {
+            client: Client::new().0,
+            attempt: None,
+        },
+    });
+
+    let plan = book.begin_marking(MarkScope::All);
+    assert_eq!(plan.entries, vec![entry]);
+    let t1 = UNIX_EPOCH + Duration::from_secs(100);
+    let _ = mark_sent(&connection, &plan.entries, "page.click", t1).unwrap();
+    // Simulate future dropped after SQLite committed: MarkingGuard::drop runs.
+    book.abort_marking(&plan.entries);
+
+    let CloseClaim::Claimed(snapshot) = book.begin_closing(entry) else {
+        panic!("expected close to claim MarkingUncertain body");
+    };
+    assert!(snapshot.marking_uncertain);
+
+    let (judged, observed) = close_after_aborted_mark(
+        &connection,
+        &CloseReconcileInput {
+            number: entry,
+            entry: entry.to_string(),
+            body: snapshot,
+            event: EffectEvent::Fail,
+            masked_output: None,
+            performed_at: UNIX_EPOCH + Duration::from_secs(105),
+            oversized: None,
+            limit: 65_536,
+        },
+    )
+    .unwrap();
+    let Ok(EffectClosed::Uncertain { effect, cause }) = judged else {
+        panic!("committed sent row must become Uncertain on Fail, never Dropped");
+    };
+    assert_eq!(cause, None);
+    assert_eq!(effect.first_command.as_deref(), Some("page.click"));
+    assert_eq!(effect.since, t1);
+    assert_eq!(effect.reason, "failed_after_send");
+    assert_eq!(
+        observed.map(|o| (o.state, o.sent)),
+        Some((ObservedEffectState::Uncertain, true))
+    );
+    // Row must still exist in SQLite as `uncertain`.
+    assert!(
+        journal_row(&connection, entry)
+            .unwrap()
+            .and_then(|row| row.closed().unwrap())
+            .is_some()
+    );
+}
+
+/// Regression test: if `mark_sent` is aborted before committing (`state = 'open'`
+/// in SQLite), a subsequent `close(Fail)` reconciles against SQLite and drops
+/// the uncommitted row cleanly as `Dropped { sent: false }`.
+#[test]
+fn aborted_marking_drops_uncommitted_open_row_on_close_fail() {
+    let connection = memory_journal();
+    let Declared::Perform { entry, .. } = declare(
+        &connection,
+        None,
+        "charge-open",
+        false,
+        &[8_u8; SECRET_BYTES],
+    )
+    .unwrap() else {
+        panic!("expected Perform");
+    };
+
+    let mut book = Book::new(ActiveEffects::default());
+    book.push_body(Body {
+        entry,
+        request: None,
+        key: "charge-open".to_owned(),
+        repeatable: false,
+        activity: BodyActivity::Open,
+        owner: Owner {
+            client: Client::new().0,
+            attempt: None,
+        },
+    });
+
+    let plan = book.begin_marking(MarkScope::All);
+    // Do NOT call `mark_sent`: simulates failure/drop before commit.
+    book.abort_marking(&plan.entries);
+
+    let CloseClaim::Claimed(snapshot) = book.begin_closing(entry) else {
+        panic!("expected close to claim MarkingUncertain body");
+    };
+    assert!(snapshot.marking_uncertain);
+
+    let (judged, observed) = close_after_aborted_mark(
+        &connection,
+        &CloseReconcileInput {
+            number: entry,
+            entry: entry.to_string(),
+            body: snapshot,
+            event: EffectEvent::Fail,
+            masked_output: None,
+            performed_at: UNIX_EPOCH + Duration::from_secs(105),
+            oversized: None,
+            limit: 65_536,
+        },
+    )
+    .unwrap();
+    assert_eq!(judged.unwrap(), EffectClosed::Dropped { sent: false });
+    assert_eq!(
+        observed.map(|o| (o.state, o.sent)),
+        Some((ObservedEffectState::NotPerformed, false))
+    );
+    assert!(journal_row(&connection, entry).unwrap().is_none());
+}
+
+/// Regression test: after a cancel-after-commit `mark_sent`, a subsequent
+/// `mark_unsent` adopts the earlier persisted `(first_command, since)` from
+/// SQLite rather than overwriting memory with the new command, and `settle_run`
+/// reports `ObservedEffectState::Uncertain, sent: true` matching SQLite.
+#[test]
+fn aborted_marking_retry_adopts_persisted_sent_mark_and_settle_reports_sent() {
+    let connection = memory_journal();
+    let Declared::Perform { entry: e1, .. } =
+        declare(&connection, None, "k-retry", false, &[9_u8; SECRET_BYTES]).unwrap()
+    else {
+        panic!("expected Perform");
+    };
+    let Declared::Perform { entry: e2, .. } =
+        declare(&connection, None, "k-settle", false, &[9_u8; SECRET_BYTES]).unwrap()
+    else {
+        panic!("expected Perform");
+    };
+
+    let mut book = Book::new(ActiveEffects::default());
+    book.recorded = Some(Vec::new());
+    book.push_body(body(e1));
+    book.push_body(body(e2));
+
+    let plan = book.begin_marking(MarkScope::All);
+    let t1 = UNIX_EPOCH + Duration::from_secs(200);
+    let _ = mark_sent(&connection, &plan.entries, "page.click", t1).unwrap();
+    book.abort_marking(&plan.entries);
+
+    // Retry marking `e1` with a different command/time: SQLite keeps `t1`/`page.click`
+    // and `finish_marking` adopts that persisted mark in memory.
+    let retry = book.begin_marking(MarkScope::All);
+    assert_eq!(retry.entries, vec![e1, e2]);
+    let t2 = UNIX_EPOCH + Duration::from_secs(250);
+    let persisted = mark_sent(&connection, &[e1], "page.lend", t2).unwrap();
+    assert_eq!(persisted, vec![(e1, "page.click".to_owned(), t1)]);
+    book.finish_marking(&[e1], &persisted);
+    // Abort `e2` again so `settle_run` sees it in `MarkingUncertain`.
+    book.abort_marking(&[e2]);
+
+    let CloseClaim::Claimed(snap_1) = book.begin_closing(e1) else {
+        panic!("expected close to claim e1");
+    };
+    assert!(!snap_1.marking_uncertain);
+    assert_eq!(
+        snap_1.sent,
+        Some(SentMark {
+            command: "page.click".to_owned(),
+            since: t1,
+        })
+    );
+    assert!(book.finish_closing(e1).is_some());
+
+    // Settle `e2` (in `MarkingUncertain` in memory, `'sent'` in SQLite).
+    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![e2]));
+    let settled = interrupted(&connection, &[e2]).unwrap();
+    assert_eq!(settled, vec![(e2, true)]);
+    let cut = book.judged(&[e2]);
+    for body in &cut {
+        let sent = settled
+            .iter()
+            .find(|(entry, _)| *entry == body.entry)
+            .map(|(_, was_sent)| *was_sent)
+            .unwrap();
+        record_settled_observed(&mut book, body, sent);
+    }
+    let recorded = book.recorded.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].state, ObservedEffectState::Uncertain);
+    assert!(recorded[0].sent);
 }

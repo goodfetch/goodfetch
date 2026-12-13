@@ -196,7 +196,7 @@ impl Book {
         let mut wait = !self.declaring.is_empty();
         for body in &mut self.bodies {
             match &mut body.activity {
-                BodyActivity::Open => {
+                BodyActivity::Open | BodyActivity::MarkingUncertain => {
                     body.activity = BodyActivity::Settling {
                         sent: None,
                         active: true,
@@ -263,12 +263,25 @@ impl Book {
         };
         match &body.activity {
             BodyActivity::Open => {
-                body.activity = BodyActivity::Closing { sent: None };
+                body.activity = BodyActivity::Closing {
+                    sent: None,
+                    marking_uncertain: false,
+                };
+                CloseClaim::Claimed(body.close_snapshot())
+            }
+            BodyActivity::MarkingUncertain => {
+                body.activity = BodyActivity::Closing {
+                    sent: None,
+                    marking_uncertain: true,
+                };
                 CloseClaim::Claimed(body.close_snapshot())
             }
             BodyActivity::Sent(mark) => {
                 let sent = Some(mark.clone());
-                body.activity = BodyActivity::Closing { sent };
+                body.activity = BodyActivity::Closing {
+                    sent,
+                    marking_uncertain: false,
+                };
                 CloseClaim::Claimed(body.close_snapshot())
             }
             BodyActivity::Marking
@@ -307,7 +320,7 @@ impl Book {
                 continue;
             }
             match body.activity {
-                BodyActivity::Open
+                BodyActivity::Open | BodyActivity::MarkingUncertain
                     if matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_))) =>
                 {
                     body.activity = BodyActivity::Marking;
@@ -317,6 +330,7 @@ impl Book {
                     wait_for_others = true;
                 }
                 BodyActivity::Open
+                | BodyActivity::MarkingUncertain
                 | BodyActivity::Sent(_)
                 | BodyActivity::Closing { .. }
                 | BodyActivity::Settling { .. } => {}
@@ -328,31 +342,44 @@ impl Book {
         }
     }
 
-    /// Transitions `entries` claimed by [`Self::begin_marking`] to `Sent` once
-    /// the synced journal write succeeds.
-    fn finish_marking(&mut self, entries: &[i64], command: &str, since: SystemTime) {
+    /// Transitions `claimed` entries from [`Self::begin_marking`] to `Sent`
+    /// using the `(entry, first_command, since)` persisted in SQLite (adopting
+    /// any earlier committed mark if a prior write was cancelled after
+    /// committing). Any claimed entry missing from `persisted` falls back to
+    /// `MarkingUncertain` so it reconciles against SQLite on next touch.
+    fn finish_marking(&mut self, claimed: &[i64], persisted: &[(i64, String, SystemTime)]) {
         for body in &mut self.bodies {
-            if entries.contains(&body.entry) && matches!(body.activity, BodyActivity::Marking) {
-                body.activity = BodyActivity::Sent(SentMark {
-                    command: command.to_owned(),
-                    since,
-                });
+            if claimed.contains(&body.entry) && matches!(body.activity, BodyActivity::Marking) {
+                if let Some((_, command, since)) =
+                    persisted.iter().find(|(entry, _, _)| *entry == body.entry)
+                {
+                    body.activity = BodyActivity::Sent(SentMark {
+                        command: command.clone(),
+                        since: *since,
+                    });
+                } else {
+                    body.activity = BodyActivity::MarkingUncertain;
+                }
             }
         }
     }
 
-    /// Reverts `entries` claimed by [`Self::begin_marking`] back to `Open` when
-    /// the synced journal write fails or its future is dropped.
+    /// Marks `entries` claimed by [`Self::begin_marking`] as
+    /// [`BodyActivity::MarkingUncertain`] when the synced journal write fails
+    /// or its future is dropped, because the writer thread may have already
+    /// committed `state = 'sent'`.
     fn abort_marking(&mut self, entries: &[i64]) {
         for body in &mut self.bodies {
             if entries.contains(&body.entry) && matches!(body.activity, BodyActivity::Marking) {
-                body.activity = BodyActivity::Open;
+                body.activity = BodyActivity::MarkingUncertain;
             }
         }
     }
 
     fn has_live_body(&self) -> bool {
-        self.bodies.iter().any(|body| body.owner.is_alive())
+        self.bodies.iter().any(|body| {
+            !matches!(body.activity, BodyActivity::Settling { .. }) && body.owner.is_alive()
+        })
     }
 
     fn has_entry(&self, entry: i64) -> bool {
@@ -412,9 +439,19 @@ impl Book {
             BodyActivity::Marking
             | BodyActivity::Closing { .. }
             | BodyActivity::Settling { active: true, .. } => KeyReservation::Wait,
-            BodyActivity::Open
-            | BodyActivity::Sent(_)
-            | BodyActivity::Settling { active: false, .. } => {
+            BodyActivity::Settling { active: false, .. } => {
+                // A previous `settle_run` already decided to cut this body
+                // short and queued `interrupted` before being dropped. Release
+                // the abandoned body so `declare`'s `row.settle()` idempotently
+                // settles SQLite without hanging future declarations.
+                let gone = self.remove_body(at);
+                let ticket = self.reserve_declaring(namespace, key);
+                KeyReservation::Reserved {
+                    ticket,
+                    dropped_dead: Some(gone.owner),
+                }
+            }
+            BodyActivity::Open | BodyActivity::MarkingUncertain | BodyActivity::Sent(_) => {
                 if self.bodies[at].owner.is(owner) {
                     return KeyReservation::Reused;
                 }
@@ -508,9 +545,15 @@ struct SentMark {
 enum BodyActivity {
     Open,
     Marking,
+    /// A `mark_sent` write was cancelled or failed after being dispatched, so
+    /// SQLite may already hold `state = 'sent'` or still hold `state = 'open'`.
+    /// The next operation reconciles against SQLite inside its writer
+    /// transaction.
+    MarkingUncertain,
     Sent(SentMark),
     Closing {
         sent: Option<SentMark>,
+        marking_uncertain: bool,
     },
     Settling {
         sent: Option<SentMark>,
@@ -541,9 +584,11 @@ impl Body {
     /// The first command sent for it, and when, once synced.
     fn sent(&self) -> Option<&SentMark> {
         match &self.activity {
-            BodyActivity::Open | BodyActivity::Marking => None,
+            BodyActivity::Open | BodyActivity::Marking | BodyActivity::MarkingUncertain => None,
             BodyActivity::Sent(mark) => Some(mark),
-            BodyActivity::Closing { sent } | BodyActivity::Settling { sent, .. } => sent.as_ref(),
+            BodyActivity::Closing { sent, .. } | BodyActivity::Settling { sent, .. } => {
+                sent.as_ref()
+            }
         }
     }
 
@@ -558,17 +603,27 @@ impl Body {
             key: self.key.clone(),
             repeatable: self.repeatable,
             sent: self.sent().cloned(),
+            marking_uncertain: matches!(
+                self.activity,
+                BodyActivity::MarkingUncertain
+                    | BodyActivity::Closing {
+                        marking_uncertain: true,
+                        ..
+                    }
+            ),
         }
     }
 }
 
 /// The immutable body fields [`judge_close`] needs while awaiting its journal
 /// write with the book unlocked.
+#[derive(Clone)]
 struct CloseSnapshot {
     request: Option<CrawlRequestRef>,
     key: String,
     repeatable: bool,
     sent: Option<SentMark>,
+    marking_uncertain: bool,
 }
 
 impl CloseSnapshot {
@@ -733,6 +788,7 @@ impl Effects {
         let mut shelves = self.shelves.lock();
         shelves.retain(|kept, shelf| {
             kept == run_id
+                || Arc::strong_count(shelf) > 1
                 || shelf.external_drivers.active_command().is_some()
                 || !shelf.book.try_lock().is_some_and(|book| book.idle())
         });
@@ -1018,18 +1074,30 @@ impl Effects {
                 SettleStep::Judge(entries) => {
                     let mut guard = SettleGuard::new(Arc::clone(&run_shelf), entries.clone());
                     let written = entries.clone();
-                    if let Err(error) = state
+                    let settled = match state
                         .write(move |connection| interrupted(connection, &written))
                         .await
                     {
-                        tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
-                    }
+                        Ok(settled) => Some(settled),
+                        Err(error) => {
+                            tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
+                            None
+                        }
+                    };
                     let cut = {
                         let mut book = run_shelf.book.lock();
                         guard.disarm();
                         let cut = book.judged(&entries);
                         for body in &cut {
-                            record_settled_observed(&mut book, body);
+                            let sent = settled
+                                .as_deref()
+                                .and_then(|rows| {
+                                    rows.iter()
+                                        .find(|(entry, _)| *entry == body.entry)
+                                        .map(|(_, was_sent)| *was_sent)
+                                })
+                                .unwrap_or_else(|| body.sent().is_some());
+                            record_settled_observed(&mut book, body, sent);
                         }
                         cut
                     };
@@ -1389,16 +1457,29 @@ impl Shelf {
         let since = identity.point_in_time();
         let first_command = command.to_owned();
         let entries = vec![declared.entry];
-        if let Err(error) = run
+        let persisted = match run
             .state
             .write_with(Syncing::Sent, move |connection| {
                 mark_sent(connection, &entries, &first_command, since)
             })
             .await
         {
-            drop(guard);
-            return Err(unwritten(identity, &error, context));
-        }
+            Ok(persisted) => persisted,
+            Err(error) => {
+                drop(guard);
+                return Err(unwritten(identity, &error, context));
+            }
+        };
+        let sent_mark = persisted
+            .into_iter()
+            .find(|(entry, _, _)| *entry == declared.entry)
+            .map_or_else(
+                || SentMark {
+                    command: command.to_owned(),
+                    since,
+                },
+                |(_, command, since)| SentMark { command, since },
+            );
         {
             let mut book = self.book.lock();
             let ticket = guard.disarm_all();
@@ -1408,10 +1489,7 @@ impl Shelf {
                 request: declared.request,
                 key: declared.key,
                 repeatable: declared.repeatable,
-                activity: BodyActivity::Sent(SentMark {
-                    command: command.to_owned(),
-                    since,
-                }),
+                activity: BodyActivity::Sent(sent_mark),
                 owner: declared.owner,
             });
         }
@@ -1447,7 +1525,7 @@ impl Shelf {
             let since = run.point_in_time();
             let first_command = command.to_owned();
             let written = plan.entries.clone();
-            state
+            let persisted = state
                 .write_with(Syncing::Sent, move |connection| {
                     mark_sent(connection, &written, &first_command, since)
                 })
@@ -1455,7 +1533,7 @@ impl Shelf {
             {
                 let mut book = self.book.lock();
                 guard.disarm();
-                book.finish_marking(&plan.entries, command, since);
+                book.finish_marking(&plan.entries, &persisted);
             }
             self.judged.notify_waiters();
             if !plan.wait_for_others {
@@ -1626,8 +1704,8 @@ impl Drop for ReconcilingGuard {
     }
 }
 
-fn record_settled_observed(book: &mut Book, body: &Body) {
-    if body.sent().is_some() && !body.repeatable {
+fn record_settled_observed(book: &mut Book, body: &Body, sent: bool) {
+    if sent && !body.repeatable {
         book.record_observed(ObservedEffect {
             key: body.key.clone(),
             state: ObservedEffectState::Uncertain,
@@ -1639,7 +1717,7 @@ fn record_settled_observed(book: &mut Book, body: &Body) {
         book.record_observed(ObservedEffect {
             key: body.key.clone(),
             state: ObservedEffectState::NotPerformed,
-            sent: body.sent().is_some(),
+            sent,
             output: None,
             reason: None,
         });
@@ -1754,6 +1832,28 @@ async fn judge_close(
     context: &CallContext,
 ) -> (Result<EffectClosed, CallError>, Option<ObservedEffect>) {
     let (identity, state) = (&run.identity, &run.state);
+    if body.marking_uncertain {
+        let performed_at = identity.point_in_time();
+        let masks = run.keys.secrets().mask().masks();
+        let masked_output = output.map(|output| masks.json(&output, Scope::Kept));
+        let input = CloseReconcileInput {
+            number,
+            entry: entry.to_owned(),
+            body: body.clone(),
+            event,
+            masked_output,
+            performed_at,
+            oversized,
+            limit,
+        };
+        return match state
+            .write(move |connection| close_after_aborted_mark(connection, &input))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => (Err(unwritten(identity, &error, context)), None),
+        };
+    }
     match apply(body.state(), event) {
         Ok(Next::To(EffectState::Done)) => {
             let performed_at = identity.point_in_time();
@@ -1821,17 +1921,123 @@ async fn judge_close(
             });
             (wrote, observed)
         }
-        Ok(next @ (Next::To(_) | Next::Unchanged)) => (
-            Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "the Effect journal judged the body of `{entry}` as {next:?}, which no close makes"
-                ),
-            )),
-            None,
-        ),
+        Ok(next @ (Next::To(_) | Next::Unchanged)) => (Err(unexpected_close(entry, next)), None),
         Err(refused) => (Err(refusal(refused)), None),
     }
+}
+
+struct CloseReconcileInput {
+    number: i64,
+    entry: String,
+    body: CloseSnapshot,
+    event: EffectEvent,
+    masked_output: Option<String>,
+    performed_at: SystemTime,
+    oversized: Option<u64>,
+    limit: u64,
+}
+
+/// Applies `effect.close` inside a single SQLite writer transaction when an
+/// earlier `mark_sent` write was cancelled or failed, reading the persisted
+/// `sent` state from SQLite so a committed `state = 'sent'` row is never
+/// dropped or misreported.
+fn close_after_aborted_mark(
+    connection: &rusqlite::Connection,
+    input: &CloseReconcileInput,
+) -> rusqlite::Result<(Result<EffectClosed, CallError>, Option<ObservedEffect>)> {
+    let Some(found) = row(connection, input.number)? else {
+        return Ok((Err(not_running(&input.entry)), None));
+    };
+    if let Some(closed) = found.closed()? {
+        return Ok((Ok(closed), None));
+    }
+    let sent = found
+        .sent_mark()?
+        .map(|(command, since)| SentMark { command, since });
+    let resolved = CloseSnapshot {
+        request: input.body.request.clone(),
+        key: input.body.key.clone(),
+        repeatable: input.body.repeatable,
+        sent,
+        marking_uncertain: false,
+    };
+    match apply(resolved.state(), input.event) {
+        Ok(Next::To(EffectState::Done)) => {
+            done(
+                connection,
+                input.number,
+                input.masked_output.as_deref(),
+                input.performed_at,
+            )?;
+            let observed_output = input
+                .masked_output
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            Ok((
+                Ok(EffectClosed::Done {
+                    performed_at: input.performed_at,
+                }),
+                Some(observed_closed(
+                    &resolved.key,
+                    ObservedEffectState::Performed,
+                    resolved.sent.is_some(),
+                    observed_output,
+                    None,
+                )),
+            ))
+        }
+        Ok(Next::Dropped) => {
+            drop_entry(connection, input.number)?;
+            let sent = resolved.sent.is_some();
+            let judged = match input.oversized {
+                Some(size) if !sent => Err(output_invalid(&resolved.key, size, input.limit)),
+                Some(_) | None => Ok(EffectClosed::Dropped { sent }),
+            };
+            Ok((
+                judged,
+                Some(observed_closed(
+                    &resolved.key,
+                    ObservedEffectState::NotPerformed,
+                    sent,
+                    None,
+                    None,
+                )),
+            ))
+        }
+        Ok(Next::To(EffectState::Uncertain)) => {
+            let (effect, reason) = resolved.uncertain(&input.entry, input.event);
+            let reason_text = effect.reason.clone();
+            turn_uncertain(connection, input.number, reason)?;
+            Ok((
+                Ok(EffectClosed::Uncertain {
+                    effect: Box::new(effect),
+                    cause: input
+                        .oversized
+                        .map(|_| EFFECT_OUTPUT_INVALID.name.to_owned()),
+                }),
+                Some(observed_closed(
+                    &resolved.key,
+                    ObservedEffectState::Uncertain,
+                    true,
+                    None,
+                    Some(reason_text),
+                )),
+            ))
+        }
+        Ok(next @ (Next::To(_) | Next::Unchanged)) => {
+            Ok((Err(unexpected_close(&input.entry, next)), None))
+        }
+        Err(refused) => Ok((Err(refusal(refused)), None)),
+    }
+}
+
+fn unexpected_close(entry: &str, next: Next) -> CallError {
+    CallError::protocol(
+        ProtocolFailure::InternalError,
+        format!(
+            "the Effect journal judged the body of `{entry}` as {next:?}, which no close makes"
+        ),
+    )
 }
 
 fn observed_closed(

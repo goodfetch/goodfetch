@@ -28,6 +28,7 @@ goodfetch-memory-site.workspace = true
 goodfetch-session-pool.workspace = true
 goodfetch-simulation.workspace = true
 goodfetch-sink.workspace = true
+goodfetch-test-client.workspace = true
 goodfetch-test-support.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true

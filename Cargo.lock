@@ -3953,6 +3953,7 @@ dependencies = [
  "goodfetch-session-pool",
  "goodfetch-simulation",
  "goodfetch-sink",
+ "goodfetch-test-client",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "proptest",

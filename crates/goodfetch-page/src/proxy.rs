@@ -53,6 +53,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::ReportWarnings;
 use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tls::Trust;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::WaitedFor;
@@ -77,7 +78,7 @@ use self::limits::{Account, ProxyLimits};
 pub(crate) use self::limits::{ProxyPermit, TABLES, taken as take_politeness_permit};
 pub use self::party::{Answer, Party, party};
 pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
-use self::relay::{Credentials, Mode, Relay, basic};
+use self::relay::{Credentials, Mode, Relay, UpstreamTls, basic};
 use crate::egress_relay::serve::{Met, Upstream};
 use crate::egress_relay::{Chain, Outcomes};
 use crate::proxy_provider::{
@@ -398,14 +399,16 @@ fn parse_sdk_proxy_server(
     Ok(server)
 }
 
-/// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP,
-/// with its optional credentials.
+/// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP
+/// (inside TLS when `server` is `https://`, verified against the Run's `Trust`
+/// built once at Session open per ADR 0042), with its optional credentials.
 ///
 /// # Errors
 ///
 /// `setting_invalid` for credentials too long for a SOCKS5 proxy.
-fn relay_mode(
+async fn relay_mode(
     settings: &Resolved,
+    run: &RunPowers,
     setting: &Setting,
     server: &ProxyServer,
     username: Option<&str>,
@@ -422,12 +425,25 @@ fn relay_mode(
             }
         }
         (None, true) => Mode::Socks5 { credentials: None },
-        (username, false) => Mode::Http {
-            authorization: username.map(|username| {
-                let secret = password.map_or("", SecretString::expose_secret);
-                SecretString::from(basic(username, secret))
-            }),
-        },
+        (username, false) => {
+            let tls = if server.scheme == ProxyScheme::Https {
+                let trust = Trust::of(settings, run.identity.owner()).await;
+                let config = Arc::new(trust.client_config(run.identity.clock(), None));
+                Some(UpstreamTls {
+                    host: server.host.clone(),
+                    config,
+                })
+            } else {
+                None
+            };
+            Mode::Http {
+                authorization: username.map(|username| {
+                    let secret = password.map_or("", SecretString::expose_secret);
+                    SecretString::from(basic(username, secret))
+                }),
+                tls,
+            }
+        }
     })
 }
 
@@ -616,11 +632,13 @@ impl SessionProxy {
         .await?;
         let mode = relay_mode(
             settings,
+            run,
             &PROXY_PROVIDERS,
             &chosen.server,
             chosen.username.as_deref(),
             password.as_ref(),
-        )?;
+        )
+        .await?;
         let usage = Arc::new(ProxyUsage::new(
             run.identity.clone(),
             run.charging.clone(),
@@ -745,11 +763,13 @@ impl SessionProxy {
             proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;
         let mode = relay_mode(
             settings,
+            run,
             &PROXY_PROVIDER,
             &server,
             acquired.username.as_deref(),
             password.as_ref(),
-        )?;
+        )
+        .await?;
         let relay = Relay::open(run, addresses, mode, None, false)
             .await
             .map_err(|error| relay_unavailable(&server, &error))?;

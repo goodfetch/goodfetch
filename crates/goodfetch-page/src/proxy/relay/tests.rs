@@ -29,6 +29,7 @@ use goodfetch_engine::endpoint::{Refusals, new_token};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::tls::Trust;
 use goodfetch_test_support::{Endpoint, EndpointRunner, Listener, ListenerKind, Rule, TestEnv};
 use rstest::rstest;
 use secrecy::SecretString;
@@ -37,7 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::{ACCEPT_BACKOFF, Credentials, Mode, Upstream, accepting, basic, relay};
+use super::{ACCEPT_BACKOFF, Credentials, Mode, Upstream, UpstreamTls, accepting, basic, relay};
 use crate::egress_relay::answers::USERNAME;
 use crate::egress_relay::deadlines::HEAD_DEADLINE;
 use crate::egress_relay::{ByAuthority, Outcomes};
@@ -369,6 +370,7 @@ async fn the_relay_keeps_a_hosted_providers_refusal_of_the_latest_connect_for_it
     .await;
     let mode = Mode::Http {
         authorization: Some(SecretString::from(basic("customer", "provider-secret"))),
+        tls: None,
     };
     let upstream = Upstream {
         refusal: Some(ByAuthority::default()),
@@ -583,6 +585,7 @@ async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_m
         http_addr,
         Mode::Http {
             authorization: Some(SecretString::from(upstream_auth.clone())),
+            tls: None,
         },
         relay_password,
         refusals.clone(),
@@ -648,4 +651,383 @@ async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_m
     );
 
     owner.cancel();
+}
+
+/// Host name presented by the in-process `https://` proxy fixture.
+const TLS_PROXY_HOST: &str = "proxy.test";
+
+/// Builds a loopback TLS proxy `ServerConfig` signed by a fresh CA for
+/// [`TLS_PROXY_HOST`] together with that CA's DER bytes.
+fn tls_proxy_identity() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "Proxy Relay CA");
+    ca_params.distinguished_name = dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_der = ca_cert.der().to_vec();
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_params = CertificateParams::new(vec![TLS_PROXY_HOST.to_owned()]).unwrap();
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let leaf_der = leaf_cert.der().to_vec();
+    let key_der = leaf_key.serialize_der();
+
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+    )]
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_der.into()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .unwrap(),
+    );
+    (config, ca_der)
+}
+
+/// Reads a single HTTP request head ending in `\r\n\r\n` from `stream`.
+async fn read_http_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).await.is_err() {
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).ok()
+}
+
+/// Connects one client to `upstream`, sends `request`, reads the full response
+/// head (and for `CONNECT`, sends `after` and reads `read_tunnel` bytes back).
+async fn through_full(
+    upstream: &Upstream,
+    request: &str,
+    after: &[u8],
+    read_tail: bool,
+) -> (String, Vec<u8>) {
+    let clients = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = TcpStream::connect(clients.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (relayed, _) = clients.accept().await.unwrap();
+    let driving = async {
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        let mut byte = [0; 1];
+        while !answer.ends_with(b"\r\n\r\n") {
+            if client.read_exact(&mut byte).await.is_err() {
+                break;
+            }
+            answer.push(byte[0]);
+        }
+        if !after.is_empty() {
+            let _ = client.write_all(after).await;
+            let _ = client.shutdown().await;
+        }
+        let mut tail = Vec::new();
+        if read_tail {
+            let _ = client.read_to_end(&mut tail).await;
+        }
+        drop(client);
+        (String::from_utf8(answer).unwrap(), tail)
+    };
+    let ((), result) = tokio::join!(relay(relayed, upstream), driving);
+    result
+}
+
+/// Spawns a loopback TLS proxy that handles one `CONNECT` tunnel (reading 9
+/// bytes and replying `world-tls`) followed by one plain HTTP request (replying
+/// `200 OK` / `ok`), recording both heads and the tunnel payload.
+async fn spawn_tls_connect_and_plain_proxy(
+    owner: &TaskOwner,
+    server_config: Arc<rustls::ServerConfig>,
+) -> (SocketAddr, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let seen_writer = Arc::clone(&seen);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    owner.spawn(async move {
+        for index in 0..2 {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let Some(head) = read_http_head(&mut tls).await else {
+                continue;
+            };
+            if index == 0 {
+                tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+                let mut payload = vec![0; 9];
+                tls.read_exact(&mut payload).await.unwrap();
+                seen_writer.lock().await.push((head, payload));
+                tls.write_all(b"world-tls").await.unwrap();
+            } else {
+                seen_writer.lock().await.push((head, Vec::new()));
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        }
+    });
+    (addr, seen)
+}
+
+/// An `https://` upstream proxy carries both `CONNECT` tunnels and plain HTTP
+/// requests with `Proxy-Authorization` encrypted inside TLS verified against
+/// the Run's `Trust` built once and shared across connections.
+#[tokio::test]
+async fn https_upstream_proxy_carries_connect_and_plain_requests_inside_tls() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let (server_config, ca_der) = tls_proxy_identity();
+    let trust = Trust::default_roots()
+        .with_trusted_cas(TLS_PROXY_HOST, vec![ca_der.into()])
+        .unwrap();
+    let client_config = Arc::new(trust.client_config(Clock::system(), None));
+    let (addr, seen) = spawn_tls_connect_and_plain_proxy(&owner, server_config).await;
+
+    let relay_password = "relay-tls-secret";
+    let relay_auth = basic(USERNAME, relay_password);
+    let upstream_auth = basic("provider-user", "provider-tls-secret");
+    let mode = Mode::Http {
+        authorization: Some(SecretString::from(upstream_auth.clone())),
+        tls: Some(UpstreamTls {
+            host: TLS_PROXY_HOST.to_owned(),
+            config: client_config,
+        }),
+    };
+    let tls_upstream = upstream(addr, mode, relay_password, refusals);
+
+    // Connection 1: CONNECT tunnel through https:// upstream proxy.
+    let (connect_head, tunnel_reply) = through_full(
+        &tls_upstream,
+        &connect_to("site.test:443", Some(&relay_auth)),
+        b"hello-tls",
+        true,
+    )
+    .await;
+    assert!(connect_head.starts_with("HTTP/1.1 200"), "{connect_head}");
+    assert_eq!(tunnel_reply, b"world-tls");
+
+    // Connection 2: plain HTTP request reusing the same shared ClientConfig.
+    let plain_req = format!(
+        concat!(
+            "GET http://192.31.196.1/inside-tls HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection: X-Hop-Leak\r\n",
+            "X-Hop-Leak: drop\r\n",
+            "Accept: text/plain\r\n",
+            "\r\n"
+        ),
+        relay_auth
+    );
+    let (plain_head, plain_body) = through_full(&tls_upstream, &plain_req, b"", true).await;
+    assert!(plain_head.starts_with("HTTP/1.1 200"), "{plain_head}");
+    assert_eq!(plain_body, b"ok");
+
+    let observed = seen.lock().await.clone();
+    assert_eq!(observed.len(), 2);
+    assert!(
+        observed[0]
+            .0
+            .starts_with("CONNECT site.test:443 HTTP/1.1\r\n")
+    );
+    assert!(
+        observed[0]
+            .0
+            .contains(&format!("Proxy-Authorization: {upstream_auth}\r\n"))
+    );
+    assert!(!observed[0].0.contains(&relay_auth));
+    assert_eq!(observed[0].1, b"hello-tls");
+
+    assert!(
+        observed[1]
+            .0
+            .starts_with("GET http://192.31.196.1/inside-tls HTTP/1.1\r\n")
+    );
+    assert!(
+        observed[1]
+            .0
+            .contains(&format!("Proxy-Authorization: {upstream_auth}\r\n"))
+    );
+    assert!(!observed[1].0.contains(&relay_auth));
+    assert!(!observed[1].0.contains("X-Hop-Leak"));
+
+    owner.cancel();
+}
+
+/// An `https://` upstream proxy presenting an untrusted certificate fails
+/// closed before any `CONNECT` request or `Proxy-Authorization` header leaves
+/// the relay, recording `Met::Unreachable` and returning the relay's `502`
+/// (`Proxy-Status`).
+#[tokio::test]
+async fn https_upstream_proxy_with_untrusted_cert_fails_closed_before_sending_credentials() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let (server_config, _ca_der) = tls_proxy_identity();
+    // Default roots only — does NOT trust the fixture's private CA.
+    let untrusted_config = Arc::new(Trust::default_roots().client_config(Clock::system(), None));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handshakes_completed = Arc::new(AtomicUsize::new(0));
+    let handshakes_writer = Arc::clone(&handshakes_completed);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    owner.spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await
+            && acceptor.accept(tcp).await.is_ok()
+        {
+            handshakes_writer.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let relay_password = "relay-untrusted-secret";
+    let relay_auth = basic(USERNAME, relay_password);
+    let upstream_auth = basic("provider-user", "never-leak-this-secret");
+    let mode = Mode::Http {
+        authorization: Some(SecretString::from(upstream_auth)),
+        tls: Some(UpstreamTls {
+            host: TLS_PROXY_HOST.to_owned(),
+            config: untrusted_config,
+        }),
+    };
+    let tls_upstream = upstream(addr, mode, relay_password, refusals);
+
+    let answer = through(
+        &tls_upstream,
+        &connect_to("secret.test:443", Some(&relay_auth)),
+        b"",
+    )
+    .await;
+
+    owner.cancel();
+    assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway"), "{answer}");
+    assert!(
+        answer.contains("Proxy-Status: goodfetch-relay; error=connection_refused"),
+        "{answer}"
+    );
+    assert!(
+        tls_upstream
+            .outcomes
+            .unreachable("https://secret.test:443/")
+    );
+    assert!(!tls_upstream.outcomes.refused("https://secret.test:443/"));
+    assert_eq!(handshakes_completed.load(Ordering::Relaxed), 0);
+}
+
+/// Over an `https://` upstream proxy, `407` responses record
+/// `Met::CredentialsRefused` and non-2xx `CONNECT` responses capture their
+/// `ProviderAnswer` identically to `http://` upstreams, clearing on success.
+#[tokio::test]
+async fn https_upstream_proxy_tracks_407_and_captures_provider_answer() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let (server_config, ca_der) = tls_proxy_identity();
+    let trust = Trust::default_roots()
+        .with_trusted_cas(TLS_PROXY_HOST, vec![ca_der.into()])
+        .unwrap();
+    let client_config = Arc::new(trust.client_config(Clock::system(), None));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let answers = vec![
+        "HTTP/1.1 407 Proxy Authentication Required\r\nX-Error-Description: Authentication failed\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 502 Bad Gateway\r\nX-Error-Description: Exit node offline\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 Connection established\r\n\r\n",
+    ];
+    owner.spawn(async move {
+        for answer in answers {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let _ = read_http_head(&mut tls).await;
+            let _ = tls.write_all(answer.as_bytes()).await;
+            let _ = tls.flush().await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let relay_password = "relay-auth-tls";
+    let relay_auth = basic(USERNAME, relay_password);
+    let mode = Mode::Http {
+        authorization: Some(SecretString::from(basic("customer", "bad-secret"))),
+        tls: Some(UpstreamTls {
+            host: TLS_PROXY_HOST.to_owned(),
+            config: client_config,
+        }),
+    };
+    let tls_upstream = Upstream {
+        refusal: Some(ByAuthority::default()),
+        ..upstream(addr, mode, relay_password, refusals)
+    };
+    let req = connect_to("site.test:443", Some(&relay_auth));
+    let latest = |u: &Upstream| {
+        u.refusal
+            .as_ref()
+            .unwrap()
+            .get("site.test:443")
+            .map(|a| (a.status, a.header("x-error-description").map(str::to_owned)))
+    };
+
+    let ans_407 = through(&tls_upstream, &req, b"").await;
+    let refused_after_407 = tls_upstream.outcomes.refused("https://site.test:443/");
+    let captured_407 = latest(&tls_upstream);
+
+    let ans_502 = through(&tls_upstream, &req, b"").await;
+    let refused_after_502 = tls_upstream.outcomes.refused("https://site.test:443/");
+    let captured_502 = latest(&tls_upstream);
+
+    let ans_200 = through(&tls_upstream, &req, b"").await;
+    let captured_200 = latest(&tls_upstream);
+
+    owner.cancel();
+    assert!(ans_407.starts_with("HTTP/1.1 407"), "{ans_407}");
+    assert!(refused_after_407);
+    assert_eq!(
+        captured_407,
+        Some((407, Some("Authentication failed".to_owned())))
+    );
+    assert!(ans_502.starts_with("HTTP/1.1 502"), "{ans_502}");
+    assert!(!refused_after_502);
+    assert_eq!(
+        captured_502,
+        Some((502, Some("Exit node offline".to_owned())))
+    );
+    assert!(ans_200.starts_with("HTTP/1.1 200"), "{ans_200}");
+    assert_eq!(captured_200, None);
 }

@@ -280,14 +280,6 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
         "http://{}",
         unit_environment("goodfetch-xcaddy.service", "XCADDY_BIND")
     );
-    let iocaine = format!(
-        "http://{}",
-        unit_environment("goodfetch-iocaine.service", "IOCAINE_BIND")
-    );
-    let hellpot = format!(
-        "http://{}",
-        unit_environment("goodfetch-hellpot.service", "HELLPOT_BIND")
-    );
     let bunkerweb = format!(
         "http://{}",
         unit_environment("goodfetch-bunkerweb.service", "BUNKERWEB_BIND")
@@ -304,7 +296,7 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
             },
             {
                 "hostname": "challenges.goodfetch.dev",
-                "path": "^/goaway(/|$)",
+                "path": "^/(goaway(/|$)|\\.well-known/\\.go-away(/|$))",
                 "service": goaway,
                 "originRequest": { "httpHostHeader": HOST },
             },
@@ -312,18 +304,6 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
                 "hostname": "challenges.goodfetch.dev",
                 "path": "^/(coraza|cerberus|caddy_defender|crowdsec)(/|$)",
                 "service": xcaddy,
-                "originRequest": { "httpHostHeader": HOST },
-            },
-            {
-                "hostname": "challenges.goodfetch.dev",
-                "path": "^/iocaine/trap(/|$)",
-                "service": iocaine,
-                "originRequest": { "httpHostHeader": HOST },
-            },
-            {
-                "hostname": "challenges.goodfetch.dev",
-                "path": "^/hellpot/trap(/|$)",
-                "service": hellpot,
                 "originRequest": { "httpHostHeader": HOST },
             },
             {
@@ -666,77 +646,114 @@ origin = "https://aws.challenges.goodfetch.dev"
 
 const CAP_WORKER_TEST_SCRIPT: &str = r#"
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 const [workerPath] = process.argv.slice(1);
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "capd/workerd") {
-      return { shortCircuit: true, url: "capd-stub:workerd" };
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "capd-stub:workerd") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: `
-          export function createCapWorker() {
-            return {
-              async verifyToken(token) {
-                return token === "valid-cap-token"
-                  ? { success: true }
-                  : { success: false, "error-codes": ["invalid-input-response"] };
-              },
-              async fetch() {
-                return new Response(JSON.stringify({ challenge: true }), { status: 200 });
-              },
-            };
-          }
-        `,
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
-
 const { default: worker } = await import(pathToFileURL(workerPath).href);
-const baseEnv = { CAP_SITE_KEY: "proving-ground-cap", PROVING_GROUND_CAP_SECRET: "cap-sec-1" };
-const post = (body, env = baseEnv) =>
+
+// Reproduces @cap.js/server's deterministic FNV-1a PRNG to solve real SHA-256 PoW.
+function prng(seed, length) {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  let state = hash >>> 0;
+  let result = "";
+  while (result.length < length) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    state >>>= 0;
+    result += state.toString(16).padStart(8, "0");
+  }
+  return result.substring(0, length);
+}
+
+function solve(salt, target) {
+  for (let nonce = 0; nonce < 1_000_000; nonce += 1) {
+    const digest = crypto.createHash("sha256").update(salt + nonce).digest("hex");
+    if (digest.startsWith(target)) return nonce;
+  }
+  throw new Error("no solution found");
+}
+
+const baseEnv = {
+  CAP_SITE_KEY: "proving-ground-cap",
+  PROVING_GROUND_CAP_SECRET: "cap-sec-1",
+  CAP_CHALLENGE_COUNT: "2",
+  CAP_CHALLENGE_SIZE: "16",
+  CAP_CHALLENGE_DIFFICULTY: "2",
+};
+
+const post = (path, body, env = baseEnv) =>
   worker.fetch(
-    new Request("https://cap.goodfetch.dev/proving-ground-cap/siteverify", {
+    new Request(`https://cap.goodfetch.dev/proving-ground-cap/${path}`, {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     }),
     env,
     {},
   );
 
-const ok = await post({ secret: "cap-sec-1", response: "valid-cap-token" });
+// 1. Issue a real challenge from @cap.js/server@4.0.5.
+const chResp = await post("challenge", {});
+assert.equal(chResp.status, 200);
+const ch = await chResp.json();
+assert.equal(ch.challenge.c, 2);
+assert.ok(typeof ch.token === "string" && ch.token.length > 0);
+
+// 2. Solve all real SHA-256 sub-challenges and redeem for a verification token.
+const solutions = Array.from({ length: ch.challenge.c }, (_, idx) => {
+  const i = idx + 1;
+  return solve(prng(`${ch.token}${i}`, ch.challenge.s), prng(`${ch.token}${i}d`, ch.challenge.d));
+});
+const redeemResp = await post("redeem", { token: ch.token, solutions });
+assert.equal(redeemResp.status, 200);
+const redeemed = await redeemResp.json();
+assert.equal(redeemed.success, true);
+assert.ok(typeof redeemed.token === "string" && redeemed.token.includes(":"));
+
+// 3. Real siteverify accepts valid secret + real redeemed token once.
+const ok = await post("siteverify", { secret: "cap-sec-1", response: redeemed.token });
 assert.equal(ok.status, 200);
 assert.deepEqual(await ok.json(), { success: true });
 
-const badSecret = await post({ secret: "wrong", response: "valid-cap-token" });
+// 4. Replay of the redeemed token fails closed.
+const replay = await post("siteverify", { secret: "cap-sec-1", response: redeemed.token });
+assert.equal(replay.status, 200);
+assert.deepEqual(await replay.json(), { success: false, "error-codes": ["invalid-input-response"] });
+
+// 5. Wrong secret is rejected with 403.
+const badSecret = await post("siteverify", { secret: "wrong", response: redeemed.token });
 assert.equal(badSecret.status, 403);
 assert.deepEqual(await badSecret.json(), { success: false, "error-codes": ["invalid-input-secret"] });
 
-const badToken = await post({ secret: "cap-sec-1", response: "forged-token" });
+// 6. Forged token is rejected.
+const badToken = await post("siteverify", { secret: "cap-sec-1", response: "forged:token" });
 assert.equal(badToken.status, 200);
 assert.deepEqual(await badToken.json(), { success: false, "error-codes": ["invalid-input-response"] });
 
-const missingEnv = await post({}, { CAP_SITE_KEY: "proving-ground-cap" });
+// 7. Missing secret env fails closed with 500.
+const missingEnv = await post("siteverify", {}, { CAP_SITE_KEY: "proving-ground-cap" });
 assert.equal(missingEnv.status, 500);
 "#;
 
 #[test]
-fn cap_workers_bundle_pins_capd_4_0_23_and_verifies_siteverify_fail_closed() {
+fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
     let package_json: Value = serde_json::from_str(&read(&deploy_file("cap/package.json")))
         .expect("cap/package.json is JSON");
     assert_eq!(
-        package_json["dependencies"]["capd"].as_str(),
-        Some("4.0.23")
+        package_json["dependencies"]["@cap.js/server"].as_str(),
+        Some("file:./vendor/server-4.0.5.tgz")
+    );
+    let lockfile: Value = serde_json::from_str(&read(&deploy_file("cap/package-lock.json")))
+        .expect("cap/package-lock.json is JSON");
+    assert_eq!(
+        lockfile["packages"]["node_modules/@cap.js/server"]["version"].as_str(),
+        Some("4.0.5")
     );
     let wrangler = read(&deploy_file("cap/wrangler.toml"));
     assert!(
@@ -748,27 +765,72 @@ fn cap_workers_bundle_pins_capd_4_0_23_and_verifies_siteverify_fail_closed() {
         "cap/wrangler.toml must point at worker.mjs"
     );
 
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert!(
+        deploy_sh.contains("npm ci --omit=dev --offline"),
+        "deploy.sh must run offline npm ci in deploy/cap/ before wrangler deploy"
+    );
+    assert!(
+        deploy_sh.contains("PROVING_GROUND_CAPD_BIN"),
+        "deploy.sh must fail closed when mode=loopback lacks PROVING_GROUND_CAPD_BIN"
+    );
+    let cap_unit = read(&deploy_file("goodfetch-cap.service"));
+    assert!(
+        cap_unit.contains("Environment=SERVER_HOSTNAME=127.0.0.1")
+            && cap_unit.contains("Environment=SERVER_PORT=8924"),
+        "goodfetch-cap.service must use capd's SERVER_HOSTNAME/SERVER_PORT env vars"
+    );
+
+    // Stage deploy/cap/ into a clean temp dir and run real offline `npm ci` + `worker.mjs`
+    // against the real `@cap.js/server@4.0.5` package (zero `registerHooks` stubs).
     let env = TestEnv::new();
-    let worker_mjs = deploy_file("cap/worker.mjs");
+    let stage = env.folder().join("cap-stage");
+    std::fs::create_dir_all(stage.join("vendor")).expect("create cap stage");
+    for rel in [
+        "package.json",
+        "package-lock.json",
+        "worker.mjs",
+        "vendor/server-4.0.5.tgz",
+    ] {
+        std::fs::copy(deploy_file(&format!("cap/{rel}")), stage.join(rel))
+            .expect("copy cap bundle file");
+    }
+    let npm_out = env
+        .process_command("npm")
+        .args(["ci", "--omit=dev", "--offline", "--no-audit", "--no-fund"])
+        .current_dir(&stage)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("npm ci installs real @cap.js/server@4.0.5 offline");
+    assert!(
+        npm_out.status.success(),
+        "offline npm ci failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&npm_out.stdout),
+        String::from_utf8_lossy(&npm_out.stderr)
+    );
+
     let output = env
         .process_command("node")
         .arg("--input-type=module")
         .arg("-e")
         .arg(CAP_WORKER_TEST_SCRIPT)
-        .arg(&worker_mjs)
+        .arg(stage.join("worker.mjs"))
         .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
         .output()
-        .expect("node executes cap worker unit test");
+        .expect("node executes real cap worker end-to-end");
     assert!(
         output.status.success(),
-        "cap worker test failed:\nstdout: {}\nstderr: {}",
+        "cap worker end-to-end test failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
 
 #[test]
-fn anubis_v1_29_0_pin_and_policy_routes_align_with_systemd_unit() {
+fn anubis_v1_29_0_pin_policy_routes_and_ed25519_keypair_derivation_align() {
+    use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
     let deploy_sh = read(&deploy_file("deploy.sh"));
     assert_eq!(shell_assignment(&deploy_sh, "ANUBIS_VERSION"), "1.29.0");
     let sha256 = shell_assignment(&deploy_sh, "ANUBIS_SHA256");
@@ -796,6 +858,85 @@ fn anubis_v1_29_0_pin_and_policy_routes_align_with_systemd_unit() {
             "anubis-policies.yaml missing `{required}`"
         );
     }
+
+    // Prove `deploy.sh --derive-ed25519-pub` derives the exact Ed25519 public key
+    // that `goodfetch-proving-ground` verifies against an Anubis-signed EdDSA JWT.
+    let env = TestEnv::new();
+    let seed = [7_u8; 32];
+    let seed_hex = HEXLOWER.encode(&seed);
+    let signing_key = SigningKey::from_bytes(&seed);
+    let expected_pub = HEXLOWER.encode(signing_key.verifying_key().as_bytes());
+    let derived = env
+        .process_command("bash")
+        .arg(deploy_file("deploy.sh"))
+        .arg("--derive-ed25519-pub")
+        .arg(&seed_hex)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("deploy.sh --derive-ed25519-pub executes");
+    assert!(
+        derived.status.success(),
+        "derive failed: {}",
+        String::from_utf8_lossy(&derived.stderr)
+    );
+    let derived_pub = String::from_utf8_lossy(&derived.stdout).trim().to_owned();
+    assert_eq!(derived_pub, expected_pub);
+
+    let pg = super::online(
+        &env,
+        "[anubis]\nsecret_env = \"ANUBIS_KEY\"\nalgorithm = \"ed25519\"\n",
+        ("ANUBIS_KEY", &derived_pub),
+    );
+    let now = i64::try_from(super::unix_seconds()).expect("unix seconds");
+    let header = BASE64URL_NOPAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let payload = BASE64URL_NOPAD.encode(
+        serde_json::json!({ "challenge": "c", "method": "fast", "iat": now, "nbf": now - 60, "exp": now + 3600 })
+            .to_string()
+            .as_bytes(),
+    );
+    let signing_input = format!("{header}.{payload}");
+    let sig = BASE64URL_NOPAD.encode(&signing_key.sign(signing_input.as_bytes()).to_bytes());
+    let token = format!("{signing_input}.{sig}");
+    pg.get_with_cookie(
+        &pg.url(super::HOST, "/anubis"),
+        Some(&format!("techaro.lol-anubis-auth={token}")),
+    );
+    assert_eq!(super::verdicts(&pg)[0]["outcome"], "passed");
+
+    // Prove `deploy.sh --validate-anubis` accepts consistent sections and refuses
+    // mismatched algorithms or secret_env names across enabled Anubis sections.
+    let consistent = env.folder().join("anubis-ok.toml");
+    std::fs::write(
+        &consistent,
+        "[anubis]\nsecret_env = \"K\"\nalgorithm = \"ed25519\"\n[anubis_preact]\nsecret_env = \"K\"\nalgorithm = \"eddsa\"\n",
+    )
+    .expect("write consistent toml");
+    let ok_val = env
+        .process_command("bash")
+        .arg(deploy_file("deploy.sh"))
+        .arg("--validate-anubis")
+        .arg(&consistent)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("validate consistent anubis");
+    assert!(ok_val.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok_val.stdout).trim(), "ed25519 K");
+
+    let mismatch = env.folder().join("anubis-bad.toml");
+    std::fs::write(
+        &mismatch,
+        "[anubis]\nsecret_env = \"K\"\nalgorithm = \"hs512\"\n[anubis_preact]\nsecret_env = \"K\"\nalgorithm = \"ed25519\"\n",
+    )
+    .expect("write mismatch toml");
+    let bad_val = env
+        .process_command("bash")
+        .arg(deploy_file("deploy.sh"))
+        .arg("--validate-anubis")
+        .arg(&mismatch)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("validate mismatch anubis");
+    assert!(!bad_val.status.success());
 }
 
 #[test]
@@ -821,6 +962,11 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
         "v0.10.2"
     );
 
+    assert_goaway_unit_and_yaml_schema();
+    assert_non_crowdsec_caddyfile_and_workflow_pins();
+}
+
+fn assert_goaway_unit_and_yaml_schema() {
     let goaway_unit = read(&deploy_file("goodfetch-goaway.service"));
     let xcaddy_unit = read(&deploy_file("goodfetch-xcaddy.service"));
     for (name, unit) in [
@@ -835,7 +981,6 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
             "PrivateTmp=yes",
             "PrivateDevices=yes",
             "CapabilityBoundingSet=",
-            "EnvironmentFile=/etc/goodfetch-proving-ground/edge.env",
         ] {
             assert!(
                 unit.contains(directive),
@@ -843,6 +988,15 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
             );
         }
     }
+    assert!(
+        xcaddy_unit.contains("EnvironmentFile=/etc/goodfetch-proving-ground/edge.env"),
+        "goodfetch-xcaddy.service must load edge.env"
+    );
+    assert!(
+        goaway_unit.contains("--config /opt/goodfetch-proving-ground/goaway-config.yaml")
+            && goaway_unit.contains("--policy /opt/goodfetch-proving-ground/goaway-policy.yaml"),
+        "goodfetch-goaway.service must pass both --config and --policy: {goaway_unit}"
+    );
     assert_eq!(
         unit_environment("goodfetch-goaway.service", "GOAWAY_BIND"),
         "127.0.0.1:8925"
@@ -852,24 +1006,79 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
         "127.0.0.1:8926"
     );
 
-    let goaway_policy = read(&deploy_file("goaway-policy.yaml"));
-    for required in [
-        "js-pow-sha256",
-        "meta-refresh",
-        "http-cookie",
-        "127.0.0.1:8920",
-        "X-Proving-Ground-Edge",
-        "X-Proving-Ground-Goaway",
-    ] {
+    let goaway_config: Value =
+        serde_saphyr::from_str(&read(&deploy_file("goaway-config.yaml"))).expect("valid YAML");
+    assert_eq!(goaway_config["bind"]["address"], "127.0.0.1:8925");
+    assert_eq!(
+        goaway_config["backends"]["challenges.test"]["url"],
+        "http://127.0.0.1:8929"
+    );
+    assert!(
+        goaway_config["backends"]["challenges.test"]["headers"].is_null(),
+        "GoAway v0.7.0 Backend has no `headers:` field"
+    );
+
+    let goaway_policy: Value =
+        serde_saphyr::from_str(&read(&deploy_file("goaway-policy.yaml"))).expect("valid YAML");
+    assert!(
+        goaway_policy["bind"].is_null() && goaway_policy["backends"].is_null(),
+        "bind/backends belong in goaway-config.yaml, not goaway-policy.yaml"
+    );
+    assert_eq!(
+        goaway_policy["challenges"]["js-pow-sha256"]["runtime"],
+        "js"
+    );
+    assert_eq!(
+        goaway_policy["challenges"]["meta-refresh"]["runtime"],
+        "refresh"
+    );
+    assert_eq!(goaway_policy["challenges"]["cookie"]["runtime"], "cookie");
+    let rules = goaway_policy["rules"].as_array().expect("rules list");
+    assert_eq!(rules.len(), 3);
+    for rule in rules {
         assert!(
-            goaway_policy.contains(required),
-            "goaway-policy.yaml missing `{required}`"
+            rule["children"].is_null(),
+            "GoAway v0.7.0 CHALLENGE rules use settings.challenges, not children: {rule}"
+        );
+        assert!(
+            !rule["settings"]["challenges"]
+                .as_array()
+                .expect("settings.challenges")
+                .is_empty(),
+            "rule missing settings.challenges: {rule}"
         );
     }
+}
 
-    let caddyfile = read(&deploy_file("Caddyfile"));
+fn assert_non_crowdsec_caddyfile_and_workflow_pins() {
+    let env = TestEnv::new();
+    let without_cs = env.folder().join("Caddyfile.no-cs");
+    let with_cs = env.folder().join("Caddyfile.with-cs");
+    for (flag, out) in [("false", &without_cs), ("true", &with_cs)] {
+        let rendered = env
+            .process_command("bash")
+            .arg(deploy_file("deploy.sh"))
+            .arg("--render-caddyfile")
+            .arg(flag)
+            .arg(out)
+            .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+            .output()
+            .expect("render_caddyfile runs");
+        assert!(
+            rendered.status.success(),
+            "render_caddyfile {flag} failed: {}",
+            String::from_utf8_lossy(&rendered.stderr)
+        );
+    }
+    let caddyfile_no_cs = read(&without_cs);
+    assert!(
+        !caddyfile_no_cs.contains("CROWDSEC_BOUNCER_API_KEY")
+            && !caddyfile_no_cs.contains("handle /crowdsec*"),
+        "non-CrowdSec Caddyfile must omit crowdsec global app and handler: {caddyfile_no_cs}"
+    );
     for required in [
         "127.0.0.1:8926",
+        "127.0.0.1:8929",
         "coraza_waf",
         "crs-setup.conf",
         "cerberus",
@@ -877,14 +1086,16 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
         "/coraza*",
         "/cerberus*",
         "/caddy_defender*",
+        "/goaway*",
         "X-Proving-Ground-Edge",
+        "X-Proving-Ground-Goaway passed",
         "X-Proving-Ground-Coraza",
         "X-Proving-Ground-Cerberus",
         "X-Proving-Ground-Caddy-Defender",
         "http://127.0.0.1:8920",
     ] {
         assert!(
-            caddyfile.contains(required),
+            caddyfile_no_cs.contains(required),
             "Caddyfile missing `{required}`"
         );
     }
@@ -894,7 +1105,7 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
             .join("../.github/workflows/proving-ground-online.yml"),
     );
     for pinned in [
-        "v0.7.0",
+        "816d0fef904ecfac9c2d26c7d1ca5c27beeb2f9b",
         "coraza-caddy/v2@v2.6.2",
         "cerberus@v0.5.0",
         "caddy-defender@v0.10.2",
@@ -904,6 +1115,10 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
             "proving-ground-online.yml must pin `{pinned}`"
         );
     }
+    assert!(
+        !workflow_text.contains("--branch v0.7.0") && !workflow_text.contains("--branch v0.5.4"),
+        "workflow must pin go-away and HellPot by immutable commit SHA, not mutable git tags"
+    );
 }
 
 #[test]
@@ -942,11 +1157,52 @@ fn iocaine_and_hellpot_units_and_pins_align() {
         assert_eq!(unit_environment(name, var), expected_bind);
     }
 
+    let iocaine_unit = read(&deploy_file("goodfetch-iocaine.service"));
+    assert!(
+        iocaine_unit
+            .contains("--config-path /opt/goodfetch-proving-ground/iocaine-config.kdl start")
+            && iocaine_unit.contains("StateDirectory=goodfetch-iocaine"),
+        "goodfetch-iocaine.service must invoke `iocaine --config-path ... start` with StateDirectory"
+    );
+    let iocaine_kdl = read(&deploy_file("iocaine-config.kdl"));
+    for required in [
+        "http-server default",
+        "bind \"127.0.0.1:8927\"",
+        "use handler-from=default",
+        "declare-handler default language=roto",
+        "state-directory \"/var/lib/goodfetch-iocaine\"",
+    ] {
+        assert!(
+            iocaine_kdl.contains(required),
+            "iocaine-config.kdl missing valid v3.6.0 directive `{required}`"
+        );
+    }
+    assert!(
+        !iocaine_kdl.contains("server main") && !iocaine_kdl.contains("generator markov"),
+        "iocaine-config.kdl must not use invalid pre-v3 KDL schema"
+    );
+
+    // cloudflared.yml must NOT bypass goodfetch-proving-ground (127.0.0.1:8920)
+    // directly to Iocaine (8927) or HellPot (8928).
+    let tunnel: Value =
+        serde_saphyr::from_str(&read(&deploy_file("cloudflared.yml"))).expect("valid tunnel YAML");
+    for entry in tunnel["ingress"].as_array().expect("ingress list") {
+        let service = entry["service"].as_str().unwrap_or_default();
+        assert!(
+            service != "http://127.0.0.1:8927" && service != "http://127.0.0.1:8928",
+            "cloudflared.yml must route /iocaine/trap/* and /hellpot/trap/* through 127.0.0.1:8920, not {service}"
+        );
+    }
+
     let workflow_text = read(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../.github/workflows/proving-ground-online.yml"),
     );
-    for pinned in ["iocaine", "3.6.0", "v0.5.4"] {
+    for pinned in [
+        "iocaine",
+        "3.6.0",
+        "87b1e6579e1f7be0362699bdcc5f2aaa56df61c1",
+    ] {
         assert!(
             workflow_text.contains(pinned),
             "proving-ground-online.yml must pin `{pinned}`"
@@ -972,6 +1228,15 @@ fn crowdsec_local_lapi_appsec_unit_and_caddy_bouncer_align() {
     );
 
     let crowdsec_unit = read(&deploy_file("goodfetch-crowdsec.service"));
+    let crowdsec_active: String = crowdsec_unit
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !crowdsec_active.contains("-no-cs"),
+        "goodfetch-crowdsec.service must not pass -no-cs (disables local AppSec listener)"
+    );
     for directive in [
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
@@ -997,17 +1262,48 @@ fn crowdsec_local_lapi_appsec_unit_and_caddy_bouncer_align() {
             || crowdsec_config.contains("enable: false"),
         "crowdsec-config.yaml must explicitly disable CAPI / external telemetry"
     );
-    let crowdsec_appsec = read(&deploy_file("crowdsec-appsec.yaml"));
+    let crowdsec_appsec: Value =
+        serde_saphyr::from_str(&read(&deploy_file("crowdsec-appsec.yaml")))
+            .expect("valid crowdsec-appsec YAML");
+    assert_eq!(crowdsec_appsec["listen_addr"], "127.0.0.1:7422");
     assert!(
-        crowdsec_appsec.contains("127.0.0.1:7422"),
-        "crowdsec-appsec.yaml must bind AppSec on 127.0.0.1:7422"
+        crowdsec_appsec["appsec_config"].is_null(),
+        "crowdsec-appsec.yaml must not set duplicate singular appsec_config"
     );
-    assert!(
-        crowdsec_appsec.contains("crowdsecurity/appsec-virtual-patching"),
-        "crowdsec-appsec.yaml must load local AppSec collections"
+    assert_eq!(
+        crowdsec_appsec["appsec_configs"],
+        serde_json::json!(["crowdsecurity/appsec-default"]),
+        "crowdsec-appsec.yaml must reference appsec-config name crowdsecurity/appsec-default, not Hub collection names"
     );
+    for required in [
+        "cscli -c /etc/crowdsec/config.yaml hub update",
+        "cscli -c /etc/crowdsec/config.yaml machines add -a --force",
+        "cscli -c /etc/crowdsec/config.yaml bouncers delete goodfetch-xcaddy",
+        "cscli -c /etc/crowdsec/config.yaml collections install crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules --force",
+    ] {
+        assert!(
+            deploy_sh.contains(required),
+            "deploy.sh missing CrowdSec provisioning step `{required}`"
+        );
+    }
 
-    let caddyfile = read(&deploy_file("Caddyfile"));
+    assert_crowdsec_caddy_bouncer_and_workflow();
+}
+
+fn assert_crowdsec_caddy_bouncer_and_workflow() {
+    let env = TestEnv::new();
+    let rendered_path = env.folder().join("Caddyfile.crowdsec");
+    let rendered = env
+        .process_command("bash")
+        .arg(deploy_file("deploy.sh"))
+        .arg("--render-caddyfile")
+        .arg("true")
+        .arg(&rendered_path)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("render_caddyfile true executes");
+    assert!(rendered.status.success());
+    let caddyfile = read(&rendered_path);
     for required in [
         "api_url http://127.0.0.1:8080",
         "appsec_url http://127.0.0.1:7422",
@@ -1017,7 +1313,7 @@ fn crowdsec_local_lapi_appsec_unit_and_caddy_bouncer_align() {
     ] {
         assert!(
             caddyfile.contains(required),
-            "Caddyfile missing CrowdSec AppSec wiring `{required}`"
+            "rendered CrowdSec Caddyfile missing `{required}`"
         );
     }
 
@@ -1159,11 +1455,29 @@ fn bunkerweb_unit_enforces_rootless_podman_agpl_isolation_and_hard_exclusions() 
         "USE_REDIS=no",
         "User=goodfetch-bunkerweb",
         "--user 101:101",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "REVERSE_PROXY_HEADERS=Host challenges.test;X-Proving-Ground-Edge ${PROVING_GROUND_EDGE_SECRET};X-Proving-Ground-Bunkerweb passed",
         "EnvironmentFile=/etc/goodfetch-proving-ground/edge.env",
     ] {
         assert!(
             unit.contains(required),
             "goodfetch-bunkerweb.service missing `{required}`"
+        );
+    }
+    let active_unit: String = unit
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for incompatible in [
+        "NoNewPrivileges=yes",
+        "ProtectHome=yes",
+        "ProtectSystem=strict",
+    ] {
+        assert!(
+            !active_unit.contains(incompatible),
+            "goodfetch-bunkerweb.service must omit host-level `{incompatible}` for rootless Podman userns/storage"
         );
     }
 

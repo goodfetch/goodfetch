@@ -651,8 +651,11 @@ impl Online {
             (Check::Altcha(altcha), &Method::GET, Some("challenge")) => {
                 return Some((altcha.challenge(), None));
             }
-            (Check::AltchaHis(his), &Method::GET, Some("challenge")) => {
-                return Some((his.challenge(), None));
+            (Check::AltchaHis(_), &Method::GET, Some("challenge")) => {
+                return Some((AltchaHis::challenge_request(trial.as_deref()), None));
+            }
+            (Check::AltchaHis(his), &Method::POST, Some("challenge")) => {
+                return Some((his.challenge_from_his(body), None));
             }
             (Check::AiLabyrinth(_), &Method::GET, None) => {
                 return Some((AiLabyrinth::page(trial.as_deref()), None));
@@ -667,14 +670,17 @@ impl Online {
                 return Some((tarpit.page(trial.as_deref()), None));
             }
             (Check::Tarpit(tarpit), &Method::GET, Some(subpath)) if subpath != "verify" => {
-                let (reply, mut trap_verdict) = tarpit.serve_trap(subpath, trial.as_deref());
+                let (reply, mut trap_verdict) = tarpit
+                    .serve_trap(&self.client, subpath, trial.as_deref())
+                    .await;
                 if let Some(verdict) = trap_verdict.as_mut() {
                     verdict.trial.clone_from(&trial);
                     self.record_verdict(trial, verdict);
                 }
                 return Some((reply, trap_verdict));
             }
-            (Check::Consent(_), _, None | Some("answer"))
+            (Check::Altcha(_) | Check::AltchaHis(_), _, Some("challenge"))
+            | (Check::Consent(_), _, None | Some("answer"))
             | (Check::Anubis(_), _, None)
             | (Check::AiLabyrinth(_), _, Some("trap")) => {
                 return Some((method_not_allowed(), None));
@@ -1095,8 +1101,8 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
             .vendor
             .widget(&siteverify.site_key, siteverify.api_endpoint.as_deref()),
         Check::Recaptcha(recaptcha) => recaptcha.widget(),
-        Check::Altcha(_) => altcha::widget("altcha", &suffix, false),
-        Check::AltchaHis(_) => altcha::widget("altcha_his", &suffix, true),
+        Check::Altcha(_) => altcha::widget("altcha", &suffix),
+        Check::AltchaHis(_) => altcha::widget("altcha_his", &suffix),
         Check::Castle(castle) => castle.widget(),
         Check::FriendlyCaptcha(friendly_captcha) => friendly_captcha.widget(),
         Check::Anubis(_)

@@ -86,13 +86,18 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # mode = "workers" # or "loopback" for self-hosted parity on 127.0.0.1:8924
 #
 # Anubis v1.29.0 challenge-mode routes (challenges/18 metarefresh, challenges/19 preact):
+# All enabled Anubis sections share one `algorithm` and `secret_env`. With
+# `algorithm = "ed25519"`, store the 64-hex-char Ed25519 private seed in the
+# deploy secret; `deploy.sh` writes `ED25519_PRIVATE_KEY_HEX` to `anubis.env`
+# and the derived 64-hex-char public key to `online.env` so the Proving ground
+# only ever holds the verifying key.
 # [anubis_metarefresh]
 # secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
-# # algorithm = "ed25519" # set to ed25519 with an Ed25519 public key
+# # algorithm = "ed25519"
 #
 # [anubis_preact]
 # secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
-# # algorithm = "ed25519" # set to ed25519 with an Ed25519 public key
+# # algorithm = "ed25519"
 #
 # --- Rung 2 $0 self-hosted edge proxies (#4628 / #4638; require [edge]) ---
 #
@@ -110,14 +115,18 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 #
 # --- Rung 2 $0 self-hosted tarpits & local CrowdSec AppSec (#4628 / #4639) ---
 #
-# Iocaine v3.6.0 Markov labyrinth (challenges/24; trap budget grading):
+# Iocaine v3.6.0 Markov labyrinth (challenges/24; trap budget grading proxied
+# through goodfetch-proving-ground to loopback Iocaine so budgets are counted server-side):
 # [iocaine]
+# # trap_upstream = "http://127.0.0.1:8927"
 # # max_requests = 5
 # # max_bytes = 65536
 # # max_duration_ms = 5000
 #
-# HellPot v0.5.4 slow-drip HTTP tarpit (challenges/25; trap budget grading):
+# HellPot v0.5.4 slow-drip HTTP tarpit (challenges/25; trap budget grading proxied
+# through goodfetch-proving-ground to loopback HellPot so budgets are counted server-side):
 # [hellpot]
+# # trap_upstream = "http://127.0.0.1:8928"
 # # max_requests = 3
 # # max_bytes = 32768
 # # max_duration_ms = 5000

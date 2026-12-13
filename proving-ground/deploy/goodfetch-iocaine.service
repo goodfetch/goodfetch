@@ -1,14 +1,16 @@
 # Iocaine v3.6.0 (#4639), the Rust Markov labyrinth served on loopback
-# (`127.0.0.1:8927`) behind cloudflared for `/iocaine/trap/*`.
+# (`127.0.0.1:8927`) behind goodfetch-proving-ground's counting proxy for
+# `/iocaine/trap/*`.
 [Unit]
 Description=Iocaine v3.6.0 Markov labyrinth for Goodfetch Proving ground
 After=network-online.target goodfetch-proving-ground.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/opt/goodfetch-proving-ground/iocaine --config-file /opt/goodfetch-proving-ground/iocaine-config.kdl
+ExecStart=/opt/goodfetch-proving-ground/iocaine --config-path /opt/goodfetch-proving-ground/iocaine-config.kdl start
 Environment=IOCAINE_BIND=127.0.0.1:8927
 DynamicUser=yes
+StateDirectory=goodfetch-iocaine
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

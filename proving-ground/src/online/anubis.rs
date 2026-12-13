@@ -47,7 +47,12 @@ impl AnubisMode {
         let method = claims.method.as_deref().map(str::to_ascii_lowercase);
         let rule = claims.policy_rule.as_deref().map(str::to_ascii_lowercase);
         match self {
-            Self::Pow => true,
+            Self::Pow => {
+                !matches!(method.as_deref(), Some("metarefresh" | "preact"))
+                    && !rule
+                        .as_deref()
+                        .is_some_and(|name| name.contains("metarefresh") || name.contains("preact"))
+            }
             Self::Metarefresh => {
                 method.as_deref() == Some("metarefresh")
                     || rule

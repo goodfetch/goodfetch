@@ -68,7 +68,11 @@ jobs:
           mkdir -p target/deploy
           go_tmp=$(mktemp -d)
           trap 'rm -rf "$go_tmp"' EXIT
-          git clone --depth 1 --branch v0.7.0 https://git.gammaspectra.live/git/go-away.git "$go_tmp/go-away"
+          goaway_commit=816d0fef904ecfac9c2d26c7d1ca5c27beeb2f9b # v0.7.0
+          git init "$go_tmp/go-away"
+          git -C "$go_tmp/go-away" fetch --depth 1 https://git.gammaspectra.live/git/go-away.git "$goaway_commit"
+          git -C "$go_tmp/go-away" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$go_tmp/go-away" rev-parse HEAD)" == "$goaway_commit" ]]
           (
             cd "$go_tmp/go-away"
             CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/go-away" ./cmd/go-away
@@ -81,7 +85,11 @@ jobs:
             --with github.com/hslatman/caddy-crowdsec-bouncer/http@v0.15.1 \
             --with github.com/hslatman/caddy-crowdsec-bouncer/appsec@v0.15.1 \
             --output "$GITHUB_WORKSPACE/target/deploy/xcaddy"
-          git clone --depth 1 --branch v0.5.4 https://github.com/yunginnanet/HellPot.git "$go_tmp/hellpot"
+          hellpot_commit=87b1e6579e1f7be0362699bdcc5f2aaa56df61c1 # v0.5.4
+          git init "$go_tmp/hellpot"
+          git -C "$go_tmp/hellpot" fetch --depth 1 https://github.com/yunginnanet/HellPot.git "$hellpot_commit"
+          git -C "$go_tmp/hellpot" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$go_tmp/hellpot" rev-parse HEAD)" == "$hellpot_commit" ]]
           (
             cd "$go_tmp/hellpot"
             CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/hellpot" .

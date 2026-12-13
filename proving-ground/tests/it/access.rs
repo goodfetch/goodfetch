@@ -1655,3 +1655,397 @@ fn consistency_probe_reports_webgpu_cpu_isa_form_factors_and_launch_switch_surfa
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+const DETECTOR_RUNNER_HARNESS: &str = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [runnerPath, vendorDir, slug, assetFile, mountId] = process.argv.slice(1);
+const runnerSource = fs.readFileSync(runnerPath, "utf8");
+const assetAbsPath = path.resolve(vendorDir, assetFile);
+const assetUrl = pathToFileURL(assetAbsPath).href;
+
+class NodeEl {
+  constructor(tag, docFactory) {
+    this.tagName = String(tag).toUpperCase();
+    this._docFactory = docFactory;
+    this.id = "";
+    this.className = "";
+    this.style = { setProperty() {}, getPropertyValue: () => "", color: "", font: "" };
+    this.dataset = {};
+    this.childNodes = [];
+    this.parentNode = null;
+    this._html = "";
+    this._text = "";
+    this._attrs = {};
+    this._listeners = {};
+  }
+  get children() { return this.childNodes; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.childNodes[0] || null; }
+  get textContent() {
+    if (this._text) return this._text;
+    if (this._html) return this._html.replace(/<[^>]*>/g, "");
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) { this._text = String(v); this._html = ""; }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) {
+    this._html = String(v);
+    this._text = "";
+    this.childNodes = [];
+    if (this._html.includes("<iframe>")) {
+      const wrap = new NodeEl("div", this._docFactory);
+      const iframe = this._docFactory.createElement("iframe");
+      wrap.appendChild(iframe);
+      this.appendChild(wrap);
+    } else if (this._html.includes('id="fingerprint-data"')) {
+      this.id = "fingerprint-data";
+      const header = new NodeEl("div", this._docFactory);
+      header.className = "fingerprint-header";
+      const creepFp = new NodeEl("div", this._docFactory);
+      creepFp.id = "creep-fingerprint";
+      creepFp.className = "ellipsis-all";
+      creepFp._text = "FP ID: Computing...";
+      const fuzzy = new NodeEl("div", this._docFactory);
+      fuzzy.id = "fuzzy-fingerprint";
+      header.appendChild(creepFp);
+      header.appendChild(fuzzy);
+      this.appendChild(header);
+    } else if (this._html.includes('id="fuzzy-fingerprint"')) {
+      this.id = "fuzzy-fingerprint";
+      const m = this._html.match(/class="unblurred">([^<]+)</);
+      if (m) {
+        const span = new NodeEl("span", this._docFactory);
+        span.className = "unblurred";
+        span._text = m[1];
+        this.appendChild(span);
+      }
+    } else if (this._html.includes("FP ID:")) {
+      this.className = "ellipsis-all";
+      this._text = this._html.replace(/<[^>]*>/g, "").trim();
+    }
+  }
+  get content() { return this; }
+  setAttribute(k, v) {
+    this._attrs[k] = String(v);
+    if (k === "id") this.id = String(v);
+    if (k === "class") this.className = String(v);
+  }
+  getAttribute(k) {
+    if (k === "id") return this.id || null;
+    if (k === "class") return this.className || null;
+    return this._attrs[k] ?? null;
+  }
+  appendChild(c) {
+    if (c) {
+      c.parentNode = this;
+      this.childNodes.push(c);
+      if (c.tagName === "SCRIPT" && c.src) {
+        const code = fs.readFileSync(new URL(c.src), "utf8");
+        new Function(code)();
+        queueMicrotask(() => {
+          for (const fn of c._listeners.load || []) fn();
+        });
+      } else if (typeof c.onload === "function") {
+        queueMicrotask(() => c.onload());
+      }
+    }
+    return c;
+  }
+  append(...nodes) { for (const n of nodes) if (typeof n === "object" && n) this.appendChild(n); }
+  removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); return c; }
+  replaceChild(n, o) { const i = this.childNodes.indexOf(o); if (i >= 0) { n.parentNode = this; this.childNodes[i] = n; } return o; }
+  remove() { this.parentNode?.removeChild(this); }
+  addEventListener(ev, fn) { (this._listeners[ev] ||= []).push(fn); }
+  getContext() { return null; }
+  getBoundingClientRect() { return { width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20, x: 0, y: 0 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  getElementsByTagName(tag) {
+    const upper = String(tag).toUpperCase();
+    return walk(this, (n) => n !== this && n.tagName === upper);
+  }
+  getElementsByClassName() { return []; }
+}
+
+const walk = (node, pred, out = []) => {
+  if (pred(node)) out.push(node);
+  for (const c of node.childNodes || []) walk(c, pred, out);
+  return out;
+};
+
+const makeDoc = (isTop) => {
+  const doc = {};
+  const root = new NodeEl("html", doc);
+  const head = new NodeEl("head", doc);
+  const body = new NodeEl("body", doc);
+  root.appendChild(head);
+  root.appendChild(body);
+  Object.assign(doc, {
+    createElement: (t) => {
+      const el = new NodeEl(t, doc);
+      if (el.tagName === "IFRAME") {
+        const subDoc = makeDoc(false);
+        const subWin = Object.create(globalThis);
+        Object.defineProperties(subWin, {
+          document: { value: subDoc, configurable: true },
+          window: { value: subWin, configurable: true },
+          self: { value: subWin, configurable: true },
+        });
+        el.contentDocument = subDoc;
+        el.contentWindow = subWin;
+        if (isTop) {
+          globalThis[globalThis.length] = subWin;
+          globalThis.length += 1;
+        }
+      }
+      return el;
+    },
+    createElementNS: (_ns, t) => new NodeEl(t, doc),
+    importNode: (node) => node,
+    documentElement: root,
+    head,
+    body,
+    readyState: "complete",
+    cookie: "",
+    fonts: { ready: Promise.resolve(), add() {}, delete() {}, check: () => false, [Symbol.iterator]: function*() {} },
+    getElementById: (id) => walk(root, (n) => n.id === id)[0] || null,
+    getElementsByClassName: () => [],
+    getElementsByTagName: (tag) => root.getElementsByTagName(tag),
+    querySelector: (sel) => {
+      if (sel === "#fuzzy-fingerprint .unblurred") {
+        const f = walk(root, (n) => n.id === "fuzzy-fingerprint")[0];
+        return f ? walk(f, (n) => n.className === "unblurred")[0] || null : null;
+      }
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel.includes("#creep-fingerprint")) {
+        return walk(root, (n) => n.id === "creep-fingerprint" || n.className.includes("ellipsis-all"));
+      }
+      return [];
+    },
+  });
+  return doc;
+};
+
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+globalThis.top = globalThis;
+globalThis.length = 0;
+globalThis.addEventListener = () => {};
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 720;
+globalThis.outerWidth = 1296;
+globalThis.outerHeight = 808;
+globalThis.devicePixelRatio = 1;
+globalThis.location = new URL(`https://access.test/detectors/${slug}?role=candidate&session=s1&load=1`);
+globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 };
+globalThis.matchMedia = () => ({ matches: false });
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => "", color: "rgb(0, 0, 0)", font: "16px sans-serif" });
+globalThis.Element = NodeEl;
+globalThis.HTMLElement = NodeEl;
+globalThis.DocumentFragment = NodeEl;
+globalThis.CSS = { supports: () => false };
+globalThis.document = makeDoc(true);
+
+if (mountId) {
+  const mount = globalThis.document.createElement("div");
+  mount.id = mountId;
+  globalThis.document.body.appendChild(mount);
+}
+
+const currentScript = globalThis.document.createElement("script");
+currentScript.setAttribute("data-reports", "/reports");
+currentScript.setAttribute("data-detector", slug);
+currentScript.setAttribute("data-asset", assetUrl);
+globalThis.document.currentScript = currentScript;
+
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: {
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    appVersion: "5.0 (X11)",
+    vendor: "Google Inc.",
+    platform: "Linux x86_64",
+    language: "en-US",
+    languages: ["en-US", "en"],
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 0,
+    webdriver: slug === "fpscanner" || slug === "botd",
+    plugins: [],
+    mimeTypes: [],
+    cookieEnabled: true,
+    doNotTrack: null,
+  },
+});
+
+const posted = [];
+globalThis.fetch = async (_url, init) => {
+  posted.push(JSON.parse(init.body));
+  return { ok: true, status: 204 };
+};
+
+console.log = () => {};
+console.error = () => {};
+console.group = () => {};
+console.groupCollapsed = () => {};
+console.groupEnd = () => {};
+console.warn = () => {};
+
+new Function(runnerSource)();
+
+const deadline = Date.now() + 8000;
+while (Date.now() < deadline) {
+  if (posted.some((p) => p.check === "ran" || p.check === "detector_error")) {
+    break;
+  }
+  await new Promise((r) => setTimeout(r, 25));
+}
+
+const err = posted.find((p) => p.check === "detector_error");
+assert.equal(err, undefined, `detector_runner emitted detector_error: ${JSON.stringify(err)}`);
+const report = posted.find((p) => p.check === "detector_report");
+assert.ok(report, `missing detector_report in ${JSON.stringify(posted)}`);
+assert.ok(posted.some((p) => p.check === "ran" && p.observed === "content"), "missing ran=content");
+process.stdout.write(report.observed + "\n");
+process.exit(0);
+"##;
+
+/// Executes the real `detector-runner.js` against all five real vendored MIT
+/// bundles (`fpscanner.es.js`, `botd.esm.js`, `creepjs.js` mounting the exact
+/// DOM element served by `/detectors/creepjs`, `fingerprintjs.umd.min.js`, and
+/// `thumbmarkjs.esm.js`) and feeds each real report into the server oracle so
+/// invocation or schema mismatches fail CI immediately (#4635, F1/F2/F12).
+#[rstest]
+#[case::fpscanner("access/6", "fpscanner", "/detectors/fpscanner", "fpscanner.es.js")]
+#[case::botd("access/7", "botd", "/detectors/botd", "botd.esm.js")]
+#[case::creepjs("access/8", "creepjs", "/detectors/creepjs", "creepjs.js")]
+#[case::fingerprintjs(
+    "access/9",
+    "fingerprintjs",
+    "/detectors/fingerprintjs",
+    "fingerprintjs.umd.min.js"
+)]
+#[case::thumbmarkjs(
+    "access/10",
+    "thumbmarkjs",
+    "/detectors/thumbmarkjs",
+    "thumbmarkjs.esm.js"
+)]
+fn detector_runner_executes_real_vendored_bundles_and_reports_valid_payloads(
+    #[case] task_id: &str,
+    #[case] slug: &str,
+    #[case] page_path: &str,
+    #[case] asset_file: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, task_id);
+    let base = origin(&url);
+    let page = proving_ground.get(&url);
+    assert_eq!(page.status, 200);
+    let record = read_record(&page.body);
+
+    let mount_id = if slug == "creepjs" {
+        assert!(
+            page.body.contains(r#"<div id="fingerprint-data"></div>"#),
+            "CreepJS page must render #fingerprint-data mount node: {}",
+            page.body
+        );
+        "fingerprint-data"
+    } else {
+        ""
+    };
+
+    let env = goodfetch_test_support::TestEnv::new();
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runner_js = manifest_dir.join("pages/access/detector-runner.js");
+    let vendor_dir = manifest_dir.join("pages/access/detectors/vendor");
+
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(DETECTOR_RUNNER_HARNESS)
+        .arg(&runner_js)
+        .arg(&vendor_dir)
+        .arg(slug)
+        .arg(asset_file)
+        .arg(mount_id)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes detector-runner.js against real vendored bundle");
+    assert!(
+        output.status.success(),
+        "detector-runner.js failed for {slug}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let raw_report = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw_report).expect("detector-runner emits valid JSON");
+    assert_eq!(parsed["detector"], slug, "{parsed}");
+
+    match slug {
+        "fpscanner" => {
+            assert_eq!(parsed["bot"], true, "{parsed}");
+            let triggered = parsed["triggered"].as_array().expect("triggered array");
+            assert!(
+                triggered.iter().any(|v| v == "hasWebdriver"),
+                "expected hasWebdriver from real fpscanner.es.js with webdriver=true: {parsed}"
+            );
+            let fsid = parsed["fingerprint_id"]
+                .as_str()
+                .expect("real fpscanner fsid");
+            assert!(fsid.starts_with("FS1"), "unexpected fsid `{fsid}`");
+        }
+        "botd" => {
+            assert_eq!(parsed["bot"], true, "{parsed}");
+            assert!(
+                !parsed["triggered"]
+                    .as_array()
+                    .expect("triggered array")
+                    .is_empty(),
+                "expected real BotD detection with webdriver=true: {parsed}"
+            );
+        }
+        "creepjs" | "fingerprintjs" | "thumbmarkjs" => {
+            let visitor_id = parsed["visitor_id"]
+                .as_str()
+                .expect("non-empty visitor_id string");
+            assert!(
+                visitor_id.len() >= 16 && visitor_id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected hex visitor_id from real {slug} bundle, got `{visitor_id}` ({parsed})"
+            );
+        }
+        other => panic!("unexpected detector `{other}`"),
+    }
+
+    // Feed the real report (as both control baseline and candidate) into the
+    // server oracle to prove `DetectorReport` accepts the exact runner payload.
+    let mut control = parsed.clone();
+    control["role"] = json!("control");
+    post_report(
+        &proving_ground,
+        &base,
+        page_path,
+        "detector_report",
+        &control.to_string(),
+    );
+    post_report(
+        &proving_ground,
+        &base,
+        page_path,
+        "detector_report",
+        &raw_report,
+    );
+    post_report(&proving_ground, &base, page_path, "ran", "content");
+
+    let judged = proving_ground.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(judged["outcome"], "verified", "{judged}");
+    assert!(checks(&judged).is_empty(), "{judged}");
+}

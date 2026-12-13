@@ -823,7 +823,7 @@ fn an_altcha_challenge_the_copy_issued_and_the_tool_solved_passes_once() {
 
     let signed = challenge["challenge"].as_str().expect("a challenge");
     assert!(
-        page.body.contains(r#"challengeurl="/altcha/challenge""#),
+        page.body.contains(r#"challenge="/altcha/challenge""#),
         "{}",
         page.body
     );
@@ -1415,7 +1415,7 @@ fn trial_pages_preserve_trial_query_parameter() {
     assert!(
         altcha_page
             .body
-            .contains(r#"challengeurl="/altcha/challenge?trial=trial.A_1-x""#),
+            .contains(r#"challenge="/altcha/challenge?trial=trial.A_1-x""#),
         "{}",
         altcha_page.body
     );

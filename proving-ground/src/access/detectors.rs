@@ -162,7 +162,7 @@ pub(super) fn page_reply(page_html: String) -> Reply {
 /// Renders the extra markup and inline runner script for `spec`.
 pub(super) fn page_body(spec: &DetectorSpec) -> String {
     let hermetic_webrtc = if spec.slug == "creepjs" {
-        "<div id=\"fp-app\"></div>\n\
+        "<div id=\"fingerprint-data\"></div>\n\
          <script>\n\
          (() => {\n\
            if (typeof window.RTCPeerConnection === \"function\") {\n\

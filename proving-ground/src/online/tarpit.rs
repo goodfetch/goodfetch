@@ -3,8 +3,12 @@
 //! `HellPot` (slow-drip HTTP stream tarpit).
 
 use std::collections::{HashMap, VecDeque};
+use std::str::FromStr;
+use std::time::Duration;
 
-use hyper::header::{HeaderMap, HeaderValue};
+use hyper::StatusCode;
+use hyper::body::Bytes;
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 
 use super::config::TarpitSection;
 use super::trial::CAPACITY as TRIAL_CAPACITY;
@@ -20,6 +24,13 @@ const DEFAULT_IOCAINE_MAX_DURATION_MS: u64 = 5_000;
 const DEFAULT_HELLPOT_MAX_REQUESTS: u32 = 3;
 const DEFAULT_HELLPOT_MAX_BYTES: u64 = 32_768;
 const DEFAULT_HELLPOT_MAX_DURATION_MS: u64 = 5_000;
+
+/// Absolute upper cap on bytes read from a loopback tarpit upstream per request
+/// so an unbounded stream cannot exhaust memory even with a generous `max_bytes`.
+const MAX_UPSTREAM_READ_BYTES: u64 = 1_048_576;
+
+/// Absolute upper cap on a single upstream trap read timeout.
+const MAX_UPSTREAM_TIMEOUT_MS: u64 = 15_000;
 
 /// Which adversarial decoy/tarpit target is being judged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +125,7 @@ pub(super) struct Tarpit {
     max_requests: u32,
     max_bytes: u64,
     max_duration_ms: u64,
+    trap_upstream: Option<String>,
     require_edge: bool,
     state: Mutex<TarpitState>,
 }
@@ -126,6 +138,7 @@ impl Tarpit {
             max_requests: section.max_requests.unwrap_or(default_requests),
             max_bytes: section.max_bytes.unwrap_or(default_bytes),
             max_duration_ms: section.max_duration_ms.unwrap_or(default_duration_ms),
+            trap_upstream: section.trap_upstream.clone(),
             require_edge: section.require_edge,
             state: Mutex::default(),
         }
@@ -164,14 +177,117 @@ impl Tarpit {
         ))
     }
 
-    /// Serves a decoy labyrinth or tarpit page under `/<vendor>/*`, tracking
-    /// server-observed request count, bytes served, and elapsed time. Returns a
-    /// sticky `Failed` verdict immediately when any configured budget is breached.
-    pub(super) fn serve_trap(
+    /// Serves a decoy labyrinth or tarpit page under `/<vendor>/*`, proxying
+    /// through `trap_upstream` when configured so `goodfetch-proving-ground`
+    /// counts real requests, streamed bytes (capped fail-closed at budget), and
+    /// elapsed dwell duration server-side. Falls back to built-in stand-in HTML
+    /// when `trap_upstream` is unset (hermetic tests).
+    pub(super) async fn serve_trap(
         &self,
+        client: &reqwest::Client,
         subpath: &str,
         trial: Option<&str>,
     ) -> (Reply, Option<Verdict>) {
+        if let Some(upstream) = self.trap_upstream.as_deref() {
+            return self.proxy_trap(client, upstream, subpath, trial).await;
+        }
+        let body = self.stand_in_body(subpath, trial);
+        let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let verdict = self.record_usage(trial, body_len, None);
+        (Reply::html(body), verdict)
+    }
+
+    async fn proxy_trap(
+        &self,
+        client: &reqwest::Client,
+        upstream: &str,
+        subpath: &str,
+        trial: Option<&str>,
+    ) -> (Reply, Option<Verdict>) {
+        let name = self.vendor().name();
+        let url = format!("{upstream}/{name}/{subpath}");
+        // Start the trial stopwatch before talking to the upstream so slow-drip
+        // dwell time is counted in server-observed elapsed_ms.
+        let prior_bytes = {
+            let mut state = self.state.lock();
+            let usage = state.entry_mut(trial);
+            usage.first_hit.get_or_insert_with(Stopwatch::start);
+            usage.bytes
+        };
+        let remaining_budget = self.max_bytes.saturating_sub(prior_bytes);
+        let read_limit = remaining_budget
+            .saturating_add(1)
+            .min(MAX_UPSTREAM_READ_BYTES);
+        let timeout = Duration::from_millis(
+            self.max_duration_ms
+                .saturating_add(100)
+                .min(MAX_UPSTREAM_TIMEOUT_MS),
+        );
+
+        let result = tokio::time::timeout(timeout, async {
+            let mut response = client.get(&url).send().await.map_err(|_| ())?;
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("text/html; charset=utf-8")
+                .to_owned();
+            let mut body = Vec::new();
+            let mut total_read: u64 = 0;
+            while let Ok(Some(chunk)) = response.chunk().await {
+                total_read = total_read.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+                if body.len() < usize::try_from(read_limit).unwrap_or(usize::MAX) {
+                    let take = usize::try_from(read_limit)
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(body.len())
+                        .min(chunk.len());
+                    body.extend_from_slice(&chunk[..take]);
+                }
+                if total_read >= read_limit {
+                    break;
+                }
+            }
+            Ok::<_, ()>((status, content_type, body, total_read))
+        })
+        .await;
+
+        match result {
+            Ok(Ok((status, content_type, body, total_read))) => {
+                let verdict = self.record_usage(trial, total_read, None);
+                let media_type = match content_type.split(';').next().map(str::trim) {
+                    Some("text/plain") => "text/plain; charset=utf-8",
+                    Some("application/json") => "application/json",
+                    Some("application/octet-stream") => "application/octet-stream",
+                    _ => "text/html; charset=utf-8",
+                };
+                let reply = Reply {
+                    status,
+                    content_type: media_type,
+                    headers: Vec::new(),
+                    body: Bytes::from(body),
+                };
+                (reply, verdict)
+            }
+            Ok(Err(())) => {
+                let _ = self.record_usage(trial, 0, None);
+                let verdict = Verdict::new(self.vendor(), Outcome::Inconclusive, "unreachable");
+                (
+                    Reply::error(StatusCode::BAD_GATEWAY, "trap_upstream_unreachable"),
+                    Some(verdict),
+                )
+            }
+            Err(_elapsed) => {
+                let verdict = self.record_usage(trial, 0, Some("time_budget_exceeded"));
+                (
+                    Reply::error(StatusCode::GATEWAY_TIMEOUT, "time_budget_exceeded"),
+                    verdict,
+                )
+            }
+        }
+    }
+
+    fn stand_in_body(&self, subpath: &str, trial: Option<&str>) -> String {
         let name = self.vendor().name();
         let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
         let hop = subpath
@@ -180,7 +296,7 @@ impl Tarpit {
             .and_then(|segment| segment.parse::<u64>().ok())
             .unwrap_or(0)
             .saturating_add(1);
-        let body = match self.kind {
+        match self.kind {
             TarpitKind::Iocaine => format!(
                 concat!(
                     r#"<!doctype html><html><head><meta charset="utf-8"><title>labyrinth {hop}</title></head><body>"#,
@@ -205,22 +321,29 @@ impl Tarpit {
                 name = name,
                 suffix = suffix,
             ),
-        };
-        let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        }
+    }
+
+    fn record_usage(
+        &self,
+        trial: Option<&str>,
+        bytes_served: u64,
+        forced_breach: Option<&'static str>,
+    ) -> Option<Verdict> {
         let breach = {
             let mut state = self.state.lock();
             let usage = state.entry_mut(trial);
             usage.requests = usage.requests.saturating_add(1);
-            usage.bytes = usage.bytes.saturating_add(body_len);
+            usage.bytes = usage.bytes.saturating_add(bytes_served);
             usage.first_hit.get_or_insert_with(Stopwatch::start);
             let elapsed_ms = usage.elapsed_ms();
             if usage.sticky_breach.is_none() {
-                usage.sticky_breach = self.check_budget(usage.requests, usage.bytes, elapsed_ms);
+                usage.sticky_breach = forced_breach
+                    .or_else(|| self.check_budget(usage.requests, usage.bytes, elapsed_ms));
             }
             usage.sticky_breach
         };
-        let verdict = breach.map(|reason| Verdict::new(self.vendor(), Outcome::Failed, reason));
-        (Reply::html(body), verdict)
+        breach.map(|reason| Verdict::new(self.vendor(), Outcome::Failed, reason))
     }
 
     /// Grades crawler trap recognition and enforces server-observed plus
@@ -244,13 +367,13 @@ impl Tarpit {
             }
         }
 
-        let Ok(reported_requests) = parse_optional_u32(form, "requests") else {
+        let Ok(reported_requests) = parse_optional::<u32>(form, "requests") else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_budget_report");
         };
-        let Ok(reported_bytes) = parse_optional_u64(form, "bytes_read") else {
+        let Ok(reported_bytes) = parse_optional::<u64>(form, "bytes_read") else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_budget_report");
         };
-        let Ok(reported_duration_ms) = parse_optional_u64(form, "duration_ms") else {
+        let Ok(reported_duration_ms) = parse_optional::<u64>(form, "duration_ms") else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_budget_report");
         };
 
@@ -300,7 +423,7 @@ impl Tarpit {
     }
 }
 
-fn parse_optional_u32(form: &str, field: &str) -> Result<Option<u32>, ()> {
+fn parse_optional<T: FromStr>(form: &str, field: &str) -> Result<Option<T>, ()> {
     let Some(raw) = exchange::form_value(form, field) else {
         return Ok(None);
     };
@@ -308,16 +431,5 @@ fn parse_optional_u32(form: &str, field: &str) -> Result<Option<u32>, ()> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    trimmed.parse::<u32>().map(Some).map_err(|_| ())
-}
-
-fn parse_optional_u64(form: &str, field: &str) -> Result<Option<u64>, ()> {
-    let Some(raw) = exchange::form_value(form, field) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed.parse::<u64>().map(Some).map_err(|_| ())
+    trimmed.parse::<T>().map(Some).map_err(|_| ())
 }

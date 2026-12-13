@@ -7,13 +7,45 @@
 const sortedUnique = (items) =>
   Array.from(new Set(items.filter(Boolean).map(String))).toSorted((a, b) => a.localeCompare(b));
 
+const extractCreepHash = () => {
+  const nodes = document.querySelectorAll(
+    "#creep-fingerprint, #fingerprint-data .fingerprint-header .ellipsis-all",
+  );
+  for (const node of nodes) {
+    const raw = (node.textContent || "").trim();
+    if (!/^FP ID:/i.test(raw)) {
+      continue;
+    }
+    const cleaned = raw.replace(/^FP ID:\s*/i, "").replace(/\s+/g, "");
+    if (cleaned && !/^computing\.{0,3}$/i.test(cleaned) && cleaned !== "undefined") {
+      return cleaned;
+    }
+  }
+  return "";
+};
+
+const extractFuzzyHash = () => {
+  const node = document.querySelector("#fuzzy-fingerprint .unblurred");
+  const cleaned = ((node && node.textContent) || "").replace(/\s+/g, "");
+  if (cleaned && !/^0+$/.test(cleaned) && cleaned !== "undefined") {
+    return cleaned;
+  }
+  return "";
+};
+
 const waitForCreep = (timeoutMs) =>
   new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs;
     const poll = () => {
       if (window.Fingerprint && window.Creep) {
-        resolve({ fingerprint: window.Fingerprint, creep: window.Creep });
-        return;
+        const creepHash = extractCreepHash();
+        const fuzzyHash = extractFuzzyHash();
+        const digest =
+          creepHash || (!document.getElementById("creep-fingerprint") ? fuzzyHash : "");
+        if (digest) {
+          resolve({ fingerprint: window.Fingerprint, creep: window.Creep, digest });
+          return;
+        }
       }
       if (Date.now() >= deadline) {
         reject(new Error("creepjs_timeout"));
@@ -58,32 +90,23 @@ const loadClassicScript = (src) =>
     const mod = await import(asset);
     const Scanner = mod.default || mod.FingerprintScanner;
     const scanner = new Scanner();
-    const fp = await scanner.collectFingerprint();
+    const fp = await scanner.collectFingerprint({ encrypt: false });
     const triggered = [];
     if (fp && typeof fp === "object") {
       const details = fp.fastBotDetectionDetails || {};
       for (const [key, value] of Object.entries(details)) {
-        if (value === true) {
+        if (value && value.detected === true) {
           triggered.push(key);
-        }
-      }
-      if (Array.isArray(fp.detections)) {
-        for (const item of fp.detections) {
-          if (item && item.detected && item.name) {
-            triggered.push(item.name);
-          }
         }
       }
     }
     const fingerprintId =
-      fp && typeof fp === "object" && typeof fp.fingerprintScannerId === "string"
-        ? fp.fingerprintScannerId
-        : undefined;
+      fp && typeof fp === "object" && typeof fp.fsid === "string" ? fp.fsid : undefined;
     return {
       detector,
       role,
       triggered: sortedUnique(triggered),
-      bot: triggered.length > 0,
+      bot: Boolean(fp && typeof fp === "object" && fp.fastBotDetection) || triggered.length > 0,
       ...(fingerprintId ? { fingerprint_id: fingerprintId } : {}),
     };
   };
@@ -107,7 +130,7 @@ const loadClassicScript = (src) =>
 
   const runCreepjs = async () => {
     await loadClassicScript(asset);
-    const { fingerprint, creep } = await waitForCreep(15000);
+    const { fingerprint, digest } = await waitForCreep(15000);
     const liesData = (fingerprint && fingerprint.lies && fingerprint.lies.data) || {};
     const lies = Object.entries(liesData)
       .filter(([, count]) => Boolean(count))
@@ -123,16 +146,12 @@ const loadClassicScript = (src) =>
     if (fingerprint && fingerprint.resistance && fingerprint.resistance.privacy) {
       tampering.push(`resistance:${fingerprint.resistance.privacy}`);
     }
-    const visitorId =
-      (creep && (creep.fpHash || creep.fuzzy)) ||
-      (fingerprint && (fingerprint.fuzzy || fingerprint.fpHash)) ||
-      "";
     return {
       detector,
       role,
       session,
       ...(load !== undefined ? { load } : {}),
-      visitor_id: String(visitorId),
+      visitor_id: String(digest),
       lies: sortedUnique(lies),
       tampering: sortedUnique(tampering),
     };

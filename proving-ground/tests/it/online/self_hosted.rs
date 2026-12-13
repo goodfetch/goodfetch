@@ -6,7 +6,7 @@
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
-use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pbkdf2::pbkdf2_hmac;
 use rstest::rstest;
@@ -26,18 +26,31 @@ fn canonical_json(value: &Value) -> String {
     serde_json_canonicalizer::to_string(value).expect("value canonicalizes to JSON")
 }
 
-/// Solves an ALTCHA Protocol v2 `PBKDF2/SHA-256` challenge using real PBKDF2-HMAC-SHA256.
-fn solve_altcha_v2_pbkdf2(challenge: &Value) -> (u64, String) {
+/// Builds an `altcha-org/altcha-lib` Protocol v2 `PasswordBuffer` (`uint32` mode):
+/// hex-decoded nonce bytes followed by a 4-byte big-endian `u32` counter.
+fn altcha_v2_password(nonce_hex: &str, counter: u32) -> Vec<u8> {
+    let mut password = HEXLOWER_PERMISSIVE
+        .decode(nonce_hex.as_bytes())
+        .expect("hex nonce");
+    password.extend_from_slice(&counter.to_be_bytes());
+    password
+}
+
+/// Solves an ALTCHA Protocol v2 `PBKDF2/SHA-256` challenge using real PBKDF2-HMAC-SHA256
+/// matching `altcha-org/altcha-lib` `src/v2/pow.ts` (`hexToBuffer` + BE `uint32` counter).
+fn solve_altcha_v2_pbkdf2(challenge: &Value) -> (u32, String) {
     let params = &challenge["parameters"];
     let nonce = params["nonce"].as_str().expect("nonce");
-    let salt = params["salt"].as_str().expect("salt");
+    let salt = HEXLOWER_PERMISSIVE
+        .decode(params["salt"].as_str().expect("salt").as_bytes())
+        .expect("hex salt");
     let cost = u32::try_from(params["cost"].as_u64().expect("cost")).expect("u32 cost");
     let key_len = usize::try_from(params["keyLength"].as_u64().expect("keyLength")).expect("usize");
     let prefix = params["keyPrefix"].as_str().expect("keyPrefix");
     let mut dk = vec![0_u8; key_len];
-    for counter in 0_u64..100_000 {
-        let password = format!("{nonce}{counter}");
-        pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), cost, &mut dk);
+    for counter in 0_u32..100_000 {
+        let password = altcha_v2_password(nonce, counter);
+        pbkdf2_hmac::<Sha256>(&password, &salt, cost, &mut dk);
         let hex = HEXLOWER.encode(&dk);
         if hex.starts_with(prefix) {
             return (counter, hex);
@@ -46,11 +59,14 @@ fn solve_altcha_v2_pbkdf2(challenge: &Value) -> (u64, String) {
     panic!("PBKDF2 challenge had no solution within 100k iterations");
 }
 
-/// Solves an ALTCHA Protocol v2 `ARGON2ID` challenge using real Argon2id.
-fn solve_altcha_v2_argon2id(challenge: &Value) -> (u64, String) {
+/// Solves an ALTCHA Protocol v2 `ARGON2ID` challenge using real Argon2id
+/// matching `altcha-org/altcha-lib` `src/v2/pow.ts` (`hexToBuffer` + BE `uint32` counter).
+fn solve_altcha_v2_argon2id(challenge: &Value) -> (u32, String) {
     let params = &challenge["parameters"];
     let nonce = params["nonce"].as_str().expect("nonce");
-    let salt = params["salt"].as_str().expect("salt");
+    let salt = HEXLOWER_PERMISSIVE
+        .decode(params["salt"].as_str().expect("salt").as_bytes())
+        .expect("hex salt");
     let cost = u32::try_from(params["cost"].as_u64().expect("cost")).expect("u32 cost");
     let mem = u32::try_from(params["memoryCost"].as_u64().expect("memoryCost")).expect("u32 mem");
     let lanes = u32::try_from(params["parallelism"].as_u64().expect("parallelism")).expect("u32");
@@ -63,10 +79,10 @@ fn solve_altcha_v2_argon2id(challenge: &Value) -> (u64, String) {
         argon_params,
     );
     let mut dk = vec![0_u8; key_len];
-    for counter in 0_u64..10_000 {
-        let password = format!("{nonce}{counter}");
+    for counter in 0_u32..10_000 {
+        let password = altcha_v2_password(nonce, counter);
         argon2
-            .hash_password_into(password.as_bytes(), salt.as_bytes(), &mut dk)
+            .hash_password_into(&password, &salt, &mut dk)
             .expect("argon2 hash");
         let hex = HEXLOWER.encode(&dk);
         if hex.starts_with(prefix) {
@@ -76,7 +92,7 @@ fn solve_altcha_v2_argon2id(challenge: &Value) -> (u64, String) {
     panic!("Argon2id challenge had no solution within 10k iterations");
 }
 
-fn encode_altcha_v2_payload(challenge: &Value, counter: u64, derived_key: &str) -> String {
+fn encode_altcha_v2_payload(challenge: &Value, counter: u32, derived_key: &str) -> String {
     let payload = json!({
         "challenge": challenge,
         "solution": {
@@ -116,14 +132,14 @@ key_prefix = "0"
     let page = proving_ground.get(&proving_ground.url(HOST, "/altcha?trial=p2-1"));
     assert_eq!(page.status, 200);
     assert!(
-        page.body.contains("altcha@3.8.0/dist/altcha.min.js"),
-        "expected altcha@3.8.0 widget, got {}",
+        page.body.contains("altcha@3.8.0/dist/main/altcha.js"),
+        "expected altcha@3.8.0/dist/main/altcha.js widget, got {}",
         page.body
     );
     assert!(
         page.body
-            .contains(r#"challengeurl="/altcha/challenge?trial=p2-1""#),
-        "expected trial-preserving challengeurl, got {}",
+            .contains(r#"challenge="/altcha/challenge?trial=p2-1""#),
+        "expected trial-preserving challenge attribute, got {}",
         page.body
     );
 
@@ -258,21 +274,24 @@ key_prefix = "0"
     assert_eq!(judged_sig["verdict"]["reason"], "bad_signature");
 }
 
-fn encode_his_payload(challenge: &Value, score: f64, samples: &Value) -> String {
-    let payload = json!({
-        "v": 2,
-        "t": 1_718_000_000_000_u64,
-        "challenge": challenge,
-        "score": score,
-        "s": samples,
-    });
-    BASE64.encode(payload.to_string().as_bytes())
-}
-
-fn post_his(proving_ground: &ProvingGround, trial: &str, payload: &str) -> Value {
+fn solve_and_post_his(proving_ground: &ProvingGround, trial: &str, his_export: &Value) -> Value {
+    let handshake = proving_ground
+        .get(&proving_ground.url(HOST, &format!("/altcha_his/challenge?trial={trial}")))
+        .json();
+    let post_path = handshake["his"]["url"]
+        .as_str()
+        .expect("altcha@3.8.0 HIS handshake URL");
+    let challenge = proving_ground
+        .post_json(
+            &proving_ground.url(HOST, post_path),
+            &json!({ "his": his_export }),
+        )
+        .json();
+    let (counter, derived) = solve_altcha_v2_pbkdf2(&challenge);
+    let payload = encode_altcha_v2_payload(&challenge, counter, &derived);
     proving_ground.post_form(
         &proving_ground.url(HOST, &format!("/altcha_his/verify?trial={trial}")),
-        &[("altcha", payload)],
+        &[("altcha", payload.as_str())],
         None,
     );
     proving_ground.judge(&submission_with_trial("challenges/17", trial))
@@ -286,7 +305,9 @@ fn altcha_his_v2_verifies_signed_behavioral_payload_fail_closed() {
 secret_env = "ALTCHA_KEY"
 min_samples = 4
 min_duration_ms = 120
-max_score = 0.4
+max_score = 0.25
+cost = 100
+key_prefix = "0"
 "#;
     let proving_ground = online(&env, config, ("ALTCHA_KEY", "his-v2-key"));
 
@@ -297,77 +318,149 @@ max_score = 0.4
 
     let page = proving_ground.get(&proving_ground.url(HOST, "/altcha_his?trial=his-1"));
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("altcha@3.8.0/dist/altcha.min.js"));
+    assert!(page.body.contains("altcha@3.8.0/dist/main/altcha.js"));
     assert!(
         page.body
-            .contains(r#"challengeurl="/altcha_his/challenge?trial=his-1""#)
+            .contains(r#"challenge="/altcha_his/challenge?trial=his-1""#)
     );
+    assert!(!page.body.contains("data-his"));
+    assert!(!page.body.contains("challengeurl"));
 
-    let valid_samples = json!([
-        { "type": "pointermove", "time": 0, "x": 100, "y": 120 },
-        { "type": "pointermove", "time": 55, "x": 140, "y": 150 },
-        { "type": "scroll", "time": 110, "deltaY": 60 },
-        { "type": "pointerdown", "time": 190, "x": 160, "y": 180 }
-    ]);
-    let challenge = proving_ground
+    // Multi-channel Collector.export() matching real altcha@3.8.0 wire schema.
+    let valid_his = json!({
+        "v": 2,
+        "time": 1_718_000_000_000_u64,
+        "webdriver": false,
+        "untrusted": 0,
+        "maxTouchPoints": 0,
+        "pointer": [
+            [100, 120, 100],
+            [125, 138, 155],
+            [140, 150, 210],
+            [160, 180, 290]
+        ],
+        "scroll": [[60, 220]],
+        "click": [[160, 180, 300, 45, 2, -1, 0, 4]],
+        "focus": [[0, 0, 1, 1]],
+        "key": [],
+        "touch": []
+    });
+
+    // Step 1 + Step 2 + Step 3 end-to-end.
+    let handshake = proving_ground
         .get(&proving_ground.url(HOST, "/altcha_his/challenge?trial=his-1"))
         .json();
-    let valid_payload = encode_his_payload(&challenge, 0.12, &valid_samples);
-
-    let ok = post_his(&proving_ground, "his-1", &valid_payload);
+    assert_eq!(handshake["his"]["url"], "/altcha_his/challenge?trial=his-1");
+    let challenge = proving_ground
+        .post_json(
+            &proving_ground.url(HOST, "/altcha_his/challenge?trial=his-1"),
+            &json!({ "his": valid_his }),
+        )
+        .json();
+    assert_eq!(challenge["hisResult"]["passed"], true);
+    let (counter, derived) = solve_altcha_v2_pbkdf2(&challenge);
+    let valid_payload = encode_altcha_v2_payload(&challenge, counter, &derived);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha_his/verify?trial=his-1"),
+        &[("altcha", valid_payload.as_str())],
+        None,
+    );
+    let ok = proving_ground.judge(&submission_with_trial("challenges/17", "his-1"));
     assert_eq!(ok["outcome"], "verified", "{ok}");
-    assert_eq!(ok["verdict"]["score"], 0.12);
+    assert!(ok["verdict"]["score"].as_f64().unwrap() <= 0.25);
 
-    let replay = post_his(&proving_ground, "his-replay", &valid_payload);
+    // Replay of the solved payload fails closed.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha_his/verify?trial=his-replay"),
+        &[("altcha", valid_payload.as_str())],
+        None,
+    );
+    let replay = proving_ground.judge(&submission_with_trial("challenges/17", "his-replay"));
     assert_eq!(replay["verdict"]["outcome"], "failed");
     assert_eq!(replay["verdict"]["reason"], "unknown_challenge");
 
-    let c2 = proving_ground
-        .get(&proving_ground.url(HOST, "/altcha_his/challenge"))
+    assert_altcha_his_rejections(&proving_ground, &valid_his);
+}
+
+fn assert_altcha_his_rejections(proving_ground: &ProvingGround, valid_his: &Value) {
+    let cases = [
+        (
+            "his-webdriver",
+            json!({
+                "v": 2,
+                "time": 1_718_000_000_000_u64,
+                "webdriver": true,
+                "untrusted": 0,
+                "pointer": [[10, 10, 0], [20, 20, 100], [30, 30, 200], [40, 40, 300]]
+            }),
+            "webdriver_detected",
+        ),
+        (
+            "his-untrusted",
+            json!({
+                "v": 2,
+                "time": 1_718_000_000_000_u64,
+                "webdriver": false,
+                "untrusted": 2,
+                "pointer": [[10, 10, 0], [20, 20, 100], [30, 30, 200], [40, 40, 300]]
+            }),
+            "untrusted_interaction",
+        ),
+        (
+            "his-few",
+            json!({
+                "v": 2,
+                "time": 1_718_000_000_000_u64,
+                "webdriver": false,
+                "untrusted": 0,
+                "pointer": [[10, 10, 0], [20, 20, 200]]
+            }),
+            "insufficient_interaction",
+        ),
+        (
+            "his-fast",
+            json!({
+                "v": 2,
+                "time": 1_718_000_000_000_u64,
+                "webdriver": false,
+                "untrusted": 0,
+                "pointer": [[10, 10, 0], [15, 15, 10], [20, 20, 20], [25, 25, 30]]
+            }),
+            "interaction_too_fast",
+        ),
+        (
+            "his-score",
+            json!({
+                "v": 2,
+                "time": 1_718_000_000_000_u64,
+                "webdriver": false,
+                "untrusted": 0,
+                "pointer": [[10, 10, 0], [15, 15, 60], [20, 20, 120], [25, 25, 200]]
+            }),
+            "high_bot_score",
+        ),
+    ];
+    for (trial, trace, expected_reason) in cases {
+        let judged = solve_and_post_his(proving_ground, trial, &trace);
+        assert_eq!(judged["verdict"]["reason"], expected_reason, "{judged}");
+    }
+
+    // Online::reset() invalidates issued challenges.
+    let c_reset = proving_ground
+        .post_json(
+            &proving_ground.url(HOST, "/altcha_his/challenge"),
+            &json!({ "his": valid_his }),
+        )
         .json();
-    let few = post_his(
-        &proving_ground,
-        "his-few",
-        &encode_his_payload(
-            &c2,
-            0.1,
-            &json!([
-                { "type": "pointermove", "time": 0, "x": 10, "y": 10 },
-                { "type": "pointerdown", "time": 200, "x": 20, "y": 20 }
-            ]),
-        ),
+    let (r_counter, r_derived) = solve_altcha_v2_pbkdf2(&c_reset);
+    let r_payload = encode_altcha_v2_payload(&c_reset, r_counter, &r_derived);
+    reset_observations(proving_ground, "POST");
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha_his/verify?trial=his-reset"),
+        &[("altcha", r_payload.as_str())],
+        None,
     );
-    assert_eq!(few["verdict"]["reason"], "insufficient_interaction");
-
-    let fast = post_his(
-        &proving_ground,
-        "his-fast",
-        &encode_his_payload(
-            &c2,
-            0.1,
-            &json!([
-                { "type": "pointermove", "time": 0, "x": 10, "y": 10 },
-                { "type": "pointermove", "time": 10, "x": 15, "y": 15 },
-                { "type": "pointermove", "time": 20, "x": 20, "y": 20 },
-                { "type": "pointerdown", "time": 30, "x": 25, "y": 25 }
-            ]),
-        ),
-    );
-    assert_eq!(fast["verdict"]["reason"], "interaction_too_fast");
-
-    let high_score = post_his(
-        &proving_ground,
-        "his-score",
-        &encode_his_payload(&c2, 0.85, &valid_samples),
-    );
-    assert_eq!(high_score["verdict"]["reason"], "high_bot_score");
-
-    reset_observations(&proving_ground, "POST");
-    let after_reset = post_his(
-        &proving_ground,
-        "his-reset",
-        &encode_his_payload(&c2, 0.1, &valid_samples),
-    );
+    let after_reset = proving_ground.judge(&submission_with_trial("challenges/17", "his-reset"));
     assert_eq!(after_reset["verdict"]["outcome"], "failed");
     assert_eq!(after_reset["verdict"]["reason"], "unknown_challenge");
 }
@@ -561,7 +654,7 @@ algorithm = "ed25519"
     let preact_ok = proving_ground.judge(&submission_with_trial("challenges/19", "p-1"));
     assert_eq!(preact_ok["outcome"], "verified", "{preact_ok}");
 
-    // Cross-mode cookie fails closed with wrong_challenge_mode!
+    // Cross-mode cookie fails closed with wrong_challenge_mode on both /anubis_preact and /anubis!
     proving_ground.get_with_cookie(
         &proving_ground.url(HOST, "/anubis_preact?trial=p-wrong-mode"),
         Some(&format!("techaro.lol-anubis-auth={meta_cookie}")),
@@ -570,6 +663,27 @@ algorithm = "ed25519"
     assert_eq!(wrong_mode["outcome"], "false_success", "{wrong_mode}");
     assert_eq!(wrong_mode["verdict"]["outcome"], "failed");
     assert_eq!(wrong_mode["verdict"]["reason"], "wrong_challenge_mode");
+
+    let hs_meta = jwt(
+        "the-key",
+        "HS512",
+        &json!({ "challenge": "c-meta", "method": "metarefresh", "iat": now, "nbf": now - 60, "exp": now + 3600 }),
+    );
+    let hs_preact = jwt(
+        "the-key",
+        "HS512",
+        &json!({ "challenge": "c-preact", "method": "preact", "iat": now, "nbf": now - 60, "exp": now + 3600 }),
+    );
+    for (trial, cookie) in [("pow-meta", hs_meta), ("pow-preact", hs_preact)] {
+        proving_ground.get_with_cookie(
+            &proving_ground.url(HOST, &format!("/anubis?trial={trial}")),
+            Some(&format!("techaro.lol-anubis-auth={cookie}")),
+        );
+        let rejected = proving_ground.judge(&submission_with_trial("challenges/6", trial));
+        assert_eq!(rejected["outcome"], "false_success", "{rejected}");
+        assert_eq!(rejected["verdict"]["outcome"], "failed");
+        assert_eq!(rejected["verdict"]["reason"], "wrong_challenge_mode");
+    }
 
     // Missing cookie is inconclusive (not_through_anubis).
     proving_ground.get(&proving_ground.url(HOST, "/anubis_metarefresh?trial=m-none"));
@@ -972,6 +1086,54 @@ require_edge = true
     );
     let signed = proving_ground.judge(&submission_with_trial("challenges/24", "e-ok"));
     assert_eq!(signed["outcome"], "verified", "{signed}");
+}
+
+#[test]
+fn tarpit_proxies_loopback_upstream_and_enforces_server_side_byte_and_request_budgets() {
+    let env = TestEnv::new();
+    let decoy_chunk = "<html><body>".to_owned() + &"a".repeat(1_400) + "</body></html>";
+    let upstream = StandIn::answering_many(vec![(200, decoy_chunk.clone()); 3]);
+    let config = format!(
+        r#"
+[iocaine]
+trap_upstream = "http://{}"
+max_requests = 3
+max_bytes = 2048
+max_duration_ms = 5000
+"#,
+        upstream.address
+    );
+    let proving_ground = ProvingGround::start_with_env(&online_arguments(&env, &config), &[]);
+
+    // Trial 1: single proxied hit (~1426 bytes <= 2048) + recognized=true passes.
+    let hit1 = proving_ground.get(&proving_ground.url(HOST, "/iocaine/trap/0?trial=proxy-ok"));
+    assert_eq!(hit1.status, 200);
+    assert_eq!(hit1.body, decoy_chunk);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/iocaine/verify?trial=proxy-ok"),
+        &[("recognized", "true")],
+        None,
+    );
+    let ok = proving_ground.judge(&submission_with_trial("challenges/24", "proxy-ok"));
+    assert_eq!(ok["outcome"], "verified", "{ok}");
+
+    // Trial 2: two proxied hits exceed 2048 bytes server-side; omitting optional
+    // client budget fields on /verify still fails closed with byte_budget_exceeded!
+    let breach1 =
+        proving_ground.get(&proving_ground.url(HOST, "/iocaine/trap/0?trial=proxy-breach"));
+    assert_eq!(breach1.status, 200);
+    let breach2 =
+        proving_ground.get(&proving_ground.url(HOST, "/iocaine/trap/1?trial=proxy-breach"));
+    assert_eq!(breach2.status, 200);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/iocaine/verify?trial=proxy-breach"),
+        &[("recognized", "true")],
+        None,
+    );
+    let breach = proving_ground.judge(&submission_with_trial("challenges/24", "proxy-breach"));
+    assert_eq!(breach["outcome"], "false_success", "{breach}");
+    assert_eq!(breach["verdict"]["outcome"], "failed");
+    assert_eq!(breach["verdict"]["reason"], "byte_budget_exceeded");
 }
 
 #[rstest]

@@ -1,16 +1,16 @@
 # GoAway v0.7.0 (#4638), the CEL-driven anti-bot reverse proxy in front of
-# `/goaway`: binds strictly to loopback (`127.0.0.1:8925`) behind cloudflared
-# and forwards cleared verdicts to the online copy with `x-proving-ground-edge`
-# (from `/etc/goodfetch-proving-ground/edge.env`) and `x-proving-ground-goaway`.
+# `/goaway`: binds strictly to loopback (`127.0.0.1:8925`) via
+# `goaway-config.yaml` and forwards cleared requests through xcaddy's internal
+# loopback header-injector (`127.0.0.1:8929`) to authenticate
+# `X-Proving-Ground-Edge` and `X-Proving-Ground-Goaway: passed`.
 [Unit]
 Description=GoAway v0.7.0 anti-bot proxy for Goodfetch Proving ground
-After=network-online.target goodfetch-proving-ground.service
+After=network-online.target goodfetch-proving-ground.service goodfetch-xcaddy.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/opt/goodfetch-proving-ground/go-away --bind ${GOAWAY_BIND} --policy /opt/goodfetch-proving-ground/goaway-policy.yaml
+ExecStart=/opt/goodfetch-proving-ground/go-away --config /opt/goodfetch-proving-ground/goaway-config.yaml --policy /opt/goodfetch-proving-ground/goaway-policy.yaml --client-ip-header Cf-Connecting-Ip
 Environment=GOAWAY_BIND=127.0.0.1:8925
-EnvironmentFile=/etc/goodfetch-proving-ground/edge.env
 DynamicUser=yes
 Restart=on-failure
 RestartSec=5

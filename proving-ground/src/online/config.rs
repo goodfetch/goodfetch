@@ -182,12 +182,16 @@ pub(super) struct AltchaSection {
 pub(super) struct AltchaHisSection {
     /// The environment variable holding the HMAC signing key.
     pub(super) secret_env: String,
-    /// Minimum required behavioral samples in `s`.
+    /// Minimum required behavioral samples across HIS v2 channels.
     pub(super) min_samples: Option<usize>,
     /// Minimum interaction span in milliseconds across samples.
     pub(super) min_duration_ms: Option<u64>,
     /// Maximum allowed automation risk score (`0.0..=1.0`).
     pub(super) max_score: Option<f64>,
+    /// Protocol v2 PBKDF2-SHA256 iteration cost for the HIS-gated challenge.
+    pub(super) cost: Option<u32>,
+    /// Protocol v2 lowercase hexadecimal prefix required on derived keys.
+    pub(super) key_prefix: Option<String>,
 }
 
 /// Anubis JWT verification algorithm (`v1.29.0`: HS512 or Ed25519 / `EdDSA`).
@@ -239,6 +243,11 @@ pub(super) struct TarpitSection {
     pub(super) max_bytes: Option<u64>,
     /// Maximum allowed trap dwell duration in milliseconds before failing with `time_budget_exceeded`.
     pub(super) max_duration_ms: Option<u64>,
+    /// Optional loopback upstream origin (e.g. `http://127.0.0.1:8927` for Iocaine or
+    /// `http://127.0.0.1:8928` for `HellPot`) proxied through `goodfetch-proving-ground`
+    /// so request, byte, and dwell budgets are enforced server-side. When omitted,
+    /// built-in stand-in decoy HTML is served for hermetic tests.
+    pub(super) trap_upstream: Option<String>,
     /// Whether `/verify` must carry a valid `[edge]` header fail-closed.
     #[serde(default)]
     pub(super) require_edge: bool,
@@ -371,54 +380,73 @@ impl Config {
                 bail!("the castle section's max_risk_score must be within 0.0..=1.0");
             }
         }
-        if let Some(altcha) = &config.altcha {
-            let algorithm = altcha.algorithm.unwrap_or(AltchaAlgorithm::Sha256);
-            if algorithm != AltchaAlgorithm::Argon2id
-                && (altcha.memory_cost.is_some() || altcha.parallelism.is_some())
-            {
-                bail!(
-                    "the altcha section sets memory_cost or parallelism, which only ARGON2ID takes"
-                );
-            }
-            if let Some(prefix) = &altcha.key_prefix
-                && (prefix.is_empty()
-                    || prefix.len() > 64
-                    || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            {
-                bail!("the altcha section's key_prefix must be 1..=64 hexadecimal characters");
-            }
+        validate_altcha_and_tarpits(&config)?;
+        Ok(config)
+    }
+}
+
+fn validate_altcha_and_tarpits(config: &Config) -> Result<()> {
+    if let Some(altcha) = &config.altcha {
+        let algorithm = altcha.algorithm.unwrap_or(AltchaAlgorithm::Sha256);
+        if algorithm != AltchaAlgorithm::Argon2id
+            && (altcha.memory_cost.is_some() || altcha.parallelism.is_some())
+        {
+            bail!("the altcha section sets memory_cost or parallelism, which only ARGON2ID takes");
         }
-        if let Some(his) = &config.altcha_his
-            && let Some(max_score) = his.max_score
+        if let Some(prefix) = &altcha.key_prefix {
+            validate_hex_prefix("altcha", prefix)?;
+        }
+    }
+    if let Some(his) = &config.altcha_his {
+        if let Some(max_score) = his.max_score
             && (!max_score.is_finite() || !(0.0..=1.0).contains(&max_score))
         {
             bail!("the altcha_his section's max_score must be within 0.0..=1.0");
         }
-        if let Some(cap) = &config.cap
-            && let Some(endpoint) = &cap.api_endpoint
-            && endpoint.trim().is_empty()
-        {
-            bail!("the cap section's api_endpoint must be non-empty when set");
+        if his.cost == Some(0) {
+            bail!("the altcha_his section's cost must be greater than 0");
         }
-        if let Some(friendly_captcha) = &config.friendly_captcha
-            && friendly_captcha.site_key.trim().is_empty()
-        {
-            bail!("the friendly_captcha section requires a non-empty site_key");
+        if let Some(prefix) = &his.key_prefix {
+            validate_hex_prefix("altcha_his", prefix)?;
         }
-        for (name, section) in [("iocaine", &config.iocaine), ("hellpot", &config.hellpot)] {
-            let Some(section) = section else { continue };
-            if section.max_requests == Some(0) {
-                bail!("the {name} section's max_requests must be greater than 0");
-            }
-            if section.max_bytes == Some(0) {
-                bail!("the {name} section's max_bytes must be greater than 0");
-            }
-            if section.max_duration_ms == Some(0) {
-                bail!("the {name} section's max_duration_ms must be greater than 0");
-            }
-        }
-        Ok(config)
     }
+    if let Some(cap) = &config.cap
+        && let Some(endpoint) = &cap.api_endpoint
+        && endpoint.trim().is_empty()
+    {
+        bail!("the cap section's api_endpoint must be non-empty when set");
+    }
+    if let Some(friendly_captcha) = &config.friendly_captcha
+        && friendly_captcha.site_key.trim().is_empty()
+    {
+        bail!("the friendly_captcha section requires a non-empty site_key");
+    }
+    for (name, section) in [("iocaine", &config.iocaine), ("hellpot", &config.hellpot)] {
+        let Some(section) = section else { continue };
+        if section.max_requests == Some(0) {
+            bail!("the {name} section's max_requests must be greater than 0");
+        }
+        if section.max_bytes == Some(0) {
+            bail!("the {name} section's max_bytes must be greater than 0");
+        }
+        if section.max_duration_ms == Some(0) {
+            bail!("the {name} section's max_duration_ms must be greater than 0");
+        }
+        if let Some(upstream) = section.trap_upstream.as_deref() {
+            bare_origin(upstream)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_hex_prefix(section: &str, prefix: &str) -> Result<()> {
+    if prefix.is_empty()
+        || prefix.len() > 64
+        || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("the {section} section's key_prefix must be 1..=64 hexadecimal characters");
+    }
+    Ok(())
 }
 
 /// Refuses an origin that is not `http(s)://<host>[:<port>]`, as a task's

@@ -4,6 +4,13 @@
 # (`127.0.0.1:8930`) behind cloudflared, never modifying host nginx or linking
 # AGPL-3.0 code into Goodfetch. Gated on target host RAM (>= 8 GiB recommended;
 # hard fail-closed floor >= 4 GiB with swap).
+#
+# Host-level `NoNewPrivileges`, `ProtectHome`, and `ProtectSystem=strict` are
+# intentionally omitted because rootless Podman requires setuid
+# `newuidmap`/`newgidmap` transitions and writable storage under
+# `/home/goodfetch-bunkerweb/.local/share/containers` and `/run/user/<uid>`.
+# Container isolation is enforced via `--user 101:101 --cap-drop=ALL
+# --security-opt=no-new-privileges:true`.
 [Unit]
 Description=BunkerWeb v1.6.19 isolated rootless Podman AIO for Goodfetch Proving ground
 After=network-online.target goodfetch-proving-ground.service
@@ -28,14 +35,11 @@ ExecStart=/usr/bin/podman run --rm --name goodfetch-bunkerweb \
   -e USE_REVERSE_PROXY=yes \
   -e REVERSE_PROXY_URL=/ \
   -e REVERSE_PROXY_HOST=http://host.containers.internal:8920 \
-  -e REVERSE_PROXY_HEADERS=Host:challenges.test,X-Proving-Ground-Edge:${PROVING_GROUND_EDGE_SECRET},X-Proving-Ground-Bunkerweb:passed \
+  -e "REVERSE_PROXY_HEADERS=Host challenges.test;X-Proving-Ground-Edge ${PROVING_GROUND_EDGE_SECRET};X-Proving-Ground-Bunkerweb passed" \
   docker.io/bunkerity/bunkerweb-all-in-one:1.6.19
 ExecStop=/usr/bin/podman stop -t 10 goodfetch-bunkerweb
 Restart=on-failure
 RestartSec=10
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
 PrivateDevices=yes
 
 [Install]

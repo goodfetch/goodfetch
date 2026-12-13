@@ -110,7 +110,7 @@ const MOVE_WAIT: Duration = Duration::from_millis(100);
 /// How long recording an accepted consent wall waits to snapshot the page's
 /// cookies and `localStorage` before skipping the diff so the runner's
 /// listener never stalls `Message::Settled` or falls behind on CDP events.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The watch, in a frame's guard world, of whether the pointer reaches a
 /// click's target there.
@@ -1111,10 +1111,21 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
 
 /// Captures a bounded post-acceptance snapshot and records any consent-set
 /// cookies or `localStorage` entries for `domain`, returning `true` when at
-/// least one consent item changed (a `VendorStateChange` witness). Skips the
-/// diff on timeout so `consent::listen` never stalls `Message::Settled`.
+/// least one consent item changed (a `VendorStateChange` witness). Marks
+/// `domain`'s consent scope unconfirmed when the pre-acceptance snapshot is
+/// missing or the post-acceptance snapshot fails or times out so unsafe saves
+/// are withheld without stalling `Message::Settled` (ADR 0048; #4785).
 async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
     let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
+        shared
+            .accepted_consent
+            .lock()
+            .await
+            .mark_scope_unconfirmed(domain);
+        tracing::debug!(
+            %domain,
+            "missing pre-acceptance consent snapshot; marking consent scope unconfirmed"
+        );
         return false;
     };
     match tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(&shared.driver)).await {
@@ -1124,11 +1135,27 @@ async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
             shared.accepted_consent.lock().await.record(domain, diff);
             changed
         }
-        Ok(None) => false,
-        Err(_) => {
+        Ok(None) => {
+            shared
+                .accepted_consent
+                .lock()
+                .await
+                .mark_scope_unconfirmed(domain);
             tracing::debug!(
                 %domain,
-                "timed out capturing post-acceptance consent state snapshot"
+                "post-acceptance consent snapshot returned no state; marking consent scope unconfirmed"
+            );
+            false
+        }
+        Err(_) => {
+            shared
+                .accepted_consent
+                .lock()
+                .await
+                .mark_scope_unconfirmed(domain);
+            tracing::debug!(
+                %domain,
+                "timed out capturing post-acceptance consent state snapshot; marking consent scope unconfirmed"
             );
             false
         }

@@ -48,6 +48,7 @@ mod index;
 mod life;
 pub(crate) mod lifecycle;
 mod memory;
+mod recovery_report;
 mod robots_txt;
 mod session_pages;
 #[cfg(test)]
@@ -97,7 +98,10 @@ use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
-use goodfetch_protocol::page::session::{NewSessionParams, SessionOpened};
+use goodfetch_protocol::page::session::{
+    NewSessionParams, SessionOpened, SessionPersistenceStage, SessionRecoveryReport,
+    SessionStateSummary,
+};
 use goodfetch_protocol::page::{
     ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS,
     DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, SessionId,
@@ -126,6 +130,8 @@ pub(crate) use self::lifecycle::PageEvent;
 use self::lifecycle::{
     Attributes, Owner, PageEffect, SessionEffect, SessionEvent, SessionState, Source,
 };
+pub(crate) use self::recovery_report::{PersistContext, SessionRecoveryReportPart};
+use self::recovery_report::{SessionRecoveryLedger, persistence_failed_error, provenance_entry};
 use crate::access_mode::{
     self, BrowserFamily, Refusal, SessionIdentityPlan, SessionSettings, SigningPlan,
 };
@@ -227,6 +233,9 @@ pub(crate) struct Sessions {
     handler_pages: Arc<dyn HandlerPages>,
     /// Each open page's owner, by its ID.
     page_owners: PageOwners,
+    /// Per-Run ledger of unconfirmed Session recovery entries for
+    /// [`SessionRecoveryReportPart`] (#4785).
+    recovery_ledger: SessionRecoveryLedger,
 }
 
 /// What the engine holds of its live Runs' Sessions besides its index of
@@ -497,6 +506,14 @@ struct Session {
     /// and `session.save_identity` until restoration succeeds or the Session
     /// closes (#4786).
     lend_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
+    /// Whether this Session's Run uses `run_state.batch.sync: off`, computed
+    /// once when the Session opens so state updates use `write_deferred` with
+    /// zero per-click sync/transaction overhead (ADR 0140, #4785).
+    defer_state_writes: bool,
+    /// Most recent unconfirmed recovery record for this Session, persisted in
+    /// `page_sessions.source` when storage is healthy so restarts retain it
+    /// (#4785).
+    unconfirmed_recovery: Arc<crate::sync::Mutex<Option<SessionRecoveryReport>>>,
 }
 
 impl Session {
@@ -1677,7 +1694,15 @@ impl Sessions {
             approvals,
             handler_pages,
             page_owners: PageOwners::owned(state_owner),
+            recovery_ledger: SessionRecoveryLedger::default(),
         }
+    }
+
+    /// Returns the Run [`ReportPart`](goodfetch_engine::runs::ReportPart)
+    /// emitting `session_recovery`, `session_recovery_unconfirmed`, and
+    /// `needs_review` whenever a Session has unconfirmed recovery (#4785).
+    pub(crate) fn recovery_report_part(&self) -> SessionRecoveryReportPart {
+        SessionRecoveryReportPart(self.recovery_ledger.clone())
     }
 
     /// Its open Sessions' tabs, as the Live view watches them.
@@ -1983,6 +2008,8 @@ impl Sessions {
                 saved_state,
                 lend_teardown: LendTeardownGate::new(),
                 lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+                defer_state_writes: is_sync_off(&run),
+                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
                 open.pages.mark_login_held();
@@ -2437,6 +2464,8 @@ impl Sessions {
                 saved_state,
                 lend_teardown: LendTeardownGate::new(),
                 lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+                defer_state_writes: is_sync_off(run),
+                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
             });
             if carried.is_some() || held.is_profile_directory || held.borrowed_source.is_some() {
                 held.pages.mark_login_held();
@@ -2735,6 +2764,8 @@ impl Sessions {
                 saved_state: Arc::default(),
                 lend_teardown: LendTeardownGate::new(),
                 lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+                defer_state_writes: is_sync_off(&run),
+                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
             open.pages.mark_login_held();
@@ -2897,12 +2928,39 @@ impl Sessions {
         Ok(())
     }
 
+    async fn fail_save_identity(
+        &self,
+        open: &Session,
+        name: &str,
+        stage: SessionPersistenceStage,
+        now: std::time::SystemTime,
+        max_unused_age: Option<Duration>,
+        context: &CallContext,
+    ) -> CallError {
+        let persist = PersistContext::without_input(
+            goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY.name,
+        );
+        let (last_durable, latest_observation) = state_summaries(open).await;
+        let retained = retained_saved_identity(context, name, now, max_unused_age).await;
+        self.record_persistence_failure(
+            open,
+            persist,
+            stage,
+            last_durable,
+            latest_observation,
+            retained,
+        )
+        .await
+    }
+
     /// Saves a Session's login as a named Saved identity (`session.save_identity`,
-    /// ADRs 0035, 0089, 0092; tickets #736 and #737): refuses a Profile directory
-    /// used in place or a Borrowed browser with `session_not_savable`, otherwise
-    /// captures cookies and `localStorage`, encrypts them into the per-major
-    /// Saved identity store under the install-wide lock, and records the save in
-    /// the Audit log.
+    /// ADRs 0035, 0048, 0089, 0092 and 0142; tickets #736, #737, #4785): refuses
+    /// a Profile directory used in place or a Borrowed browser with
+    /// `session_not_savable`, withholds unsafe saves when consent scope is
+    /// unconfirmed, maps capture/encryption/storage failures to non-retryable
+    /// `session_persistence_failed` while retaining any prior usable Saved
+    /// identity intact, and emits zero raw credentials in errors, traces, or
+    /// recovery reports.
     pub(crate) async fn save_identity(
         &self,
         session_id: &SessionId,
@@ -2915,69 +2973,37 @@ impl Sessions {
         open.life.call().await?;
         self.check_savable_and_approve(&open, session_id, &name, context)
             .await?;
-        let mut carried = capture_session_carried(&open).await;
-        drop_unapproved_consent_domains(&open, &mut carried).await;
-        let (cookie_count, origin_count) = carried.counts();
-        let domains = carried.domains();
-        let domain_expiries = carried.domain_expiries();
-        let payload_bytes = carried.to_bytes().map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("could not encode Session state for Saved identity: {error}"),
-            )
-        })?;
-        let (key_ref, kek) = context
-            .runs()
-            .saved_identity_save_kek(Some(open.run.identity.id()))
-            .await
-            .map_err(|error| secret_error(&error))?;
         let now = std::time::SystemTime::from(context.engine().clock().timestamp());
         let max_unused_age = context.runs().saved_identity_max_unused_age().await;
-        let was_lent = open.was_lent.get().is_some();
-        let proxy_binding = open.proxy.as_deref().map(SessionProxy::binding);
-        let user_agent = match open.effective_user_agent.clone() {
-            Some(ua) => Some(ua),
-            None => self
-                .document_request(&open.run.identity)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|request| request.user_agent().map(str::to_owned)),
+        let Ok(mut carried) = capture_session_carried(&open).await else {
+            return Err(self
+                .fail_save_identity(
+                    &open,
+                    &name,
+                    SessionPersistenceStage::Capture,
+                    now,
+                    max_unused_age,
+                    context,
+                )
+                .await);
         };
-        let info = context
-            .engine()
-            .saved_identities()
-            .save(
-                goodfetch_engine::saved_identities::NewSavedIdentity {
-                    name: name.clone(),
-                    access_mode: open.access_mode.as_str().to_owned(),
-                    identity_seed: open.identity_seed.0,
-                    browser_family: crate::saved_identity::browser_family_str(open.browser_family)
-                        .to_owned(),
-                    user_agent,
-                    locale: open.effective_locale.clone(),
-                    timezone_id: open.effective_timezone.clone(),
-                    proxy_binding,
-                    machine_binding: open.machine_binding.clone(),
-                    preserve_existing_machine_binding: true,
-                    was_lent,
-                    source_kind: None,
-                    domains,
-                    domain_expiries,
-                    cookie_count,
-                    origin_count,
-                    payload_plaintext: secrecy::zeroize::Zeroizing::new(payload_bytes),
-                },
-                key_ref.to_string(),
-                kek,
-                now,
-                max_unused_age,
-            )
-            .await
-            .map_err(|error| crate::saved_identity::store_error(&error))?;
-
+        if open.accepted_consent.lock().await.has_unconfirmed_scope() {
+            return Err(self
+                .fail_save_identity(
+                    &open,
+                    &name,
+                    SessionPersistenceStage::ConsentScope,
+                    now,
+                    max_unused_age,
+                    context,
+                )
+                .await);
+        }
+        drop_unapproved_consent_domains(&open, &mut carried).await;
+        let info = self
+            .persist_saved_identity_record(&open, &name, &carried, now, max_unused_age, context)
+            .await?;
         drop_unapproved_saved_identity_cache(&open, &name).await;
-
         crate::saved_identity::audit(
             context,
             Some(open.run.identity.id().clone()),
@@ -2993,8 +3019,124 @@ impl Sessions {
             }),
         )
         .await?;
-
         Ok(goodfetch_protocol::page::session::IdentitySaved { name })
+    }
+
+    async fn persist_saved_identity_record(
+        &self,
+        open: &Session,
+        name: &str,
+        carried: &Carried,
+        now: std::time::SystemTime,
+        max_unused_age: Option<Duration>,
+        context: &CallContext,
+    ) -> Result<goodfetch_protocol::page::identity::SavedIdentityInfo, CallError> {
+        let (cookie_count, origin_count) = carried.counts();
+        let domains = carried.domains();
+        let domain_expiries = carried.domain_expiries();
+        let Ok(payload_bytes) = carried.to_bytes() else {
+            return Err(self
+                .fail_save_identity(
+                    open,
+                    name,
+                    SessionPersistenceStage::Encryption,
+                    now,
+                    max_unused_age,
+                    context,
+                )
+                .await);
+        };
+        let Ok((key_ref, kek)) = context
+            .runs()
+            .saved_identity_save_kek(Some(open.run.identity.id()))
+            .await
+        else {
+            return Err(self
+                .fail_save_identity(
+                    open,
+                    name,
+                    SessionPersistenceStage::Encryption,
+                    now,
+                    max_unused_age,
+                    context,
+                )
+                .await);
+        };
+        let new_identity = self
+            .build_new_saved_identity(
+                open,
+                name.to_owned(),
+                (domains, domain_expiries, cookie_count, origin_count),
+                payload_bytes,
+            )
+            .await;
+        match context
+            .engine()
+            .saved_identities()
+            .save(new_identity, key_ref.to_string(), kek, now, max_unused_age)
+            .await
+        {
+            Ok(info) => Ok(info),
+            Err(
+                error @ goodfetch_engine::saved_identities::StoreError::State(
+                    RunStateError::Format { .. },
+                ),
+            ) => Err(crate::saved_identity::store_error(&error)),
+            Err(error) => {
+                let stage = match error {
+                    goodfetch_engine::saved_identities::StoreError::Crypto(_) => {
+                        SessionPersistenceStage::Encryption
+                    }
+                    _ => SessionPersistenceStage::Storage,
+                };
+                Err(self
+                    .fail_save_identity(open, name, stage, now, max_unused_age, context)
+                    .await)
+            }
+        }
+    }
+
+    async fn build_new_saved_identity(
+        &self,
+        open: &Session,
+        name: String,
+        (domains, domain_expiries, cookie_count, origin_count): (
+            BTreeSet<String>,
+            Vec<goodfetch_protocol::page::identity::DomainCookieExpiry>,
+            u64,
+            u64,
+        ),
+        payload_bytes: Vec<u8>,
+    ) -> goodfetch_engine::saved_identities::NewSavedIdentity {
+        let user_agent = match open.effective_user_agent.clone() {
+            Some(ua) => Some(ua),
+            None => self
+                .document_request(&open.run.identity)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|request| request.user_agent().map(str::to_owned)),
+        };
+        goodfetch_engine::saved_identities::NewSavedIdentity {
+            name,
+            access_mode: open.access_mode.as_str().to_owned(),
+            identity_seed: open.identity_seed.0,
+            browser_family: crate::saved_identity::browser_family_str(open.browser_family)
+                .to_owned(),
+            user_agent,
+            locale: open.effective_locale.clone(),
+            timezone_id: open.effective_timezone.clone(),
+            proxy_binding: open.proxy.as_deref().map(SessionProxy::binding),
+            machine_binding: open.machine_binding.clone(),
+            preserve_existing_machine_binding: true,
+            was_lent: open.was_lent.get().is_some(),
+            source_kind: None,
+            domains,
+            domain_expiries,
+            cookie_count,
+            origin_count,
+            payload_plaintext: secrecy::zeroize::Zeroizing::new(payload_bytes),
+        }
     }
 
     /// Returns the Session's source domain bounds, if any, failing with
@@ -3034,9 +3176,10 @@ impl Sessions {
         open.life.call().await?;
         open.check_usable(session_id)?;
         open.seat.add_cookies(cookies).await?;
-        let carried = Box::pin(capture_session_carried(&open)).await;
-        Box::pin(self.persist_carried(&open, carried)).await;
-        Ok(())
+        let persist = PersistContext::without_input(
+            goodfetch_protocol::page::storage::SESSION_ADD_COOKIES.name,
+        );
+        self.capture_and_persist_session(&open, persist).await
     }
 
     /// Clears matching cookies from the Session's browser context (ADR 0092; #746).
@@ -3055,9 +3198,10 @@ impl Sessions {
         open.life.call().await?;
         open.check_usable(session_id)?;
         open.seat.clear_cookies(clear_all, should_delete).await?;
-        let carried = Box::pin(capture_session_carried(&open)).await;
-        Box::pin(self.persist_carried(&open, carried)).await;
-        Ok(())
+        let persist = PersistContext::without_input(
+            goodfetch_protocol::page::storage::SESSION_CLEAR_COOKIES.name,
+        );
+        self.capture_and_persist_session(&open, persist).await
     }
 
     /// Whether `session_id` was opened from a re-importable source
@@ -3099,32 +3243,141 @@ impl Sessions {
             return Ok(false);
         };
         open.seat.restore_carried(carried).await?;
-        let captured = Box::pin(capture_session_carried(&open)).await;
-        Box::pin(self.persist_carried(&open, captured)).await;
+        let persist = PersistContext::without_input("session.reimport_source");
+        self.capture_and_persist_session(&open, persist).await?;
         Ok(true)
     }
 
-    async fn persist_carried(&self, open: &Session, carried: Carried) {
-        if open.life.pooled()
-            || open.held_frames.is_some()
-            || !open.life.serves()
-            || open.is_profile_directory
-            || open.borrowed_source.is_some()
-        {
-            return;
+    async fn capture_and_persist_session(
+        &self,
+        open: &Session,
+        persist: PersistContext,
+    ) -> Result<(), CallError> {
+        if !should_persist_session(open) {
+            return Ok(());
+        }
+        let Ok(carried) = Box::pin(capture_session_carried(open)).await else {
+            let (last_durable, latest_observation) = state_summaries(open).await;
+            return Err(self
+                .record_persistence_failure(
+                    open,
+                    persist,
+                    SessionPersistenceStage::Capture,
+                    last_durable,
+                    latest_observation,
+                    None,
+                )
+                .await);
+        };
+        Box::pin(self.persist_carried(open, carried, persist)).await
+    }
+
+    async fn persist_carried(
+        &self,
+        open: &Session,
+        carried: Carried,
+        persist: PersistContext,
+    ) -> Result<(), CallError> {
+        if !should_persist_session(open) {
+            return Ok(());
+        }
+        if open.accepted_consent.lock().await.has_unconfirmed_scope() {
+            let (last_durable, latest_observation) = state_summaries(open).await;
+            return Err(self
+                .record_persistence_failure(
+                    open,
+                    persist,
+                    SessionPersistenceStage::ConsentScope,
+                    last_durable,
+                    latest_observation,
+                    open.recorded_source_base.saved_identity_name.clone(),
+                )
+                .await);
         }
         let mut to_persist = carried;
         drop_unapproved_consent_domains(open, &mut to_persist).await;
         let mut saved = open.saved_state.lock().await;
         if !open.life.serves() {
-            return;
+            return Ok(());
         }
-        write_session_state(open, to_persist, &mut saved).await;
+        match write_session_state(open, to_persist, &mut saved).await {
+            Ok(()) => Ok(()),
+            Err(stage) => {
+                let last_durable = saved.last_durable.summary();
+                let latest_observation = saved.latest_observation.summary();
+                drop(saved);
+                Err(self
+                    .record_persistence_failure(
+                        open,
+                        persist,
+                        stage,
+                        last_durable,
+                        latest_observation,
+                        None,
+                    )
+                    .await)
+            }
+        }
+    }
+
+    /// Records an unconfirmed recovery on `open` and `self.recovery_ledger`,
+    /// emits a non-sensitive `session_persistence_failed` entry in
+    /// `trace/provenance.jsonl`, persists updated metadata to
+    /// `page_sessions.source` when storage is healthy, and returns the typed
+    /// non-retryable `SESSION_PERSISTENCE_FAILED` error (#4785).
+    async fn record_persistence_failure(
+        &self,
+        open: &Session,
+        persist: PersistContext,
+        stage: SessionPersistenceStage,
+        last_durable: SessionStateSummary,
+        latest_observation: SessionStateSummary,
+        saved_identity_retained: Option<String>,
+    ) -> CallError {
+        let sid = session_id(open.run.identity.id(), open.position);
+        let (effective_input_dispatched, effective_retained) = {
+            let previous = open.unconfirmed_recovery.lock();
+            let dispatched = persist.input_dispatched
+                || previous.as_ref().is_some_and(|prev| prev.input_dispatched);
+            let retained = saved_identity_retained.or_else(|| {
+                previous
+                    .as_ref()
+                    .and_then(|p| p.saved_identity_retained.clone())
+            });
+            (dispatched, retained)
+        };
+        let report = SessionRecoveryReport {
+            session_id: sid.clone(),
+            recovery_confirmed: false,
+            stage,
+            operation: persist.operation.to_owned(),
+            input_dispatched: effective_input_dispatched,
+            last_durable,
+            latest_observation,
+            saved_identity_retained: effective_retained.clone(),
+        };
+        *open.unconfirmed_recovery.lock() = Some(report.clone());
+        self.recovery_ledger
+            .record(open.run.identity.id(), report.clone());
+        trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
+        if matches!(
+            stage,
+            SessionPersistenceStage::Capture | SessionPersistenceStage::ConsentScope
+        ) {
+            update_recorded_source_open(open).await;
+        }
+        persistence_failed_error(
+            &sid,
+            persist.operation,
+            stage,
+            effective_input_dispatched,
+            effective_retained,
+        )
     }
 
     /// Re-seals and updates `page_sessions.source` for `session_id` after
-    /// dynamic metadata (such as `was_lent` or one-time `accepted_consent`
-    /// scope) changed (#4784).
+    /// dynamic metadata (such as `was_lent`, one-time `accepted_consent`
+    /// scope, or unconfirmed recovery) changed (#4784, #4785).
     pub(crate) fn update_recorded_source<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -3133,100 +3386,164 @@ impl Sessions {
             let Some(open) = self.index.session(session_id) else {
                 return;
             };
-            if open.life.pooled() || !open.life.serves() {
-                return;
-            }
-            let accepted = open.accepted_consent.lock().await.clone();
-            let source_domains = open.interception.source_domains().cloned();
-            let encoded = encode_session_source_blob(
-                &open.recorded_source_base,
-                open.own_source.as_ref(),
-                open.machine_binding.as_deref(),
-                open.reimport_source.as_ref(),
-                source_domains.as_deref(),
-                open.is_profile_directory,
-                open.was_lent.get().is_some(),
-                open.pages.holds_login(),
-                &accepted,
-            );
-            let sealed = match open
-                .run
-                .keys
-                .seal(&SOURCE, &open.position.to_string(), encoded.as_bytes())
-                .await
-            {
-                Ok(sealed) => sealed,
-                Err(error) => {
-                    tracing::debug!(%error, "could not re-seal Session source metadata");
-                    return;
-                }
-            };
-            let position = open.position;
-            if let Err(error) = open
-                .run
-                .state
-                .write(move |connection| {
-                    connection
-                        .prepare_cached(
-                            "UPDATE page_sessions SET source = ?1 WHERE position = ?2 AND closed = 0",
-                        )?
-                        .execute(rusqlite::params![sealed, position])
-                        .map(drop)
-                })
-                .await
-            {
-                tracing::debug!(%error, "could not update Session source metadata in run state");
-            }
+            update_recorded_source_open(&open).await;
         })
+    }
+}
+
+/// Whether `open` is an owned, serving Session whose cookies and storage are
+/// persisted to `page_sessions.state`.
+fn should_persist_session(open: &Session) -> bool {
+    !(open.life.pooled()
+        || open.held_frames.is_some()
+        || !open.life.serves()
+        || open.is_profile_directory
+        || open.borrowed_source.is_some())
+}
+
+/// Whether `run` operates under effective `run_state.batch.sync: off`
+/// (`run_state.durability: off`), computed once per Session (#4785).
+fn is_sync_off(run: &BrowserRun) -> bool {
+    run.identity
+        .settings()
+        .map(RunSettings::resolved)
+        .and_then(|r| r.effective(&goodfetch_protocol::run::RUN_STATE_BATCH_SYNC))
+        .is_some_and(|e| e.value.as_str() == Some(goodfetch_protocol::run::durability::SYNC_OFF))
+}
+
+/// Non-sensitive `(last_durable, latest_observation)` summaries for `open`.
+async fn state_summaries(open: &Session) -> (SessionStateSummary, SessionStateSummary) {
+    let saved = open.saved_state.lock().await;
+    (
+        saved.last_durable.summary(),
+        saved.latest_observation.summary(),
+    )
+}
+
+/// Checks read-only whether a usable Saved identity named `name` already
+/// exists in the store so failed explicit saves report `saved_identity_retained`
+/// truthfully without touching `last_used_at` or mutating the store (#4785).
+async fn retained_saved_identity(
+    context: &CallContext,
+    name: &str,
+    now: std::time::SystemTime,
+    max_unused_age: Option<Duration>,
+) -> Option<String> {
+    match context
+        .engine()
+        .saved_identities()
+        .load_sealed(name.to_owned(), now, max_unused_age, false)
+        .await
+    {
+        Ok((Some(_), _)) => Some(name.to_owned()),
+        _ => None,
+    }
+}
+
+async fn update_recorded_source_open(open: &Session) {
+    if open.life.pooled() || !open.life.serves() {
+        return;
+    }
+    let accepted = open.accepted_consent.lock().await.clone();
+    let unconfirmed_recovery = open.unconfirmed_recovery.lock().clone();
+    let source_domains = open.interception.source_domains().cloned();
+    let encoded = encode_session_source_blob(
+        &open.recorded_source_base,
+        open.own_source.as_ref(),
+        open.machine_binding.as_deref(),
+        open.reimport_source.as_ref(),
+        source_domains.as_deref(),
+        open.is_profile_directory,
+        open.was_lent.get().is_some(),
+        open.pages.holds_login(),
+        &accepted,
+        unconfirmed_recovery.as_ref(),
+    );
+    let sealed = match open
+        .run
+        .keys
+        .seal(&SOURCE, &open.position.to_string(), encoded.as_bytes())
+        .await
+    {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            tracing::debug!(%error, "could not re-seal Session source metadata");
+            return;
+        }
+    };
+    let position = open.position;
+    let update = move |connection: &rusqlite::Connection| {
+        connection
+            .prepare_cached(
+                "UPDATE page_sessions SET source = ?1 WHERE position = ?2 AND closed = 0",
+            )?
+            .execute(rusqlite::params![sealed, position])
+            .map(drop)
+    };
+    let result = if open.defer_state_writes {
+        open.run.state.write_deferred(update).await
+    } else {
+        open.run.state.write(update).await
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "could not update Session source metadata in run state");
     }
 }
 
 /// Seals and writes `to_persist` into `page_sessions.state` when it differs
 /// from `saved.last_durable`, updating `saved.last_durable` only once SQLite
-/// confirms the write (#4784).
-async fn write_session_state(open: &Session, to_persist: Carried, saved: &mut SavedState) {
+/// confirms the write. Uses `write_deferred` when `open.defer_state_writes` is
+/// set (`run_state.batch.sync: off`) so no per-click sync/seal runs at `off`
+/// (#4784, #4785).
+async fn write_session_state(
+    open: &Session,
+    to_persist: Carried,
+    saved: &mut SavedState,
+) -> Result<(), SessionPersistenceStage> {
     if to_persist == saved.last_durable {
-        return;
+        return Ok(());
     }
     let sealed = if to_persist.is_empty() {
         None
     } else {
-        let bytes = match to_persist.to_bytes() {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::debug!(%error, "could not encode Session state");
-                return;
-            }
-        };
-        match open
+        let bytes = to_persist.to_bytes().map_err(|error| {
+            tracing::debug!(%error, "could not encode Session state");
+            SessionPersistenceStage::Encryption
+        })?;
+        let sealed = open
             .run
             .keys
             .seal(&SESSION_STATE, &open.position.to_string(), &bytes)
             .await
-        {
-            Ok(sealed) => Some(sealed),
-            Err(error) => {
+            .map_err(|error| {
                 tracing::debug!(%error, "could not seal Session state");
-                return;
-            }
-        }
+                SessionPersistenceStage::Encryption
+            })?;
+        Some(sealed)
     };
     let position = open.position;
-    let written = open
-        .run
-        .state
-        .write(move |connection| {
-            connection
-                .prepare_cached(
-                    "UPDATE page_sessions SET state = ?1 WHERE position = ?2 AND closed = 0",
-                )?
-                .execute(rusqlite::params![sealed, position])
-                .map(drop)
-        })
-        .await;
+    let update = move |connection: &rusqlite::Connection| {
+        connection
+            .prepare_cached(
+                "UPDATE page_sessions SET state = ?1 WHERE position = ?2 AND closed = 0",
+            )?
+            .execute(rusqlite::params![sealed, position])
+            .map(drop)
+    };
+    let written = if open.defer_state_writes {
+        open.run.state.write_deferred(update).await
+    } else {
+        open.run.state.write(update).await
+    };
     match written {
-        Ok(()) => saved.last_durable = to_persist,
-        Err(error) => tracing::debug!(%error, "could not write Session state"),
+        Ok(()) => {
+            saved.last_durable = to_persist;
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "could not write Session state");
+            Err(SessionPersistenceStage::Storage)
+        }
     }
 }
 
@@ -3280,36 +3597,89 @@ async fn drop_unapproved_saved_identity_cache(open: &Session, name: &str) {
     }
 }
 
-async fn capture_session_carried(open: &Session) -> Carried {
+/// Captures `page`'s cookies and current-origin `localStorage`, refreshes any
+/// departed origin's `localStorage` across cross-origin navigations, and
+/// updates `saved.latest_observation` without modifying `saved.last_durable`.
+async fn capture_page_with_departed(
+    open: &Session,
+    page: &OpenPage,
+    saved: &mut SavedState,
+) -> Result<Carried, SessionPersistenceStage> {
+    let (mut carried, current_origin) = page
+        .driver
+        .capture_page_state_with_origin(&mut saved.storage)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "could not capture Session cookies and storage");
+            SessionPersistenceStage::Capture
+        })?;
+    let previous_origin = {
+        let mut slot = page.last_origin.lock();
+        let prev = slot.clone();
+        if let Some(origin) = &current_origin {
+            *slot = Some(origin.clone());
+        }
+        prev
+    };
+    if let Some(departed) = previous_origin
+        && current_origin.as_deref() != Some(departed.as_str())
+    {
+        match open.seat.capture_origin_local_storage(&departed).await {
+            Ok(Some(items)) => {
+                if items.is_empty() {
+                    saved.storage.remove(&departed);
+                } else {
+                    saved.storage.insert(departed, items);
+                }
+                carried = crate::cdp::carried::Carried::from_captured_storage(
+                    carried,
+                    saved
+                        .storage
+                        .iter()
+                        .map(|(origin, items)| (origin.clone(), items.clone()))
+                        .collect(),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, "could not capture departed origin localStorage");
+                return Err(SessionPersistenceStage::Capture);
+            }
+        }
+    }
+    carried.inherit_extra_storage_from(&saved.latest_observation);
+    saved.latest_observation = carried.clone();
+    Ok(carried)
+}
+
+async fn capture_session_carried(open: &Session) -> Result<Carried, CallError> {
     let mut saved = open.saved_state.lock().await;
     let pages = open.pages.all();
     let mut captured = if pages.is_empty() {
-        match open.seat.capture_carried_if_seated().await {
-            Ok(Some(live)) => {
+        match open.seat.capture_carried_if_seated().await? {
+            Some(live) => {
                 saved.storage = live.storage_map();
                 live
             }
-            Ok(None) | Err(_) => saved.latest_observation.clone(),
+            None => saved.latest_observation.clone(),
         }
     } else {
         let mut latest = saved.latest_observation.clone();
         for (_, page) in &pages {
-            if let Ok((state, origin)) = page
+            let (state, origin) = page
                 .driver
                 .capture_page_state_with_origin(&mut saved.storage)
-                .await
-            {
-                if let Some(origin) = origin {
-                    *page.last_origin.lock() = Some(origin);
-                }
-                latest = state;
+                .await?;
+            if let Some(origin) = origin {
+                *page.last_origin.lock() = Some(origin);
             }
+            latest = state;
         }
         latest
     };
     captured.inherit_extra_storage_from(&saved.latest_observation);
     saved.latest_observation = captured.clone();
-    captured
+    Ok(captured)
 }
 
 impl Sessions {
@@ -3672,77 +4042,83 @@ impl Sessions {
 
     /// Captures the cookies and current page's `localStorage` of `page`'s
     /// Session and keeps them sealed in `page_sessions.state` when they
-    /// changed (ADRs 0092, 0102; #4784). If the page navigated across origins
-    /// since its last capture (e.g. via a click or script), refreshes the
-    /// departed origin's `localStorage` from the live browser context so
-    /// updates and removals on the departed origin survive recovery. Excludes
-    /// out-of-scope consent items before writing and keeps `last_durable`
-    /// distinct from `latest_observation`. A no-op for closed, pooled or
-    /// Borrowed Sessions; errors are logged and never fail the caller's
-    /// operation.
+    /// changed (ADRs 0048, 0092, 0102, 0142; #4784, #4785). If the page
+    /// navigated across origins since its last capture (e.g. via a click or
+    /// script), refreshes the departed origin's `localStorage` from the live
+    /// browser context so updates and removals on the departed origin survive
+    /// recovery. Withholds unsafe saves when consent scope is unconfirmed,
+    /// propagates capture, consent-scope, encryption, and storage failures as
+    /// non-retryable `session_persistence_failed` without repeating the site
+    /// action, and keeps `last_durable` distinct from `latest_observation`.
     pub(crate) fn persist_page_state<'a>(
         &'a self,
         page: &'a OpenPage,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        persist: PersistContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send + 'a>> {
         Box::pin(async move {
             let Some(open) = self.index.session(&page.session) else {
-                return;
+                return Ok(());
             };
-            if open.life.pooled()
-                || open.held_frames.is_some()
-                || !open.life.serves()
-                || open.is_profile_directory
-                || open.borrowed_source.is_some()
-                || page.life.navigating()
-            {
-                return;
+            if !should_persist_session(&open) || page.life.navigating() {
+                return Ok(());
             }
             let mut saved = open.saved_state.lock().await;
             if !open.life.serves() {
-                return;
+                return Ok(());
             }
-            let (mut carried, current_origin) = match page
-                .driver
-                .capture_page_state_with_origin(&mut saved.storage)
-                .await
-            {
+            let carried = match capture_page_with_departed(&open, page, &mut saved).await {
                 Ok(captured) => captured,
-                Err(error) => {
-                    tracing::debug!(%error, "could not capture Session cookies and storage");
-                    return;
+                Err(stage) => {
+                    let last_durable = saved.last_durable.summary();
+                    let latest_observation = saved.latest_observation.summary();
+                    drop(saved);
+                    return Err(self
+                        .record_persistence_failure(
+                            &open,
+                            persist,
+                            stage,
+                            last_durable,
+                            latest_observation,
+                            None,
+                        )
+                        .await);
                 }
             };
-            let previous_origin = {
-                let mut slot = page.last_origin.lock();
-                let prev = slot.clone();
-                if let Some(origin) = &current_origin {
-                    *slot = Some(origin.clone());
-                }
-                prev
-            };
-            if let Some(departed) = previous_origin
-                && current_origin.as_deref() != Some(departed.as_str())
-                && let Ok(Some(items)) = open.seat.capture_origin_local_storage(&departed).await
-            {
-                if items.is_empty() {
-                    saved.storage.remove(&departed);
-                } else {
-                    saved.storage.insert(departed, items);
-                }
-                carried = crate::cdp::carried::Carried::from_captured_storage(
-                    carried,
-                    saved
-                        .storage
-                        .iter()
-                        .map(|(origin, items)| (origin.clone(), items.clone()))
-                        .collect(),
-                );
+            if open.accepted_consent.lock().await.has_unconfirmed_scope() {
+                let last_durable = saved.last_durable.summary();
+                let latest_observation = saved.latest_observation.summary();
+                drop(saved);
+                return Err(self
+                    .record_persistence_failure(
+                        &open,
+                        persist,
+                        SessionPersistenceStage::ConsentScope,
+                        last_durable,
+                        latest_observation,
+                        open.recorded_source_base.saved_identity_name.clone(),
+                    )
+                    .await);
             }
-            carried.inherit_extra_storage_from(&saved.latest_observation);
-            saved.latest_observation = carried.clone();
             let mut to_persist = carried;
             drop_unapproved_consent_domains(&open, &mut to_persist).await;
-            write_session_state(&open, to_persist, &mut saved).await;
+            match write_session_state(&open, to_persist, &mut saved).await {
+                Ok(()) => Ok(()),
+                Err(stage) => {
+                    let last_durable = saved.last_durable.summary();
+                    let latest_observation = saved.latest_observation.summary();
+                    drop(saved);
+                    Err(self
+                        .record_persistence_failure(
+                            &open,
+                            persist,
+                            stage,
+                            last_durable,
+                            latest_observation,
+                            None,
+                        )
+                        .await)
+                }
+            }
         })
     }
 
@@ -4463,6 +4839,7 @@ impl Sessions {
             human_input: Arc::new(OnceCell::new()),
             evicting_spares: evicting_spares.clone(),
         };
+        let audit_consent_domains = accepted_consent_domains_from_audit(run, context).await;
         let mut reopened = Vec::new();
         for entry in recorded {
             runs.last = runs.last.max(entry.position);
@@ -4482,6 +4859,7 @@ impl Sessions {
                     settings,
                     entry.source,
                     entry.state,
+                    &audit_consent_domains,
                     context,
                 )
                 .await?,
@@ -4504,6 +4882,9 @@ impl Sessions {
                 }
             }
             let session = session_id(run.identity.id(), open.position);
+            if let Some(report) = open.unconfirmed_recovery.lock().clone() {
+                self.recovery_ledger.record(run.identity.id(), report);
+            }
             let open = Arc::new(open);
             let carried_non_empty = !open.saved_state.lock().await.last_durable.is_empty();
             if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
@@ -4700,12 +5081,13 @@ fn encode_recorded_source(
         false,
         holds_login,
         &crate::consent_walls::ConsentAcceptedState::default(),
+        None,
     )
 }
 
 /// Canonical encoder for `page_sessions.source` sealed metadata across open,
-/// dynamic updates (`was_lent`, `accepted_consent`, `source_domains`), and
-/// `run.resume` (#4784).
+/// dynamic updates (`was_lent`, `accepted_consent`, `source_domains`,
+/// `unconfirmed_recovery`), and `run.resume` (#4784, #4785).
 #[expect(
     clippy::too_many_arguments,
     reason = "serializes every sealed Session source attribute in one canonical blob"
@@ -4720,6 +5102,7 @@ fn encode_session_source_blob(
     was_lent: bool,
     holds_login: bool,
     accepted_consent: &crate::consent_walls::ConsentAcceptedState,
+    unconfirmed_recovery: Option<&SessionRecoveryReport>,
 ) -> String {
     let has_non_default_presented =
         base.presented_browser != crate::consent::gpc::PresentedBrowser::Chrome;
@@ -4802,6 +5185,21 @@ fn encode_session_source_blob(
             );
         }
         obj.insert("accepted_consent".to_owned(), Value::Object(consent_map));
+    }
+    if !accepted_consent.verified_domains().is_empty() {
+        obj.insert(
+            "consent_scope_verified_domains".to_owned(),
+            json!(accepted_consent.verified_domains()),
+        );
+    }
+    if !accepted_consent.unconfirmed_domains().is_empty() {
+        obj.insert(
+            "consent_scope_unconfirmed".to_owned(),
+            json!(accepted_consent.unconfirmed_domains()),
+        );
+    }
+    if let Some(recovery) = unconfirmed_recovery {
+        obj.insert("unconfirmed_recovery".to_owned(), json!(recovery));
     }
     Value::Object(obj).to_string()
 }
@@ -5191,6 +5589,7 @@ struct ReopenedSource {
     was_lent: bool,
     holds_login: bool,
     accepted_consent: crate::consent_walls::ConsentAcceptedState,
+    unconfirmed_recovery: Option<SessionRecoveryReport>,
 }
 
 impl Default for ReopenedSource {
@@ -5207,6 +5606,7 @@ impl Default for ReopenedSource {
             was_lent: false,
             holds_login: false,
             accepted_consent: crate::consent_walls::ConsentAcceptedState::default(),
+            unconfirmed_recovery: None,
         }
     }
 }
@@ -5344,6 +5744,12 @@ fn recorded_source(
         source_domains: Option<RecordedSourceDomains>,
         #[serde(default)]
         accepted_consent: BTreeMap<String, RecordedConsentItems>,
+        #[serde(default)]
+        consent_scope_verified_domains: BTreeSet<String>,
+        #[serde(default)]
+        consent_scope_unconfirmed: BTreeSet<String>,
+        #[serde(default)]
+        unconfirmed_recovery: Option<SessionRecoveryReport>,
     }
     let recorded: Recorded =
         serde_json::from_slice(recorded).map_err(|error| unavailable(run, &error, context))?;
@@ -5374,6 +5780,12 @@ fn recorded_source(
             },
         );
     }
+    for domain in recorded.consent_scope_verified_domains {
+        accepted_consent.mark_verified(&domain);
+    }
+    for domain in recorded.consent_scope_unconfirmed {
+        accepted_consent.mark_scope_unconfirmed(&domain);
+    }
     let reimport = if recorded.reimport_source_known {
         RecordedReimport::Recorded(recorded.reimport_source.map(|r| (r.source, r.layer)))
     } else {
@@ -5393,6 +5805,7 @@ fn recorded_source(
         was_lent: recorded.flags.was_lent,
         holds_login: recorded.flags.holds_login,
         accepted_consent,
+        unconfirmed_recovery: recorded.unconfirmed_recovery,
     })
 }
 
@@ -5504,6 +5917,32 @@ fn recorded_settings(
         .map_err(|error| unavailable(run, &error, context))
 }
 
+/// Reads registrable domains where the Audit log recorded
+/// `consent_wall_accepted` for `run`, once per `run.resume`, so reopening a
+/// Session whose `page_sessions.source` lost consent-scope evidence marks
+/// those domains unconfirmed (#4785).
+async fn accepted_consent_domains_from_audit(
+    run: &Arc<BrowserRun>,
+    context: &CallContext,
+) -> BTreeSet<String> {
+    let audit = context.engine().audit().clone();
+    let run_id = run.identity.id().clone();
+    let Ok(entries) = run.identity.owner().blocking(move || audit.export()).await else {
+        return BTreeSet::new();
+    };
+    let mut domains = BTreeSet::new();
+    for exported in entries {
+        let entry = &exported.entry;
+        if entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+            && entry.run_id.as_ref() == Some(&run_id)
+            && let Some(domain) = entry.details.get("domain").and_then(Value::as_str)
+        {
+            domains.insert(domain.to_ascii_lowercase());
+        }
+    }
+    domains
+}
+
 /// The open Session at `position` that the run state of `run` records,
 /// reopened on `pool` with its own `settings` and the Identity profile its
 /// `seed` draws, on the Borrowed browser its sealed `source` names if it
@@ -5514,6 +5953,10 @@ fn recorded_settings(
 #[expect(
     clippy::too_many_lines,
     reason = "reopens a recorded Session across source, state import, egress, identity, and pool seating"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reopening carries each persisted row field plus the Run's audit consent domains"
 )]
 async fn reopened_session(
     (run, pool, human_cell, evicting_spares): (
@@ -5527,12 +5970,20 @@ async fn reopened_session(
     settings: Values,
     source: Option<Sealed>,
     state: Option<Sealed>,
+    audit_consent_domains: &BTreeSet<String>,
     context: &CallContext,
 ) -> Result<Session, CallError> {
-    let reopened_source = match source {
+    let mut reopened_source = match source {
         Some(sealed) => opened_source(&sealed, position, run, context).await?,
         None => ReopenedSource::default(),
     };
+    for domain in audit_consent_domains {
+        if !reopened_source.accepted_consent.is_verified(domain) {
+            reopened_source
+                .accepted_consent
+                .mark_scope_unconfirmed(domain);
+        }
+    }
     let borrowed = reopened_source.borrowed;
     let carried = if borrowed.is_some() {
         Carried::default()
@@ -5575,7 +6026,26 @@ async fn reopened_session(
         reopened_source.presented_browser,
         borrowed.is_some(),
     );
+    let summary = carried.summary();
     let saved_state = Arc::new(Mutex::new(SavedState::seeded(carried.clone())));
+    let unconfirmed_recovery = if let Some(report) = reopened_source.unconfirmed_recovery {
+        Some(report)
+    } else if reopened_source.accepted_consent.has_unconfirmed_scope() {
+        let report = SessionRecoveryReport {
+            session_id: session.clone(),
+            recovery_confirmed: false,
+            stage: SessionPersistenceStage::ConsentScope,
+            operation: "run.resume".to_owned(),
+            input_dispatched: false,
+            last_durable: summary.clone(),
+            latest_observation: summary,
+            saved_identity_retained: reopened_source.saved_identity_name.clone(),
+        };
+        trace::provenance_with(&run.trace, || provenance_entry(&report)).await;
+        Some(report)
+    } else {
+        None
+    };
     let http_credentials = http_credentials_of(run, &settings);
     let effective_locale = emulation.locale.clone();
     let effective_timezone = emulation
@@ -5717,6 +6187,8 @@ async fn reopened_session(
         saved_state,
         lend_teardown: LendTeardownGate::new(),
         lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+        defer_state_writes: is_sync_off(run),
+        unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(unconfirmed_recovery)),
     })
 }
 

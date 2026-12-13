@@ -2966,6 +2966,7 @@ fn recorded_source_blob_preserves_source_authority_and_consent_scope() {
         true,
         true,
         &consent,
+        None,
     );
     let parsed: Value = serde_json::from_str(&encoded).expect("valid JSON");
     assert_eq!(parsed["reimport_source_known"], json!(true));

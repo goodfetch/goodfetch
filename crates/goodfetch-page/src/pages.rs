@@ -377,7 +377,8 @@ pub fn contribution_with(
                 &goodfetch_protocol::audit::FEATURE_SWITCHED_OFF,
                 goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION.default,
             )
-            .with_report_part(Arc::new(blocked::ReportPart)),
+            .with_report_part(Arc::new(blocked::ReportPart))
+            .with_report_part(Arc::new(pages.sessions.recovery_report_part())),
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
@@ -2206,13 +2207,9 @@ impl Pages {
         // Capture cookies and localStorage for the departed origin before
         // navigating away so updates or removals made on the current origin
         // survive cross-origin navigation and recovery (#4784).
-        if self
-            .events(page_id)
-            .ok()
-            .and_then(|ev| ev.document())
-            .is_some()
-        {
-            self.sessions.persist_page_state(&page).await;
+        if let Err(error) = self.persist_departed_before_goto(page_id, &page).await {
+            settle_request(&page, request_reservation, true).await;
+            return Err(error);
         }
         let navigated = page
             .life
@@ -2514,8 +2511,37 @@ impl Pages {
             applied_scriptlets,
         )
         .await;
-        self.sessions.persist_page_state(page).await;
+        self.sessions
+            .persist_page_state(
+                page,
+                crate::sessions::PersistContext::after_input(PAGE_GOTO.name),
+            )
+            .await?;
         Ok(navigated)
+    }
+
+    /// Persists the departed origin's cookies and `localStorage` before
+    /// `page.goto` navigates away, when `page_id` already holds a committed
+    /// document (#4784, #4785).
+    async fn persist_departed_before_goto(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+    ) -> Result<(), CallError> {
+        if self
+            .events(page_id)
+            .ok()
+            .and_then(|ev| ev.document())
+            .is_some()
+        {
+            self.sessions
+                .persist_page_state(
+                    page,
+                    crate::sessions::PersistContext::without_input(PAGE_GOTO.name),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Finishes the post-load checks of a navigation (blocking-off retry,
@@ -2794,7 +2820,12 @@ impl Pages {
         if outcome.password_filled {
             page.page_check.login.note_password_filled();
         }
-        self.sessions.persist_page_state(&page).await;
+        self.sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(operation),
+            )
+            .await?;
         Ok(outcome)
     }
 
@@ -2887,7 +2918,12 @@ impl Pages {
                 },
             };
         events.keep_requested(fetched.response.request_id.clone(), kept);
-        self.sessions.persist_page_state(&page).await;
+        self.sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(PAGE_REQUEST.name),
+            )
+            .await?;
         Ok(fetched.response)
     }
 
@@ -2953,7 +2989,12 @@ impl Pages {
                     .await
             })
             .await?;
-        self.sessions.persist_page_state(&page).await;
+        self.sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(operation),
+            )
+            .await?;
         page_functions::answered(returns, (form, operation))
     }
 
@@ -3346,7 +3387,15 @@ impl Pages {
         match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
                 page.owner.interception().commit_cached_navigation().await;
-                self.sessions.persist_page_state(page).await;
+                self.sessions
+                    .persist_page_state(
+                        page,
+                        crate::sessions::PersistContext::after_input(
+                            waiting.unwrap_or(PAGE_GOTO.name),
+                        ),
+                    )
+                    .await
+                    .map_err(UnjudgedOutcome::Error)?;
                 Ok(())
             }
             Err(error) => {
@@ -3869,11 +3918,29 @@ async fn record_consent_pause_accepted(
     person: Option<String>,
     context: Option<&CallContext>,
 ) {
-    if let Some(before) = before
-        && let Some(after) = crate::consent::snapshot_consent_state(&page.driver).await
-    {
-        let diff = crate::cdp::carried::Carried::diff_consent_items(before, &after);
-        page.accepted_consent.lock().await.record(domain, diff);
+    let captured = match before {
+        Some(before) => {
+            match tokio::time::timeout(
+                crate::consent::SNAPSHOT_TIMEOUT,
+                crate::consent::snapshot_consent_state(&page.driver),
+            )
+            .await
+            {
+                Ok(Some(after)) => {
+                    let diff = crate::cdp::carried::Carried::diff_consent_items(before, &after);
+                    page.accepted_consent.lock().await.record(domain, diff);
+                    true
+                }
+                Ok(None) | Err(_) => false,
+            }
+        }
+        None => false,
+    };
+    if !captured {
+        page.accepted_consent
+            .lock()
+            .await
+            .mark_scope_unconfirmed(domain);
     }
     let url = CdpPage::of(&page.driver)
         .document_url(&crate::errors::Call::Document)

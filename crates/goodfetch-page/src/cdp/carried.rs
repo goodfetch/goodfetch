@@ -252,6 +252,18 @@ impl Carried {
         (self.cookies.len() as u64, origins.len() as u64)
     }
 
+    /// Non-sensitive summary of this snapshot (cookie count, origin count, and
+    /// normalized domains; never raw cookie or storage values) for recovery
+    /// reports and Provenance traces (ADR 0092; #4785).
+    pub(crate) fn summary(&self) -> goodfetch_protocol::page::session::SessionStateSummary {
+        let (cookie_count, origin_count) = self.counts();
+        goodfetch_protocol::page::session::SessionStateSummary {
+            cookie_count,
+            origin_count,
+            domains: self.domains().into_iter().collect(),
+        }
+    }
+
     /// Distinct non-secret domains held by cookies and storage origins.
     pub(crate) fn domains(&self) -> BTreeSet<String> {
         let mut domains = BTreeSet::new();

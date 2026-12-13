@@ -228,6 +228,19 @@ impl Pages {
             window: &page.run.send_window,
             lease: page.lease(),
         };
+        let should_persist = matches!(
+            input,
+            Input::Click { .. }
+                | Input::Tap(_)
+                | Input::Press { .. }
+                | Input::Type { .. }
+                | Input::InsertText(_)
+                | Input::Key(Press::Up, _)
+                | Input::Button {
+                    press: Press::Up,
+                    ..
+                }
+        );
         let input = input::send(
             (&page.driver, &page.owner, sent),
             (operation, input),
@@ -246,6 +259,14 @@ impl Pages {
             return Err(failure);
         }
         sent?;
+        if should_persist {
+            self.sessions
+                .persist_page_state(
+                    &page,
+                    crate::sessions::PersistContext::after_input(operation),
+                )
+                .await?;
+        }
         Ok(Acted {})
     }
 }

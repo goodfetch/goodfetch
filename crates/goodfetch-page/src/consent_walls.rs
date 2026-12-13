@@ -7,7 +7,7 @@
 //! the guard and its owner. A domain's approval and the waits are tested
 //! without a browser.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -380,22 +380,63 @@ impl Walls {
 }
 
 /// Per-Session record of consent-set cookies and `localStorage` entries, keyed
-/// by registrable domain (ADR 0048; ticket #2380).
+/// by registrable domain, together with consent-scope confirmation state
+/// (ADR 0048; tickets #2380, #4785).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConsentAcceptedState {
     by_domain: BTreeMap<String, ConsentAcceptedItems>,
+    /// Registrable domains where a consent-wall acceptance diff was captured
+    /// and verified (even if the diff was empty).
+    verified_domains: BTreeSet<String>,
+    /// Registrable domains where consent-scope capture timed out/failed or
+    /// consent-scope evidence was lost across restart, so saving is unsafe.
+    unconfirmed_domains: BTreeSet<String>,
 }
 
 impl ConsentAcceptedState {
-    /// Records `items` set by a consent acceptance on registrable `domain`.
+    /// Records `items` set by a consent acceptance on registrable `domain`,
+    /// marking `domain`'s consent scope verified.
     pub(crate) fn record(&mut self, domain: &str, items: ConsentAcceptedItems) {
+        let key = domain.to_ascii_lowercase();
+        self.verified_domains.insert(key.clone());
         if items.is_empty() {
             return;
         }
-        self.by_domain
-            .entry(domain.to_ascii_lowercase())
-            .or_default()
-            .extend(items);
+        self.by_domain.entry(key).or_default().extend(items);
+    }
+
+    /// Marks `domain` as having verified consent-scope evidence (used when
+    /// restoring verified metadata from `page_sessions.source`).
+    pub(crate) fn mark_verified(&mut self, domain: &str) {
+        self.verified_domains.insert(domain.to_ascii_lowercase());
+    }
+
+    /// Marks `domain`'s consent scope as unconfirmed (capture timed out/failed
+    /// or restart lost consent-scope evidence), causing unsafe saves to be
+    /// withheld (#4785).
+    pub(crate) fn mark_scope_unconfirmed(&mut self, domain: &str) {
+        self.unconfirmed_domains.insert(domain.to_ascii_lowercase());
+    }
+
+    /// Whether `domain` has verified consent-scope evidence.
+    pub(crate) fn is_verified(&self, domain: &str) -> bool {
+        self.verified_domains.contains(&domain.to_ascii_lowercase())
+    }
+
+    /// Whether any accepted consent wall in this Session lacks confirmed
+    /// consent-scope evidence (#4785).
+    pub(crate) fn has_unconfirmed_scope(&self) -> bool {
+        !self.unconfirmed_domains.is_empty()
+    }
+
+    /// Registrable domains with verified consent-scope evidence.
+    pub(crate) fn verified_domains(&self) -> &BTreeSet<String> {
+        &self.verified_domains
+    }
+
+    /// Registrable domains whose consent-scope evidence is unconfirmed.
+    pub(crate) fn unconfirmed_domains(&self) -> &BTreeSet<String> {
+        &self.unconfirmed_domains
     }
 
     /// Whether no domain has recorded consent-set items.

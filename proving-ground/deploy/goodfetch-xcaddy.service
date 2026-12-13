@@ -1,0 +1,28 @@
+# Single xcaddy binary (#4638): coraza-caddy@v2.6.2 (OWASP CRS v4.31.0),
+# Cerberus@v0.5.0, and caddy-defender@v0.10.2 on loopback (`127.0.0.1:8926`)
+# behind cloudflared, authenticating forwarded verdicts with
+# `x-proving-ground-edge` from `/etc/goodfetch-proving-ground/edge.env`.
+[Unit]
+Description=xcaddy (Coraza CRS + Cerberus + caddy-defender) for Goodfetch Proving ground
+After=network-online.target goodfetch-proving-ground.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/goodfetch-proving-ground/xcaddy run --config /opt/goodfetch-proving-ground/Caddyfile --adapter caddyfile
+Environment=XCADDY_BIND=127.0.0.1:8926
+Environment=XDG_CONFIG_HOME=/tmp/xcaddy-config
+Environment=XDG_DATA_HOME=/tmp/xcaddy-data
+EnvironmentFile=/etc/goodfetch-proving-ground/edge.env
+EnvironmentFile=-/etc/goodfetch-proving-ground/crowdsec-bouncer.env
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -3223,6 +3223,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "base64 0.23.1",
+ "base64ct",
  "bit-set 0.8.0",
  "bitflags 2.13.2",
  "bstr",
@@ -3312,6 +3313,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "p256",
+ "pbkdf2 0.12.2",
  "pbkdf2 0.13.0",
  "percent-encoding",
  "phf 0.13.1",
@@ -3998,6 +4000,7 @@ name = "goodfetch-proving-ground"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "brotli 9.0.0",
  "clap",
  "crc32fast",
@@ -4021,6 +4024,7 @@ dependencies = [
  "indexmap",
  "loona-hpack",
  "p256",
+ "pbkdf2 0.12.2",
  "proptest",
  "pulldown-cmark",
  "rcgen",

@@ -337,6 +337,35 @@ pub(crate) struct Seen {
     pub(crate) signature: Option<bool>,
 }
 
+/// Stateful and hop-by-hop framing headers excluded from
+/// [`Fingerprint::headers`] and header-order consistency comparisons: they
+/// vary with transport framing, request payload, or Session state rather
+/// than the client's HTTP identity.
+pub(crate) const EXCLUDED_FINGERPRINT_HEADERS: [&str; 16] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "cookie",
+    "referer",
+    "content-length",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+    "cache-control",
+    "pragma",
+];
+
+/// Whether an ASCII-lowercased header `name` is a stateful or hop-by-hop
+/// framing header excluded from fingerprint header comparisons.
+pub(crate) fn is_excluded_fingerprint_header(name: &str) -> bool {
+    EXCLUDED_FINGERPRINT_HEADERS.contains(&name)
+}
+
 /// What a request shows of the client that sent it, beyond its content:
 /// what a site's bot protection compares between requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -353,6 +382,10 @@ pub(crate) struct Fingerprint {
     /// The `Sec-CH-UA` headers (client hints), names in lowercase, in the
     /// order sent.
     pub(crate) client_hints: Vec<(String, String)>,
+    /// Normalized non-stateful request header key-value pairs (lowercase
+    /// names, trimmed values, arrival order), excluding
+    /// [`EXCLUDED_FINGERPRINT_HEADERS`].
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 /// What an HTTP/2 request shows of its client.
@@ -394,6 +427,15 @@ impl Request {
                     .iter()
                     .filter(|(name, _)| name.to_ascii_lowercase().starts_with("sec-ch-ua"))
                     .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+                headers: self
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let lower = name.to_ascii_lowercase();
+                        (!is_excluded_fingerprint_header(&lower))
+                            .then(|| (lower, value.trim().to_owned()))
+                    })
                     .collect(),
             },
             signature: self.message_signature.as_ref().map(|signature| {
@@ -452,18 +494,25 @@ pub(crate) struct Report {
 /// The `check` of a [`Report`] that says only that the page's script ran.
 pub(crate) const RAN: &str = "ran";
 
-/// The longest field of a [`Report`] the site records, in bytes.
+/// The longest `page` or `check` field of a [`Report`] the site records, in bytes.
 const REPORT_FIELD_LIMIT: usize = 256;
+
+/// The longest `observed` field of a [`Report`] the site records, in bytes,
+/// allowing structured JSON detector reports while keeping memory bounded.
+const REPORT_OBSERVED_LIMIT: usize = 16 * 1024;
 
 impl Report {
     /// The report a page's script posted, from its JSON body; `None` when it
-    /// is not one or a field is empty or longer than 256 bytes.
+    /// is not one or a field is empty or exceeds its size limit.
     pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let report = serde_json::from_slice::<Self>(body).ok()?;
-        [&report.page, &report.check, &report.observed]
-            .iter()
-            .all(|field| !field.is_empty() && field.len() <= REPORT_FIELD_LIMIT)
-            .then_some(report)
+        let valid = !report.page.is_empty()
+            && report.page.len() <= REPORT_FIELD_LIMIT
+            && !report.check.is_empty()
+            && report.check.len() <= REPORT_FIELD_LIMIT
+            && !report.observed.is_empty()
+            && report.observed.len() <= REPORT_OBSERVED_LIMIT;
+        valid.then_some(report)
     }
 }
 

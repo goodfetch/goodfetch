@@ -23,12 +23,18 @@ pub fn generate(seed: IdentitySeed, constraints: &Constraints, exit: ExitFacts) 
     let mut rng = ChaCha20Rng::from_seed(key);
     let admitted: Vec<(&Candidate, f64)> = all()
         .iter()
-        .filter(|candidate| constraints.admits(candidate.kind))
+        .filter(|candidate| constraints.admits(candidate))
         .map(|candidate| (candidate, candidate.weight))
         .collect();
     let candidate = *pick(&mut rng, &admitted);
     let kind = candidate.kind;
-    let hints = pick(&mut rng, &candidate.client_hints).clone();
+    let target_arch = constraints.architecture();
+    let hints = pick_matching(&mut rng, &candidate.client_hints, |entry| {
+        entry
+            .as_ref()
+            .is_none_or(|h| h.matches_architecture(kind.device, target_arch))
+    })
+    .clone();
     let navigator = Navigator {
         platform: pick(&mut rng, &candidate.platform).clone(),
         vendor: pick(&mut rng, &candidate.vendor).clone(),
@@ -100,6 +106,8 @@ pub fn generate(seed: IdentitySeed, constraints: &Constraints, exit: ExitFacts) 
             bitness: hints.bitness,
             model: hints.model,
             ua_full_version: String::new(),
+            form_factors: hints.form_factors,
+            wow64: hints.wow64,
         }),
         navigator,
         screen,
@@ -113,18 +121,34 @@ pub fn generate(seed: IdentitySeed, constraints: &Constraints, exit: ExitFacts) 
 
 /// One of `values`, drawn by its probability.
 fn pick<'a, T>(rng: &mut ChaCha20Rng, values: &'a [(T, f64)]) -> &'a T {
-    let total: f64 = values.iter().map(|(_, probability)| probability).sum();
+    pick_matching(rng, values, |_| true)
+}
+
+/// One of `values` satisfying `matches`, drawn by its probability without
+/// allocating a filtered vector.
+fn pick_matching<'a, T>(
+    rng: &mut ChaCha20Rng,
+    values: &'a [(T, f64)],
+    matches: impl Fn(&T) -> bool,
+) -> &'a T {
+    let total: f64 = values
+        .iter()
+        .filter(|(value, _)| matches(value))
+        .map(|(_, probability)| probability)
+        .sum();
     let mut anchor = f64::from(rng.next_u32()) / f64::from(u32::MAX) * total;
+    let mut last = None;
     for (value, probability) in values {
+        if !matches(value) {
+            continue;
+        }
+        last = Some(value);
         if anchor < *probability {
             return value;
         }
         anchor -= probability;
     }
-    &values
-        .last()
-        .expect("invariant: drawing is among some values: a narrowing never empties the population, and a candidate keeps a value of each property")
-        .0
+    last.expect("invariant: drawing is among some values: a narrowing never empties the population, and a candidate keeps a value of each property")
 }
 
 /// `navigator.languages` for the exit's `language`: it, then its primary

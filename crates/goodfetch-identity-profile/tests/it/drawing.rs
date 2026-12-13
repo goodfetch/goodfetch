@@ -2,7 +2,8 @@
 //! it again, and the whole population is drawn from (story 8-36).
 
 use goodfetch_identity_profile::{
-    Brand, Device, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, Os, generate,
+    Architecture, Brand, Device, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, Os,
+    WebGpuBackend, generate,
 };
 use proptest::prelude::*;
 use rstest::rstest;
@@ -176,6 +177,22 @@ proptest! {
                 profile.brand == Brand::Edge
             );
             prop_assert_eq!(hints.ua_full_version.as_str(), profile.version.full());
+            match profile.device {
+                Device::Desktop => {
+                    prop_assert_eq!(hints.architecture.as_str(), Architecture::host().as_str());
+                }
+                Device::Mobile => {
+                    prop_assert!(hints.architecture.is_empty());
+                }
+            }
+            let expected_form_factor = match profile.device {
+                Device::Desktop => "Desktop",
+                Device::Mobile => "Mobile",
+            };
+            prop_assert_eq!(&hints.form_factors, &vec![expected_form_factor.to_owned()]);
+            if profile.os != Os::Windows || hints.bitness == "64" {
+                prop_assert!(!hints.wow64);
+            }
             let quoted_platform = format!("\"{}\"", os.hint_platform);
             prop_assert_eq!(header(&profile, "sec-ch-ua-platform"), Some(quoted_platform.as_str()));
         }
@@ -184,6 +201,30 @@ proptest! {
         prop_assert!(profile.device == Device::Desktop || profile.navigator.max_touch_points > 0);
         prop_assert!(profile.os != Os::Macos || profile.navigator.max_touch_points == 0);
         prop_assert_eq!(profile.video_card.renderer.contains("Direct3D"), profile.os == Os::Windows);
+        let expected_backend = match profile.os {
+            Os::Windows => WebGpuBackend::D3d12,
+            Os::Macos => WebGpuBackend::Metal,
+            Os::Linux | Os::Android => WebGpuBackend::Vulkan,
+        };
+        let webgpu = &profile.video_card.webgpu;
+        prop_assert_eq!(webgpu.backend, expected_backend);
+        prop_assert!(!webgpu.vendor.is_empty());
+        prop_assert_eq!(webgpu.vendor.as_str(), webgpu.vendor.to_ascii_lowercase());
+        prop_assert!(!webgpu.device.is_empty());
+        prop_assert_eq!(webgpu.device.as_str(), webgpu.device.to_ascii_lowercase());
+        prop_assert!(!webgpu.description.is_empty());
+        prop_assert!(!webgpu.description.contains("ANGLE ("));
+        prop_assert!(!webgpu.description.contains("Direct3D11"));
+        prop_assert!(!webgpu.description.contains("OpenGL ES"));
+        if webgpu.is_fallback_adapter {
+            prop_assert!(webgpu.architecture.is_empty());
+        } else {
+            prop_assert!(!webgpu.architecture.is_empty());
+            prop_assert_eq!(
+                webgpu.architecture.as_str(),
+                webgpu.architecture.to_ascii_lowercase()
+            );
+        }
         prop_assert!(profile.screen.avail_width <= profile.screen.width);
         prop_assert!(profile.screen.avail_height <= profile.screen.height);
         prop_assert_eq!(&profile.navigator.languages, &words(&["fr-FR", "fr"]));

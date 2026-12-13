@@ -148,3 +148,122 @@ fn refresh_chromium_user_agent_rewrites_chrome_and_edge_tokens() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
     );
 }
+
+#[test]
+fn every_dataset_video_card_derives_coherent_webgpu_metadata() {
+    use std::collections::BTreeSet;
+
+    use crate::{Os, WebGpuBackend};
+
+    let mut seen_oses = BTreeSet::new();
+    let mut distinct_cards = BTreeSet::new();
+
+    for candidate in crate::candidates::all() {
+        let os = candidate.kind.os;
+        seen_oses.insert(os);
+        let expected_backend = match os {
+            Os::Windows => WebGpuBackend::D3d12,
+            Os::Macos => WebGpuBackend::Metal,
+            Os::Linux | Os::Android => WebGpuBackend::Vulkan,
+        };
+        for (card, _) in &candidate.video_card {
+            distinct_cards.insert((os, card.vendor.clone(), card.renderer.clone()));
+            let gpu = &card.webgpu;
+            assert_eq!(gpu.backend, expected_backend, "{card:?}");
+            assert!(!gpu.vendor.is_empty(), "{card:?}");
+            assert_eq!(gpu.vendor, gpu.vendor.to_ascii_lowercase(), "{card:?}");
+            assert_ne!(gpu.vendor, "unknown", "{card:?}");
+            assert!(!gpu.device.is_empty(), "{card:?}");
+            assert_eq!(gpu.device, gpu.device.to_ascii_lowercase(), "{card:?}");
+            assert!(!gpu.description.is_empty(), "{card:?}");
+            assert!(!gpu.description.contains("ANGLE ("), "{card:?}");
+            assert!(!gpu.description.contains("Direct3D11"), "{card:?}");
+            assert!(!gpu.description.contains("OpenGL ES"), "{card:?}");
+            let lower_renderer = card.renderer.to_ascii_lowercase();
+            let software = lower_renderer.contains("swiftshader")
+                || lower_renderer.contains("llvmpipe")
+                || lower_renderer.contains("microsoft basic render");
+            assert_eq!(gpu.is_fallback_adapter, software, "{card:?}");
+            if software {
+                assert!(gpu.architecture.is_empty(), "{card:?}");
+            } else {
+                assert!(!gpu.architecture.is_empty(), "{card:?}");
+                assert_eq!(
+                    gpu.architecture,
+                    gpu.architecture.to_ascii_lowercase(),
+                    "{card:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        seen_oses,
+        BTreeSet::from([Os::Windows, Os::Macos, Os::Linux, Os::Android])
+    );
+    assert!(
+        distinct_cards.len() >= 500,
+        "expected broad dataset coverage, saw {}",
+        distinct_cards.len()
+    );
+}
+
+#[test]
+fn webgpu_derivation_matches_expected_adapters_across_operating_systems() {
+    use crate::{Os, WebGpuBackend, webgpu};
+
+    let win = webgpu::derive(
+        "Google Inc. (NVIDIA)",
+        "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        Os::Windows,
+    );
+    assert_eq!(win.vendor, "nvidia");
+    assert_eq!(win.architecture, "ampere");
+    assert_eq!(win.device, "0x2504");
+    assert_eq!(win.description, "NVIDIA GeForce RTX 3060");
+    assert_eq!(win.backend, WebGpuBackend::D3d12);
+    assert!(!win.is_fallback_adapter);
+
+    let mac = webgpu::derive(
+        "Google Inc. (Apple)",
+        "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)",
+        Os::Macos,
+    );
+    assert_eq!(mac.vendor, "apple");
+    assert_eq!(mac.architecture, "metal-3");
+    assert_eq!(mac.device, "apple-m3-pro");
+    assert_eq!(mac.description, "Apple M3 Pro");
+    assert_eq!(mac.backend, WebGpuBackend::Metal);
+    assert!(!mac.is_fallback_adapter);
+
+    let linux = webgpu::derive(
+        "Google Inc. (AMD)",
+        "ANGLE (AMD, AMD Radeon 780M Graphics (radeonsi phoenix ACO), OpenGL ES 3.2)",
+        Os::Linux,
+    );
+    assert_eq!(linux.vendor, "amd");
+    assert_eq!(linux.architecture, "rdna-3");
+    assert_eq!(linux.backend, WebGpuBackend::Vulkan);
+    assert!(!linux.is_fallback_adapter);
+
+    let android = webgpu::derive(
+        "Google Inc. (Qualcomm)",
+        "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)",
+        Os::Android,
+    );
+    assert_eq!(android.vendor, "qualcomm");
+    assert_eq!(android.architecture, "adreno-7xx");
+    assert_eq!(android.description, "Adreno (TM) 740");
+    assert_eq!(android.backend, WebGpuBackend::Vulkan);
+    assert!(!android.is_fallback_adapter);
+
+    let fallback = webgpu::derive(
+        "Google Inc. (Google)",
+        "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+        Os::Linux,
+    );
+    assert_eq!(fallback.vendor, "google");
+    assert_eq!(fallback.architecture, "");
+    assert_eq!(fallback.device, "0xc0de");
+    assert!(fallback.is_fallback_adapter);
+}

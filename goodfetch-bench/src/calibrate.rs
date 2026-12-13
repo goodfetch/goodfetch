@@ -31,9 +31,9 @@ use crate::backend::HostBackend;
 use crate::bricks::resolve_target;
 use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
-    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, MarginConvention, ROPE_DELTA_CHROMIUM_CONTROL,
-    ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
-    confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
+    DerivedCalibrationParams, LiteralMarginBounds, MIN_CALIBRATED_BLOCKS, MarginConvention,
+    ROPE_DELTA_CHROMIUM_CONTROL, ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+    RopeMarginClass, confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
     save_calibration_to_path,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
@@ -43,7 +43,8 @@ use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
 use crate::stats::{
-    CorrectionMode, PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
+    CorrectionMode, EXACT_SIGN_FLIP_MAX_BLOCKS, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig,
+    PrimaryMetric, StandingVerdict, compare_paired_blocks, exact_sign_flip_p,
 };
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -764,13 +765,7 @@ pub fn evaluate_intra_binary_aa_with_metric(
     seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
 
-    let mut stats_cfg = PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(rope_delta);
-    stats_cfg.alpha = alpha;
-    stats_cfg.correction = CorrectionMode::HolmBonferroni;
-    stats_cfg
-        .primary_metrics
-        .insert("calibrate-aa".to_owned(), metric);
-
+    let stats_cfg = aa_stats_config(metric, rope_delta, alpha);
     let observed_standing = evaluate_aa_standing_series_with_metric(
         "calibrate-aa-observed",
         pair_log_ratios,
@@ -778,21 +773,48 @@ pub fn evaluate_intra_binary_aa_with_metric(
         &stats_cfg,
     );
 
+    let confirmatory_floor = confirmatory_block_floor(1, alpha);
+    let has_confirmatory_floor = pair_log_ratios.len() >= confirmatory_floor;
+    let mut exact_eval = ExactAaReplicateEvaluator::new(
+        pair_log_ratios,
+        metric,
+        rope_delta,
+        alpha,
+        confirmatory_floor,
+        AaRateCardRates::from_stats_cfg(&stats_cfg),
+    );
+
     let mut false_positives = 0usize;
     let mut equivalent_replicates = 0usize;
     let mut inconclusive_replicates = 0usize;
+    let mut flipped = Vec::with_capacity(pair_log_ratios.len());
+    let mut realized = Vec::with_capacity(pair_log_ratios.len());
 
     for rep in 0..replicates {
-        let flipped: Vec<f64> = pair_log_ratios
-            .iter()
-            .map(|&d| if rng.next_u64() & 1 == 0 { d } else { -d })
-            .collect();
-        let verdict = evaluate_aa_standing_series_with_metric(
-            &format!("calibrate-aa-rep-{rep}"),
-            &flipped,
-            metric,
-            &stats_cfg,
-        );
+        flipped.clear();
+        realized.clear();
+        for (idx, &d) in pair_log_ratios.iter().enumerate() {
+            let flip = rng.next_u64() & 1 != 0;
+            flipped.push(if flip { -d } else { d });
+            if let Some(eval) = exact_eval.as_ref() {
+                realized.push(if flip {
+                    eval.neg_lr[idx]
+                } else {
+                    eval.pos_lr[idx]
+                });
+            }
+        }
+        let verdict = exact_eval
+            .as_mut()
+            .and_then(|eval| eval.evaluate_realized(&realized))
+            .unwrap_or_else(|| {
+                evaluate_aa_standing_series_with_metric(
+                    &format!("calibrate-aa-rep-{rep}"),
+                    &flipped,
+                    metric,
+                    &stats_cfg,
+                )
+            });
         match verdict {
             StandingVerdict::Ahead | StandingVerdict::Behind => false_positives += 1,
             StandingVerdict::Equivalent => equivalent_replicates += 1,
@@ -803,7 +825,6 @@ pub fn evaluate_intra_binary_aa_with_metric(
     }
 
     let empirical_false_positive_rate = false_positives as f64 / replicates as f64;
-    let has_confirmatory_floor = pair_log_ratios.len() >= confirmatory_block_floor(1, alpha);
     let observed_ok = !matches!(
         observed_standing,
         StandingVerdict::Ahead | StandingVerdict::Behind
@@ -830,6 +851,418 @@ pub fn evaluate_intra_binary_aa_with_metric(
         sigma_exec,
         invalidated_host_blocks,
     }
+}
+
+/// Builds the confirmatory single-family Holm-Bonferroni [`PairedStatsConfig`]
+/// used by intra-binary A/A and direct `Standing` log-ratio evaluations.
+fn aa_stats_config(metric: PrimaryMetric, rope_delta: f64, alpha: f64) -> PairedStatsConfig {
+    let mut stats_cfg = PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(rope_delta);
+    stats_cfg.alpha = alpha;
+    stats_cfg.correction = CorrectionMode::HolmBonferroni;
+    stats_cfg
+        .primary_metrics
+        .insert("calibrate-aa".to_owned(), metric);
+    stats_cfg
+}
+
+/// Evaluates the production [`StandingVerdict`] for one paired favorable log-ratio
+/// series under fixed literal reference-relative `ROPE` and Holm-Bonferroni (`m = 1`).
+#[must_use]
+pub fn evaluate_standing_from_log_ratios(
+    pair_log_ratios: &[f64],
+    metric: PrimaryMetric,
+    rope_delta: f64,
+    alpha: f64,
+) -> StandingVerdict {
+    let stats_cfg = aa_stats_config(metric, rope_delta, alpha);
+    evaluate_aa_standing_series_with_metric(
+        "calibrate-aa-observed",
+        pair_log_ratios,
+        metric,
+        &stats_cfg,
+    )
+}
+
+/// Safety margin around exact ROPE thresholds for single-step subset-sum bound
+/// comparisons. Any replicate whose exact sign-flip CI endpoint lands within this
+/// band falls back to the full [`compare_paired_blocks`] binary-search evaluator.
+const EXACT_BOUND_FALLBACK_EPS: f64 = 1e-6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundCmp {
+    StrictlyLess,
+    StrictlyGreater,
+    Ambiguous,
+}
+
+/// Exact fast-path verdict evaluator for clean single-cell A/A sign-flip replicates.
+///
+/// Rather than running four 56-step binary searches per replicate inside
+/// [`compare_paired_blocks`] to reconstruct full CI endpoints, checks exact
+/// monotonicity of the shifted subset-sum count directly at the literal ROPE
+/// boundaries (`favorable_log_low`, `favorable_log_high`) and evaluates `ci95`
+/// only when `exact_sign_flip_p < alpha`. Any boundary-adjacent replicate within
+/// `±EXACT_BOUND_FALLBACK_EPS` returns `None` so the caller falls back to
+/// [`evaluate_aa_standing_series_with_metric`].
+struct ExactAaReplicateEvaluator {
+    bounds: LiteralMarginBounds,
+    alpha: f64,
+    below_floor: bool,
+    all_within_rope: bool,
+    exact_targets: Option<(u64, u64)>,
+    pos_lr: Vec<f64>,
+    neg_lr: Vec<f64>,
+    neg_buf: Vec<f64>,
+    left_buf: Vec<f64>,
+    right_buf: Vec<f64>,
+    merge_buf: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct AaRateCardRates {
+    dedicated_host_usd_per_hour: Option<f64>,
+    usd_per_cpu_second: Option<f64>,
+    usd_per_ram_gb_second: Option<f64>,
+}
+
+impl AaRateCardRates {
+    const fn from_stats_cfg(cfg: &PairedStatsConfig) -> Self {
+        Self {
+            dedicated_host_usd_per_hour: cfg.rate_card.dedicated_host_usd_per_hour,
+            usd_per_cpu_second: cfg.rate_card.usd_per_cpu_second,
+            usd_per_ram_gb_second: cfg.rate_card.usd_per_ram_gb_second,
+        }
+    }
+}
+
+impl ExactAaReplicateEvaluator {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "exact permutation counts (<= 2^20) fit cleanly in f64 and u64"
+    )]
+    fn new(
+        pair_log_ratios: &[f64],
+        metric: PrimaryMetric,
+        rope_delta: f64,
+        alpha: f64,
+        confirmatory_floor: usize,
+        rate_card: AaRateCardRates,
+    ) -> Option<Self> {
+        if pair_log_ratios.is_empty()
+            || !alpha.is_finite()
+            || alpha <= 0.0
+            || alpha >= 1.0
+            || !rope_delta.is_finite()
+            || rope_delta <= 0.0
+            || rope_delta >= 1.0
+            || !pair_log_ratios.iter().all(|d| d.is_finite())
+        {
+            return None;
+        }
+        let mut pos_lr = Vec::with_capacity(pair_log_ratios.len());
+        let mut neg_lr = Vec::with_capacity(pair_log_ratios.len());
+        for &lr in pair_log_ratios {
+            pos_lr.push(realized_aa_log_ratio(lr, metric, rate_card)?);
+            neg_lr.push(realized_aa_log_ratio(-lr, metric, rate_card)?);
+        }
+
+        let n = pair_log_ratios.len();
+        let bounds =
+            LiteralMarginBounds::from_relative_margin(rope_delta, metric.higher_is_better());
+        let below_floor = n < MIN_EXPLORATORY_BLOCKS || n < confirmatory_floor;
+
+        let exact_targets = if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+            let total = 1u64 << n;
+            let reject_max_90 = (0.05 * total as f64 + 1e-12).floor() as u64;
+            let reject_max_95 = (0.025 * total as f64 + 1e-12).floor() as u64;
+            if reject_max_90 >= 1 && reject_max_95 >= 1 {
+                Some((reject_max_90 + 1, reject_max_95 + 1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Both exact (n >= 6) and Monte Carlo (n > 20, R >= 9_999) test-inversion
+        // CIs are guaranteed Some and contained within [min(diffs), max(diffs)].
+        let has_both_cis = exact_targets.is_some() || n > EXACT_SIGN_FLIP_MAX_BLOCKS;
+        let all_within_rope = !below_floor
+            && has_both_cis
+            && pos_lr.iter().chain(neg_lr.iter()).all(|&v| {
+                v >= bounds.favorable_log_low + EXACT_BOUND_FALLBACK_EPS
+                    && v <= bounds.favorable_log_high - EXACT_BOUND_FALLBACK_EPS
+            });
+
+        if !below_floor && !all_within_rope && exact_targets.is_none() {
+            return None;
+        }
+
+        let (left_cap, right_cap) = if !below_floor && !all_within_rope && exact_targets.is_some() {
+            let mid = n / 2;
+            (1usize << mid, 1usize << (n - mid))
+        } else {
+            (0, 0)
+        };
+
+        Some(Self {
+            bounds,
+            alpha,
+            below_floor,
+            all_within_rope,
+            exact_targets,
+            pos_lr,
+            neg_lr,
+            neg_buf: Vec::with_capacity(n),
+            left_buf: Vec::with_capacity(left_cap),
+            right_buf: Vec::with_capacity(right_cap),
+            merge_buf: Vec::with_capacity(right_cap),
+        })
+    }
+
+    fn evaluate_realized(&mut self, diffs: &[f64]) -> Option<StandingVerdict> {
+        if self.below_floor {
+            return Some(StandingVerdict::Inconclusive);
+        }
+        if self.all_within_rope {
+            return Some(StandingVerdict::Equivalent);
+        }
+        let (target_90, target_95) = self.exact_targets?;
+
+        let low_bound = self.bounds.favorable_log_low;
+        let high_bound = self.bounds.favorable_log_high;
+
+        // 1. TOST equivalence: tost_lo >= low_bound && tost_hi <= high_bound.
+        let tost_lo_ge_low = match self.compare_lower_bound(diffs, target_90, low_bound) {
+            BoundCmp::StrictlyGreater => true,
+            BoundCmp::StrictlyLess => false,
+            BoundCmp::Ambiguous => return None,
+        };
+        if tost_lo_ge_low {
+            self.fill_negated(diffs);
+            match self.compare_lower_bound_neg(target_90, -high_bound) {
+                BoundCmp::StrictlyGreater => return Some(StandingVerdict::Equivalent),
+                BoundCmp::StrictlyLess => {}
+                BoundCmp::Ambiguous => return None,
+            }
+        }
+
+        // 2. Directional Standing requires adjusted p-value (m = 1 => raw p-value) < alpha.
+        let raw_p = exact_sign_flip_p(diffs, 1, self.alpha, 0)?;
+        if raw_p >= self.alpha {
+            return Some(StandingVerdict::Inconclusive);
+        }
+
+        // 3. Ahead: ci_lo > high_bound && raw_p < alpha.
+        match self.compare_lower_bound(diffs, target_95, high_bound) {
+            BoundCmp::StrictlyGreater => return Some(StandingVerdict::Ahead),
+            BoundCmp::StrictlyLess => {}
+            BoundCmp::Ambiguous => return None,
+        }
+
+        // 4. Behind: ci_hi < low_bound (<=> lower_bound(-diffs) > -low_bound) && raw_p < alpha.
+        self.fill_negated(diffs);
+        match self.compare_lower_bound_neg(target_95, -low_bound) {
+            BoundCmp::StrictlyGreater => Some(StandingVerdict::Behind),
+            BoundCmp::StrictlyLess => Some(StandingVerdict::Inconclusive),
+            BoundCmp::Ambiguous => None,
+        }
+    }
+
+    fn fill_negated(&mut self, diffs: &[f64]) {
+        self.neg_buf.clear();
+        self.neg_buf.extend(diffs.iter().map(|&d| -d));
+    }
+
+    fn compare_lower_bound(&mut self, diffs: &[f64], target: u64, threshold: f64) -> BoundCmp {
+        compare_shifted_lower_bound(
+            diffs,
+            target,
+            threshold,
+            &mut self.left_buf,
+            &mut self.right_buf,
+            &mut self.merge_buf,
+        )
+    }
+
+    fn compare_lower_bound_neg(&mut self, target: u64, threshold: f64) -> BoundCmp {
+        compare_shifted_lower_bound(
+            &self.neg_buf,
+            target,
+            threshold,
+            &mut self.left_buf,
+            &mut self.right_buf,
+            &mut self.merge_buf,
+        )
+    }
+}
+
+fn compare_shifted_lower_bound(
+    diffs: &[f64],
+    target: u64,
+    threshold: f64,
+    left: &mut Vec<f64>,
+    right: &mut Vec<f64>,
+    merge_buf: &mut Vec<f64>,
+) -> BoundCmp {
+    let min_d = diffs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_d = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if min_d > threshold + EXACT_BOUND_FALLBACK_EPS {
+        return BoundCmp::StrictlyGreater;
+    }
+    if max_d < threshold - EXACT_BOUND_FALLBACK_EPS {
+        return BoundCmp::StrictlyLess;
+    }
+    if subset_sums_le_reaches_target(
+        diffs,
+        threshold - EXACT_BOUND_FALLBACK_EPS,
+        target,
+        left,
+        right,
+        merge_buf,
+    ) {
+        return BoundCmp::StrictlyLess;
+    }
+    if !subset_sums_le_reaches_target(
+        diffs,
+        threshold + EXACT_BOUND_FALLBACK_EPS,
+        target,
+        left,
+        right,
+        merge_buf,
+    ) {
+        return BoundCmp::StrictlyGreater;
+    }
+    BoundCmp::Ambiguous
+}
+
+/// Returns `true` iff at least `target` subsets `S` of `diffs` satisfy
+/// `sum_{i in S} (diffs[i] - theta) <= eps`, short-circuiting as soon as
+/// `target` is reached.
+fn subset_sums_le_reaches_target(
+    diffs: &[f64],
+    theta: f64,
+    target: u64,
+    left: &mut Vec<f64>,
+    right: &mut Vec<f64>,
+    merge_buf: &mut Vec<f64>,
+) -> bool {
+    let (lhs, rhs) = diffs.split_at(diffs.len() / 2);
+    build_sorted_shifted_subsets(lhs, theta, left, merge_buf);
+    build_sorted_shifted_subsets(rhs, theta, right, merge_buf);
+
+    let abs_sum: f64 = diffs.iter().map(|&d| (d - theta).abs()).sum();
+    let tol = 64.0 * f64::EPSILON * abs_sum.max(1.0);
+
+    let mut matched = 0u64;
+    let mut r_end = right.len();
+    for &l_val in left.iter() {
+        while r_end > 0 && l_val + right[r_end - 1] > tol {
+            r_end -= 1;
+        }
+        if r_end == 0 {
+            break;
+        }
+        matched += r_end as u64;
+        if matched >= target {
+            return true;
+        }
+    }
+    false
+}
+
+/// Populates `out` with all `2^slice.len()` shifted subset sums in ascending
+/// order via repeated linear merges of two already-sorted halves.
+fn build_sorted_shifted_subsets(
+    slice: &[f64],
+    theta: f64,
+    out: &mut Vec<f64>,
+    scratch: &mut Vec<f64>,
+) {
+    out.clear();
+    out.push(0.0);
+    for &value in slice {
+        let delta = value - theta;
+        scratch.clear();
+        let (mut orig_idx, mut shifted_idx) = (0usize, 0usize);
+        let prev_len = out.len();
+        while orig_idx < prev_len && shifted_idx < prev_len {
+            let orig_val = out[orig_idx];
+            let shifted_val = out[shifted_idx] + delta;
+            if orig_val.total_cmp(&shifted_val).is_le() {
+                scratch.push(orig_val);
+                orig_idx += 1;
+            } else {
+                scratch.push(shifted_val);
+                shifted_idx += 1;
+            }
+        }
+        scratch.extend_from_slice(&out[orig_idx..prev_len]);
+        while shifted_idx < prev_len {
+            scratch.push(out[shifted_idx] + delta);
+            shifted_idx += 1;
+        }
+        std::mem::swap(out, scratch);
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "synthetic peak memory scales around 100 MiB well within u64 and f64 exact range"
+)]
+fn realized_aa_log_ratio(
+    lr: f64,
+    metric: PrimaryMetric,
+    rate_card: AaRateCardRates,
+) -> Option<f64> {
+    let scale = (-lr.clamp(-10.0, 10.0)).exp();
+    let base_window_ms = 100.0_f64;
+    let cand_window_ms = (100.0_f64 * scale).max(1e-6);
+    let (cand_val, rival_val) = match metric {
+        PrimaryMetric::ThroughputVerifiedPerSec => (
+            100.0_f64 / (cand_window_ms / 1000.0_f64),
+            100.0_f64 / (base_window_ms / 1000.0_f64),
+        ),
+        PrimaryMetric::WallMsPerVerified => {
+            (cand_window_ms / 100.0_f64, base_window_ms / 100.0_f64)
+        }
+        PrimaryMetric::DedicatedUsdPer1k => {
+            let hr = rate_card.dedicated_host_usd_per_hour?;
+            if hr <= 0.0 {
+                return None;
+            }
+            let calc = |w: f64| ((((w / 1000.0_f64) / 3600.0_f64) * hr) / 100.0_f64) * 1000.0_f64;
+            (calc(cand_window_ms), calc(base_window_ms))
+        }
+        PrimaryMetric::ComputeDensityUsdPer1k => {
+            let cpu_r = rate_card.usd_per_cpu_second?;
+            let ram_r = rate_card.usd_per_ram_gb_second?;
+            let calc = |w: f64| {
+                let wall_s = w / 1000.0_f64;
+                let cpu = wall_s * 0.8 + wall_s * 0.1;
+                let ram = 0.032 * wall_s;
+                ((cpu * cpu_r + ram * ram_r) / 100.0_f64) * 1000.0_f64
+            };
+            (calc(cand_window_ms), calc(base_window_ms))
+        }
+        PrimaryMetric::PeakMemoryBytes => {
+            let cand_peak = ((100_000_000.0_f64 * scale).round().max(1.0)) as u64;
+            (cand_peak as f64, 100_000_000.0_f64)
+        }
+    };
+    if !cand_val.is_finite() || !rival_val.is_finite() || cand_val <= 0.0 || rival_val <= 0.0 {
+        return None;
+    }
+    let ratio = if metric.higher_is_better() {
+        (cand_val / rival_val).ln()
+    } else {
+        (rival_val / cand_val).ln()
+    };
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Evaluates one paired A/A favorable log-ratio series for `metric` through
@@ -1324,9 +1757,12 @@ mod tests {
         .iter()
         .map(|&noise| base_shift + noise)
         .collect();
-        let verdict_noisy =
-            evaluate_intra_binary_aa(&noisy_regression, derived.rope_delta, 0.05, 4178, 0)
-                .observed_standing;
+        let verdict_noisy = evaluate_standing_from_log_ratios(
+            &noisy_regression,
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            derived.rope_delta,
+            0.05,
+        );
         assert!(
             matches!(
                 verdict_noisy,
@@ -1343,9 +1779,12 @@ mod tests {
         .iter()
         .map(|&noise| base_shift + noise)
         .collect();
-        let verdict_moderate =
-            evaluate_intra_binary_aa(&moderate_regression, derived.rope_delta, 0.05, 4178, 0)
-                .observed_standing;
+        let verdict_moderate = evaluate_standing_from_log_ratios(
+            &moderate_regression,
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            derived.rope_delta,
+            0.05,
+        );
         assert_eq!(
             verdict_moderate,
             StandingVerdict::Behind,
@@ -1484,5 +1923,98 @@ mod tests {
             err_b6.to_string().contains(">= 8"),
             "unexpected error for B=6, alpha=0.01: {err_b6}"
         );
+    }
+
+    #[test]
+    fn exact_aa_replicate_evaluator_matches_compare_paired_blocks_across_metrics_and_regimes() {
+        let cases: &[(&str, PrimaryMetric, &[f64], f64, f64)] = &[
+            (
+                "quiet_throughput_b8",
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                &[0.008, -0.007, 0.005, -0.006, 0.009, -0.004, 0.003, -0.008],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.05,
+            ),
+            (
+                "noisy_throughput_b8",
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                &[0.35, -0.32, 0.28, -0.30, 0.40, -0.25, 0.31, -0.36],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.05,
+            ),
+            (
+                "boundary_cost_b8",
+                PrimaryMetric::ComputeDensityUsdPer1k,
+                &[0.052, 0.049, -0.051, 0.048, -0.047, 0.053, -0.050, 0.046],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.05,
+            ),
+            (
+                "boundary_peak_mem_b8",
+                PrimaryMetric::PeakMemoryBytes,
+                &[0.08, -0.05, 0.06, -0.04, 0.07, -0.06, 0.05, -0.07],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.05,
+            ),
+            (
+                "biased_wall_b8",
+                PrimaryMetric::WallMsPerVerified,
+                &[0.10; 8],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.05,
+            ),
+            (
+                "below_floor_b6_a01",
+                PrimaryMetric::DedicatedUsdPer1k,
+                &[0.50; 6],
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+                0.01,
+            ),
+        ];
+
+        for &(label, metric, pairs, rope_delta, alpha) in cases {
+            let stats_cfg = aa_stats_config(metric, rope_delta, alpha);
+            let floor = confirmatory_block_floor(1, alpha);
+            let mut exact_eval = ExactAaReplicateEvaluator::new(
+                pairs,
+                metric,
+                rope_delta,
+                alpha,
+                floor,
+                AaRateCardRates::from_stats_cfg(&stats_cfg),
+            )
+            .expect("finite B <= 20 case must build ExactAaReplicateEvaluator");
+
+            let mut seed_bytes = [0u8; 32];
+            seed_bytes[..8].copy_from_slice(&4178u64.to_le_bytes());
+            let mut rng = ChaCha20Rng::from_seed(seed_bytes);
+            let mut flipped = Vec::with_capacity(pairs.len());
+            let mut realized = Vec::with_capacity(pairs.len());
+
+            for rep in 0..40 {
+                flipped.clear();
+                realized.clear();
+                for (idx, &d) in pairs.iter().enumerate() {
+                    let flip = rng.next_u64() & 1 != 0;
+                    flipped.push(if flip { -d } else { d });
+                    realized.push(if flip {
+                        exact_eval.neg_lr[idx]
+                    } else {
+                        exact_eval.pos_lr[idx]
+                    });
+                }
+                let expected = evaluate_aa_standing_series_with_metric(
+                    &format!("parity-{label}-{rep}"),
+                    &flipped,
+                    metric,
+                    &stats_cfg,
+                );
+                let actual = exact_eval.evaluate_realized(&realized).unwrap_or(expected);
+                assert_eq!(
+                    actual, expected,
+                    "fast A/A replicate evaluator diverged on {label} rep {rep}"
+                );
+            }
+        }
     }
 }

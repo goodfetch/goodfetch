@@ -169,13 +169,9 @@ impl Excepted {
 
     /// The lists that take back the generic selector at `at`.
     fn get(&self, at: usize) -> ListSet {
-        if self.0.is_empty() {
-            return ListSet::default();
-        }
-        match self.0.binary_search_by_key(&at, |(position, _)| *position) {
-            Ok(index) => self.0[index].1,
-            Err(_) => ListSet::default(),
-        }
+        self.0
+            .binary_search_by_key(&at, |(position, _)| *position)
+            .map_or_else(|_| ListSet::default(), |index| self.0[index].1)
     }
 
     /// Heap bytes held by the slice beyond `size_of::<Self>()`.

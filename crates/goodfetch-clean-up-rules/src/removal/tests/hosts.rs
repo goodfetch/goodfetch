@@ -12,7 +12,7 @@ use super::{
     selector,
 };
 use crate::generic::GENERIC_PROBE;
-use crate::list::List;
+use crate::list::{List, ListSet};
 use crate::matching::Choices;
 use crate::rules::{
     ADS_GENERIC_HIDE, ANNOYANCES_GENERIC_HIDE, FilterLists, ListTexts, TRACKERS_GENERIC_HIDE,
@@ -179,11 +179,11 @@ fn two_sets_of_lists_on_one_host_get_their_own_rule_lists() {
 }
 
 /// A cached host with no host-specific rules stays within `F1.host_cache_bytes`'s
-/// per-host budget (`705_536 / 1_024 = 689` bytes for B4 `many_hosts`'s 18-byte
+/// per-host limit (`689_152 / 1_024 = 673` bytes for B4 `many_hosts`'s 18-byte
 /// hostnames and 71-byte `sha256:` version digest).
 #[test]
-fn host_cache_per_host_footprint_stays_within_f1_budget() {
-    const F1_MANY_HOSTS_BYTES_PER_HOST: u64 = 705_536 / 1_024;
+fn host_cache_per_host_footprint_stays_within_f1_limit() {
+    const F1_MANY_HOSTS_BYTES_PER_HOST: u64 = 689_152 / 1_024;
     const VERSION: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
     let hosts = HostCache::new(1_024);
@@ -206,25 +206,31 @@ fn host_cache_per_host_footprint_stays_within_f1_budget() {
     assert_eq!(hosts.entries(), 1);
     assert!(
         hosts.bytes() <= F1_MANY_HOSTS_BYTES_PER_HOST,
-        "per-host cache footprint {} B exceeds F1 budget of {} B/host",
+        "per-host cache footprint {} B exceeds F1 limit of {} B/host",
         hosts.bytes(),
         F1_MANY_HOSTS_BYTES_PER_HOST,
     );
 }
 
-/// Live and removal-only generic selector exceptions — including one selector
-/// excepted across multiple lists — match the reference on both cache miss and
-/// cache hit, and their stored entries are accounted in `HostCache::bytes`.
+/// Live and removal-only generic selector exceptions — including a selector
+/// excepted across all defining lists and a selector excepted in only one of
+/// two defining lists — match the reference on both cache miss and cache hit.
 #[test]
 fn host_cache_applies_live_and_removal_only_generic_exceptions_across_lists() {
     let lists = FilterLists::compile(&ListTexts {
         ads: concat!(
             "##div[data-ad-live]\n",
             "##div[data-shared]\n",
+            "##div[data-partial]\n",
             "news.example#@#div[data-ad-live]\n",
             "news.example#@#div[data-shared]\n",
+            "news.example#@#div[data-partial]\n",
         ),
-        trackers: concat!("##div[data-shared]\n", "news.example#@#div[data-shared]\n",),
+        trackers: concat!(
+            "##div[data-shared]\n",
+            "##div[data-partial]\n",
+            "news.example#@#div[data-shared]\n",
+        ),
         annoyances: concat!(
             "! *** easylist:easylist_cookie/easylist_cookie_general_hide.txt ***\n",
             "##div[data-cookie-kept]\n",
@@ -236,6 +242,7 @@ fn host_cache_applies_live_and_removal_only_generic_exceptions_across_lists() {
     let html = page(concat!(
         r#"<div data-ad-live>live</div>"#,
         r#"<div data-shared>shared</div>"#,
+        r#"<div data-partial>partial</div>"#,
         r#"<div data-cookie-kept>cookie-kept</div>"#,
         r#"<div data-cookie-removed>cookie-removed</div>"#,
         r#"<p>kept</p>"#,
@@ -257,6 +264,13 @@ fn host_cache_applies_live_and_removal_only_generic_exceptions_across_lists() {
         &work,
     );
 
+    let partial_credit = |entry: &Cleaned| {
+        entry
+            .removed
+            .iter()
+            .find(|removed| removed.rule == "div[data-partial]")
+            .and_then(|removed| removed.list)
+    };
     assert_eq!(
         cleaned
             .iter()
@@ -268,35 +282,68 @@ fn host_cache_applies_live_and_removal_only_generic_exceptions_across_lists() {
             "A page kept",
         ]
     );
+    assert_eq!(
+        cleaned.iter().map(partial_credit).collect::<Vec<_>>(),
+        [Some(List::Trackers), Some(List::Trackers), Some(List::Ads)]
+    );
     assert_eq!(cleaned, by_reference(&pages, &lists, &every_list()));
     assert_eq!(
         (work.read(Row::PageRuleListBuilds), hosts.entries()),
         (2, 2)
     );
+}
 
-    let excepted_only = HostCache::new(1_024);
-    let _ = clean_all(
-        super::super::remove,
-        &pages[..1],
-        &lists,
-        &every_list(),
-        &excepted_only,
-        &CountedWork::default(),
-    );
-    let plain_only = HostCache::new(1_024);
-    let _ = clean_all(
-        super::super::remove,
-        &pages[2..3],
-        &lists,
-        &every_list(),
-        &plain_only,
-        &CountedWork::default(),
-    );
-    assert!(
-        excepted_only.bytes() > plain_only.bytes(),
-        "excepted host ({} B) should account for more bytes than plain host ({} B)",
-        excepted_only.bytes(),
-        plain_only.bytes(),
+/// Generic selector exceptions stored in a host's live and removal-only tables
+/// add their exact slice size to `HostCache::bytes`.
+#[test]
+fn host_cache_bytes_accounts_for_generic_exception_entries() {
+    let with_generic = FilterLists::compile(&ListTexts {
+        ads: concat!(
+            "##div[data-ad-live]\n",
+            "##div[data-shared]\n",
+            "news.example#@#div[data-ad-live]\n",
+            "news.example#@#div[data-shared]\n",
+        ),
+        trackers: concat!("##div[data-shared]\n", "news.example#@#div[data-shared]\n",),
+        annoyances: concat!(
+            "! *** easylist:easylist_cookie/easylist_cookie_general_hide.txt ***\n",
+            "##div[data-cookie-kept]\n",
+            "news.example#@#div[data-cookie-kept]\n",
+        ),
+        unbreak: "",
+    });
+    let without_generic = FilterLists::compile(&ListTexts {
+        ads: concat!(
+            "news.example#@#div[data-ad-live]\n",
+            "news.example#@#div[data-shared]\n",
+        ),
+        trackers: "news.example#@#div[data-shared]\n",
+        annoyances: concat!(
+            "! *** easylist:easylist_cookie/easylist_cookie_general_hide.txt ***\n",
+            "news.example#@#div[data-cookie-kept]\n",
+        ),
+        unbreak: "",
+    });
+    let html = page("<p>kept</p>");
+    let pages = [("https://news.example/first", html.as_str())];
+    let measure = |filter_lists: &FilterLists| {
+        let hosts = HostCache::new(1_024);
+        let _ = clean_all(
+            super::super::remove,
+            &pages,
+            filter_lists,
+            &every_list(),
+            &hosts,
+            &CountedWork::default(),
+        );
+        hosts.bytes()
+    };
+
+    let [with_bytes, without_bytes] = [&with_generic, &without_generic].map(measure);
+
+    assert_eq!(
+        with_bytes - without_bytes,
+        3 * size_of::<(usize, ListSet)>() as u64,
     );
 }
 

@@ -77,12 +77,6 @@ from goodfetch_collie_client.generated.errors import (
     InternalError,
     SettingInvalidError,
 )
-from goodfetch_collie_client.generated.models import (
-    ModelUsage,
-    RunOrigin,
-    SettingLimit,
-    SettingsLayer,
-)
 from goodfetch_collie_client.goodfetch_error import (
     BaseGoodfetchError,
     GoodfetchError,
@@ -96,6 +90,7 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client._relink import ChannelRelinking, Resumable
     from goodfetch_collie_client.generated.errors import ErrorGroup
+    from goodfetch_collie_client.generated.models import ModelUsage, SettingLimit
     from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields
 
 _Field = TypeVar("_Field")
@@ -636,6 +631,12 @@ class Channel:
             await self._wait_until(waiter, left_the_queue)
         if left_the_queue():
             return
+        from goodfetch_collie_client.generated.models import (
+            RunOrigin,
+            SettingLimit,
+            SettingsLayer,
+        )
+
         limit = SettingLimit(
             key=deadline.key,
             value=deadline.value,
@@ -1352,7 +1353,8 @@ def error_of_reply(
     """
     message = error.get("message")
     text = message if isinstance(message, str) else "the engine failed the call"
-    details = object_members(error.get("data")) or {}
+    raw_details = object_members(error.get("data"))
+    details: dict[str, object] = {} if raw_details is None else dict(raw_details)
     code = details.pop("code", None)
     retryable = details.pop("retryable", None)
     fields = _fields_of_data(details)
@@ -1434,12 +1436,18 @@ def _setting_limit(value: object) -> SettingLimit | None:
         isinstance(members.get("key"), str) and isinstance(members.get("layer"), str)
     ):
         return None
+    from goodfetch_collie_client.generated.models import SettingLimit
+
     return result_of(SettingLimit, members)
 
 
 def _model_usage(value: object) -> ModelUsage | None:
     members = object_members(value)
-    return None if members is None else result_of(ModelUsage, members)
+    if members is None:
+        return None
+    from goodfetch_collie_client.generated.models import ModelUsage
+
+    return result_of(ModelUsage, members)
 
 
 def _take(

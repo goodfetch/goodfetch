@@ -7,11 +7,16 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Final, TypeAlias, TypedDict, cast
 
 from pydantic import BaseModel
 
-from .models import BrowserLaunchParams, BrowserLaunchResult, ChallengeSolveParams, ChallengeSolveResult, CodeReadParams, CodeReadResult, DecisionDecideParams, DecisionDecideResult, ExtractContentParams, ExtractContentResult, ModelCompleteParams, ModelCompleteResult, NotificationSendParams, NotificationSendResult, ProxyAcquireParams, ProxyAcquireResult, SampleStorePutParams, SampleStorePutResult, SearchQueryParams, SearchQueryResult, SecretResolveParams, SecretResolveResult
+
+def _load_model(module_name: str, attr_name: str) -> type[BaseModel]:
+    import importlib
+
+    module = importlib.import_module(module_name)
+    return cast("type[BaseModel]", getattr(module, attr_name))
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,143 +27,207 @@ class SdkHandlerSpec:
     kind: str
     method: str
     wire_method: str
-    params_type: type[BaseModel]
-    result_type: type[BaseModel]
+    params_type_name: str
+    result_type_name: str
     handler_failed_code: str
     unavailable_code: str
     none_means_delivered: bool = False
+    params_module: str = "goodfetch_collie_client.generated.models"
+    result_module: str = "goodfetch_collie_client.generated.models"
 
-AsyncBrowserHandler: TypeAlias = Callable[[BrowserLaunchParams], Awaitable[BrowserLaunchResult]]
-"""Supplies a Session's browser in place of the built-in browser launcher.
+    @property
+    def params_type(self) -> type[BaseModel]:
+        """The generated Pydantic model for this handler's request params."""
+        return _load_model(self.params_module, self.params_type_name)
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    @property
+    def result_type(self) -> type[BaseModel]:
+        """The generated Pydantic model for this handler's result."""
+        return _load_model(self.result_module, self.result_type_name)
 
-BrowserHandler: TypeAlias = Callable[[BrowserLaunchParams], BrowserLaunchResult]
-"""Supplies a Session's browser in place of the built-in browser launcher.
+if TYPE_CHECKING:
+    from .models import BrowserLaunchParams, BrowserLaunchResult, ChallengeSolveParams, ChallengeSolveResult, CodeReadParams, CodeReadResult, DecisionDecideParams, DecisionDecideResult, ExtractContentParams, ExtractContentResult, ModelCompleteParams, ModelCompleteResult, NotificationSendParams, NotificationSendResult, ProxyAcquireParams, ProxyAcquireResult, SampleStorePutParams, SampleStorePutResult, SearchQueryParams, SearchQueryResult, SecretResolveParams, SecretResolveResult
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncBrowserHandler: TypeAlias = Callable[[BrowserLaunchParams], Awaitable[BrowserLaunchResult]]
+    """Supplies a Session's browser in place of the built-in browser launcher.
 
-AsyncChallengeHandler: TypeAlias = Callable[[ChallengeSolveParams], Awaitable[ChallengeSolveResult]]
-"""Solves a page Challenge when `challenge.solver` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    BrowserHandler: TypeAlias = Callable[[BrowserLaunchParams], BrowserLaunchResult]
+    """Supplies a Session's browser in place of the built-in browser launcher.
 
-ChallengeHandler: TypeAlias = Callable[[ChallengeSolveParams], ChallengeSolveResult]
-"""Solves a page Challenge when `challenge.solver` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncChallengeHandler: TypeAlias = Callable[[ChallengeSolveParams], Awaitable[ChallengeSolveResult]]
+    """Solves a page Challenge when `challenge.solver` chooses it.
 
-AsyncCodeHandler: TypeAlias = Callable[[CodeReadParams], Awaitable[CodeReadResult]]
-"""Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    ChallengeHandler: TypeAlias = Callable[[ChallengeSolveParams], ChallengeSolveResult]
+    """Solves a page Challenge when `challenge.solver` chooses it.
 
-CodeHandler: TypeAlias = Callable[[CodeReadParams], CodeReadResult]
-"""Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncCodeHandler: TypeAlias = Callable[[CodeReadParams], Awaitable[CodeReadResult]]
+    """Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
 
-AsyncDecisionHandler: TypeAlias = Callable[[DecisionDecideParams], Awaitable[DecisionDecideResult]]
-"""Picks one of several options for a decision step.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    CodeHandler: TypeAlias = Callable[[CodeReadParams], CodeReadResult]
+    """Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
 
-DecisionHandler: TypeAlias = Callable[[DecisionDecideParams], DecisionDecideResult]
-"""Picks one of several options for a decision step.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncDecisionHandler: TypeAlias = Callable[[DecisionDecideParams], Awaitable[DecisionDecideResult]]
+    """Picks one of several options for a decision step.
 
-AsyncExtractHandler: TypeAlias = Callable[[ExtractContentParams], Awaitable[ExtractContentResult]]
-"""Reads a page's main content in place of the main-content step, on the page Collie is on.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    DecisionHandler: TypeAlias = Callable[[DecisionDecideParams], DecisionDecideResult]
+    """Picks one of several options for a decision step.
 
-ExtractHandler: TypeAlias = Callable[[ExtractContentParams], ExtractContentResult]
-"""Reads a page's main content in place of the main-content step, on the page Collie is on.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncExtractHandler: TypeAlias = Callable[[ExtractContentParams], Awaitable[ExtractContentResult]]
+    """Reads a page's main content in place of the main-content step, on the page Collie is on.
 
-AsyncModelHandler: TypeAlias = Callable[[ModelCompleteParams], Awaitable[ModelCompleteResult]]
-"""Answers model calls for Model references naming this provider.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    ExtractHandler: TypeAlias = Callable[[ExtractContentParams], ExtractContentResult]
+    """Reads a page's main content in place of the main-content step, on the page Collie is on.
 
-ModelHandler: TypeAlias = Callable[[ModelCompleteParams], ModelCompleteResult]
-"""Answers model calls for Model references naming this provider.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncModelHandler: TypeAlias = Callable[[ModelCompleteParams], Awaitable[ModelCompleteResult]]
+    """Answers model calls for Model references naming this provider.
 
-AsyncNotificationHandler: TypeAlias = Callable[[NotificationSendParams], Awaitable[NotificationSendResult | None]]
-"""Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    ModelHandler: TypeAlias = Callable[[ModelCompleteParams], ModelCompleteResult]
+    """Answers model calls for Model references naming this provider.
 
-NotificationHandler: TypeAlias = Callable[[NotificationSendParams], NotificationSendResult | None]
-"""Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncNotificationHandler: TypeAlias = Callable[[NotificationSendParams], Awaitable[NotificationSendResult | None]]
+    """Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
 
-AsyncProxyHandler: TypeAlias = Callable[[ProxyAcquireParams], Awaitable[ProxyAcquireResult]]
-"""Supplies one proxy per Session when `proxy.provider` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    NotificationHandler: TypeAlias = Callable[[NotificationSendParams], NotificationSendResult | None]
+    """Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
 
-ProxyHandler: TypeAlias = Callable[[ProxyAcquireParams], ProxyAcquireResult]
-"""Supplies one proxy per Session when `proxy.provider` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncProxyHandler: TypeAlias = Callable[[ProxyAcquireParams], Awaitable[ProxyAcquireResult]]
+    """Supplies one proxy per Session when `proxy.provider` chooses it.
 
-AsyncSampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], Awaitable[SampleStorePutResult]]
-"""Keeps values by key for the sample operations.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    ProxyHandler: TypeAlias = Callable[[ProxyAcquireParams], ProxyAcquireResult]
+    """Supplies one proxy per Session when `proxy.provider` chooses it.
 
-SampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], SampleStorePutResult]
-"""Keeps values by key for the sample operations.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncSampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], Awaitable[SampleStorePutResult]]
+    """Keeps values by key for the sample operations.
 
-AsyncSearchHandler: TypeAlias = Callable[[SearchQueryParams], Awaitable[SearchQueryResult]]
-"""Answers search queries when `search.provider` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    SampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], SampleStorePutResult]
+    """Keeps values by key for the sample operations.
 
-SearchHandler: TypeAlias = Callable[[SearchQueryParams], SearchQueryResult]
-"""Answers search queries when `search.provider` chooses it.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncSearchHandler: TypeAlias = Callable[[SearchQueryParams], Awaitable[SearchQueryResult]]
+    """Answers search queries when `search.provider` chooses it.
 
-AsyncSecretHandler: TypeAlias = Callable[[SecretResolveParams], Awaitable[SecretResolveResult]]
-"""Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    SearchHandler: TypeAlias = Callable[[SearchQueryParams], SearchQueryResult]
+    """Answers search queries when `search.provider` chooses it.
 
-SecretHandler: TypeAlias = Callable[[SecretResolveParams], SecretResolveResult]
-"""Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncSecretHandler: TypeAlias = Callable[[SecretResolveParams], Awaitable[SecretResolveResult]]
+    """Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    SecretHandler: TypeAlias = Callable[[SecretResolveParams], SecretResolveResult]
+    """Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+_HANDLER_ALIAS_SPECS: Final[Mapping[str, tuple[str, str, str, str, bool, bool]]] = {
+    "AsyncBrowserHandler": ("goodfetch_collie_client.generated.models", "BrowserLaunchParams", "goodfetch_collie_client.generated.models", "BrowserLaunchResult", True, False),
+    "BrowserHandler": ("goodfetch_collie_client.generated.models", "BrowserLaunchParams", "goodfetch_collie_client.generated.models", "BrowserLaunchResult", False, False),
+    "AsyncChallengeHandler": ("goodfetch_collie_client.generated.models", "ChallengeSolveParams", "goodfetch_collie_client.generated.models", "ChallengeSolveResult", True, False),
+    "ChallengeHandler": ("goodfetch_collie_client.generated.models", "ChallengeSolveParams", "goodfetch_collie_client.generated.models", "ChallengeSolveResult", False, False),
+    "AsyncCodeHandler": ("goodfetch_collie_client.generated.models", "CodeReadParams", "goodfetch_collie_client.generated.models", "CodeReadResult", True, False),
+    "CodeHandler": ("goodfetch_collie_client.generated.models", "CodeReadParams", "goodfetch_collie_client.generated.models", "CodeReadResult", False, False),
+    "AsyncDecisionHandler": ("goodfetch_collie_client.generated.models", "DecisionDecideParams", "goodfetch_collie_client.generated.models", "DecisionDecideResult", True, False),
+    "DecisionHandler": ("goodfetch_collie_client.generated.models", "DecisionDecideParams", "goodfetch_collie_client.generated.models", "DecisionDecideResult", False, False),
+    "AsyncExtractHandler": ("goodfetch_collie_client.generated.models", "ExtractContentParams", "goodfetch_collie_client.generated.models", "ExtractContentResult", True, False),
+    "ExtractHandler": ("goodfetch_collie_client.generated.models", "ExtractContentParams", "goodfetch_collie_client.generated.models", "ExtractContentResult", False, False),
+    "AsyncModelHandler": ("goodfetch_collie_client.generated.models", "ModelCompleteParams", "goodfetch_collie_client.generated.models", "ModelCompleteResult", True, False),
+    "ModelHandler": ("goodfetch_collie_client.generated.models", "ModelCompleteParams", "goodfetch_collie_client.generated.models", "ModelCompleteResult", False, False),
+    "AsyncNotificationHandler": ("goodfetch_collie_client.generated.models", "NotificationSendParams", "goodfetch_collie_client.generated.models", "NotificationSendResult", True, True),
+    "NotificationHandler": ("goodfetch_collie_client.generated.models", "NotificationSendParams", "goodfetch_collie_client.generated.models", "NotificationSendResult", False, True),
+    "AsyncProxyHandler": ("goodfetch_collie_client.generated.models", "ProxyAcquireParams", "goodfetch_collie_client.generated.models", "ProxyAcquireResult", True, False),
+    "ProxyHandler": ("goodfetch_collie_client.generated.models", "ProxyAcquireParams", "goodfetch_collie_client.generated.models", "ProxyAcquireResult", False, False),
+    "AsyncSampleStoreHandler": ("goodfetch_collie_client.generated.models", "SampleStorePutParams", "goodfetch_collie_client.generated.models", "SampleStorePutResult", True, False),
+    "SampleStoreHandler": ("goodfetch_collie_client.generated.models", "SampleStorePutParams", "goodfetch_collie_client.generated.models", "SampleStorePutResult", False, False),
+    "AsyncSearchHandler": ("goodfetch_collie_client.generated.models", "SearchQueryParams", "goodfetch_collie_client.generated.models", "SearchQueryResult", True, False),
+    "SearchHandler": ("goodfetch_collie_client.generated.models", "SearchQueryParams", "goodfetch_collie_client.generated.models", "SearchQueryResult", False, False),
+    "AsyncSecretHandler": ("goodfetch_collie_client.generated.models", "SecretResolveParams", "goodfetch_collie_client.generated.models", "SecretResolveResult", True, False),
+    "SecretHandler": ("goodfetch_collie_client.generated.models", "SecretResolveParams", "goodfetch_collie_client.generated.models", "SecretResolveResult", False, False),
+}
+
+
+def __getattr__(name: str) -> object:
+    """Lazily resolves handler `TypeAlias` objects without eager `models` import."""
+    spec = _HANDLER_ALIAS_SPECS.get(name)
+    if spec is None:
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
+    params_mod, params_name, result_mod, result_name, is_async, optional_none = spec
+    import collections.abc
+    import importlib
+
+    params_type = getattr(importlib.import_module(params_mod), params_name)
+    result_type = getattr(importlib.import_module(result_mod), result_name)
+    return_type = result_type | None if optional_none else result_type
+    callable_cls = collections.abc.__dict__["Callable"]
+    awaitable_cls = collections.abc.__dict__["Awaitable"]
+    alias: object = (
+        callable_cls[[params_type], awaitable_cls[return_type]]
+        if is_async
+        else callable_cls[[params_type], return_type]
+    )
+    globals()[name] = alias
+    return alias
 
 
 class AsyncSdkHandlerOptions(TypedDict, total=False):
@@ -199,120 +268,142 @@ SDK_HANDLER_SPECS: Final[tuple[SdkHandlerSpec, ...]] = (
         kind="browser",
         method="launch",
         wire_method="browser.launch",
-        params_type=BrowserLaunchParams,
-        result_type=BrowserLaunchResult,
+        params_type_name="BrowserLaunchParams",
+        result_type_name="BrowserLaunchResult",
         handler_failed_code="browser_handler_failed",
         unavailable_code="browser_backend_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="challenge_solvers",
         kind="challenge",
         method="solve",
         wire_method="challenge.solve",
-        params_type=ChallengeSolveParams,
-        result_type=ChallengeSolveResult,
+        params_type_name="ChallengeSolveParams",
+        result_type_name="ChallengeSolveResult",
         handler_failed_code="challenge_handler_failed",
         unavailable_code="challenge_solver_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="code_sources",
         kind="code",
         method="read",
         wire_method="code.read",
-        params_type=CodeReadParams,
-        result_type=CodeReadResult,
+        params_type_name="CodeReadParams",
+        result_type_name="CodeReadResult",
         handler_failed_code="code_handler_failed",
         unavailable_code="code_source_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="decision_providers",
         kind="decision",
         method="decide",
         wire_method="decision.decide",
-        params_type=DecisionDecideParams,
-        result_type=DecisionDecideResult,
+        params_type_name="DecisionDecideParams",
+        result_type_name="DecisionDecideResult",
         handler_failed_code="decision_handler_failed",
         unavailable_code="decision_provider_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="extractors",
         kind="extract",
         method="content",
         wire_method="extract.content",
-        params_type=ExtractContentParams,
-        result_type=ExtractContentResult,
+        params_type_name="ExtractContentParams",
+        result_type_name="ExtractContentResult",
         handler_failed_code="extract_handler_failed",
         unavailable_code="extractor_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="model_providers",
         kind="model",
         method="complete",
         wire_method="model.complete",
-        params_type=ModelCompleteParams,
-        result_type=ModelCompleteResult,
+        params_type_name="ModelCompleteParams",
+        result_type_name="ModelCompleteResult",
         handler_failed_code="model_handler_failed",
         unavailable_code="model_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="notification_channels",
         kind="notification",
         method="send",
         wire_method="notification.send",
-        params_type=NotificationSendParams,
-        result_type=NotificationSendResult,
+        params_type_name="NotificationSendParams",
+        result_type_name="NotificationSendResult",
         handler_failed_code="notification_handler_failed",
         unavailable_code="notification_channel_unavailable",
         none_means_delivered=True,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="proxy_providers",
         kind="proxy",
         method="acquire",
         wire_method="proxy.acquire",
-        params_type=ProxyAcquireParams,
-        result_type=ProxyAcquireResult,
+        params_type_name="ProxyAcquireParams",
+        result_type_name="ProxyAcquireResult",
         handler_failed_code="proxy_handler_failed",
         unavailable_code="proxy_provider_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="sample_stores",
         kind="sample_store",
         method="put",
         wire_method="sample_store.put",
-        params_type=SampleStorePutParams,
-        result_type=SampleStorePutResult,
+        params_type_name="SampleStorePutParams",
+        result_type_name="SampleStorePutResult",
         handler_failed_code="sample_store_handler_failed",
         unavailable_code="sample_store_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="search_providers",
         kind="search",
         method="query",
         wire_method="search.query",
-        params_type=SearchQueryParams,
-        result_type=SearchQueryResult,
+        params_type_name="SearchQueryParams",
+        result_type_name="SearchQueryResult",
         handler_failed_code="search_handler_failed",
         unavailable_code="search_provider_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
     SdkHandlerSpec(
         option="secret_providers",
         kind="secret",
         method="resolve",
         wire_method="secret.resolve",
-        params_type=SecretResolveParams,
-        result_type=SecretResolveResult,
+        params_type_name="SecretResolveParams",
+        result_type_name="SecretResolveResult",
         handler_failed_code="secret_handler_failed",
         unavailable_code="secret_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
 )

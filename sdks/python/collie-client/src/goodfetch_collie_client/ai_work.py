@@ -14,18 +14,33 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar
 
 from goodfetch_collie_client.generated.errors import NotVerifiedError
-from goodfetch_collie_client.generated.models import Reported
 from goodfetch_collie_client.generated.open_values import Claim
 from goodfetch_collie_client.goodfetch_error import runtime_message
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from goodfetch_collie_client.generated.models import AxisReason, StopReason
+    from goodfetch_collie_client.generated.models import (
+        AxisReason,
+        Reported,
+        StopReason,
+    )
     from goodfetch_collie_client.generated.open_values import Verdict
     from goodfetch_collie_client.json_values import JSONValue
 
 __all__ = ["AIWorkResult", "Claim", "Ended", "Finished", "Reported", "Stopped"]
+
+
+def __getattr__(name: str) -> object:
+    """Lazily resolves re-exported generated models on attribute access."""
+    if name == "Reported":
+        from goodfetch_collie_client.generated.models import Reported
+
+        globals()["Reported"] = Reported
+        return Reported
+    message = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(message)
+
 
 _Output = TypeVar("_Output", covariant=True)
 

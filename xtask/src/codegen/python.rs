@@ -218,7 +218,6 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     allow_unknown_fields(&mut input);
     subclass_kind_values(&mut input);
     let mut files = vec![
-        ("__init__.py", init(layer)),
         ("connection.py", connection(layer)),
         ("operations.py", operations(layer)),
         ("events.py", events(layer)),
@@ -252,6 +251,12 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             Product::Foxhound => mcp_tools::foxhound_file()?,
         },
     ));
+    let mut submodules: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|(name, _)| name.strip_suffix(".py"))
+        .collect();
+    submodules.insert("models");
+    files.insert(0, ("__init__.py", init(layer, &submodules)));
     Ok(Generated {
         files,
         types: TypesFile {
@@ -321,23 +326,41 @@ fn header(summary: &str) -> String {
     )
 }
 
-/// The import lines of the models `names`: the layer's own from `.models`,
-/// Collie's from the client package.
-fn model_imports(layer: &Layer, names: &BTreeSet<String>) -> String {
+/// The import lines of the models `names`, indented by `indent`: the layer's
+/// own from `.models`, Collie's from the client package.
+fn model_imports_indented(layer: &Layer, names: &BTreeSet<String>, indent: &str) -> String {
     let (collie, own): (Vec<&String>, Vec<&String>) =
         names.iter().partition(|name| layer.is_collie_type(name));
     let mut text = String::new();
     if !collie.is_empty() {
         let _ = writeln!(
             text,
-            "from {CLIENT_PACKAGE}.models import {}",
+            "{indent}from {CLIENT_PACKAGE}.models import {}",
             join(&collie)
         );
     }
     if !own.is_empty() {
-        let _ = writeln!(text, "from .models import {}", join(&own));
+        let _ = writeln!(text, "{indent}from .models import {}", join(&own));
     }
     text
+}
+
+/// The lazy runtime import line for one model `name`, indented by `indent`.
+fn single_model_import(layer: &Layer, name: &str, indent: &str) -> String {
+    if layer.is_collie_type(name) {
+        format!("{indent}from {CLIENT_PACKAGE}.models import {name}\n")
+    } else {
+        format!("{indent}from .models import {name}\n")
+    }
+}
+
+/// The Python module path that defines `name` for `layer`.
+fn model_module(layer: &Layer, name: &str) -> String {
+    if layer.is_collie_type(name) {
+        format!("{CLIENT_PACKAGE}.models")
+    } else {
+        format!("{}.models", own_package(layer.product))
+    }
 }
 
 fn join(names: &[&String]) -> String {
@@ -497,11 +520,19 @@ fn shared_types(layer: &Layer) -> String {
     text
 }
 
-fn init(layer: &Layer) -> String {
-    header(&format!(
+fn init(layer: &Layer, submodules: &BTreeSet<&str>) -> String {
+    let mut text = header(&format!(
         "The layer generated from {}'s entries of the catalog (ADR 0095).",
         layer.product.name()
-    ))
+    ));
+    text.push_str(
+        "\nfrom typing import Final\n\n_SUBMODULES: Final[frozenset[str]] = frozenset({\n",
+    );
+    for name in submodules {
+        let _ = writeln!(text, "    {name:?},");
+    }
+    text.push_str("})\n\n\ndef __getattr__(name: str) -> object:\n    \"\"\"Lazily loads a generated submodule on attribute access.\"\"\"\n    if name in _SUBMODULES:\n        import importlib\n\n        module = importlib.import_module(f\"{__name__}.{name}\")\n        globals()[name] = module\n        return module\n    message = f\"module {__name__!r} has no attribute {name!r}\"\n    raise AttributeError(message)\n");
+    text
 }
 
 /// What a package's runtime opens a Connection with. Collie's client
@@ -573,7 +604,9 @@ fn operations(layer: &Layer) -> String {
     let mut text = header(&format!(
         "{product}'s operations, each an async method and a sync one (ADR 0038)."
     ));
-    text.push_str("\nfrom collections.abc import Mapping\nfrom typing import Final, Literal\n\n");
+    text.push_str(
+        "\nfrom collections.abc import Mapping\nfrom typing import TYPE_CHECKING, Final, Literal\n\n",
+    );
     let returns = sent().next().is_some();
     if deprecates {
         text.push_str("from typing_extensions import deprecated\n\n");
@@ -622,6 +655,7 @@ fn operations(layer: &Layer) -> String {
                 warned.insert(settings::WARN_DEPRECATED_SETTINGS);
                 body.push_str(&settings::raw_settings_check());
             }
+            body.push_str(&single_model_import(layer, result, "        "));
             let _ = writeln!(
                 body,
                 "        return result_of({result}, {}self._caller.call({:?}, params))",
@@ -631,17 +665,17 @@ fn operations(layer: &Layer) -> String {
         }
     }
     text.push_str(&markers_import(&warned));
-    let imports = model_imports(layer, &types);
-    if !imports.is_empty() {
-        text.push('\n');
-        text.push_str(&imports);
-    }
     if warned.contains(settings::WARN_DEPRECATED_SETTINGS) {
         let _ = writeln!(
             text,
             "from .settings import {}",
             settings::DEPRECATED_SETTINGS
         );
+    }
+    let imports = model_imports_indented(layer, &types, "    ");
+    if !imports.is_empty() {
+        text.push_str("\nif TYPE_CHECKING:\n");
+        text.push_str(&imports);
     }
     text.push_str(&body);
     text.push_str(&registries(
@@ -711,27 +745,22 @@ fn registries<'a>(
 
 fn events(layer: &Layer) -> String {
     let product = layer.product.name();
-    let types: BTreeSet<String> = layer
-        .events
-        .iter()
-        .map(|event| event.payload.0.clone())
-        .collect();
     let mut text = header(&format!("The registry of {product}'s events (ADR 0038)."));
-    text.push_str("\nfrom collections.abc import Mapping\nfrom typing import Final\n\nfrom pydantic import BaseModel\n");
-    let imports = model_imports(layer, &types);
-    if !imports.is_empty() {
-        text.push('\n');
-        text.push_str(&imports);
-    }
-    text.push_str("\nEVENTS: Final[Mapping[str, type[BaseModel]]] = {\n");
-    for event in &layer.events {
-        let _ = writeln!(text, "    {:?}: {},", event.name, event.payload.0);
-    }
-    text.push_str("}\n\"\"\"The payload type of each event");
     if layer.events.is_empty() {
-        text.push_str(".\"\"\"\n");
+        text.push_str("\nfrom collections.abc import Mapping\nfrom typing import Final\n\nfrom pydantic import BaseModel\n\nEVENTS: Final[Mapping[str, type[BaseModel]]] = {}\n\"\"\"The payload type of each event.\"\"\"\n");
     } else {
-        text.push_str(":\n\n");
+        text.push_str(
+            "\nfrom collections.abc import Iterator, Mapping\nfrom typing import Final, cast\n\nfrom pydantic import BaseModel\n\n\nclass _LazyEventModels(Mapping[str, type[BaseModel]]):\n    \"\"\"Defers importing generated models until an event payload class is looked up.\"\"\"\n\n    def __init__(self, entries: Mapping[str, tuple[str, str]]) -> None:\n        self._entries = entries\n        self._cache: dict[str, type[BaseModel]] = {}\n\n    def __getitem__(self, key: str) -> type[BaseModel]:\n        cached = self._cache.get(key)\n        if cached is not None:\n            return cached\n        module_name, attr_name = self._entries[key]\n        import importlib\n\n        module = importlib.import_module(module_name)\n        model = cast(\"type[BaseModel]\", getattr(module, attr_name))\n        self._cache[key] = model\n        return model\n\n    def __iter__(self) -> Iterator[str]:\n        return iter(self._entries)\n\n    def __len__(self) -> int:\n        return len(self._entries)\n\n\nEVENTS: Final[Mapping[str, type[BaseModel]]] = _LazyEventModels({\n",
+        );
+        for event in &layer.events {
+            let module = model_module(layer, &event.payload.0);
+            let _ = writeln!(
+                text,
+                "    {:?}: ({module:?}, {:?}),",
+                event.name, event.payload.0
+            );
+        }
+        text.push_str("})\n\"\"\"The payload type of each event:\n\n");
         for event in &layer.events {
             let _ = writeln!(
                 text,
@@ -829,7 +858,7 @@ const TYPED_DETAILS_DOC: &str = "The code's details, typed; `None` when they lac
 /// when its details name one, as a point in time or a duration, and its
 /// `typed_details`
 /// when the catalog names their type.
-fn error_class(code: &ErrorCode, class: &str) -> String {
+fn error_class(layer: &Layer, code: &ErrorCode, class: &str) -> String {
     let (base, description) = if outside_exception(code) {
         (
             BASE_ERROR.to_owned(),
@@ -865,6 +894,7 @@ fn error_class(code: &ErrorCode, class: &str) -> String {
             field,
             "\n    typed_details: {name} | None\n    \"\"\"{TYPED_DETAILS_DOC}\"\"\"\n"
         );
+        set.push_str(&single_model_import(layer, name, "        "));
         let _ = writeln!(
             set,
             "        self.typed_details = details_of({name}, self.details)"
@@ -887,18 +917,25 @@ fn errors(layer: &Layer) -> String {
     ));
     text.push_str("\nfrom collections.abc import Mapping\n");
     text.push_str(&retry_after_types(layer));
-    text.push_str("from typing import Final");
     let detail_types: BTreeSet<String> = layer
         .error_codes
         .iter()
         .filter_map(|code| code.class_details().map(|name| name.0.clone()))
         .collect();
+    if detail_types.is_empty() {
+        text.push_str("from typing import Final");
+    } else {
+        text.push_str("from typing import TYPE_CHECKING, Final");
+    }
     let (details_helper, details_models) = if detail_types.is_empty() {
         (String::new(), String::new())
     } else {
         (
             format!("from {CALLER_MODULE} import details_of\n"),
-            model_imports(layer, &detail_types),
+            format!(
+                "\nif TYPE_CHECKING:\n{}",
+                model_imports_indented(layer, &detail_types, "    ")
+            ),
         )
     };
     match layer.product {
@@ -948,7 +985,7 @@ fn errors(layer: &Layer) -> String {
             continue;
         }
         let class = format!("{}Error", pascal(&code.name));
-        text.push_str(&error_class(code, &class));
+        text.push_str(&error_class(layer, code, &class));
         registry.push((code.name.clone(), class));
     }
     if layer.product == Product::Collie {
@@ -997,51 +1034,88 @@ pub(super) fn plugins(layer: &Layer) -> String {
     }
     if layer.product == Product::Collie {
         text.push_str(
-            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom dataclasses import dataclass\nfrom typing import Final, TypeAlias, TypedDict\n\nfrom pydantic import BaseModel\n",
+            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom dataclasses import dataclass\nfrom typing import TYPE_CHECKING, Final, TypeAlias, TypedDict, cast\n\nfrom pydantic import BaseModel\n",
         );
     } else {
         text.push_str(
-            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom typing import Final, TypeAlias\n",
+            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom typing import TYPE_CHECKING, Final, TypeAlias\n",
         );
         let _ = writeln!(
             text,
             "\nfrom {CLIENT_PACKAGE}.plugins import AsyncSdkHandlerOptions, SdkHandlerOptions, SdkHandlerSpec"
         );
     }
-    let imports = model_imports(layer, &types);
-    if !imports.is_empty() {
-        text.push('\n');
-        text.push_str(&imports);
-    }
     if layer.product == Product::Collie {
         text.push_str(
-            "\n\n@dataclass(frozen=True, slots=True)\nclass SdkHandlerSpec:\n    \"\"\"Generated dispatch metadata for one Plugin kind's SDK handler option.\"\"\"\n\n    option: str\n    kind: str\n    method: str\n    wire_method: str\n    params_type: type[BaseModel]\n    result_type: type[BaseModel]\n    handler_failed_code: str\n    unavailable_code: str\n    none_means_delivered: bool = False\n",
+            "\n\ndef _load_model(module_name: str, attr_name: str) -> type[BaseModel]:\n    import importlib\n\n    module = importlib.import_module(module_name)\n    return cast(\"type[BaseModel]\", getattr(module, attr_name))\n\n\n@dataclass(frozen=True, slots=True)\nclass SdkHandlerSpec:\n    \"\"\"Generated dispatch metadata for one Plugin kind's SDK handler option.\"\"\"\n\n    option: str\n    kind: str\n    method: str\n    wire_method: str\n    params_type_name: str\n    result_type_name: str\n    handler_failed_code: str\n    unavailable_code: str\n    none_means_delivered: bool = False\n    params_module: str = \"goodfetch_collie_client.generated.models\"\n    result_module: str = \"goodfetch_collie_client.generated.models\"\n\n    @property\n    def params_type(self) -> type[BaseModel]:\n        \"\"\"The generated Pydantic model for this handler's request params.\"\"\"\n        return _load_model(self.params_module, self.params_type_name)\n\n    @property\n    def result_type(self) -> type[BaseModel]:\n        \"\"\"The generated Pydantic model for this handler's result.\"\"\"\n        return _load_model(self.result_module, self.result_type_name)\n",
         );
     }
-    for kind in &layer.plugin_kinds {
-        let stem = pascal(&kind.name);
-        if let PluginKindShape::Single(method) = kind.shape() {
-            let result_ann = if kind.name == "notification" {
-                format!("{} | None", method.result.0)
-            } else {
-                method.result.0.clone()
-            };
-            let _ = write!(
-                text,
-                "\nAsync{stem}Handler: TypeAlias = Callable[[{}], Awaitable[{result_ann}]]\n",
-                method.params.0,
-            );
-            text.push_str(&docstring("", &kind.description, kind.stability, None));
-            let _ = write!(
-                text,
-                "\n{stem}Handler: TypeAlias = Callable[[{}], {result_ann}]\n",
-                method.params.0,
-            );
-            text.push_str(&docstring("", &kind.description, kind.stability, None));
+    let imports = model_imports_indented(layer, &types, "    ");
+    if !imports.is_empty() {
+        text.push_str("\nif TYPE_CHECKING:\n");
+        text.push_str(&imports);
+        for kind in &layer.plugin_kinds {
+            let stem = pascal(&kind.name);
+            if let PluginKindShape::Single(method) = kind.shape() {
+                let result_ann = if kind.name == "notification" {
+                    format!("{} | None", method.result.0)
+                } else {
+                    method.result.0.clone()
+                };
+                let _ = write!(
+                    text,
+                    "\n    Async{stem}Handler: TypeAlias = Callable[[{}], Awaitable[{result_ann}]]\n",
+                    method.params.0,
+                );
+                text.push_str(&docstring("    ", &kind.description, kind.stability, None));
+                let _ = write!(
+                    text,
+                    "\n    {stem}Handler: TypeAlias = Callable[[{}], {result_ann}]\n",
+                    method.params.0,
+                );
+                text.push_str(&docstring("    ", &kind.description, kind.stability, None));
+            }
         }
     }
+    push_plugin_lazy_aliases(&mut text, layer);
     push_plugin_options_and_specs(&mut text, layer, product);
     text
+}
+
+fn push_plugin_lazy_aliases(text: &mut String, layer: &Layer) {
+    let mut rows = String::new();
+    for kind in &layer.plugin_kinds {
+        if let PluginKindShape::Single(method) = kind.shape() {
+            let stem = pascal(&kind.name);
+            let params_mod = model_module(layer, &method.params.0);
+            let result_mod = model_module(layer, &method.result.0);
+            let optional_none = if kind.name == "notification" {
+                "True"
+            } else {
+                "False"
+            };
+            let _ = writeln!(
+                rows,
+                "    \"Async{stem}Handler\": ({params_mod:?}, {:?}, {result_mod:?}, {:?}, True, {optional_none}),",
+                method.params.0, method.result.0
+            );
+            let _ = writeln!(
+                rows,
+                "    \"{stem}Handler\": ({params_mod:?}, {:?}, {result_mod:?}, {:?}, False, {optional_none}),",
+                method.params.0, method.result.0
+            );
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    text.push_str(
+        "\n_HANDLER_ALIAS_SPECS: Final[Mapping[str, tuple[str, str, str, str, bool, bool]]] = {\n",
+    );
+    text.push_str(&rows);
+    text.push_str(
+        "}\n\n\ndef __getattr__(name: str) -> object:\n    \"\"\"Lazily resolves handler `TypeAlias` objects without eager `models` import.\"\"\"\n    spec = _HANDLER_ALIAS_SPECS.get(name)\n    if spec is None:\n        message = f\"module {__name__!r} has no attribute {name!r}\"\n        raise AttributeError(message)\n    params_mod, params_name, result_mod, result_name, is_async, optional_none = spec\n    import collections.abc\n    import importlib\n\n    params_type = getattr(importlib.import_module(params_mod), params_name)\n    result_type = getattr(importlib.import_module(result_mod), result_name)\n    return_type = result_type | None if optional_none else result_type\n    callable_cls = collections.abc.__dict__[\"Callable\"]\n    awaitable_cls = collections.abc.__dict__[\"Awaitable\"]\n    alias: object = (\n        callable_cls[[params_type], awaitable_cls[return_type]]\n        if is_async\n        else callable_cls[[params_type], return_type]\n    )\n    globals()[name] = alias\n    return alias\n",
+    );
 }
 
 fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str) {
@@ -1103,9 +1177,11 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
             } else {
                 "False"
             };
+            let params_mod = model_module(layer, &method.params.0);
+            let result_mod = model_module(layer, &method.result.0);
             let _ = writeln!(
                 text,
-                "    SdkHandlerSpec(\n        option={:?},\n        kind={:?},\n        method={:?},\n        wire_method={wire_method:?},\n        params_type={},\n        result_type={},\n        handler_failed_code={:?},\n        unavailable_code={:?},\n        none_means_delivered={none_means_delivered},\n    ),",
+                "    SdkHandlerSpec(\n        option={:?},\n        kind={:?},\n        method={:?},\n        wire_method={wire_method:?},\n        params_type_name={:?},\n        result_type_name={:?},\n        handler_failed_code={:?},\n        unavailable_code={:?},\n        none_means_delivered={none_means_delivered},\n        params_module={params_mod:?},\n        result_module={result_mod:?},\n    ),",
                 kind.option_snake(),
                 kind.name,
                 snake(&method.name),

@@ -13,11 +13,15 @@ its twin.
 from __future__ import annotations
 
 import logging
-from typing import Final
+from typing import TYPE_CHECKING, Final, Literal
 
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.generated.models import LogEvent, LogLevel
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from goodfetch_collie_client.generated.models import LogLevel
 
 __all__ = ["CLIENT_LOGGER", "ENGINE_LOGGER", "RUN_LOGGER", "TRACE"]
 
@@ -42,14 +46,30 @@ TRACE: Final = 5
 Python names no such level; 5 is the one other libraries use for it.
 """
 
-_LEVELS: Final = {
-    LogLevel.error: logging.ERROR,
-    LogLevel.warn: logging.WARNING,
-    LogLevel.info: logging.INFO,
-    LogLevel.debug: logging.DEBUG,
-    LogLevel.trace: TRACE,
+_LEVELS: Final[Mapping[str, int]] = {
+    "error": logging.ERROR,
+    "warn": logging.WARNING,
+    "info": logging.INFO,
+    "debug": logging.DEBUG,
+    "trace": TRACE,
 }
 """The `logging` level each engine level other than `off` is logged at."""
+
+
+def log_level_wire() -> Literal["off", "error", "warn", "info", "debug", "trace"]:
+    """The wire string of the engine log level without importing `generated.models`."""
+    level = logging.getLogger(ENGINE_LOGGER).getEffectiveLevel()
+    if level > logging.CRITICAL:
+        return "off"
+    if level > logging.WARNING:
+        return "error"
+    if level > logging.INFO:
+        return "warn"
+    if level > logging.DEBUG:
+        return "info"
+    if level == logging.DEBUG:
+        return "debug"
+    return "trace"
 
 
 def log_level() -> LogLevel:
@@ -59,18 +79,9 @@ def log_level() -> LogLevel:
     `warn`, `INFO` `info`, `DEBUG` `debug`, and anything below `trace`; a
     level above `CRITICAL` records none of them, so it gives `off`.
     """
-    level = logging.getLogger(ENGINE_LOGGER).getEffectiveLevel()
-    if level > logging.CRITICAL:
-        return LogLevel.off
-    if level > logging.WARNING:
-        return LogLevel.error
-    if level > logging.INFO:
-        return LogLevel.warn
-    if level > logging.DEBUG:
-        return LogLevel.info
-    if level == logging.DEBUG:
-        return LogLevel.debug
-    return LogLevel.trace
+    from goodfetch_collie_client.generated.models import LogLevel
+
+    return LogLevel(log_level_wire())
 
 
 def engine_logger_name(target: str) -> str:
@@ -107,6 +118,8 @@ def log_engine_event(params: object) -> None:
     if members is None:
         return
     try:
+        from goodfetch_collie_client.generated.models import LogEvent
+
         event = result_of(LogEvent, members)
         level = _LEVELS.get(event.level)
         if level is None:

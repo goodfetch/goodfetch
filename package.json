@@ -10,6 +10,7 @@
     "size-limit:json": "pnpm run size-limit:prepare && size-limit --json",
     "size-limit:check": "pnpm run size-limit:prepare && node website/scripts/check-size-limit.mts",
     "bench:ts": "node scripts/bench/ts-sdk-mitata-elu.mts",
+    "bench:py": "uv run python scripts/bench/python-sdk-perf.py",
     "bench:integrations": "node scripts/bench/integrations-n8n-activepieces.mts",
     "bench:airbyte": "uv run python scripts/bench/integration-airbyte.py"
   },

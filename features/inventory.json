@@ -8607,6 +8607,17 @@
       ]
     },
     {
+      "id": "row:AI-46",
+      "kind": "row",
+      "area": 9,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "row:CL-01",
       "kind": "row",
       "area": 13,

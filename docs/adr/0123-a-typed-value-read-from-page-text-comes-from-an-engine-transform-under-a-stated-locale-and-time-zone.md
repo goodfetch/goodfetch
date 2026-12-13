@@ -144,3 +144,9 @@ When an extracted field is a number, an amount's currency or a date, and the pag
   - Each lists this ADR.
 - **The pitfall catalog's D05** closes as Handled. [ADR 0119](0119-every-fetch-tier-decodes-a-crawls-document-as-the-browser-does-a-label-names-the-content-types-its-handler-takes-and-exports-are-utf-8.md) decodes bytes to text before any transform runs.
 - **The `prototype/sdk-api` sketch** holds the two settings in its `settings` files for each language, with a snippet reading a German price and date in its `ai` snippets.
+
+## Evidence belongs to the Record (2026-12-12)
+
+Under [#4879](https://github.com/goodfetch/goodfetch/issues/4879), Records from one observation share request evidence. Each carries only its own field paths, masked inputs, parameters, outcomes and unread reasons, even when two extracts target the same Dataset. Preserve every Value transform actually attempted in order, including a failed conversion after a successful match. Never invent a skipped step. A failed scalar is null with a reason. Keep neighboring values.
+
+Prefer an invariant machine value. For human text use the resolved locale, applicable zone and original observation time where required. Preserve exact precision. Commit time cannot supply a missing observation time and cache origin alone cannot establish independent corroboration.

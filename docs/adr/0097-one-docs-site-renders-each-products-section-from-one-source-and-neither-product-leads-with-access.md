@@ -1,5 +1,11 @@
 # One docs site renders each Product's section from one source, and neither Product leads with access
 
+## Migration evidence (2026-12-12)
+
+Include Webclaw in the recurring coverage review and the migration guides (ADR 0037, [#1529](https://github.com/goodfetch/goodfetch/issues/1529)). Pin the source version and compare the same task before and after the move. Distinguish what ships locally, what requires a hosted service and what invokes a model. A suggestion for a selector, a selector verified on one observation and a Locator resolved again at action time provide different guarantees. Show those differences where they affect the example. Keep performance comparisons with their own evidence under ADR 0025.
+
+## Context
+
 ADR 0084 made Collie and Foxhound two Products under the Goodfetch brand, Foxhound's executable containing Collie's code, and ADR 0090 gave them their names and one Product version. This decision sets how the documentation and `goodfetch.dev` present them.
 
 ADR 0030's site at `goodfetch.dev/docs` gets a section per Product, `/docs/collie/` and `/docs/foxhound/`. Each section is rendered from one source with its own Product's names, so Foxhound's docs contain Collie's as its executable contains Collie's code. A chooser at the docs root asks one question. Each Product leads with what Goodfetch guarantees and runs locally, never with stealth or access. Migration guides follow every leader the SDK API was judged against and every parity reference of ADR 0037, and ADR 0035's wording policy reaches every text published about either Product, under a check.
@@ -105,7 +111,7 @@ Decided in [Docs site and positioning of two Products](https://github.com/goodfe
   | Product | Guides |
   |---|---|
   | Collie | From Playwright; from Stagehand (v4, with a part for v3's `cacheDir`, `llmClient` and `env`); from Browser Use |
-  | Foxhound | From Crawlee (TypeScript and Python); from Scrapy, scrapy-playwright included; from Spider (Rust); from Crawlee with Stagehand |
+  | Foxhound | From Crawlee (TypeScript and Python); from Scrapy, scrapy-playwright included; from Spider (Rust), from Crawlee with Stagehand and from Webclaw |
 
   - Each guide sits in its target Product's section.
   - Crawlee's Stagehand integration accepts Stagehand 3 only, though Stagehand 4.0.0 shipped on 2026-08-10. The Crawlee-with-Stagehand guide therefore covers ADR 0037's V3 rows: a Foxhound handler's page has Collie's AI actions (ADR 0088).

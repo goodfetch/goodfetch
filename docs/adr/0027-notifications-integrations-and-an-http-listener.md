@@ -60,3 +60,13 @@ Evidence: [workflow tools, Airbyte and AI loaders](https://github.com/goodfetch/
 **The HTTP listener** also serves the thin webhook's fetch URL. Being on HTTP, it keeps ADR 0017's `Host` and `Origin` checks. The Console does not read runs through it: it speaks the protocol over its own WebSocket (ADR 0031).
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.
+
+## Compatibility routes and durable Notifications (2026-12-12)
+
+The November proposal for a configurable prefix is superseded. [Jina Reader](https://github.com/goodfetch/goodfetch/issues/4871) returns Markdown at `GET /r/<url>`. [Firecrawl](https://github.com/goodfetch/goodfetch/issues/4767) covers scrape, batch scrape, crawl, map, search and extract. Map depends on CO-73. Translate at the listener against dated client and API evidence. Reject a known unsupported option in Firecrawl's error shape before browser, site or provider work. Keep later runtime failures with each affected item.
+
+Both interfaces stay independently off by default. Require listener bearer authentication, Host checks, Origin validation when present and TLS for remote use. Compatibility clients omit `hello`. Native Clients keep their handshake. ADR 0055 protects a keyed start across promotion. A duplicate returns 409. Reveal a committed job ID only to the same currently authorized principal with identical effective inputs and an unexpired matching key. Unresolved acceptance permits neither a second start nor disclosure of an ID.
+
+Under [#4768](https://github.com/goodfetch/goodfetch/issues/4768), an Integration registration survives restart and authorized handoff until revoked. Return the signing secret to the successful creator once. If lost, revoke and register anew. Recheck authority and destination policy before delivery. Bind attempts to the original registration and signing identity. Reusing the channel name cannot inherit pending events.
+
+Redelivery preserves event identity and signed content. A signature timestamp may change. Resume alone emits no duplicate. Distinct qualifying endings of the same Run have distinct event IDs. A Records-changed Notification carries cumulative counts and an authorized link, without Records or credentials.

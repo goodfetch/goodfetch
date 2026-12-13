@@ -28,6 +28,10 @@ ADR 0010 journals every action an AI decides and lets user code "opt in by decla
 
 ### How a body is judged
 
+**Sending and recovery (2026-12-12).** Commit the sent mark before releasing the first covered command that can change the site. Synchronize it even at effective `sync: never`. Only `sync: off` omits this sync. Withhold the command if its required barrier fails (ADR 0142). A crash can otherwise erase the local evidence of a send that changed the site.
+
+A missing reply, an inconclusive check or a fallback from a Plan gives no permission to repeat a non-repeatable Effect. A protected Gesture can retry under the original deadline only when the engine can establish that no potentially effective input passed through. Preserve uncertain results for reconciliation and keep the explicit repeatability rule below (ADRs 0019, 0029 and 0085).
+
 - **The window.** A declaration writes the Effect's entry in the Effect journal before its body starts. Until the body returns, every command that may change a page or a site is attributed to it: a guarded action's first input, a navigation, a `page.request`, a page function, an AI `act`'s action. Reads and waits never count. In a handler the attempt's commands count; elsewhere, the Run's commands outside any attempt. The first such command marks the entry sent in the Effect journal before it goes out. A `fill` counts, since autosave and search-as-you-type send requests on input and the engine cannot tell which input does: a program prepares the page before the declaration, and the body holds the action that commits the Effect and the reads of its result.
 - **When the engine cannot see every command,** a body counts as sent from its start: while a page of its attempt (or of the Run, outside a handler) has a raw CDP attach open (ADR 0003) or is lent to another library with `page.lend()` (ADR 0089), or while the Run's browser is borrowed and other code drives it too (ADR 0056), as with `run.borrow(page)` (G5).
 - **Done:** the body returned a value the Effect journal keeps. It never runs again under that key.

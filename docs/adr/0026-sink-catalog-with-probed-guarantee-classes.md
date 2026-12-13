@@ -137,3 +137,11 @@ They share one interface and one conformance suite, and earn the class they pass
 - a schema change in mid-run
 
 It runs on every pull request against emulators and containers: LocalStack or RustFS rather than the archived MinIO, Azurite, fake-gcs, Kafka, MongoDB, Elasticsearch. It runs nightly against real accounts, which the owner approves case by case, for Snowflake, BigQuery, Sheets, Drive, Pinecone and the other SaaS destinations.
+
+## Batch replacement and missing Records (2026-12-12)
+
+[#4869](https://github.com/goodfetch/goodfetch/issues/4869) supersedes the #1133 note permitting SQLite replacement regardless of Completeness. Bind the full selection and target version at preparation. Publish in one transaction only after a finished, complete Run with a non-rejected Verdict, a successful final commit and every required delivery accounted for without rejection. Require evidence that any declared useful minimum passed. A complete empty selection can qualify. Changes alone, staged rows or matching counts cannot establish completeness.
+
+Check the expected target version atomically at publication, including delayed delivery and recovery. If B publishes while A waits, A reports a conflict and leaves B intact. Repeating A after a lost acknowledgement must recover its actual outcome without replacing a later publication. Preserve the existing Run fence, Dataset-scoped keys, Record commit times and per-delivery identity. The dated Receipt in [#4766](https://github.com/goodfetch/goodfetch/issues/4766) distinguishes staged, visible, withheld, conflicting, failed and unknown outcomes without adding a delivery guarantee.
+
+Soft deletion in a batch crawl keeps its existing prerequisites. Also require proof of any declared minimum of useful documents. A definitive failure to fetch or parse an admitted sitemap or syndication source makes coverage incomplete even when sources overlap and the minimum passes. This prevents soft deletion and automatic Baseline selection. Keep the missing Records, counts and reason visible. Reevaluate at each actual ending. No implicit minimum or new general veto on a review reason follows. Ordinary deliveries and the Continuous crawl rule for a proven gone URL stay unchanged.

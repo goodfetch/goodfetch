@@ -141,3 +141,13 @@ Each SDK runs on its language's own model: TypeScript async only; Python an asyn
 - **ADR 0037's matrix**: typed and sync Python (SDK-06), page events (SA-18) and the results stream (CO-29) follow this ADR.
 - **Other tickets of the map.** [Mapping the catalog to each language and surface](https://github.com/goodfetch/goodfetch/issues/471) (ADR 0099) generates each event's shape from its declared kind and names the event methods. Collie's page API lists the page's events and the data each carries. Crawl definition and handler context names the helpers that answer crawl requests in Rust. Crawl output in code, [The Run in code](https://github.com/goodfetch/goodfetch/issues/478) (ADR 0102) and [The Agent in Collie's SDK API](https://github.com/goodfetch/goodfetch/issues/474) (ADR 0100) give their sequences' start points.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `concurrency` files for each language and Rust's `blocking` module.
+
+## Connection bounds and selected Runs (2026-12-12)
+
+Apply ADR 0038's dispatch and cancellation rules. The SDK's positive Connection bounds still default to 10,000 pending calls and 64 MiB of queued bytes. Allow one larger message when no bytes wait. Excess fails unsent with `connection_overloaded`. Keep MCP admission separate.
+
+Bound each Session listener independently, by default at 1,024 events, through TypeScript Connection settings or Python and Rust connect options. On overflow drop subsequent matching events, drain held events and end that registration with nonretryable `listener_events_lost` naming the event and count. TypeScript and Python log it. Rust yields it once. Preserve the Subscription, unrelated listeners and Run reads.
+
+[#4769](https://github.com/goodfetch/goodfetch/issues/4769) adds a rule for a selection of independent starts. Expose a distinct planned Run ID for each entry before dispatch. Recheck authority before sending. An unused ID proves no acceptance. After a lost reply keep the ID, report uncertainty and reconcile by authorized reads only. Suppress automatic resubmission even on reconnect. Ordinary single starts remain unchanged.
+
+At the owner applying a selected stop, recheck permission and continuity with the selected Run, including after forwarding. If the ID has been reused after discard or continuity is unproved, require fresh selection. A resume can change the epoch without replacing the Run.

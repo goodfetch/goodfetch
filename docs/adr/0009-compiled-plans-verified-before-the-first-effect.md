@@ -26,3 +26,7 @@ Evidence: [AI-in-the-loop browser frameworks](https://github.com/goodfetch/goodf
 - The check before the first Effect can be switched off per run (ADR 0023); Effects then run marked unverified in the Effect journal.
 - Plans never contain steps for Consent prompts a rule recognises: the engine answers a prompt before each step and its Target fingerprint check, and the recorder leaves such steps out; a step a person keeps after review is theirs (ADR 0048).
 - Before a step's Target fingerprint check, the engine lifts any live-hiding rule that matches its target, so a target hidden by newer Clean-up rules is never Drift (ADR 0047).
+
+## The boundary of a Plan match (2026-12-12)
+
+This replaces the statement above that a Decision provider also checks a matching target during replay. A deterministic match makes zero model calls, even with a calibrated provider or free local model. An independently requested assessment follows ADR 0091 and can neither resolve missing intent nor authorize repeating an Effect. Frozen replay permits no assessment ([#601](https://github.com/goodfetch/goodfetch/issues/601)).

@@ -54,6 +54,8 @@ Decided in [Third-party automation on Foxhound pages, and Collie inside other cr
 
 > Note (owner's decision, 2026-11-11, grilling of decision G-15 of the consolidated review: Q2 answered "Yes, all four" on the grilling's recommended option as put; the wording is the grilling session's, and the owner did not read it): the Stealth row above is amended: a `stealth` Session's page is lent only when its setting allows `Runtime`, as [ADR 0021](0021-standard-access-by-default-and-escalation-by-new-session.md)'s note of that day says.
 
+> Clarified on 2026-12-12 ([#4748](https://github.com/goodfetch/goodfetch/issues/4748)). Only the SDK may lend, with one attachment per Session. Require `stealth.allow_runtime: true` for a stealth Session before issuing an endpoint. Keep other loan restrictions, including Secret input and attended control. On return revoke the endpoint first, then restore shared settings and report the observed result. If restoration is uncertain, suspend Session reuse until successful restoration or closure. Only a proven Page-local failure allows the other Pages to continue.
+
 ### Supported libraries
 
 - **Supported, each with a helper, a guide and conformance cases:** Playwright in TypeScript and Python, Puppeteer in TypeScript, Browser Use in Python.

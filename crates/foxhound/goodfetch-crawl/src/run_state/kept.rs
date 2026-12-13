@@ -229,6 +229,25 @@ impl Kept {
         }
     }
 
+    /// Total bytes currently retained by pending work items (`whole` plus
+    /// uncommitted overlay `known`).
+    pub(super) fn bytes(&self) -> u64 {
+        let whole = self.whole.as_ref().map_or(0, Whole::bytes);
+        let known_table = hash_table_bytes::<(String, Known)>(self.known.capacity());
+        let known_entries: usize = self
+            .known
+            .iter()
+            .map(|(id, known)| {
+                id.len()
+                    + match known {
+                        Known::Pending(leased, _) => text(leased),
+                        Known::InFlight | Known::Gone(_) => 0,
+                    }
+            })
+            .sum();
+        whole.saturating_add(u64::try_from(known_table + known_entries).unwrap_or(u64::MAX))
+    }
+
     /// Removes all pending work items belonging to `domain_key` from memory
     /// after `domain_key` has been handed off to another Partition (ADR 0054).
     pub(super) fn remove_domain(&mut self, domain_key: &str) {
@@ -467,9 +486,10 @@ impl Whole {
         u64::try_from(self.held + tables).unwrap_or(u64::MAX)
     }
 
-    /// Whether they all fit within the budget beside `beside` bytes.
+    /// Whether they all fit within the budget beside `beside` bytes, and the
+    /// governor is not under memory pressure.
     fn within(&self, beside: u64) -> bool {
-        self.bytes().saturating_add(beside) <= self.budget.bytes()
+        !self.budget.under_pressure() && self.bytes().saturating_add(beside) <= self.budget.bytes()
     }
 
     /// The pending work items of `key`, or of every key when `None`, at

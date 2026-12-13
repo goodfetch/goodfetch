@@ -2,9 +2,11 @@
 //! `timeout.sink_write`-bounded delivery on [`Driver`] (ADRs 0026, 0059
 //! and 0080).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::sync::Arc;
 
+use futures_util::stream::{FuturesOrdered, StreamExt as _};
 use goodfetch_dataset::Query;
 use goodfetch_engine::mask::Scope;
 use rusqlite::Connection;
@@ -61,71 +63,256 @@ impl<S: Primitives> Driver<S> {
                 None => None,
             };
             let declared_schema = self.declared_schema(run_file, &dataset)?;
-            while let Some((batch, last)) =
-                self.next_chunk(run_file, &dataset, fields.as_deref(), &mut delivered)?
+            if let Some(early) = self
+                .deliver_dataset_bounded(
+                    run_file,
+                    &run,
+                    &dataset,
+                    fields.as_deref(),
+                    declared_schema.as_ref(),
+                    &mut delivered,
+                    &mut write,
+                )
+                .await?
             {
-                let delivered_before = self.delivered_count;
-                if let Some(early) = self
-                    .write_bounded_or_split(
-                        &run,
-                        &dataset,
-                        declared_schema.as_ref(),
-                        batch,
-                        &mut write,
-                    )
-                    .await
-                {
-                    if matches!(
-                        &early,
-                        Status::Behind { failure, .. }
-                            if failure.kind() == FailureKind::QuotaExhausted
-                    ) && self.delivered_count == delivered_before
-                    {
-                        self.delivered = Some(delivered);
-                    }
-                    return Ok(early);
-                }
-                delivered.insert(dataset.clone(), last);
+                return Ok(early);
             }
         }
         Ok(self.complete_delivery_pass(delivered, rejected_before))
     }
 
-    async fn write_bounded_or_split<F, Fut>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dataset delivery loop threads run identity, schema, cursor and async writer without extra allocations"
+    )]
+    async fn deliver_dataset_bounded<F, Fut>(
+        &mut self,
+        run_file: &Connection,
+        run: &RunCopy,
+        dataset: &str,
+        fields: Option<&[String]>,
+        declared_schema: Option<&Value>,
+        delivered: &mut BTreeMap<String, u64>,
+        write: &mut F,
+    ) -> rusqlite::Result<Option<Status>>
+    where
+        F: FnMut(Batch) -> Fut,
+        Fut: Future<Output = Result<Written, Failure>>,
+    {
+        let delivered_before = self.delivered_count;
+        let mut read_cursor = delivered.clone();
+        let mut in_flight = FuturesOrdered::new();
+        let mut drained = VecDeque::new();
+        let mut eof = false;
+        let mut trailing_missing_dls = Vec::new();
+        let mut other_in_flight_polled = false;
+        loop {
+            if drained.is_empty() {
+                while !eof && in_flight.len() < self.concurrency.limit() {
+                    if !in_flight.is_empty() && !self.has_write_token() {
+                        break;
+                    }
+                    let read = self.read_chunk(run_file, dataset, fields, &mut read_cursor)?;
+                    let Some((records, last)) = read.chunk else {
+                        trailing_missing_dls.extend(read.missing_key_dead_letters);
+                        eof = true;
+                        break;
+                    };
+                    if let Some(behind) = self.acquire_write_token() {
+                        self.preserve_delivered_on_quota(
+                            &behind,
+                            delivered_before,
+                            other_in_flight_polled,
+                            delivered,
+                        );
+                        return Ok(Some(behind));
+                    }
+                    read_cursor.insert(dataset.to_owned(), last);
+                    let records: Arc<[Delivered]> = Arc::from(records);
+                    let records_ref = Arc::clone(&records);
+                    let batch = Batch {
+                        run: run.clone(),
+                        dataset: dataset.to_owned(),
+                        declared_schema: declared_schema.cloned(),
+                        records,
+                    };
+                    let clock = self.clock;
+                    let timeout = self.write_timeout;
+                    let fut = write(batch);
+                    let missing_dls = read.missing_key_dead_letters;
+                    in_flight.push_back(async move {
+                        let result = write_bounded(clock, timeout, fut).await;
+                        (records_ref, missing_dls, last, result)
+                    });
+                }
+            }
+
+            let next_item = if let Some(item) = drained.pop_front() {
+                Some(item)
+            } else {
+                if in_flight.len() > 1 {
+                    other_in_flight_polled = true;
+                }
+                in_flight.next().await
+            };
+            let Some((records_ref, missing_dls, last, result)) = next_item else {
+                break;
+            };
+            self.dead_letters.extend(missing_dls);
+            // Before running sequential `split_rejected_bounded` retries on a
+            // rejected batch, drain any sibling in-flight futures so their
+            // `write_bounded` timers cannot expire while unpolled.
+            if matches!(
+                result,
+                Err(ref failure) if failure.kind() == FailureKind::RejectedRecords
+            ) {
+                while let Some(sibling) = in_flight.next().await {
+                    other_in_flight_polled = true;
+                    drained.push_back(sibling);
+                }
+            }
+            if let Some(early) = self
+                .handle_bounded_result(
+                    run,
+                    dataset,
+                    declared_schema,
+                    records_ref,
+                    last,
+                    result,
+                    delivered,
+                    write,
+                )
+                .await
+            {
+                self.preserve_delivered_on_quota(
+                    &early,
+                    delivered_before,
+                    other_in_flight_polled,
+                    delivered,
+                );
+                return Ok(Some(early));
+            }
+        }
+        if !trailing_missing_dls.is_empty() {
+            self.dead_letters.extend(trailing_missing_dls);
+            if let Some(&skipped_to) = read_cursor.get(dataset) {
+                delivered.insert(dataset.to_owned(), skipped_to);
+            }
+        }
+        Ok(None)
+    }
+
+    fn preserve_delivered_on_quota(
+        &mut self,
+        early: &Status,
+        delivered_before: u64,
+        other_in_flight_polled: bool,
+        delivered: &BTreeMap<String, u64>,
+    ) {
+        if matches!(
+            early,
+            Status::Behind { failure, .. } if failure.kind() == FailureKind::QuotaExhausted
+        ) && self.delivered_count == delivered_before
+            && !other_in_flight_polled
+        {
+            self.delivered = Some(delivered.clone());
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completion handler updates watermark, concurrency and split-on-reject state in one place"
+    )]
+    async fn handle_bounded_result<F, Fut>(
         &mut self,
         run: &RunCopy,
         dataset: &str,
         declared_schema: Option<&Value>,
-        records: Vec<Delivered>,
+        records_ref: Arc<[Delivered]>,
+        last: u64,
+        result: Result<Written, Failure>,
+        delivered: &mut BTreeMap<String, u64>,
         write: &mut F,
     ) -> Option<Status>
     where
         F: FnMut(Batch) -> Fut,
         Fut: Future<Output = Result<Written, Failure>>,
     {
-        if records.is_empty() {
+        match result {
+            Ok(Written::Delivered) => {
+                self.concurrency.record_success();
+                self.delivered_count = self
+                    .delivered_count
+                    .saturating_add(u64::try_from(records_ref.len()).unwrap_or(u64::MAX));
+                self.count_late_deliveries(&records_ref);
+                delivered.insert(dataset.to_owned(), last);
+                None
+            }
+            Ok(Written::Superseded { run_epoch }) => Some(Status::Superseded { run_epoch }),
+            Err(failure) => {
+                if failure.kind() != FailureKind::RejectedRecords {
+                    return Some(self.handle_failure(failure));
+                }
+                if let Some(early) = self
+                    .split_rejected_bounded(
+                        run,
+                        dataset,
+                        declared_schema,
+                        records_ref,
+                        failure,
+                        write,
+                    )
+                    .await
+                {
+                    return Some(early);
+                }
+                delivered.insert(dataset.to_owned(), last);
+                None
+            }
+        }
+    }
+
+    async fn split_rejected_bounded<F, Fut>(
+        &mut self,
+        run: &RunCopy,
+        dataset: &str,
+        declared_schema: Option<&Value>,
+        records: Arc<[Delivered]>,
+        initial_failure: Failure,
+        write: &mut F,
+    ) -> Option<Status>
+    where
+        F: FnMut(Batch) -> Fut,
+        Fut: Future<Output = Result<Written, Failure>>,
+    {
+        if records.len() == 1 {
+            let reason = initial_failure.masked_reason(&self.masks);
+            self.push_dead_letter(run, dataset, records[0].clone(), &reason);
             return None;
         }
-        let mut stack = vec![records];
-        while let Some(mut chunk) = stack.pop() {
+        let mid = records.len() / 2;
+        let left: Arc<[Delivered]> = Arc::from(&records[..mid]);
+        let right: Arc<[Delivered]> = Arc::from(&records[mid..]);
+        let mut stack = vec![right, left];
+        while let Some(chunk) = stack.pop() {
             if let Some(behind) = self.acquire_write_token() {
                 return Some(behind);
             }
+            let count = chunk.len();
+            let records_ref = Arc::clone(&chunk);
             let batch = Batch {
                 run: run.clone(),
                 dataset: dataset.to_owned(),
                 declared_schema: declared_schema.cloned(),
                 records: chunk,
             };
-            let count = batch.records.len();
-            let records_snapshot = batch.records.clone();
             match write_bounded(self.clock, self.write_timeout, write(batch)).await {
                 Ok(Written::Delivered) => {
                     self.concurrency.record_success();
                     self.delivered_count = self
                         .delivered_count
                         .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-                    self.count_late_deliveries(&records_snapshot);
+                    self.count_late_deliveries(&records_ref);
                 }
                 Ok(Written::Superseded { run_epoch }) => {
                     return Some(Status::Superseded { run_epoch });
@@ -134,16 +321,15 @@ impl<S: Primitives> Driver<S> {
                     if failure.kind() != FailureKind::RejectedRecords {
                         return Some(self.handle_failure(failure));
                     }
-                    chunk = records_snapshot;
-                    if chunk.len() == 1 {
-                        let record = chunk.pop().expect("invariant: length checked as 1");
+                    if records_ref.len() == 1 {
                         let reason = failure.masked_reason(&self.masks);
-                        self.push_dead_letter(run, dataset, record, &reason);
+                        self.push_dead_letter(run, dataset, records_ref[0].clone(), &reason);
                     } else {
-                        let mid = chunk.len() / 2;
-                        let right = chunk.split_off(mid);
+                        let mid = records_ref.len() / 2;
+                        let left: Arc<[Delivered]> = Arc::from(&records_ref[..mid]);
+                        let right: Arc<[Delivered]> = Arc::from(&records_ref[mid..]);
                         stack.push(right);
-                        stack.push(chunk);
+                        stack.push(left);
                     }
                 }
             }
@@ -229,13 +415,13 @@ impl<S: Primitives> Driver<S> {
                 run: run.clone(),
                 dataset: entry.dataset.clone(),
                 declared_schema,
-                records: vec![Delivered {
+                records: Arc::from([Delivered {
                     delivery_id: entry.delivery_id.clone(),
                     number: entry.number,
                     committed_at: entry.committed_at.clone(),
                     value: entry.value.clone(),
                     key,
-                }],
+                }]),
             };
             match self.sink.write_with_timeout(&batch, self.write_timeout) {
                 Ok(Written::Delivered) => {

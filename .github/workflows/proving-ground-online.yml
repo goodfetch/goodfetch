@@ -38,9 +38,88 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the Proving ground
-        run: cargo build --release --locked --package goodfetch-proving-ground
+        env:
+          PROVING_GROUND_DEPLOY_ARCH: ${{ vars.PROVING_GROUND_DEPLOY_ARCH || 'amd64' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/deploy
+          if [[ "$PROVING_GROUND_DEPLOY_ARCH" == "arm64" || "$PROVING_GROUND_DEPLOY_ARCH" == "aarch64" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+            rustup target add aarch64-unknown-linux-gnu
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+              cargo build --release --locked --target aarch64-unknown-linux-gnu --package goodfetch-proving-ground
+            cp target/aarch64-unknown-linux-gnu/release/goodfetch-proving-ground target/deploy/goodfetch-proving-ground
+          else
+            cargo build --release --locked --package goodfetch-proving-ground
+            cp target/release/goodfetch-proving-ground target/deploy/goodfetch-proving-ground
+          fi
+      - name: Build pinned GoAway v0.7.0, single xcaddy bundle, Iocaine v3.6.0, HellPot v0.5.4, and arm64 CrowdSec v1.8.3
+        env:
+          PROVING_GROUND_DEPLOY_ARCH: ${{ vars.PROVING_GROUND_DEPLOY_ARCH || 'amd64' }}
+        run: |
+          set -euo pipefail
+          go_arch=amd64
+          rust_target=x86_64-unknown-linux-gnu
+          if [[ "$PROVING_GROUND_DEPLOY_ARCH" == "arm64" || "$PROVING_GROUND_DEPLOY_ARCH" == "aarch64" ]]; then
+            go_arch=arm64
+            rust_target=aarch64-unknown-linux-gnu
+          fi
+          mkdir -p target/deploy
+          go_tmp=$(mktemp -d)
+          trap 'rm -rf "$go_tmp"' EXIT
+          goaway_commit=816d0fef904ecfac9c2d26c7d1ca5c27beeb2f9b # v0.7.0
+          git init "$go_tmp/go-away"
+          git -C "$go_tmp/go-away" fetch --depth 1 https://git.gammaspectra.live/git/go-away.git "$goaway_commit"
+          git -C "$go_tmp/go-away" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$go_tmp/go-away" rev-parse HEAD)" == "$goaway_commit" ]]
+          (
+            cd "$go_tmp/go-away"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/go-away" ./cmd/go-away
+          )
+          GOBIN="$go_tmp/bin" go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.5
+          CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" "$go_tmp/bin/xcaddy" build v2.9.1 \
+            --with github.com/corazawaf/coraza-caddy/v2@v2.6.2 \
+            --with github.com/sjtug/cerberus@v0.5.0 \
+            --with github.com/JasonLovesDoggo/caddy-defender@v0.10.2 \
+            --with github.com/hslatman/caddy-crowdsec-bouncer/http@v0.15.1 \
+            --with github.com/hslatman/caddy-crowdsec-bouncer/appsec@v0.15.1 \
+            --output "$GITHUB_WORKSPACE/target/deploy/xcaddy"
+          hellpot_commit=87b1e6579e1f7be0362699bdcc5f2aaa56df61c1 # v0.5.4
+          git init "$go_tmp/hellpot"
+          git -C "$go_tmp/hellpot" fetch --depth 1 https://github.com/yunginnanet/HellPot.git "$hellpot_commit"
+          git -C "$go_tmp/hellpot" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$go_tmp/hellpot" rev-parse HEAD)" == "$hellpot_commit" ]]
+          (
+            cd "$go_tmp/hellpot"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/hellpot" .
+          )
+          if [[ "$go_arch" == "arm64" ]]; then
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+              cargo install --locked --target "$rust_target" --root "$go_tmp/iocaine-root" --version 3.6.0 iocaine
+            curl -fsSL -o "$go_tmp/crowdsec-vendor.tar.xz" \
+              https://github.com/crowdsecurity/crowdsec/releases/download/v1.8.3/crowdsec-v1.8.3-vendor.tar.xz
+            echo "d8f25f44fe4b863de89e9fc587ecc01e74949fbc3c14d312a122e68aafb5ed75  $go_tmp/crowdsec-vendor.tar.xz" | sha256sum --check --quiet
+            mkdir -p "$go_tmp/crowdsec-src"
+            tar -xJf "$go_tmp/crowdsec-vendor.tar.xz" -C "$go_tmp/crowdsec-src" --strip-components=1
+            (
+              cd "$go_tmp/crowdsec-src"
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=vendor -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/crowdsec" ./cmd/crowdsec
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=vendor -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/cscli" ./cmd/crowdsec-cli
+            )
+          else
+            cargo install --locked --root "$go_tmp/iocaine-root" --version 3.6.0 iocaine
+          fi
+          cp "$go_tmp/iocaine-root/bin/iocaine" "$GITHUB_WORKSPACE/target/deploy/iocaine"
       - name: Deploy
         env:
+          PROVING_GROUND_DEPLOY_ARCH: ${{ vars.PROVING_GROUND_DEPLOY_ARCH || 'amd64' }}
+          PROVING_GROUND_GOAWAY_BIN: target/deploy/go-away
+          PROVING_GROUND_XCADDY_BIN: target/deploy/xcaddy
+          PROVING_GROUND_IOCAINE_BIN: target/deploy/iocaine
+          PROVING_GROUND_HELLPOT_BIN: target/deploy/hellpot
+          PROVING_GROUND_CROWDSEC_BIN: target/deploy/crowdsec
+          PROVING_GROUND_CSCLI_BIN: target/deploy/cscli
           PROVING_GROUND_DEPLOY_HOST: ${{ secrets.PROVING_GROUND_DEPLOY_HOST }}
           PROVING_GROUND_DEPLOY_SSH_KEY: ${{ secrets.PROVING_GROUND_DEPLOY_SSH_KEY }}
           PROVING_GROUND_DEPLOY_KNOWN_HOSTS: ${{ secrets.PROVING_GROUND_DEPLOY_KNOWN_HOSTS }}
@@ -49,11 +128,14 @@ jobs:
           PROVING_GROUND_RECAPTCHA_SECRET: ${{ secrets.PROVING_GROUND_RECAPTCHA_SECRET }}
           PROVING_GROUND_HCAPTCHA_SECRET: ${{ secrets.PROVING_GROUND_HCAPTCHA_SECRET }}
           PROVING_GROUND_ALTCHA_KEY: ${{ secrets.PROVING_GROUND_ALTCHA_KEY }}
+          PROVING_GROUND_CAP_SECRET: ${{ secrets.PROVING_GROUND_CAP_SECRET }}
           PROVING_GROUND_ANUBIS_HS512_SECRET: ${{ secrets.PROVING_GROUND_ANUBIS_HS512_SECRET }}
           PROVING_GROUND_EDGE_SECRET: ${{ secrets.PROVING_GROUND_EDGE_SECRET }}
           PROVING_GROUND_CASTLE_SECRET: ${{ secrets.PROVING_GROUND_CASTLE_SECRET }}
           PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET: ${{ secrets.PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: proving-ground/deploy/deploy.sh target/release/goodfetch-proving-ground
+        run: proving-ground/deploy/deploy.sh target/deploy/goodfetch-proving-ground

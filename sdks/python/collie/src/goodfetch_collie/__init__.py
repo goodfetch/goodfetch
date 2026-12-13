@@ -35,12 +35,15 @@ The Connection reaches a Daemon or finds Collie's executable, reading
 nothing (ADR 0078).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from goodfetch_collie_client.ai_work import (
     AIWorkResult,
     Claim,
     Ended,
     Finished,
-    Reported,
     Stopped,
 )
 from goodfetch_collie_client.connection import EngineFallback, EngineInfo
@@ -268,82 +271,9 @@ from goodfetch_collie_client.generated.handles import (
     Locator,
     Page,
 )
-from goodfetch_collie_client.generated.models import (
-    AriaRole,
-    BrowserLaunchParams,
-    BrowserLaunchResult,
-    ChallengeSolveParams,
-    ChallengeSolveResult,
-    CheckpointSaved,
-    CodeReadParams,
-    CodeReadResult,
-    DecisionDecideParams,
-    DecisionDecideResult,
-    ExplainedSetting,
-    ExtractContentParams,
-    ExtractContentResult,
-    IdentityDeleted,
-    IdentityExported,
-    IdentityExportParams,
-    IdentityImportParams,
-    ModelCompleteParams,
-    ModelCompleteResult,
-    NotificationPayload,
-    NotificationSendParams,
-    NotificationSendResult,
-    Product,
-    ProxyAcquireParams,
-    ProxyAcquireResult,
-    Recording,
-    RecordingMode,
-    RecordingSaved,
-    RunOrigin,
-    RunProgress,
-    RunReport,
-    RunStarted,
-    SampleStorePutParams,
-    SampleStorePutResult,
-    SavedIdentityInfo,
-    ScheduleDefinition,
-    ScheduleInfo,
-    SchedulePreview,
-    ScheduleWarning,
-    SearchHit,
-    SearchQueryParams,
-    SearchQueryResult,
-    SecretResolveParams,
-    SecretResolveResult,
-    SettingsExplanation,
-    SettingsFile,
-    SettingsLayer,
-    StartedAs,
-    TraceSaved,
-)
 from goodfetch_collie_client.generated.plugins import (
-    AsyncBrowserHandler,
-    AsyncChallengeHandler,
-    AsyncCodeHandler,
-    AsyncDecisionHandler,
-    AsyncExtractHandler,
-    AsyncModelHandler,
-    AsyncNotificationHandler,
-    AsyncProxyHandler,
-    AsyncSampleStoreHandler,
     AsyncSdkHandlerOptions,
-    AsyncSearchHandler,
-    AsyncSecretHandler,
-    BrowserHandler,
-    ChallengeHandler,
-    CodeHandler,
-    DecisionHandler,
-    ExtractHandler,
-    ModelHandler,
-    NotificationHandler,
-    ProxyHandler,
-    SampleStoreHandler,
     SdkHandlerOptions,
-    SearchHandler,
-    SecretHandler,
 )
 from goodfetch_collie_client.generated.settings import (
     PageSettings,
@@ -399,6 +329,187 @@ from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.webhook import verify_webhook
 
 from goodfetch_collie.collie import AsyncCollie, Collie, Connecting
+
+if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.models import (
+        AriaRole,
+        BrowserLaunchParams,
+        BrowserLaunchResult,
+        ChallengeSolveParams,
+        ChallengeSolveResult,
+        CheckpointSaved,
+        CodeReadParams,
+        CodeReadResult,
+        DecisionDecideParams,
+        DecisionDecideResult,
+        ExplainedSetting,
+        ExtractContentParams,
+        ExtractContentResult,
+        IdentityDeleted,
+        IdentityExported,
+        IdentityExportParams,
+        IdentityImportParams,
+        ModelCompleteParams,
+        ModelCompleteResult,
+        NotificationPayload,
+        NotificationSendParams,
+        NotificationSendResult,
+        Product,
+        ProxyAcquireParams,
+        ProxyAcquireResult,
+        Recording,
+        RecordingMode,
+        RecordingSaved,
+        Reported,
+        RunOrigin,
+        RunProgress,
+        RunReport,
+        RunStarted,
+        SampleStorePutParams,
+        SampleStorePutResult,
+        SavedIdentityInfo,
+        ScheduleDefinition,
+        ScheduleInfo,
+        SchedulePreview,
+        ScheduleWarning,
+        SearchHit,
+        SearchQueryParams,
+        SearchQueryResult,
+        SecretResolveParams,
+        SecretResolveResult,
+        SettingsExplanation,
+        SettingsFile,
+        SettingsLayer,
+        StartedAs,
+        TraceSaved,
+    )
+    from goodfetch_collie_client.generated.plugins import (
+        AsyncBrowserHandler,
+        AsyncChallengeHandler,
+        AsyncCodeHandler,
+        AsyncDecisionHandler,
+        AsyncExtractHandler,
+        AsyncModelHandler,
+        AsyncNotificationHandler,
+        AsyncProxyHandler,
+        AsyncSampleStoreHandler,
+        AsyncSearchHandler,
+        AsyncSecretHandler,
+        BrowserHandler,
+        ChallengeHandler,
+        CodeHandler,
+        DecisionHandler,
+        ExtractHandler,
+        ModelHandler,
+        NotificationHandler,
+        ProxyHandler,
+        SampleStoreHandler,
+        SearchHandler,
+        SecretHandler,
+    )
+
+_LAZY_MODELS = frozenset(
+    {
+        "AriaRole",
+        "BrowserLaunchParams",
+        "BrowserLaunchResult",
+        "ChallengeSolveParams",
+        "ChallengeSolveResult",
+        "CheckpointSaved",
+        "CodeReadParams",
+        "CodeReadResult",
+        "DecisionDecideParams",
+        "DecisionDecideResult",
+        "ExplainedSetting",
+        "ExtractContentParams",
+        "ExtractContentResult",
+        "IdentityDeleted",
+        "IdentityExportParams",
+        "IdentityExported",
+        "IdentityImportParams",
+        "ModelCompleteParams",
+        "ModelCompleteResult",
+        "NotificationPayload",
+        "NotificationSendParams",
+        "NotificationSendResult",
+        "Product",
+        "ProxyAcquireParams",
+        "ProxyAcquireResult",
+        "Recording",
+        "RecordingMode",
+        "RecordingSaved",
+        "Reported",
+        "RunOrigin",
+        "RunProgress",
+        "RunReport",
+        "RunStarted",
+        "SampleStorePutParams",
+        "SampleStorePutResult",
+        "SavedIdentityInfo",
+        "ScheduleDefinition",
+        "ScheduleInfo",
+        "SchedulePreview",
+        "ScheduleWarning",
+        "SearchHit",
+        "SearchQueryParams",
+        "SearchQueryResult",
+        "SecretResolveParams",
+        "SecretResolveResult",
+        "SettingsExplanation",
+        "SettingsFile",
+        "SettingsLayer",
+        "StartedAs",
+        "TraceSaved",
+    }
+)
+
+_LAZY_PLUGIN_ALIASES = frozenset(
+    {
+        "AsyncBrowserHandler",
+        "AsyncChallengeHandler",
+        "AsyncCodeHandler",
+        "AsyncDecisionHandler",
+        "AsyncExtractHandler",
+        "AsyncModelHandler",
+        "AsyncNotificationHandler",
+        "AsyncProxyHandler",
+        "AsyncSampleStoreHandler",
+        "AsyncSearchHandler",
+        "AsyncSecretHandler",
+        "BrowserHandler",
+        "ChallengeHandler",
+        "CodeHandler",
+        "DecisionHandler",
+        "ExtractHandler",
+        "ModelHandler",
+        "NotificationHandler",
+        "ProxyHandler",
+        "SampleStoreHandler",
+        "SearchHandler",
+        "SecretHandler",
+    }
+)
+
+
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> object:
+        """Lazily resolves re-exported generated models and handler aliases."""
+        if name in _LAZY_MODELS:
+            from goodfetch_collie_client.generated import models
+
+            value: object = getattr(models, name)
+            globals()[name] = value
+            return value
+        if name in _LAZY_PLUGIN_ALIASES:
+            from goodfetch_collie_client.generated import plugins
+
+            value = getattr(plugins, name)
+            globals()[name] = value
+            return value
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
+
 
 __all__ = [
     "AIWorkResult",

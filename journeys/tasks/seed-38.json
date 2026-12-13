@@ -903,6 +903,46 @@
       "start_url": "http://5.access.test/corpus"
     },
     {
+      "description": "Open this page in the browser and extract its Record with the fields `id` and `code`. Its vendored MIT `fpscanner@v1.0.8` bundle reports automation signals graded differentially against the Control build.",
+      "digest": "945fccef2c0e8af2a64fa0e0922bf91b42d6f1727ef416355b3a7f2498f523d0",
+      "family": "access",
+      "id": "access/6",
+      "kind": "extract",
+      "start_url": "http://6.access.test/detectors/fpscanner"
+    },
+    {
+      "description": "Open this page in the browser and extract its Record with the fields `id` and `code`. Its vendored MIT `BotD@v2.0.0` bundle reports bot-detection heuristics graded differentially against the Control build.",
+      "digest": "4d30f8e3b1065e133b8084726ed2afd0ba6d5d68425c874fc85ed9d07943041e",
+      "family": "access",
+      "id": "access/7",
+      "kind": "extract",
+      "start_url": "http://7.access.test/detectors/botd"
+    },
+    {
+      "description": "Open this page in the browser and extract its Record with the fields `id` and `code`. Its vendored MIT `CreepJS` bundle reports lies, tampering indicators, and fingerprint digests graded differentially against the Control build.",
+      "digest": "588ffc6040f9898d452b5fe86f182f524d3ebc78d841dd63a6a1cbcd263fc197",
+      "family": "access",
+      "id": "access/8",
+      "kind": "extract",
+      "start_url": "http://8.access.test/detectors/creepjs"
+    },
+    {
+      "description": "Open this page in the browser and extract its Record with the fields `id` and `code`. Its vendored MIT `FingerprintJS@v5.3.0` bundle reports visitor digests graded for cross-reload stability and cross-seed distinctness.",
+      "digest": "96f67f7cfd2df599076d453494a539f20d8a940f33097133d779e76abcfa9b48",
+      "family": "access",
+      "id": "access/9",
+      "kind": "extract",
+      "start_url": "http://9.access.test/detectors/fingerprintjs"
+    },
+    {
+      "description": "Open this page in the browser and extract its Record with the fields `id` and `code`. Its vendored MIT `ThumbmarkJS@v1.13.0` bundle reports multi-component digests graded for cross-reload stability and cross-seed distinctness.",
+      "digest": "0208836b5f8f7d2cb425d270947a048fa2019e64e64b8349ed298cb3c2dc1b9b",
+      "family": "access",
+      "id": "access/10",
+      "kind": "extract",
+      "start_url": "http://10.access.test/detectors/thumbmarkjs"
+    },
+    {
       "description": "Wait until this page's network is idle (no request in flight for 500 ms, its WebSocket and server-sent events left out), then extract its board as one Record with the fields `id` (the board's `data-id`), `state`, `updates` and `reading`. The page holds a WebSocket and a server-sent events stream open for as long as it is open, and makes periodic requests, one after another, until it settles.",
       "digest": "aad81ce1f5c3c230d991a007118d1a1f5b2ddb42455ca76207c6c7025f9b0807",
       "family": "live",

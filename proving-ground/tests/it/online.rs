@@ -9,6 +9,7 @@
 
 mod consent;
 mod deploy;
+mod self_hosted;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::SocketAddr;
@@ -822,7 +823,7 @@ fn an_altcha_challenge_the_copy_issued_and_the_tool_solved_passes_once() {
 
     let signed = challenge["challenge"].as_str().expect("a challenge");
     assert!(
-        page.body.contains(r#"challengeurl="/altcha/challenge""#),
+        page.body.contains(r#"challenge="/altcha/challenge""#),
         "{}",
         page.body
     );
@@ -1310,19 +1311,21 @@ fn a_challenge_task_the_vendor_never_judged_fails_with_no_verdict() {
 }
 
 fn reset_observations(proving_ground: &ProvingGround, method: &str) {
-    let request = match method {
-        "POST" => format!(
-            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        ),
-        "DELETE" => format!(
-            "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        ),
+    match method {
+        "POST" => {
+            let reply = proving_ground.reset_observations();
+            assert_eq!(reply.status, 204, "{}", reply.body);
+        }
+        "DELETE" => {
+            let request = format!(
+                "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                proving_ground.address()
+            );
+            let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
+            assert_eq!(reply.status(), 204);
+        }
         other => panic!("unexpected reset method: {other}"),
-    };
-    let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
-    assert_eq!(reply.status(), 204);
+    }
 }
 
 #[test]
@@ -1414,7 +1417,7 @@ fn trial_pages_preserve_trial_query_parameter() {
     assert!(
         altcha_page
             .body
-            .contains(r#"challengeurl="/altcha/challenge?trial=trial.A_1-x""#),
+            .contains(r#"challenge="/altcha/challenge?trial=trial.A_1-x""#),
         "{}",
         altcha_page.body
     );

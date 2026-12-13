@@ -17,7 +17,6 @@ import anyio.to_thread
 
 from goodfetch_collie_client import _decoding
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.generated import models
 from goodfetch_collie_client.generated.errors import (
     BodyUnavailableError,
     ResponseNotJSONError,
@@ -25,6 +24,7 @@ from goodfetch_collie_client.generated.errors import (
 from goodfetch_collie_client.markers import warn_experimental
 
 if TYPE_CHECKING:
+    from goodfetch_collie_client.generated import models
     from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONValue
 
@@ -102,6 +102,8 @@ class _ResponseHead:
         return f"<{type(self).__name__} url={self.url!r} status={self.status}>"
 
     def _params(self, page_id: models.PageId) -> models.ResponseBodyParams:
+        from goodfetch_collie_client.generated import models
+
         return models.ResponseBodyParams(
             page_id=page_id, request_id=self._response.request_id
         )
@@ -183,6 +185,8 @@ class AsyncResponse(_ResponseHead):
                 in cannot be read.
         """
         warn_experimental(_BODY)
+        from goodfetch_collie_client.generated import models
+
         answer = await self._host.call(
             _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
         )
@@ -263,6 +267,8 @@ class Response(_ResponseHead):
                 `AsyncResponse.body` raises it.
         """
         warn_experimental(_BODY)
+        from goodfetch_collie_client.generated import models
+
         answer = self._host.call(
             _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
         )

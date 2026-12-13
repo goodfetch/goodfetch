@@ -1,0 +1,12 @@
+// Iocaine v3.6.0 Markov labyrinth configuration (#4639):
+// Listens strictly on loopback (127.0.0.1:8927) behind goodfetch-proving-ground's
+// counting proxy for `/iocaine/trap/*`, using Iocaine's bundled Roto default
+// handler and embedded corpus.
+state-directory "/var/lib/goodfetch-iocaine"
+
+http-server default {
+    bind "127.0.0.1:8927"
+    use handler-from=default
+}
+
+declare-handler default language=roto

@@ -1,5 +1,5 @@
 //! Guard support for closed author shadow roots and cross-origin out-of-process
-//! iframes (OOPIFs) over CDP (spec `#4190`, `#4227` / `#726`).
+//! iframes (OOPIFs) over CDP (spec `#4190`, `#4227` / `#726`, spec `#4662`).
 //!
 //! Invoked strictly on fallback when the main frame's light DOM and open shadow
 //! roots find no match, so normal `C3` guard actions add zero extra CDP commands.
@@ -7,13 +7,21 @@
 //! `DOM.getDocument(depth: -1, pierce: true)` and `DOM.resolveNode`, never
 //! touching the page's main world (`element.shadowRoot` remains `null` and
 //! `attachShadow` remains native), and user-agent shadow roots are skipped.
+//!
+//! Results are cached per `(session, execution_context_id)` inside the page's
+//! `PageReader` — which tracks navigation generation because
+//! [`crate::page_worlds::PageWorlds`] allocates a fresh isolated world per
+//! document and drops stale contexts on navigation or detach — with immediate
+//! invalidation directly in `PageReader::read` on CDP `DOM.documentUpdated`, `DOM.shadowRootPushed`, `Page.frameNavigated`,
+//! `Page.frameDetached`, and `Target.detachedFromTarget` events plus bounded
+//! exponential backoff for post-miss re-syncs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_cdp::generated::{dom, input, page, runtime};
 use goodfetch_engine::CallError;
 
-use super::{CdpPage, TargetSession};
+use super::{CdpPage, ClosedShadowDecision, SyncMode, TargetSession};
 use crate::errors::Call;
 
 /// Registers a resolved closed shadow root on its host element inside the
@@ -23,6 +31,10 @@ const REGISTER_CLOSED_ROOT: &str = "function(root) { \
     globalThis[key] ??= new WeakMap(); \
     globalThis[key].set(this, root); \
 }";
+
+/// Object group used for `DOM.resolveNode` during closed-shadow registration
+/// so all resolved remote objects are released in one `Runtime.releaseObjectGroup`.
+const CLOSED_ROOT_OBJECT_GROUP: &str = "goodfetch-closed-roots";
 
 /// A child frame (same-origin iframe or cross-origin OOPIF) reachable by the
 /// guard, along with the parent `(session, frame_id)` chain needed to translate
@@ -41,11 +53,12 @@ pub(crate) struct ChildFrameTarget {
 
 impl CdpPage {
     /// Discovers author closed shadow roots in the page's main document and
-    /// registers them in the guard's isolated world `context`.
+    /// registers them in the guard's isolated world `context`, reusing cached
+    /// results for the same `(session, context)` unless invalidated.
     ///
-    /// Returns `true` if at least one closed author shadow root was registered.
-    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64) -> bool {
-        self.sync_closed_shadow_roots_in(None, context).await
+    /// Returns `true` if at least one closed author shadow root is registered.
+    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64, mode: SyncMode) -> bool {
+        self.sync_closed_shadow_roots_in(None, context, mode).await
     }
 
     /// Discovers author closed shadow roots in the document of `session` via
@@ -53,13 +66,14 @@ impl CdpPage {
     /// guard's isolated world `context` via `DOM.resolveNode`. Never modifies
     /// the page's main world and skips user-agent shadow roots.
     ///
-    /// Returns `true` if at least one closed author shadow root was registered.
+    /// Returns `true` if at least one closed author shadow root is registered.
     pub(crate) async fn sync_closed_shadow_roots(
         &self,
         session: &TargetSession,
         context: i64,
+        mode: SyncMode,
     ) -> bool {
-        self.sync_closed_shadow_roots_in(Some(session), context)
+        self.sync_closed_shadow_roots_in(Some(session), context, mode)
             .await
     }
 
@@ -67,7 +81,13 @@ impl CdpPage {
         &self,
         target: Option<&TargetSession>,
         context: i64,
+        mode: SyncMode,
     ) -> bool {
+        let resync = match self.page.check_closed_shadow(target, context, mode) {
+            ClosedShadowDecision::Hit(found_roots) => return found_roots,
+            ClosedShadowDecision::Resync(resync) => resync,
+        };
+
         let Ok(doc) = self
             .page
             .command_target(
@@ -84,11 +104,27 @@ impl CdpPage {
 
         let mut pairs = Vec::new();
         collect_closed_shadow_roots(&doc.root, &mut pairs);
-        if pairs.is_empty() {
-            return false;
-        }
+        let registered_pairs = if pairs.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.register_closed_shadow_pairs(target, context, pairs)
+                .await
+        };
+        let registered = !registered_pairs.is_empty();
 
-        let mut registered = false;
+        self.page
+            .record_closed_shadow(target, context, registered_pairs, &resync);
+        registered
+    }
+
+    async fn register_closed_shadow_pairs(
+        &self,
+        target: Option<&TargetSession>,
+        context: i64,
+        pairs: Vec<(i64, i64)>,
+    ) -> BTreeSet<(i64, i64)> {
+        let mut registered = BTreeSet::new();
+        let mut resolved_any = false;
         for (host_backend_id, root_backend_id) in pairs {
             let host_obj = self
                 .page
@@ -97,7 +133,7 @@ impl CdpPage {
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(host_backend_id),
-                        object_group: None,
+                        object_group: Some(CLOSED_ROOT_OBJECT_GROUP.to_owned()),
                         execution_context_id: Some(context),
                     },
                 )
@@ -111,13 +147,16 @@ impl CdpPage {
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(root_backend_id),
-                        object_group: None,
+                        object_group: Some(CLOSED_ROOT_OBJECT_GROUP.to_owned()),
                         execution_context_id: Some(context),
                     },
                 )
                 .await
                 .ok()
                 .and_then(|resolved| resolved.object.object_id);
+            if host_obj.is_some() || root_obj.is_some() {
+                resolved_any = true;
+            }
 
             if let (Some(host_id), Some(root_id)) = (host_obj.as_ref(), root_obj.as_ref()) {
                 let called = self
@@ -146,21 +185,20 @@ impl CdpPage {
                     )
                     .await;
                 if called.is_ok() {
-                    registered = true;
+                    registered.insert((host_backend_id, root_backend_id));
                 }
             }
-            if let Some(id) = host_obj {
-                let _ = self
-                    .page
-                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
-                    .await;
-            }
-            if let Some(id) = root_obj {
-                let _ = self
-                    .page
-                    .command_target(target, &runtime::ReleaseObjectParams { object_id: id })
-                    .await;
-            }
+        }
+        if resolved_any {
+            let _ = self
+                .page
+                .command_target(
+                    target,
+                    &runtime::ReleaseObjectGroupParams {
+                        object_group: CLOSED_ROOT_OBJECT_GROUP.to_owned(),
+                    },
+                )
+                .await;
         }
         registered
     }

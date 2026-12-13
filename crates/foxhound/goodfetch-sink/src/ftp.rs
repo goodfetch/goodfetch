@@ -4,7 +4,6 @@
 //! final key so a reader never observes a half-written part.
 
 use std::fmt;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -51,11 +50,14 @@ impl FtpConn {
         }
     }
 
-    fn put_file(&mut self, path: &str, bytes: &[u8]) -> Result<u64, FtpError> {
-        let mut cursor = Cursor::new(bytes);
+    fn put_file_reader<R: std::io::Read>(
+        &mut self,
+        path: &str,
+        reader: &mut R,
+    ) -> Result<u64, FtpError> {
         match self {
-            Self::Plain(s) => s.put_file(path, &mut cursor),
-            Self::Tls(s) => s.put_file(path, &mut cursor),
+            Self::Plain(s) => s.put_file(path, reader),
+            Self::Tls(s) => s.put_file(path, reader),
         }
     }
 
@@ -260,6 +262,31 @@ fn list_ftp_parts(
     }
 }
 
+struct ChunksReader {
+    chunks: Vec<bytes::Bytes>,
+    index: usize,
+    offset: usize,
+}
+
+impl std::io::Read for ChunksReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.index < self.chunks.len() {
+            let chunk = &self.chunks[self.index];
+            if self.offset >= chunk.len() {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let remaining = &chunk[self.offset..];
+            let to_copy = remaining.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&remaining[..to_copy]);
+            self.offset += to_copy;
+            return Ok(to_copy);
+        }
+        Ok(0)
+    }
+}
+
 impl FileDestination for FtpDestination {
     type Error = FtpSinkError;
 
@@ -277,10 +304,10 @@ impl FileDestination for FtpDestination {
         Ok(probe_from_keys(&self.prefix, run, &self.sink_name, files))
     }
 
-    fn put_part(
+    fn put_part_chunks(
         &mut self,
         key: &str,
-        bytes: Vec<u8>,
+        chunks: Vec<bytes::Bytes>,
         _run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
         let mut ftp = self.connect()?;
@@ -298,7 +325,12 @@ impl FileDestination for FtpDestination {
         } else {
             format!("{parent}/.tmp-{filename}-{nonce}")
         };
-        ftp.put_file(&tmp_path, &bytes)?;
+        let mut reader = ChunksReader {
+            chunks,
+            index: 0,
+            offset: 0,
+        };
+        ftp.put_file_reader(&tmp_path, &mut reader)?;
         if let Err(err) = ftp.rename(&tmp_path, &final_path) {
             ftp.rm(&tmp_path);
             ftp.quit();

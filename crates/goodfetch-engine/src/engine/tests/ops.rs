@@ -143,6 +143,247 @@ fn a_daemon_that_cannot_take_a_run_is_live_and_not_ready_and_says_why(
     );
 }
 
+/// Readiness caches data-directory writability for a short TTL so repeated
+/// scrapes do not create a temporary file on every probe, while still
+/// detecting a newly unwritable or unmounted directory once the TTL elapses.
+///
+/// Covers: story:3-102, operation:daemon.health
+#[test]
+fn readiness_caches_writability_within_ttl_and_detects_unwritable_directory_after_ttl() {
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+
+    let (_, (initial, within_ttl, after_ttl)) = daemon(
+        &engine(Product::Collie),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let initial = call(&mut client, 1, "daemon.health", json!({})).await;
+                // Simulate the data directory becoming unmounted / replaced by
+                // an unwritable path after the initial ready probe succeeded.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                // Within the short cache TTL, the probe uses the cached result
+                // instead of creating a temporary file on every scrape.
+                let within_ttl = call(&mut client, 2, "daemon.health", json!({})).await;
+                // Once the short TTL expires, the next probe re-checks the
+                // directory and detects the failure promptly.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                let after_ttl = call(&mut client, 3, "daemon.health", json!({})).await;
+                client.close().await;
+                (
+                    initial["result"].clone(),
+                    within_ttl["result"].clone(),
+                    after_ttl["result"].clone(),
+                )
+            }
+        },
+    );
+
+    assert_eq!(
+        (initial, within_ttl, after_ttl),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        )
+    );
+}
+
+/// A run-state write or I/O error immediately invalidates the cached
+/// writability result so the very next readiness check re-probes without
+/// waiting for the TTL to expire.
+///
+/// Covers: story:3-102, operation:daemon.health
+#[test]
+fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+
+    let (_, (initial, start_reply, after_error)) = daemon(
+        &engine(Product::Collie),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let initial = call(&mut client, 1, "daemon.health", json!({})).await;
+                // Make the run-state directory unwritable immediately after the
+                // cache is populated.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                // Attempting to start a Run triggers a write/I/O error.
+                let start_reply =
+                    call(&mut client, 2, "run.start", json!({ "run_id": "ro-fail" })).await;
+                // Zero elapsed time (still inside TTL): readiness must re-probe
+                // immediately because of the write error.
+                let after_error = call(&mut client, 3, "daemon.health", json!({})).await;
+                client.close().await;
+                (
+                    initial["result"].clone(),
+                    start_reply,
+                    after_error["result"].clone(),
+                )
+            }
+        },
+    );
+
+    assert!(
+        start_reply["error"].is_object(),
+        "run.start must fail when run state directory is unwritable: {start_reply}"
+    );
+    assert_eq!(
+        (initial, after_error),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        )
+    );
+}
+
+/// `Runs::run_storage_failed`, `Runs::edit_with_checkpoint`, and
+/// `Runs::update_ended` must all invalidate the cached writability probe so
+/// `/readyz` / `daemon.health` re-probes immediately instead of returning a
+/// stale `ready: true` for up to `WRITABILITY_CACHE_TTL` (spec #4662, #4700).
+///
+/// Covers: story:3-102, operation:daemon.health
+#[rstest]
+#[case::run_storage_failed("run_storage_failed")]
+#[case::edit_with_checkpoint("edit_with_checkpoint")]
+#[case::update_ended("update_ended")]
+fn readiness_reprobes_immediately_after_storage_failed_or_edit_unavailable(
+    #[case] kind: &'static str,
+) {
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::run::RunId;
+
+    use crate::{CallContext, CallError, Contribution, Handler};
+
+    static TRIGGER: Operation = Operation {
+        name: "test.trigger_writability_invalidation",
+        description: "Triggers a run-state storage or edit failure.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+    let runs_for_handler = runs.clone();
+    let contribution = Contribution::new("test").with_handler(Handler::new(
+        &TRIGGER,
+        move |params: Value, context: CallContext| {
+            let runs_dir = runs_for_handler.clone();
+            async move {
+                let kind = params["kind"].as_str().unwrap_or_default();
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap_or_default()).unwrap();
+                match kind {
+                    "run_storage_failed" => {
+                        context.runs().run_storage_failed(run_id, runs_dir).await;
+                    }
+                    "edit_with_checkpoint" => {
+                        let res = context
+                            .runs()
+                            .edit_with_checkpoint(
+                                run_id,
+                                |_| {
+                                    Err::<(), _>(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                        Some("simulated storage I/O error".to_owned()),
+                                    ))
+                                },
+                                |_, ()| Ok(0),
+                                |_, ()| Ok(()),
+                            )
+                            .await;
+                        assert!(
+                            matches!(res, Err(crate::runs::RunError::Unavailable { .. })),
+                            "expected RunError::Unavailable from edit_with_checkpoint, got {res:?}"
+                        );
+                    }
+                    "update_ended" => {
+                        let res = context
+                            .runs()
+                            .update_ended(run_id, |_| {
+                                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                    Some("simulated storage I/O error".to_owned()),
+                                ))
+                            })
+                            .await;
+                        assert!(
+                            matches!(res, Err(crate::runs::RunError::Unavailable { .. })),
+                            "expected RunError::Unavailable from update_ended, got {res:?}"
+                        );
+                    }
+                    other => panic!("unexpected kind {other}"),
+                }
+                Ok::<_, CallError>(json!({}))
+            }
+        },
+    ));
+
+    let (_, (initial, after_error)) = daemon(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let started = call(&mut client, 1, "run.start", json!({ "run_id": "t1" })).await;
+                assert!(started["result"].is_object(), "run.start: {started}");
+                if kind != "run_storage_failed" {
+                    let ended = call(&mut client, 2, "run.finish", json!({ "run_id": "t1" })).await;
+                    assert!(ended["result"].is_object(), "run.finish: {ended}");
+                }
+                // Populate the 5 s writability cache with ready=true.
+                let initial = call(&mut client, 3, "daemon.health", json!({})).await;
+                let triggered = call(
+                    &mut client,
+                    4,
+                    TRIGGER.name,
+                    json!({ "kind": kind, "run_id": "t1" }),
+                )
+                .await;
+                assert!(triggered["result"].is_object(), "trigger: {triggered}");
+                // Break the run-state folder while still at zero elapsed time
+                // (inside WRITABILITY_CACHE_TTL): readiness must re-probe
+                // immediately because the trigger bumped the invalidation epoch.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                let after_error = call(&mut client, 5, "daemon.health", json!({})).await;
+                client.close().await;
+                (initial["result"].clone(), after_error["result"].clone())
+            }
+        },
+    );
+
+    assert_eq!(
+        (initial, after_error),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        ),
+        "writability cache was not invalidated by {kind}"
+    );
+}
+
 const MB: u64 = 1_000_000;
 
 /// Where a Daemon's storage readiness tests put the filesystems: the

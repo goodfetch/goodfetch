@@ -43,16 +43,6 @@ from goodfetch_collie_client.generated.errors import (
 )
 from goodfetch_collie_client.generated.handles import AsyncRun as AsyncRunMembers
 from goodfetch_collie_client.generated.handles import Run as RunMembers
-from goodfetch_collie_client.generated.models import (
-    ConfigExplainParams,
-    Lifecycle,
-    RecordingSaved,
-    RunAbortParams,
-    RunId,
-    RunProgress,
-    RunProgressParams,
-    SettingsExplanation,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -85,9 +75,14 @@ if TYPE_CHECKING:
     from goodfetch_collie_client._shared_subscription import SharedSubscription
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.models import (
+        ConfigExplainParams,
         KeyValueStoreAttempt,
         ProjectSettings,
+        RecordingSaved,
+        RunId,
+        RunProgress,
         RunStarted,
+        SettingsExplanation,
     )
     from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
     from goodfetch_collie_client.handle import (
@@ -108,7 +103,7 @@ _Model = TypeVar("_Model", bound="BaseModel")
 _Result = TypeVar("_Result")
 _Item = TypeVar("_Item")
 _Page = TypeVar("_Page")
-_Progress = TypeVar("_Progress", bound=RunProgress)
+_Progress = TypeVar("_Progress", bound="RunProgress")
 
 _logger = logging.getLogger(CLIENT_LOGGER)
 
@@ -901,7 +896,7 @@ class AsyncRun(AsyncRunMembers):
         value then stops nothing.
         """
         scope = _RunScope(started.run_id.root)
-        if started.lifecycle != Lifecycle.running:
+        if started.lifecycle != "running":
             # A start that found its Run ended: closing it stops nothing.
             scope.state = "ended"
         host = _AsyncHost(connection, scope, None, started.run_id)
@@ -918,6 +913,8 @@ class AsyncRun(AsyncRunMembers):
             target = os.fspath(record_path)
 
             async def _save_on_end() -> RecordingSaved:
+                from goodfetch_collie_client.generated.models import RecordingSaved
+
                 raw = await save_file(
                     conn,
                     "recording.save_as",
@@ -961,6 +958,8 @@ class AsyncRun(AsyncRunMembers):
             target,
             call="save_recording",
         )
+        from goodfetch_collie_client.generated.models import RecordingSaved
+
         return result_of(RecordingSaved, raw)
 
     def _attempt_key_value_store(
@@ -1017,6 +1016,8 @@ class AsyncRun(AsyncRunMembers):
         `settings` over its Connection's. A Run that is no longer live fails
         with `run_not_found`, and a closed Run's value with `closed`.
         """
+        from goodfetch_collie_client.generated.models import SettingsExplanation
+
         params = explain_params(keys, run_id=self.id)
         return result_of(
             SettingsExplanation, await self._host.call("config.explain", params)
@@ -1085,6 +1086,8 @@ class AsyncRun(AsyncRunMembers):
             ClosedError: The Run is closed; nothing is sent.
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
+        from goodfetch_collie_client.generated.models import RunProgress
+
         return self._progress(RunProgress)
 
     def _progress(self, model: type[_Progress]) -> AsyncSequence[_Progress]:
@@ -1097,6 +1100,8 @@ class AsyncRun(AsyncRunMembers):
         host = self._host
 
         async def read(after: int | None) -> _Progress:
+            from goodfetch_collie_client.generated.models import RunProgressParams
+
             params = RunProgressParams(run_id=host.id)
             if after is not None:
                 params.after = after
@@ -1182,6 +1187,11 @@ class AsyncRun(AsyncRunMembers):
             await self._scope.order.settled()
             if stops and self._connection.reachable():
                 try:
+                    from goodfetch_collie_client.generated.models import (
+                        RunAbortParams,
+                        RunId,
+                    )
+
                     await self._connection.call(
                         "run.abort", RunAbortParams(run_id=RunId(self.id))
                     )
@@ -1222,6 +1232,8 @@ def explain_params(
     `project` is the project file the Connection read (ADR 0083). `keys`,
     `run_id` and `project` each stay off the wire when left out.
     """
+    from goodfetch_collie_client.generated.models import ConfigExplainParams
+
     params = ConfigExplainParams()
     if run_id is not None:
         params.run_id = run_id
@@ -1300,6 +1312,8 @@ class Run(RunMembers):
         over its Run's and Connection's when `session_id` names one; and lists
         the keys only the other Product honours as that Product's.
         """
+        from goodfetch_collie_client.generated.models import SettingsExplanation
+
         params = explain_params(keys, run_id=self.id)
         return result_of(SettingsExplanation, self._host.call("config.explain", params))
 

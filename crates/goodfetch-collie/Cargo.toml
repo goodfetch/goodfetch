@@ -220,7 +220,7 @@ pkg-fmt = "txz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
-# Included via `include!()` or starter templates not linked into the crate graph.
+# Included via `include!()` / `#[path]` or starter templates not linked into the crate graph.
 ignored-paths = ["generated/*.rs", "starters/**/*.rs"]
 
 [[bin]]
@@ -232,6 +232,21 @@ required-features = ["executable"]
 [[bench]]
 name = "startup"
 harness = false
+
+# On-demand cold-cache (`POSIX_FADV_DONTNEED`) executable and Daemon `/readyz`
+# startup benchmark, plus end-to-end Live view capture-to-delivery latency
+# benchmark (Spec #4662 / ticket #4701). Kept as `[[example]]` targets so
+# `xtask perf` never runs live processes under Valgrind and fast PR merge gates
+# remain unaffected.
+[[example]]
+name = "cold-cache-startup"
+path = "examples/cold_cache_startup.rs"
+required-features = ["executable"]
+
+[[example]]
+name = "live-view-delivery"
+path = "examples/live_view_delivery.rs"
+required-features = ["executable"]
 
 # Its tests start the Proving ground through the test tool manifest and read
 # TypeScript/Python SDK and MCP conformance package files, so a change to any

@@ -54,6 +54,18 @@ fn request_with(name: &str, value: &str) -> ObservedRequest {
     json!(["fr-FR", "fr", "en"])
 )]
 #[case::text("user_agent", "User-Agent", "Mozilla/5.0 (X11)", json!("Mozilla/5.0 (X11)"))]
+#[case::form_factors_single(
+    "ua_form_factors",
+    "Sec-CH-UA-Form-Factors",
+    r#""Desktop""#,
+    json!(["Desktop"])
+)]
+#[case::form_factors_multiple(
+    "ua_form_factors",
+    "sec-ch-ua-form-factors",
+    r#""Desktop", "EInk""#,
+    json!(["Desktop", "EInk"])
+)]
 fn a_header_is_read_as_the_probes_spell_its_surface(
     #[case] surface: &str,
     #[case] name: &str,
@@ -75,6 +87,8 @@ fn a_header_is_read_as_the_probes_spell_its_surface(
 #[case::unclosed_string("ua_platform", "sec-ch-ua-platform", r#""Linux"#)]
 #[case::trailing_bytes("ua_platform", "sec-ch-ua-platform", r#""Linux" x"#)]
 #[case::token_boolean("ua_wow64", "sec-ch-ua-wow64", "false")]
+#[case::unquoted_form_factor("ua_form_factors", "sec-ch-ua-form-factors", "Desktop")]
+#[case::trailing_comma_form_factors("ua_form_factors", "sec-ch-ua-form-factors", r#""Desktop","#)]
 fn a_header_its_spelling_cannot_read_is_kept_as_sent(
     #[case] surface: &str,
     #[case] name: &str,

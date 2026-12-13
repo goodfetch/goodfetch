@@ -1,0 +1,9 @@
+{
+  "name": "goodfetch-proving-ground-cap",
+  "private": true,
+  "description": "Cloudflare Workers Free (workerd) offload bundle using @cap.js/server@4.0.5 (Apache-2.0) serving cap.goodfetch.dev (#4637).",
+  "type": "module",
+  "dependencies": {
+    "@cap.js/server": "file:./vendor/server-4.0.5.tgz"
+  }
+}

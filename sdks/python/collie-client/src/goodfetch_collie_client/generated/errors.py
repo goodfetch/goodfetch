@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Final, Literal, Unpack
+from typing import TYPE_CHECKING, Final, Literal, Unpack
 
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
-from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+
+if TYPE_CHECKING:
+    from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -54,6 +56,7 @@ class AddressFamilyUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="address_family_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import AddressFamilyUnavailableDetails
         self.typed_details = details_of(AddressFamilyUnavailableDetails, self.details)
 
 
@@ -66,6 +69,7 @@ class ArtifactDownloadFailedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="artifact_download_failed", group="unavailable", retryable=True, **fields)
+        from .models import ArtifactDownloadFailedDetails
         self.typed_details = details_of(ArtifactDownloadFailedDetails, self.details)
 
 
@@ -78,6 +82,7 @@ class ArtifactUnavailableOfflineError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="artifact_unavailable_offline", group="refused", retryable=False, **fields)
+        from .models import ArtifactUnavailableOfflineDetails
         self.typed_details = details_of(ArtifactUnavailableOfflineDetails, self.details)
 
 
@@ -102,6 +107,7 @@ class BlockedError(PageError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="blocked", group="page", retryable=False, **fields)
         self.retry_after = retry_after_of(self.details)
+        from .models import BlockedDetails
         self.typed_details = details_of(BlockedDetails, self.details)
 
 
@@ -114,6 +120,7 @@ class BodyNotFoundError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="body_not_found", group="program", retryable=False, **fields)
+        from .models import BodyNotFoundDetails
         self.typed_details = details_of(BodyNotFoundDetails, self.details)
 
 
@@ -126,6 +133,7 @@ class BodyUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="body_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import BodyUnavailableDetails
         self.typed_details = details_of(BodyUnavailableDetails, self.details)
 
 
@@ -138,6 +146,7 @@ class BorrowRequiresCDPError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="borrow_requires_cdp", group="program", retryable=False, **fields)
+        from .models import BorrowRequiresCdpDetails
         self.typed_details = details_of(BorrowRequiresCdpDetails, self.details)
 
 
@@ -150,6 +159,7 @@ class BrowserBackendUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_backend_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import BrowserBackendUnavailableDetails
         self.typed_details = details_of(BrowserBackendUnavailableDetails, self.details)
 
 
@@ -170,6 +180,7 @@ class BrowserHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -198,6 +209,7 @@ class BrowserLaunchFailedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_launch_failed", group="unavailable", retryable=False, **fields)
+        from .models import BrowserLaunchFailedDetails
         self.typed_details = details_of(BrowserLaunchFailedDetails, self.details)
 
 
@@ -210,6 +222,7 @@ class BrowserNeedsGuiSessionError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_needs_gui_session", group="unavailable", retryable=False, **fields)
+        from .models import BrowserNeedsGuiSessionDetails
         self.typed_details = details_of(BrowserNeedsGuiSessionDetails, self.details)
 
 
@@ -222,6 +235,7 @@ class BrowserNotInstalledError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_not_installed", group="unavailable", retryable=False, **fields)
+        from .models import BrowserNotInstalledDetails
         self.typed_details = details_of(BrowserNotInstalledDetails, self.details)
 
 
@@ -234,6 +248,7 @@ class BrowserSandboxUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_sandbox_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import BrowserSandboxUnavailableDetails
         self.typed_details = details_of(BrowserSandboxUnavailableDetails, self.details)
 
 
@@ -246,6 +261,7 @@ class CallCancelledError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="call_cancelled", group="unavailable", retryable=False, **fields)
+        from .models import CallCancelledDetails
         self.typed_details = details_of(CallCancelledDetails, self.details)
 
 
@@ -258,6 +274,7 @@ class CapabilityUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="capability_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import CapabilityUnavailableDetails
         self.typed_details = details_of(CapabilityUnavailableDetails, self.details)
 
 
@@ -270,6 +287,7 @@ class CDPCommandRefusedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="cdp_command_refused", group="refused", retryable=False, **fields)
+        from .models import CdpCommandRefusedDetails
         self.typed_details = details_of(CdpCommandRefusedDetails, self.details)
 
 
@@ -282,6 +300,7 @@ class CDPURLNotAllowedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="cdp_url_not_allowed", group="refused", retryable=False, **fields)
+        from .models import CdpUrlNotAllowedDetails
         self.typed_details = details_of(CdpUrlNotAllowedDetails, self.details)
 
 
@@ -294,6 +313,7 @@ class CDPURLNotBrowserError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="cdp_url_not_browser", group="program", retryable=False, **fields)
+        from .models import CdpUrlNotBrowserDetails
         self.typed_details = details_of(CdpUrlNotBrowserDetails, self.details)
 
 
@@ -306,6 +326,7 @@ class CDPURLUnauthorizedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="cdp_url_unauthorized", group="refused", retryable=False, **fields)
+        from .models import CdpUrlUnauthorizedDetails
         self.typed_details = details_of(CdpUrlUnauthorizedDetails, self.details)
 
 
@@ -318,6 +339,7 @@ class CDPURLUnreachableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="cdp_url_unreachable", group="unavailable", retryable=True, **fields)
+        from .models import CdpUrlUnreachableDetails
         self.typed_details = details_of(CdpUrlUnreachableDetails, self.details)
 
 
@@ -330,6 +352,7 @@ class CertificateChangedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="certificate_changed", group="refused", retryable=False, **fields)
+        from .models import CertificateChangedDetails
         self.typed_details = details_of(CertificateChangedDetails, self.details)
 
 
@@ -342,6 +365,7 @@ class CertificateExceptionUnsupportedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="certificate_exception_unsupported", group="refused", retryable=False, **fields)
+        from .models import CertificateExceptionUnsupportedDetails
         self.typed_details = details_of(CertificateExceptionUnsupportedDetails, self.details)
 
 
@@ -354,6 +378,7 @@ class CertificateInvalidError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="certificate_invalid", group="page", retryable=False, **fields)
+        from .models import CertificateInvalidDetails
         self.typed_details = details_of(CertificateInvalidDetails, self.details)
 
 
@@ -366,6 +391,7 @@ class ChallengeHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="challenge_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -378,6 +404,7 @@ class ChallengeSolverUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="challenge_solver_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import ChallengeSolverUnavailableDetails
         self.typed_details = details_of(ChallengeSolverUnavailableDetails, self.details)
 
 
@@ -390,6 +417,7 @@ class ChallengeUnsolvedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="challenge_unsolved", group="page", retryable=False, **fields)
+        from .models import ChallengeUnsolvedDetails
         self.typed_details = details_of(ChallengeUnsolvedDetails, self.details)
 
 
@@ -402,6 +430,7 @@ class CheckpointBehindError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="checkpoint_behind", group="refused", retryable=False, **fields)
+        from .models import CheckpointBehindDetails
         self.typed_details = details_of(CheckpointBehindDetails, self.details)
 
 
@@ -422,6 +451,7 @@ class CodeHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="code_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -434,6 +464,7 @@ class CodeSourceUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="code_source_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import CodeSourceUnavailableDetails
         self.typed_details = details_of(CodeSourceUnavailableDetails, self.details)
 
 
@@ -446,6 +477,7 @@ class ConfinementUnavailableError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="confinement_unavailable", group="refused", retryable=False, **fields)
+        from .models import ConfinementUnavailableDetails
         self.typed_details = details_of(ConfinementUnavailableDetails, self.details)
 
 
@@ -474,6 +506,7 @@ class ConnectionOverloadedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="connection_overloaded", group="refused", retryable=True, **fields)
+        from .models import ConnectionOverloadedDetails
         self.typed_details = details_of(ConnectionOverloadedDetails, self.details)
 
 
@@ -486,6 +519,7 @@ class DaemonDrainingError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="daemon_draining", group="unavailable", retryable=True, **fields)
+        from .models import DaemonDrainingDetails
         self.typed_details = details_of(DaemonDrainingDetails, self.details)
 
 
@@ -498,6 +532,7 @@ class DaemonUnreachableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="daemon_unreachable", group="unavailable", retryable=True, **fields)
+        from .models import DaemonUnreachableDetails
         self.typed_details = details_of(DaemonUnreachableDetails, self.details)
 
 
@@ -510,6 +545,7 @@ class DecisionHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="decision_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -522,6 +558,7 @@ class DecisionProviderUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="decision_provider_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import DecisionProviderUnavailableDetails
         self.typed_details = details_of(DecisionProviderUnavailableDetails, self.details)
 
 
@@ -534,6 +571,7 @@ class DetachUnsupportedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="detach_unsupported", group="program", retryable=False, **fields)
+        from .models import DetachUnsupportedDetails
         self.typed_details = details_of(DetachUnsupportedDetails, self.details)
 
 
@@ -546,6 +584,7 @@ class DialogAlreadyHandledError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="dialog_already_handled", group="program", retryable=False, **fields)
+        from .models import DialogAlreadyHandledDetails
         self.typed_details = details_of(DialogAlreadyHandledDetails, self.details)
 
 
@@ -558,6 +597,7 @@ class DomainNotAllowedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="domain_not_allowed", group="refused", retryable=False, **fields)
+        from .models import DomainNotAllowedDetails
         self.typed_details = details_of(DomainNotAllowedDetails, self.details)
 
 
@@ -570,6 +610,7 @@ class EdgeHandlersUnsupportedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="edge_handlers_unsupported", group="program", retryable=False, **fields)
+        from .models import EdgeHandlersUnsupportedDetails
         self.typed_details = details_of(EdgeHandlersUnsupportedDetails, self.details)
 
 
@@ -606,6 +647,7 @@ class EffectUncertainError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="effect_uncertain", group="page", retryable=False, **fields)
+        from .models import UncertainEffect
         self.typed_details = details_of(UncertainEffect, self.details)
 
 
@@ -618,6 +660,7 @@ class EgressRefusedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="egress_refused", group="refused", retryable=False, **fields)
+        from .models import EgressRefusedDetails
         self.typed_details = details_of(EgressRefusedDetails, self.details)
 
 
@@ -630,6 +673,7 @@ class EngineExitedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="engine_exited", group="unavailable", retryable=False, **fields)
+        from .models import EngineExitedDetails
         self.typed_details = details_of(EngineExitedDetails, self.details)
 
 
@@ -658,6 +702,7 @@ class EnginePanickedError(InternalError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="engine_panicked", group="internal", retryable=False, **fields)
+        from .models import EnginePanickedDetails
         self.typed_details = details_of(EnginePanickedDetails, self.details)
 
 
@@ -678,6 +723,7 @@ class ExecutableBlockedBySmartAppControlError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="executable_blocked_by_smart_app_control", group="refused", retryable=False, **fields)
+        from .models import ExecutableBlockedBySmartAppControlDetails
         self.typed_details = details_of(ExecutableBlockedBySmartAppControlDetails, self.details)
 
 
@@ -690,6 +736,7 @@ class ExtractHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="extract_handler_failed", group="program", retryable=False, **fields)
+        from .models import ExtractHandlerFailedDetails
         self.typed_details = details_of(ExtractHandlerFailedDetails, self.details)
 
 
@@ -702,6 +749,7 @@ class ExtractorUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="extractor_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import ExtractorUnavailableDetails
         self.typed_details = details_of(ExtractorUnavailableDetails, self.details)
 
 
@@ -714,6 +762,7 @@ class FileWriteFailedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="file_write_failed", group="unavailable", retryable=False, **fields)
+        from .models import FileWriteFailedDetails
         self.typed_details = details_of(FileWriteFailedDetails, self.details)
 
 
@@ -726,6 +775,7 @@ class FormatVersionUnsupportedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="format_version_unsupported", group="unavailable", retryable=False, **fields)
+        from .models import FormatVersionUnsupportedDetails
         self.typed_details = details_of(FormatVersionUnsupportedDetails, self.details)
 
 
@@ -778,6 +828,7 @@ class HeaderForbiddenError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="header_forbidden", group="program", retryable=False, **fields)
+        from .models import HeaderForbiddenDetails
         self.typed_details = details_of(HeaderForbiddenDetails, self.details)
 
 
@@ -790,6 +841,7 @@ class HeaderValueInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="header_value_invalid", group="program", retryable=False, **fields)
+        from .models import HeaderValueInvalidDetails
         self.typed_details = details_of(HeaderValueInvalidDetails, self.details)
 
 
@@ -802,6 +854,7 @@ class HookDuplicateError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_duplicate", group="program", retryable=False, **fields)
+        from .models import HookDuplicateDetails
         self.typed_details = details_of(HookDuplicateDetails, self.details)
 
 
@@ -814,6 +867,7 @@ class HookFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_failed", group="program", retryable=True, **fields)
+        from .models import HookFailedDetails
         self.typed_details = details_of(HookFailedDetails, self.details)
 
 
@@ -826,6 +880,7 @@ class HumanPauseDeclinedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="human_pause_declined", group="refused", retryable=False, **fields)
+        from .models import HumanPauseDeclinedDetails
         self.typed_details = details_of(HumanPauseDeclinedDetails, self.details)
 
 
@@ -854,6 +909,7 @@ class LeadEpochStaleError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="lead_epoch_stale", group="refused", retryable=False, **fields)
+        from .models import LeadEpochStaleDetails
         self.typed_details = details_of(LeadEpochStaleDetails, self.details)
 
 
@@ -882,6 +938,7 @@ class LimitNotUnderstoodError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="limit_not_understood", group="refused", retryable=False, **fields)
+        from .models import LimitNotUnderstoodDetails
         self.typed_details = details_of(LimitNotUnderstoodDetails, self.details)
 
 
@@ -894,6 +951,7 @@ class LimitRaiseRefusedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="limit_raise_refused", group="refused", retryable=False, **fields)
+        from .models import LimitRaiseRefusedDetails
         self.typed_details = details_of(LimitRaiseRefusedDetails, self.details)
 
 
@@ -906,6 +964,7 @@ class LimitReachedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="limit_reached", group="refused", retryable=False, **fields)
+        from .models import ReachedLimit
         self.typed_details = details_of(ReachedLimit, self.details)
 
 
@@ -918,6 +977,7 @@ class ListenerEventsLostError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="listener_events_lost", group="unavailable", retryable=False, **fields)
+        from .models import ListenerEventsLostDetails
         self.typed_details = details_of(ListenerEventsLostDetails, self.details)
 
 
@@ -938,6 +998,7 @@ class LiveViewViewerLimitError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="live_view_viewer_limit", group="refused", retryable=True, **fields)
+        from .models import LiveViewViewerLimitDetails
         self.typed_details = details_of(LiveViewViewerLimitDetails, self.details)
 
 
@@ -950,6 +1011,7 @@ class LocalAddressUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="local_address_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import LocalAddressUnavailableDetails
         self.typed_details = details_of(LocalAddressUnavailableDetails, self.details)
 
 
@@ -962,6 +1024,7 @@ class LoggedOutError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="logged_out", group="page", retryable=False, **fields)
+        from .models import LoggedOutDetails
         self.typed_details = details_of(LoggedOutDetails, self.details)
 
 
@@ -974,6 +1037,7 @@ class ModelHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="model_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -990,6 +1054,7 @@ class ModelUnavailableError(UnavailableError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="model_unavailable", group="unavailable", retryable=True, **fields)
         self.retry_after = retry_after_duration_of(self.details)
+        from .models import ModelUnavailableDetails
         self.typed_details = details_of(ModelUnavailableDetails, self.details)
 
 
@@ -1002,6 +1067,7 @@ class NameLookupFailedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="name_lookup_failed", group="unavailable", retryable=True, **fields)
+        from .models import NameLookupFailedDetails
         self.typed_details = details_of(NameLookupFailedDetails, self.details)
 
 
@@ -1014,6 +1080,7 @@ class NameNotResolvedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="name_not_resolved", group="unavailable", retryable=False, **fields)
+        from .models import NameNotResolvedDetails
         self.typed_details = details_of(NameNotResolvedDetails, self.details)
 
 
@@ -1026,6 +1093,7 @@ class NavigationFailedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="navigation_failed", group="page", retryable=True, **fields)
+        from .models import NavigationFailedDetails
         self.typed_details = details_of(NavigationFailedDetails, self.details)
 
 
@@ -1038,6 +1106,7 @@ class NavigationInterruptedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="navigation_interrupted", group="page", retryable=False, **fields)
+        from .models import NavigationInterruptedDetails
         self.typed_details = details_of(NavigationInterruptedDetails, self.details)
 
 
@@ -1050,6 +1119,7 @@ class NotADaemonError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="not_a_daemon", group="program", retryable=False, **fields)
+        from .models import NotADaemonDetails
         self.typed_details = details_of(NotADaemonDetails, self.details)
 
 
@@ -1070,6 +1140,7 @@ class NotInProductError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="not_in_product", group="unavailable", retryable=False, **fields)
+        from .models import NotInProductDetails
         self.typed_details = details_of(NotInProductDetails, self.details)
 
 
@@ -1090,6 +1161,7 @@ class NotVerifiedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="not_verified", group="page", retryable=False, **fields)
+        from .models import NotVerifiedDetails
         self.typed_details = details_of(NotVerifiedDetails, self.details)
 
 
@@ -1102,6 +1174,7 @@ class NotificationChannelUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="notification_channel_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import NotificationChannelUnavailableDetails
         self.typed_details = details_of(NotificationChannelUnavailableDetails, self.details)
 
 
@@ -1114,6 +1187,7 @@ class NotificationHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="notification_handler_failed", group="program", retryable=False, **fields)
+        from .models import NotificationHandlerFailedDetails
         self.typed_details = details_of(NotificationHandlerFailedDetails, self.details)
 
 
@@ -1126,6 +1200,7 @@ class PageCheckFailedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_check_failed", group="page", retryable=False, **fields)
+        from .models import PageCheckFailedDetails
         self.typed_details = details_of(PageCheckFailedDetails, self.details)
 
 
@@ -1138,6 +1213,7 @@ class PageCrashedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_crashed", group="unavailable", retryable=True, **fields)
+        from .models import PageCrashedDetails
         self.typed_details = details_of(PageCrashedDetails, self.details)
 
 
@@ -1158,6 +1234,7 @@ class PageFunctionFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_function_failed", group="program", retryable=False, **fields)
+        from .models import PageFunctionFailedDetails
         self.typed_details = details_of(PageFunctionFailedDetails, self.details)
 
 
@@ -1170,6 +1247,7 @@ class PageHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_handler_failed", group="program", retryable=False, **fields)
+        from .models import PageHandlerFailedDetails
         self.typed_details = details_of(PageHandlerFailedDetails, self.details)
 
 
@@ -1182,6 +1260,7 @@ class PageMemoryExceededError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_memory_exceeded", group="unavailable", retryable=True, **fields)
+        from .models import PageMemoryExceededDetails
         self.typed_details = details_of(PageMemoryExceededDetails, self.details)
 
 
@@ -1194,6 +1273,7 @@ class PageNavigatedDuringCallError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_navigated_during_call", group="page", retryable=True, **fields)
+        from .models import PageNavigatedDuringCallDetails
         self.typed_details = details_of(PageNavigatedDuringCallDetails, self.details)
 
 
@@ -1206,6 +1286,7 @@ class PageValueInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="page_value_invalid", group="program", retryable=False, **fields)
+        from .models import PageValueInvalidDetails
         self.typed_details = details_of(PageValueInvalidDetails, self.details)
 
 
@@ -1218,6 +1299,7 @@ class PathNotWritableError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="path_not_writable", group="program", retryable=False, **fields)
+        from .models import PathNotWritableDetails
         self.typed_details = details_of(PathNotWritableDetails, self.details)
 
 
@@ -1230,6 +1312,7 @@ class PathUnsafeError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="path_unsafe", group="program", retryable=False, **fields)
+        from .models import PathUnsafeDetails
         self.typed_details = details_of(PathUnsafeDetails, self.details)
 
 
@@ -1242,6 +1325,7 @@ class PatternUnsupportedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="pattern_unsupported", group="program", retryable=False, **fields)
+        from .models import PatternUnsupportedDetails
         self.typed_details = details_of(PatternUnsupportedDetails, self.details)
 
 
@@ -1254,6 +1338,7 @@ class PersonRequiredError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="person_required", group="refused", retryable=False, **fields)
+        from .models import PersonRequiredDetails
         self.typed_details = details_of(PersonRequiredDetails, self.details)
 
 
@@ -1274,6 +1359,7 @@ class PluginAttestationInvalidError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_attestation_invalid", group="refused", retryable=False, **fields)
+        from .models import PluginAttestationInvalidDetails
         self.typed_details = details_of(PluginAttestationInvalidDetails, self.details)
 
 
@@ -1294,6 +1380,7 @@ class PluginChangedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_changed", group="refused", retryable=False, **fields)
+        from .models import PluginChangedDetails
         self.typed_details = details_of(PluginChangedDetails, self.details)
 
 
@@ -1314,6 +1401,7 @@ class PluginDigestMismatchError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_digest_mismatch", group="refused", retryable=False, **fields)
+        from .models import PluginDigestMismatchDetails
         self.typed_details = details_of(PluginDigestMismatchDetails, self.details)
 
 
@@ -1334,6 +1422,7 @@ class PluginIndexStaleError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_index_stale", group="refused", retryable=False, **fields)
+        from .models import PluginIndexStaleDetails
         self.typed_details = details_of(PluginIndexStaleDetails, self.details)
 
 
@@ -1354,6 +1443,7 @@ class PluginLimitExceededError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_limit_exceeded", group="unavailable", retryable=False, **fields)
+        from .models import PluginLimitExceededDetails
         self.typed_details = details_of(PluginLimitExceededDetails, self.details)
 
 
@@ -1382,6 +1472,7 @@ class PluginNameAmbiguousError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_name_ambiguous", group="program", retryable=False, **fields)
+        from .models import PluginNameAmbiguousDetails
         self.typed_details = details_of(PluginNameAmbiguousDetails, self.details)
 
 
@@ -1394,6 +1485,7 @@ class PluginNotAllowedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_not_allowed", group="refused", retryable=False, **fields)
+        from .models import PluginNotAllowedDetails
         self.typed_details = details_of(PluginNotAllowedDetails, self.details)
 
 
@@ -1406,6 +1498,7 @@ class PluginPermissionDeniedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_permission_denied", group="refused", retryable=False, **fields)
+        from .models import PluginPermissionDeniedDetails
         self.typed_details = details_of(PluginPermissionDeniedDetails, self.details)
 
 
@@ -1418,6 +1511,7 @@ class PluginPriceUnknownError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_price_unknown", group="refused", retryable=False, **fields)
+        from .models import PluginPriceUnknownDetails
         self.typed_details = details_of(PluginPriceUnknownDetails, self.details)
 
 
@@ -1446,6 +1540,7 @@ class PluginRevokedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_revoked", group="refused", retryable=False, **fields)
+        from .models import PluginRevokedDetails
         self.typed_details = details_of(PluginRevokedDetails, self.details)
 
 
@@ -1458,6 +1553,7 @@ class PluginSignerChangedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_signer_changed", group="refused", retryable=False, **fields)
+        from .models import PluginSignerChangedDetails
         self.typed_details = details_of(PluginSignerChangedDetails, self.details)
 
 
@@ -1470,6 +1566,7 @@ class PolicyConflictError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="policy_conflict", group="refused", retryable=False, **fields)
+        from .models import PolicyConflictDetails
         self.typed_details = details_of(PolicyConflictDetails, self.details)
 
 
@@ -1506,6 +1603,7 @@ class ProtocolVersionUnsupportedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="protocol_version_unsupported", group="unavailable", retryable=False, **fields)
+        from .models import ProtocolVersionUnsupportedDetails
         self.typed_details = details_of(ProtocolVersionUnsupportedDetails, self.details)
 
 
@@ -1518,6 +1616,7 @@ class ProxyAuthFailedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_auth_failed", group="refused", retryable=False, **fields)
+        from .models import ProxyAuthFailedDetails
         self.typed_details = details_of(ProxyAuthFailedDetails, self.details)
 
 
@@ -1530,6 +1629,7 @@ class ProxyHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -1542,6 +1642,7 @@ class ProxyProviderUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_provider_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import ProxyProviderUnavailableDetails
         self.typed_details = details_of(ProxyProviderUnavailableDetails, self.details)
 
 
@@ -1554,6 +1655,7 @@ class ProxyRelayUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_relay_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import ProxyRelayUnavailableDetails
         self.typed_details = details_of(ProxyRelayUnavailableDetails, self.details)
 
 
@@ -1566,6 +1668,7 @@ class ProxyUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import ProxyUnavailableDetails
         self.typed_details = details_of(ProxyUnavailableDetails, self.details)
 
 
@@ -1578,6 +1681,7 @@ class RecipeInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="recipe_invalid", group="program", retryable=False, **fields)
+        from .models import RecipeInvalidDetails
         self.typed_details = details_of(RecipeInvalidDetails, self.details)
 
 
@@ -1590,6 +1694,7 @@ class RecordingInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="recording_invalid", group="program", retryable=False, **fields)
+        from .models import RecordingInvalidDetails
         self.typed_details = details_of(RecordingInvalidDetails, self.details)
 
 
@@ -1618,6 +1723,7 @@ class ResourcesExhaustedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="resources_exhausted", group="unavailable", retryable=False, **fields)
+        from .models import ResourcesExhaustedDetails
         self.typed_details = details_of(ResourcesExhaustedDetails, self.details)
 
 
@@ -1630,6 +1736,7 @@ class ResponseLimitExceededError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="response_limit_exceeded", group="page", retryable=False, **fields)
+        from .models import ResponseLimitExceededDetails
         self.typed_details = details_of(ResponseLimitExceededDetails, self.details)
 
 
@@ -1650,6 +1757,7 @@ class ResponseNotRecordedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="response_not_recorded", group="refused", retryable=False, **fields)
+        from .models import ResponseNotRecordedDetails
         self.typed_details = details_of(ResponseNotRecordedDetails, self.details)
 
 
@@ -1662,6 +1770,7 @@ class ResponseTruncatedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="response_truncated", group="page", retryable=True, **fields)
+        from .models import ResponseTruncatedDetails
         self.typed_details = details_of(ResponseTruncatedDetails, self.details)
 
 
@@ -1674,6 +1783,7 @@ class RouteAlreadyHandledError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="route_already_handled", group="program", retryable=False, **fields)
+        from .models import RouteAlreadyHandledDetails
         self.typed_details = details_of(RouteAlreadyHandledDetails, self.details)
 
 
@@ -1686,6 +1796,7 @@ class RunBusyError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_busy", group="refused", retryable=True, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1698,6 +1809,7 @@ class RunConflictError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_conflict", group="program", retryable=False, **fields)
+        from .models import RunConflictDetails
         self.typed_details = details_of(RunConflictDetails, self.details)
 
 
@@ -1710,6 +1822,7 @@ class RunEndedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_ended", group="program", retryable=False, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1722,6 +1835,7 @@ class RunIdInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_id_invalid", group="program", retryable=False, **fields)
+        from .models import RunIdInvalidDetails
         self.typed_details = details_of(RunIdInvalidDetails, self.details)
 
 
@@ -1734,6 +1848,7 @@ class RunInUseError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_in_use", group="refused", retryable=True, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1746,6 +1861,7 @@ class RunInterruptedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_interrupted", group="unavailable", retryable=False, **fields)
+        from .models import RunInterruptedDetails
         self.typed_details = details_of(RunInterruptedDetails, self.details)
 
 
@@ -1758,6 +1874,7 @@ class RunKeyMismatchError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_key_mismatch", group="unavailable", retryable=False, **fields)
+        from .models import RunKeyMismatchDetails
         self.typed_details = details_of(RunKeyMismatchDetails, self.details)
 
 
@@ -1770,6 +1887,7 @@ class RunLiveError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_live", group="program", retryable=False, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1790,6 +1908,7 @@ class RunNotFoundError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_not_found", group="program", retryable=False, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1802,6 +1921,7 @@ class RunNotOwnedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_not_owned", group="refused", retryable=False, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1814,6 +1934,7 @@ class RunStateFilesystemUnsupportedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_state_filesystem_unsupported", group="unavailable", retryable=False, **fields)
+        from .models import RunStateFilesystemUnsupportedDetails
         self.typed_details = details_of(RunStateFilesystemUnsupportedDetails, self.details)
 
 
@@ -1826,6 +1947,7 @@ class RunStateUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_state_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -1838,6 +1960,7 @@ class RunTargetUnbuiltError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_target_unbuilt", group="unavailable", retryable=False, **fields)
+        from .models import RunTargetUnbuiltDetails
         self.typed_details = details_of(RunTargetUnbuiltDetails, self.details)
 
 
@@ -1866,6 +1989,7 @@ class SavedIdentityMismatchError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="saved_identity_mismatch", group="refused", retryable=False, **fields)
+        from .models import SavedIdentityMismatchDetails
         self.typed_details = details_of(SavedIdentityMismatchDetails, self.details)
 
 
@@ -1878,6 +2002,7 @@ class SavedIdentityNotFoundError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="saved_identity_not_found", group="program", retryable=False, **fields)
+        from .models import SavedIdentityNotFoundDetails
         self.typed_details = details_of(SavedIdentityNotFoundDetails, self.details)
 
 
@@ -1890,6 +2015,7 @@ class ScheduleCapExceededError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="schedule_cap_exceeded", group="refused", retryable=False, **fields)
+        from .models import ScheduleCapExceededDetails
         self.typed_details = details_of(ScheduleCapExceededDetails, self.details)
 
 
@@ -1902,6 +2028,7 @@ class ScheduleExistsError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="schedule_exists", group="program", retryable=False, **fields)
+        from .models import ScheduleExistsDetails
         self.typed_details = details_of(ScheduleExistsDetails, self.details)
 
 
@@ -1914,6 +2041,7 @@ class ScheduleNotFoundError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="schedule_not_found", group="program", retryable=False, **fields)
+        from .models import ScheduleNotFoundDetails
         self.typed_details = details_of(ScheduleNotFoundDetails, self.details)
 
 
@@ -1926,6 +2054,7 @@ class ScheduleTriggerInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="schedule_trigger_invalid", group="program", retryable=False, **fields)
+        from .models import ScheduleTriggerInvalidDetails
         self.typed_details = details_of(ScheduleTriggerInvalidDetails, self.details)
 
 
@@ -1938,6 +2067,7 @@ class SchemaValidatorFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="schema_validator_failed", group="program", retryable=False, **fields)
+        from .models import SchemaValidatorFailedDetails
         self.typed_details = details_of(SchemaValidatorFailedDetails, self.details)
 
 
@@ -1950,6 +2080,7 @@ class SearchHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="search_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -1962,6 +2093,7 @@ class SearchProviderUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="search_provider_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import SearchProviderUnavailableDetails
         self.typed_details = details_of(SearchProviderUnavailableDetails, self.details)
 
 
@@ -1974,6 +2106,7 @@ class SecretDomainNotAllowedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_domain_not_allowed", group="refused", retryable=False, **fields)
+        from .models import SecretDomainNotAllowedDetails
         self.typed_details = details_of(SecretDomainNotAllowedDetails, self.details)
 
 
@@ -1986,6 +2119,7 @@ class SecretHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_handler_failed", group="program", retryable=False, **fields)
+        from .models import PluginHandlerFailedDetails
         self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
@@ -1998,6 +2132,7 @@ class SecretInputRefusedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_input_refused", group="refused", retryable=False, **fields)
+        from .models import SecretInputRefusedDetails
         self.typed_details = details_of(SecretInputRefusedDetails, self.details)
 
 
@@ -2010,6 +2145,7 @@ class SecretProviderNotSharedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_provider_not_shared", group="refused", retryable=False, **fields)
+        from .models import SecretProviderNotSharedDetails
         self.typed_details = details_of(SecretProviderNotSharedDetails, self.details)
 
 
@@ -2022,6 +2158,7 @@ class SecretUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_unavailable", group="unavailable", retryable=False, **fields)
+        from .models import SecretUnavailableDetails
         self.typed_details = details_of(SecretUnavailableDetails, self.details)
 
 
@@ -2034,6 +2171,7 @@ class SecretUnboundError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_unbound", group="program", retryable=False, **fields)
+        from .models import SecretUnboundDetails
         self.typed_details = details_of(SecretUnboundDetails, self.details)
 
 
@@ -2046,6 +2184,7 @@ class SelectorInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="selector_invalid", group="program", retryable=False, **fields)
+        from .models import SelectorInvalidDetails
         self.typed_details = details_of(SelectorInvalidDetails, self.details)
 
 
@@ -2058,6 +2197,7 @@ class SessionBoundToMachineError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="session_bound_to_machine", group="refused", retryable=False, **fields)
+        from .models import SessionBoundToMachineDetails
         self.typed_details = details_of(SessionBoundToMachineDetails, self.details)
 
 
@@ -2070,6 +2210,7 @@ class SessionExportOpenFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="session_export_open_failed", group="program", retryable=False, **fields)
+        from .models import SessionExportOpenFailedDetails
         self.typed_details = details_of(SessionExportOpenFailedDetails, self.details)
 
 
@@ -2082,6 +2223,7 @@ class SessionNotSavableError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="session_not_savable", group="program", retryable=False, **fields)
+        from .models import SessionNotSavableDetails
         self.typed_details = details_of(SessionNotSavableDetails, self.details)
 
 
@@ -2094,6 +2236,7 @@ class SessionReservedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="session_reserved", group="refused", retryable=False, **fields)
+        from .models import SessionReservedDetails
         self.typed_details = details_of(SessionReservedDetails, self.details)
 
 
@@ -2106,6 +2249,7 @@ class SettingInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="setting_invalid", group="program", retryable=False, **fields)
+        from .models import SettingInvalidDetails
         self.typed_details = details_of(SettingInvalidDetails, self.details)
 
 
@@ -2118,6 +2262,7 @@ class SettingLockedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="setting_locked", group="refused", retryable=False, **fields)
+        from .models import SettingLockedDetails
         self.typed_details = details_of(SettingLockedDetails, self.details)
 
 
@@ -2130,6 +2275,7 @@ class SettingNotApplicableError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="setting_not_applicable", group="program", retryable=False, **fields)
+        from .models import SettingNotApplicableDetails
         self.typed_details = details_of(SettingNotApplicableDetails, self.details)
 
 
@@ -2142,6 +2288,7 @@ class SettingUnknownError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="setting_unknown", group="program", retryable=False, **fields)
+        from .models import SettingUnknownDetails
         self.typed_details = details_of(SettingUnknownDetails, self.details)
 
 
@@ -2154,6 +2301,7 @@ class SetupRequiredError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="setup_required", group="refused", retryable=False, **fields)
+        from .models import SetupRequiredDetails
         self.typed_details = details_of(SetupRequiredDetails, self.details)
 
 
@@ -2166,6 +2314,7 @@ class SitePreferencesRefusedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="site_preferences_refused", group="refused", retryable=False, **fields)
+        from .models import SitePreferencesRefusedDetails
         self.typed_details = details_of(SitePreferencesRefusedDetails, self.details)
 
 
@@ -2186,6 +2335,7 @@ class TargetNotUniqueError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="target_not_unique", group="page", retryable=False, **fields)
+        from .models import TargetNotUniqueDetails
         self.typed_details = details_of(TargetNotUniqueDetails, self.details)
 
 
@@ -2198,6 +2348,7 @@ class TargetUnsupportedError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="target_unsupported", group="page", retryable=False, **fields)
+        from .models import TargetUnsupportedDetails
         self.typed_details = details_of(TargetUnsupportedDetails, self.details)
 
 
@@ -2210,6 +2361,7 @@ class TooManyCallsError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="too_many_calls", group="refused", retryable=True, **fields)
+        from .models import TooManyCallsDetails
         self.typed_details = details_of(TooManyCallsDetails, self.details)
 
 
@@ -2222,6 +2374,7 @@ class TooManyRedirectsError(PageError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="too_many_redirects", group="page", retryable=False, **fields)
+        from .models import TooManyRedirectsDetails
         self.typed_details = details_of(TooManyRedirectsDetails, self.details)
 
 
@@ -2242,6 +2395,7 @@ class ValueInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="value_invalid", group="program", retryable=False, **fields)
+        from .models import ValueInvalidDetails
         self.typed_details = details_of(ValueInvalidDetails, self.details)
 
 
@@ -2254,6 +2408,7 @@ class WebhookInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="webhook_invalid", group="program", retryable=False, **fields)
+        from .models import WebhookInvalidDetails
         self.typed_details = details_of(WebhookInvalidDetails, self.details)
 
 

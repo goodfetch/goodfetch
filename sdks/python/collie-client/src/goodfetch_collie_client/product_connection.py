@@ -81,7 +81,7 @@ __all__ = ["ProductPackage", "open_engine", "open_over"]
 class ProductPackage:
     """What tells one Product's package from the other's when it connects."""
 
-    needs: Product
+    needs: Product | str
     """The Product its Client needs, which `hello` names."""
     name: str
     """The Product's name in an error's message and `fix`, such as `Collie`."""

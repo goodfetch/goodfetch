@@ -18,7 +18,7 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
 
-use super::{Held, Written, install, open_checkpoint, read, write};
+use super::{Held, Written, install, open_checkpoint, read, write, write_live};
 use crate::run_state::{RunState, RunStateError, RunStateOptions, RunStateTables};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
@@ -281,6 +281,90 @@ fn a_checkpoint_whose_kept_files_cannot_be_carried_leaves_the_run_file_as_it_was
     assert_eq!(
         (installed.is_err(), items(&kept), chunks),
         (true, vec![9], 0)
+    );
+}
+
+/// Offline `checkpoint::write` refuses an unclean run file left by an abrupt
+/// exit at `run_state.durability: off` without creating any destination or
+/// partial file (spec #4746, #4781).
+///
+/// Covers: story:3-27, story:3-30
+#[test]
+fn offline_checkpoint_write_refuses_an_unclean_off_run_file_and_creates_no_file() {
+    let env = TestEnv::new();
+    let run_file = env.folder().join("run.sqlite");
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let opts = RunStateOptions {
+            durability: crate::run_state::Durability::OFF,
+            ..RunStateOptions::default()
+        };
+        let state = RunState::open(run_file.clone(), &opts, vec![ITEMS], 1, &owner)
+            .await
+            .unwrap();
+        state.write(insert_run(1, None)).await.unwrap();
+        state.write(insert(42)).await.unwrap();
+        // Drop without `write_last`: unclean mark stays set as after an abrupt exit.
+        drop(state);
+        owner.wait().await;
+    });
+    let dest_dir = env.folder().join("offline-copy");
+    let destination = dest_dir.join("refused.sqlite");
+
+    let result = write(&run_file, None, &destination, 9);
+
+    assert!(
+        matches!(
+            result,
+            Err(super::WriteError::Source(RunStateError::Sqlite { .. }))
+        ),
+        "expected unclean offline copy refusal, got {result:?}"
+    );
+    assert!(
+        !destination.exists() && !dest_dir.exists(),
+        "refused offline copy must not create the destination or partial folder"
+    );
+}
+
+/// Live `checkpoint::write_live` succeeds on a live `off` run file after
+/// sealing and clears `unclean` in the copy while keeping the source run file
+/// marked `unclean` (spec #4746, #4781).
+///
+/// Covers: story:3-27, story:3-30
+#[test]
+fn live_checkpoint_write_clears_unclean_in_copy_while_leaving_live_off_source_marked() {
+    let env = TestEnv::new();
+    let run_file = env.folder().join("run.sqlite");
+    let destination = env.folder().join("live-copy").join("safe.sqlite");
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let opts = RunStateOptions {
+            durability: crate::run_state::Durability::OFF,
+            ..RunStateOptions::default()
+        };
+        let state = RunState::open(run_file.clone(), &opts, vec![ITEMS], 1, &owner)
+            .await
+            .unwrap();
+        state.write(insert_run(1, None)).await.unwrap();
+        state.write(insert(77)).await.unwrap();
+        state.seal().await.unwrap();
+        let written = write_live(&run_file, None, &destination, 11).unwrap();
+        assert_eq!(written.run_epoch, 1);
+        drop(state);
+        owner.wait().await;
+    });
+
+    let copy = Connection::open(&destination).unwrap();
+    let copy_unclean: i64 = copy
+        .query_row("SELECT count(*) FROM unclean", [], |row| row.get(0))
+        .unwrap();
+    let source = Connection::open(&run_file).unwrap();
+    let source_unclean: i64 = source
+        .query_row("SELECT count(*) FROM unclean", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        (items(&copy), copy_unclean, source_unclean),
+        (vec![77], 0, 1)
     );
 }
 

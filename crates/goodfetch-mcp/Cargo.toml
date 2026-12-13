@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/mcp_support.rs is a module of the bench targets, not a target.
+autobenches = false
 
 [dependencies]
 bytes.workspace = true
@@ -41,8 +43,19 @@ insta.workspace = true
 rcgen = { workspace = true, features = ["pem", "ring"] }
 reqwest = { workspace = true, features = ["json", "rustls-no-provider", "stream"] }
 rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
+tiktoken-rs.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 goodfetch-dev-workspace-hack.workspace = true
+
+[[bench]]
+name = "mcp-stdio-call"
+path = "benches/mcp_stdio_call.rs"
+harness = false
+
+[[bench]]
+name = "mcp-http-mux"
+path = "benches/mcp_http_mux.rs"
+harness = false
 
 [lints]
 workspace = true

@@ -140,16 +140,16 @@ mod platform_macos {
         reason = "uses libc::mach_timebase_info directly to avoid adding a mach2 dependency to the standalone Kennel workspace"
     )]
     fn mach_time_to_ns(ticks: u64) -> u64 {
-        let mut timebase = MaybeUninit::<libc::mach_timebase_info_data_t>::zeroed();
-        // SAFETY: `timebase` is valid aligned storage for `mach_timebase_info_data_t`.
-        let rc = unsafe { libc::mach_timebase_info(timebase.as_mut_ptr()) };
+        let mut info = MaybeUninit::<libc::mach_timebase_info_data_t>::zeroed();
+        // SAFETY: `info` is valid aligned storage for `mach_timebase_info_data_t`.
+        let rc = unsafe { libc::mach_timebase_info(info.as_mut_ptr()) };
         if rc != 0 {
             return ticks;
         }
-        // SAFETY: `mach_timebase_info` succeeded and initialized `timebase`.
-        let timebase = unsafe { timebase.assume_init() };
-        let denom = u128::from(timebase.denom.max(1));
-        let scaled = u128::from(ticks) * u128::from(timebase.numer) / denom;
+        // SAFETY: `mach_timebase_info` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
+        let denom = u128::from(info.denom.max(1));
+        let scaled = u128::from(ticks) * u128::from(info.numer) / denom;
         u64::try_from(scaled).unwrap_or(u64::MAX)
     }
 

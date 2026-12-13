@@ -22,6 +22,7 @@ pub mod handoff;
 pub mod rendezvous;
 pub mod store;
 mod sync;
+pub mod usl;
 pub mod validation;
 
 pub use coordinator::contribution;

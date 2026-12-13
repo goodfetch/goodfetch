@@ -343,6 +343,7 @@ struct LiveRun {
     parts: goodfetch_engine::runs::RunParts,
     browser: Arc<goodfetch_page::BrowserRun>,
     engine: goodfetch_engine::EngineContext,
+    context: goodfetch_engine::CallContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
     _env: goodfetch_test_support::TestEnv,
     writer: goodfetch_engine::transport::ConnectionWriter,
@@ -378,6 +379,7 @@ type CapturedRunSlot = Arc<
             tokio::sync::oneshot::Sender<(
                 goodfetch_engine::runs::RunParts,
                 goodfetch_engine::EngineContext,
+                goodfetch_engine::CallContext,
                 goodfetch_engine::admission::SecondCopies,
             )>,
         >,
@@ -503,12 +505,13 @@ impl LiveRun {
             )
             .await;
         }
-        let (parts, engine, second_copies) = rx.await.unwrap();
+        let (parts, engine, context, second_copies) = rx.await.unwrap();
         let browser = goodfetch_page::BrowserRun::of(&parts, &engine);
         Self {
             parts,
             browser,
             engine,
+            context,
             second_copies,
             _env: env,
             writer,
@@ -522,6 +525,7 @@ impl LiveRun {
         // drain and exit once `run.finish` completes.
         drop(self.browser);
         drop(self.parts);
+        drop(self.context);
         send_rpc(
             &mut self.writer,
             &mut self.lines,
@@ -545,6 +549,7 @@ async fn capture_run_parts(
 ) -> (
     goodfetch_engine::runs::RunParts,
     goodfetch_engine::EngineContext,
+    goodfetch_engine::CallContext,
     goodfetch_engine::admission::SecondCopies,
 ) {
     let run_id = goodfetch_protocol::run::RunId::parse("test-run").unwrap();
@@ -603,7 +608,12 @@ async fn capture_run_parts(
         .await
         .expect("admission")
         .expect("frontier gate");
-    (parts, context.engine().clone(), admission.second_copies())
+    (
+        parts,
+        context.engine().clone(),
+        context.clone(),
+        admission.second_copies(),
+    )
 }
 
 /// [`HttpTier::robots_txt`] treats a `3xx` lacking a valid `Location` header
@@ -2494,4 +2504,809 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
 
         live.finish().await;
     });
+}
+
+/// `Reqwest::send_on` collects HTTP response headers into `Headers` with
+/// lowercase names, preserved repeated-header order, and lossy UTF-8 value
+/// decoding (spec #4974 / #4978).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives a loopback HTTP fixture exercising Reqwest::send_on"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture listener inspecting wire response headers (ADR 0060)"
+)]
+#[tokio::test]
+async fn reqwest_response_headers_preserve_lowercase_repeated_order_and_lossy_utf8() {
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use crate::driver::Hop;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (run_tier, _bounds) = loopback_browser_run_tier(&resolved);
+    let url = Url::parse(&format!("http://{addr}/headers")).unwrap();
+    let hop = Hop::get(url);
+    let clock = Clock::system();
+
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0_u8; 4096];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/html; charset=utf-8\r\n\
+              Set-Cookie: a=1\r\n\
+              X-Mixed-Case: val\xff\r\n\
+              SET-COOKIE: b=2\r\n\
+              X-Order: first\r\n\
+              X-Order: second\r\n\
+              Content-Length: 2\r\n\
+              Connection: close\r\n\r\nok",
+        );
+        stream.write_all(&raw).await.unwrap();
+    };
+    let client = async { run_tier.fetch_hop(&hop, &clock).await.unwrap() };
+    let ((), fetched) = tokio::join!(server, client);
+
+    assert_eq!(fetched.status, 200);
+    assert!(
+        fetched
+            .headers
+            .iter()
+            .all(|(name, _)| !name.bytes().any(|b| b.is_ascii_uppercase())),
+        "all collected header names must be ASCII lowercase: {:?}",
+        fetched.headers
+    );
+    let cookies: Vec<&str> = fetched.headers.all("set-cookie").collect();
+    assert_eq!(cookies, vec!["a=1", "b=2"]);
+    let ordered: Vec<&str> = fetched.headers.all("x-order").collect();
+    assert_eq!(ordered, vec!["first", "second"]);
+    assert_eq!(fetched.headers.get("x-mixed-case"), Some("val\u{FFFD}"));
+    assert_eq!(
+        fetched.headers.get("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+}
+
+struct RecordingClassifyPages {
+    calls: Arc<crate::sync::Mutex<Vec<goodfetch_protocol::page::PageResponse>>>,
+}
+
+impl goodfetch_page::page_value::BrowserPages for RecordingClassifyPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        unreachable!("not called by FetchTiers block/serve test")
+    }
+    fn close<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        let url = request.url.clone();
+        Box::pin(std::future::ready(Ok(
+            goodfetch_page::page_value::EngineFetched {
+                url,
+                status: 200,
+                headers: Vec::new(),
+                body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
+                forwarded: false,
+            },
+        )))
+    }
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        _argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        _operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        unreachable!("not called by FetchTiers block/serve test")
+    }
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("not called by FetchTiers block/serve test")
+    }
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+    fn classify(
+        &self,
+        response: &goodfetch_protocol::page::PageResponse,
+        markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        self.calls.lock().push(response.clone());
+        (response.status == 403 || markup.contains("blocked-marker")).then_some(
+            goodfetch_page::blocks::Block {
+                cause: goodfetch_protocol::block::BlockCause::Challenge,
+                rule: "test-challenge",
+            },
+        )
+    }
+}
+
+struct ScriptedResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: bytes::Bytes,
+}
+
+struct RouteTransport {
+    routes: std::collections::BTreeMap<String, ScriptedResponse>,
+    hits: Arc<crate::sync::Mutex<Vec<String>>>,
+}
+
+struct TestBody(Option<bytes::Bytes>);
+
+impl crate::driver::Body for TestBody {
+    fn chunk(&mut self) -> crate::driver::Sending<'_, Option<bytes::Bytes>> {
+        let chunk = self.0.take();
+        Box::pin(async move { Ok(chunk) })
+    }
+}
+
+impl crate::driver::Transport for RouteTransport {
+    fn send<'a>(
+        &'a self,
+        hop: &'a crate::driver::Hop,
+        _reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        let url = hop.url.as_str().to_owned();
+        self.hits.lock().push(url.clone());
+        let response = self
+            .routes
+            .get(&url)
+            .unwrap_or_else(|| panic!("unexpected route {url}"));
+        let status = response.status;
+        let headers = response
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let body = response.body.clone();
+        Box::pin(async move {
+            Ok(crate::driver::Sent {
+                status,
+                headers,
+                body: Box::new(TestBody(Some(body))),
+                reused: false,
+                decoded: false,
+                certificate_exception: None,
+                custom_tls: false,
+                origin: None,
+                forwarded: false,
+            })
+        })
+    }
+}
+
+fn scripted_fetch_routes() -> std::collections::BTreeMap<String, ScriptedResponse> {
+    use bytes::Bytes;
+
+    let mut routes = std::collections::BTreeMap::new();
+    routes.insert(
+        "http://shop.test/ok".to_owned(),
+        ScriptedResponse {
+            status: 200,
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("Cache-Control".to_owned(), "public, max-age=60".to_owned()),
+                ("X-Multi".to_owned(), "a=1".to_owned()),
+                ("X-Multi".to_owned(), "b=2".to_owned()),
+                ("Link".to_owned(), "</next>; rel=\"next\"".to_owned()),
+            ],
+            body: Bytes::from_static(b"<html><body><main>Hello good page</main></body></html>"),
+        },
+    );
+    routes.insert(
+        "http://shop.test/blocked".to_owned(),
+        ScriptedResponse {
+            status: 403,
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("Cache-Control".to_owned(), "public, max-age=60".to_owned()),
+                ("Retry-After".to_owned(), "30".to_owned()),
+                ("X-Tag".to_owned(), "one".to_owned()),
+                ("X-Tag".to_owned(), "two".to_owned()),
+            ],
+            body: Bytes::from_static(b"<html><body>blocked-marker please verify</body></html>"),
+        },
+    );
+    routes.insert(
+        "http://shop.test/fallback-blocked".to_owned(),
+        ScriptedResponse {
+            status: 403,
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("Cache-Control".to_owned(), "public, max-age=60".to_owned()),
+                ("Retry-After".to_owned(), "30".to_owned()),
+                ("X-Tag".to_owned(), "alpha".to_owned()),
+                ("X-Tag".to_owned(), "beta".to_owned()),
+            ],
+            body: Bytes::from_static(
+                b"<!DOCTYPE html><html><head></head><body>blocked-marker fallback</body></html>",
+            ),
+        },
+    );
+    routes.insert(
+        "http://shop.test/data.json".to_owned(),
+        ScriptedResponse {
+            status: 200,
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-Item".to_owned(), "first".to_owned()),
+                ("X-Item".to_owned(), "second".to_owned()),
+            ],
+            body: Bytes::from_static(br#"{"ok":true}"#),
+        },
+    );
+    routes.insert(
+        "http://shop.test/old".to_owned(),
+        ScriptedResponse {
+            status: 302,
+            headers: vec![("Location".to_owned(), "http://shop.test/final".to_owned())],
+            body: Bytes::new(),
+        },
+    );
+    routes.insert(
+        "http://shop.test/final".to_owned(),
+        ScriptedResponse {
+            status: 200,
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("X-Hop".to_owned(), "h1".to_owned()),
+                ("X-Hop".to_owned(), "h2".to_owned()),
+                ("Set-Cookie".to_owned(), "s=1".to_owned()),
+                ("Set-Cookie".to_owned(), "s=2".to_owned()),
+            ],
+            body: Bytes::from_static(b"<html><body><main>Final page</main></body></html>"),
+        },
+    );
+    routes
+}
+
+struct ServeFixture {
+    live: LiveRun,
+    tiers: super::FetchTiers,
+    http: super::HttpTier,
+    of_run: Arc<crate::gate::RunHandOver>,
+    second_copies: goodfetch_engine::admission::SecondCopies,
+    classify_calls: Arc<crate::sync::Mutex<Vec<goodfetch_protocol::page::PageResponse>>>,
+    hits: Arc<crate::sync::Mutex<Vec<String>>>,
+    choice: crate::choice::TierChoice,
+    session_id: SessionId,
+}
+
+impl ServeFixture {
+    async fn start(block_classification: bool) -> Self {
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_page::page_value::HandlerPages as _;
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::foxhound::fetch::FetchTier;
+        use serde_json::json;
+
+        use crate::choice::{Forced, TierChoice};
+
+        let hits = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let transport: Arc<dyn crate::driver::Transport> = Arc::new(RouteTransport {
+            routes: scripted_fetch_routes(),
+            hits: Arc::clone(&hits),
+        });
+        let live = LiveRun::start_with(Some(json!({
+            "site_preferences": { "respect_robots_txt": false },
+            "fetch": { "block_classification": block_classification },
+            "crawl": { "handle_statuses": [403] },
+            "cache": { "mode": "replay" },
+        })))
+        .await;
+        let classify_calls = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::serving(Arc::clone(&transport));
+        tiers.opened(Arc::new(RecordingClassifyPages {
+            calls: Arc::clone(&classify_calls),
+        }));
+        let run_map = json!({
+            "site_preferences.respect_robots_txt": false,
+            "crawl.handle_statuses": [403],
+            "cache.mode": "replay",
+        });
+        let run_layer = Values::read(
+            goodfetch_protocol::settings::SettingsLayer::Run,
+            run_map.as_object().unwrap(),
+            Product::Foxhound,
+        )
+        .unwrap();
+        let layers = Layers {
+            run: run_layer,
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+        let http = tiers
+            .built(&live.browser, &live.context, &resolved, None)
+            .await
+            .expect("build HttpTier with replay cache");
+        let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+        Self {
+            live,
+            tiers,
+            http,
+            of_run,
+            second_copies,
+            classify_calls,
+            hits,
+            choice: TierChoice {
+                tier: FetchTier::Http,
+                forced: Some(Forced { label: None }),
+            },
+            session_id: session("serve-session"),
+        }
+    }
+
+    fn hand_over(
+        &self,
+        req_id: &str,
+        need_tree: bool,
+        content_types: crate::content_types::ContentTypes,
+    ) -> Arc<crate::gate::HandOver> {
+        use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let base = test_hand_over(&self.of_run, &self.second_copies, req_id, 1, lease);
+        let demand = UntouchedDemand {
+            signs: need_tree,
+            ..UntouchedDemand::default()
+        };
+        let work = self.of_run.run.identity.metrics().counted_work();
+        let mut ho = (*base).clone();
+        ho.untouched = Arc::new(UntouchedReaders::of(demand, work));
+        ho.content_types = content_types;
+        Arc::new(ho)
+    }
+
+    async fn serve_page(
+        &self,
+        req_id: &'static str,
+        url: &str,
+        need_tree: bool,
+        content_types: crate::content_types::ContentTypes,
+    ) -> (goodfetch_protocol::page::PageId, super::AttemptPages) {
+        use std::collections::BTreeMap;
+
+        use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+        use goodfetch_protocol::foxhound::frontier::HttpMethod;
+
+        use crate::redundant::Requester;
+
+        let ho = self.hand_over(req_id, need_tree, content_types);
+        let guard = self.tiers.attempt_pages(Arc::clone(&ho));
+        let request = CrawlRequest {
+            id: req_id.to_owned(),
+            url: url.to_owned(),
+            label: "default".to_owned(),
+            method: HttpMethod::parse("GET").unwrap(),
+            headers: BTreeMap::new(),
+            body: None,
+            payload: None,
+            depth: 0,
+        };
+        let requester = Requester {
+            request_id: req_id,
+            session: &self.session_id,
+            label: "default",
+            domain_key: "shop.test",
+            second_copies: &self.second_copies,
+            declares_effect: false,
+            paid: false,
+        };
+        let page_id = self
+            .tiers
+            .serve(
+                &self.http,
+                &self.live.browser,
+                &request,
+                &requester,
+                &self.choice,
+                &ho,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("serve {url}: {e:?}"));
+        (page_id, guard)
+    }
+}
+
+/// Behavioral coverage for spec #4974 / #4978: read-ahead unblocked pages,
+/// read-ahead blocked pages, fallback-classified blocked pages, and
+/// `fetch.block_classification: false` preserve `PageResponse`, `Block`,
+/// `CallError` details, and Response cache inclusion/exclusion.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers serve/block behavioral tests"
+)]
+#[tokio::test]
+async fn fetch_tiers_block_preserves_read_ahead_fallback_verdicts_and_cache_exclusion() {
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::page::{BLOCKED, BlockedDetails};
+
+    use crate::content_types::ContentTypes;
+
+    let fx = ServeFixture::start(true).await;
+
+    // 1. Read-ahead unblocked page: zero extra classify in block(), metadata & links intact,
+    //    and cacheable response commits to Response cache.
+    let (page_ok, _g_ok) = fx
+        .serve_page(
+            "req-ok",
+            "http://shop.test/ok",
+            true,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    assert!(fx.tiers.block(&page_ok).await.is_none());
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    let resp_ok = fx.tiers.facts(&page_ok).unwrap().response.unwrap();
+    assert_eq!(resp_ok.url, "http://shop.test/ok");
+    assert_eq!(resp_ok.status, 200);
+    assert_eq!(resp_ok.status_text, "OK");
+    assert_eq!(resp_ok.request_id, format!("{}-response", page_ok.0));
+    assert_eq!(resp_ok.encoding.as_deref(), Some("UTF-8"));
+    assert_eq!(
+        resp_ok.headers.get("x-multi").map(String::as_str),
+        Some("a=1, b=2")
+    );
+    assert_eq!(
+        fx.tiers.served.page_links(&page_ok).get("link"),
+        Some("</next>; rel=\"next\"")
+    );
+    assert_eq!(resp_ok.redirect_chain.len(), 0);
+    fx.tiers.commit_cached(&page_ok).await;
+    let hits_before = fx.hits.lock().len();
+    let _cached = fx
+        .serve_page(
+            "req-ok-2",
+            "http://shop.test/ok",
+            true,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(
+        fx.hits.lock().len(),
+        hits_before,
+        "unblocked page commits to cache"
+    );
+
+    // 2. Read-ahead blocked page: zero extra classify, Retry-After in CallError, excluded from cache.
+    fx.classify_calls.lock().clear();
+    let (page_blk, _g_blk) = fx
+        .serve_page(
+            "req-blk",
+            "http://shop.test/blocked",
+            true,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    let (blk, blk_err) = fx.tiers.block(&page_blk).await.expect("read-ahead block");
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    assert_eq!(
+        (&blk.cause, blk.rule, blk_err.code()),
+        (&BlockCause::Challenge, "test-challenge", BLOCKED.name)
+    );
+    let details: BlockedDetails = serde_json::from_value(serde_json::Value::Object(
+        blk_err.details().expect("blocked details").clone(),
+    ))
+    .unwrap();
+    assert_eq!(details.cause, BlockCause::Challenge);
+    assert_eq!(details.url, "http://shop.test/blocked");
+    assert_eq!(details.status, Some(403));
+    assert!(details.retry_after.is_some());
+    assert_eq!(
+        fx.tiers
+            .facts(&page_blk)
+            .unwrap()
+            .response
+            .unwrap()
+            .headers
+            .get("x-tag")
+            .map(String::as_str),
+        Some("one, two")
+    );
+    fx.tiers.commit_cached(&page_blk).await;
+    let hits_before = fx.hits.lock().len();
+    let _retry = fx
+        .serve_page(
+            "req-blk-2",
+            "http://shop.test/blocked",
+            true,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(
+        fx.hits.lock().len(),
+        hits_before + 1,
+        "blocked page excluded from cache"
+    );
+    fx.live.finish().await;
+}
+
+/// Behavioral coverage for spec #4974 / #4978: streaming (`Classified::NotRead`)
+/// pages classify on the fallback path in `FetchTiers::block` (excluding
+/// blocked responses from the Response cache) and skip classification when
+/// `fetch.block_classification` is disabled.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers fallback block behavioral test"
+)]
+#[tokio::test]
+async fn fetch_tiers_block_fallback_classifies_streaming_pages_and_respects_setting() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::page::{BLOCKED, BlockedDetails};
+
+    use crate::content_types::ContentTypes;
+
+    let fx = ServeFixture::start(true).await;
+    let (page_fb, _g_fb) = fx
+        .serve_page(
+            "req-fb",
+            "http://shop.test/fallback-blocked",
+            false,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(fx.classify_calls.lock().len(), 0);
+    let (fb_blk, fb_err) = fx.tiers.block(&page_fb).await.expect("fallback block");
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    assert_eq!(
+        (&fb_blk.cause, fb_blk.rule, fb_err.code()),
+        (&BlockCause::Challenge, "test-challenge", BLOCKED.name)
+    );
+    let details: BlockedDetails = serde_json::from_value(serde_json::Value::Object(
+        fb_err.details().expect("fallback blocked details").clone(),
+    ))
+    .unwrap();
+    assert_eq!(details.cause, BlockCause::Challenge);
+    assert_eq!(details.url, "http://shop.test/fallback-blocked");
+    assert_eq!(details.status, Some(403));
+    assert!(details.retry_after.is_some());
+    fx.tiers.commit_cached(&page_fb).await;
+    let hits_before = fx.hits.lock().len();
+    let _retry_fb = fx
+        .serve_page(
+            "req-fb-2",
+            "http://shop.test/fallback-blocked",
+            false,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(
+        fx.hits.lock().len(),
+        hits_before + 1,
+        "fallback blocked page excluded from cache"
+    );
+    fx.live.finish().await;
+
+    let fx_off = ServeFixture::start(false).await;
+    let (page_off, _g_off) = fx_off
+        .serve_page(
+            "req-off",
+            "http://shop.test/fallback-blocked",
+            false,
+            ContentTypes::default(),
+        )
+        .await;
+    assert!(fx_off.tiers.block(&page_off).await.is_none());
+    assert_eq!(fx_off.classify_calls.lock().len(), 0);
+    assert_eq!(
+        fx_off
+            .live
+            .browser
+            .identity
+            .metrics()
+            .counted_work()
+            .read(Row::PageBlockClassifications),
+        0
+    );
+    fx_off.live.finish().await;
+}
+
+/// Behavioral coverage for spec #4974 / #4978: non-document responses,
+/// redirect chains with repeated headers, and `serve_saved` with read-ahead
+/// preserve `PageResponse` metadata (`url`, `request_id`, `encoding`,
+/// `redirect_chain`, and joined repeated headers).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory FetchTiers open_served behavioral tests"
+)]
+#[tokio::test]
+async fn fetch_tiers_open_served_preserves_non_document_redirects_and_saved_responses() {
+    use bytes::Bytes;
+    use serde_json::json;
+    use url::Url;
+
+    use crate::content_types::ContentTypes;
+
+    let fx = ServeFixture::start(true).await;
+
+    // 1. Non-document response: block() returns None without classifying; metadata intact.
+    let (page_json, _g_json) = fx
+        .serve_page(
+            "req-json",
+            "http://shop.test/data.json",
+            true,
+            ContentTypes::of(&json!(["application/json"])).unwrap(),
+        )
+        .await;
+    assert!(fx.tiers.block(&page_json).await.is_none());
+    assert_eq!(fx.classify_calls.lock().len(), 0);
+    let facts_json = fx.tiers.facts(&page_json).unwrap();
+    assert_eq!(facts_json.not_document.as_deref(), Some("application/json"));
+    let resp_json = facts_json.response.unwrap();
+    assert_eq!(resp_json.encoding, None);
+    assert_eq!(
+        resp_json.headers.get("x-item").map(String::as_str),
+        Some("first, second")
+    );
+
+    // 2. Redirect chain + repeated headers + read-ahead.
+    let (page_redir, _g_redir) = fx
+        .serve_page(
+            "req-redir",
+            "http://shop.test/old",
+            true,
+            ContentTypes::default(),
+        )
+        .await;
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    assert!(fx.tiers.block(&page_redir).await.is_none());
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    let resp_redir = fx.tiers.facts(&page_redir).unwrap().response.unwrap();
+    assert_eq!(resp_redir.url, "http://shop.test/final");
+    assert_eq!(resp_redir.request_id, format!("{}-response", page_redir.0));
+    assert_eq!(resp_redir.encoding.as_deref(), Some("UTF-8"));
+    assert_eq!(
+        resp_redir.headers.get("x-hop").map(String::as_str),
+        Some("h1, h2")
+    );
+    assert_eq!(
+        resp_redir.headers.get("set-cookie").map(String::as_str),
+        Some("s=1, s=2")
+    );
+    assert_eq!(resp_redir.redirect_chain.len(), 1);
+    assert_eq!(resp_redir.redirect_chain[0].url, "http://shop.test/old");
+    assert_eq!(resp_redir.redirect_chain[0].status, 302);
+    assert!(!resp_redir.redirect_chain[0].refresh);
+
+    // 3. serve_saved with read-ahead (opened == None entering open_served, on_pool == true).
+    fx.classify_calls.lock().clear();
+    let ho_saved = fx.hand_over("req-saved", true, ContentTypes::default());
+    let _g_saved = fx.tiers.attempt_pages(Arc::clone(&ho_saved));
+    let page_saved = fx
+        .tiers
+        .serve_saved(
+            &fx.http,
+            &fx.live.browser,
+            &fx.choice,
+            &ho_saved,
+            Url::parse("http://shop.test/saved").unwrap(),
+            200,
+            vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("X-Dup".to_owned(), "v1".to_owned()),
+                ("X-Dup".to_owned(), "v2".to_owned()),
+            ],
+            Bytes::from_static(b"<html><body><main>Saved body</main></body></html>"),
+            None,
+        )
+        .await
+        .expect("serve_saved");
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    assert!(fx.tiers.block(&page_saved).await.is_none());
+    assert_eq!(fx.classify_calls.lock().len(), 1);
+    let resp_saved = fx.tiers.facts(&page_saved).unwrap().response.unwrap();
+    assert_eq!(resp_saved.url, "http://shop.test/saved");
+    assert_eq!(resp_saved.request_id, format!("{}-response", page_saved.0));
+    assert_eq!(resp_saved.encoding.as_deref(), Some("UTF-8"));
+    assert_eq!(
+        resp_saved.headers.get("x-dup").map(String::as_str),
+        Some("v1, v2")
+    );
+
+    fx.live.finish().await;
 }

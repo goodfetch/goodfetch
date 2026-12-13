@@ -117,6 +117,20 @@ mod in_browser;
 pub use impersonated::Wreq;
 pub(crate) use in_browser::BrowserFetch;
 
+/// Collects HTTP response headers from `raw` into [`Headers`] with pre-sized
+/// capacity, preserving order, repeated headers, and lossy UTF-8 value
+/// decoding without re-lowercasing already-lowercase [`http::HeaderName`]s.
+fn headers_from_map(raw: &http::HeaderMap) -> Headers {
+    let mut headers = Headers::with_capacity(raw.len());
+    for (name, value) in raw {
+        headers.push_lowercased(
+            name.as_str().to_owned(),
+            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        );
+    }
+    headers
+}
+
 /// What a transport reaches and trusts.
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
@@ -579,16 +593,7 @@ impl Reqwest {
             };
             (failure, tls_error(&error).map(Box::new))
         })?;
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
+        let headers = headers_from_map(response.headers());
         Ok(Sent {
             status: response.status().as_u16(),
             headers,

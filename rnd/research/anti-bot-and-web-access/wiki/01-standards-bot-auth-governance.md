@@ -2,7 +2,7 @@
 
 # Domain 01: Web Standards, Bot Authentication & Access Governance
 
-> **Verification anchor:** All RFCs, IETF Internet-Draft revisions, W3C/industry specifications, vendor manuals, legal orders, registries, and Goodfetch repository files in this chapter were verified against live primary sources on **2026-12-08**. The Goodfetch codebase audit is pinned to commit `8422b1fd6a695bc5d7b221f790f716b9e234664c` (`2026-12-05`).
+> **Verification anchor:** `2026-12-13T14:27Z` (refreshed for `cloudflare/web-bot-auth 0.9.0` & `draft-altanai-aipref-realtime-protocol-bindings`). Deep-audited against live primary sources on **2026-12-08**; Goodfetch codebase audit refreshed through commit `3b5471df` (`2026-12-13`).
 >
 > **Evidence convention:** Primary-source facts carry inline dated citations (publication/revision date where available; `2026-12-08` for rolling manuals and live registries verified on the cutoff date). Vendor capability or compliance statements are tagged *(self-reported)*; secondary analyses are tagged *(secondary)*; architectural synthesis or implications are tagged *(inferred)*. Unverified or open items are isolated in Section 8.
 
@@ -411,6 +411,7 @@ Originally launched by Coinbase (**v2 announced `2025-12-11`**; [blog](https://x
 | **2026-10-13 / 10-29 / 10-30** | Google experimental WBA docs (`10-13`); **`draft-ietf-webbotauth-httpsig-protocol-01`** (`10-29`); coordinated **`__usage_ai-training`** industry launch (`10-30`) | `-01` mandates `sf-dictionary` `Signature-Agent` and direct JWKS URLs; Google, Microsoft, OpenAI, and Anthropic announce asynchronous rollout of shared training preference token. |
 | **2026-11-02 to 11-20** | Cloudflare adds `content-use` (`11-02`) & Radar BotBase (`11-09`); `web-bot-auth` **`0.8.0`** (`11-10`); `draft-kelley-aipref-training-preference-signal-01` & IETF 127 (`11-16`/`18`); AWS Agent Registry WBA (`11-20`); `llms.txt` v2.1; Chrome confirms PST support (`11-20`) | Convergence on retention semantics (`use=*`), post-quantum ML-DSA-44 prototyping, DNS-validated agent registries, and retained Chrome PST support. |
 | **2026-12-02 to 12-08** | Akamai *Signed vs. Signaled* (`12-02`); **`draft-ietf-privacypass-batched-tokens-10`** enters IESG Evaluation (`12-03`); `verification-outcome-03` (`12-05`) & `initiation-assertion-00` (`12-07`); EC GPAI Code of Practice (`12-07`) | Privacy Pass batched issuance nears RFC; Web Bot Auth ecosystem branches into verification diagnostics and human-initiation assertions. |
+| **2026-12-09 to 12-12** | [`cloudflare/web-bot-auth` **`0.9.0`** (`12-09`)](https://github.com/cloudflare/web-bot-auth/commit/49cef4476146e1651908b3ef560b4538f49d96ac); [`draft-altanai-aipref-realtime-protocol-bindings` (`12-12`)](https://datatracker.ietf.org/doc/draft-altanai-aipref-realtime-protocol-bindings/) | Breaking Rust/TS release aligns crate to `draft-ietf-webbotauth-httpsig-protocol-01`, switches `rfc9309-compliance` to boolean, marks public Rust enums `#[non_exhaustive]`, fails closed on multi-line signature/directory headers, and enforces RFC 3986 `@query-param`; `aipref` expands toward real-time protocol bindings. |
 
 ---
 

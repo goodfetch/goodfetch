@@ -8,7 +8,12 @@
 //!   declare in turn, one per query of each record type, as
 //!   `93-184-215-14.127-0-0-1.alternating.dns.test` alternates between a
 //!   public-looking address and a private one;
-//! - a name under `mixed.dns.test` answers all of them at once.
+//! - a name under `mixed.dns.test` answers all of them at once;
+//! - `drop-dns.test` (and its subdomains) is strictly scoped for hostile DNS
+//!   tests: `drop-dns.test` and unlisted subdomains silently drop queries with
+//!   no reply, while `slow.drop-dns.test` and `delay-<ms>.drop-dns.test` delay
+//!   their answer asynchronously without delaying any standard Proving ground
+//!   hostname.
 //!
 //! An entry is an address, `nx` (the name does not exist, `NXDOMAIN`) or
 //! `servfail` (a server failure, `SERVFAIL`). An IPv4 label is its four
@@ -32,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -48,6 +54,14 @@ use self::message::{AAAA, Rcode, Refusal};
 const ALTERNATING: &str = ".alternating.dns.test";
 /// The zone whose names answer all their addresses at once.
 const MIXED: &str = ".mixed.dns.test";
+/// The dedicated hostile hostname (and zone) whose queries are silently dropped
+/// or delayed; no other Proving ground hostname is affected.
+const DROP_DNS_HOST: &str = "drop-dns.test";
+const DROP_DNS_SUFFIX: &str = ".drop-dns.test";
+/// Default delay for `slow.drop-dns.test`.
+const SLOW_DNS_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound for `delay-<ms>.drop-dns.test` so delayed tasks remain bounded.
+const MAX_SLOW_DNS_DELAY_MS: u64 = 30_000;
 
 /// The most alternating names whose turn is kept (STYLE.md: every buffer is
 /// bounded); a name beyond them answers its first address each time.
@@ -107,6 +121,51 @@ enum Reply {
     NameError(u32),
     /// A server failure.
     ServerFailure,
+    /// Silently drop the query without sending any DNS reply (`drop-dns.test`).
+    Drop,
+    /// Answer with these addresses (TTL 0) after waiting `Duration`
+    /// (`slow.drop-dns.test` / `delay-<ms>.drop-dns.test`).
+    Delayed(Duration, Vec<IpAddr>),
+}
+
+/// What the DNS fixture sends back on the wire for one message.
+#[derive(Debug, PartialEq, Eq)]
+enum WireResponse {
+    /// Send no reply (malformed ignored packet or dropped `drop-dns.test` query).
+    Drop,
+    /// Send these reply bytes immediately.
+    Immediate(Vec<u8>),
+    /// Wait `Duration`, then send these reply bytes.
+    Delayed(Duration, Vec<u8>),
+}
+
+/// Hostile DNS behavior scoped strictly to `drop-dns.test` and `*.drop-dns.test`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropDns {
+    Drop,
+    Delayed(Duration),
+}
+
+/// Returns the hostile DNS behavior for `name`, or `None` for every hostname
+/// outside `drop-dns.test` / `*.drop-dns.test`.
+fn drop_dns_behavior(name: &str) -> Option<DropDns> {
+    if name == DROP_DNS_HOST {
+        return Some(DropDns::Drop);
+    }
+    let prefix = name.strip_suffix(DROP_DNS_SUFFIX)?;
+    if prefix == "slow" {
+        return Some(DropDns::Delayed(SLOW_DNS_DELAY));
+    }
+    if let Some(millis) = prefix
+        .strip_prefix("delay-")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+    {
+        return Some(DropDns::Delayed(Duration::from_millis(
+            millis.min(MAX_SLOW_DNS_DELAY_MS),
+        )));
+    }
+    Some(DropDns::Drop)
 }
 
 /// The names the fixture answers.
@@ -131,6 +190,18 @@ impl Zone {
     /// What `name` answers to a query of one family, which takes its turn.
     fn lookup(&self, name: &str, family: Family) -> Reply {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(behavior) = drop_dns_behavior(&name) {
+            return match behavior {
+                DropDns::Drop => Reply::Drop,
+                DropDns::Delayed(delay) => Reply::Delayed(
+                    delay,
+                    Some(self.site)
+                        .filter(|address| Family::of(*address) == family)
+                        .into_iter()
+                        .collect(),
+                ),
+            };
+        }
         if self.served.contains(&name) {
             return Reply::Addresses(
                 Some(self.site)
@@ -181,17 +252,21 @@ impl Zone {
         [Family::V4, Family::V6]
             .into_iter()
             .find_map(|family| match self.lookup(host, family) {
-                Reply::Addresses(addresses, _) => addresses.into_iter().next(),
-                Reply::NameError(_) | Reply::ServerFailure => None,
+                Reply::Addresses(addresses, _) | Reply::Delayed(_, addresses) => {
+                    addresses.into_iter().next()
+                }
+                Reply::NameError(_) | Reply::ServerFailure | Reply::Drop => None,
             })
     }
 
     /// The reply to one message, if it gets one.
-    fn respond(&self, message: &[u8]) -> Option<Vec<u8>> {
+    fn respond(&self, message: &[u8]) -> WireResponse {
         let query = match message::parse(message) {
             Ok(query) => query,
-            Err(Refusal::Ignored) => return None,
-            Err(Refusal::Answered { id, rcode }) => return Some(message::refusal(id, rcode)),
+            Err(Refusal::Ignored) => return WireResponse::Drop,
+            Err(Refusal::Answered { id, rcode }) => {
+                return WireResponse::Immediate(message::refusal(id, rcode));
+            }
         };
         let family = match query.record_type {
             message::A => Some(Family::V4),
@@ -203,16 +278,26 @@ impl Zone {
             // A name that exists answers no record of another type.
             None => match self.lookup(&query.name, Family::V4) {
                 Reply::Addresses(_, ttl) => Reply::Addresses(Vec::new(), ttl),
+                Reply::Delayed(delay, _) => Reply::Delayed(delay, Vec::new()),
                 other => other,
             },
         };
-        Some(match reply {
+        match reply {
             Reply::Addresses(addresses, ttl) => {
-                message::answer(&query, Rcode::NoError, &addresses, ttl)
+                WireResponse::Immediate(message::answer(&query, Rcode::NoError, &addresses, ttl))
             }
-            Reply::NameError(ttl) => message::answer(&query, Rcode::NameError, &[], ttl),
-            Reply::ServerFailure => message::answer(&query, Rcode::ServerFailure, &[], 0),
-        })
+            Reply::NameError(ttl) => {
+                WireResponse::Immediate(message::answer(&query, Rcode::NameError, &[], ttl))
+            }
+            Reply::ServerFailure => {
+                WireResponse::Immediate(message::answer(&query, Rcode::ServerFailure, &[], 0))
+            }
+            Reply::Drop => WireResponse::Drop,
+            Reply::Delayed(delay, addresses) => WireResponse::Delayed(
+                delay,
+                message::answer(&query, Rcode::NoError, &addresses, 0),
+            ),
+        }
     }
 }
 
@@ -277,7 +362,7 @@ fn address(label: &str) -> Option<IpAddr> {
 
 /// The DNS fixture's bound UDP socket and TCP listener on the same address.
 pub(crate) struct DnsServer {
-    udp: UdpSocket,
+    udp: Arc<UdpSocket>,
     tcp: TcpListener,
     zone: Arc<Zone>,
     observations: Arc<Observations>,
@@ -300,7 +385,7 @@ impl DnsServer {
                 .await
                 .with_context(|| format!("binding the DNS fixture's UDP socket on {address}"))?;
             return Ok(Self {
-                udp,
+                udp: Arc::new(udp),
                 tcp,
                 zone,
                 observations,
@@ -316,7 +401,7 @@ impl DnsServer {
             match UdpSocket::bind(bound).await {
                 Ok(udp) => {
                     return Ok(Self {
-                        udp,
+                        udp: Arc::new(udp),
                         tcp,
                         zone,
                         observations,
@@ -359,10 +444,23 @@ impl DnsServer {
                         // A failed read concerns only the client that sent it.
                         continue;
                     };
-                    if let Some(reply) =
-                        answer_query(&self.zone, &self.observations, client, &buffer[..length])
-                    {
-                        send_udp_reply(&self.udp, &reply, client).await;
+                    match answer_query(&self.zone, &self.observations, client, &buffer[..length]) {
+                        WireResponse::Immediate(reply) => {
+                            send_udp_reply(&self.udp, &reply, client).await;
+                        }
+                        WireResponse::Delayed(delay, reply) => {
+                            let udp = Arc::clone(&self.udp);
+                            let stop = stop.clone();
+                            tracker.spawn(async move {
+                                tokio::select! {
+                                    () = stop.cancelled() => {}
+                                    () = tokio::time::sleep(delay) => {
+                                        send_udp_reply(&udp, &reply, client).await;
+                                    }
+                                }
+                            });
+                        }
+                        WireResponse::Drop => {}
                     }
                 }
                 accepted = self.tcp.accept() => {
@@ -389,7 +487,7 @@ fn answer_query(
     observations: &Observations,
     client: SocketAddr,
     message: &[u8],
-) -> Option<Vec<u8>> {
+) -> WireResponse {
     if let Ok(query) = message::parse(message) {
         let record_type = match query.record_type {
             message::A => "A".to_owned(),
@@ -442,20 +540,28 @@ async fn serve_tcp(
         if read_body.is_err() {
             return;
         }
-        if let Some(reply) = answer_query(&zone, &observations, client, &buffer) {
-            let Ok(reply_length) = u16::try_from(reply.len()) else {
-                return;
-            };
-            let mut framed = Vec::with_capacity(2 + reply.len());
-            framed.extend_from_slice(&reply_length.to_be_bytes());
-            framed.extend_from_slice(&reply);
-            let wrote = tokio::select! {
-                () = stop.cancelled() => return,
-                result = stream.write_all(&framed) => result,
-            };
-            if wrote.is_err() {
-                return;
+        let reply = match answer_query(&zone, &observations, client, &buffer) {
+            WireResponse::Immediate(reply) => reply,
+            WireResponse::Delayed(delay, reply) => {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(delay) => reply,
+                }
             }
+            WireResponse::Drop => continue,
+        };
+        let Ok(reply_length) = u16::try_from(reply.len()) else {
+            return;
+        };
+        let mut framed = Vec::with_capacity(2 + reply.len());
+        framed.extend_from_slice(&reply_length.to_be_bytes());
+        framed.extend_from_slice(&reply);
+        let wrote = tokio::select! {
+            () = stop.cancelled() => return,
+            result = stream.write_all(&framed) => result,
+        };
+        if wrote.is_err() {
+            return;
         }
     }
 }
@@ -474,5 +580,44 @@ mod tests {
     #[case::word("public", None)]
     fn an_address_label_reads_as_its_address(#[case] label: &str, #[case] expected: Option<&str>) {
         assert_eq!(address(label), expected.map(|text| text.parse().unwrap()));
+    }
+
+    #[test]
+    fn drop_dns_behavior_is_strictly_scoped_to_drop_dns_test() {
+        let site: IpAddr = "127.0.0.1".parse().unwrap();
+        let zone = Zone::new(
+            ["1.catalog.test", "scale.test", "1.bombs.test", "dos.test"],
+            site,
+        );
+
+        assert_eq!(zone.lookup("drop-dns.test", Family::V4), Reply::Drop);
+        assert_eq!(zone.lookup("drop-dns.test.", Family::V6), Reply::Drop);
+        assert_eq!(zone.lookup("sub.drop-dns.test", Family::V4), Reply::Drop);
+        assert_eq!(
+            zone.lookup("slow.drop-dns.test", Family::V4),
+            Reply::Delayed(SLOW_DNS_DELAY, vec![site])
+        );
+        assert_eq!(
+            zone.lookup("delay-250.drop-dns.test", Family::V4),
+            Reply::Delayed(Duration::from_millis(250), vec![site])
+        );
+        assert_eq!(
+            zone.lookup("delay-250.drop-dns.test", Family::V6),
+            Reply::Delayed(Duration::from_millis(250), Vec::new())
+        );
+
+        // Standard Proving ground hostnames and non-hostile names resolve immediately.
+        for host in ["1.catalog.test", "scale.test", "1.bombs.test", "dos.test"] {
+            assert_eq!(
+                zone.lookup(host, Family::V4),
+                Reply::Addresses(vec![site], 0),
+                "{host} must resolve immediately"
+            );
+        }
+        assert_eq!(
+            zone.lookup("not-drop-dns.test", Family::V4),
+            Reply::NameError(0)
+        );
+        assert_eq!(zone.resolve("drop-dns.test"), None);
     }
 }

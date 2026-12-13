@@ -280,3 +280,123 @@ fn the_dns_fixture_answers_multiple_queries_on_one_tcp_connection_and_records_th
         ]
     );
 }
+
+#[test]
+fn drop_dns_test_silently_drops_udp_and_tcp_queries_while_standard_hosts_resolve_immediately() {
+    use std::time::{Duration, Instant};
+
+    let proving_ground = ProvingGround::start(SEED);
+    let dns = proving_ground.dns();
+
+    assert_eq!(
+        clients::dns_query_within(
+            &dns,
+            "drop-dns.test",
+            RecordType::A,
+            Duration::from_millis(200)
+        ),
+        None,
+        "drop-dns.test must drop UDP queries without replying"
+    );
+    assert_eq!(
+        clients::dns_query_tcp_within(
+            &dns,
+            "drop-dns.test",
+            RecordType::A,
+            Duration::from_millis(200),
+        ),
+        None,
+        "drop-dns.test must drop TCP queries without replying"
+    );
+
+    // Every standard Proving ground hostname continues resolving immediately and deterministically.
+    for host in [
+        "1.catalog.test",
+        "scale.test",
+        "1.bombs.test",
+        "dos.test",
+        "slowloris.dos.test",
+        "stalled-chunked.dos.test",
+        "minified.dos.test",
+        "robots.dos.test",
+    ] {
+        let started = Instant::now();
+        let answer = clients::dns_query(&dns, host, RecordType::A);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            answer,
+            DnsAnswer {
+                rcode: 0,
+                answers: vec![(0, address("127.0.0.1"))],
+                negative_ttl: None,
+            },
+            "{host} must resolve deterministically to 127.0.0.1"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "{host} took {elapsed:?}; standard Proving ground hostnames must resolve immediately"
+        );
+    }
+
+    let observations = proving_ground.observations();
+    let dropped_recorded = observations["dns_queries"]
+        .as_array()
+        .expect("dns_queries array")
+        .iter()
+        .filter(|query| query["name"] == "drop-dns.test")
+        .count();
+    assert_eq!(
+        dropped_recorded, 2,
+        "both dropped UDP and TCP queries to drop-dns.test must be recorded"
+    );
+}
+
+#[test]
+fn slow_drop_dns_delays_asynchronously_without_blocking_standard_host_resolution() {
+    use std::time::{Duration, Instant};
+
+    let proving_ground = ProvingGround::start(SEED);
+    let dns = proving_ground.dns();
+    let slow_dns = dns.clone();
+
+    // Launch a 350ms delayed query over UDP in the background, then immediately
+    // query a standard Proving ground hostname on the same DNS server.
+    let slow_handle = std::thread::spawn(move || {
+        let started = Instant::now();
+        let answer = clients::dns_query(&slow_dns, "delay-350.drop-dns.test", RecordType::A);
+        (answer, started.elapsed())
+    });
+
+    // Give the delayed query a brief moment to arrive first.
+    std::thread::sleep(Duration::from_millis(40));
+
+    let fast_started = Instant::now();
+    let fast_answer = clients::dns_query(&dns, "1.catalog.test", RecordType::A);
+    let fast_elapsed = fast_started.elapsed();
+    assert_eq!(
+        fast_answer,
+        DnsAnswer {
+            rcode: 0,
+            answers: vec![(0, address("127.0.0.1"))],
+            negative_ttl: None,
+        }
+    );
+    assert!(
+        fast_elapsed < Duration::from_millis(200),
+        "standard hostname resolved in {fast_elapsed:?} — delayed drop-dns.test must not block UDP loop"
+    );
+
+    let (slow_answer, slow_elapsed) = slow_handle.join().expect("slow query thread finished");
+    assert_eq!(
+        slow_answer,
+        DnsAnswer {
+            rcode: 0,
+            answers: vec![(0, address("127.0.0.1"))],
+            negative_ttl: None,
+        }
+    );
+    assert!(
+        slow_elapsed >= Duration::from_millis(300),
+        "delay-350.drop-dns.test resolved too fast ({slow_elapsed:?})"
+    );
+}

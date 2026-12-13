@@ -2,11 +2,46 @@
   "labels": [
     {
       "name": "article",
+      "follow": [
+        {
+          "links": "a[href]",
+          "label": "article"
+        }
+      ],
       "extract": [
         {
           "dataset": "articles",
           "fields": {
-            "title": { "locator": { "kind": "css", "selector": "h1" } }
+            "headline": {
+              "locator": { "kind": "css", "selector": "article h1" },
+              "fallbacks": [
+                { "kind": "css", "selector": "h1" },
+                { "kind": "css", "selector": "title" }
+              ]
+            },
+            "article_id": {
+              "locator": { "kind": "css", "selector": "article[data-id]" },
+              "attribute": "data-id"
+            },
+            "standfirst": {
+              "locator": { "kind": "css", "selector": "article p" },
+              "fallbacks": [
+                { "kind": "css", "selector": "main p" },
+                { "kind": "css", "selector": "p" }
+              ]
+            },
+            "body_paragraphs": {
+              "list": {
+                "locator": { "kind": "css", "selector": "article p" },
+                "fallbacks": [{ "kind": "css", "selector": "main p" }]
+              }
+            },
+            "section_links": {
+              "list": {
+                "locator": { "kind": "css", "selector": "nav a[href]" },
+                "attribute": "href"
+              }
+            }
           }
         }
       ]
@@ -14,7 +49,33 @@
   ],
   "datasets": [
     {
-      "name": "articles"
+      "name": "articles",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "headline": { "type": ["string", "null"] },
+          "article_id": { "type": ["string", "null"] },
+          "standfirst": { "type": ["string", "null"] },
+          "body_paragraphs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "section_links": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
     }
-  ]
+  ],
+  "settings": {
+    "crawl": {
+      "max_requests": 75,
+      "max_depth": 2
+    },
+    "timeout": {
+      "navigation": 20000,
+      "first_byte": 8000
+    }
+  }
 }

@@ -18,6 +18,13 @@ CLOUDFLARED_VERSION=2026.12.0
 CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
 ANUBIS_VERSION=1.29.0
 ANUBIS_SHA256=c61c51446172c246a561f454be393c5652097151162fe7a383db9ce66ab2f205
+GOAWAY_VERSION=0.7.0
+XCADDY_VERSION=0.4.5
+CORAZA_CADDY_VERSION=v2.6.2
+OWASP_CRS_VERSION=4.31.0
+OWASP_CRS_SHA256=70e8c32ea5b57962a9081c74b738a498dcd299b1fc32099de6444b8ca5cdd8f5
+CERBERUS_VERSION=v0.5.0
+CADDY_DEFENDER_VERSION=v0.10.2
 VERCEL_VERSION=65.12.1
 WRANGLER_VERSION=4.20.0
 
@@ -129,6 +136,45 @@ if has_section cap && [[ $cap_mode == loopback ]]; then
   )
   services+=(goodfetch-cap.service)
 fi
+
+# Shared `[edge]` secret file for loopback reverse proxies (`go-away`, `xcaddy`).
+needs_edge_env=false
+if has_section goaway || has_section coraza || has_section cerberus || has_section caddy_defender; then
+  needs_edge_env=true
+fi
+if [[ $needs_edge_env == true ]]; then
+  edge_secret_for_proxy=$(secret "$(section_secret edge)")
+  (
+    umask 077
+    printf 'PROVING_GROUND_EDGE_SECRET=%s\n' "$edge_secret_for_proxy" >"$etc/edge.env"
+  )
+fi
+
+# GoAway v0.7.0 (built statically in the workflow at pinned tag v0.7.0).
+if has_section goaway; then
+  goaway_bin=${PROVING_GROUND_GOAWAY_BIN:-}
+  [[ -n $goaway_bin && -x $goaway_bin ]] || fail "PROVING_GROUND_GOAWAY_BIN is unset or not executable (expected pinned go-away v$GOAWAY_VERSION)"
+  install -m 755 "$goaway_bin" "$opt/go-away"
+  install -m 644 "$here/goaway-policy.yaml" "$opt/"
+  services+=(goodfetch-goaway.service)
+fi
+
+# Single compiled xcaddy binary (`coraza-caddy` + OWASP CRS + `cerberus` + `caddy-defender`).
+if has_section coraza || has_section cerberus || has_section caddy_defender; then
+  xcaddy_bin=${PROVING_GROUND_XCADDY_BIN:-}
+  [[ -n $xcaddy_bin && -x $xcaddy_bin ]] || fail "PROVING_GROUND_XCADDY_BIN is unset or not executable (expected xcaddy $XCADDY_VERSION with coraza-caddy $CORAZA_CADDY_VERSION, cerberus $CERBERUS_VERSION, caddy-defender $CADDY_DEFENDER_VERSION)"
+  install -m 755 "$xcaddy_bin" "$opt/xcaddy"
+  install -m 644 "$here/Caddyfile" "$opt/"
+  curl -fsSL -o "$work/owasp-crs.tar.gz" \
+    "https://github.com/coreruleset/coreruleset/releases/download/v$OWASP_CRS_VERSION/coreruleset-$OWASP_CRS_VERSION-minimal.tar.gz"
+  echo "$OWASP_CRS_SHA256  $work/owasp-crs.tar.gz" | sha256sum --check --quiet
+  mkdir -p "$opt/owasp-crs"
+  tar -xzf "$work/owasp-crs.tar.gz" -C "$opt/owasp-crs" --strip-components=1
+  if [[ ! -f "$opt/owasp-crs/crs-setup.conf" && -f "$opt/owasp-crs/crs-setup.conf.example" ]]; then
+    cp "$opt/owasp-crs/crs-setup.conf.example" "$opt/owasp-crs/crs-setup.conf"
+  fi
+  services+=(goodfetch-xcaddy.service)
+fi
 for service in "${services[@]}"; do
   install -m 644 "$here/$service" "$units/"
 done
@@ -155,10 +201,12 @@ shift 2
 rm -rf /etc/goodfetch-proving-ground
 tar -xzf "$archive" -C / --no-overwrite-dir
 rm "$archive"
-if [[ ! " $* " =~ " goodfetch-anubis.service " && -e /etc/systemd/system/goodfetch-anubis.service ]]; then
-  systemctl disable --now goodfetch-anubis.service
-  rm /etc/systemd/system/goodfetch-anubis.service
-fi
+for optional_unit in goodfetch-anubis.service goodfetch-cap.service goodfetch-goaway.service goodfetch-xcaddy.service; do
+  if [[ ! " $* " =~ " $optional_unit " && -e "/etc/systemd/system/$optional_unit" ]]; then
+    systemctl disable --now "$optional_unit"
+    rm "/etc/systemd/system/$optional_unit"
+  fi
+done
 systemctl daemon-reload
 systemctl enable "$@"
 systemctl restart "$@"

@@ -272,6 +272,14 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
         "http://{}",
         unit_environment("goodfetch-anubis.service", "BIND")
     );
+    let goaway = format!(
+        "http://{}",
+        unit_environment("goodfetch-goaway.service", "GOAWAY_BIND")
+    );
+    let xcaddy = format!(
+        "http://{}",
+        unit_environment("goodfetch-xcaddy.service", "XCADDY_BIND")
+    );
 
     assert_eq!(
         tunnel["ingress"],
@@ -280,6 +288,18 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
                 "hostname": "challenges.goodfetch.dev",
                 "path": "^/(anubis(_metarefresh|_preact)?|\\.within\\.website/)",
                 "service": anubis,
+                "originRequest": { "httpHostHeader": HOST },
+            },
+            {
+                "hostname": "challenges.goodfetch.dev",
+                "path": "^/goaway(/|$)",
+                "service": goaway,
+                "originRequest": { "httpHostHeader": HOST },
+            },
+            {
+                "hostname": "challenges.goodfetch.dev",
+                "path": "^/(coraza|cerberus|caddy_defender)(/|$)",
+                "service": xcaddy,
                 "originRequest": { "httpHostHeader": HOST },
             },
             {
@@ -487,6 +507,10 @@ fn commented_activation_templates_in_online_toml_parse_and_start_on_configured_o
         "cap",
         "anubis_metarefresh",
         "anubis_preact",
+        "goaway",
+        "coraza",
+        "cerberus",
+        "caddy_defender",
     ] {
         assert!(
             table.contains_key(section),
@@ -736,6 +760,114 @@ fn anubis_v1_29_0_pin_and_policy_routes_align_with_systemd_unit() {
         assert!(
             policies.contains(required),
             "anubis-policies.yaml missing `{required}`"
+        );
+    }
+}
+
+#[test]
+fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert_eq!(shell_assignment(&deploy_sh, "GOAWAY_VERSION"), "0.7.0");
+    assert_eq!(
+        shell_assignment(&deploy_sh, "CORAZA_CADDY_VERSION"),
+        "v2.6.2"
+    );
+    assert_eq!(shell_assignment(&deploy_sh, "OWASP_CRS_VERSION"), "4.31.0");
+    let crs_sha = shell_assignment(&deploy_sh, "OWASP_CRS_SHA256");
+    assert!(
+        crs_sha.len() == 64
+            && crs_sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "OWASP_CRS_SHA256 must be 64 lowercase hex digits, got `{crs_sha}`"
+    );
+    assert_eq!(shell_assignment(&deploy_sh, "CERBERUS_VERSION"), "v0.5.0");
+    assert_eq!(
+        shell_assignment(&deploy_sh, "CADDY_DEFENDER_VERSION"),
+        "v0.10.2"
+    );
+
+    let goaway_unit = read(&deploy_file("goodfetch-goaway.service"));
+    let xcaddy_unit = read(&deploy_file("goodfetch-xcaddy.service"));
+    for (name, unit) in [
+        ("goodfetch-goaway.service", &goaway_unit),
+        ("goodfetch-xcaddy.service", &xcaddy_unit),
+    ] {
+        for directive in [
+            "DynamicUser=yes",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "CapabilityBoundingSet=",
+            "EnvironmentFile=/etc/goodfetch-proving-ground/edge.env",
+        ] {
+            assert!(
+                unit.contains(directive),
+                "{name} missing hardened directive `{directive}`"
+            );
+        }
+    }
+    assert_eq!(
+        unit_environment("goodfetch-goaway.service", "GOAWAY_BIND"),
+        "127.0.0.1:8925"
+    );
+    assert_eq!(
+        unit_environment("goodfetch-xcaddy.service", "XCADDY_BIND"),
+        "127.0.0.1:8926"
+    );
+
+    let goaway_policy = read(&deploy_file("goaway-policy.yaml"));
+    for required in [
+        "js-pow-sha256",
+        "meta-refresh",
+        "http-cookie",
+        "127.0.0.1:8920",
+        "X-Proving-Ground-Edge",
+        "X-Proving-Ground-Goaway",
+    ] {
+        assert!(
+            goaway_policy.contains(required),
+            "goaway-policy.yaml missing `{required}`"
+        );
+    }
+
+    let caddyfile = read(&deploy_file("Caddyfile"));
+    for required in [
+        "127.0.0.1:8926",
+        "coraza_waf",
+        "crs-setup.conf",
+        "cerberus",
+        "defender",
+        "/coraza*",
+        "/cerberus*",
+        "/caddy_defender*",
+        "X-Proving-Ground-Edge",
+        "X-Proving-Ground-Coraza",
+        "X-Proving-Ground-Cerberus",
+        "X-Proving-Ground-Caddy-Defender",
+        "http://127.0.0.1:8920",
+    ] {
+        assert!(
+            caddyfile.contains(required),
+            "Caddyfile missing `{required}`"
+        );
+    }
+
+    let workflow_text = read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.github/workflows/proving-ground-online.yml"),
+    );
+    for pinned in [
+        "v0.7.0",
+        "coraza-caddy/v2@v2.6.2",
+        "cerberus@v0.5.0",
+        "caddy-defender@v0.10.2",
+    ] {
+        assert!(
+            workflow_text.contains(pinned),
+            "proving-ground-online.yml must pin `{pinned}`"
         );
     }
 }

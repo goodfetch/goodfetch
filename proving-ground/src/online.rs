@@ -193,6 +193,10 @@ pub(crate) enum Vendor {
     AltchaHis,
     AnubisMetarefresh,
     AnubisPreact,
+    Goaway,
+    Coraza,
+    Cerberus,
+    CaddyDefender,
 }
 
 impl Vendor {
@@ -227,6 +231,10 @@ impl Vendor {
             Self::AltchaHis => "altcha_his",
             Self::AnubisMetarefresh => "anubis_metarefresh",
             Self::AnubisPreact => "anubis_preact",
+            Self::Goaway => "goaway",
+            Self::Coraza => "coraza",
+            Self::Cerberus => "cerberus",
+            Self::CaddyDefender => "caddy_defender",
         }
     }
 }
@@ -503,6 +511,10 @@ impl Online {
             ("cloudflare_bot_score", &config.cloudflare_bot_score),
             ("aws_waf", &config.aws_waf),
             ("botid", &config.botid),
+            ("goaway", &config.goaway),
+            ("coraza", &config.coraza),
+            ("cerberus", &config.cerberus),
+            ("caddy_defender", &config.caddy_defender),
         ] {
             let Some(section) = section else { continue };
             if config.edge.is_none() {
@@ -516,7 +528,11 @@ impl Online {
                     "the {name} section sets min_score, which only reCAPTCHA and Cloudflare's bot score take"
                 ),
                 ("aws_waf", None) => EdgeVendor::AwsWaf,
-                _ => EdgeVendor::Botid,
+                ("botid", None) => EdgeVendor::Botid,
+                ("goaway", None) => EdgeVendor::Goaway,
+                ("coraza", None) => EdgeVendor::Coraza,
+                ("cerberus", None) => EdgeVendor::Cerberus,
+                _ => EdgeVendor::CaddyDefender,
             };
             if let Some(origin) = &section.origin {
                 edge_origins.push((edge.vendor(), origin.clone()));

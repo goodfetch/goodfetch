@@ -1,0 +1,48 @@
+# GoAway v0.7.0 CEL challenge policy (#4638):
+# Routes `/goaway` traffic through CEL-selected challenges covering
+# `js-pow-sha256`, `meta-refresh`, and `http-cookie` before forwarding cleared
+# requests to the loopback online Proving ground with authenticated `[edge]`
+# and GoAway verdict headers.
+bind:
+  address: 127.0.0.1:8925
+  network: tcp
+
+backends:
+  "challenges.test":
+    url: http://127.0.0.1:8920
+    headers:
+      Host: challenges.test
+      X-Proving-Ground-Edge: "${PROVING_GROUND_EDGE_SECRET}"
+      X-Proving-Ground-Goaway: passed
+
+challenges:
+  js-pow-sha256:
+    runtime: js-pow-sha256
+    parameters:
+      difficulty: 16
+  meta-refresh:
+    runtime: meta-refresh
+    parameters:
+      refresh-time: 1
+  http-cookie:
+    runtime: http-cookie
+
+rules:
+  - name: proving-ground-goaway-cookie
+    conditions:
+      - 'path.startsWith("/goaway") && query.contains("mode=cookie")'
+    action: CHALLENGE
+    children:
+      - http-cookie
+  - name: proving-ground-goaway-meta-refresh
+    conditions:
+      - 'path.startsWith("/goaway") && query.contains("mode=meta")'
+    action: CHALLENGE
+    children:
+      - meta-refresh
+  - name: proving-ground-goaway-pow
+    conditions:
+      - 'path.startsWith("/goaway")'
+    action: CHALLENGE
+    children:
+      - js-pow-sha256

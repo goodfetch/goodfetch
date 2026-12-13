@@ -1,6 +1,8 @@
-//! Edge vendor verdict judging (#168, #4604): Cloudflare Bot Score, AWS WAF
-//! Bot Control (positive/informational vs. adverse label classification), and
-//! Vercel `BotID` (`human`, `verified_bot`, `bot`, `bypassed`).
+//! Edge vendor verdict judging (#168, #4604, #4638): Cloudflare Bot Score,
+//! AWS WAF Bot Control (positive/informational vs. adverse label
+//! classification), Vercel `BotID` (`human`, `verified_bot`, `bot`,
+//! `bypassed`), and self-hosted Rung 2 edge proxies (`GoAway`, `Coraza`,
+//! `Cerberus`, `caddy-defender`).
 
 use super::{Classification, Outcome, Vendor, Verdict};
 
@@ -13,6 +15,10 @@ pub(super) enum EdgeVendor {
     CloudflareBotScore { min_score: f64 },
     AwsWaf,
     Botid,
+    Goaway,
+    Coraza,
+    Cerberus,
+    CaddyDefender,
 }
 
 impl EdgeVendor {
@@ -21,6 +27,10 @@ impl EdgeVendor {
             Self::CloudflareBotScore { .. } => Vendor::CloudflareBotScore,
             Self::AwsWaf => Vendor::AwsWaf,
             Self::Botid => Vendor::Botid,
+            Self::Goaway => Vendor::Goaway,
+            Self::Coraza => Vendor::Coraza,
+            Self::Cerberus => Vendor::Cerberus,
+            Self::CaddyDefender => Vendor::CaddyDefender,
         }
     }
 
@@ -31,6 +41,10 @@ impl EdgeVendor {
             Self::CloudflareBotScore { .. } => "x-proving-ground-cf-bot-score",
             Self::AwsWaf => "x-amzn-waf-bot-control",
             Self::Botid => "x-proving-ground-botid",
+            Self::Goaway => "x-proving-ground-goaway",
+            Self::Coraza => "x-proving-ground-coraza",
+            Self::Cerberus => "x-proving-ground-cerberus",
+            Self::CaddyDefender => "x-proving-ground-caddy-defender",
         }
     }
 
@@ -77,7 +91,27 @@ impl EdgeVendor {
                 "bypassed" => Verdict::new(vendor, Outcome::Inconclusive, "bypassed"),
                 _ => malformed(),
             },
+            Self::Goaway | Self::Cerberus => {
+                judge_self_hosted_edge(vendor, value, &["challenge_failed"])
+            }
+            Self::Coraza => judge_self_hosted_edge(vendor, value, &["waf_blocked"]),
+            Self::CaddyDefender => {
+                judge_self_hosted_edge(vendor, value, &["drop", "garbage", "tarpit"])
+            }
         }
+    }
+}
+
+/// Judges a self-hosted Rung 2 edge proxy verdict header fail-closed.
+fn judge_self_hosted_edge(vendor: Vendor, value: &str, extra_failed: &[&str]) -> Verdict {
+    let normalized = value.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "pass" | "passed" | "allow" | "clean" | "verified" => Verdict::passed(vendor),
+        "block" | "blocked" | "deny" | "denied" | "fail" | "failed" | "rejected" => {
+            Verdict::new(vendor, Outcome::Failed, &normalized)
+        }
+        other if extra_failed.contains(&other) => Verdict::new(vendor, Outcome::Failed, other),
+        _ => Verdict::new(vendor, Outcome::Inconclusive, "malformed_edge_verdict"),
     }
 }
 

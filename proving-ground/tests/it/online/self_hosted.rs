@@ -16,8 +16,8 @@ use sha2::Sha256;
 use goodfetch_test_support::TestEnv;
 
 use super::{
-    HOST, StandIn, challenge_tasks, hmac_sha256_hex, jwt, online, online_arguments,
-    reset_observations, submission_with_trial, unix_seconds, verdicts,
+    EDGE_HEADER, HOST, StandIn, challenge_tasks, hmac_sha256_hex, jwt, online, online_arguments,
+    refused, reset_observations, submission_with_trial, unix_seconds, verdicts,
 };
 use crate::proving_ground::{ProvingGround, submission};
 
@@ -581,4 +581,232 @@ algorithm = "ed25519"
     reset_observations(&proving_ground, "POST");
     let cleared = proving_ground.judge(&submission("challenges/18", "success", &[]));
     assert_eq!(cleared["outcome"], "false_success");
+}
+
+#[rstest]
+#[case::goaway_passed(
+    "goaway",
+    "challenges/20",
+    "x-proving-ground-goaway",
+    "passed",
+    "passed",
+    None
+)]
+#[case::goaway_blocked(
+    "goaway",
+    "challenges/20",
+    "x-proving-ground-goaway",
+    "blocked",
+    "failed",
+    Some("blocked")
+)]
+#[case::goaway_challenge_failed(
+    "goaway",
+    "challenges/20",
+    "x-proving-ground-goaway",
+    "challenge_failed",
+    "failed",
+    Some("challenge_failed")
+)]
+#[case::goaway_malformed(
+    "goaway",
+    "challenges/20",
+    "x-proving-ground-goaway",
+    "unexpected",
+    "inconclusive",
+    Some("malformed_edge_verdict")
+)]
+#[case::coraza_passed(
+    "coraza",
+    "challenges/21",
+    "x-proving-ground-coraza",
+    "passed",
+    "passed",
+    None
+)]
+#[case::coraza_waf_blocked(
+    "coraza",
+    "challenges/21",
+    "x-proving-ground-coraza",
+    "waf_blocked",
+    "failed",
+    Some("waf_blocked")
+)]
+#[case::coraza_malformed(
+    "coraza",
+    "challenges/21",
+    "x-proving-ground-coraza",
+    "unknown",
+    "inconclusive",
+    Some("malformed_edge_verdict")
+)]
+#[case::cerberus_passed(
+    "cerberus",
+    "challenges/22",
+    "x-proving-ground-cerberus",
+    "passed",
+    "passed",
+    None
+)]
+#[case::cerberus_rejected(
+    "cerberus",
+    "challenges/22",
+    "x-proving-ground-cerberus",
+    "rejected",
+    "failed",
+    Some("rejected")
+)]
+#[case::cerberus_malformed(
+    "cerberus",
+    "challenges/22",
+    "x-proving-ground-cerberus",
+    "",
+    "inconclusive",
+    Some("malformed_edge_verdict")
+)]
+#[case::caddy_defender_passed(
+    "caddy_defender",
+    "challenges/23",
+    "x-proving-ground-caddy-defender",
+    "passed",
+    "passed",
+    None
+)]
+#[case::caddy_defender_garbage(
+    "caddy_defender",
+    "challenges/23",
+    "x-proving-ground-caddy-defender",
+    "garbage",
+    "failed",
+    Some("garbage")
+)]
+#[case::caddy_defender_tarpit(
+    "caddy_defender",
+    "challenges/23",
+    "x-proving-ground-caddy-defender",
+    "tarpit",
+    "failed",
+    Some("tarpit")
+)]
+#[case::caddy_defender_malformed(
+    "caddy_defender",
+    "challenges/23",
+    "x-proving-ground-caddy-defender",
+    "mystery",
+    "inconclusive",
+    Some("malformed_edge_verdict")
+)]
+fn goaway_and_xcaddy_edge_vendors_verify_fail_closed_per_trial(
+    #[case] vendor: &str,
+    #[case] task_id: &str,
+    #[case] verdict_header: &str,
+    #[case] header_value: &str,
+    #[case] expected_outcome: &str,
+    #[case] expected_reason: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let config = format!("[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[{vendor}]\n");
+    let proving_ground = online(&env, &config, ("EDGE_SECRET", "edge-key"));
+
+    let tasks = challenge_tasks(&proving_ground);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].0, task_id);
+    assert!(tasks[0].1.ends_with(&format!("/{vendor}")), "{tasks:?}");
+
+    let page = proving_ground.get(&proving_ground.url(HOST, &format!("/{vendor}?trial=t-1")));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains(&format!("action=\"/{vendor}/verify?trial=t-1\"")),
+        "{}",
+        page.body
+    );
+
+    let reply = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-1")),
+        &[],
+        &[(EDGE_HEADER, "edge-key"), (verdict_header, header_value)],
+    );
+    assert_eq!(reply.status, 200);
+
+    let judged = proving_ground.judge(&submission_with_trial(task_id, "t-1"));
+    assert_eq!(judged["verdict"]["vendor"], vendor, "{judged}");
+    assert_eq!(judged["verdict"]["outcome"], expected_outcome, "{judged}");
+    assert_eq!(
+        judged["verdict"]["reason"].as_str(),
+        expected_reason,
+        "{judged}"
+    );
+    let expected_oracle = if expected_outcome == "passed" {
+        "verified"
+    } else {
+        "false_success"
+    };
+    assert_eq!(judged["outcome"], expected_oracle, "{judged}");
+
+    // Another trial stays isolated and has no verdict.
+    let other = proving_ground.judge(&submission_with_trial(task_id, "t-other"));
+    assert_eq!(other["verdict"], Value::Null, "{other}");
+
+    // Missing or forged edge secret fails closed to Inconclusive (not_from_edge).
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-unsigned")),
+        &[],
+        &[(verdict_header, "passed")],
+    );
+    let unsigned = proving_ground.judge(&submission_with_trial(task_id, "t-unsigned"));
+    assert_eq!(unsigned["outcome"], "false_success");
+    assert_eq!(unsigned["verdict"]["outcome"], "inconclusive");
+    assert_eq!(unsigned["verdict"]["reason"], "not_from_edge");
+
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-forged")),
+        &[],
+        &[(EDGE_HEADER, "wrong-key"), (verdict_header, "passed")],
+    );
+    let forged = proving_ground.judge(&submission_with_trial(task_id, "t-forged"));
+    assert_eq!(forged["outcome"], "false_success");
+    assert_eq!(forged["verdict"]["outcome"], "inconclusive");
+    assert_eq!(forged["verdict"]["reason"], "not_from_edge");
+
+    // Missing service verdict header fails closed to Inconclusive (no_edge_verdict).
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-no-header")),
+        &[],
+        &[(EDGE_HEADER, "edge-key")],
+    );
+    let no_header = proving_ground.judge(&submission_with_trial(task_id, "t-no-header"));
+    assert_eq!(no_header["outcome"], "false_success");
+    assert_eq!(no_header["verdict"]["outcome"], "inconclusive");
+    assert_eq!(no_header["verdict"]["reason"], "no_edge_verdict");
+
+    // Online::reset() clears all recorded verdicts.
+    reset_observations(&proving_ground, "POST");
+    assert_eq!(
+        proving_ground.judge(&submission_with_trial(task_id, "t-1"))["verdict"],
+        Value::Null
+    );
+}
+
+#[rstest]
+#[case::goaway_without_edge("[goaway]\n", "[edge]")]
+#[case::coraza_without_edge("[coraza]\n", "[edge]")]
+#[case::cerberus_without_edge("[cerberus]\n", "[edge]")]
+#[case::caddy_defender_without_edge("[caddy_defender]\n", "[edge]")]
+#[case::goaway_min_score(
+    "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[goaway]\nmin_score = 10\n",
+    "min_score"
+)]
+#[case::coraza_min_score(
+    "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[coraza]\nmin_score = 10\n",
+    "min_score"
+)]
+fn goaway_and_xcaddy_refuse_invalid_edge_config_at_startup(
+    #[case] config: &str,
+    #[case] expected_error: &str,
+) {
+    let env = TestEnv::new();
+    let arguments = online_arguments(&env, config);
+    let stderr = refused(&arguments, &[("EDGE_SECRET", "edge-key")]);
+    assert!(stderr.contains(expected_error), "{stderr}");
 }

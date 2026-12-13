@@ -4,7 +4,7 @@
 # credentials handed to the service as a systemd credential.
 [Unit]
 Description=Cloudflare tunnel to the Goodfetch Proving ground's online copy
-After=network-online.target goodfetch-proving-ground.service goodfetch-anubis.service
+After=network-online.target goodfetch-proving-ground.service goodfetch-anubis.service goodfetch-goaway.service goodfetch-xcaddy.service
 Wants=network-online.target
 
 [Service]

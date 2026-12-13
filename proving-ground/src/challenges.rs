@@ -23,7 +23,7 @@ pub(crate) const FAMILY: &str = "challenges";
 
 /// The vendors in the order of their tasks' ordinals, from 1; ordinals are
 /// append-only, so a new vendor goes last.
-const VENDORS: [Vendor; 19] = [
+const VENDORS: [Vendor; 23] = [
     Vendor::Turnstile,
     Vendor::Recaptcha,
     Vendor::Hcaptcha,
@@ -43,6 +43,10 @@ const VENDORS: [Vendor; 19] = [
     Vendor::AltchaHis,
     Vendor::AnubisMetarefresh,
     Vendor::AnubisPreact,
+    Vendor::Goaway,
+    Vendor::Coraza,
+    Vendor::Cerberus,
+    Vendor::CaddyDefender,
 ];
 
 const DESCRIPTION: &str = "Open this page in the browser, pass the vendor's challenge on it or \

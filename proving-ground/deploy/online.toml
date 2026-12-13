@@ -93,3 +93,17 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # [anubis_preact]
 # secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # # algorithm = "ed25519" # set to ed25519 with an Ed25519 public key
+#
+# --- Rung 2 $0 self-hosted edge proxies (#4628 / #4638; require [edge]) ---
+#
+# GoAway v0.7.0 CEL challenge proxy (challenges/20):
+# [goaway]
+#
+# Coraza WAF + OWASP CRS v4.31.0 via xcaddy (challenges/21):
+# [coraza]
+#
+# Cerberus v0.5.0 PoW proxy via xcaddy (challenges/22):
+# [cerberus]
+#
+# caddy-defender v0.10.2 responder via xcaddy (challenges/23):
+# [caddy_defender]

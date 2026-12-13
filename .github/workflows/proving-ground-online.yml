@@ -39,8 +39,27 @@ jobs:
           persist-credentials: false
       - name: Build the Proving ground
         run: cargo build --release --locked --package goodfetch-proving-ground
+      - name: Build pinned GoAway v0.7.0 and single xcaddy bundle
+        run: |
+          set -euo pipefail
+          mkdir -p target/deploy
+          go_tmp=$(mktemp -d)
+          trap 'rm -rf "$go_tmp"' EXIT
+          git clone --depth 1 --branch v0.7.0 https://git.gammaspectra.live/git/go-away.git "$go_tmp/go-away"
+          (
+            cd "$go_tmp/go-away"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/go-away" ./cmd/go-away
+          )
+          GOBIN="$go_tmp/bin" go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.5
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$go_tmp/bin/xcaddy" build v2.9.1 \
+            --with github.com/corazawaf/coraza-caddy/v2@v2.6.2 \
+            --with github.com/sjtug/cerberus@v0.5.0 \
+            --with github.com/JasonLovesDoggo/caddy-defender@v0.10.2 \
+            --output "$GITHUB_WORKSPACE/target/deploy/xcaddy"
       - name: Deploy
         env:
+          PROVING_GROUND_GOAWAY_BIN: target/deploy/go-away
+          PROVING_GROUND_XCADDY_BIN: target/deploy/xcaddy
           PROVING_GROUND_DEPLOY_HOST: ${{ secrets.PROVING_GROUND_DEPLOY_HOST }}
           PROVING_GROUND_DEPLOY_SSH_KEY: ${{ secrets.PROVING_GROUND_DEPLOY_SSH_KEY }}
           PROVING_GROUND_DEPLOY_KNOWN_HOSTS: ${{ secrets.PROVING_GROUND_DEPLOY_KNOWN_HOSTS }}

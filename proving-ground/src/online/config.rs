@@ -27,6 +27,10 @@ pub(crate) struct Config {
     pub(super) cloudflare_bot_score: Option<EdgeSection>,
     pub(super) aws_waf: Option<EdgeSection>,
     pub(super) botid: Option<EdgeSection>,
+    pub(super) goaway: Option<EdgeSection>,
+    pub(super) coraza: Option<EdgeSection>,
+    pub(super) cerberus: Option<EdgeSection>,
+    pub(super) caddy_defender: Option<EdgeSection>,
     pub(super) onetrust: Option<OneTrustSection>,
     pub(super) cookiebot: Option<CookiebotSection>,
     pub(super) cookieyes: Option<CookieYesSection>,
@@ -298,10 +302,18 @@ impl Config {
     /// bare origin.
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text).context("parsing the online configuration")?;
-        let edge_origins = [&config.cloudflare_bot_score, &config.aws_waf, &config.botid]
-            .into_iter()
-            .flatten()
-            .filter_map(|section| section.origin.as_deref());
+        let edge_origins = [
+            &config.cloudflare_bot_score,
+            &config.aws_waf,
+            &config.botid,
+            &config.goaway,
+            &config.coraza,
+            &config.cerberus,
+            &config.caddy_defender,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|section| section.origin.as_deref());
         for origin in config.origin.as_deref().into_iter().chain(edge_origins) {
             bare_origin(origin)?;
         }

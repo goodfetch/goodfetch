@@ -1565,9 +1565,19 @@ enum DrainCause {
 /// start or report box it: each is sent once per Run. A command that ends
 /// a Run, or waits for its end, carries the raw mark of the raw call that
 /// sent it (ADR 0099), none for a generated call's.
+/// Payload carried by [`Command::Start`] from [`Runs::start_reported`] to
+/// [`Registry::start`].
+struct StartRequest {
+    start: Start,
+    clean_up_published_at: Option<SystemTime>,
+    extra_limit_scopes: Vec<LimitScope>,
+    secrets: RunSecrets,
+    link: Link,
+}
+
 enum Command {
     Start(
-        Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
+        Box<StartRequest>,
         (Option<ConnectionId>, bool),
         oneshot::Sender<Result<Started, StartError>>,
     ),
@@ -1775,7 +1785,7 @@ impl Command {
     /// on a Run changes behind none.
     fn reach(&self) -> Reach {
         match self {
-            Self::Start(start, ..) => match &start.0.run_id {
+            Self::Start(request, ..) => match &request.start.run_id {
                 Some(run_id) => Reach::Run(run_id.clone()),
                 None => Reach::InOrder,
             },
@@ -2717,6 +2727,7 @@ impl Runs {
                 .map_err(|unavailable| StartError::Refused(Box::new(unavailable.into())))?;
         }
         let mut fallback = None;
+        let mut clean_up_published_at = None;
         if start.clean_up_digest.is_none()
             && let Some(rules) = &self.clean_up
         {
@@ -2726,10 +2737,13 @@ impl Runs {
                 .await
                 .map_err(|refused| StartError::Refused(Box::new(refused)))?;
             start.clean_up_digest = Some(chosen.digest);
+            clean_up_published_at = chosen.published_at;
             fallback = chosen.fallback;
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
-        let started = self.start_chosen(start, extra_limit_scopes).await;
+        let started = self
+            .start_chosen(start, clean_up_published_at, extra_limit_scopes)
+            .await;
         if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
             crate::notification::warn_attached_cookie_expiries(&self.engine).await;
         }
@@ -2808,6 +2822,7 @@ impl Runs {
     async fn start_chosen(
         &self,
         mut start: Start,
+        clean_up_published_at: Option<SystemTime>,
         extra_limit_scopes: Vec<LimitScope>,
     ) -> Result<Started, StartError> {
         let switched = start
@@ -2832,7 +2847,9 @@ impl Runs {
         let audit = self.engine.audit().clone();
         let chosen = start.run_id.clone().filter(|_| switched.unchains());
         let newly_unchained = chosen.clone().is_some_and(|run_id| audit.unchain(run_id));
-        let started = self.start_reported(start, extra_limit_scopes).await;
+        let started = self
+            .start_reported(start, clean_up_published_at, extra_limit_scopes)
+            .await;
         match &started {
             Ok(Started::New(run)) => {
                 let run_id = run.identity.id().clone();
@@ -2862,6 +2879,7 @@ impl Runs {
     async fn start_reported(
         &self,
         start: Start,
+        clean_up_published_at: Option<SystemTime>,
         extra_limit_scopes: Vec<LimitScope>,
     ) -> Result<Started, StartError> {
         let secrets = run_secrets(&self.secrets, start.settings.as_ref());
@@ -2894,7 +2912,13 @@ impl Runs {
         let (answer, answered) = oneshot::channel();
         self.commands
             .send(Command::Start(
-                Box::new((start, extra_limit_scopes, secrets, Link::to_current())),
+                Box::new(StartRequest {
+                    start,
+                    clean_up_published_at,
+                    extra_limit_scopes,
+                    secrets,
+                    link: Link::to_current(),
+                }),
                 (
                     self.connection,
                     self.behind_gateway.load(crate::sync::Ordering::Acquire),
@@ -5105,10 +5129,9 @@ impl Registry {
     /// Handles `command`, one of a Run the engine is not discarding.
     async fn answer(&mut self, command: Command) {
         match command {
-            Command::Start(start, _, answer) if self.draining => {
-                let (start, _, _, _) = *start;
+            Command::Start(request, _, answer) if self.draining => {
                 let _ = answer.send(Err(StartError::Draining {
-                    run_id: start.run_id,
+                    run_id: request.start.run_id,
                 }));
             }
             Command::Resume(resume, _, answer) if self.draining => {
@@ -6021,7 +6044,7 @@ impl Registry {
     /// discarded, which it then answers as refused with `Discarding`.
     fn unless_discarding(&self, command: Command) -> Option<Command> {
         let run_id = match &command {
-            Command::Start(start, _, _) => start.0.run_id.as_ref(),
+            Command::Start(request, _, _) => request.start.run_id.as_ref(),
             Command::Resume(resume, _, _) => Some(&resume.0.run_id),
             Command::Finish(run_id, ..)
             | Command::Abort(run_id, ..)
@@ -6140,6 +6163,7 @@ impl Registry {
         &self,
         run_id: &RunId,
         start: &Start,
+        clean_up_published_at: Option<SystemTime>,
         inputs: String,
         started_at: SystemTime,
     ) -> RunRow {
@@ -6156,6 +6180,7 @@ impl Registry {
                 serde_json::to_string(binding).expect("invariant: a binding encodes")
             }),
             clean_up_digest: start.clean_up_digest.clone(),
+            clean_up_published_at,
             fixed_settings: FixedSettings::of(start.settings.as_ref(), &self.setup.masks).kept(),
             setting_digests: ChangeableSettings::of(start.settings.as_ref()).kept(),
         }
@@ -7296,11 +7321,17 @@ impl Registry {
     /// or was refused.
     fn start(
         &mut self,
-        start: Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
+        request: Box<StartRequest>,
         connection: (Option<ConnectionId>, bool),
         answer: oneshot::Sender<Result<Started, StartError>>,
     ) {
-        let (mut start, extra_limit_scopes, secrets, link) = *start;
+        let StartRequest {
+            mut start,
+            clean_up_published_at,
+            extra_limit_scopes,
+            secrets,
+            link,
+        } = *request;
         let run_id = match &start.run_id {
             Some(run_id) => run_id.clone(),
             None => self.generated_id(),
@@ -7338,7 +7369,7 @@ impl Registry {
             let _ = answer.send(refused);
             return;
         }
-        let row = self.run_row(&run_id, &start, inputs, self.now());
+        let row = self.run_row(&run_id, &start, clean_up_published_at, inputs, self.now());
         let syncing = self.start_syncing(start.kind);
         let essential = self.engine_folders().essential();
         let opening = self.opening(&run_id, connection, essential, start.settings.as_ref());
@@ -8393,8 +8424,13 @@ impl Taking {
                         }
                     },
                 };
-                checkpoint::write(&folder.join(RUN_FILE), vfs.as_deref(), &destination, nonce)
-                    .map(Some)
+                let run_file = folder.join(RUN_FILE);
+                let written = if live_epoch.is_some() {
+                    checkpoint::write_live(&run_file, vfs.as_deref(), &destination, nonce)
+                } else {
+                    checkpoint::write(&run_file, vfs.as_deref(), &destination, nonce)
+                };
+                written.map(Some)
             })
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;

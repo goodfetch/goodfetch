@@ -155,6 +155,112 @@ pub struct Committing<'a> {
 const INDEX_RECORD: &str = "INSERT INTO record_search (dataset, number, text)
      VALUES (?1, ?2, (SELECT group_concat(value, ' ') FROM json_tree(?3) WHERE type IN ('text', 'integer', 'real')))";
 
+impl Committing<'_> {
+    /// Commits `records` as [`commit`] does and also answers the total UTF-8
+    /// byte length of accepted Record `data` written to `records`, measured
+    /// directly from the single masked text without serializing again (ADR 0140
+    /// F4, ADR 0142).
+    ///
+    /// # Errors
+    ///
+    /// The run file's, when a row cannot be written.
+    pub fn commit_counting(
+        self,
+        connection: &Connection,
+        records: &Checked,
+    ) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
+        let mut insert = connection.prepare_cached(
+            "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+             VALUES (?1, max(coalesce((SELECT max(number) FROM records WHERE dataset = ?1), 0), coalesce((SELECT max(acknowledged_number) FROM sink_acknowledgements WHERE dataset = ?1), 0)) + 1, ?2, ?3, ?4, ?5, ?6, ?7)
+             RETURNING number",
+        )?;
+        let mut index = if self.index {
+            Some(connection.prepare_cached(INDEX_RECORD)?)
+        } else {
+            None
+        };
+        let masks = self.masks;
+        let provenance = masks.json(
+            &serde_json::to_value(self.provenance).expect("invariant: a Provenance encodes"),
+            Scope::Kept,
+        );
+        // The commit's time, written once for all of its Records.
+        let committed_at = StoredTime(*self.at);
+        let committed_at = committed_at.to_sql()?;
+        let mut counted: Vec<DatasetRecords> = Vec::new();
+        let mut bytes: u64 = 0;
+        let work = self.work;
+        for (record, schema_hash) in records.records.iter().zip(&records.schema_hashes) {
+            // What the row below does per Record: its JSON text, masked as it
+            // is written, its fields in the order pushed.
+            work.count(Row::RecordSerializations);
+            let data = masks.json_text(record.data.raw(), Scope::Kept);
+            let row_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            let number: i64 = insert.query_row(
+                (
+                    &record.dataset,
+                    self.request_id,
+                    self.url,
+                    &committed_at,
+                    &data,
+                    schema_hash.as_deref(),
+                    &provenance,
+                ),
+                |row| row.get(0),
+            )?;
+            if let Some(index) = &mut index {
+                index.execute((&record.dataset, number, &data))?;
+            }
+            bytes = bytes.saturating_add(row_bytes);
+            match counted
+                .iter_mut()
+                .find(|counted| counted.dataset == record.dataset)
+            {
+                Some(counted) => counted.committed += 1,
+                None => counted.push(DatasetRecords {
+                    dataset: record.dataset.clone(),
+                    committed: 1,
+                    dropped: 0,
+                    rejected: 0,
+                    dropped_by_reason: BTreeMap::new(),
+                }),
+            }
+        }
+        rejections::write(
+            connection,
+            self.request_id,
+            &records.rejected,
+            masks,
+            &mut counted,
+        )?;
+        for (dataset, reasons) in &records.dropped {
+            let total: u64 = reasons.values().sum();
+            if total == 0 {
+                continue;
+            }
+            match counted
+                .iter_mut()
+                .find(|counted| counted.dataset == *dataset)
+            {
+                Some(counted) => {
+                    counted.dropped += total;
+                    for (reason, count) in reasons {
+                        *counted.dropped_by_reason.entry(reason.clone()).or_insert(0) += count;
+                    }
+                }
+                None => counted.push(DatasetRecords {
+                    dataset: dataset.clone(),
+                    committed: 0,
+                    dropped: total,
+                    rejected: 0,
+                    dropped_by_reason: reasons.clone(),
+                }),
+            }
+        }
+        Ok((counted, bytes))
+    }
+}
+
 /// Commits `records`, which the attempt `committing` names staged, in
 /// `connection`'s transaction: each Record takes its Dataset's next number
 /// and the hash of the schema it was checked against, the one the run file
@@ -176,92 +282,9 @@ pub fn commit(
     committing: Committing<'_>,
     records: &Checked,
 ) -> rusqlite::Result<Vec<DatasetRecords>> {
-    let mut insert = connection.prepare_cached(
-        "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
-         VALUES (?1, max(coalesce((SELECT max(number) FROM records WHERE dataset = ?1), 0), coalesce((SELECT max(acknowledged_number) FROM sink_acknowledgements WHERE dataset = ?1), 0)) + 1, ?2, ?3, ?4, ?5, ?6, ?7)
-         RETURNING number",
-    )?;
-    let mut index = if committing.index {
-        Some(connection.prepare_cached(INDEX_RECORD)?)
-    } else {
-        None
-    };
-    let masks = committing.masks;
-    let provenance = masks.json(
-        &serde_json::to_value(committing.provenance).expect("invariant: a Provenance encodes"),
-        Scope::Kept,
-    );
-    // The commit's time, written once for all of its Records.
-    let committed_at = StoredTime(*committing.at);
-    let committed_at = committed_at.to_sql()?;
-    let mut counted: Vec<DatasetRecords> = Vec::new();
-    let work = committing.work;
-    for (record, schema_hash) in records.records.iter().zip(&records.schema_hashes) {
-        // What the row below does per Record: its JSON text, masked as it
-        // is written, its fields in the order pushed.
-        work.count(Row::RecordSerializations);
-        let data = masks.json_text(record.data.raw(), Scope::Kept);
-        let number: i64 = insert.query_row(
-            (
-                &record.dataset,
-                committing.request_id,
-                committing.url,
-                &committed_at,
-                &data,
-                schema_hash.as_deref(),
-                &provenance,
-            ),
-            |row| row.get(0),
-        )?;
-        if let Some(index) = &mut index {
-            index.execute((&record.dataset, number, &data))?;
-        }
-        match counted
-            .iter_mut()
-            .find(|counted| counted.dataset == record.dataset)
-        {
-            Some(counted) => counted.committed += 1,
-            None => counted.push(DatasetRecords {
-                dataset: record.dataset.clone(),
-                committed: 1,
-                dropped: 0,
-                rejected: 0,
-                dropped_by_reason: BTreeMap::new(),
-            }),
-        }
-    }
-    rejections::write(
-        connection,
-        committing.request_id,
-        &records.rejected,
-        masks,
-        &mut counted,
-    )?;
-    for (dataset, reasons) in &records.dropped {
-        let total: u64 = reasons.values().sum();
-        if total == 0 {
-            continue;
-        }
-        match counted
-            .iter_mut()
-            .find(|counted| counted.dataset == *dataset)
-        {
-            Some(counted) => {
-                counted.dropped += total;
-                for (reason, count) in reasons {
-                    *counted.dropped_by_reason.entry(reason.clone()).or_insert(0) += count;
-                }
-            }
-            None => counted.push(DatasetRecords {
-                dataset: dataset.clone(),
-                committed: 0,
-                dropped: total,
-                rejected: 0,
-                dropped_by_reason: reasons.clone(),
-            }),
-        }
-    }
-    Ok(counted)
+    committing
+        .commit_counting(connection, records)
+        .map(|(counted, _)| counted)
 }
 
 /// Warms `record_search`'s internal FTS5 merge statements on `connection` so

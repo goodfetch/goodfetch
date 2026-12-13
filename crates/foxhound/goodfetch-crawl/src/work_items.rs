@@ -1007,14 +1007,16 @@ fn nothing_committed_reason(
 /// naming its Provenance: its request, how its document was fetched and
 /// the Clean-up rules the Run holds to; marks its work item succeeded and
 /// writes its outcome, ended at `ended_at`, when its lease is the one the
-/// run file holds; answers whether it did. Its ending counts in `changed`.
-pub(crate) fn commit(
+/// run file holds. Answers `Some(bytes)` with the accepted Record row bytes
+/// written when the lease still held, or `None` when the lease was lost. Its
+/// ending counts in `changed`.
+pub(crate) fn commit_counting(
     connection: &Connection,
     id: &str,
     lease_epoch: u64,
     committed: Committed<'_>,
     changed: &mut Changed,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<u64>> {
     let Committed {
         records,
         fetched,
@@ -1028,9 +1030,9 @@ pub(crate) fn commit(
         clean_up_rules,
     } = committed;
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(false);
+        return Ok(None);
     }
-    let counted = if keeps_records {
+    let (counted, record_bytes) = if keeps_records {
         commit_records(
             connection,
             id,
@@ -1040,7 +1042,7 @@ pub(crate) fn commit(
             ended_at,
         )?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     mark_work_item_ended(connection, SUCCEEDED, id)?;
     let nothing_committed = nothing_committed_reason(keeps_records, &counted);
@@ -1057,14 +1059,14 @@ pub(crate) fn commit(
             not_added: not_added.to_vec(),
         },
     )?;
-    Ok(true)
+    Ok(Some(record_bytes))
 }
 
 /// Commits the attempt `id`'s Records, each numbered in its Dataset and
 /// naming its Provenance: its request, how its document was fetched and
 /// the Clean-up rules the Run holds to, under the Run's masks, counted in
 /// `work` and indexed for search when `index`; answers what each Dataset
-/// counted.
+/// counted and the accepted Record row bytes written.
 fn commit_records(
     connection: &Connection,
     id: &str,
@@ -1072,7 +1074,7 @@ fn commit_records(
     (masks, work, index): (&Masks, &CountedWork, bool),
     clean_up_rules: &CleanUpRules,
     ended_at: SystemTime,
-) -> rusqlite::Result<Vec<DatasetRecords>> {
+) -> rusqlite::Result<(Vec<DatasetRecords>, u64)> {
     let url = url_of(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let clean_up_rules = clean_up_rules.digest(connection)?;
     let provenance = RecordProvenance {
@@ -1097,7 +1099,7 @@ fn commit_records(
         work,
         index,
     };
-    goodfetch_dataset::commit(connection, committing, records)
+    committing.commit_counting(connection, records)
 }
 
 /// Updates a work item's `status` and optional `error_code`.

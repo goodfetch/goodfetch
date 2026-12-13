@@ -3,11 +3,11 @@
     reason = "a test sets its folders up on its own thread, outside any async worker"
 )]
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 
 use rstest::rstest;
 
-use super::{create_folder, ignore_unsupported_dir_sync, replace, sync_folder};
+use super::{create_folder, ignore_unsupported_dir_sync, persist, replace, sync_folder};
 
 #[test]
 fn a_folder_is_created_with_each_missing_folder_above_it_and_an_existing_one_is_kept() {
@@ -102,4 +102,90 @@ fn dir_sync_filter_propagates_real_io_errors(#[case] kind: io::ErrorKind) {
     let error = ignore_unsupported_dir_sync(Err(io::Error::new(kind, "real durability error")))
         .expect_err("real durability error must propagate");
     assert_eq!(error.kind(), kind);
+}
+
+#[test]
+fn persist_removes_the_temporary_file_when_rename_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target-is-a-folder");
+    std::fs::create_dir(&target).unwrap();
+
+    let mut temp = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+    temp.write_all(b"payload").unwrap();
+    temp.as_file().sync_all().unwrap();
+
+    let error = persist(temp, &target)
+        .expect_err("renaming a temporary file over an existing folder must fail");
+    assert_ne!(error.kind(), io::ErrorKind::NotFound);
+
+    let remaining: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, vec![target.file_name().unwrap().to_owned()]);
+}
+
+#[test]
+fn replace_removes_the_temporary_file_when_rename_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target-is-a-folder");
+    std::fs::create_dir(&target).unwrap();
+
+    let error = replace(&target, b"payload")
+        .expect_err("replacing an existing folder with a file must fail");
+    assert_ne!(error.kind(), io::ErrorKind::NotFound);
+
+    let remaining: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, vec![target.file_name().unwrap().to_owned()]);
+}
+
+/// A reader holding the target open while `replace` rewrites it reads the old
+/// bytes whole and never blocks the replacement: on Windows, `std::fs::rename`
+/// uses POSIX rename semantics (`FILE_RENAME_FLAG_POSIX_SEMANTICS`), whereas
+/// `NamedTempFile::persist`'s `MoveFileExW` is refused with `Access is denied`
+/// (#3515). Skipped under Wine (`ci/windows/skips.toml`, issue 1590).
+#[test]
+fn replace_while_a_reader_holds_the_target_open_never_cuts_the_read() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("configuration.toml");
+    let before = b"version = \"0.1\"\n\n[settings]\nlog.level = \"info\"\n";
+    let after = b"version = \"0.1\"\n\n[settings]\nlog.level = \"trace\"\n";
+    replace(&path, before).unwrap();
+
+    let mut reading = std::fs::File::open(&path).unwrap();
+    let mut begun = [0_u8; 10];
+    reading.read_exact(&mut begun).unwrap();
+
+    replace(&path, after).unwrap();
+
+    let mut read = begun.to_vec();
+    reading.read_to_end(&mut read).unwrap();
+    assert_eq!(read, before);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+
+    let remaining: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, vec![path.file_name().unwrap().to_owned()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_preserves_owner_only_permissions_on_unix() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("secret.toml");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    replace(&path, b"new").unwrap();
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }

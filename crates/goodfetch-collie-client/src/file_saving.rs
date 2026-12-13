@@ -159,12 +159,31 @@ impl FileSaving {
             .sync_all()
             .map_err(|error| classify(error, &given, &call, "sync the file"))?;
         unhide(partial.path()).map_err(|error| classify(error, &given, &call, "show the file"))?;
-        partial
-            .persist(&path)
-            .map_err(|error| classify(error.error, &given, &call, "rename it over the path"))?;
+        persist_replacing(partial, &path)
+            .map_err(|error| classify(error, &given, &call, "rename it over the path"))?;
         sync_folder(&folder);
         Ok(())
     }
+}
+
+/// Replaces `target` with `partial` by keeping the temporary path and
+/// renaming it with [`std::fs::rename`], removing the temporary file if the
+/// rename fails.
+///
+/// Keeping the temporary path clears its Windows temporary attribute at its
+/// own path, and [`std::fs::rename`] replaces with POSIX semantics on Windows
+/// (`FILE_RENAME_FLAG_POSIX_SEMANTICS`), so another process holding `target`
+/// open does not block the rename (#3515).
+fn persist_replacing(partial: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    let kept = partial
+        .into_temp_path()
+        .keep()
+        .map_err(|error| error.error)?;
+    if let Err(error) = std::fs::rename(&kept, target) {
+        let _ = std::fs::remove_file(&kept);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// `path`, resolved against the working directory when it is relative.

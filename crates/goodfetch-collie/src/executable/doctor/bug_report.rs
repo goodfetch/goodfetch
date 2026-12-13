@@ -132,7 +132,7 @@ pub(super) fn write(
                 .tempfile_in(root)?;
             serde_json::to_writer_pretty(&mut file, &value).map_err(std::io::Error::other)?;
             file.write_all(b"\n")?;
-            file.persist(&path).map_err(|error| error.error)?;
+            goodfetch_engine::durable::persist(file, &path)?;
             Ok(())
         });
     match written {

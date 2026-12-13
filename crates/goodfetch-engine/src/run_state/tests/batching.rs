@@ -4,14 +4,18 @@
 //! batch costs one transaction and one sync, all or nothing.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_counted_work::Row;
 use goodfetch_protocol::run::durability::BatchThreshold;
-use goodfetch_test_support::{CountingVfs, CrashKind, CrashVfs, TestEnv, after_crash};
+use goodfetch_test_support::{CountingVfs, CrashKind, CrashVfs, IoFault, TestEnv, after_crash};
 
 use super::{insert, items, run_row, with_writer_options};
-use crate::run_state::{Durability, RunState, RunStateOptions, Syncing};
+use crate::run_state::{
+    Durability, RunState, RunStateError, RunStateOptions, Syncing, open_reader,
+};
+use crate::sync::{AtomicBool, Ordering};
 
 /// An attempt's write of `value` that ends one attempt.
 async fn ended(state: &RunState, value: i64) {
@@ -263,4 +267,293 @@ fn at_off_the_last_write_rides_the_open_batch_its_stop_writes() {
     });
 
     assert_eq!(batches, 1);
+}
+
+/// What interrupts a real Run-state write group between members (#4884).
+#[derive(Clone, Copy, Debug)]
+enum GroupInterruption {
+    DiskFull,
+    IoFailure,
+    Corruption,
+    OnConflictRollback,
+    ExplicitRollback,
+}
+
+impl GroupInterruption {
+    fn is_storage(self) -> bool {
+        matches!(self, Self::DiskFull | Self::IoFailure | Self::Corruption)
+    }
+
+    fn run(self, connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+        insert(2)(connection)?;
+        match self {
+            Self::DiskFull => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full".to_owned()),
+            )),
+            Self::IoFailure => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("disk I/O error".to_owned()),
+            )),
+            Self::Corruption => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("database disk image is malformed".to_owned()),
+            )),
+            Self::OnConflictRollback => {
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS unique_items (value INTEGER NOT NULL UNIQUE) STRICT",
+                    [],
+                )?;
+                connection.execute("INSERT INTO unique_items (value) VALUES (1)", [])?;
+                connection
+                    .execute(
+                        "INSERT OR ROLLBACK INTO unique_items (value) VALUES (1)",
+                        [],
+                    )
+                    .map(drop)
+            }
+            Self::ExplicitRollback => connection.execute("ROLLBACK", []).map(drop),
+        }
+    }
+}
+
+/// Interrupting a real batched group between members (with disk exhaustion,
+/// an I/O failure, corruption, or premature transaction termination) stops
+/// executing the group, rolls back where possible, preserves the cause,
+/// reports failure to every member (including earlier riding writes in the
+/// same group), runs no tail write, and leaves an independent reader seeing
+/// none of the group (#4884).
+///
+/// Covers: row:RT-03, story:3-25
+#[rstest::rstest]
+#[case::disk_full(GroupInterruption::DiskFull)]
+#[case::io_failure(GroupInterruption::IoFailure)]
+#[case::corruption(GroupInterruption::Corruption)]
+#[case::on_conflict_rollback(GroupInterruption::OnConflictRollback)]
+#[case::explicit_rollback(GroupInterruption::ExplicitRollback)]
+fn a_batched_group_interrupted_between_members_fails_every_member_and_runs_no_tail(
+    #[case] interruption: GroupInterruption,
+) {
+    let env = TestEnv::new();
+    let path = env.folder().join("run.sqlite");
+    let tail_ran = Arc::new(AtomicBool::new(false));
+    let tail_flag = Arc::clone(&tail_ran);
+
+    let (answers, failure_signal) = with_writer_options(
+        &env,
+        &options(batching(
+            BatchThreshold::Never,
+            BatchThreshold::Never,
+            BatchThreshold::Never,
+        )),
+        async |state| {
+            state.write(insert(0)).await.unwrap();
+            let first = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(1));
+            let second = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, move |connection| {
+                    interruption.run(connection)
+                });
+            let third = state.reserve().await.unwrap().write_with(
+                Syncing::Attempt { ended: 1, bytes: 0 },
+                move |connection| {
+                    tail_flag.store(true, Ordering::SeqCst);
+                    insert(3)(connection)
+                },
+            );
+            let answers = tokio::join!(first, second, third);
+            let failure_signal = state.storage_failures().borrow().clone();
+            (answers, failure_signal)
+        },
+    );
+
+    let reader = open_reader(&path, None).unwrap();
+    let visible = items(&reader).unwrap();
+    let integrity: String = reader
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+
+    assert!(
+        !tail_ran.load(Ordering::SeqCst),
+        "tail write must never execute after group interruption ({interruption:?})"
+    );
+    let results = [&answers.0, &answers.1, &answers.2];
+    for (index, result) in results.iter().enumerate() {
+        assert!(
+            result.is_err(),
+            "member {index} must receive failure, never a commit acknowledgement: {answers:?}"
+        );
+    }
+    if interruption.is_storage() {
+        for result in results {
+            assert!(
+                matches!(result, Err(RunStateError::Storage { message, .. }) if !message.is_empty()),
+                "storage interruption must preserve Storage cause for every member: {answers:?}"
+            );
+        }
+        assert!(
+            failure_signal.is_some(),
+            "storage_failures must report the storage cause"
+        );
+    } else {
+        for result in results {
+            assert!(
+                matches!(result, Err(RunStateError::Sqlite { message, .. }) if !message.is_empty()),
+                "premature transaction termination must preserve Sqlite cause for every member: {answers:?}"
+            );
+        }
+        assert_eq!(failure_signal, None);
+    }
+    assert_eq!(
+        (visible, integrity.as_str()),
+        (vec![0], "ok"),
+        "independent reader must see only pre-existing committed rows"
+    );
+}
+
+/// When a batched group mixes a riding write with a barrier and the group's
+/// commit meets disk exhaustion, neither the riding write nor the barrier
+/// receives a commit acknowledgement (#4884).
+///
+/// Covers: row:RT-03, story:3-25
+#[test]
+fn a_batched_group_whose_commit_fails_acknowledges_no_member() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("batch-commit-full"), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        ..options(Durability::BATCH)
+    };
+    let path = env.folder().join("run.sqlite");
+
+    let (answers, reported) = with_writer_options(&env, &options, async |state| {
+        state.write(insert(0)).await.unwrap();
+        vfs.fail_at(vfs.operations(), IoFault::Full);
+        let riding = state
+            .reserve()
+            .await
+            .unwrap()
+            .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(1));
+        let barrier = state.reserve().await.unwrap().write(insert(2));
+        let answers = tokio::join!(riding, barrier);
+        (answers, state.storage_failures().borrow().is_some())
+    });
+    vfs.free_space();
+
+    let reader = open_reader(&path, Some(vfs.name())).unwrap();
+    let visible = items(&reader).unwrap();
+    assert_eq!(
+        (
+            matches!(answers.0, Err(RunStateError::Storage { .. })),
+            matches!(answers.1, Err(RunStateError::Storage { .. })),
+            reported,
+            visible,
+        ),
+        (true, true, true, vec![0]),
+        "{answers:?}"
+    );
+}
+
+/// A recoverable single-write error rolls back its own savepoint without
+/// failing sibling writes in the group or counting towards batch thresholds,
+/// while a successful control group commits every member with zero extra
+/// transactions or syncs (#4884).
+///
+/// Covers: story:3-25
+#[rstest::rstest]
+#[case::full(Durability::FULL, 3, 1)]
+#[case::batch(batching(at(3), BatchThreshold::Never, BatchThreshold::Never), 1, 1)]
+fn a_recoverable_single_write_error_rolls_back_alone_against_a_successful_group(
+    #[case] durability: Durability,
+    #[case] expected_control_transactions: u64,
+    #[case] expected_control_syncs: u64,
+) {
+    let env = TestEnv::new();
+    let vfs = CountingVfs::register();
+    let opts = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        ..options(durability)
+    };
+    let work = opts.work.clone();
+
+    let (control_counts, recoverable_answers, visible_after_recoverable, sealed_early) =
+        with_writer_options(&env, &opts, async |state| {
+            state.write(run_row).await.unwrap();
+
+            // Control: successful 3-member group (at `batch`, 3 ended pages hit threshold -> 1 tx, 1 sync).
+            let tx_before = work.read(Row::RunTransactions);
+            let syncs_before = vfs.syncs();
+            let c1 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(10));
+            let c2 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(11));
+            let c3 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(12));
+            let (r1, r2, r3) = tokio::join!(c1, c2, c3);
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+            let control_counts = (
+                work.read(Row::RunTransactions) - tx_before,
+                vfs.syncs() - syncs_before,
+            );
+
+            // Recoverable single-write failure between two valid writes:
+            // at `batch` (threshold 3 pages), only 2 succeed so the batch stays open.
+            let commits_before = *state.commits().borrow();
+            let m1 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(20));
+            let m2 = state.reserve().await.unwrap().write_with(
+                Syncing::Attempt { ended: 1, bytes: 0 },
+                |connection| {
+                    insert(21)(connection)?;
+                    Err::<(), _>(rusqlite::Error::InvalidQuery)
+                },
+            );
+            let m3 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, insert(22));
+            let recoverable_answers = tokio::join!(m1, m2, m3);
+            let sealed_early =
+                !durability.per_attempt && *state.commits().borrow() > commits_before;
+            state.seal().await.unwrap();
+            let visible = state.read(items).await.unwrap();
+            (control_counts, recoverable_answers, visible, sealed_early)
+        });
+
+    assert_eq!(
+        control_counts,
+        (expected_control_transactions, expected_control_syncs)
+    );
+    assert!(recoverable_answers.0.is_ok(), "{recoverable_answers:?}");
+    assert!(
+        matches!(recoverable_answers.1, Err(RunStateError::Sqlite { .. })),
+        "{recoverable_answers:?}"
+    );
+    assert!(recoverable_answers.2.is_ok(), "{recoverable_answers:?}");
+    assert!(
+        !sealed_early,
+        "a rolled-back write must not count towards the batch page threshold"
+    );
+    assert_eq!(visible_after_recoverable, vec![10, 11, 12, 20, 22]);
 }

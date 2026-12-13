@@ -653,13 +653,23 @@ impl RunStateError {
     }
 }
 
+/// What running one queued write inside the open transaction did.
+pub(super) enum WriteOutcome {
+    /// Its savepoint succeeded and released into the transaction.
+    Applied,
+    /// It failed recoverably and its savepoint rolled back alone.
+    RolledBack,
+    /// It met a storage error or ended the transaction: the whole group
+    /// must stop, roll back where possible, and fail every member with
+    /// this cause.
+    EndedGroup(RunStateError),
+}
+
 type Completion = Box<dyn FnOnce(Result<(), RunStateError>) + Send>;
 /// A write: given the transaction, it runs its work and answers how to
-/// report it once the commit ends, and the failure that ends its group when
-/// its work met a full disk or an I/O error or left the transaction in a
-/// state the writer cannot know; given none, it reports the failure only.
-type QueuedWrite =
-    Box<dyn FnOnce(Option<Running<'_>>) -> (Completion, Option<RunStateError>) + Send>;
+/// report it once the commit ends, and the outcome of running its savepoint;
+/// given none, it reports the failure only.
+type QueuedWrite = Box<dyn FnOnce(Option<Running<'_>>) -> (Completion, WriteOutcome) + Send>;
 
 /// What a write runs in: the transaction open on the writer's connection,
 /// the run file's path, and the watch of the writer's writes, once one is
@@ -723,7 +733,7 @@ impl Queued {
     /// A tick of the idle writer's timer.
     fn tick() -> Self {
         Self {
-            write: Box::new(|_| (Box::new(|_| {}), None)),
+            write: Box::new(|_| (Box::new(|_| {}), WriteOutcome::Applied)),
             job: Job::Tick,
             syncing: Syncing::Deferred { charged: 0 },
         }
@@ -738,7 +748,7 @@ fn preparation() -> (QueuedWrite, oneshot::Receiver<Result<(), RunStateError>>) 
         let completion: Completion = Box::new(move |prepared: Result<(), RunStateError>| {
             let _ = answer.send(prepared);
         });
-        (completion, None)
+        (completion, WriteOutcome::Applied)
     });
     (job, answered)
 }
@@ -766,7 +776,7 @@ where
 {
     let (answer, answered) = oneshot::channel();
     let job: QueuedWrite = Box::new(move |transaction: Option<Running<'_>>| {
-        let mut ends_group = None;
+        let mut outcome = WriteOutcome::Applied;
         let done = match transaction {
             Some(Running {
                 connection,
@@ -780,9 +790,11 @@ where
                     if let Some(watch) = watch {
                         watch.failed();
                     }
-                    if ended {
-                        ends_group = Some(commit_error(path, &error));
-                    }
+                    outcome = if ended {
+                        WriteOutcome::EndedGroup(commit_error(path, &error))
+                    } else {
+                        WriteOutcome::RolledBack
+                    };
                     sqlite_error(path, &error)
                 })
             }
@@ -792,7 +804,7 @@ where
             let _ = answer.send(committed.and(done));
             drop(held);
         });
-        (completion, ends_group)
+        (completion, outcome)
     });
     (job, answered)
 }
@@ -1060,12 +1072,31 @@ impl RunState {
 
     /// Runs `work` in the writer's next commit, grouped with every write
     /// queued beside it, and answers what it returned once that commit is
-    /// acknowledged. An error of `work` rolls back its own changes only.
+    /// acknowledged.
+    ///
+    /// # Caller recovery
+    ///
+    /// - **Recoverable single-write error** (`Sqlite` while the group
+    ///   transaction stays intact): only `work`'s savepoint rolls back;
+    ///   sibling writes in the group still commit, and the caller may fix its
+    ///   input or retry without restarting the Run.
+    /// - **Storage failure** (`Storage`: full disk, I/O error, or corruption
+    ///   indication) or **premature transaction termination** (`Sqlite` when
+    ///   SQLite ended the transaction): execution of the group stops at once,
+    ///   no tail write runs, the transaction rolls back where possible, and
+    ///   every waiting member receives the preserved failure with zero commit
+    ///   acknowledgements. On `Storage`, the Run attempts the small stop
+    ///   record: if that commits, the Run reopens `stopped` and `incomplete`
+    ///   and resumes from its last committed batch; if the stop record fails
+    ///   too, waiting callers receive `resources_exhausted` and later
+    ///   inspection reports `run_interrupted`.
     ///
     /// # Errors
     ///
-    /// `Sqlite` when `work` or the commit failed, `Fenced` when the file
-    /// holds another run epoch, `Closed` when the writer has stopped.
+    /// `Sqlite` when `work` failed or the transaction terminated prematurely,
+    /// `Storage` when the disk filled or reported an I/O or corruption error,
+    /// `Fenced` when the file holds another run epoch, `Closed` when the
+    /// writer has stopped.
     ///
     /// # Cancel safety
     ///
@@ -2039,6 +2070,9 @@ where
                 error,
                 ended: false,
             }),
+            Err(rollback_error) if sqlite_store::is_storage(&rollback_error) => {
+                Err(ended(rollback_error))
+            }
             Err(_) => Err(ended(error)),
         },
     }
@@ -2175,9 +2209,9 @@ fn commit_writes(
     let mut completions = Vec::with_capacity(group.len());
     let mut jobs = group.into_iter();
     for job in jobs.by_ref() {
-        let (completion, ends_group) = job(Some(running));
+        let (completion, outcome) = job(Some(running));
         completions.push(completion);
-        if let Some(error) = ends_group {
+        if let WriteOutcome::EndedGroup(error) = outcome {
             // The rest of the group never runs: in a transaction SQLite
             // ended, each of its statements would commit on its own.
             completions.extend(jobs.map(|job| job(None).0));

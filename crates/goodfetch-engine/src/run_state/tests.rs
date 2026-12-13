@@ -648,6 +648,107 @@ fn a_write_whose_read_meets_a_damaged_disk_fails_its_group_as_a_storage_failure(
     );
 }
 
+/// Interrupting a per-attempt (`full`) group between members with real VFS
+/// disk exhaustion, real VFS I/O failure, a corruption indication, or
+/// premature transaction termination (`INSERT OR ROLLBACK` or explicit
+/// `ROLLBACK`) stops the group, rolls back, preserves the cause for every
+/// member, never runs the tail write, and leaves an independent reader
+/// seeing only prior committed rows (#4884).
+///
+/// Covers: row:RT-03
+#[rstest::rstest]
+#[case::disk_full("full")]
+#[case::io_failure("io")]
+#[case::corruption("corrupt")]
+#[case::on_conflict_rollback("on_conflict_rollback")]
+#[case::explicit_rollback("explicit_rollback")]
+fn a_per_attempt_group_interrupted_between_members_fails_every_member_and_runs_no_tail(
+    #[case] kind: &str,
+) {
+    let env = TestEnv::new();
+    let vfs =
+        CrashVfs::register(&env.unique_name(&format!("per-attempt-{kind}")), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability: Durability::FULL,
+        ..RunStateOptions::default()
+    };
+    let tail_ran = std::sync::Arc::new(crate::sync::AtomicBool::new(false));
+    let tail_flag = std::sync::Arc::clone(&tail_ran);
+    let is_storage = matches!(kind, "full" | "io" | "corrupt");
+
+    let (answers, reported) = with_writer_options(&env, &options, async |state| {
+        state.write(insert(0)).await.unwrap();
+        if matches!(kind, "full" | "io") {
+            // Grow the WAL past the writer's page cache so spilling inside the
+            // middle write hits the faulted VFS mid-statement.
+            state.write(blob(5)).await.unwrap();
+            let fault = if kind == "full" {
+                IoFault::Full
+            } else {
+                IoFault::Error
+            };
+            vfs.fail_at(vfs.operations(), fault);
+        }
+        let first = state.reserve().await.unwrap().write(insert(1));
+        let middle_kind = kind.to_owned();
+        let second = state.reserve().await.unwrap().write(move |connection| {
+            insert(2)(connection)?;
+            match middle_kind.as_str() {
+                "full" | "io" => blob(8)(connection),
+                "corrupt" => Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    Some("database disk image is malformed".to_owned()),
+                )),
+                "on_conflict_rollback" => {
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS unique_items (value INTEGER NOT NULL UNIQUE) STRICT",
+                        [],
+                    )?;
+                    connection.execute("INSERT INTO unique_items (value) VALUES (1)", [])?;
+                    connection
+                        .execute(
+                            "INSERT OR ROLLBACK INTO unique_items (value) VALUES (1)",
+                            [],
+                        )
+                        .map(drop)
+                }
+                "explicit_rollback" => connection.execute("ROLLBACK", []).map(drop),
+                other => unreachable!("unexpected kind {other}"),
+            }
+        });
+        let third = state.reserve().await.unwrap().write(move |connection| {
+            tail_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            insert(3)(connection)
+        });
+        let answers = tokio::join!(first, second, third);
+        let reported = state.storage_failures().borrow().is_some();
+        (answers, reported)
+    });
+    vfs.free_space();
+
+    assert!(
+        !tail_ran.load(std::sync::atomic::Ordering::SeqCst),
+        "tail write must not execute after {kind}"
+    );
+    let results = [&answers.0, &answers.1, &answers.2];
+    for result in results {
+        if is_storage {
+            assert!(
+                matches!(result, Err(RunStateError::Storage { message, .. }) if !message.is_empty()),
+                "every member must receive Storage error for {kind}: {answers:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(RunStateError::Sqlite { message, .. }) if !message.is_empty()),
+                "every member must receive Sqlite error for {kind}: {answers:?}"
+            );
+        }
+    }
+    assert_eq!(reported, is_storage);
+    assert_eq!(committed_through(&env, &vfs), (vec![0], "ok".to_owned()));
+}
+
 /// A last write stops the writer once it commits, though other handles
 /// still hold it: a write through one of them afterwards, or through a
 /// place one reserved before, is refused as `Closed`, and the file holds

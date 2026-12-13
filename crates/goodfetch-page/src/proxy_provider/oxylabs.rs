@@ -79,10 +79,28 @@ pub(super) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
         Some(text) if text.contains("authentication") => ProviderFailure::BadCredentials,
         Some(text) if text.contains("traffic limit") => ProviderFailure::QuotaExhausted,
         Some(text) if text.contains("session") => ProviderFailure::StickySessionExpired,
+        Some(text) if answer.status == 502 && is_peer_offline(text) => {
+            ProviderFailure::StickySessionExpired
+        }
         None if answer.status == 407 => ProviderFailure::BadCredentials,
         text => ProviderFailure::Unrecognized(Unrecognized::new(
             NAME,
             format!("{} {}", answer.status, text.unwrap_or("-")),
         )),
     }
+}
+
+/// Whether an Oxylabs `502` `X-Error-Description` (already lower-cased)
+/// reports an offline or unavailable residential exit peer, such as under
+/// `-sessid_oneip-` hard IP-lock.
+fn is_peer_offline(text: &str) -> bool {
+    let names_peer =
+        text.contains("exit node") || text.contains("exit-node") || text.contains("peer");
+    let peer_gone = text.contains("offline")
+        || text.contains("unavailable")
+        || text.contains("not found")
+        || text.contains("disconnected")
+        || text.contains("not available")
+        || (text.contains("no ") && text.contains("available"));
+    names_peer && peer_gone
 }

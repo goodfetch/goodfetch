@@ -17,8 +17,9 @@
     reason = "the accept loop's test runs on the test Clock and Tokio's paused clock (ADR 0059)"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -26,14 +27,29 @@ use std::time::{Duration, UNIX_EPOCH};
 use goodfetch_engine::audit::AuditLog;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::endpoint::{Refusals, new_token};
-use goodfetch_engine::home::Home;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::runs::{EndedBy, Start, Started};
 use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::tls::Trust;
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{
+    CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+    Identity,
+};
+use goodfetch_protocol::catalog::{
+    Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+};
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::page::proxy::ProxyKind;
+use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_test_support::{Endpoint, EndpointRunner, Listener, ListenerKind, Rule, TestEnv};
 use rstest::rstest;
 use secrecy::SecretString;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +58,7 @@ use super::{ACCEPT_BACKOFF, Credentials, Mode, Upstream, UpstreamTls, accepting,
 use crate::egress_relay::answers::USERNAME;
 use crate::egress_relay::deadlines::HEAD_DEADLINE;
 use crate::egress_relay::{ByAuthority, Outcomes};
+use crate::proxy_provider::ProxyUsage;
 
 /// What a fake SOCKS5 proxy met: the connections it accepted, the first
 /// bytes each tunnel it opened carried, and a wake-up for each of those.
@@ -1030,4 +1047,346 @@ async fn https_upstream_proxy_tracks_407_and_captures_provider_answer() {
     );
     assert!(ans_200.starts_with("HTTP/1.1 200"), "{ans_200}");
     assert_eq!(captured_200, None);
+}
+
+/// Test operation that opens a Run, wires its `ProxyUsage` into an `https://`
+/// upstream relay, and tunnels one `CONNECT` exchange so ahead-charged byte
+/// metering and `Limit` cutoffs over TLS can be verified against `run.usage`.
+const HTTPS_RELAY_USAGE: Operation = Operation {
+    name: "test.https_relay_usage",
+    description: "Relays one CONNECT tunnel over https:// with ProxyUsage metering.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+/// Response head sent by the loopback TLS proxy fixture on `CONNECT` success.
+const TLS_CONNECT_OK: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+
+/// Upload payload sent through the metered `https://` `CONNECT` tunnel.
+const TLS_UPLOAD: &[u8] = b"hello-tls";
+
+/// Spawns a loopback TLS proxy that answers one `CONNECT` with
+/// [`TLS_CONNECT_OK`], reads [`TLS_UPLOAD`], and writes `download_bytes` bytes
+/// back (ignoring early close on a `Limit` cutoff), recording the raw `CONNECT`
+/// head length.
+async fn spawn_tls_metered_connect_proxy(
+    owner: &TaskOwner,
+    server_config: Arc<rustls::ServerConfig>,
+    download_bytes: usize,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let seen_head_len = Arc::new(AtomicUsize::new(0));
+    let seen_head_writer = Arc::clone(&seen_head_len);
+    owner.spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let Some(head) = read_http_head(&mut tls).await else {
+            return;
+        };
+        seen_head_writer.store(head.len(), Ordering::Relaxed);
+        if tls.write_all(TLS_CONNECT_OK).await.is_err() || tls.flush().await.is_err() {
+            return;
+        }
+        let mut upload = vec![0; TLS_UPLOAD.len()];
+        if tls.read_exact(&mut upload).await.is_err() {
+            return;
+        }
+        let payload = vec![b'x'; download_bytes];
+        let _ = tls.write_all(&payload).await;
+        let _ = tls.flush().await;
+        let _ = tls.shutdown().await;
+    });
+    (addr, seen_head_len)
+}
+
+/// Handler for [`HTTPS_RELAY_USAGE`].
+async fn https_relay_usage(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let download_bytes = usize::try_from(params["download_bytes"].as_u64().unwrap()).unwrap();
+    let home = Home::new(PathBuf::from(params["home"].as_str().unwrap()));
+
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: Some(run_id),
+            tags: Tags::default(),
+            kind: RunKind::Collie,
+            needs: Product::Collie,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Finish,
+            initialize: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: None,
+            detached: false,
+        })
+        .await
+        .map_err(goodfetch_engine::run::start_error)?;
+    let Started::New(run) = started else {
+        panic!("the Run began before");
+    };
+
+    let usage = Arc::new(ProxyUsage::new(
+        run.identity.clone(),
+        run.charging.clone(),
+        ProxyKind::Residential,
+        None,
+    ));
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let log = AuditLog::of(&home, None, Arc::new(owner.child()));
+    let refusals = Refusals::new(
+        log,
+        Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001)),
+        Arc::new(owner.child()),
+    );
+    let (server_config, ca_der) = tls_proxy_identity();
+    let trust = Trust::default_roots()
+        .with_trusted_cas(TLS_PROXY_HOST, vec![ca_der.into()])
+        .unwrap();
+    let client_config = Arc::new(trust.client_config(Clock::system(), None));
+    let (addr, seen_head_len) =
+        spawn_tls_metered_connect_proxy(&owner, server_config, download_bytes).await;
+
+    let relay_password = "relay-usage-tls";
+    let relay_auth = basic(USERNAME, relay_password);
+    let mode = Mode::Http {
+        authorization: Some(SecretString::from(basic(
+            "provider-user",
+            "provider-secret",
+        ))),
+        tls: Some(UpstreamTls {
+            host: TLS_PROXY_HOST.to_owned(),
+            config: client_config,
+        }),
+    };
+    let tls_upstream = Upstream {
+        usage: Some(Arc::clone(&usage)),
+        ..upstream(addr, mode, relay_password, refusals)
+    };
+    let (connect_head, tail) = through_full(
+        &tls_upstream,
+        &connect_to("site.test:443", Some(&relay_auth)),
+        TLS_UPLOAD,
+        true,
+    )
+    .await;
+    owner.cancel();
+    drop(tls_upstream);
+    let refusal_code = usage.refusal().map(|error| error.code().to_owned());
+    drop(usage);
+
+    Ok(json!({
+        "connect_head": connect_head,
+        "received_bytes": tail.len(),
+        "upstream_connect_head_bytes": seen_head_len.load(Ordering::Relaxed),
+        "refusal_code": refusal_code,
+    }))
+}
+
+/// Runs an in-process engine with [`HTTPS_RELAY_USAGE`] and executes `calls`
+/// in turn, returning each JSON-RPC reply.
+fn usage_calls(env: &TestEnv, calls: &[(&str, Value)]) -> Vec<Value> {
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(
+            Contribution::new("test")
+                .with_handler(Handler::new(&HTTPS_RELAY_USAGE, https_relay_usage)),
+        );
+    let engine = Engine::new(identity, &composition).unwrap();
+    goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut reply = async |id: i64, method: &str, params: Value| {
+                let mut line = serde_json::to_vec(
+                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).await.unwrap();
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            let hello = reply(
+                0,
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "collie",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert_eq!(hello["result"]["product"], "collie");
+            let mut answers = Vec::new();
+            for (id, (method, params)) in (1..).zip(calls) {
+                answers.push(reply(id, method, params.clone()).await);
+            }
+            drop(reply);
+            writer.shutdown().await.unwrap();
+            answers
+        };
+        let (served, answers) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            client
+        );
+        served.unwrap();
+        answers
+    })
+}
+
+/// Ahead-charged byte metering (`ProxyUsage`) over an `https://` upstream proxy
+/// settles the exact bytes carried in both directions (handshake and payload)
+/// under the Session's proxy kind.
+#[test]
+fn https_upstream_proxy_meters_ahead_charged_proxy_usage_by_kind() {
+    let env = TestEnv::new();
+    let download_bytes = 9_usize;
+    let answers = usage_calls(
+        &env,
+        &[
+            (
+                "test.https_relay_usage",
+                json!({
+                    "run_id": "https-metered",
+                    "download_bytes": download_bytes,
+                    "home": env.home(),
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "https-metered" })),
+            ("run.usage", json!({ "run_id": "https-metered" })),
+        ],
+    );
+
+    let relayed = &answers[0]["result"];
+    assert!(
+        relayed["connect_head"]
+            .as_str()
+            .is_some_and(|head| head.starts_with("HTTP/1.1 200")),
+        "{answers:?}"
+    );
+    assert_eq!(relayed["received_bytes"], json!(download_bytes));
+    assert_eq!(relayed["refusal_code"], Value::Null);
+
+    let connect_head_bytes = relayed["upstream_connect_head_bytes"].as_u64().unwrap();
+    let expected_bytes = connect_head_bytes
+        + u64::try_from(TLS_UPLOAD.len() + TLS_CONNECT_OK.len() + download_bytes).unwrap();
+    assert_eq!(
+        (
+            &answers[2]["result"]["proxy_bytes"],
+            &answers[2]["result"]["proxy_bytes_by_kind"],
+        ),
+        (
+            &json!(expected_bytes),
+            &json!([{ "kind": "residential", "bytes": expected_bytes }]),
+        ),
+        "{answers:?}"
+    );
+}
+
+/// A `proxy_bytes` `Limit` cuts off an `https://` upstream tunnel mid-transfer,
+/// records `limit_reached` on `ProxyUsage`, stops the Run on the Limit, and
+/// never charges beyond the Limit's cap.
+#[test]
+fn https_upstream_proxy_cuts_off_tunnel_when_proxy_bytes_limit_is_reached() {
+    let env = TestEnv::new();
+    let cap: u64 = 40 * 1024;
+    let download_bytes: u64 = 96 * 1024;
+    let answers = usage_calls(
+        &env,
+        &[
+            (
+                "usage.set",
+                json!({
+                    "scope": "install",
+                    "usage_kind": "proxy_bytes",
+                    "amount": cap,
+                }),
+            ),
+            (
+                "test.https_relay_usage",
+                json!({
+                    "run_id": "https-capped",
+                    "download_bytes": download_bytes,
+                    "home": env.home(),
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "https-capped" })),
+            ("run.usage", json!({ "run_id": "https-capped" })),
+        ],
+    );
+
+    let relayed = &answers[1]["result"];
+    let received_bytes = relayed["received_bytes"].as_u64().unwrap();
+    let charged_bytes = answers[3]["result"]["proxy_bytes"].as_u64().unwrap();
+    assert!(
+        relayed["connect_head"]
+            .as_str()
+            .is_some_and(|head| head.starts_with("HTTP/1.1 200")),
+        "{answers:?}"
+    );
+    assert_eq!(
+        relayed["refusal_code"],
+        json!("limit_reached"),
+        "{answers:?}"
+    );
+    assert!(
+        received_bytes < download_bytes,
+        "expected Limit cutoff before {download_bytes} bytes, got {received_bytes}"
+    );
+    assert!(
+        charged_bytes > 0 && charged_bytes <= cap,
+        "expected 0 < charged_bytes <= {cap}, got {charged_bytes}"
+    );
+    assert_eq!(
+        (
+            &answers[2]["result"]["stop_reason"]["kind"],
+            &answers[2]["result"]["stop_reason"]["usage_kind"],
+        ),
+        (&json!("limit"), &json!("proxy_bytes")),
+        "{answers:?}"
+    );
 }

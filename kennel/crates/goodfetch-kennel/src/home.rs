@@ -131,6 +131,37 @@ pub(crate) fn folder_exists(folder: &Path) -> bool {
     folder.is_dir()
 }
 
+/// The identity of an existing folder on disk, so a watch notices when a
+/// folder is removed and replaced by a new one at the same path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FolderIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+/// The identity of `folder` when it exists as a directory; none otherwise.
+/// Blocks.
+pub(crate) fn folder_identity(folder: &Path) -> Option<FolderIdentity> {
+    let metadata = fs::metadata(folder).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FolderIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FolderIdentity {})
+    }
+}
+
 /// Reads the file at `path`, or none when it does not exist. Blocks.
 pub(crate) fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {

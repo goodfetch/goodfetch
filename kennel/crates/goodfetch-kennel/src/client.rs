@@ -523,7 +523,18 @@ impl<R: Reports<Report>> Follower<R> {
                 .await;
             let keep_daemon_alive = *self.follow.keep_daemon_alive.borrow_and_update();
             let system_info = self.follow.wanted.borrow().system_info;
-            let opened = match self.running_daemon().await {
+            let mut runtime = self.running_daemon().await;
+            if runtime.is_some() && self.runtime_files.is_missing() {
+                // The home appeared between `rewatch` and `running_daemon`:
+                // set the watch before opening the Connection and re-read
+                // so any change between the first look and the watch is not
+                // missed, and a refusal also leaves the home watched.
+                self.runtime_files
+                    .rewatch(&self.tasks, &self.follow.home)
+                    .await;
+                runtime = self.running_daemon().await;
+            }
+            let opened = match runtime {
                 None => Err(Opening::Unreachable),
                 Some(runtime) => Connection::open(&runtime, keep_daemon_alive, system_info)
                     .await
@@ -531,13 +542,6 @@ impl<R: Reports<Report>> Follower<R> {
             };
             match opened {
                 Ok((connection, runtime)) => {
-                    if self.runtime_files.is_missing() {
-                        // The home appeared between `rewatch` and
-                        // `running_daemon`: set the watch now.
-                        self.runtime_files
-                            .rewatch(&self.tasks, &self.follow.home)
-                            .await;
-                    }
                     tracing::info!(
                         product = connection.identity.product.as_str(),
                         version = %connection.identity.product_version,

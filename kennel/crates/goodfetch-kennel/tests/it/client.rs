@@ -348,6 +348,91 @@ fn once_the_home_exists_no_further_look_comes_from_the_timer() {
 }
 
 #[test]
+fn a_daemon_that_starts_after_an_empty_home_is_deleted_and_recreated_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    fs::create_dir(home.path()).unwrap();
+    let mut kennel = Following::with_home_every(&home, Duration::from_millis(50));
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    fs::remove_dir_all(home.path()).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    fs::create_dir(home.path()).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    let daemon = ScriptedDaemon::start(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+    );
+
+    assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
+    drop(kennel);
+    assert!(daemon.ended().success());
+}
+
+#[test]
+fn a_daemon_that_starts_after_a_populated_home_is_deleted_and_recreated_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    let major = dead_daemons_runtime_file(home.path(), "0.4");
+    File::create(major.join(DaemonFile::ServingLock.name())).unwrap();
+    let period = Duration::from_millis(50);
+    let mut kennel = Following::with_home_every(&home, period);
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    fs::remove_dir_all(home.path()).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+    for report in kennel.collect_for(period * 2) {
+        assert!(
+            matches!(report, Report::Connection(ConnectionChange::NoDaemon)),
+            "only NoDaemon while home is missing, not {report:?}"
+        );
+    }
+
+    fs::create_dir(home.path()).unwrap();
+    let daemon = ScriptedDaemon::start(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+    );
+
+    assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
+    drop(kennel);
+    assert!(daemon.ended().success());
+}
+
+#[test]
+fn a_daemon_that_starts_after_the_home_is_replaced_in_place_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    fs::create_dir(home.path()).unwrap();
+    let mut kennel = Following::start(&home, false, NEVER);
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    fs::rename(home.path(), folder.path().join("moved")).unwrap();
+    fs::create_dir(home.path()).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    let daemon = ScriptedDaemon::start(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+    );
+
+    assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
+    drop(kennel);
+    assert!(daemon.ended().success());
+}
+
+#[test]
 fn a_daemon_of_a_newer_major_that_starts_is_reached_in_place_of_the_one_reached() {
     let engine = scripted_engine();
     let folder = tempfile::tempdir().unwrap();

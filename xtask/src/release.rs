@@ -17,7 +17,7 @@
 //! it lacks, `range` gives a release's git-cliff range, `changelog` writes
 //! its entries in `CHANGELOG.md` and `check` holds a release, or a
 //! promotion to `x.y.0`, at its gates; `prepare` and `pull-request` hold a
-//! patch that changes a format (ADR 0066).
+//! candidate, `x.y.0` or patch that changes a format (ADR 0066).
 //!
 //! The publish: `assets` makes the GitHub Release's files ready to upload,
 //! `digests` writes each Product crate's table of its archives before
@@ -104,9 +104,9 @@ const LIBRARIES: [&str; 1] =
 pub(crate) enum Command {
     /// Sets the Product version in every released manifest of both
     /// Products and in the lockfiles' entries for them, in each registry's
-    /// form; writes nothing when one cannot take it, or, for a patch, when
-    /// a format's version or schema at `HEAD` differs from `x.y.0`'s (ADR
-    /// 0066).
+    /// form; writes nothing when one cannot take it, or when a format's
+    /// version or schema at `HEAD` differs from `x.y-branch`'s (for a
+    /// candidate or `x.y.0`) or `x.y.0`'s (for a patch) (ADR 0066).
     Prepare {
         /// `x.y.z`; a release candidate `x.y.0-rc.N`, `N` from 1; or a
         /// nightly `x.y.z-dev.N`, published under npm's `nightly` tag.
@@ -141,8 +141,8 @@ pub(crate) enum Command {
     /// released from, `release/x.y`, which the workspace must be on, clean:
     /// on `release-pr/<version>`, one signed-off commit that sets the
     /// version as `prepare` does, holds what `xtask codegen` then writes and
-    /// adds the version's changelog entries. Holds a patch as `prepare`
-    /// does.
+    /// adds the version's changelog entries. Holds a release whose formats
+    /// changed as `prepare` does.
     PullRequest {
         #[arg(long)]
         version: ProductVersion,
@@ -182,9 +182,11 @@ pub(crate) enum Command {
     },
     /// Holds a release of `version`, built from `commit`, at its gates: an
     /// empty quarantine list and no untested Feature for every release; for
-    /// a promotion to `x.y.0`, no unexplained Live-check failure and no open
-    /// fuzz crash, on a version commit over the last candidate; for a patch,
-    /// every format's version and schema as `x.y.0` released them.
+    /// a candidate or `x.y.0`, every format's version and schema as
+    /// `x.y-branch` cut them; for a promotion to `x.y.0`, also no
+    /// unexplained Live-check failure and no open fuzz crash, on a version
+    /// commit over the last candidate; for a patch, every format's version
+    /// and schema as `x.y.0` released them.
     Check {
         #[arg(long)]
         version: ProductVersion,
@@ -337,7 +339,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             version,
             clean_up_registry,
         } => {
-            let findings = gates::patch(root, "HEAD", &version)?;
+            let findings = gates::formats(root, "HEAD", &version)?;
             if !findings.is_empty() {
                 return Ok(crate::check::report(&findings));
             }
@@ -390,7 +392,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             Ok(ExitCode::SUCCESS)
         }
         Command::PullRequest { version, github } => {
-            let findings = gates::patch(root, "HEAD", &version)?;
+            let findings = gates::formats(root, "HEAD", &version)?;
             if !findings.is_empty() {
                 return Ok(crate::check::report(&findings));
             }

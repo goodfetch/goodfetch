@@ -74,7 +74,7 @@ use crate::egress_relay::deadlines::{HEAD_DEADLINE, within, within_or_none};
 use crate::egress_relay::head::{self, HEAD_LIMIT, Head, Target, Unread};
 use crate::egress_relay::leg::Leg;
 use crate::egress_relay::serve::{Met, socks5_request};
-use crate::egress_relay::{ByAuthority, Outcomes, authority_of, connect_deadline};
+use crate::egress_relay::{ByAuthority, Outcomes, authority_of, connect_deadline, enable_nodelay};
 use crate::proxy_provider::{Ahead, ProviderAnswer, ProxyUsage};
 
 /// How long the relay waits before it accepts again after an error that is
@@ -179,6 +179,7 @@ impl Upstream {
         for address in &self.addresses {
             let connecting = async {
                 let tcp = TcpStream::connect(*address).await?;
+                enable_nodelay(&tcp);
                 match tls {
                     Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config))
                         .await
@@ -380,6 +381,7 @@ fn one_connections(error: &std::io::Error) -> bool {
 /// client gave the relay's credentials; a client that sends no whole
 /// request head within [`HEAD_DEADLINE`] is dropped.
 async fn relay(mut client: TcpStream, upstream: &Upstream) {
+    enable_nodelay(&client);
     let reading = head::read(&mut client);
     let Some(read) = within_or_none(&upstream.clock, HEAD_DEADLINE, reading).await else {
         return;

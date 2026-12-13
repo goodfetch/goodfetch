@@ -120,20 +120,33 @@ impl ClientCertificateFailure {
     /// a [`Self::Unusable`] failure with; a [`Self::Secret`] failure is
     /// answered as the driver's own (`secrets::secret_error`), so none.
     pub fn setting_invalid(&self) -> Option<CallError> {
-        let Self::Unusable { layer, .. } = self else {
-            return None;
-        };
-        Some(CallError::new(
-            &SETTING_INVALID,
-            self.to_string(),
-            &SettingInvalidDetails {
-                key: TLS_CLIENT_CERTIFICATES.name.to_owned(),
-                layer: *layer,
-                reason: self.to_string(),
-                limit: None,
-                fix: None,
-            },
-        ))
+        matches!(self, Self::Unusable { .. }).then(|| self.to_call_error())
+    }
+
+    /// The wire [`CallError`] for this failure (ADR 0042): `setting_invalid`
+    /// naming `tls.client_certificates` for [`Self::Unusable`], and the
+    /// Secret-provider driver's own error (`secrets::secret_error`) for
+    /// [`Self::Secret`].
+    pub fn to_call_error(&self) -> CallError {
+        match self {
+            Self::Secret(error) => crate::secrets::secret_error(error),
+            Self::Unusable { layer, .. } => CallError::new(
+                &SETTING_INVALID,
+                self.to_string(),
+                &SettingInvalidDetails {
+                    key: TLS_CLIENT_CERTIFICATES.name.to_owned(),
+                    layer: *layer,
+                    reason: self.to_string(),
+                    limit: None,
+                    fix: None,
+                },
+            ),
+        }
+    }
+
+    /// Its Error code's name (ADR 0042).
+    pub fn code(&self) -> &'static str {
+        self.to_call_error().code()
     }
 }
 

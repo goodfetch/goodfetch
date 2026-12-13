@@ -282,13 +282,7 @@ impl BrowserCache {
                 DownloadFailure::Network,
                 &refused.to_string(),
             ),
-            Failure::ClientCertificate(failure) => runtime_download_failed(
-                artifact,
-                pinned_by,
-                host,
-                DownloadFailure::Network,
-                &failure.to_string(),
-            ),
+            Failure::ClientCertificate(failure) => CacheError::ClientCertificate(failure),
             Failure::Status(status) => runtime_download_failed(
                 artifact,
                 pinned_by,

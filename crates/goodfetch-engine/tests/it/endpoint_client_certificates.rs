@@ -19,6 +19,7 @@ use goodfetch_engine::browser_cache::{
     BrowserCache, BuildPlatform, CHROME_FOR_TESTING, CacheError, CacheLocation, PinnedArtifact,
 };
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::egress::Policy as EgressPolicy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::mask::Redaction;
@@ -156,7 +157,10 @@ impl Fixture {
     fn settings_with_mirror(&self, listed: &str, key: &str, mirror: Option<&str>) -> Resolved {
         let own = self.proving_ground.client_certificate().unwrap();
         let tls = json!({
-            "trusted_cas": { "certificates.test": [authority(&self.proving_ground)] },
+            "trusted_cas": {
+                "certificates.test": [authority(&self.proving_ground)],
+                "catalog.test": [authority(&self.proving_ground)],
+            },
             "client_certificates": {
                 listed: { "certificate": own.certificate.display().to_string(), "key": key },
             },
@@ -222,6 +226,29 @@ impl Fixture {
         );
         goodfetch_test_support::runtime().block_on(async {
             rule_sources::get(&url, &[], fetching, 1024 * 1024)
+                .await
+                .map(|fetched| fetched.status)
+        })
+    }
+
+    /// Fetches a `PageReachable` (`Gate::Session`) `filter_lists.extra` URL at
+    /// `host` under `fetching`, allowing loopback so it reaches the Proving
+    /// ground.
+    fn fetch_page_reachable_extra(
+        &self,
+        host: &str,
+        fetching: &Fetching,
+    ) -> Result<u16, SourceFailure> {
+        let url = format!(
+            "https://{host}:{}/list.txt",
+            self.proving_ground.address().port()
+        );
+        let policy = EgressPolicy::new(&["*"], &[] as &[&str])
+            .unwrap()
+            .with_private_ranges(&["127.0.0.0/8"])
+            .unwrap();
+        goodfetch_test_support::runtime().block_on(async {
+            rule_sources::get_extra(&url, fetching, Some(&policy), 1024 * 1024)
                 .await
                 .map(|fetched| fetched.status)
         })
@@ -543,23 +570,33 @@ fn a_browser_mirrors_key_is_read_only_through_a_carried_provider() {
 
     let prepared = fixture.prepare_from_mirror(&fetching);
 
-    let Err(CacheError::DownloadFailed {
-        ref message,
-        ref details,
-    }) = prepared
+    let Err(
+        ref error @ CacheError::ClientCertificate(ClientCertificateFailure::Unusable {
+            ref domain,
+            ..
+        }),
+    ) = prepared
     else {
-        panic!("expected DownloadFailed refusing non-carried key, got {prepared:?}");
+        panic!("expected ClientCertificate(Unusable) refusing non-carried key, got {prepared:?}");
     };
+    let call_error = error.to_call_error();
     assert_eq!(
         (
-            details.failure,
-            message.contains("env:") && message.contains(MUTUAL),
+            error.code(),
+            call_error.code(),
+            call_error
+                .details()
+                .and_then(|details| details.get("key"))
+                .and_then(Value::as_str),
+            domain.as_str(),
             fixture.requested(),
             fixture.keys_used()
         ),
         (
-            DownloadFailure::Network,
-            true,
+            "setting_invalid",
+            "setting_invalid",
+            Some("tls.client_certificates"),
+            MUTUAL,
             Vec::<String>::new(),
             Vec::<Value>::new()
         ),
@@ -641,5 +678,47 @@ fn a_clean_up_rules_sources_key_is_read_only_through_a_carried_provider() {
     assert_eq!(
         (domain.as_str(), fixture.requested(), fixture.keys_used()),
         (MUTUAL, Vec::<String>::new(), Vec::<Value>::new())
+    );
+}
+
+/// A `PageReachable` (`Gate::Session`) `filter_lists.extra` fetch never
+/// inherits Operator-endpoint `tls.client_certificates`: a `vault:` key listed
+/// for the host is not rejected as an unusable Operator-endpoint key and the
+/// request reaches the host without resolving any key.
+/// Covers: setting:tls.client_certificates, setting:filter_lists.extra
+#[test]
+fn a_page_reachable_extra_filter_list_ignores_a_vault_client_certificate() {
+    let fixture = Fixture::new();
+    let fetching = fixture.fetching(&fixture.settings("catalog.test", "vault:secret/endpoint#key"));
+
+    let fetched = fixture.fetch_page_reachable_extra("catalog.test", &fetching);
+
+    assert_eq!(
+        (fetched.is_ok(), fixture.requested(), fixture.keys_used()),
+        (true, vec!["catalog.test".to_owned()], Vec::<Value>::new()),
+        "{fetched:?}"
+    );
+}
+
+/// A `PageReachable` (`Gate::Session`) `filter_lists.extra` fetch never
+/// presents an Operator-endpoint client certificate even when `tls.client_certificates`
+/// lists a carried key for the host: the mutual-TLS host refuses the handshake
+/// and no key is resolved or audited.
+/// Covers: setting:tls.client_certificates, setting:filter_lists.extra
+#[test]
+fn a_page_reachable_extra_filter_list_presents_no_operator_client_certificate() {
+    let fixture = Fixture::new();
+    let fetching = fixture.fetching(&fixture.settings(MUTUAL, "env:OWN_KEY"));
+
+    let fetched = fixture.fetch_page_reachable_extra(MUTUAL, &fetching);
+
+    assert_eq!(
+        (
+            matches!(fetched, Err(SourceFailure::Network { ref host }) if host == MUTUAL),
+            fixture.requested(),
+            fixture.keys_used()
+        ),
+        (true, Vec::<String>::new(), Vec::<Value>::new()),
+        "{fetched:?}"
     );
 }

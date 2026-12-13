@@ -63,6 +63,7 @@ pub use runtime::PinnedRuntime;
 use crate::call_error::CallError;
 use crate::pinned_download::{self, Digest, Failure, Fetching};
 use crate::tasks::BlockingThreads;
+use crate::tls::ClientCertificateFailure;
 use store::{Locking, Read};
 
 /// The folder of Goodfetch home the Browser cache sits in by default.
@@ -114,7 +115,7 @@ pub struct Prepared {
 }
 
 /// Why the Browser cache could not give an artifact. Each variant but
-/// [`CacheError::Cache`] is an Error code of ADR 0115.
+/// [`CacheError::Cache`] is an Error code of ADR 0115 or ADR 0042.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CacheError {
@@ -142,6 +143,10 @@ pub enum CacheError {
         /// The code's details.
         details: Box<ArtifactDownloadFailedDetails>,
     },
+    /// The client certificate `tls.client_certificates` lists for the
+    /// mirror's host cannot be presented (ADR 0042).
+    #[error("{0}")]
+    ClientCertificate(ClientCertificateFailure),
     /// The cache's own files could not be read or written.
     #[error("the Browser cache at {path} failed: {source}")]
     Cache {
@@ -159,6 +164,7 @@ impl CacheError {
             Self::BrowserNotInstalled { .. } => BROWSER_NOT_INSTALLED.name,
             Self::Offline { .. } => ARTIFACT_UNAVAILABLE_OFFLINE.name,
             Self::DownloadFailed { .. } => ARTIFACT_DOWNLOAD_FAILED.name,
+            Self::ClientCertificate(failure) => failure.code(),
             Self::Cache { .. } => ProtocolFailure::InternalError.name(),
         }
     }
@@ -175,6 +181,7 @@ impl CacheError {
             Self::DownloadFailed { message, details } => {
                 CallError::new(&ARTIFACT_DOWNLOAD_FAILED, message.clone(), details)
             }
+            Self::ClientCertificate(failure) => failure.to_call_error(),
             Self::Cache { .. } => {
                 CallError::protocol(ProtocolFailure::InternalError, self.to_string())
             }
@@ -963,9 +970,7 @@ impl BrowserCache {
             Failure::Refused(refused) => {
                 download_failed(pinned, host, DownloadFailure::Network, &refused.to_string())
             }
-            Failure::ClientCertificate(failure) => {
-                download_failed(pinned, host, DownloadFailure::Network, &failure.to_string())
-            }
+            Failure::ClientCertificate(failure) => CacheError::ClientCertificate(failure),
             Failure::Status(status) => download_failed(
                 pinned,
                 host,

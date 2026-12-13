@@ -208,6 +208,9 @@ async fn fetch_url(
         Err(Unobtained::Offline { layer }) => {
             return Err(offline_refusal(url, layer, context));
         }
+        Err(Unobtained::ClientCertificate(error)) => {
+            return Err(error);
+        }
         Err(failure) => {
             return Err(download_failed(
                 asked,

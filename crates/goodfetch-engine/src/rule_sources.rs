@@ -265,12 +265,15 @@ async fn send(
         request = request.header(*name, value.as_str());
     }
     let request = request.body(Empty::<Bytes>::new()).map_err(|_| failed())?;
-    let endpoint = fetching.endpoint(kind);
+    let mut endpoint = fetching.endpoint(kind);
     let gate = match page_policy {
-        Some(policy) => Gate::Session {
-            policy,
-            kind: RequestKind::Page,
-        },
+        Some(policy) => {
+            endpoint.presenting = None;
+            Gate::Session {
+                policy,
+                kind: RequestKind::Page,
+            }
+        }
         None => Gate::Endpoint(fetching.endpoints),
     };
     endpoint

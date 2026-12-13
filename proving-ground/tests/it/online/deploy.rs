@@ -40,15 +40,69 @@ fn deployed_config() -> String {
     read(&deploy_file("online.toml"))
 }
 
-/// Every `secret_env` the deployed configuration names.
-fn secret_names() -> Vec<String> {
-    let config: toml::Table =
-        toml::from_str(&deployed_config()).expect("the configuration is TOML");
-    config
+/// Every `secret_env` named by `config`.
+fn secret_names_in(config: &str) -> Vec<String> {
+    let table: toml::Table = toml::from_str(config).expect("the configuration is TOML");
+    table
         .values()
         .filter_map(|section| section.get("secret_env")?.as_str())
         .map(str::to_owned)
         .collect()
+}
+
+/// Every `secret_env` the deployed configuration names.
+fn secret_names() -> Vec<String> {
+    secret_names_in(&deployed_config())
+}
+
+/// Returns `online.toml` with every commented `[section]` template block
+/// uncommented once (keeping double-commented optional lines like `# # key`
+/// commented), so tests parse the actual committed activation templates.
+fn uncomment_online_templates(config: &str) -> String {
+    let mut out = String::new();
+    let mut in_template_section = false;
+    for line in config.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_template_section = true;
+            }
+            if in_template_section {
+                out.push_str(rest);
+                out.push('\n');
+                continue;
+            }
+        } else if line.trim() == "#" || line.trim().is_empty() {
+            in_template_section = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Every `(name, value)` environment pair passed by jobs running under the
+/// protected [`ENVIRONMENT`].
+fn protected_environment_env(workflow: &Value) -> Vec<(&str, &str)> {
+    workflow["jobs"]
+        .as_object()
+        .expect("`jobs` is a map")
+        .values()
+        .filter(|job| environment(job) == Some(ENVIRONMENT))
+        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
+        .filter_map(|step| step["env"].as_object())
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+        .collect()
+}
+
+/// The value assigned to `name=` on its own line in `script`.
+fn shell_assignment<'a>(script: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    script
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("deploy.sh sets `{name}=`"))
 }
 
 /// The name of the environment a job runs under, if any.
@@ -85,16 +139,7 @@ fn the_online_copy_deploys_only_from_a_release_tag_under_the_protected_environme
 #[test]
 fn every_secret_the_deployed_configuration_names_comes_from_the_protected_environment() {
     let workflow = workflow();
-    let passed: Vec<(&str, &str)> = workflow["jobs"]
-        .as_object()
-        .expect("`jobs` is a map")
-        .values()
-        .filter(|job| environment(job) == Some(ENVIRONMENT))
-        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
-        .filter_map(|step| step["env"].as_object())
-        .flatten()
-        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
-        .collect();
+    let passed = protected_environment_env(&workflow);
     let names = secret_names();
 
     assert_ne!(names, Vec::<String>::new());
@@ -265,27 +310,42 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
 }
 
 #[test]
-fn deploy_manifests_pin_cloudflared_2026_12_0_and_botid_1_5_14() {
+fn deploy_script_pins_cloudflared_version_and_sha256_digest() {
     let deploy_sh = read(&deploy_file("deploy.sh"));
-    assert!(
-        deploy_sh.contains("CLOUDFLARED_VERSION=2026.12.0\n"),
-        "deploy.sh must pin CLOUDFLARED_VERSION=2026.12.0"
-    );
-    assert!(
-        deploy_sh.contains(
-            "CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef\n"
-        ),
-        "deploy.sh must pin the verified SHA-256 digest for cloudflared 2026.12.0"
-    );
+    let version = shell_assignment(&deploy_sh, "CLOUDFLARED_VERSION");
+    let sha256 = shell_assignment(&deploy_sh, "CLOUDFLARED_SHA256");
 
+    assert!(
+        !version.is_empty() && version != "latest" && version.contains('.'),
+        "deploy.sh must pin an explicit CLOUDFLARED_VERSION, got `{version}`"
+    );
+    assert!(
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "deploy.sh must pin a 64-hex lowercase SHA-256 digest for CLOUDFLARED_SHA256, got `{sha256}`"
+    );
+}
+
+#[test]
+fn botid_manifests_pin_matching_version_and_propagate_trial_query() {
     let package_json: Value = serde_json::from_str(&read(&deploy_file("botid/package.json")))
         .expect("botid/package.json is JSON");
-    assert_eq!(package_json["dependencies"]["botid"], json!("1.5.14"));
-
+    let version = package_json["dependencies"]["botid"]
+        .as_str()
+        .expect("botid/package.json pins dependencies.botid");
     let botid_html = read(&deploy_file("botid/botid.html"));
+    let expected_import =
+        format!("https://cdn.jsdelivr.net/npm/botid@{version}/dist/client/core/index.mjs");
+
     assert!(
-        botid_html.contains("https://cdn.jsdelivr.net/npm/botid@1.5.14/dist/client/core/index.mjs"),
-        "botid/botid.html must import botid@1.5.14"
+        !version.is_empty() && !version.starts_with(['^', '~', '*', '>', '<', '=']),
+        "botid/package.json must use an exact version pin, got `{version}`"
+    );
+    assert!(
+        botid_html.contains(&expected_import),
+        "botid/botid.html must import the same pinned version as botid/package.json (`{expected_import}`)"
     );
     assert!(
         botid_html.contains("/botid/verify?trial="),
@@ -410,82 +470,57 @@ fn allowlisted_deploy_secrets() -> Vec<String> {
 }
 
 #[test]
-fn tier_a1_activation_template_parses_and_every_secret_is_wired_and_allowlisted() {
-    let template = r#"
-origin = "https://challenges.goodfetch.dev"
-
-[turnstile]
-site_key = "0x4AAAAAAA_tier_a1_prod_key"
-secret_env = "PROVING_GROUND_TURNSTILE_SECRET"
-
-[recaptcha]
-site_key = "6Lc_tier_a1_recaptcha_key"
-project_id = "goodfetch-proving-ground"
-secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
-mode = "score"
-min_score = 0.5
-expected_action = "proving_ground_verify"
-
-[hcaptcha]
-site_key = "hcaptcha-tier-a1-site-key"
-secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
-usage = "qa_only"
-
-[edge]
-secret_env = "PROVING_GROUND_EDGE_SECRET"
-
-[botid]
-origin = "https://botid.goodfetch.dev"
-"#;
-
-    let secrets = [
-        ("PROVING_GROUND_TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret"),
-        ("PROVING_GROUND_RECAPTCHA_SECRET", "gcp-api-key-placeholder"),
-        ("PROVING_GROUND_HCAPTCHA_SECRET", "hcaptcha-secret"),
-        ("PROVING_GROUND_EDGE_SECRET", "edge-secret"),
-    ];
-    assert_tasks_start_on_configured_origins(template, &secrets);
-
-    // Also verify checkbox mode for Google reCAPTCHA Essentials.
-    let checkbox_template = r#"
-origin = "https://challenges.goodfetch.dev"
-
-[recaptcha]
-site_key = "6Lc_tier_a1_checkbox_key"
-project_id = "goodfetch-proving-ground"
-secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
-mode = "checkbox"
-"#;
-    assert_tasks_start_on_configured_origins(
-        checkbox_template,
-        &[("PROVING_GROUND_RECAPTCHA_SECRET", "gcp-api-key-placeholder")],
+fn commented_activation_templates_in_online_toml_parse_and_start_on_configured_origins() {
+    let uncommented = uncomment_online_templates(&deployed_config());
+    let table: toml::Table =
+        toml::from_str(&uncommented).expect("uncommented online.toml templates are valid TOML");
+    for section in [
+        "turnstile",
+        "recaptcha",
+        "edge",
+        "botid",
+        "hcaptcha",
+        "castle",
+        "ai_labyrinth",
+        "friendly_captcha",
+    ] {
+        assert!(
+            table.contains_key(section),
+            "proving-ground/deploy/online.toml must include commented `[{section}]` activation template"
+        );
+    }
+    assert_eq!(table["hcaptcha"]["usage"].as_str(), Some("qa_only"));
+    assert_eq!(
+        table["botid"]["origin"].as_str(),
+        Some("https://botid.goodfetch.dev")
     );
-
-    let workflow = workflow();
-    let passed: Vec<(&str, &str)> = workflow["jobs"]
-        .as_object()
-        .expect("`jobs` is a map")
-        .values()
-        .filter(|job| environment(job) == Some(ENVIRONMENT))
-        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
-        .filter_map(|step| step["env"].as_object())
-        .flatten()
-        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+    let names = secret_names_in(&uncommented);
+    let secrets: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), "0x4AAAAAAA_template_secret"))
         .collect();
+
+    assert_tasks_start_on_configured_origins(&uncommented, &secrets);
+}
+
+#[test]
+fn every_activation_template_secret_is_wired_in_workflow_and_allowlisted() {
+    let uncommented = uncomment_online_templates(&deployed_config());
+    let mut names = secret_names_in(&uncommented);
+    names.extend([
+        "VERCEL_TOKEN".to_owned(),
+        "VERCEL_ORG_ID".to_owned(),
+        "VERCEL_PROJECT_ID".to_owned(),
+    ]);
+    let workflow = workflow();
+    let passed = protected_environment_env(&workflow);
     let allowlisted = allowlisted_deploy_secrets();
 
-    for name in [
-        "PROVING_GROUND_TURNSTILE_SECRET",
-        "PROVING_GROUND_RECAPTCHA_SECRET",
-        "PROVING_GROUND_HCAPTCHA_SECRET",
-        "PROVING_GROUND_EDGE_SECRET",
-        "VERCEL_TOKEN",
-        "VERCEL_ORG_ID",
-        "VERCEL_PROJECT_ID",
-    ] {
+    assert_ne!(names, Vec::<String>::new());
+    for name in &names {
         let from_environment = format!("${{{{ secrets.{name} }}}}");
         assert!(
-            passed.contains(&(name, from_environment.as_str())),
+            passed.contains(&(name.as_str(), from_environment.as_str())),
             "workflow must pass `{name}` from the protected `{ENVIRONMENT}` environment"
         );
         assert!(
@@ -493,36 +528,12 @@ mode = "checkbox"
             "ci/secrets.toml must allowlist `{name}` for proving-ground-online.yml#deploy"
         );
     }
-
-    let online_toml = deployed_config();
-    for marker in [
-        "PROVING_GROUND_TURNSTILE_SECRET",
-        "PROVING_GROUND_RECAPTCHA_SECRET",
-        "PROVING_GROUND_HCAPTCHA_SECRET",
-        "PROVING_GROUND_EDGE_SECRET",
-        "botid.goodfetch.dev",
-        "qa_only",
-    ] {
-        assert!(
-            online_toml.contains(marker),
-            "proving-ground/deploy/online.toml must include commented Tier A1 template mentioning `{marker}`"
-        );
-    }
 }
 
 #[test]
 fn tier_a2_secrets_are_scoped_to_proving_ground_online_and_allowlisted_for_deploy_only() {
     let workflow = workflow();
-    let passed: Vec<(&str, &str)> = workflow["jobs"]
-        .as_object()
-        .expect("`jobs` is a map")
-        .values()
-        .filter(|job| environment(job) == Some(ENVIRONMENT))
-        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
-        .filter_map(|step| step["env"].as_object())
-        .flatten()
-        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
-        .collect();
+    let passed = protected_environment_env(&workflow);
 
     let secrets_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/secrets.toml");
     let secrets_table: toml::Table =

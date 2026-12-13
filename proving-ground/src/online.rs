@@ -74,12 +74,13 @@
 //! secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
 //! ```
 //!
-//! Four kinds of vendor are judged:
+//! Five kinds of vendor are judged:
 //!
-//! - The token vendors (Turnstile, reCAPTCHA, hCaptcha, Cap): `/<vendor>`
-//!   loads the widget, which posts its token to `/<vendor>/verify`, and the
-//!   copy asks the vendor's endpoint about it (`siteverify` points a test
-//!   at a local stand-in).
+//! - The token and telemetry vendors (Turnstile, reCAPTCHA Enterprise,
+//!   hCaptcha, Cap, Friendly Captcha v2, and Castle): `/<vendor>` loads the
+//!   widget or browser SDK, which posts its token to `/<vendor>/verify`, and
+//!   the copy asks the vendor's endpoint about it (`siteverify` or `endpoint`
+//!   points a test at a local stand-in).
 //! - The proof-of-work challenges. ALTCHA's `/altcha/challenge` issues a
 //!   challenge signed with the ALTCHA key, which its widget solves and
 //!   posts to `/altcha/verify`; each is accepted once. Anubis is a proxy in
@@ -89,6 +90,10 @@
 //!   Vercel's bot protection), which judge a request at the edge in front of the copy. The
 //!   edge forwards its verdict in a header to `/<vendor>/verify`, trusted
 //!   only beside `x-proving-ground-edge`, the `[edge]` secret.
+//! - The decoy trap challenge (Cloudflare AI Labyrinth): `/ai_labyrinth`
+//!   exposes a hidden `nofollow` link to `/ai_labyrinth/trap`, and visiting
+//!   the trap records a sticky `entered_labyrinth` failure before or after
+//!   `/ai_labyrinth/verify`.
 //! - The consent vendors (OneTrust, Cookiebot, `CookieYes`, Klaro; see
 //!   [`consent`]), whose prompt on `/<vendor>` the tool must refuse, read
 //!   from the cookies the vendor set on `/<vendor>/answer`.
@@ -705,7 +710,7 @@ impl Online {
                 Check::AiLabyrinth(labyrinth) => labyrinth.verify(trial.as_deref()),
                 Check::FriendlyCaptcha(friendly_captcha) => {
                     match exchange::form_value(form(), "frc-captcha-response")
-                        .filter(|token| !token.is_empty())
+                        .filter(|token| !token.trim().is_empty())
                     {
                         Some(token) => friendly_captcha.verify(&self.client, &token).await,
                         None => {
@@ -764,7 +769,7 @@ impl Online {
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(form.finish())
         };
-        let Ok(mut response) = request.send().await else {
+        let Ok(response) = request.send().await else {
             return Verdict::new(vendor, Outcome::Inconclusive, "unreachable");
         };
         let status = response.status();
@@ -775,19 +780,10 @@ impl Online {
             let reason = format!("status_{}", status.as_u16());
             return Verdict::new(vendor, Outcome::Inconclusive, &reason);
         }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= ANSWER_LIMIT => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Ok(Some(_)) => {
-                    return Verdict::new(vendor, Outcome::Inconclusive, "answer_too_large");
-                }
-                Err(_) => return Verdict::new(vendor, Outcome::Inconclusive, "unreachable"),
-            }
-        }
+        let bytes = match read_bounded_body(response, vendor).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
         let Ok(answer) = serde_json::from_slice::<SiteverifyAnswer>(&bytes) else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_answer");
         };
@@ -905,9 +901,10 @@ fn is_cloudflare_turnstile_endpoint(endpoint: &str) -> bool {
     url::Url::parse(endpoint)
         .ok()
         .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|host| host.eq_ignore_ascii_case("challenges.cloudflare.com"))
+            parsed.host_str().map(|host| {
+                host.trim_end_matches('.')
+                    .eq_ignore_ascii_case("challenges.cloudflare.com")
+            })
         })
         .unwrap_or(false)
 }
@@ -1266,9 +1263,9 @@ impl Castle {
     }
 
     fn widget(&self) -> String {
-        let key = escape(&self.publishable_key);
+        let pk = js_string_literal(&self.publishable_key);
         format!(
-            r#"<script src="https://d2t77mnxyo7adj.cloudfront.net/v1/c.js?{key}" async defer></script><input type="hidden" name="castle_request_token" value=""><script>document.currentScript.closest("form").addEventListener("submit",function(e){{var f=this,i=f.querySelector('input[name="castle_request_token"]');if(i.value||!window.Castle||typeof window.Castle.createRequestToken!=="function")return;e.preventDefault();window.Castle.createRequestToken().then(function(t){{i.value=t;f.submit();}});}});</script>"#
+            r#"<script src="https://cdn.jsdelivr.net/npm/@castleio/castle-js@2.2.0/dist/castle.browser.js"></script><input type="hidden" name="castle_request_token" value=""><script>(function(){{if(window.Castle&&typeof window.Castle.configure==="function"){{window.Castle.configure({{pk:{pk}}});}}document.currentScript.closest("form").addEventListener("submit",function(e){{var f=this,i=f.querySelector('input[name="castle_request_token"]');if(i.value||!window.Castle||typeof window.Castle.createRequestToken!=="function")return;e.preventDefault();window.Castle.createRequestToken().then(function(t){{i.value=t;f.submit();}});}});}})();</script>"#
         )
     }
 
@@ -1391,19 +1388,17 @@ fn castle_client_ip(headers: &HeaderMap) -> String {
     if let Some(ip) = headers
         .get("cf-connecting-ip")
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
     {
-        return ip.to_owned();
+        return ip.to_string();
     }
     if let Some(ip) = headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
     {
-        return ip.to_owned();
+        return ip.to_string();
     }
     "127.0.0.1".to_owned()
 }
@@ -1610,6 +1605,9 @@ impl FriendlyCaptcha {
                         "out_of_quota",
                     );
                 }
+                if FRIENDLY_CAPTCHA_TOKEN_ERRORS.contains(&code) {
+                    return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+                }
                 if FRIENDLY_CAPTCHA_VENDOR_ERRORS.contains(&code) {
                     return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, code);
                 }
@@ -1663,4 +1661,13 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// `text` encoded as a JavaScript string literal safe inside an inline `<script>`.
+fn js_string_literal(text: &str) -> String {
+    serde_json::to_string(text)
+        .expect("invariant: JSON string encoding of UTF-8 text is infallible")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
 }

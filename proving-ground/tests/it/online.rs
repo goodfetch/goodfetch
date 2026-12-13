@@ -1654,6 +1654,10 @@ fn challenge_answer_populates_firefox_build_age_and_omits_webkit() {
     "1x00000000000000000000AA",
     Some("https://challenges.cloudflare.com/turnstile/v0/siteverify")
 )]
+#[case::explicit_cloudflare_endpoint_with_root_dot(
+    "1x00000000000000000000AA",
+    Some("https://challenges.cloudflare.com./turnstile/v0/siteverify")
+)]
 fn turnstile_rejects_cloudflare_dummy_test_site_keys_against_real_endpoint(
     #[case] site_key: &str,
     #[case] siteverify: Option<&str>,
@@ -1703,40 +1707,43 @@ fn turnstile_rejects_cloudflare_dummy_test_secrets_against_real_endpoint(
 }
 
 #[test]
-fn turnstile_allows_production_keys_on_default_endpoint_and_dummy_keys_on_local_stand_in() {
-    let env_prod = TestEnv::new();
-    let prod_config =
+fn turnstile_allows_production_keys_on_default_endpoint() {
+    let env = TestEnv::new();
+    let config =
         "[turnstile]\nsite_key = \"0x4AAAAAAA_prod_site\"\nsecret_env = \"TURNSTILE_SECRET\"\n";
-    let prod_pg = online(
-        &env_prod,
-        prod_config,
-        ("TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret"),
-    );
-    let prod_page = prod_pg.get(&prod_pg.url(HOST, "/turnstile"));
-    assert_eq!(prod_page.status, 200);
+    let proving_ground = online(&env, config, ("TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret"));
 
-    let env_stand_in = TestEnv::new();
+    let page = proving_ground.get(&proving_ground.url(HOST, "/turnstile"));
+
+    assert_eq!(page.status, 200);
+}
+
+#[test]
+fn turnstile_allows_dummy_keys_on_local_stand_in() {
+    let env = TestEnv::new();
     let stand_in = StandIn::answering(
         200,
         r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#,
     );
-    let stand_in_config = format!(
+    let config = format!(
         "[turnstile]\nsite_key = \"1x00000000000000000000AA\"\nsecret_env = \"TURNSTILE_SECRET\"\nsiteverify = \"{}\"\n",
         stand_in.url()
     );
-    let stand_in_pg = online(
-        &env_stand_in,
-        &stand_in_config,
+    let proving_ground = online(
+        &env,
+        &config,
         ("TURNSTILE_SECRET", "1x0000000000000000000000000000000AA"),
     );
-    let answer = stand_in_pg.post_form(
-        &stand_in_pg.url(HOST, "/turnstile/verify"),
+
+    let answer = proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
         &[("cf-turnstile-response", "stand-in-token")],
         None,
     );
+
     assert_eq!(answer.status, 200);
     assert_eq!(
-        verdicts(&stand_in_pg),
+        verdicts(&proving_ground),
         json!([{ "task": null, "vendor": "turnstile", "outcome": "passed" }])
     );
 }
@@ -1794,6 +1801,107 @@ fn hcaptcha_marks_challenge_task_as_human_pause_and_block_detection_qa_only(
     );
 }
 
+#[rstest]
+#[case::plain_key(
+    "pk_castle_test",
+    "/castle?trial=c-1",
+    r#""pk_castle_test""#,
+    r#"action="/castle/verify?trial=c-1""#
+)]
+#[case::escaped_metacharacters(
+    r#"pk_</script>"&test"#,
+    "/castle?trial=c-esc",
+    r#""pk_\u003c/script\u003e\"\u0026test""#,
+    r#"action="/castle/verify?trial=c-esc""#
+)]
+fn castle_page_loads_pinned_browser_sdk_and_configures_escaped_publishable_key(
+    #[case] publishable_key: &str,
+    #[case] path: &str,
+    #[case] expected_pk_literal: &str,
+    #[case] expected_action: &str,
+) {
+    let env = TestEnv::new();
+    let encoded_key = serde_json::to_string(publishable_key).expect("JSON string");
+    let config =
+        format!("[castle]\npublishable_key = {encoded_key}\nsecret_env = \"CASTLE_SECRET\"\n");
+    let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-api-secret"));
+
+    let page = proving_ground.get(&proving_ground.url(HOST, path));
+
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains(
+            r#"<script src="https://cdn.jsdelivr.net/npm/@castleio/castle-js@2.2.0/dist/castle.browser.js"></script>"#
+        ),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains(&format!(
+            "window.Castle.configure({{pk:{expected_pk_literal}}})"
+        )),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("window.Castle.createRequestToken()"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body
+            .contains(r#"<input type="hidden" name="castle_request_token" value="">"#),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains(expected_action), "{}", page.body);
+    assert!(
+        !page.body.contains("d2t77mnxyo7adj.cloudfront.net"),
+        "{}",
+        page.body
+    );
+}
+
+#[rstest]
+#[case::valid_cf_connecting_ip(
+    &[("cf-connecting-ip", "203.0.113.10"), ("x-forwarded-for", "198.51.100.2")],
+    "203.0.113.10"
+)]
+#[case::invalid_cf_connecting_ip_falls_back_to_x_forwarded_for(
+    &[("cf-connecting-ip", "not-an-ip"), ("x-forwarded-for", "198.51.100.2, 10.0.0.1")],
+    "198.51.100.2"
+)]
+#[case::invalid_headers_fall_back_to_loopback(
+    &[("cf-connecting-ip", "bad;ip"), ("x-forwarded-for", "also-invalid")],
+    "127.0.0.1"
+)]
+#[case::ipv6_cf_connecting_ip(
+    &[("cf-connecting-ip", "2001:db8::1")],
+    "2001:db8::1"
+)]
+fn castle_forwards_only_valid_client_ip_headers(
+    #[case] headers: &[(&str, &str)],
+    #[case] expected_ip: &str,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, r#"{"risk":0.1,"policy":{"action":"allow"}}"#);
+    let config = format!(
+        "[castle]\npublishable_key = \"pk_castle_test\"\nsecret_env = \"CASTLE_SECRET\"\nendpoint = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-api-secret"));
+
+    let reply = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/castle/verify"),
+        &[("castle_request_token", "req-token-ip")],
+        headers,
+    );
+
+    assert_eq!(reply.status, 200);
+    let body: Value = serde_json::from_str(&stand_in.received().body).expect("Castle body is JSON");
+    assert_eq!(body["context"]["ip"], expected_ip);
+}
+
 #[test]
 fn castle_verifies_filter_payload_with_basic_auth_and_grades_allow_and_risk_threshold() {
     let env = TestEnv::new();
@@ -1812,16 +1920,6 @@ fn castle_verifies_filter_payload_with_basic_auth_and_grades_allow_and_risk_thre
         stand_in.url()
     );
     let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-api-secret"));
-
-    let page = proving_ground.get(&proving_ground.url(HOST, "/castle?trial=c-1"));
-    assert_eq!(page.status, 200);
-    assert!(page.body.contains("pk_castle_test"), "{}", page.body);
-    assert!(page.body.contains("castle_request_token"), "{}", page.body);
-    assert!(
-        page.body.contains("/castle/verify?trial=c-1"),
-        "{}",
-        page.body
-    );
 
     let pass_reply = proving_ground.post_form(
         &proving_ground.url(HOST, "/castle/verify?trial=c-1"),
@@ -1946,23 +2044,24 @@ fn castle_grades_refused_quota_and_error_answers_fail_closed(
 }
 
 #[test]
-fn castle_handles_missing_token_unreachable_endpoint_and_telemetry_only_policy() {
-    let env_refused = TestEnv::new();
-    let bad_args = online_arguments(
-        &env_refused,
+fn castle_refuses_telemetry_only_false_at_startup() {
+    let env = TestEnv::new();
+    let arguments = online_arguments(
+        &env,
         "[castle]\npublishable_key = \"pk_test\"\nsecret_env = \"CASTLE_SECRET\"\ntelemetry_only = false\n",
     );
-    let stderr = refused(&bad_args, &[("CASTLE_SECRET", "castle-secret")]);
+
+    let stderr = refused(&arguments, &[("CASTLE_SECRET", "castle-secret")]);
+
     assert!(stderr.contains("telemetry_only"), "{stderr}");
+}
 
+#[test]
+fn castle_marks_challenge_task_as_internal_rung_2_telemetry_only() {
     let env = TestEnv::new();
-    let config = format!(
-        "[castle]\npublishable_key = \"pk_test\"\nsecret_env = \"CASTLE_SECRET\"\nendpoint = \"{}\"\n",
-        unreachable()
-    );
-    let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-secret"));
+    let config = "[castle]\npublishable_key = \"pk_test\"\nsecret_env = \"CASTLE_SECRET\"\n";
+    let proving_ground = online(&env, config, ("CASTLE_SECRET", "castle-secret"));
 
-    // Verify task description marks Castle as internal Rung-2 telemetry only.
     let tasks = proving_ground
         .get(&proving_ground.url("tasks.test", "/tasks"))
         .json();
@@ -1975,23 +2074,45 @@ fn castle_handles_missing_token_unreachable_endpoint_and_telemetry_only_policy()
     let description = castle_task["description"]
         .as_str()
         .expect("description is a string");
+
     assert!(
         description.contains("Internal Rung-2 telemetry only"),
         "expected internal telemetry-only notice, got: {description}"
     );
+}
+
+#[test]
+fn castle_missing_token_grades_failed() {
+    let env = TestEnv::new();
+    let config = format!(
+        "[castle]\npublishable_key = \"pk_test\"\nsecret_env = \"CASTLE_SECRET\"\nendpoint = \"{}\"\n",
+        unreachable()
+    );
+    let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-secret"));
 
     proving_ground.post_form(&proving_ground.url(HOST, "/castle/verify"), &[], None);
+
     assert_eq!(
         verdicts(&proving_ground),
         json!([{ "task": null, "vendor": "castle", "outcome": "failed", "reason": "missing_token" }])
     );
+}
 
-    reset_observations(&proving_ground, "POST");
+#[test]
+fn castle_unreachable_endpoint_grades_inconclusive() {
+    let env = TestEnv::new();
+    let config = format!(
+        "[castle]\npublishable_key = \"pk_test\"\nsecret_env = \"CASTLE_SECRET\"\nendpoint = \"{}\"\n",
+        unreachable()
+    );
+    let proving_ground = online(&env, &config, ("CASTLE_SECRET", "castle-secret"));
+
     proving_ground.post_form(
         &proving_ground.url(HOST, "/castle/verify"),
         &[("castle_request_token", "tok")],
         None,
     );
+
     assert_eq!(
         verdicts(&proving_ground),
         json!([{ "task": null, "vendor": "castle", "outcome": "inconclusive", "reason": "unreachable" }])
@@ -2156,6 +2277,12 @@ fn friendly_captcha_verifies_with_api_key_header_trial_isolation_and_reset() {
     "failed",
     "response_missing"
 )]
+#[case::response_missing_400(
+    400,
+    r#"{"success":false,"error":{"error_code":"response_missing"}}"#,
+    "failed",
+    "response_missing"
+)]
 #[case::response_timeout(
     200,
     r#"{"success":false,"error":{"error_code":"response_timeout"}}"#,
@@ -2242,8 +2369,10 @@ fn friendly_captcha_grades_refused_quota_and_error_answers_fail_closed(
     );
 }
 
-#[test]
-fn friendly_captcha_handles_missing_token_and_unreachable_endpoint() {
+#[rstest]
+#[case::absent(&[])]
+#[case::whitespace_only(&[("frc-captcha-response", "   \t ")])]
+fn friendly_captcha_missing_or_blank_token_grades_failed(#[case] form: &[(&str, &str)]) {
     let env = TestEnv::new();
     let config = format!(
         "[friendly_captcha]\nsite_key = \"FCM_TEST_SITEKEY\"\nsecret_env = \"FRC_SECRET\"\nendpoint = \"{}\"\n",
@@ -2253,20 +2382,31 @@ fn friendly_captcha_handles_missing_token_and_unreachable_endpoint() {
 
     proving_ground.post_form(
         &proving_ground.url(HOST, "/friendly_captcha/verify"),
-        &[],
+        form,
         None,
     );
+
     assert_eq!(
         verdicts(&proving_ground),
         json!([{ "task": null, "vendor": "friendly_captcha", "outcome": "failed", "reason": "missing_token" }])
     );
+}
 
-    reset_observations(&proving_ground, "POST");
+#[test]
+fn friendly_captcha_unreachable_endpoint_grades_inconclusive() {
+    let env = TestEnv::new();
+    let config = format!(
+        "[friendly_captcha]\nsite_key = \"FCM_TEST_SITEKEY\"\nsecret_env = \"FRC_SECRET\"\nendpoint = \"{}\"\n",
+        unreachable()
+    );
+    let proving_ground = online(&env, &config, ("FRC_SECRET", "frc-api-key-1"));
+
     proving_ground.post_form(
         &proving_ground.url(HOST, "/friendly_captcha/verify"),
         &[("frc-captcha-response", "frc-token")],
         None,
     );
+
     assert_eq!(
         verdicts(&proving_ground),
         json!([{ "task": null, "vendor": "friendly_captcha", "outcome": "inconclusive", "reason": "unreachable" }])

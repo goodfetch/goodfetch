@@ -1282,6 +1282,10 @@ fn execute_live_layer3_profiles(
     clippy::cast_precision_loss,
     reason = "synthetic peak memory bytes fit cleanly in f64"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthesizes complete Layer3TrialRecord baseline fixture across axes and concurrency blocks"
+)]
 fn synthesize_baseline_0_layer3_trials(
     commit: &str,
     host: &HostIdentity,
@@ -1382,6 +1386,7 @@ fn synthesize_baseline_0_layer3_trials(
                     delivery_timing: None,
                     witness_eligibility: crate::types::WitnessEligibility::Eligible,
                     rendered_lifetime: None,
+                    action_witness: None,
                 });
             }
         }

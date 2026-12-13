@@ -231,7 +231,7 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
         matched.settings_json["politeness"]["domain"]["concurrency"],
         6
     );
-    assert_eq!(matched.settings_json["dataset"]["records"], false);
+    assert_eq!(matched.settings_json["dataset"]["records"], true);
     assert_eq!(
         matched.settings_json["filter_lists"],
         serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
@@ -503,6 +503,7 @@ fn provenance_unguarded_audit_and_same_work_check_enforce_guard_off_marks() {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "synthetic trial helper constructs explicit per-arm measurements for report assertions"
 )]
 fn synthetic_collie_trial_with_axes(
@@ -521,23 +522,48 @@ fn synthetic_collie_trial_with_axes(
 ) -> Layer3TrialRecord {
     let mut results = Vec::new();
     for &task in verified_tasks {
+        let is_refusal = matches!(
+            goodfetch_bench::collie_actions::canonical_actionability_expectation(task),
+            Some(
+                goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedRefusal
+                    | goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
+            )
+        );
         results.push(ActionabilityPageResult {
             task: task.to_owned(),
-            tool_succeeded: true,
+            tool_succeeded: !is_refusal,
             oracle_outcome: "verified".to_owned(),
             verified: true,
             actions_attempted: 10,
-            actions_succeeded: 10,
+            actions_succeeded: if is_refusal { 0 } else { 10 },
+            tool_error_code: is_refusal.then(|| "target_not_unique".to_owned()),
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 0,
+            oracle_extra_effects: 0,
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
         });
     }
     for &task in missed_tasks {
         results.push(ActionabilityPageResult {
             task: task.to_owned(),
             tool_succeeded: true,
-            oracle_outcome: "failed".to_owned(),
+            oracle_outcome: "false_success".to_owned(),
             verified: false,
             actions_attempted: 10,
             actions_succeeded: 10,
+            tool_error_code: None,
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 1,
+            oracle_extra_effects: 0,
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
         });
     }
     let pages_ran = (verified_tasks.len() + missed_tasks.len()) as u64;
@@ -615,6 +641,7 @@ fn synthetic_collie_trial_with_axes(
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
+        action_witness: None,
     }
 }
 
@@ -1919,7 +1946,21 @@ def run_trial(spec, mode):
         resp = conn.getresponse()
         body = resp.read()
         conn.close()
-        items.append({{"url": f"http://{{req_host}}:{{port}}{{path}}", "status": resp.status, "title": None, "main_text": None, "bytes": len(body)}})
+        items.append({{
+            "url": f"http://{{req_host}}:{{port}}{{path}}",
+            "status": resp.status,
+            "title": None,
+            "main_text": None,
+            "script_marker": f"rendered:{{n}}:{{idx}}:S-{{idx:07d}}",
+            "rendered_page": {{
+                "account": "public",
+                "viewport": {{"width": 1280, "height": 720}},
+                "sandbox": {{"state": "full"}},
+                "session_id": "echo-session-1",
+                "script_marker": f"rendered:{{n}}:{{idx}}:S-{{idx:07d}}",
+            }},
+            "bytes": len(body),
+        }})
     return {{"ok": True, "error": None, "pages_fetched": len(items), "items": items, "browser_launched": True, "elapsed_ms": 1.0}}
 if "--warm" in sys.argv:
     print(json.dumps({{"type": "ready", "protocol": 1}}), flush=True)
@@ -2143,6 +2184,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == "--build-info-json":
 if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
     with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write("attached-engine\n")
     fetched = 0
+    outcomes = []
     for line in sys.stdin:
         line = line.strip()
         if not line: continue
@@ -2161,10 +2203,23 @@ if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
             n = int(parts[1]) if len(parts) >= 2 and parts[0] == "sites" else 1
             for idx in range(1, n + 1):
                 conn = http.client.HTTPConnection(ip, port, timeout=10)
-                conn.request("GET", f"/sites/{{n}}/{{idx}}", headers={{"Host": f"{{host}}:{{port}}"}})
-                resp = conn.getresponse(); resp.read(); conn.close()
-                if resp.status == 200: fetched += 1
+                path = f"/sites/{{n}}/{{idx}}"
+                conn.request("GET", path, headers={{"Host": f"{{host}}:{{port}}"}})
+                resp = conn.getresponse(); body = resp.read(); conn.close()
+                if resp.status == 200:
+                    fetched += 1
+                    outcomes.append({{
+                        "position": idx,
+                        "request": {{"id": f"r{{idx}}", "url": f"http://{{host}}:{{port}}{{path}}", "label": "page", "depth": 1}},
+                        "attempts": 1,
+                        "errors": [],
+                        "ended_at": "2026-12-13T00:00:00Z",
+                        "kind": "succeeded",
+                        "records": [],
+                    }})
             result = {{"run_id": params.get("run_id", "compare-layer3")}}
+        elif method == "run.outcomes":
+            result = {{"outcomes": outcomes, "next": len(outcomes), "ended": True}}
         elif method == "run.finish":
             result = {{"lifecycle": "finished", "requests": {{"succeeded": fetched}}, "usage": {{"browser_time": 0}}}}
         else:

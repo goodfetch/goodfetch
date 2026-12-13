@@ -25,6 +25,7 @@ use crate::calibration::{
     CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_builtin_calibration,
     load_calibrated_from_path,
 };
+use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
 use crate::stats::{
     MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
     compare_campaign_arms,
@@ -227,11 +228,20 @@ pub struct ReleaseGateDecision {
     /// Populated when `decision == Pass` on an initial Baseline 0 dataset with no prior release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_established: Option<BaselineEstablishedSummary>,
+    /// Per-trial independent action witness outcomes preserving responsible arm,
+    /// separated refusals, expected successes, tool failures, contradicted
+    /// successes, and invalid observations (`#4779`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_outcomes: Vec<ActionTrialVerdict>,
 }
 
 /// Evaluates `release-gate` from a file or directory path, failing closed on any
 /// missing file, empty directory, parse error, missing product/family, or invalidation.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "path-based release-gate loader validates file existence, summary/trial formats, and calibration fail-closed"
+)]
 pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
     if !path.exists() {
         return fail_closed_insufficient(
@@ -302,6 +312,7 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
                 views: Vec::new(),
                 standings: Vec::new(),
                 baseline_established: None,
+                action_outcomes: Vec::new(),
             };
         }
     };
@@ -437,6 +448,7 @@ pub fn evaluate_release_gate_input(
                 views: Vec::new(),
                 standings: Vec::new(),
                 baseline_established: None,
+                action_outcomes: Vec::new(),
             };
         }
     };
@@ -446,6 +458,12 @@ pub fn evaluate_release_gate_input(
         &views,
         &mut blocking,
         &mut invalidated_cells,
+        &mut saw_insufficient,
+        &mut saw_hard_failure,
+    );
+    let action_outcomes = check_action_witness_outcomes(
+        &active_candidates,
+        &mut blocking,
         &mut saw_insufficient,
         &mut saw_hard_failure,
     );
@@ -495,6 +513,7 @@ pub fn evaluate_release_gate_input(
         views,
         standings,
         baseline_established,
+        action_outcomes,
     }
 }
 
@@ -603,6 +622,107 @@ fn check_invalidations_and_correctness(
             });
         }
     }
+}
+
+fn check_action_witness_outcomes(
+    active_candidates: &[&Layer3TrialRecord],
+    blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) -> Vec<ActionTrialVerdict> {
+    let mut collected = Vec::new();
+    for rec in active_candidates {
+        let Some(verdict) = rec.action_witness.as_ref() else {
+            continue;
+        };
+        collected.push(verdict.clone());
+        if verdict.totals.invalid_observation > 0 || !verdict.totals.reconciles_to_plan() {
+            *saw_insufficient = true;
+            let tasks: Vec<&str> = verdict
+                .task_outcomes
+                .iter()
+                .filter(|o| o.kind == ActionTaskOutcomeKind::InvalidObservation)
+                .map(|o| o.task.as_str())
+                .collect();
+            blocking.push(BlockingReason {
+                product: rec.product.clone(),
+                family_or_capability: rec.family.clone(),
+                kind: "action_invalid_observation".to_owned(),
+                message: format!(
+                    "arm `{}` had {} invalid action witness observation(s) (accounted {}/{} planned tasks; tasks: {})",
+                    verdict.arm,
+                    verdict.totals.invalid_observation,
+                    verdict.totals.accounted_tasks(),
+                    verdict.totals.planned_tasks,
+                    if tasks.is_empty() {
+                        "<plan-mismatch>".to_owned()
+                    } else {
+                        tasks.join(", ")
+                    }
+                ),
+            });
+        }
+        if !verdict.forced_dispatch_contract_ok {
+            *saw_hard_failure = true;
+            let guarantees: Vec<&str> = verdict
+                .forced_violations
+                .iter()
+                .map(|v| v.guarantee.label())
+                .collect();
+            blocking.push(BlockingReason {
+                product: rec.product.clone(),
+                family_or_capability: rec.family.clone(),
+                kind: "forced_dispatch_contract_violation".to_owned(),
+                message: format!(
+                    "arm `{}` violated forced-dispatch guarantee(s): {}",
+                    verdict.arm,
+                    guarantees.join(", ")
+                ),
+            });
+        }
+        if verdict.totals.reported_success_contradicted_by_site > 0 {
+            *saw_hard_failure = true;
+            let tasks: Vec<&str> = verdict
+                .task_outcomes
+                .iter()
+                .filter(|o| o.kind == ActionTaskOutcomeKind::ReportedSuccessContradictedBySite)
+                .map(|o| o.task.as_str())
+                .collect();
+            blocking.push(BlockingReason {
+                product: rec.product.clone(),
+                family_or_capability: rec.family.clone(),
+                kind: "action_reported_success_contradicted".to_owned(),
+                message: format!(
+                    "arm `{}` had {} reported success(es) contradicted by site ({} forced without intended effect; tasks: {})",
+                    verdict.arm,
+                    verdict.totals.reported_success_contradicted_by_site,
+                    verdict.totals.forced_dispatch_without_intended_effect,
+                    tasks.join(", ")
+                ),
+            });
+        }
+        if verdict.totals.tool_failed > 0 {
+            *saw_hard_failure = true;
+            let tasks: Vec<&str> = verdict
+                .task_outcomes
+                .iter()
+                .filter(|o| o.kind == ActionTaskOutcomeKind::ToolFailed)
+                .map(|o| o.task.as_str())
+                .collect();
+            blocking.push(BlockingReason {
+                product: rec.product.clone(),
+                family_or_capability: rec.family.clone(),
+                kind: "action_tool_failed".to_owned(),
+                message: format!(
+                    "arm `{}` failed {} action task(s) (tasks: {})",
+                    verdict.arm,
+                    verdict.totals.tool_failed,
+                    tasks.join(", ")
+                ),
+            });
+        }
+    }
+    collected
 }
 
 fn check_required_coverage(
@@ -1398,6 +1518,7 @@ fn fail_closed_insufficient(
         views: Vec::new(),
         standings: Vec::new(),
         baseline_established: None,
+        action_outcomes: Vec::new(),
     }
 }
 
@@ -1472,6 +1593,7 @@ fn fail_closed_failed(mode: ReleaseGateMode, kind: &str, message: String) -> Rel
         views: Vec::new(),
         standings: Vec::new(),
         baseline_established: None,
+        action_outcomes: Vec::new(),
     }
 }
 
@@ -1643,6 +1765,7 @@ fn evaluate_summary_gate_value(
         views: Vec::new(),
         standings: Vec::new(),
         baseline_established: None,
+        action_outcomes: Vec::new(),
     }
 }
 

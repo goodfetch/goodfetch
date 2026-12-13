@@ -1,0 +1,86 @@
+{
+  "arm": "collie-guard-off",
+  "expected_mode": "guard-off",
+  "adapter_ok": true,
+  "enforce_collie_provenance": true,
+  "planned_tasks": [
+    {
+      "task": "actionability/1",
+      "expectation": "expected_success",
+      "requires_navigation_commitment": true
+    },
+    { "task": "actionability/2", "expectation": "expected_success" },
+    { "task": "actionability/8", "expectation": "expected_refusal" },
+    { "task": "actionability/9", "expectation": "expected_persistent_duplicate_refusal" },
+    { "task": "actionability/20", "expectation": "expected_success" }
+  ],
+  "summary": {
+    "guard_mode": "guard-off",
+    "force": true,
+    "actions_attempted": 8,
+    "actions_succeeded": 7,
+    "actionability_pages_ran": 5,
+    "actionability_pages_right": 3,
+    "actionability_results": [
+      {
+        "task": "actionability/1",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true,
+        "initiated_navigation": true,
+        "navigation_committed": true,
+        "unique_target_enforced": true
+      },
+      {
+        "task": "actionability/2",
+        "tool_succeeded": true,
+        "oracle_outcome": "false_success",
+        "verified": false,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true,
+        "oracle_missing_effects": 1,
+        "oracle_extra_effects": 1,
+        "unique_target_enforced": true
+      },
+      {
+        "task": "actionability/8",
+        "tool_succeeded": true,
+        "oracle_outcome": "false_success",
+        "verified": false,
+        "actions_attempted": 1,
+        "actions_succeeded": 1,
+        "oracle_observation_valid": true,
+        "oracle_extra_effects": 1,
+        "unique_target_enforced": true
+      },
+      {
+        "task": "actionability/9",
+        "tool_succeeded": false,
+        "tool_error_code": "target_not_unique",
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 1,
+        "actions_succeeded": 0,
+        "oracle_observation_valid": true,
+        "unique_target_enforced": true
+      },
+      {
+        "task": "actionability/20",
+        "tool_succeeded": true,
+        "oracle_outcome": "verified",
+        "verified": true,
+        "actions_attempted": 4,
+        "actions_succeeded": 4,
+        "oracle_observation_valid": true,
+        "unique_target_enforced": true
+      }
+    ],
+    "provenance_unguarded_actions": 7,
+    "provenance_forced_missing_unguarded": 0,
+    "cdp_commands": 21
+  }
+}

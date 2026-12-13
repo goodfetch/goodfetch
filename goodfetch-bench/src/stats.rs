@@ -1795,6 +1795,7 @@ mod tests {
             delivery_timing: None,
             witness_eligibility: crate::types::WitnessEligibility::Eligible,
             rendered_lifetime: None,
+            action_witness: None,
         }
     }
 

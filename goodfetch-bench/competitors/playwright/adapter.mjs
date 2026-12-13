@@ -248,6 +248,7 @@ async function runCollieActionabilityTrial(spec, started) {
       let attempted = 0;
       let succeeded = 0;
       let toolSucceeded = true;
+      let toolErrorCode = null;
       for (const step of entry.steps || []) {
         attempted += 1;
         totalAttempted += 1;
@@ -261,8 +262,16 @@ async function runCollieActionabilityTrial(spec, started) {
           }
           succeeded += 1;
           totalSucceeded += 1;
-        } catch {
+        } catch (err) {
           toolSucceeded = false;
+          const msg = String(err?.message || "");
+          if (msg.includes("strict mode violation")) {
+            toolErrorCode = "strict_mode_violation";
+          } else if (msg.includes("Timeout")) {
+            toolErrorCode = "timeout";
+          } else {
+            toolErrorCode = err?.name ? String(err.name) : "action_error";
+          }
           break;
         }
       }
@@ -286,13 +295,31 @@ async function runCollieActionabilityTrial(spec, started) {
           files: [],
         }),
       });
-      const oracleJson = await oracleRes.json();
-      const outcome = String(oracleJson.outcome || "unknown");
+      const oracleJson = oracleRes.ok ? await oracleRes.json().catch(() => ({})) : {};
+      const rawOutcome = typeof oracleJson.outcome === "string" ? oracleJson.outcome : "unknown";
+      const knownOutcome =
+        rawOutcome === "verified" ||
+        rawOutcome === "failed" ||
+        rawOutcome === "false_success" ||
+        rawOutcome === "incomplete";
+      const oracleObservationValid = oracleRes.ok && knownOutcome;
       results.push({
         task: entry.task,
         tool_succeeded: toolSucceeded,
-        oracle_outcome: outcome,
-        verified: outcome === "verified",
+        tool_error_code: toolErrorCode,
+        oracle_outcome: rawOutcome,
+        verified: oracleObservationValid && rawOutcome === "verified",
+        oracle_observation_valid: oracleObservationValid,
+        oracle_observation_error: oracleObservationValid
+          ? null
+          : `Proving ground /oracle returned HTTP ${oracleRes.status} outcome=${rawOutcome}`,
+        oracle_missing_effects: Array.isArray(oracleJson.missing_effects)
+          ? oracleJson.missing_effects.length
+          : 0,
+        oracle_extra_effects: Array.isArray(oracleJson.extra_effects)
+          ? oracleJson.extra_effects.length
+          : 0,
+        oracle_findings: Array.isArray(oracleJson.findings) ? oracleJson.findings.length : 0,
         actions_attempted: attempted,
         actions_succeeded: succeeded,
       });

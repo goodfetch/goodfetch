@@ -10,7 +10,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::collie_actions::CollieActionSummary;
+use crate::collie_actions::{ActionTrialVerdict, CollieActionSummary};
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::{
@@ -299,6 +299,11 @@ pub struct Layer3TrialRecord {
     /// and identity-configuration evidence (`#4778`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
+    /// Independent per-task action witness verdict separating tool replies,
+    /// refusals, verified effects, forced-dispatch guarantees, and invalid
+    /// observations (`#4779`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_witness: Option<ActionTrialVerdict>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic

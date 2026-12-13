@@ -1809,6 +1809,7 @@ struct ScenarioWitnessResults {
     extraction_f1: Option<f64>,
     extraction_rouge_lsum: Option<f64>,
     collie_actions: Option<collie::CollieActionSummary>,
+    action_witness: Option<collie::ActionTrialVerdict>,
 }
 
 fn evaluate_scenario_witnesses(
@@ -1875,11 +1876,15 @@ fn evaluate_scenario_witnesses(
         adapter_items,
         observations,
     );
+    let action_verdict = (scenario == collie::COLLIE_SCENARIO_NAME).then(|| {
+        evaluate_collie_action_witness(arm_name, spec, adapter_ok, collie_actions.as_ref())
+    });
     let witness_eligibility = handled_verdict
         .as_ref()
         .map(|v| v.eligibility.clone())
         .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .or_else(|| action_verdict.as_ref().map(|v| v.eligibility.clone()))
         .unwrap_or(crate::types::WitnessEligibility::Eligible);
     let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
@@ -1889,7 +1894,7 @@ fn evaluate_scenario_witnesses(
             adapter_ok,
             adapter_reported,
             observed_200,
-            collie_actions.as_ref(),
+            action_verdict.as_ref(),
             extraction_verdict.as_ref(),
             handled_verdict.as_ref(),
             rendered_verdict.as_ref(),
@@ -1907,6 +1912,7 @@ fn evaluate_scenario_witnesses(
         extraction_f1,
         extraction_rouge_lsum,
         collie_actions,
+        action_witness: action_verdict,
     }
 }
 
@@ -1994,6 +2000,7 @@ pub(crate) fn build_trial_record(
             .output
             .as_ref()
             .and_then(|o| o.rendered_lifetime.clone()),
+        action_witness: w.action_witness,
     }
 }
 
@@ -2132,18 +2139,76 @@ fn project_witness_verdict(
     (verified_pages, false_success_count, ok, ok, err)
 }
 
+fn evaluate_collie_action_witness(
+    arm_name: &str,
+    spec: &AdapterTrialSpec,
+    adapter_ok: bool,
+    collie_actions: Option<&collie::CollieActionSummary>,
+) -> collie::ActionTrialVerdict {
+    let expected_mode = expected_guard_mode_for_spec(arm_name, spec);
+    let planned_tasks = resolve_collie_planned_tasks(spec, collie_actions);
+    let enforce_collie_provenance = matches!(
+        arm_name,
+        collie::COLLIE_GUARD_ON_ARM | collie::COLLIE_GUARD_OFF_ARM
+    );
+    let input = crate::witness::action::ActionTrialInput {
+        arm: arm_name.to_owned(),
+        expected_mode,
+        planned_tasks,
+        adapter_ok,
+        summary: collie_actions.cloned(),
+        enforce_collie_provenance,
+    };
+    crate::witness::action::evaluate_action_trial(&input)
+}
+
+fn resolve_collie_planned_tasks(
+    spec: &AdapterTrialSpec,
+    collie_actions: Option<&collie::CollieActionSummary>,
+) -> Vec<collie::PlannedActionTask> {
+    if let Some(raw_plan) = spec.extra.get("plan")
+        && let Ok(plan) =
+            serde_json::from_value::<Vec<collie::ActionabilityTaskPlan>>(raw_plan.clone())
+        && !plan.is_empty()
+    {
+        return crate::witness::action::ActionTrialInput::planned_tasks_from_plan(&plan);
+    }
+    if let Some(summary) = collie_actions
+        && !summary.actionability_results.is_empty()
+        && summary.actionability_results.len() as u64 == spec.expected_pages
+    {
+        return summary
+            .actionability_results
+            .iter()
+            .map(|r| collie::PlannedActionTask {
+                task: r.task.clone(),
+                expectation: collie::canonical_actionability_expectation(&r.task)
+                    .unwrap_or(collie::ActionTaskExpectation::ExpectedSuccess),
+                requires_navigation_commitment: r.initiated_navigation == Some(true),
+            })
+            .collect();
+    }
+    let canonical = collie::collie_actionability_tasks();
+    let count = usize::try_from(spec.expected_pages).unwrap_or(canonical.len());
+    canonical
+        .into_iter()
+        .take(count)
+        .map(|p| collie::PlannedActionTask::from_task_plan(&p))
+        .collect()
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "trial verification combines HTTP oracle counts with Collie, extraction, handled, rendered, and raw-visit verdicts"
+    reason = "trial verification combines HTTP oracle counts with Collie action, extraction, handled, rendered, and raw-visit verdicts"
 )]
 fn evaluate_trial_verification(
-    arm_name: &str,
+    _arm_name: &str,
     scenario: &str,
     spec: &AdapterTrialSpec,
     adapter_ok: bool,
     adapter_reported: u64,
     observed_200: u64,
-    collie_actions: Option<&collie::CollieActionSummary>,
+    action_verdict: Option<&collie::ActionTrialVerdict>,
     extraction_verdict: Option<&ExtractionOracleVerdict>,
     handled_verdict: Option<&crate::witness::handled::HandledTrialVerdict>,
     rendered_verdict: Option<&crate::witness::rendered::RenderedTrialVerdict>,
@@ -2205,6 +2270,22 @@ fn evaluate_trial_verification(
         };
         return (verified, false_success, same_work_ok, oracle_ok, err);
     }
+    if let Some(v) = action_verdict {
+        let err = adapter_ok.then(|| v.failure_reason.clone()).flatten();
+        if !v.eligibility.is_eligible() {
+            return (0, 0, false, false, err);
+        }
+        let verified_pages = if adapter_ok && v.same_work_ok {
+            v.totals.total_verified()
+        } else {
+            0
+        };
+        // Keep contradicted successes (`false_success_count`) strictly separate
+        // from tool failures (`totals.tool_failed`) and invalid observations
+        // (`totals.invalid_observation`, `#4779`).
+        let contradicted = v.totals.reported_success_contradicted_by_site;
+        return (verified_pages, contradicted, v.same_work_ok, v.ok, err);
+    }
     if scenario != collie::COLLIE_SCENARIO_NAME {
         let verified = if adapter_ok {
             observed_200.min(adapter_reported)
@@ -2220,30 +2301,13 @@ fn evaluate_trial_verification(
         let oracle_ok = adapter_ok && observed_200 >= spec.expected_pages && false_success == 0;
         return (verified, false_success, same_work_ok, oracle_ok, None);
     }
-    let expected_mode = expected_guard_mode_for_spec(arm_name, spec);
-    let Some(summary) = collie_actions else {
-        return (
-            0,
-            0,
-            false,
-            false,
-            Some(format!(
-                "collie scenario trial for `{arm_name}` omitted `collie_actions` summary"
-            )),
-        );
-    };
-    let verdict =
-        collie::verify_collie_same_work(arm_name, expected_mode, spec.expected_pages, summary);
-    let ok = adapter_ok && verdict.ok;
-    let verified_pages = if ok {
-        summary.actionability_pages_right
-    } else {
-        0
-    };
-    let wrong_pages = summary
-        .actionability_pages_ran
-        .saturating_sub(summary.actionability_pages_right);
-    (verified_pages, wrong_pages, ok, ok, verdict.reason)
+    (
+        0,
+        0,
+        false,
+        false,
+        Some("collie scenario trial missing independent action witness verdict".to_owned()),
+    )
 }
 
 fn apply_collie_scenario_spec(spec: &mut AdapterTrialSpec, mode: collie::CollieGuardMode) {
@@ -2546,21 +2610,52 @@ mod tests {
         assert_eq!(rec.failed_reason.as_deref(), Some("partial crawl failure"));
     }
 
-    #[test]
-    fn build_trial_record_enforces_provenance_unguarded_mark_on_collie_guard_off() {
-        let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join("collie"), &ws)
-            .expect("load collie");
-        let req = test_compare_request(ws, "collie", "collie", 1, 2440);
-        let host = test_host_identity();
+    fn test_collie_page(
+        task: &str,
+        tool_succeeded: bool,
+        oracle_outcome: &str,
+        tool_error_code: Option<&str>,
+        oracle_observation_valid: bool,
+    ) -> collie::ActionabilityPageResult {
+        collie::ActionabilityPageResult {
+            task: task.to_owned(),
+            tool_succeeded,
+            oracle_outcome: oracle_outcome.to_owned(),
+            verified: oracle_observation_valid && oracle_outcome == "verified",
+            actions_attempted: 1,
+            actions_succeeded: u64::from(tool_succeeded),
+            tool_error_code: tool_error_code.map(str::to_owned),
+            oracle_observation_valid,
+            oracle_observation_error: (!oracle_observation_valid)
+                .then(|| "oracle HTTP 500".to_owned()),
+            oracle_missing_effects: u64::from(oracle_outcome == "failed"),
+            oracle_extra_effects: u64::from(oracle_outcome == "false_success"),
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
+        }
+    }
+
+    fn test_collie_guard_off_spec(tasks: &[&str]) -> AdapterTrialSpec {
         let mut extra = BTreeMap::new();
         extra.insert("guard_mode".to_owned(), serde_json::json!("guard-off"));
         extra.insert("force".to_owned(), serde_json::json!(true));
-        let spec = AdapterTrialSpec {
+        let plan: Vec<serde_json::Value> = tasks
+            .iter()
+            .map(|task| {
+                serde_json::json!({
+                    "task": task,
+                    "steps": [{ "action": "click", "selector": "#target" }],
+                })
+            })
+            .collect();
+        extra.insert("plan".to_owned(), serde_json::Value::Array(plan));
+        AdapterTrialSpec {
             scenario: collie::COLLIE_SCENARIO_NAME.to_owned(),
             seed_url: "http://1.actionability.test:8080/".to_owned(),
             proving_ground_addr: "127.0.0.1:8080".to_owned(),
-            expected_pages: 2,
+            expected_pages: tasks.len() as u64,
             concurrency: 1,
             compile_axis: CompileAxis::Base,
             guarantee_axis: GuaranteeAxis::Matched,
@@ -2570,7 +2665,17 @@ mod tests {
             extract_main_content: false,
             timeout_ms: 10_000,
             extra,
-        };
+        }
+    }
+
+    #[test]
+    fn build_trial_record_enforces_provenance_unguarded_mark_on_collie_guard_off() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("collie"), &ws)
+            .expect("load collie");
+        let req = test_compare_request(ws, "collie", "collie", 1, 2440);
+        let host = test_host_identity();
+        let spec = test_collie_guard_off_spec(&["actionability/1", "actionability/9"]);
 
         let make_exec = |provenance_unguarded_actions: Option<u64>| AdapterTrialExecution {
             lifecycle: LifecycleKind::Cold,
@@ -2591,10 +2696,19 @@ mod tests {
                     guard_mode: collie::CollieGuardMode::GuardOff,
                     force: true,
                     actions_attempted: 2,
-                    actions_succeeded: 2,
+                    actions_succeeded: 1,
                     actionability_pages_ran: 2,
-                    actionability_pages_right: 1,
-                    actionability_results: Vec::new(),
+                    actionability_pages_right: 2,
+                    actionability_results: vec![
+                        test_collie_page("actionability/1", true, "verified", None, true),
+                        test_collie_page(
+                            "actionability/9",
+                            false,
+                            "verified",
+                            Some("target_not_unique"),
+                            true,
+                        ),
+                    ],
                     provenance_unguarded_actions,
                     provenance_forced_missing_unguarded: 0,
                     cdp_commands: Some(10),
@@ -2628,7 +2742,7 @@ mod tests {
         };
 
         // Missing Provenance unguarded marks -> same_work_ok MUST be false!
-        let missing = build("att-missing", Some(1));
+        let missing = build("att-missing", Some(0));
         assert!(!missing.same_work_ok);
         assert!(
             missing
@@ -2639,11 +2753,144 @@ mod tests {
             missing.failed_reason
         );
 
-        // All completed Guard-off actions marked unguarded in Provenance -> same_work_ok true!
-        let valid = build("att-valid", Some(2));
+        // All completed Guard-off actions marked unguarded in Provenance -> same_work_ok true
+        // with expected success and persistent-duplicate refusal kept distinct!
+        let valid = build("att-valid", Some(1));
         assert!(valid.same_work_ok);
         assert!(valid.oracle_ok);
-        assert_eq!(valid.verified_results, 1);
+        assert_eq!(valid.verified_results, 2);
+        assert_eq!(valid.false_success_count, 0);
+        let aw = valid.action_witness.as_ref().expect("action_witness");
+        assert_eq!(aw.totals.expected_success_verified, 1);
+        assert_eq!(aw.totals.correctly_refused_persistent_duplicate, 1);
+        assert!(aw.forced_dispatch_contract_ok);
+        assert!(aw.can_win);
+    }
+
+    fn test_collie_guard_off_exec(
+        results: Vec<collie::ActionabilityPageResult>,
+        actions_succeeded: u64,
+        provenance_unguarded_actions: Option<u64>,
+    ) -> AdapterTrialExecution {
+        let pages = results.len() as u64;
+        let right = results.iter().filter(|r| r.verified).count() as u64;
+        AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.2,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: pages,
+                items: Vec::new(),
+                browser_launched: true,
+                elapsed_ms: 200.0,
+                collie_actions: Some(collie::CollieActionSummary {
+                    guard_mode: collie::CollieGuardMode::GuardOff,
+                    force: true,
+                    actions_attempted: pages,
+                    actions_succeeded,
+                    actionability_pages_ran: pages,
+                    actionability_pages_right: right,
+                    actionability_results: results,
+                    provenance_unguarded_actions,
+                    provenance_forced_missing_unguarded: 0,
+                    cdp_commands: Some(12),
+                }),
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
+            }),
+            diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn build_trial_record_separates_tool_failure_invalid_observation_and_contradicted_success() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("collie"), &ws)
+            .expect("load collie");
+        let req = test_compare_request(ws, "collie", "collie", 1, 4779);
+        let host = test_host_identity();
+        let spec = test_collie_guard_off_spec(&[
+            "actionability/1",
+            "actionability/2",
+            "actionability/8",
+            "actionability/9",
+        ]);
+        let exec = test_collie_guard_off_exec(
+            vec![
+                test_collie_page("actionability/1", true, "unknown", None, false),
+                test_collie_page(
+                    "actionability/2",
+                    false,
+                    "failed",
+                    Some("deadline_exceeded"),
+                    true,
+                ),
+                test_collie_page("actionability/8", true, "false_success", None, true),
+                test_collie_page(
+                    "actionability/9",
+                    false,
+                    "verified",
+                    Some("target_not_unique"),
+                    true,
+                ),
+            ],
+            2,
+            Some(2),
+        );
+
+        let rec = build_trial_record(
+            &req,
+            "abc123",
+            &host,
+            &comp,
+            collie::COLLIE_GUARD_OFF_ARM,
+            collie::COLLIE_SCENARIO_NAME,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-mixed",
+            &spec,
+            &exec,
+            None,
+            None,
+            &InvalidationState::Valid,
+        );
+        // Only the site-contradicted success (`actionability/8`) enters `false_success_count`;
+        // `actionability/2` is ToolFailed and `actionability/1` is InvalidObservation.
+        assert_eq!(rec.false_success_count, 1);
+        assert!(!rec.same_work_ok);
+        assert!(!rec.oracle_ok);
+        let aw = rec.action_witness.as_ref().expect("action_witness");
+        assert_eq!(aw.arm, collie::COLLIE_GUARD_OFF_ARM);
+        assert!(aw.totals.reconciles_to_plan());
+        assert_eq!(aw.totals.planned_tasks, 4);
+        assert_eq!(aw.totals.correctly_refused_persistent_duplicate, 1);
+        assert_eq!(aw.totals.tool_failed, 1);
+        assert_eq!(aw.totals.reported_success_contradicted_by_site, 1);
+        assert_eq!(aw.totals.invalid_observation, 1);
+        assert_eq!(aw.totals.forced_dispatch_without_intended_effect, 1);
+        assert!(!aw.can_win);
+
+        // Comparison report exposes the full breakdown and preserves responsible arm.
+        let report = collie::build_collie_scenario_report(&[rec], None).expect("collie report");
+        let row = &report.cells[0].rows[0];
+        assert_eq!(row.arm, collie::COLLIE_GUARD_OFF_ARM);
+        assert_eq!(row.action_totals.invalid_observation, 1);
+        assert_eq!(row.action_totals.tool_failed, 1);
+        assert_eq!(row.action_totals.reported_success_contradicted_by_site, 1);
+        assert!(!row.can_win);
+        let md = report.format_markdown();
+        assert!(md.contains("Action Witness Breakdown"));
+        assert!(md.contains("Refused duplicate"));
+        assert!(md.contains("Invalid obs"));
     }
 
     #[test]

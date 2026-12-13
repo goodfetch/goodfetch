@@ -868,7 +868,31 @@ fn check_collie_smoke_same_work(
     if let Some(reason) = verdict.reason {
         violations.push(reason);
     }
-    verdict.ok
+    if !verdict.ok {
+        return false;
+    }
+    let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
+        &crate::collie_actions::collie_smoke_actionability_tasks()
+            .into_iter()
+            .take(usize::try_from(expected_pages).unwrap_or(5))
+            .collect::<Vec<_>>(),
+    );
+    let action_verdict =
+        crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
+            arm: competitor_name.to_owned(),
+            expected_mode,
+            planned_tasks,
+            adapter_ok: true,
+            summary: Some(summary.clone()),
+            enforce_collie_provenance: matches!(competitor_name, "collie" | "collie-guard-off"),
+        });
+    if !action_verdict.same_work_ok {
+        if let Some(reason) = action_verdict.failure_reason {
+            violations.push(reason);
+        }
+        return false;
+    }
+    true
 }
 
 #[expect(

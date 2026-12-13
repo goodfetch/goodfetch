@@ -49,7 +49,7 @@ calibrate = [
 ]
 calibration = []
 chrome = []
-collie_actions = []
+collie_actions = ["types"]
 compare = [
     "ablation",
     "adapter",
@@ -114,7 +114,7 @@ platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
 publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
-release_gate = ["calibration", "competitor", "stats", "trial_schema", "views"]
+release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -151,6 +151,6 @@ validate = [
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
-witness = ["adapter", "competitor", "extraction", "schema", "types"]
+witness = ["adapter", "collie_actions", "competitor", "extraction", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

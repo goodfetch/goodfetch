@@ -104,6 +104,7 @@ fn make_trial(
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
+        action_witness: None,
     }
 }
 
@@ -1420,4 +1421,138 @@ fn studentized_permutation_brunner_munzel_and_shift_function_public_api_roundtri
     let sf_parsed: ShiftFunctionResult =
         serde_json::from_str(&sf_json).expect("deserialize shift function");
     assert_eq!(sf, sf_parsed);
+}
+
+fn make_action_release_gate_input(product: &str, trial: Layer3TrialRecord) -> ReleaseGateInput {
+    ReleaseGateInput {
+        candidate_version: "0.1.0".to_owned(),
+        required_products: vec![product.to_owned()],
+        required_families: BTreeMap::from([(product.to_owned(), vec!["collie".to_owned()])]),
+        candidate_trials: vec![trial],
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie correctness".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: Some(true),
+        calibration: None,
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
+    }
+}
+
+#[test]
+fn release_gate_accepts_positive_action_witness_and_surfaces_outcomes() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let positive = evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+        .expect("positive fixture");
+    let mut trial = make_trial(
+        "collie", "collie", "collie", 1, 0, "att-pos", 500.0, 500.0, 5,
+    );
+    trial.action_witness = Some(positive);
+    let input = make_action_release_gate_input("collie", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "positive action witness should pass: {:?}",
+        decision.blocking_reasons
+    );
+    assert_eq!(decision.action_outcomes.len(), 1);
+    assert_eq!(decision.action_outcomes[0].arm, "collie");
+    assert_eq!(
+        decision.action_outcomes[0]
+            .totals
+            .correctly_refused_persistent_duplicate,
+        1
+    );
+}
+
+#[test]
+fn release_gate_separates_action_tool_failure_contradicted_success_and_invalid_observation() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let mixed = evaluate_action_witness_file(
+        &fixtures.join("negative_mixed_outcomes_and_invalid_observation.json"),
+    )
+    .expect("mixed fixture");
+    let mut trial = make_trial(
+        "collie",
+        "playwright",
+        "playwright",
+        1,
+        0,
+        "att-mix",
+        500.0,
+        500.0,
+        2,
+    );
+    trial.false_success_count = mixed.totals.reported_success_contradicted_by_site;
+    trial.action_witness = Some(mixed);
+    let input = make_action_release_gate_input("playwright", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(decision.decision, ReleaseGateDecisionKind::Failed);
+    for expected_kind in [
+        "action_invalid_observation",
+        "action_reported_success_contradicted",
+        "action_tool_failed",
+    ] {
+        assert!(
+            decision
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == expected_kind && r.message.contains("playwright")),
+            "expected blocking reason `{expected_kind}` naming arm `playwright`, got {:?}",
+            decision.blocking_reasons
+        );
+    }
+}
+
+#[test]
+fn release_gate_marks_action_invalid_observation_alone_as_insufficient_not_tool_failure() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let mut verdict = evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+        .expect("positive fixture");
+    verdict.totals.expected_success_verified -= 1;
+    verdict.totals.invalid_observation = 1;
+    verdict.task_outcomes[0].kind =
+        goodfetch_bench::collie_actions::ActionTaskOutcomeKind::InvalidObservation;
+    verdict.ok = false;
+    verdict.same_work_ok = false;
+    verdict.can_win = false;
+
+    let mut trial = make_trial(
+        "collie", "collie", "collie", 1, 0, "att-obs", 500.0, 500.0, 4,
+    );
+    trial.action_witness = Some(verdict);
+    let input = make_action_release_gate_input("collie", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::InsufficientData,
+        "invalid observation alone must produce InsufficientData (not Failed): {:?}",
+        decision.blocking_reasons
+    );
+    assert!(
+        decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "action_invalid_observation")
+    );
+    assert!(
+        !decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "action_tool_failed")
+    );
 }

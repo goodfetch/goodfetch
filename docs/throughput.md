@@ -14,7 +14,7 @@ The table groups costs by feature for a code-free HTTP crawl. It records earlier
 
 For a page that needs all these readers, the engine reads the original links and fields first. A format can then read a cleaned copy before the Page signature consumes the served tree. A Revisit policy can still need that signature when learning is off.
 
-The instruction price of five of these features on a release build is read in the table "Instructions each Foxhound default adds" of the `just bench compare` report (#2438): robots.txt read and obeyed, Frontier learning, the Provenance log, Block classification and Records. Each line is the median of three Callgrind runs of the report's stated comparison configuration with that one feature on, minus the cell's own median. A line under 0.5 % of the cell's count is within the counter's tolerance.
+The per-feature instruction cost of these defaults is measured by `just bench ablation --product foxhound --mode counted` (or `--mode both` alongside wall time): it runs two-point Callgrind (`N1` and `N2` pages) and DHAT on `article.localhost` over the minimal HTTP `core` (all optional features off, `run_state.durability: off`, in-process), 12 single-feature toggles — including `+robots_txt`, `+learning`, `+provenance`, `+records`, `+block_classification`, `+filter_lists`, Politeness, Durability, and `+attached_ipc` — and the full `default` profile, reporting each toggle's total and marginal instruction delta (`delta_total_ir`, `delta_marginal_ir`) against `core`. Use `just bench compare` for wall-time competitive comparisons across scenarios rather than per-feature Callgrind deltas.
 
 | Step | Class | Switched off by | Cost on, and off |
 |---|---|---|---|

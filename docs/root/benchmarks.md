@@ -9,7 +9,7 @@ Goodfetch publishes benchmark results and comparison reports for [Goodfetch Coll
 
 ## Published results and comparison reports
 
-No benchmark results or comparison reports are published yet. The first report publishes after the 14-day maintainer review window closes.
+No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.
 
 ## Reproducing a run
 

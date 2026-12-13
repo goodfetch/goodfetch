@@ -1,7 +1,7 @@
 ---
 title: Release notes template
 description: Release notes sections for every minor and major release, including framework adapter peer ranges.
-products: [collie]
+products: [collie, foxhound]
 ---
 
 # Release notes template

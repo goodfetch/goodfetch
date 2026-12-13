@@ -1047,9 +1047,9 @@ mod tests {
         let p1 = [0.8, 0.3, 1.0, 1.0, 1.0, 1.0];
         let p2 = [0.4, 0.9, 1.0, 1.0, 1.0, 1.0];
         let hv_ab = compute_exact_hypervolume_6d(&[p1, p2]);
-        let hv_ba = compute_exact_hypervolume_6d(&[p2, p1]);
+        let hv_reversed = compute_exact_hypervolume_6d(&[p2, p1]);
         assert!((hv_ab - 0.48).abs() < 1e-12, "expected 0.48, got {hv_ab}");
-        assert!((hv_ab - hv_ba).abs() < 1e-15);
+        assert!((hv_ab - hv_reversed).abs() < 1e-15);
 
         // 3D embedded in 6D: P1=(0.5,0.5,1.0), P2=(1.0,0.2,0.5) -> vol = 0.25 + 0.10 - 0.05 = 0.30
         let q1 = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0];

@@ -205,7 +205,7 @@ fn cli_extraction_scores_webmainbench_and_proving_ground_paragraphs_while_skippi
     write_webmainbench_apache_fixture(&wmb_dir);
 
     // Optional WCXB candidate carrying a non-commercial CC-BY-NC-4.0 license and an
-    // intentionally unparseable payload file — proves the SPDX gate skips WCXB BEFORE
+    // intentionally unparsable payload file — proves the SPDX gate skips WCXB BEFORE
     // reading/downloading any dataset file.
     let wcxb_dir = dir.path().join("wcxb");
     std::fs::create_dir_all(&wcxb_dir).expect("create wcxb dir");

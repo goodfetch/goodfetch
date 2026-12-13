@@ -134,85 +134,33 @@ pub fn held_out_pgo_workloads() -> Vec<PgoTrainingWorkload> {
 /// the Proving ground (including `scale.test`).
 #[must_use]
 pub fn layer3_scenario_manifests() -> Vec<Layer3ScenarioManifest> {
-    vec![
-        Layer3ScenarioManifest {
-            name: "raw".to_owned(),
-            host_pattern: "realistic.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "polite".to_owned(),
-            host_pattern: "polite-*.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "rendered".to_owned(),
-            host_pattern: "rendered.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "realistic".to_owned(),
-            host_pattern: "realistic.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "handled".to_owned(),
-            host_pattern: "article.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "auto".to_owned(),
-            host_pattern: "realistic.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "extraction".to_owned(),
-            host_pattern: "article.localhost".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "browser".to_owned(),
-            host_pattern: "page-load.test".to_owned(),
-            path_prefix: "/plain".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "browser-ads".to_owned(),
-            host_pattern: "page-load.test".to_owned(),
-            path_prefix: "/ads".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "scale".to_owned(),
-            host_pattern: "scale.test".to_owned(),
-            path_prefix: "/sites/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
-        Layer3ScenarioManifest {
-            name: "w8-antibot".to_owned(),
-            host_pattern: "*.access.test".to_owned(),
-            path_prefix: "/".to_owned(),
-            seed_min: 1,
-            seed_max: 0x0000_FFFF_FFFF,
-        },
+    [
+        ("raw", "realistic.localhost", "/sites/"),
+        ("polite", "polite-*.localhost", "/sites/"),
+        ("rendered", "rendered.localhost", "/sites/"),
+        ("realistic", "realistic.localhost", "/sites/"),
+        ("handled", "article.localhost", "/sites/"),
+        ("auto", "realistic.localhost", "/sites/"),
+        ("extraction", "article.localhost", "/sites/"),
+        ("browser", "page-load.test", "/plain"),
+        ("browser-ads", "page-load.test", "/ads"),
+        ("scale", "scale.test", "/sites/"),
+        ("w8-antibot", "*.access.test", "/detectors/"),
+        ("w8-antibot-probe", "*.access.test", "/probe"),
+        ("w8-antibot-cdp-probe", "*.access.test", "/cdp-probe"),
+        ("w8-antibot-version", "*.access.test", "/version"),
+        ("w8-antibot-consistency", "*.access.test", "/consistency/"),
+        ("w8-antibot-corpus", "*.access.test", "/corpus"),
     ]
+    .into_iter()
+    .map(|(name, host_pattern, path_prefix)| Layer3ScenarioManifest {
+        name: name.to_owned(),
+        host_pattern: host_pattern.to_owned(),
+        path_prefix: path_prefix.to_owned(),
+        seed_min: 1,
+        seed_max: 0x0000_FFFF_FFFF,
+    })
+    .collect()
 }
 
 /// Mechanically verifies that every PGO training workload is strictly disjoint
@@ -729,6 +677,21 @@ mod tests {
                 "expected disguised violation naming `{reserved}`, got {disguised_errs:?}"
             );
         }
+
+        let w8_leak = PgoTrainingWorkload {
+            id: "leaking-w8".to_owned(),
+            product: "foxhound".to_owned(),
+            host: "7.access.test".to_owned(),
+            path_prefix: "/detectors/botd".to_owned(),
+            seed: PGO_TRAINING_SEED_BASE | 0x009B,
+            units: 100,
+        };
+        let w8_errs = verify_pgo_held_out_disjoint(&[w8_leak], &scenarios)
+            .expect_err("W8 anti-bot host/path must fail closed");
+        assert!(
+            w8_errs.iter().any(|e| e.contains("w8-antibot")),
+            "expected w8-antibot violation, got {w8_errs:?}"
+        );
     }
 
     #[test]

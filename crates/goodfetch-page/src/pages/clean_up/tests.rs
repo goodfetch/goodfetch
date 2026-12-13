@@ -877,6 +877,10 @@ fn logging_off_delivers_cleaned_formats_and_removed_fields_without_exact_share_o
 /// `F1.share_readability_runs` read that `ShareMeasure::Exact` takes, across
 /// three pages (#4887).
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test parses each page once to construct the kept tree handed to clean_up::read (ADR 0138)"
+)]
 fn logging_off_with_kept_tree_skips_exact_share_tree_copy_over_three_units() {
     let hidden = [".ad-slot".to_owned()];
     let request: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();

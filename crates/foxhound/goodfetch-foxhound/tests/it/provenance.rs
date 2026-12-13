@@ -400,29 +400,8 @@ struct CleanedCrawlOutcome {
     analysis_handoffs: u64,
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "in-memory integration test reads its own run file and trace file after the engine exits (ADR 0140)"
-)]
-fn run_cleaned_exact_crawl(
-    run_id: &str,
-    logs_provenance: bool,
-    block_classification: bool,
-) -> CleanedCrawlOutcome {
-    use goodfetch_counted_work::Row;
-    use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::entropy::Entropy;
-    use goodfetch_engine::home::{Home, RunStateLocation};
-    use goodfetch_engine::metrics::Metrics;
-    use goodfetch_engine::run_state::RunStateOptions;
-    use goodfetch_engine::tasks::BlockingPolicy;
-    use goodfetch_engine::transport::{self, Network};
-    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+fn cleaned_exact_tiers() -> goodfetch_fetch_tier::FetchTiers {
     use goodfetch_memory_site::{MemorySite, Page};
-    use goodfetch_protocol::catalog::Product;
-    use goodfetch_protocol::connection::{ProductVersion, Surface};
-    use goodfetch_test_client::Hello;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     let page_html = |title: &str, body: &str, next: Option<&str>| {
         let link = next
@@ -438,8 +417,7 @@ fn run_cleaned_exact_crawl(
         ))
     };
 
-    let env = TestEnv::new();
-    let tiers = MemorySite::new(move |url| match url.path() {
+    MemorySite::new(move |url| match url.path() {
         "/" => page_html(
             "Seed Article",
             "Seed article body describing coastal winds and braided lines in clear detail.",
@@ -462,136 +440,125 @@ fn run_cleaned_exact_crawl(
         ),
         _ => Page::not_found(),
     })
-    .tiers();
-    let metrics = Metrics::none();
-    let work = metrics.counted_work().clone();
-    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
-    let identity = Identity {
-        product: Product::Foxhound,
-        product_version: version.clone(),
-        channel: Channel::CratesIo,
+    .tiers()
+}
+
+async fn drive_cleaned_exact_client(
+    dialer: goodfetch_engine::transport::InMemoryDialer,
+    version: goodfetch_protocol::connection::ProductVersion,
+    run_id: &str,
+    logs_provenance: bool,
+    block_classification: bool,
+) -> (Value, String) {
+    use goodfetch_engine::transport;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_test_client::Hello;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+    let mut lines = BufReader::new(reader).lines();
+    let send = async |writer: &mut transport::ConnectionWriter, message: &Value| {
+        writer
+            .write_all(message.to_string().as_bytes())
+            .await
+            .unwrap();
+        writer.write_all(b"\n").await.unwrap();
     };
-    let composition = goodfetch_foxhound::composition_with(tiers);
-    let engine = Engine::new(identity, &composition)
-        .unwrap()
-        .with_metrics(metrics);
-    let (report, audit_jsonl) = goodfetch_test_support::runtime().block_on(async {
-        let dependencies = Dependencies {
-            environment: std::collections::BTreeMap::new(),
-            keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
-            clock: Clock::paused(env.start_time()),
-            entropy: Entropy::seeded(env.seed()),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions::default(),
-            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-        };
-        let clock = Clock::paused(env.start_time());
-        let _subscriber =
-            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
-                clock.wall()
-            }));
-        let (network, dialer) = transport::in_memory();
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = BufReader::new(reader).lines();
-            let send = async |writer: &mut transport::ConnectionWriter, message: &Value| {
-                writer
-                    .write_all(message.to_string().as_bytes())
-                    .await
-                    .unwrap();
-                writer.write_all(b"\n").await.unwrap();
-            };
-            send(
-                &mut writer,
-                &Hello::needing(Product::Foxhound)
-                    .id("hello")
-                    .surface(Surface::Rust)
-                    .with(|params| params.product_version = version.clone())
-                    .message(),
-            )
-            .await;
+    send(
+        &mut writer,
+        &Hello::needing(Product::Foxhound)
+            .id("hello")
+            .surface(Surface::Rust)
+            .with(|params| params.product_version = version.clone())
+            .message(),
+    )
+    .await;
+    send(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "start",
+            "method": "crawl.start",
+            "params": {
+                "run_id": run_id,
+                "seeds": [{ "url": "https://kites.test/", "label": "page" }],
+                "datasets": [],
+                "extraction": {
+                    "formats": { "markdown": true },
+                    "follow": "scope",
+                },
+                "settings": {
+                    "dataset": { "records": true },
+                    "extraction": { "removal_share": "exact" },
+                    "provenance": { "log": logs_provenance },
+                    "frontier": { "learning": false },
+                    "fetch": {
+                        "tier": "http",
+                        "block_classification": block_classification,
+                    },
+                    "politeness": { "domain": { "delay": 0 } },
+                    "crawl": { "handler": { "concurrency": 1 } },
+                },
+            },
+        }),
+    )
+    .await;
+
+    let mut report = Value::Null;
+    let mut audit_jsonl = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let id = message["id"].as_str().unwrap_or_default();
+        if id == "start" {
+            assert!(message.get("result").is_some(), "{message}");
             send(
                 &mut writer,
                 &json!({
                     "jsonrpc": "2.0",
-                    "id": "start",
-                    "method": "crawl.start",
-                    "params": {
-                        "run_id": run_id,
-                        "seeds": [{ "url": "https://kites.test/", "label": "page" }],
-                        "datasets": [],
-                        "extraction": {
-                            "formats": { "markdown": true },
-                            "follow": "scope",
-                        },
-                        "settings": {
-                            "dataset": { "records": true },
-                            "extraction": { "removal_share": "exact" },
-                            "provenance": { "log": logs_provenance },
-                            "frontier": { "learning": false },
-                            "fetch": {
-                                "tier": "http",
-                                "block_classification": block_classification,
-                            },
-                            "politeness": { "domain": { "delay": 0 } },
-                            "crawl": { "handler": { "concurrency": 1 } },
-                        },
-                    },
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
                 }),
             )
             .await;
+        } else if id == "finish" {
+            assert!(message.get("result").is_some(), "{message}");
+            report = message["result"].clone();
+            send(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "audit",
+                    "method": "audit.export",
+                    "params": {},
+                }),
+            )
+            .await;
+        } else if id == "audit" {
+            assert!(message.get("result").is_some(), "{message}");
+            audit_jsonl = serde_json::to_string(&message["result"]["entries"]).unwrap();
+            break;
+        }
+    }
+    writer.shutdown().await.unwrap();
+    while let Ok(Some(_)) = lines.next_line().await {}
+    (report, audit_jsonl)
+}
 
-            let mut report = Value::Null;
-            let mut audit_jsonl = String::new();
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let message: Value = serde_json::from_str(&line).unwrap();
-                let id = message["id"].as_str().unwrap_or_default();
-                if id == "start" {
-                    assert!(message.get("result").is_some(), "{message}");
-                    send(
-                        &mut writer,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": "finish",
-                            "method": "run.finish",
-                            "params": { "run_id": run_id },
-                        }),
-                    )
-                    .await;
-                } else if id == "finish" {
-                    assert!(message.get("result").is_some(), "{message}");
-                    report = message["result"].clone();
-                    send(
-                        &mut writer,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": "audit",
-                            "method": "audit.export",
-                            "params": {},
-                        }),
-                    )
-                    .await;
-                } else if id == "audit" {
-                    assert!(message.get("result").is_some(), "{message}");
-                    audit_jsonl = serde_json::to_string(&message["result"]["entries"]).unwrap();
-                    break;
-                }
-            }
-            writer.shutdown().await.unwrap();
-            while let Ok(Some(_)) = lines.next_line().await {}
-            (report, audit_jsonl)
-        };
-        let (served, done) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), dependencies),
-            client
-        );
-        served.unwrap();
-        done
-    });
-
-    let connection = run_file(&env, run_id);
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test reads its own run file and trace file after the engine exits (ADR 0140)"
+)]
+fn read_cleaned_records_and_trace(
+    env: &TestEnv,
+    run_id: &str,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<Value>,
+    Vec<Value>,
+) {
+    let connection = run_file(env, run_id);
     let mut statement = connection
         .prepare("SELECT data, provenance FROM records WHERE dataset = 'pages' ORDER BY number")
         .unwrap();
@@ -622,6 +589,78 @@ fn run_cleaned_exact_crawl(
                 .collect()
         })
         .unwrap_or_default();
+
+    (markdown_by_url, record_provenances, trace_provenance)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test uses deterministic paused clock and seeded entropy (ADR 0059)"
+)]
+fn run_cleaned_exact_crawl(
+    run_id: &str,
+    logs_provenance: bool,
+    block_classification: bool,
+) -> CleanedCrawlOutcome {
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(cleaned_exact_tiers());
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_metrics(metrics);
+    let (report, audit_jsonl) = goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let clock = Clock::paused(env.start_time());
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let (network, dialer) = transport::in_memory();
+        let (served, done) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            drive_cleaned_exact_client(
+                dialer,
+                version,
+                run_id,
+                logs_provenance,
+                block_classification,
+            )
+        );
+        served.unwrap();
+        done
+    });
+
+    let (markdown_by_url, record_provenances, trace_provenance) =
+        read_cleaned_records_and_trace(&env, run_id);
 
     CleanedCrawlOutcome {
         report,

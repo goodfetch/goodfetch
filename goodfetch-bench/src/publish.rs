@@ -45,6 +45,7 @@ use crate::stats::{
 use crate::trial_schema::{
     Layer3TrialRecord, RedoInvalidationReason, parse_ndjson, serialize_ndjson,
 };
+use crate::types::{ExcludedRecoveryTool, Metric, ProvenanceAudit};
 use crate::views::{
     CellThreePlusOneViews, FeasibilityStatus, audit_trials_provenance, build_views,
 };
@@ -1430,17 +1431,29 @@ pub enum DependentConclusionStatus {
     },
 }
 
-/// Best-rival comparative conclusion for one cell scope (`#4791`, ADR 0025).
+/// Best-rival comparative conclusion for one full cell scope (`#4791`, ADR 0025).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BestRivalConclusion {
     /// Family / scenario name.
     pub family: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
+    /// Deterministic workload configuration digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
     /// Active concurrency.
     pub concurrency: u32,
     /// Primary metric ranked across eligible rivals.
@@ -1456,23 +1469,35 @@ pub struct BestRivalConclusion {
     /// Eligible non-held rival arms evaluated (`empty` when deferred).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eligible_rivals: Vec<String>,
-    /// Rival arms excluded because completion fell below the 95% feasibility floor or invalidation.
+    /// Rival arms excluded because completion fell below the 95% feasibility floor, recovery capability lacked, or invalidation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ineligible_rivals: Vec<String>,
 }
 
 /// Non-dominated Pareto frontier conclusion over feasible (`>= 95%` verified completion)
-/// arms for one cell scope (`#4791`, ADR 0025).
+/// arms for one full cell scope (`#4791`, ADR 0025).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParetoFrontierConclusion {
     /// Family / scenario name.
     pub family: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Symmetric adapter lifecycle (`cold` or `warm`).
     pub lifecycle: LifecycleKind,
+    /// Deterministic workload configuration digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
     /// Active concurrency.
     pub concurrency: u32,
     /// Published vs deferred status.
@@ -1480,7 +1505,7 @@ pub struct ParetoFrontierConclusion {
     /// Non-dominated feasible arms on the Pareto frontier (`empty` when deferred).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frontier_arms: Vec<String>,
-    /// Arms excluded from the frontier because completion fell below the 95% feasibility floor.
+    /// Arms excluded from the frontier because completion fell below the 95% feasibility floor or recovery capability lacked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub infeasible_arms: Vec<String>,
 }
@@ -1885,6 +1910,9 @@ pub struct PublishedSummary {
     /// Feasible Pareto frontier conclusions per scope (deferred when any arm in scope is held; `#4791`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pareto_frontier_conclusions: Vec<ParetoFrontierConclusion>,
+    /// Rival tools transparently excluded from comparative ranking because they lack required recovery (`#4790`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_recovery_tools: Vec<ExcludedRecoveryTool>,
     /// Relative path to the comparison Markdown report from repo root.
     pub compare_report_path: String,
     /// Relative path to `release-assets.json` from repo root.
@@ -1929,6 +1957,9 @@ pub struct PublishedCompareReport {
     /// Feasible Pareto frontier conclusions per scope (deferred when any arm in scope is held; `#4791`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pareto_frontier_conclusions: Vec<ParetoFrontierConclusion>,
+    /// Rival tools transparently excluded from comparative ranking because they lack required recovery (`#4790`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_recovery_tools: Vec<ExcludedRecoveryTool>,
     /// Digest-linked release assets (raw data, redacted traces, Callgrind outputs).
     pub release_assets: Vec<ReleaseAssetEntry>,
 }
@@ -2083,7 +2114,8 @@ pub fn publish_run_with_git(
             reason: format!("recomputing derived views from raw trials: {err}"),
         })?;
     let redo_disclosure = summarize_redo_disclosure(&trials)?;
-    validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
+    let provenance_audit =
+        validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
 
     // 4. Validate commit, active trial commit consistency, and harness-only diff rule.
     let run_commit_sha = CommitSha::parse(&report.commit)?;
@@ -2102,13 +2134,21 @@ pub fn publish_run_with_git(
         PublishTarget::Version(version) => {
             let version_commit = git.version_commit(&req.repo_root, version)?;
             let run_commit = run_commit_sha;
-            let prior_edition_exists = req
+            let prior_summary_path = req
                 .repo_root
                 .join("bench")
                 .join("results")
                 .join(version.as_str())
-                .join("summary.json")
-                .is_file();
+                .join("summary.json");
+            let prior_edition_exists = prior_summary_path.is_file();
+            let prior_published_date = if prior_edition_exists {
+                std::fs::read_to_string(&prior_summary_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<PublishedSummary>(&raw).ok())
+                    .map(|summary| summary.published_date)
+            } else {
+                None
+            };
             let mut correction = if run_commit.matches(&version_commit) {
                 None
             } else {
@@ -2142,29 +2182,36 @@ pub fn publish_run_with_git(
                     prior_edition_folder: None,
                 })
             };
-            // Retain BOTH dated reports whenever a correction is published after an
-            // earlier dated edition of the same version already exists (`#4791`, ADR 0025).
-            let folder_name = if prior_edition_exists
-                && (correction.is_some() || req.correction_link.is_some())
-            {
-                if let Some(corr) = correction.as_mut() {
-                    corr.prior_edition_folder = Some(version.as_str().to_owned());
-                }
-                let base = format!("{version}-correction-{publish_date}");
-                let base_summary = req
-                    .repo_root
-                    .join("bench")
-                    .join("results")
-                    .join(&base)
-                    .join("summary.json");
-                if base_summary.is_file() {
-                    format!("{base}-{}", run_commit.short())
+            // Retain BOTH dated reports whenever a correction OR a later-date post-disclosure
+            // recomputation is published after an earlier dated edition of the same version
+            // already exists (`#4791`, ADR 0025).
+            let is_correction_edition = correction.is_some() || req.correction_link.is_some();
+            let is_later_date_recomputation =
+                prior_published_date.is_some_and(|prior_date| prior_date != publish_date);
+            let folder_name =
+                if prior_edition_exists && (is_correction_edition || is_later_date_recomputation) {
+                    if let Some(corr) = correction.as_mut() {
+                        corr.prior_edition_folder = Some(version.as_str().to_owned());
+                    }
+                    let base = if is_correction_edition {
+                        format!("{version}-correction-{publish_date}")
+                    } else {
+                        format!("{version}-edition-{publish_date}")
+                    };
+                    let base_summary = req
+                        .repo_root
+                        .join("bench")
+                        .join("results")
+                        .join(&base)
+                        .join("summary.json");
+                    if base_summary.is_file() {
+                        format!("{base}-{}", run_commit.short())
+                    } else {
+                        base
+                    }
                 } else {
-                    base
-                }
-            } else {
-                version.as_str().to_owned()
-            };
+                    version.as_str().to_owned()
+                };
             let tag = req
                 .release_tag
                 .clone()
@@ -2265,10 +2312,15 @@ pub fn publish_run_with_git(
     let cells = build_published_cells(&recomputed_views, &arm_holds);
     let standings = build_published_standings(&recomputed_standings, &arm_holds);
     let claims = build_published_claims(&req.run_dir, &recomputed_standings, &arm_holds)?;
-    let best_rival_conclusions =
-        build_best_rival_conclusions(&recomputed_views, &recomputed_standings, &arm_holds);
+    let excluded_recovery_tools = provenance_audit.excluded_tools;
+    let best_rival_conclusions = build_best_rival_conclusions(
+        &recomputed_views,
+        &recomputed_standings,
+        &arm_holds,
+        &excluded_recovery_tools,
+    );
     let pareto_frontier_conclusions =
-        build_pareto_frontier_conclusions(&recomputed_views, &arm_holds);
+        build_pareto_frontier_conclusions(&recomputed_views, &arm_holds, &excluded_recovery_tools);
 
     // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
     //    and compute SHA-256 digests.
@@ -2320,6 +2372,7 @@ pub fn publish_run_with_git(
         holm_family_size,
         best_rival_conclusions: best_rival_conclusions.clone(),
         pareto_frontier_conclusions: pareto_frontier_conclusions.clone(),
+        excluded_recovery_tools: excluded_recovery_tools.clone(),
         compare_report_path: compare_report_rel,
         release_assets_path: release_assets_rel,
     };
@@ -2358,6 +2411,7 @@ pub fn publish_run_with_git(
         holm_family_size,
         best_rival_conclusions,
         pareto_frontier_conclusions,
+        excluded_recovery_tools,
         release_assets: release_assets.assets.clone(),
     };
 
@@ -2585,7 +2639,7 @@ fn validate_report_and_trials(
     trials: &[Layer3TrialRecord],
     recomputed_views: &[CellThreePlusOneViews],
     min_blocks: usize,
-) -> Result<(), PublishError> {
+) -> Result<ProvenanceAudit, PublishError> {
     if !report.publishable || !report.host.is_publishable() {
         return Err(PublishError::NotPublishable {
             reason: format!(
@@ -2628,7 +2682,7 @@ fn validate_report_and_trials(
             reason: reasons.join("; "),
         });
     }
-    Ok(())
+    Ok(provenance_audit)
 }
 
 type CellBlockKey<'a> = (
@@ -2660,9 +2714,63 @@ fn validate_active_trials<'a>(
                 ),
             });
         }
+        let first_party = is_first_party_arm(&trial.key.arm);
+        if let Some(verdict) = trial.action_witness.as_ref() {
+            if verdict.totals.invalid_observation > 0 || !verdict.totals.reconciles_to_plan() {
+                return Err(PublishError::FailedSameWork {
+                    reason: format!(
+                        "trial `{}` ({}/{}) recorded invalid action witness observation(s) (invalid={}, accounted {}/{})",
+                        trial.key.attempt_id,
+                        trial.family,
+                        trial.key.arm,
+                        verdict.totals.invalid_observation,
+                        verdict.totals.accounted_tasks(),
+                        verdict.totals.planned_tasks
+                    ),
+                });
+            }
+            if first_party
+                && (!verdict.forced_dispatch_contract_ok
+                    || verdict.totals.reported_success_contradicted_by_site > 0
+                    || verdict.totals.tool_failed > 0)
+            {
+                return Err(PublishError::FailedSameWork {
+                    reason: format!(
+                        "first-party trial `{}` ({}/{}) failed action witness verification (forced_dispatch_ok={}, contradicted={}, tool_failed={})",
+                        trial.key.attempt_id,
+                        trial.family,
+                        trial.key.arm,
+                        verdict.forced_dispatch_contract_ok,
+                        verdict.totals.reported_success_contradicted_by_site,
+                        verdict.totals.tool_failed
+                    ),
+                });
+            }
+        }
+        if first_party
+            && (!trial.oracle_ok
+                || trial.false_success_count > 0
+                || !trial.witness_eligibility.is_eligible()
+                || trial.surviving_children > 0)
+        {
+            return Err(PublishError::FailedSameWork {
+                reason: format!(
+                    "first-party trial `{}` ({}/{}) failed product correctness verification (oracle_ok={}, false_success={}, witness_eligible={}, surviving_children={})",
+                    trial.key.attempt_id,
+                    trial.family,
+                    trial.key.arm,
+                    trial.oracle_ok,
+                    trial.false_success_count,
+                    trial.witness_eligibility.is_eligible(),
+                    trial.surviving_children
+                ),
+            });
+        }
         // Trials with `!trial.same_work_ok` (while host/network/oracle invalidation is
-        // still `Valid`) are NOT aborted here: they flow into unconditional completion-rate
-        // (with Wilson 95% CI) and Lachin ordinal worst-rank Standing views (#4731).
+        // still `Valid` and first-party oracle/correctness checks pass) flow into
+        // unconditional completion-rate (with Wilson 95% CI) and Lachin ordinal
+        // worst-rank Standing views (#4731); rival-only failures become ineligible
+        // without aborting publication (#4791).
         trial_blocks_by_cell
             .entry((
                 trial.family.as_str(),
@@ -3521,7 +3629,54 @@ fn build_published_claims(
         .collect())
 }
 
-type ConclusionScopeKey = (String, LifecycleKind, CompileAxis, GuaranteeAxis, u32);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ConclusionScopeKey {
+    family: String,
+    host_hard_hash: String,
+    lifecycle: LifecycleKind,
+    workload_digest: String,
+    workload_size: Option<u64>,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<String>,
+    concurrency: u32,
+}
+
+impl ConclusionScopeKey {
+    fn from_standing(st: &StandingComparison) -> Self {
+        Self {
+            family: st.family.clone(),
+            host_hard_hash: st.host_hard_hash.clone(),
+            lifecycle: st.lifecycle,
+            workload_digest: st.workload_digest.clone(),
+            workload_size: st.workload_size,
+            compile_axis: st.compile_axis,
+            guarantee_axis: st.guarantee_axis,
+            settings_profile: st.settings_profile.clone(),
+            concurrency: st.concurrency,
+        }
+    }
+
+    fn from_cell(cell: &CellThreePlusOneViews) -> Self {
+        Self {
+            family: cell.family.clone(),
+            host_hard_hash: cell.host_hard_hash.clone(),
+            lifecycle: cell.lifecycle,
+            workload_digest: cell.workload_digest.clone(),
+            workload_size: cell.workload_size,
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            settings_profile: cell.settings_profile.clone(),
+            concurrency: cell.concurrency,
+        }
+    }
+}
+
+fn is_recovery_excluded(excluded_tools: &[ExcludedRecoveryTool], arm: &str, family: &str) -> bool {
+    excluded_tools
+        .iter()
+        .any(|excl| excl.arm == arm && excl.family == family)
+}
 
 fn cell_metric_value(cell: &CellThreePlusOneViews, metric: PrimaryMetric) -> Option<f64> {
     let val = match metric {
@@ -3551,6 +3706,7 @@ fn build_best_rival_conclusions(
     views: &[CellThreePlusOneViews],
     standings: &[StandingComparison],
     arm_holds: &BTreeMap<String, HoldStatus>,
+    excluded_tools: &[ExcludedRecoveryTool],
 ) -> Vec<BestRivalConclusion> {
     let mut metrics_by_scope: BTreeMap<ConclusionScopeKey, BTreeSet<PrimaryMetric>> =
         BTreeMap::new();
@@ -3558,13 +3714,7 @@ fn build_best_rival_conclusions(
         if st.rival_arm.ends_with("@previous") {
             continue;
         }
-        let scope = (
-            st.family.clone(),
-            st.lifecycle,
-            st.compile_axis,
-            st.guarantee_axis,
-            st.concurrency,
-        );
+        let scope = ConclusionScopeKey::from_standing(st);
         metrics_by_scope
             .entry(scope)
             .or_default()
@@ -3577,13 +3727,7 @@ fn build_best_rival_conclusions(
         if is_first_party_arm(&cell.arm) || cell.arm.ends_with("@previous") {
             continue;
         }
-        let scope = (
-            cell.family.clone(),
-            cell.lifecycle,
-            cell.compile_axis,
-            cell.guarantee_axis,
-            cell.concurrency,
-        );
+        let scope = ConclusionScopeKey::from_cell(cell);
         rival_cells_by_scope.entry(scope).or_default().push(cell);
     }
 
@@ -3605,6 +3749,7 @@ fn build_best_rival_conclusions(
                 primary_metric,
                 rival_cells,
                 &held_arms,
+                excluded_tools,
             ));
         }
     }
@@ -3616,20 +3761,25 @@ fn evaluate_best_rival_for_scope(
     primary_metric: PrimaryMetric,
     rival_cells: &[&CellThreePlusOneViews],
     held_arms: &[String],
+    excluded_tools: &[ExcludedRecoveryTool],
 ) -> BestRivalConclusion {
     if !held_arms.is_empty() {
         let reason = format!(
             "deferred best-rival conclusion for `{}` ({}) while rival(s) {} remain under 14-day maintainer review",
-            scope.0,
+            scope.family,
             primary_metric.label(),
             held_arms.join(", ")
         );
         return BestRivalConclusion {
-            family: scope.0.clone(),
-            lifecycle: scope.1,
-            compile_axis: scope.2,
-            guarantee_axis: scope.3,
-            concurrency: scope.4,
+            family: scope.family.clone(),
+            host_hard_hash: scope.host_hard_hash.clone(),
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest.clone(),
+            workload_size: scope.workload_size,
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile.clone(),
+            concurrency: scope.concurrency,
             primary_metric,
             status: DependentConclusionStatus::Deferred {
                 held_arms: held_arms.to_vec(),
@@ -3648,7 +3798,8 @@ fn evaluate_best_rival_for_scope(
         let is_feasible = cell.invalidation.is_valid()
             && cell.feasibility == FeasibilityStatus::MeetsFloor
             && cell.view1_raw.verified_results > 0
-            && cell.view1_raw.false_success_count == 0;
+            && cell.view1_raw.false_success_count == 0
+            && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family);
         if !is_feasible {
             ineligible.insert(cell.arm.clone());
             continue;
@@ -3674,11 +3825,15 @@ fn evaluate_best_rival_for_scope(
             (Some(arm.to_owned()), Some(val))
         });
     BestRivalConclusion {
-        family: scope.0.clone(),
-        lifecycle: scope.1,
-        compile_axis: scope.2,
-        guarantee_axis: scope.3,
-        concurrency: scope.4,
+        family: scope.family.clone(),
+        host_hard_hash: scope.host_hard_hash.clone(),
+        lifecycle: scope.lifecycle,
+        workload_digest: scope.workload_digest.clone(),
+        workload_size: scope.workload_size,
+        compile_axis: scope.compile_axis,
+        guarantee_axis: scope.guarantee_axis,
+        settings_profile: scope.settings_profile.clone(),
+        concurrency: scope.concurrency,
         primary_metric,
         status: DependentConclusionStatus::Published,
         best_rival_arm,
@@ -3751,6 +3906,7 @@ fn pareto_dominates(a: &CellThreePlusOneViews, b: &CellThreePlusOneViews) -> boo
 fn build_pareto_frontier_conclusions(
     views: &[CellThreePlusOneViews],
     arm_holds: &BTreeMap<String, HoldStatus>,
+    excluded_tools: &[ExcludedRecoveryTool],
 ) -> Vec<ParetoFrontierConclusion> {
     let mut cells_by_scope: BTreeMap<ConclusionScopeKey, Vec<&CellThreePlusOneViews>> =
         BTreeMap::new();
@@ -3758,13 +3914,7 @@ fn build_pareto_frontier_conclusions(
         if cell.arm.ends_with("@previous") {
             continue;
         }
-        let scope = (
-            cell.family.clone(),
-            cell.lifecycle,
-            cell.compile_axis,
-            cell.guarantee_axis,
-            cell.concurrency,
-        );
+        let scope = ConclusionScopeKey::from_cell(cell);
         cells_by_scope.entry(scope).or_default().push(cell);
     }
 
@@ -3780,15 +3930,19 @@ fn build_pareto_frontier_conclusions(
             let held_vec: Vec<String> = held_arms.iter().cloned().collect();
             let reason = format!(
                 "deferred Pareto frontier for `{}` while arm(s) {} remain under 14-day maintainer review",
-                scope.0,
+                scope.family,
                 held_vec.join(", ")
             );
             out.push(ParetoFrontierConclusion {
-                family: scope.0,
-                lifecycle: scope.1,
-                compile_axis: scope.2,
-                guarantee_axis: scope.3,
-                concurrency: scope.4,
+                family: scope.family,
+                host_hard_hash: scope.host_hard_hash,
+                lifecycle: scope.lifecycle,
+                workload_digest: scope.workload_digest,
+                workload_size: scope.workload_size,
+                compile_axis: scope.compile_axis,
+                guarantee_axis: scope.guarantee_axis,
+                settings_profile: scope.settings_profile,
+                concurrency: scope.concurrency,
                 status: DependentConclusionStatus::Deferred {
                     held_arms: held_vec,
                     reason,
@@ -3806,6 +3960,7 @@ fn build_pareto_frontier_conclusions(
                 && cell.feasibility == FeasibilityStatus::MeetsFloor
                 && cell.view1_raw.verified_results > 0
                 && cell.view1_raw.false_success_count == 0
+                && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
             {
                 feasible.push(cell);
             } else {
@@ -3825,11 +3980,15 @@ fn build_pareto_frontier_conclusions(
         }
 
         out.push(ParetoFrontierConclusion {
-            family: scope.0,
-            lifecycle: scope.1,
-            compile_axis: scope.2,
-            guarantee_axis: scope.3,
-            concurrency: scope.4,
+            family: scope.family,
+            host_hard_hash: scope.host_hard_hash,
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest,
+            workload_size: scope.workload_size,
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile,
+            concurrency: scope.concurrency,
             status: DependentConclusionStatus::Published,
             frontier_arms: frontier.into_iter().collect(),
             infeasible_arms: infeasible.into_iter().collect(),
@@ -4104,22 +4263,55 @@ fn format_completion_with_ci(
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "memory byte values formatted in MiB fit well within f64 display precision"
+)]
+fn format_memory_metric_mib(metric: &Metric<u64>) -> String {
+    match metric {
+        Metric::Measured(bytes) => format!("{:.1} MiB", *bytes as f64 / (1024.0 * 1024.0)),
+        Metric::Partial { value, .. } => {
+            format!("{:.1} MiB (partial)", *value as f64 / (1024.0 * 1024.0))
+        }
+        Metric::NotApplicable => "n/a".to_owned(),
+        Metric::Unsupported => "unsupported".to_owned(),
+        Metric::Denied => "denied".to_owned(),
+        Metric::Missing(_) => "missing".to_owned(),
+    }
+}
+
+fn format_feasibility_label(status: FeasibilityStatus) -> &'static str {
+    match status {
+        FeasibilityStatus::MeetsFloor => "meets >=95%",
+        FeasibilityStatus::BelowFloor => "below 95%",
+        FeasibilityStatus::Unavailable => "unavailable",
+    }
+}
+
+fn format_size_label(size: Option<u64>) -> String {
+    size.map_or_else(|| "—".to_owned(), |s| s.to_string())
+}
+
 fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     let _ = writeln!(md, "## Results (whole run — ADR 0025 3+1 views)\n");
     let _ = writeln!(
         md,
-        "| Family | Product / Arm | Axes | Concurrency | Completion (Wilson 95% CI) | Raw verified/s | Verified | False successes | Wall ms/verified | Dedicated $/1k | Compute $/1k | Status |"
+        "| Family | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
     );
     let _ = writeln!(
         md,
-        "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
+        "|---|---:|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     );
     for cell in cells {
+        let size_col = format_size_label(cell.workload_size);
+        let lifecycle_col = cell.lifecycle.label();
         let axes = format!(
             "{} x {}",
             cell.compile_axis.label(),
             cell.guarantee_axis.label()
         );
+        let settings_col = cell.settings_profile.as_deref().unwrap_or("—");
+        let alloc_col = cell.allocator.as_deref().unwrap_or("—");
         let label = if cell.product == cell.arm {
             cell.arm.clone()
         } else {
@@ -4132,11 +4324,14 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 views.completion_rate,
                 cell.completion_ci95,
             );
+            let feasibility = format_feasibility_label(views.feasibility);
             let rate = format!("{:.2}", views.view1_raw.throughput_verified_per_sec);
             let wall_ms = views
                 .view2_per_verified
                 .wall_ms_per_verified
                 .map_or_else(|| "n/a".to_owned(), |w| format!("{w:.3}"));
+            let pss_col = format_memory_metric_mib(&views.view2_per_verified.peak_sum_pss_bytes);
+            let cgroup_col = format_memory_metric_mib(&views.view2_per_verified.cgroup_peak_bytes);
             let dedicated_cost = views
                 .view3_dedicated_host
                 .usd_per_1k_verified
@@ -4145,27 +4340,51 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 .view4_compute_density
                 .usd_per_1k_verified
                 .format_markdown();
+            let ext_cost = if views.external_service_charges.applicable {
+                views
+                    .external_service_charges
+                    .usd_per_1k_verified
+                    .format_markdown()
+            } else {
+                "n/a".to_owned()
+            };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
+                size_col,
+                lifecycle_col,
                 label,
                 axes,
+                settings_col,
+                alloc_col,
                 cell.concurrency,
                 completion,
+                feasibility,
                 rate,
                 views.view1_raw.verified_results,
                 views.view1_raw.false_success_count,
                 wall_ms,
+                pss_col,
+                cgroup_col,
                 dedicated_cost,
                 comp_cost,
+                ext_cost,
                 cell.hold_label
             );
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | — | — | — | — | — | — | — | {} |",
-                cell.family, label, axes, cell.concurrency, cell.hold_label
+                "| {} | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
+                cell.family,
+                size_col,
+                lifecycle_col,
+                label,
+                axes,
+                settings_col,
+                alloc_col,
+                cell.concurrency,
+                cell.hold_label
             );
         }
     }
@@ -4175,15 +4394,29 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
     let _ = writeln!(md, "\n## Standings and verdicts\n");
     let _ = writeln!(
         md,
-        "| Product | Family | Rival | Axes | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
+        "| Product | Family | Size | Lifecycle | Rival | Axes | Settings | Concurrency | Builds / Allocators | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
+    let _ = writeln!(md, "|---|---|---:|---|---|---|---|---:|---|---|---|---|");
     for st in standings {
+        let size_col = format_size_label(st.workload_size);
+        let lifecycle_col = st.lifecycle.label();
         let axes = format!(
             "{} x {}",
             st.compile_axis.label(),
             st.guarantee_axis.label()
         );
+        let settings_col = st.settings_profile.as_deref().unwrap_or("—");
+        let cand_desc = format!(
+            "{}/{}",
+            st.candidate_build.as_deref().unwrap_or("—"),
+            st.candidate_allocator.as_deref().unwrap_or("—")
+        );
+        let rival_desc = format!(
+            "{}/{}",
+            st.rival_build.as_deref().unwrap_or("—"),
+            st.rival_allocator.as_deref().unwrap_or("—")
+        );
+        let builds_col = format!("{cand_desc} vs {rival_desc}");
         if let Some(comp) = &st.standing {
             let cand_completion = format_completion_with_ci(
                 comp.candidate_blocks_ok,
@@ -4206,11 +4439,16 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | `{}` | {} | {} |",
+                "| {} | {} | {} | {} | `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
                 st.product,
                 st.family,
+                size_col,
+                lifecycle_col,
                 st.rival_arm,
                 axes,
+                settings_col,
+                st.concurrency,
+                builds_col,
                 comp.primary_metric.label(),
                 completion_cell,
                 verdict_str
@@ -4218,15 +4456,27 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | — | — | {} |",
-                st.product, st.family, st.rival_arm, axes, st.hold_label
+                "| {} | {} | {} | {} | `{}` | {} | {} | {} | {} | — | — | {} |",
+                st.product,
+                st.family,
+                size_col,
+                lifecycle_col,
+                st.rival_arm,
+                axes,
+                settings_col,
+                st.concurrency,
+                builds_col,
+                st.hold_label
             );
         }
     }
 }
 
 fn render_report_dependent_conclusions(md: &mut String, report: &PublishedCompareReport) {
-    if report.best_rival_conclusions.is_empty() && report.pareto_frontier_conclusions.is_empty() {
+    if report.best_rival_conclusions.is_empty()
+        && report.pareto_frontier_conclusions.is_empty()
+        && report.excluded_recovery_tools.is_empty()
+    {
         return;
     }
     let _ = writeln!(
@@ -4235,76 +4485,114 @@ fn render_report_dependent_conclusions(md: &mut String, report: &PublishedCompar
         report.holm_family_size
     );
     if !report.best_rival_conclusions.is_empty() {
-        let _ = writeln!(md, "### Best-rival conclusions\n");
-        let _ = writeln!(
-            md,
-            "| Family | Axes | Concurrency | Metric | Best rival | Status |"
-        );
-        let _ = writeln!(md, "|---|---|---:|---|---|---|");
-        for item in &report.best_rival_conclusions {
-            let axes = format!(
-                "{} x {}",
-                item.compile_axis.label(),
-                item.guarantee_axis.label()
-            );
-            let (best_col, status_col) = match &item.status {
-                DependentConclusionStatus::Published => (
-                    item.best_rival_arm
-                        .as_deref()
-                        .map_or_else(|| "none eligible".to_owned(), |a| format!("`{a}`")),
-                    "published".to_owned(),
-                ),
-                DependentConclusionStatus::Deferred { held_arms, .. } => (
-                    "—".to_owned(),
-                    format!("deferred (held: {})", held_arms.join(", ")),
-                ),
-            };
-            let _ = writeln!(
-                md,
-                "| {} | {} | {} | `{}` | {} | {} |",
-                item.family,
-                axes,
-                item.concurrency,
-                item.primary_metric.label(),
-                best_col,
-                status_col
-            );
-        }
-        let _ = writeln!(md);
+        render_best_rival_conclusions_table(md, &report.best_rival_conclusions);
     }
     if !report.pareto_frontier_conclusions.is_empty() {
-        let _ = writeln!(md, "### Feasible Pareto frontiers (>= 95% completion)\n");
+        render_pareto_frontier_table(md, &report.pareto_frontier_conclusions);
+    }
+    if !report.excluded_recovery_tools.is_empty() {
+        render_excluded_recovery_table(md, &report.excluded_recovery_tools);
+    }
+}
+
+fn render_best_rival_conclusions_table(md: &mut String, items: &[BestRivalConclusion]) {
+    let _ = writeln!(md, "### Best-rival conclusions\n");
+    let _ = writeln!(
+        md,
+        "| Family | Size | Lifecycle | Axes | Settings | Concurrency | Metric | Best rival | Status |"
+    );
+    let _ = writeln!(md, "|---|---:|---|---|---|---:|---|---|---|");
+    for item in items {
+        let size_col = format_size_label(item.workload_size);
+        let axes = format!(
+            "{} x {}",
+            item.compile_axis.label(),
+            item.guarantee_axis.label()
+        );
+        let settings_col = item.settings_profile.as_deref().unwrap_or("—");
+        let (best_col, status_col) = match &item.status {
+            DependentConclusionStatus::Published => (
+                item.best_rival_arm
+                    .as_deref()
+                    .map_or_else(|| "none eligible".to_owned(), |a| format!("`{a}`")),
+                "published".to_owned(),
+            ),
+            DependentConclusionStatus::Deferred { held_arms, .. } => (
+                "—".to_owned(),
+                format!("deferred (held: {})", held_arms.join(", ")),
+            ),
+        };
         let _ = writeln!(
             md,
-            "| Family | Axes | Concurrency | Frontier arms | Status |"
+            "| {} | {} | {} | {} | {} | {} | `{}` | {} | {} |",
+            item.family,
+            size_col,
+            item.lifecycle.label(),
+            axes,
+            settings_col,
+            item.concurrency,
+            item.primary_metric.label(),
+            best_col,
+            status_col
         );
-        let _ = writeln!(md, "|---|---|---:|---|---|");
-        for item in &report.pareto_frontier_conclusions {
-            let axes = format!(
-                "{} x {}",
-                item.compile_axis.label(),
-                item.guarantee_axis.label()
-            );
-            let (arms_col, status_col) = match &item.status {
-                DependentConclusionStatus::Published => (
-                    if item.frontier_arms.is_empty() {
-                        "none feasible".to_owned()
-                    } else {
-                        item.frontier_arms.join(", ")
-                    },
-                    "published".to_owned(),
-                ),
-                DependentConclusionStatus::Deferred { held_arms, .. } => (
-                    "—".to_owned(),
-                    format!("deferred (held: {})", held_arms.join(", ")),
-                ),
-            };
-            let _ = writeln!(
-                md,
-                "| {} | {} | {} | {} | {} |",
-                item.family, axes, item.concurrency, arms_col, status_col
-            );
-        }
+    }
+    let _ = writeln!(md);
+}
+
+fn render_pareto_frontier_table(md: &mut String, items: &[ParetoFrontierConclusion]) {
+    let _ = writeln!(md, "### Feasible Pareto frontiers (>= 95% completion)\n");
+    let _ = writeln!(
+        md,
+        "| Family | Size | Lifecycle | Axes | Settings | Concurrency | Frontier arms | Status |"
+    );
+    let _ = writeln!(md, "|---|---:|---|---|---|---:|---|---|");
+    for item in items {
+        let size_col = format_size_label(item.workload_size);
+        let axes = format!(
+            "{} x {}",
+            item.compile_axis.label(),
+            item.guarantee_axis.label()
+        );
+        let settings_col = item.settings_profile.as_deref().unwrap_or("—");
+        let (arms_col, status_col) = match &item.status {
+            DependentConclusionStatus::Published => (
+                if item.frontier_arms.is_empty() {
+                    "none feasible".to_owned()
+                } else {
+                    item.frontier_arms.join(", ")
+                },
+                "published".to_owned(),
+            ),
+            DependentConclusionStatus::Deferred { held_arms, .. } => (
+                "—".to_owned(),
+                format!("deferred (held: {})", held_arms.join(", ")),
+            ),
+        };
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            item.family,
+            size_col,
+            item.lifecycle.label(),
+            axes,
+            settings_col,
+            item.concurrency,
+            arms_col,
+            status_col
+        );
+    }
+}
+
+fn render_excluded_recovery_table(md: &mut String, excluded: &[ExcludedRecoveryTool]) {
+    let _ = writeln!(md, "\n### Excluded tools lacking required recovery\n");
+    let _ = writeln!(md, "| Arm | Family | Required recovery | Reason |");
+    let _ = writeln!(md, "|---|---|---|---|");
+    for excl in excluded {
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | `{}` | {} |",
+            excl.arm, excl.family, excl.required, excl.reason
+        );
     }
 }
 

@@ -1095,15 +1095,9 @@ fn derived_claim_id_for_standing(scope: &CellScopeKey, comp: &StandingComparison
 /// [`PairingError::UndeclaredEvidence`] if active trials exist outside the
 /// manifest; or [`PairingError::MismatchedJoinKey`] on host/lifecycle/workload/
 /// size/settings/build/allocator/task mismatch or duplicate task.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed manifest validation, exact claim matching, undeclared-evidence detection, and single-family Holm adjustment form one cohesive pipeline"
-)]
-pub fn compare_campaign_claims(
-    records: &[Layer3TrialRecord],
-    manifest: &ClaimsManifest,
-    config: &PairedStatsConfig,
-) -> Result<Vec<StandingComparison>, PairingError> {
+fn validate_claims_manifest<'m>(
+    manifest: &'m ClaimsManifest,
+) -> Result<BTreeSet<&'m PlannedBlockJoinKey>, PairingError> {
     if manifest.claims.is_empty() {
         return Err(PairingError::InvalidManifest {
             detail: "pre-registered claims manifest must contain at least one claim".to_owned(),
@@ -1151,7 +1145,7 @@ pub fn compare_campaign_claims(
         }
     }
 
-    let mut allowed_planned_set: BTreeSet<&PlannedBlockJoinKey> = BTreeSet::new();
+    let mut allowed_planned_set: BTreeSet<&'m PlannedBlockJoinKey> = BTreeSet::new();
     for key in &manifest.planned_blocks {
         if !allowed_planned_set.insert(key) {
             return Err(PairingError::InvalidManifest {
@@ -1159,6 +1153,66 @@ pub fn compare_campaign_claims(
             });
         }
     }
+    Ok(allowed_planned_set)
+}
+
+fn verify_claims_coverage(
+    active: &[&Layer3TrialRecord],
+    matched_record_indices: &BTreeSet<usize>,
+    allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>>,
+    covered_planned_blocks: &BTreeSet<&PlannedBlockJoinKey>,
+) -> Result<(), PairingError> {
+    if matched_record_indices.len() != active.len() {
+        let undeclared: Vec<String> = active
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !matched_record_indices.contains(idx))
+            .take(5)
+            .map(|(_, r)| {
+                format!(
+                    "{}:{}:size={:?}:c{}:block={}:attempt={}",
+                    r.family,
+                    r.key.arm,
+                    r.key.workload_size,
+                    r.key.concurrency,
+                    r.key.block,
+                    r.key.attempt_id
+                )
+            })
+            .collect();
+        return Err(PairingError::UndeclaredEvidence {
+            detail: format!(
+                "{} active trial record(s) do not belong to any pre-registered claim in manifest (examples: {})",
+                active.len() - matched_record_indices.len(),
+                undeclared.join(", ")
+            ),
+        });
+    }
+
+    if let Some(planned) = allowed_planned
+        && covered_planned_blocks.len() != planned.len()
+    {
+        let missing: Vec<&PlannedBlockJoinKey> = planned
+            .difference(covered_planned_blocks)
+            .copied()
+            .take(5)
+            .collect();
+        return Err(PairingError::MissingPlannedPair {
+            detail: format!(
+                "{} planned_blocks entry/entries were not covered by any claim (examples: {missing:?})",
+                planned.len() - covered_planned_blocks.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn compare_campaign_claims(
+    records: &[Layer3TrialRecord],
+    manifest: &ClaimsManifest,
+    config: &PairedStatsConfig,
+) -> Result<Vec<StandingComparison>, PairingError> {
+    let allowed_planned_set = validate_claims_manifest(manifest)?;
     let allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>> =
         (!allowed_planned_set.is_empty()).then_some(&allowed_planned_set);
 
@@ -1215,48 +1269,12 @@ pub fn compare_campaign_claims(
         results.push(comp);
     }
 
-    if matched_record_indices.len() != active.len() {
-        let undeclared: Vec<String> = active
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !matched_record_indices.contains(idx))
-            .take(5)
-            .map(|(_, r)| {
-                format!(
-                    "{}:{}:size={:?}:c{}:block={}:attempt={}",
-                    r.family,
-                    r.key.arm,
-                    r.key.workload_size,
-                    r.key.concurrency,
-                    r.key.block,
-                    r.key.attempt_id
-                )
-            })
-            .collect();
-        return Err(PairingError::UndeclaredEvidence {
-            detail: format!(
-                "{} active trial record(s) do not belong to any pre-registered claim in manifest (examples: {})",
-                active.len() - matched_record_indices.len(),
-                undeclared.join(", ")
-            ),
-        });
-    }
-
-    if let Some(planned) = allowed_planned
-        && covered_planned_blocks.len() != planned.len()
-    {
-        let missing: Vec<&PlannedBlockJoinKey> = planned
-            .difference(&covered_planned_blocks)
-            .copied()
-            .take(5)
-            .collect();
-        return Err(PairingError::MissingPlannedPair {
-            detail: format!(
-                "{} planned_blocks entry/entries were not covered by any claim (examples: {missing:?})",
-                planned.len() - covered_planned_blocks.len()
-            ),
-        });
-    }
+    verify_claims_coverage(
+        &active,
+        &matched_record_indices,
+        allowed_planned,
+        &covered_planned_blocks,
+    )?;
 
     apply_multiple_testing_correction(&mut results, config, family_hypotheses);
     Ok(results)
@@ -1359,118 +1377,10 @@ fn index_arm_records_by_join_key<'a>(
     Ok(by_key)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "claim block pairing validates arm matching, planned-block completeness, duplicate detection, and uniform scope in one cohesive pass"
-)]
-fn collect_claim_paired_blocks<'a, 'm>(
-    active: &[&'a Layer3TrialRecord],
+fn resolve_uniform_claim_scope(
     claim: &PreRegisteredClaim,
-    allowed_planned: Option<&BTreeSet<&'m PlannedBlockJoinKey>>,
-    matched_record_indices: &mut BTreeSet<usize>,
-    covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
-) -> Result<ClaimBlockPair<'a>, PairingError> {
-    let mut cand_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
-    let mut rival_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
-    for (idx, &rec) in active.iter().enumerate() {
-        if record_matches_claim_arm(
-            rec,
-            claim,
-            &claim.candidate_arm,
-            claim.candidate_allocator.as_deref(),
-            claim.candidate_build.as_deref(),
-        ) {
-            cand_recs.push(rec);
-            matched_record_indices.insert(idx);
-        } else if record_matches_claim_arm(
-            rec,
-            claim,
-            &claim.rival_arm,
-            claim.rival_allocator.as_deref(),
-            claim.rival_build.as_deref(),
-        ) {
-            rival_recs.push(rec);
-            matched_record_indices.insert(idx);
-        }
-    }
-
-    if cand_recs.is_empty() || rival_recs.is_empty() {
-        if allowed_planned.is_some() {
-            return Err(PairingError::MissingPlannedPair {
-                detail: format!(
-                    "claim `{}` (`{}` vs `{}` in `{}`) missing planned records (candidate={}, rival={})",
-                    claim.resolved_id(),
-                    claim.candidate_arm,
-                    claim.rival_arm,
-                    claim.family,
-                    cand_recs.len(),
-                    rival_recs.len()
-                ),
-            });
-        }
-        return Err(PairingError::MismatchedJoinKey {
-            detail: format!(
-                "claim `{}` vs `{}` in family `{}` missing records (candidate={}, rival={})",
-                claim.candidate_arm,
-                claim.rival_arm,
-                claim.family,
-                cand_recs.len(),
-                rival_recs.len()
-            ),
-        });
-    }
-
-    let cand_by_key = index_arm_records_by_join_key(
-        &cand_recs,
-        "candidate",
-        &claim.candidate_arm,
-        claim.host_hard_hash.as_deref(),
-        allowed_planned,
-    )?;
-    let rival_by_key = index_arm_records_by_join_key(
-        &rival_recs,
-        "rival",
-        &claim.rival_arm,
-        claim.host_hard_hash.as_deref(),
-        allowed_planned,
-    )?;
-
-    if cand_by_key.len() != rival_by_key.len() || !cand_by_key.keys().eq(rival_by_key.keys()) {
-        return Err(PairingError::MismatchedJoinKey {
-            detail: format!(
-                "candidate `{}` and rival `{}` in family `{}` have mismatched planned-block join keys (host/lifecycle/workload_digest/size/settings/block/task_id must match identically)",
-                claim.candidate_arm, claim.rival_arm, claim.family
-            ),
-        });
-    }
-
-    if let Some(planned) = allowed_planned {
-        let expected_for_claim: BTreeSet<&'m PlannedBlockJoinKey> = planned
-            .iter()
-            .copied()
-            .filter(|k| planned_block_matches_claim(k, claim))
-            .collect();
-        if expected_for_claim.is_empty() {
-            return Err(PairingError::MissingPlannedPair {
-                detail: format!(
-                    "claim `{}` matched zero planned_blocks entries in manifest",
-                    claim.resolved_id()
-                ),
-            });
-        }
-        for &expected_key in &expected_for_claim {
-            if !cand_by_key.contains_key(expected_key) || !rival_by_key.contains_key(expected_key) {
-                return Err(PairingError::MissingPlannedPair {
-                    detail: format!(
-                        "claim `{}` is missing planned paired block {expected_key:?}",
-                        claim.resolved_id()
-                    ),
-                });
-            }
-            covered_planned_blocks.insert(expected_key);
-        }
-    }
-
+    cand_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+) -> Result<CellScopeKey, PairingError> {
     let first_key = cand_by_key
         .keys()
         .next()
@@ -1503,6 +1413,126 @@ fn collect_claim_paired_blocks<'a, 'm>(
             });
         }
     }
+    Ok(scope)
+}
+
+fn verify_planned_block_coverage<'m>(
+    claim: &PreRegisteredClaim,
+    planned: &BTreeSet<&'m PlannedBlockJoinKey>,
+    cand_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+    rival_by_key: &BTreeMap<PlannedBlockJoinKey, &Layer3TrialRecord>,
+    covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
+) -> Result<(), PairingError> {
+    let expected_for_claim: BTreeSet<&'m PlannedBlockJoinKey> = planned
+        .iter()
+        .copied()
+        .filter(|k| planned_block_matches_claim(k, claim))
+        .collect();
+    if expected_for_claim.is_empty() {
+        return Err(PairingError::MissingPlannedPair {
+            detail: format!(
+                "claim `{}` matched zero planned_blocks entries in manifest",
+                claim.resolved_id()
+            ),
+        });
+    }
+    for &expected_key in &expected_for_claim {
+        if !cand_by_key.contains_key(expected_key) || !rival_by_key.contains_key(expected_key) {
+            return Err(PairingError::MissingPlannedPair {
+                detail: format!(
+                    "claim `{}` is missing planned paired block {expected_key:?}",
+                    claim.resolved_id()
+                ),
+            });
+        }
+        covered_planned_blocks.insert(expected_key);
+    }
+    Ok(())
+}
+
+fn collect_claim_paired_blocks<'a, 'm>(
+    active: &[&'a Layer3TrialRecord],
+    claim: &PreRegisteredClaim,
+    allowed_planned: Option<&BTreeSet<&'m PlannedBlockJoinKey>>,
+    matched_record_indices: &mut BTreeSet<usize>,
+    covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
+) -> Result<ClaimBlockPair<'a>, PairingError> {
+    let mut cand_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    let mut rival_recs: Vec<&'a Layer3TrialRecord> = Vec::new();
+    for (idx, &rec) in active.iter().enumerate() {
+        if record_matches_claim_arm(
+            rec,
+            claim,
+            &claim.candidate_arm,
+            claim.candidate_allocator.as_deref(),
+            claim.candidate_build.as_deref(),
+        ) {
+            cand_recs.push(rec);
+            matched_record_indices.insert(idx);
+        } else if record_matches_claim_arm(
+            rec,
+            claim,
+            &claim.rival_arm,
+            claim.rival_allocator.as_deref(),
+            claim.rival_build.as_deref(),
+        ) {
+            rival_recs.push(rec);
+            matched_record_indices.insert(idx);
+        }
+    }
+
+    if cand_recs.is_empty() || rival_recs.is_empty() {
+        let detail = format!(
+            "claim `{}` (`{}` vs `{}` in `{}`) missing records (candidate={}, rival={})",
+            claim.resolved_id(),
+            claim.candidate_arm,
+            claim.rival_arm,
+            claim.family,
+            cand_recs.len(),
+            rival_recs.len()
+        );
+        return Err(if allowed_planned.is_some() {
+            PairingError::MissingPlannedPair { detail }
+        } else {
+            PairingError::MismatchedJoinKey { detail }
+        });
+    }
+
+    let cand_by_key = index_arm_records_by_join_key(
+        &cand_recs,
+        "candidate",
+        &claim.candidate_arm,
+        claim.host_hard_hash.as_deref(),
+        allowed_planned,
+    )?;
+    let rival_by_key = index_arm_records_by_join_key(
+        &rival_recs,
+        "rival",
+        &claim.rival_arm,
+        claim.host_hard_hash.as_deref(),
+        allowed_planned,
+    )?;
+
+    if cand_by_key.len() != rival_by_key.len() || !cand_by_key.keys().eq(rival_by_key.keys()) {
+        return Err(PairingError::MismatchedJoinKey {
+            detail: format!(
+                "candidate `{}` and rival `{}` in family `{}` have mismatched planned-block join keys (host/lifecycle/workload_digest/size/settings/block/task_id must match identically)",
+                claim.candidate_arm, claim.rival_arm, claim.family
+            ),
+        });
+    }
+
+    if let Some(planned) = allowed_planned {
+        verify_planned_block_coverage(
+            claim,
+            planned,
+            &cand_by_key,
+            &rival_by_key,
+            covered_planned_blocks,
+        )?;
+    }
+
+    let scope = resolve_uniform_claim_scope(claim, &cand_by_key)?;
 
     // Verify uniform allocator and build within each arm of the claim.
     verify_uniform_arm_identity(&cand_recs, "candidate", &claim.candidate_arm)?;
@@ -1624,16 +1654,10 @@ fn summarize_block_arm(
             total_verified = total_verified.saturating_add(rec.verified_results);
         }
         resources.record_trial(rec);
-        // Only simultaneous tree `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
+        // Only simultaneous tree + client `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
         // never fall back to `cgroup_peak_bytes`, `max_rss_bytes`, `idle_memory_bytes`,
-        // generic `peak_memory_bytes`, or zero.
-        if let Some(pss) = rec.usage.memory_sample.sum_pss_bytes.copied_value() {
-            let client_pss = rec
-                .client_usage
-                .as_ref()
-                .and_then(|c| c.memory_sample.sum_pss_bytes.copied_value())
-                .unwrap_or(0);
-            let combined = pss.saturating_add(client_pss);
+        // generic `peak_memory_bytes`, or zero (including when `client_usage` lacks `sum_pss_bytes`).
+        if let Some(combined) = crate::views::combined_trial_sum_pss_bytes(rec).copied_value() {
             peak_sum_pss = Some(peak_sum_pss.map_or(combined, |p| p.max(combined)));
         } else {
             missing_sum_pss = true;

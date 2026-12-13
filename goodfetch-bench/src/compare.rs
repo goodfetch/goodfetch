@@ -139,6 +139,9 @@ pub struct VerifiedShippedBinary {
     pub axis: CompileAxis,
     /// Path to the verified executable.
     pub path: PathBuf,
+    /// Lowercase `sha256:<64-hex>` content digest of the executable file (`#4790`).
+    #[serde(default)]
+    pub sha256: String,
     /// Parsed compile-time build metadata reported by `--build-info-json`.
     pub build_info: ShippedBinaryBuildInfo,
 }
@@ -407,9 +410,18 @@ pub fn verify_shipped_binary(
             }
         }
     }
+    let binary_bytes = std::fs::read(&canonical_bin).map_err(|err| {
+        MicroError::InvalidArgument(format!(
+            "failed to read `{}` shipped binary `{}` for SHA-256 digest: {err}",
+            axis.label(),
+            canonical_bin.display()
+        ))
+    })?;
+    let sha256 = format!("sha256:{:x}", Sha256::digest(&binary_bytes));
     Ok(VerifiedShippedBinary {
         axis,
         path: canonical_bin,
+        sha256,
         build_info,
     })
 }
@@ -435,11 +447,15 @@ pub fn verify_requested_shipped_binaries(
         .transpose()?;
     if publishable
         && let (Some(base_v), Some(peak_v)) = (&base, &peak)
-        && base_v.path == peak_v.path
+        && (base_v.path == peak_v.path
+            || (!base_v.sha256.is_empty() && base_v.sha256 == peak_v.sha256))
     {
         return Err(MicroError::InvalidArgument(format!(
-            "publishable compare refuses undeclared binary reuse: `--base-bin` and `--peak-bin` resolve to the same executable `{}`",
-            base_v.path.display()
+            "publishable compare refuses undeclared binary reuse: `--base-bin` (`{}`, {}) and `--peak-bin` (`{}`, {}) share the same executable or content digest",
+            base_v.path.display(),
+            base_v.sha256,
+            peak_v.path.display(),
+            peak_v.sha256
         )));
     }
     Ok(ShippedBinariesMetadata { base, peak })
@@ -1049,6 +1065,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             .transient_notes
             .insert("network_shaper_invalidation".to_owned(), reason.clone());
     }
+    shipped_binaries.record_into_host(&mut host_identity)?;
     let mut new_records = Vec::new();
     let mut planned_claims: Vec<PreRegisteredClaim> = Vec::new();
     let mut planned_blocks: Vec<PlannedBlockJoinKey> = Vec::new();
@@ -1483,7 +1500,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let collie_scenario =
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
-    shipped_binaries.record_into_host(&mut host_identity)?;
     let defaults_settlement = Some(crate::witness::rendered::evaluate_defaults_settlement(
         execution_class,
         host_identity.is_publishable(),
@@ -2170,7 +2186,118 @@ pub(crate) fn build_trial_record(
             .as_ref()
             .and_then(|o| o.rendered_lifetime.clone()),
         action_witness: w.action_witness,
-        provenance: None,
+        provenance: Some(build_trial_provenance(
+            req, host, comp, arm_name, scenario, compile, guarantee, exec,
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provenance assembly gathers verified shipped binary, cache, sandbox, and guarantee metadata for one trial"
+)]
+fn build_trial_provenance(
+    req: &CompareRequest,
+    host: &HostIdentity,
+    comp: &LoadedCompetitor,
+    arm_name: &str,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    exec: &AdapterTrialExecution,
+) -> crate::types::TrialProvenance {
+    let base_arm = arm_name.strip_suffix("@previous").unwrap_or(arm_name);
+    let first_party = crate::types::is_first_party_arm_name(base_arm);
+    let shipped = ShippedBinariesMetadata::from_host(host).unwrap_or_default();
+    let shipped_for_axis = if first_party {
+        shipped.for_axis(compile)
+    } else {
+        None
+    };
+
+    let (binary_target_triple, binary_path, binary_sha256, used_linked_fallback) =
+        if let Some(verified) = shipped_for_axis {
+            (
+                Some(verified.build_info.target_triple.clone()),
+                Some(verified.path.display().to_string()),
+                (!verified.sha256.is_empty()).then(|| verified.sha256.clone()),
+                false,
+            )
+        } else if first_party {
+            (None, None, None, true)
+        } else {
+            (None, None, None, false)
+        };
+
+    let rendered_lt = exec
+        .output
+        .as_ref()
+        .and_then(|o| o.rendered_lifetime.as_ref());
+    let requested_cache = rendered_lt.map_or(host.page_cache_mode, |lt| lt.requested_page_cache);
+    let executable_cache_evidence = if let Some(lt) = rendered_lt {
+        if lt.requested_page_cache == PageCacheMode::Unchanged {
+            crate::types::ExecutableCacheEvidence::NotRequired
+        } else if lt.applied_page_cache == lt.requested_page_cache {
+            crate::types::ExecutableCacheEvidence::Verified {
+                applied: lt.applied_page_cache,
+                method: "rendered_lifetime_probe".to_owned(),
+            }
+        } else {
+            crate::types::ExecutableCacheEvidence::Mismatched {
+                requested: lt.requested_page_cache,
+                applied: lt.applied_page_cache,
+            }
+        }
+    } else if requested_cache == PageCacheMode::Unchanged {
+        crate::types::ExecutableCacheEvidence::NotRequired
+    } else if host.capabilities.can_evict_executable_page_cache {
+        crate::types::ExecutableCacheEvidence::Verified {
+            applied: requested_cache,
+            method: "host_backend_prepare_page_cache".to_owned(),
+        }
+    } else {
+        crate::types::ExecutableCacheEvidence::Missing {
+            reason: "host backend lacks executable page-cache eviction capability".to_owned(),
+        }
+    };
+
+    let declared_guarantees = comp
+        .manifest
+        .scenarios
+        .get(scenario)
+        .map(|cap| {
+            cap.guarantees
+                .iter()
+                .map(|g| g.label().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_pacing_override = (base_arm == "foxhound" && guarantee == GuaranteeAxis::Default)
+        .then(|| crate::types::DefaultPacingOverride {
+            declared_delay_ms: Some(0),
+            declared_domain_concurrency: Some(req.concurrency.max(1)),
+            normal_work_preserved: true,
+            weakened_non_pacing_controls: Vec::new(),
+        });
+
+    crate::types::TrialProvenance {
+        binary_target_triple,
+        binary_path,
+        binary_sha256,
+        declared_shared_binary: false,
+        used_linked_fallback,
+        undeclared_binary_reuse: false,
+        requested_executable_cache: Some(requested_cache),
+        executable_cache_evidence,
+        document_cache_state: None,
+        expected_browser_sandbox: None,
+        observed_browser_sandbox: rendered_lt.map(|lt| lt.sandbox.clone()),
+        declared_guarantees,
+        required_guarantees: Vec::new(),
+        unavoidable_clean_stop_work: None,
+        recovery_capability: None,
+        version_track: Some(crate::types::ComparisonVersionTrack::Functional),
+        default_pacing_override,
     }
 }
 

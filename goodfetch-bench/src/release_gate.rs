@@ -607,6 +607,20 @@ pub fn evaluate_release_gate_input(
             message: violation.message.clone(),
         });
     }
+    for excl in &provenance_audit.excluded_tools {
+        if is_rival_arm(input, &excl.arm) {
+            rival_failures.push(RivalFailureRow {
+                competitor: excl.arm.clone(),
+                family: excl.family.clone(),
+                kind: "rival_lacking_required_recovery".to_owned(),
+                eligible_for_ranking: false,
+                message: format!(
+                    "rival `{}` excluded from comparative ranking on `{}`: lacks required recovery `{}` ({})",
+                    excl.arm, excl.family, excl.required, excl.reason
+                ),
+            });
+        }
+    }
     let action_outcomes = check_action_witness_outcomes(
         input,
         &active_candidates,
@@ -617,15 +631,18 @@ pub fn evaluate_release_gate_input(
     );
     check_required_coverage(input, &views, mode, &mut blocking, &mut saw_insufficient);
 
+    let mut regression_sink = RegressionEvalSink {
+        blocking: &mut blocking,
+        behind_competitors: &mut behind_competitors,
+        saw_insufficient: &mut saw_insufficient,
+        saw_hard_failure: &mut saw_hard_failure,
+    };
     let standings = evaluate_standings_and_regressions(
         input,
         mode,
         calibration_ok,
         evaluated_on,
-        &mut blocking,
-        &mut behind_competitors,
-        &mut saw_insufficient,
-        &mut saw_hard_failure,
+        &mut regression_sink,
     );
 
     let decision = if saw_hard_failure {
@@ -1495,23 +1512,19 @@ fn prepare_previous_trials(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "release-gate standing and previous-release regression evaluation keeps manifest enforcement, waiver/owner-decision checks, and behind-competitor surfacing cohesive"
-)]
-fn evaluate_standings_and_regressions(
+struct RegressionEvalSink<'a> {
+    blocking: &'a mut Vec<BlockingReason>,
+    behind_competitors: &'a mut Vec<BehindCompetitorRow>,
+    saw_insufficient: &'a mut bool,
+    saw_hard_failure: &'a mut bool,
+}
+
+fn compute_manifest_standings(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
-    calibration_ok: bool,
-    evaluated_on: CalendarDate,
-    blocking: &mut Vec<BlockingReason>,
-    behind_competitors: &mut Vec<BehindCompetitorRow>,
-    saw_insufficient: &mut bool,
-    saw_hard_failure: &mut bool,
+    prepared: &PreparedPreviousTrials,
+    sink: &mut RegressionEvalSink<'_>,
 ) -> Vec<StandingComparison> {
-    let prepared = prepare_previous_trials(input, blocking, saw_insufficient, saw_hard_failure);
-
     let mut cfg = PairedStatsConfig::confirmatory(
         input.required_products.first().cloned().unwrap_or_default(),
     )
@@ -1528,10 +1541,10 @@ fn evaluate_standings_and_regressions(
                 && !input.required_products.iter().any(|p| p == &r.key.arm)
         });
 
-    let all_standings = if let Some(manifest) = &input.claims_manifest {
+    if let Some(manifest) = &input.claims_manifest {
         for violation in audit_spider_http_claims_primary(manifest) {
-            *saw_hard_failure = true;
-            blocking.push(BlockingReason {
+            *sink.saw_hard_failure = true;
+            sink.blocking.push(BlockingReason {
                 product: violation.arm,
                 family_or_capability: violation.family,
                 kind: format!("provenance_{}", violation.kind.label()),
@@ -1553,11 +1566,11 @@ fn evaluate_standings_and_regressions(
                     PairingError::InvalidManifest { .. } => ("invalid_claims_manifest", true),
                 };
                 if hard {
-                    *saw_hard_failure = true;
+                    *sink.saw_hard_failure = true;
                 } else {
-                    *saw_insufficient = true;
+                    *sink.saw_insufficient = true;
                 }
-                blocking.push(BlockingReason {
+                sink.blocking.push(BlockingReason {
                     product: "all".to_owned(),
                     family_or_capability: "claims_manifest".to_owned(),
                     kind: kind.to_owned(),
@@ -1567,8 +1580,8 @@ fn evaluate_standings_and_regressions(
             }
         }
     } else if has_comparative_arms && mode == ReleaseGateMode::Release {
-        *saw_insufficient = true;
-        blocking.push(BlockingReason {
+        *sink.saw_insufficient = true;
+        sink.blocking.push(BlockingReason {
             product: "all".to_owned(),
             family_or_capability: "claims_manifest".to_owned(),
             kind: "missing_claims_manifest".to_owned(),
@@ -1577,7 +1590,112 @@ fn evaluate_standings_and_regressions(
         Vec::new()
     } else {
         Vec::new()
-    };
+    }
+}
+
+fn evaluate_previous_release_standing(
+    input: &ReleaseGateInput,
+    st: &StandingComparison,
+    mode: ReleaseGateMode,
+    calibration_ok: bool,
+    is_complete_cell: bool,
+    evaluated_on: CalendarDate,
+    sink: &mut RegressionEvalSink<'_>,
+) {
+    if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
+        match check_regression_waiver(
+            &input.regression_waivers,
+            &st.candidate_arm,
+            &st.family,
+            evaluated_on,
+        ) {
+            WaiverCheck::Authorized => {}
+            WaiverCheck::NotFound => {
+                *sink.saw_hard_failure = true;
+                sink.blocking.push(BlockingReason {
+                    product: st.candidate_arm.clone(),
+                    family_or_capability: st.family.clone(),
+                    kind: "performance_regression".to_owned(),
+                    message: format!(
+                        "unapproved regression vs previous release on `{}` (no valid dated owner waiver): {}",
+                        st.primary_metric.label(),
+                        st.reason
+                    ),
+                });
+            }
+            WaiverCheck::Rejected(why) => {
+                *sink.saw_hard_failure = true;
+                sink.blocking.push(BlockingReason {
+                    product: st.candidate_arm.clone(),
+                    family_or_capability: st.family.clone(),
+                    kind: "performance_regression".to_owned(),
+                    message: format!(
+                        "regression vs previous release on `{}` (waiver rejected: {why}): {}",
+                        st.primary_metric.label(),
+                        st.reason
+                    ),
+                });
+            }
+        }
+    } else if mode == ReleaseGateMode::Release
+        && calibration_ok
+        && is_complete_cell
+        && inconclusive_previous_requires_owner_decision(st)
+    {
+        match check_inconclusive_promotion_decision(
+            &input.inconclusive_promotion_decisions,
+            &st.candidate_arm,
+            &st.family,
+            st.primary_metric,
+            evaluated_on,
+        ) {
+            WaiverCheck::Authorized => {}
+            WaiverCheck::NotFound => {
+                *sink.saw_hard_failure = true;
+                sink.blocking.push(BlockingReason {
+                    product: st.candidate_arm.clone(),
+                    family_or_capability: st.family.clone(),
+                    kind: "inconclusive_promotion_decision_required".to_owned(),
+                    message: format!(
+                        "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (no valid dated owner decision): {}",
+                        st.primary_metric.label(),
+                        st.rope_delta * 100.0,
+                        st.reason
+                    ),
+                });
+            }
+            WaiverCheck::Rejected(why) => {
+                *sink.saw_hard_failure = true;
+                sink.blocking.push(BlockingReason {
+                    product: st.candidate_arm.clone(),
+                    family_or_capability: st.family.clone(),
+                    kind: "inconclusive_promotion_decision_required".to_owned(),
+                    message: format!(
+                        "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (owner decision rejected: {why}): {}",
+                        st.primary_metric.label(),
+                        st.rope_delta * 100.0,
+                        st.reason
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn evaluate_standings_and_regressions(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+    calibration_ok: bool,
+    evaluated_on: CalendarDate,
+    sink: &mut RegressionEvalSink<'_>,
+) -> Vec<StandingComparison> {
+    let prepared = prepare_previous_trials(
+        input,
+        sink.blocking,
+        sink.saw_insufficient,
+        sink.saw_hard_failure,
+    );
+    let all_standings = compute_manifest_standings(input, mode, &prepared, sink);
 
     let mut paired_previous_blocks: BTreeMap<PreviousCellKey, usize> = BTreeMap::new();
     for st in &all_standings {
@@ -1594,84 +1712,15 @@ fn evaluate_standings_and_regressions(
             let entry = paired_previous_blocks.entry(cell_key).or_insert(0);
             *entry = (*entry).max(st.blocks_total);
 
-            if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
-                match check_regression_waiver(
-                    &input.regression_waivers,
-                    &st.candidate_arm,
-                    &st.family,
-                    evaluated_on,
-                ) {
-                    WaiverCheck::Authorized => {}
-                    WaiverCheck::NotFound => {
-                        *saw_hard_failure = true;
-                        blocking.push(BlockingReason {
-                            product: st.candidate_arm.clone(),
-                            family_or_capability: st.family.clone(),
-                            kind: "performance_regression".to_owned(),
-                            message: format!(
-                                "unapproved regression vs previous release on `{}` (no valid dated owner waiver): {}",
-                                st.primary_metric.label(),
-                                st.reason
-                            ),
-                        });
-                    }
-                    WaiverCheck::Rejected(why) => {
-                        *saw_hard_failure = true;
-                        blocking.push(BlockingReason {
-                            product: st.candidate_arm.clone(),
-                            family_or_capability: st.family.clone(),
-                            kind: "performance_regression".to_owned(),
-                            message: format!(
-                                "regression vs previous release on `{}` (waiver rejected: {why}): {}",
-                                st.primary_metric.label(),
-                                st.reason
-                            ),
-                        });
-                    }
-                }
-            } else if mode == ReleaseGateMode::Release
-                && calibration_ok
-                && is_complete_cell
-                && inconclusive_previous_requires_owner_decision(st)
-            {
-                match check_inconclusive_promotion_decision(
-                    &input.inconclusive_promotion_decisions,
-                    &st.candidate_arm,
-                    &st.family,
-                    st.primary_metric,
-                    evaluated_on,
-                ) {
-                    WaiverCheck::Authorized => {}
-                    WaiverCheck::NotFound => {
-                        *saw_hard_failure = true;
-                        blocking.push(BlockingReason {
-                            product: st.candidate_arm.clone(),
-                            family_or_capability: st.family.clone(),
-                            kind: "inconclusive_promotion_decision_required".to_owned(),
-                            message: format!(
-                                "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (no valid dated owner decision): {}",
-                                st.primary_metric.label(),
-                                st.rope_delta * 100.0,
-                                st.reason
-                            ),
-                        });
-                    }
-                    WaiverCheck::Rejected(why) => {
-                        *saw_hard_failure = true;
-                        blocking.push(BlockingReason {
-                            product: st.candidate_arm.clone(),
-                            family_or_capability: st.family.clone(),
-                            kind: "inconclusive_promotion_decision_required".to_owned(),
-                            message: format!(
-                                "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (owner decision rejected: {why}): {}",
-                                st.primary_metric.label(),
-                                st.rope_delta * 100.0,
-                                st.reason
-                            ),
-                        });
-                    }
-                }
-            }
+            evaluate_previous_release_standing(
+                input,
+                st,
+                mode,
+                calibration_ok,
+                is_complete_cell,
+                evaluated_on,
+                sink,
+            );
         } else if st.verdict == StandingVerdict::Behind {
             // ADR 0025: behind-competitor rows are surfaced for owner acceptance, never block release alone.
             // Keep `measured_cause` strictly distinct from statistical decision prose (`st.reason`).
@@ -1679,7 +1728,7 @@ fn evaluate_standings_and_regressions(
                 || "behind".to_owned(),
                 |r| format!("{r:.3}x vs {}", st.rival_arm),
             );
-            behind_competitors.push(BehindCompetitorRow {
+            sink.behind_competitors.push(BehindCompetitorRow {
                 product: st.candidate_arm.clone(),
                 family: st.family.clone(),
                 competitor: st.rival_arm.clone(),
@@ -1698,8 +1747,8 @@ fn evaluate_standings_and_regressions(
             &prepared.expected_blocks_by_cell,
             &prepared.flagged_pair_cells,
             &paired_previous_blocks,
-            blocking,
-            saw_insufficient,
+            sink.blocking,
+            sink.saw_insufficient,
         );
     }
 

@@ -208,6 +208,8 @@ pub struct TrialProvenance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceViolationKind {
+    /// Publishable `strict-exclusive` trial lacked required `TrialProvenance` evidence.
+    MissingTrialProvenance,
     /// First-party binary was not compiled for the shipped Linux musl target.
     WrongBinaryTarget,
     /// Publishable run fell back to in-process linked execution instead of the shipped binary.
@@ -241,6 +243,7 @@ impl ProvenanceViolationKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::MissingTrialProvenance => "missing_trial_provenance",
             Self::WrongBinaryTarget => "wrong_binary_target",
             Self::LinkedFallbackDisallowed => "linked_fallback_disallowed",
             Self::UndeclaredBinaryReuse => "undeclared_binary_reuse",

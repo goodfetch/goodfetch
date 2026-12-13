@@ -70,6 +70,7 @@ notes = "Spider README primary allocator for HTTP crawl workloads that also pars
 raw = "jemalloc"
 polite = "jemalloc"
 realistic = "jemalloc"
+scale = "jemalloc"
 handled = "mimalloc"
 extraction = "mimalloc"
 auto = "mimalloc"

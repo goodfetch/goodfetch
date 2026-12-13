@@ -752,6 +752,9 @@ struct PublishArgs {
     /// Optional explicit calibrated `calibration.toml` path.
     #[arg(long)]
     calibration_config: Option<PathBuf>,
+    /// Optional explicit predeclared `claims-manifest.json` path (overrides `<run_dir>/claims-manifest.json`).
+    #[arg(long)]
+    claims_manifest: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -865,6 +868,9 @@ fn run_baseline_0_cli(args: Baseline0Args) -> ExitCode {
         base_bin: args.base_bin,
         peak_bin: args.peak_bin,
         lifecycle,
+        aa_evidence: None,
+        planned_claims: None,
+        variance_blocks: None,
         reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
     };
     match run_baseline_0(&req) {
@@ -1500,7 +1506,7 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         proving_ground_seed: args.seed,
         calibration_config: args.calibration_config,
         claims_manifest: None,
-        claims_manifest_path: None,
+        claims_manifest_path: args.claims_manifest,
     };
     match publish_run(&request) {
         Ok(outcome) => {
@@ -1584,5 +1590,27 @@ mod tests {
         assert_eq!(args.oha_bin, Some(PathBuf::from("/tmp/fake-oha")));
         assert_eq!(args.pg_workers, NonZeroUsize::new(3));
         assert_eq!(args.quiet_cores, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn publish_cli_parses_explicit_claims_manifest_path() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "publish",
+            "--run-dir",
+            "/tmp/run",
+            "--version",
+            "0.2.0",
+            "--claims-manifest",
+            "/tmp/claims-manifest.json",
+        ])
+        .expect("publish --claims-manifest must parse");
+        let Command::Publish(args) = cli.command else {
+            panic!("expected Publish subcommand");
+        };
+        assert_eq!(
+            args.claims_manifest,
+            Some(PathBuf::from("/tmp/claims-manifest.json"))
+        );
     }
 }

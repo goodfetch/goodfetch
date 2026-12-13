@@ -21,8 +21,8 @@ use crate::ablation::{
 use crate::backend::HostBackend;
 use crate::bricks::all_bricks;
 use crate::calibrate::{
-    CalibrationPlanError, IntraBinaryAaResult, MIN_CONFIRMATORY_CALIBRATION_BLOCKS,
-    verify_aa_zero_of_299,
+    AA_CALIBRATION_REPLICATES, CalibrationPlanError, IntraBinaryAaResult,
+    MIN_CONFIRMATORY_CALIBRATION_BLOCKS, verify_aa_zero_of_299,
 };
 use crate::calibration::{
     CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES, confirmatory_block_floor,
@@ -57,8 +57,9 @@ use crate::trial_schema::{
     serialize_ndjson,
 };
 use crate::types::{
-    CpuUsage, ExecutionClass, MemorySample, Metric, MissingReason, NetworkLatencyProfile,
-    NetworkShaperMode, PageCacheMode, ProcessTreeUsage,
+    ComparisonVersionTrack, CpuUsage, ExecutableCacheEvidence, ExecutionClass, MemorySample,
+    Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode, PageCacheMode,
+    ProcessTreeUsage, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance,
 };
 use crate::valgrind::ValgrindPolicy;
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -334,6 +335,12 @@ pub struct Baseline0Request {
     pub peak_bin: Option<PathBuf>,
     /// Layer 3 adapter lifecycle (`cold` or `warm`, `#4790`).
     pub lifecycle: LifecycleKind,
+    /// Optional `#4178` A/A calibration result verified for strict `0/299` zero false positives (`#4791`).
+    pub aa_evidence: Option<IntraBinaryAaResult>,
+    /// Optional planned hypothesis count `m` for confirmatory block-floor verification (defaults to `DEFAULT_PLANNED_HYPOTHESES`).
+    pub planned_claims: Option<usize>,
+    /// Optional variance-derived paired block floor override (defaults to `calibration.variance_blocks` or `calibration.blocks`).
+    pub variance_blocks: Option<u32>,
     /// Exact reproduction command stamped into the report and `HostIdentity`.
     pub reproduction_command: String,
 }
@@ -355,6 +362,9 @@ impl Default for Baseline0Request {
             base_bin: None,
             peak_bin: None,
             lifecycle: LifecycleKind::Warm,
+            aa_evidence: None,
+            planned_claims: None,
+            variance_blocks: None,
             reproduction_command: "just bench baseline-0".to_owned(),
         }
     }
@@ -495,6 +505,28 @@ pub fn verify_baseline_0_campaign_plan(
     })?;
     if let Some(aa_result) = aa {
         verify_aa_zero_of_299(aa_result)?;
+    } else {
+        let tested = calibration.aa_replicates_tested.unwrap_or(0);
+        if tested < AA_CALIBRATION_REPLICATES {
+            return Err(CalibrationPlanError::InsufficientReplicates {
+                tested,
+                required: AA_CALIBRATION_REPLICATES,
+            }
+            .into());
+        }
+        let fp = calibration.aa_false_positives.unwrap_or(usize::MAX);
+        if fp > 0 {
+            return Err(CalibrationPlanError::NonZeroFalsePositives {
+                false_positives: fp,
+                tested,
+            }
+            .into());
+        }
+        if calibration.aa_zero_false_positives_met != Some(true) {
+            return Err(Baseline0PlanError::UncalibratedOrInvalidConfig {
+                detail: "calibration config lacks strict 0/299 A/A pass flag (`aa_zero_false_positives_met = true`); re-run `just bench calibrate-aa --write-config`".to_owned(),
+            });
+        }
     }
     let claims_floor = u32::try_from(confirmatory_block_floor(planned_claims, calibration.alpha))
         .unwrap_or(u32::MAX);
@@ -550,12 +582,17 @@ pub fn run_baseline_0_with_backend(
         ExecutionClass::StrictExclusive
     };
     if !req.dry_run && execution_class == ExecutionClass::StrictExclusive {
+        let planned_claims = req.planned_claims.unwrap_or(DEFAULT_PLANNED_HYPOTHESES);
+        let variance_blocks = req
+            .variance_blocks
+            .or(calibration.variance_blocks)
+            .unwrap_or(calibration.blocks);
         verify_baseline_0_campaign_plan(
             &plan,
             &calibration,
-            None,
-            DEFAULT_PLANNED_HYPOTHESES,
-            calibration.blocks,
+            req.aa_evidence.as_ref(),
+            planned_claims,
+            variance_blocks,
         )
         .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
     }
@@ -1492,7 +1529,15 @@ fn synthesize_baseline_0_layer3_trials(
                     witness_eligibility: crate::types::WitnessEligibility::Eligible,
                     rendered_lifetime: None,
                     action_witness: None,
-                    provenance: None,
+                    provenance: Some(TrialProvenance {
+                        binary_target_triple: Some(SHIPPED_LINUX_MUSL_TARGET.to_owned()),
+                        binary_path: Some(format!("/opt/goodfetch/dry-run/{product}-base")),
+                        binary_sha256: Some(format!("sha256:dry-run-{product}-base")),
+                        requested_executable_cache: Some(PageCacheMode::Unchanged),
+                        executable_cache_evidence: ExecutableCacheEvidence::NotRequired,
+                        version_track: Some(ComparisonVersionTrack::Functional),
+                        ..TrialProvenance::default()
+                    }),
                 });
             }
         }

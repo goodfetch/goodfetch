@@ -419,6 +419,19 @@ pub enum DeclaredGuarantee {
     ExtractsMainContent,
 }
 
+impl DeclaredGuarantee {
+    /// Stable kebab-case wire label matching `competitor.toml`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RespectsRobotsTxt => "respects-robots-txt",
+            Self::NoBrowserOnHttp => "no-browser-on-http",
+            Self::ExecutesJavaScript => "executes-java-script",
+            Self::ExtractsMainContent => "extracts-main-content",
+        }
+    }
+}
+
 /// Per-scenario capability declaration in `competitor.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

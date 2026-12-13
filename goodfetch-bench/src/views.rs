@@ -12,22 +12,25 @@
 //!    `RAM·GB·s / 1,000 verified`, and `$/1,000 verified` (`"unknown"` when missing).
 //!
 //! Size: one cohesive concern — ADR 0025 3+1 views, separated memory histories,
-//! external service charges, and per-origin fixed-rate work accounting.
+//! external service charges, and per-origin fixed-rate work accounting
+//! (with provenance auditing isolated in [`provenance`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+mod provenance;
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+pub use provenance::{
+    SPIDER_REQUIRED_HTTP_ALLOCATORS, audit_trials_provenance, is_spider_http_workload,
+    spider_documented_primary_allocator,
+};
 
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
-use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
-use crate::types::{
-    ComparisonVersionTrack, DocumentCacheState, ExcludedRecoveryTool, ExecutableCacheEvidence,
-    ExecutionClass, Metric, MissingReason, NetworkLatencyProfile, PageCacheMode, ProvenanceAudit,
-    ProvenanceViolation, ProvenanceViolationKind, RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET,
-    SandboxCondition, is_first_party_arm_name,
-};
+use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
+use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 
 /// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
 ///
@@ -294,6 +297,9 @@ pub struct PerOriginPacingReport {
     pub origin: String,
     /// Configured minimum dispatch interval in milliseconds (`0.0` if undeclared).
     pub policy_min_interval_ms: f64,
+    /// Configured maximum concurrent in-flight requests (`0` if undeclared/unlimited).
+    #[serde(default)]
+    pub policy_max_in_flight: u32,
     /// Total dispatch attempts (verified + failed + retries).
     pub total_attempts: u64,
     /// Retry dispatch attempts.
@@ -305,7 +311,10 @@ pub struct PerOriginPacingReport {
     /// Minimum observed gap between consecutive dispatches to this origin (milliseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_min_gap_ms: Option<f64>,
-    /// Count of consecutive dispatches to this origin that violated `policy_min_interval_ms`.
+    /// Peak simultaneous in-flight requests observed for this origin across `[dispatched_at_ms, completed_at_ms)`.
+    #[serde(default)]
+    pub observed_max_in_flight: u32,
+    /// Count of dispatches to this origin that violated `policy_min_interval_ms` or `policy_max_in_flight`.
     pub pacing_violations: u64,
     /// Achieved verified rate on this origin (`verified_results / span_seconds`), kept
     /// strictly separate from CPU seconds and integrated memory.
@@ -694,41 +703,285 @@ impl TrialResourceAccumulator {
     }
 }
 
-fn accumulate_peak_u64(
-    peak: &mut Option<u64>,
-    first_absent: &mut Option<Metric<u64>>,
-    saw_missing_among_measured: &mut bool,
-    sample: &Metric<u64>,
-) {
-    match sample {
-        Metric::Measured(v) | Metric::Partial { value: v, .. } => {
-            *peak = Some(peak.map_or(*v, |p| p.max(*v)));
+/// Combines primary process-tree `sum(PSS)` with optional separate client-process
+/// `sum(PSS)` without ever coercing missing/denied/unsupported samples to `0`.
+///
+/// - `Metric::NotApplicable` on `client_usage` contributes `0` additional bytes.
+/// - `Metric::Measured(v)` / `Metric::Partial { value, .. }` adds `v` via saturating addition.
+/// - `Metric::Missing(_)` / `Metric::Denied` / `Metric::Unsupported` on either primary or
+///   client propagates the absent metric so ranking never treats missing telemetry as `0`.
+#[must_use]
+pub(crate) fn combined_trial_sum_pss_bytes(rec: &Layer3TrialRecord) -> Metric<u64> {
+    let (primary, primary_partial) = match &rec.usage.memory_sample.sum_pss_bytes {
+        Metric::Measured(v) => (*v, false),
+        Metric::Partial { value, .. } => (*value, true),
+        absent => return absent.clone(),
+    };
+    let Some(client) = rec.client_usage.as_ref() else {
+        return rec.usage.memory_sample.sum_pss_bytes.clone();
+    };
+    match &client.memory_sample.sum_pss_bytes {
+        Metric::NotApplicable => rec.usage.memory_sample.sum_pss_bytes.clone(),
+        Metric::Measured(c) => {
+            let sum = primary.saturating_add(*c);
+            if primary_partial {
+                Metric::Partial {
+                    value: sum,
+                    reason: "primary process-tree `sum_pss_bytes` sample was partial".to_owned(),
+                }
+            } else {
+                Metric::Measured(sum)
+            }
         }
-        absent => {
-            if matches!(absent, Metric::Missing(_) | Metric::Denied) {
-                *saw_missing_among_measured = true;
+        Metric::Partial { value: c, reason } => Metric::Partial {
+            value: primary.saturating_add(*c),
+            reason: reason.clone(),
+        },
+        absent => absent.clone(),
+    }
+}
+
+#[derive(Default)]
+struct PeakMetricTracker {
+    peak: Option<u64>,
+    first_absent: Option<Metric<u64>>,
+    saw_missing_among: bool,
+}
+
+impl PeakMetricTracker {
+    fn record(&mut self, sample: &Metric<u64>) {
+        match sample {
+            Metric::Measured(v) | Metric::Partial { value: v, .. } => {
+                self.peak = Some(self.peak.map_or(*v, |p| p.max(*v)));
             }
-            if first_absent.is_none() {
-                *first_absent = Some(absent.clone());
+            absent => {
+                if matches!(
+                    absent,
+                    Metric::Missing(_) | Metric::Denied | Metric::Unsupported
+                ) {
+                    self.saw_missing_among = true;
+                }
+                if self.first_absent.is_none() {
+                    self.first_absent = Some(absent.clone());
+                }
             }
+        }
+    }
+
+    fn finalize(self, metric_name: &str) -> Metric<u64> {
+        match self.peak {
+            Some(v) if self.saw_missing_among => Metric::Partial {
+                value: v,
+                reason: format!("one or more trials lacked a `{metric_name}` sample"),
+            },
+            Some(v) => Metric::Measured(v),
+            None => self
+                .first_absent
+                .unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
         }
     }
 }
 
-fn finalize_peak_u64(
-    peak: Option<u64>,
-    first_absent: Option<Metric<u64>>,
-    saw_missing_among_measured: bool,
-    metric_name: &str,
-) -> Metric<u64> {
-    match peak {
-        Some(v) if saw_missing_among_measured => Metric::Partial {
-            value: v,
-            reason: format!("one or more trials lacked a `{metric_name}` sample"),
-        },
-        Some(v) => Metric::Measured(v),
-        None => first_absent.unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
+#[derive(Default)]
+struct CellMemoryHistories {
+    peak_memory: PeakMetricTracker,
+    peak_sum_pss: PeakMetricTracker,
+    cgroup_peak: PeakMetricTracker,
+    max_child_rss: PeakMetricTracker,
+    idle_memory: PeakMetricTracker,
+}
+
+impl CellMemoryHistories {
+    fn record_trial(&mut self, rec: &Layer3TrialRecord) {
+        self.peak_memory.record(&rec.usage.peak_memory_bytes);
+        let combined_pss = combined_trial_sum_pss_bytes(rec);
+        self.peak_sum_pss.record(&combined_pss);
+        self.cgroup_peak
+            .record(&rec.usage.memory_sample.cgroup_peak_bytes);
+        self.max_child_rss
+            .record(&rec.usage.memory_sample.max_rss_bytes);
+        self.idle_memory
+            .record(&rec.usage.memory_sample.idle_memory_bytes);
     }
+}
+
+fn compute_density_usd_per_1k(
+    rate_card: &ComputeRateCard,
+    cpu_per_1k: Option<f64>,
+    ram_per_1k: Option<f64>,
+) -> CostValue {
+    match (
+        rate_card.usd_per_cpu_second,
+        rate_card.usd_per_ram_gb_second,
+        cpu_per_1k,
+        ram_per_1k,
+    ) {
+        (Some(cpu_rate), Some(ram_rate), Some(c1k), Some(r1k))
+            if cpu_rate.is_finite()
+                && cpu_rate >= 0.0
+                && ram_rate.is_finite()
+                && ram_rate >= 0.0 =>
+        {
+            CostValue::Usd(c1k * cpu_rate + r1k * ram_rate)
+        }
+        _ => CostValue::unknown(),
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "verified result counts fit cleanly within f64 exact integer precision"
+)]
+fn dedicated_host_usd_per_1k(
+    rate_card: &ComputeRateCard,
+    true_window_seconds: f64,
+    verified_results: u64,
+) -> CostValue {
+    match (rate_card.dedicated_host_usd_per_hour, verified_results) {
+        (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 && true_window_seconds > 0.0 => {
+            CostValue::Usd((((true_window_seconds / 3600.0) * hr) / v as f64) * 1_000.0)
+        }
+        _ => CostValue::unknown(),
+    }
+}
+
+/// Sweep-line peak concurrency and violation count over half-open `[dispatched_at_ms, completed_at_ms)`
+/// intervals for one origin.
+fn compute_in_flight_peak_and_violations(
+    events: &[&OriginDispatchTimestamp],
+    max_in_flight: u32,
+) -> (u32, u64) {
+    // Event ordering at equal timestamps:
+    // 0 = completion of an earlier non-zero interval (frees slot before new dispatch at same ms),
+    // 1 = dispatch start,
+    // 2 = completion of a zero-duration interval (occupied 1 slot at that instant).
+    const END_NONZERO: u8 = 0;
+    const START: u8 = 1;
+    const END_INSTANT: u8 = 2;
+
+    let mut sweep: Vec<(f64, u8)> = Vec::with_capacity(events.len() * 2);
+    for ev in events {
+        if !ev.dispatched_at_ms.is_finite() {
+            continue;
+        }
+        let start = ev.dispatched_at_ms;
+        let end = if ev.completed_at_ms.is_finite() && ev.completed_at_ms >= start {
+            ev.completed_at_ms
+        } else {
+            start
+        };
+        sweep.push((start, START));
+        if end > start {
+            sweep.push((end, END_NONZERO));
+        } else {
+            sweep.push((start, END_INSTANT));
+        }
+    }
+    sweep.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut active: u32 = 0;
+    let mut peak: u32 = 0;
+    let mut violations: u64 = 0;
+    for (_, kind) in sweep {
+        match kind {
+            START => {
+                active = active.saturating_add(1);
+                peak = peak.max(active);
+                if max_in_flight > 0 && active > max_in_flight {
+                    violations = violations.saturating_add(1);
+                }
+            }
+            END_NONZERO | END_INSTANT => {
+                active = active.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    (peak, violations)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "verified result counts fit cleanly within f64 exact integer precision"
+)]
+fn evaluate_origin_pacing(
+    origin: &str,
+    policy: Option<&OriginPacingPolicy>,
+    events: &mut [&OriginDispatchTimestamp],
+    global_min_start: &mut f64,
+    global_max_end: &mut f64,
+) -> (PerOriginPacingReport, bool) {
+    events.sort_by(|a, b| a.dispatched_at_ms.total_cmp(&b.dispatched_at_ms));
+    let min_interval = policy.map_or(0.0, |p| p.min_interval_ms.max(0.0));
+    let max_in_flight = policy.map_or(0, |p| p.max_in_flight);
+    let mut respected = policy.is_some() || events.is_empty();
+
+    let mut observed_min_gap: Option<f64> = None;
+    let mut interval_violations = 0_u64;
+    let mut prev_dispatch: Option<f64> = None;
+    let mut origin_verified = 0_u64;
+    let mut origin_retries = 0_u64;
+    let mut origin_failed = 0_u64;
+    let mut origin_start = f64::INFINITY;
+    let mut origin_end = f64::NEG_INFINITY;
+
+    for ev in events.iter() {
+        if ev.is_retry {
+            origin_retries = origin_retries.saturating_add(1);
+        }
+        if ev.verified {
+            origin_verified = origin_verified.saturating_add(1);
+        } else {
+            origin_failed = origin_failed.saturating_add(1);
+        }
+        if ev.dispatched_at_ms.is_finite() {
+            origin_start = origin_start.min(ev.dispatched_at_ms);
+            *global_min_start = (*global_min_start).min(ev.dispatched_at_ms);
+            if let Some(prev) = prev_dispatch {
+                let gap = (ev.dispatched_at_ms - prev).max(0.0);
+                observed_min_gap = Some(observed_min_gap.map_or(gap, |g| g.min(gap)));
+                if min_interval > 0.0 && gap + 1e-6 < min_interval {
+                    interval_violations = interval_violations.saturating_add(1);
+                }
+            }
+            prev_dispatch = Some(ev.dispatched_at_ms);
+        }
+        if ev.completed_at_ms.is_finite() {
+            origin_end = origin_end.max(ev.completed_at_ms);
+            *global_max_end = (*global_max_end).max(ev.completed_at_ms);
+        }
+    }
+
+    let (observed_max_in_flight, in_flight_violations) =
+        compute_in_flight_peak_and_violations(events, max_in_flight);
+    let violations = interval_violations.saturating_add(in_flight_violations);
+    if violations > 0 {
+        respected = false;
+    }
+
+    let origin_span_secs =
+        if origin_end.is_finite() && origin_start.is_finite() && origin_end > origin_start {
+            (origin_end - origin_start) / 1_000.0
+        } else {
+            0.0
+        };
+    let achieved_rate_per_sec = (origin_verified > 0 && origin_span_secs > 0.0)
+        .then_some(origin_verified as f64 / origin_span_secs);
+
+    let report = PerOriginPacingReport {
+        origin: origin.to_owned(),
+        policy_min_interval_ms: min_interval,
+        policy_max_in_flight: max_in_flight,
+        total_attempts: events.len() as u64,
+        retry_attempts: origin_retries,
+        failed_attempts: origin_failed,
+        verified_results: origin_verified,
+        observed_min_gap_ms: observed_min_gap,
+        observed_max_in_flight,
+        pacing_violations: violations,
+        achieved_rate_per_sec,
+    };
+    (report, respected)
 }
 
 /// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
@@ -739,9 +992,8 @@ fn finalize_peak_u64(
 /// while dividing strictly by verified deliveries.
 #[must_use]
 #[expect(
-    clippy::too_many_lines,
     clippy::cast_precision_loss,
-    reason = "fixed-rate work evaluation keeps per-origin pacing verification and resource/cost accounting cohesive"
+    reason = "verified result counts fit cleanly within f64 exact integer precision"
 )]
 pub fn evaluate_fixed_rate_work(
     policies: &[OriginPacingPolicy],
@@ -767,75 +1019,20 @@ pub fn evaluate_fixed_rate_work(
     let mut global_max_end = f64::NEG_INFINITY;
 
     for (origin, mut events) in by_origin {
-        events.sort_by(|a, b| a.dispatched_at_ms.total_cmp(&b.dispatched_at_ms));
         let policy = policy_map.get(origin).copied();
-        let min_interval = policy.map_or(0.0, |p| p.min_interval_ms.max(0.0));
-        if policy.is_none() && !events.is_empty() {
-            all_origin_policies_respected = false;
-        }
-        let mut observed_min_gap: Option<f64> = None;
-        let mut violations = 0_u64;
-        let mut prev_dispatch: Option<f64> = None;
-        let mut origin_verified = 0_u64;
-        let mut origin_retries = 0_u64;
-        let mut origin_failed = 0_u64;
-        let mut origin_start = f64::INFINITY;
-        let mut origin_end = f64::NEG_INFINITY;
-
-        for ev in &events {
-            total_attempts = total_attempts.saturating_add(1);
-            if ev.is_retry {
-                origin_retries = origin_retries.saturating_add(1);
-            }
-            if ev.verified {
-                origin_verified = origin_verified.saturating_add(1);
-                dispatch_verified = dispatch_verified.saturating_add(1);
-            } else {
-                origin_failed = origin_failed.saturating_add(1);
-            }
-            if ev.dispatched_at_ms.is_finite() {
-                origin_start = origin_start.min(ev.dispatched_at_ms);
-                global_min_start = global_min_start.min(ev.dispatched_at_ms);
-                if let Some(prev) = prev_dispatch {
-                    let gap = (ev.dispatched_at_ms - prev).max(0.0);
-                    observed_min_gap = Some(observed_min_gap.map_or(gap, |g| g.min(gap)));
-                    if min_interval > 0.0 && gap + 1e-6 < min_interval {
-                        violations = violations.saturating_add(1);
-                    }
-                }
-                prev_dispatch = Some(ev.dispatched_at_ms);
-            }
-            if ev.completed_at_ms.is_finite() {
-                origin_end = origin_end.max(ev.completed_at_ms);
-                global_max_end = global_max_end.max(ev.completed_at_ms);
-            }
-        }
-        if violations > 0 {
-            all_origin_policies_respected = false;
-        }
-        let origin_span_secs =
-            if origin_end.is_finite() && origin_start.is_finite() && origin_end > origin_start {
-                (origin_end - origin_start) / 1_000.0
-            } else {
-                0.0
-            };
-        let achieved_rate_per_sec = (origin_verified > 0 && origin_span_secs > 0.0)
-            .then_some(origin_verified as f64 / origin_span_secs);
-
-        per_origin.insert(
-            origin.to_owned(),
-            PerOriginPacingReport {
-                origin: origin.to_owned(),
-                policy_min_interval_ms: min_interval,
-                total_attempts: events.len() as u64,
-                retry_attempts: origin_retries,
-                failed_attempts: origin_failed,
-                verified_results: origin_verified,
-                observed_min_gap_ms: observed_min_gap,
-                pacing_violations: violations,
-                achieved_rate_per_sec,
-            },
+        let (report, respected) = evaluate_origin_pacing(
+            origin,
+            policy,
+            &mut events,
+            &mut global_min_start,
+            &mut global_max_end,
         );
+        if !respected {
+            all_origin_policies_respected = false;
+        }
+        total_attempts = total_attempts.saturating_add(report.total_attempts);
+        dispatch_verified = dispatch_verified.saturating_add(report.verified_results);
+        per_origin.insert(origin.to_owned(), report);
     }
 
     let mut by_block: BTreeMap<u32, f64> = BTreeMap::new();
@@ -875,15 +1072,6 @@ pub fn evaluate_fixed_rate_work(
 
     let total_cpu_opt = resources.total_cpu_seconds();
     let total_ram_opt = resources.total_ram_gb_seconds();
-    let total_cpu_metric = total_cpu_opt.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected),
-        Metric::Measured,
-    );
-    let total_ram_metric = total_ram_opt.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected),
-        Metric::Measured,
-    );
-
     let cpu_per_1k = (verified_results > 0)
         .then(|| total_cpu_opt.map(|c| (c / verified_results as f64) * 1_000.0))
         .flatten();
@@ -891,40 +1079,28 @@ pub fn evaluate_fixed_rate_work(
         .then(|| total_ram_opt.map(|r| (r / verified_results as f64) * 1_000.0))
         .flatten();
 
-    let compute_usd_per_1k_verified = match (
-        rate_card.usd_per_cpu_second,
-        rate_card.usd_per_ram_gb_second,
-        cpu_per_1k,
-        ram_per_1k,
-    ) {
-        (Some(cr), Some(rr), Some(c1k), Some(r1k))
-            if cr.is_finite() && cr >= 0.0 && rr.is_finite() && rr >= 0.0 =>
-        {
-            CostValue::Usd(c1k * cr + r1k * rr)
-        }
-        _ => CostValue::unknown(),
-    };
-    let dedicated_host_usd_per_1k_verified =
-        match (rate_card.dedicated_host_usd_per_hour, verified_results) {
-            (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 && true_window_seconds > 0.0 => {
-                CostValue::Usd((((true_window_seconds / 3600.0) * hr) / v as f64) * 1_000.0)
-            }
-            _ => CostValue::unknown(),
-        };
-    let external_service_usd_per_1k_verified = resources
-        .external_service_view(verified_results)
-        .usd_per_1k_verified;
-
     FixedRateWorkSummary {
         per_origin,
         achieved_verified_rate_per_sec,
-        total_cpu_seconds: total_cpu_metric,
-        total_ram_gb_seconds: total_ram_metric,
+        total_cpu_seconds: total_cpu_opt.map_or(
+            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Measured,
+        ),
+        total_ram_gb_seconds: total_ram_opt.map_or(
+            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Measured,
+        ),
         cpu_seconds_per_1k_verified: cpu_per_1k,
         ram_gb_seconds_per_1k_verified: ram_per_1k,
-        compute_usd_per_1k_verified,
-        dedicated_host_usd_per_1k_verified,
-        external_service_usd_per_1k_verified,
+        compute_usd_per_1k_verified: compute_density_usd_per_1k(rate_card, cpu_per_1k, ram_per_1k),
+        dedicated_host_usd_per_1k_verified: dedicated_host_usd_per_1k(
+            rate_card,
+            true_window_seconds,
+            verified_results,
+        ),
+        external_service_usd_per_1k_verified: resources
+            .external_service_view(verified_results)
+            .usd_per_1k_verified,
         rate_card_version: rate_card.version.clone(),
         total_attempts: total_attempts.max(trials.len() as u64),
         verified_results,
@@ -933,553 +1109,96 @@ pub fn evaluate_fixed_rate_work(
     }
 }
 
-/// Canonical set of Spider HTTP allocators required under identical guarantees
-/// for any claimed Spider HTTP row (`#4790`).
-pub const SPIDER_REQUIRED_HTTP_ALLOCATORS: [&str; 3] = ["system", "jemalloc", "mimalloc"];
-
-/// Returns the workload-preselected documented primary allocator for Spider HTTP
-/// rows (`#4790`, Spider README):
-/// - Pure crawl workloads (`raw`, `polite`, `realistic`, `scale`): `"jemalloc"`
-/// - Parsing / extraction workloads (`handled`, `extraction`, `auto`): `"mimalloc"`
-#[must_use]
-pub fn spider_documented_primary_allocator(workload: &str) -> &'static str {
-    match workload.trim().to_ascii_lowercase().as_str() {
-        "handled" | "extraction" | "auto" => "mimalloc",
-        _ => "jemalloc",
-    }
+struct CellBlockRollup<'a> {
+    blocks_total: usize,
+    blocks_completed: usize,
+    invalidation: InvalidationState,
+    true_window_seconds: f64,
+    total_verified: u64,
+    total_false_success: u64,
+    resources: TrialResourceAccumulator,
+    mem: CellMemoryHistories,
+    block_rates: Vec<(f64, f64)>,
+    snapshots: Vec<&'a HdrHistogramSnapshot>,
+    f1_values: Vec<(f64, f64)>,
+    rouge_values: Vec<(f64, f64)>,
 }
 
-/// Returns `true` when `family` is a Spider HTTP workload requiring the full
-/// `{system, jemalloc, mimalloc}` allocator set under identical guarantees.
-#[must_use]
-pub fn is_spider_http_workload(family: &str) -> bool {
-    matches!(
-        family.trim().to_ascii_lowercase().as_str(),
-        "raw" | "polite" | "realistic" | "handled" | "extraction" | "auto" | "scale"
-    )
-}
-
-/// Audits build provenance, executable and document cache independence, browser
-/// sandbox parity, declared guarantees, clean-stop accounting, required recovery
-/// exclusions, version-track separation, Default pacing overrides, and Spider
-/// HTTP allocator completeness across raw trials (`#4790`).
-///
-/// Under [`ExecutionClass::StrictExclusive`], any violation makes the claim
-/// ineligible (`claim_eligible = false`, `publishable = false`). Under
-/// [`ExecutionClass::DevIsolated`], exploratory trials remain preserved
-/// (`preserved_exploratory_trials > 0`, `publishable = false`) alongside all
-/// findings.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single canonical provenance audit enforces every #4790 invariant coherently across publish and release-gate"
-)]
-pub fn audit_trials_provenance(
-    trials: &[Layer3TrialRecord],
-    execution_class: ExecutionClass,
-) -> ProvenanceAudit {
-    type CacheStatePair = (Option<PageCacheMode>, Option<DocumentCacheState>);
-    type SpiderGuaranteeScope<'a> = (&'a str, GuaranteeAxis, LifecycleKind, &'a str, u32);
-
-    let active: Vec<&Layer3TrialRecord> = trials
-        .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
-        .collect();
-
-    let mut violations: Vec<ProvenanceViolation> = Vec::new();
-    let mut excluded_tools: Vec<ExcludedRecoveryTool> = Vec::new();
-    let mut seen_excluded: BTreeSet<(String, String)> = BTreeSet::new();
-
-    // Track binary identity -> (arm, compile_axis, declared_shared_binary) to detect
-    // undeclared binary reuse across distinct axes or products.
-    let mut binary_owners: BTreeMap<String, (&str, CompileAxis, bool)> = BTreeMap::new();
-    // Track per-pair sandbox, guarantees, cache state, and version track across arms.
-    let mut pair_sandboxes: BTreeMap<PlannedBlockJoinKey, Vec<(&str, SandboxCondition)>> =
-        BTreeMap::new();
-    let mut pair_matched_guarantees: BTreeMap<PlannedBlockJoinKey, Vec<(&str, BTreeSet<String>)>> =
-        BTreeMap::new();
-    let mut pair_cache_states: BTreeMap<PlannedBlockJoinKey, BTreeSet<CacheStatePair>> =
-        BTreeMap::new();
-    let mut family_version_tracks: BTreeMap<
-        (&str, CompileAxis, GuaranteeAxis, u32),
-        BTreeSet<ComparisonVersionTrack>,
-    > = BTreeMap::new();
-    // Track Spider HTTP allocators under identical guarantees whenever provenance is present.
-    let mut spider_http_allocators: BTreeMap<SpiderGuaranteeScope<'_>, BTreeSet<String>> =
-        BTreeMap::new();
-
-    for rec in &active {
-        let base_arm = rec
-            .key
-            .arm
-            .strip_suffix("@previous")
-            .unwrap_or(rec.key.arm.as_str());
-        let first_party = is_first_party_arm_name(base_arm);
-
-        // Check rendered_lifetime page-cache mismatch even when provenance is absent.
-        if let Some(lt) = &rec.rendered_lifetime
-            && lt.requested_page_cache != PageCacheMode::Unchanged
-            && lt.applied_page_cache != lt.requested_page_cache
-        {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "arm `{}` requested executable page cache `{}` but applied `{}`",
-                    rec.key.arm,
-                    lt.requested_page_cache.label(),
-                    lt.applied_page_cache.label()
-                ),
-            });
+impl<'a> CellBlockRollup<'a> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "verified result counts fit well within f64 exact integer precision"
+    )]
+    fn accumulate(cell_records: &[&'a Layer3TrialRecord]) -> Self {
+        let mut by_block: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
+        for &rec in cell_records {
+            by_block.entry(rec.key.block).or_default().push(rec);
         }
 
-        let Some(prov) = &rec.provenance else {
-            continue;
+        let mut out = Self {
+            blocks_total: by_block.len(),
+            blocks_completed: 0,
+            invalidation: InvalidationState::Valid,
+            true_window_seconds: 0.0,
+            total_verified: 0,
+            total_false_success: 0,
+            resources: TrialResourceAccumulator::default(),
+            mem: CellMemoryHistories::default(),
+            block_rates: Vec::new(),
+            snapshots: Vec::new(),
+            f1_values: Vec::new(),
+            rouge_values: Vec::new(),
         };
 
-        // 1. Shipped Linux musl target for first-party binaries.
-        if first_party
-            && let Some(target) = prov.binary_target_triple.as_deref()
-            && target != SHIPPED_LINUX_MUSL_TARGET
-        {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::WrongBinaryTarget,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "first-party arm `{}` ran binary target `{target}` instead of shipped Linux musl target `{SHIPPED_LINUX_MUSL_TARGET}`",
-                    rec.key.arm
-                ),
-            });
-        }
+        for block_recs in by_block.values() {
+            let mut block_window_ms = 0.0_f64;
+            let mut block_verified = 0_u64;
+            let mut block_failed = false;
 
-        // 2. Linked fallback disallowed for publishable claims.
-        if prov.used_linked_fallback {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::LinkedFallbackDisallowed,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "arm `{}` fell back to in-process linked execution instead of the verified shipped binary",
-                    rec.key.arm
-                ),
-            });
-        }
-
-        // 3. Undeclared binary reuse (explicit flag or duplicate digest/path across distinct axes/arms).
-        if prov.undeclared_binary_reuse {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::UndeclaredBinaryReuse,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "arm `{}` recorded undeclared binary reuse across build axes or products",
-                    rec.key.arm
-                ),
-            });
-        }
-        let bin_key = prov
-            .binary_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                prov.binary_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(identity) = bin_key {
-            if let Some(&(prev_arm, prev_axis, prev_declared)) = binary_owners.get(identity) {
-                let distinct_owner = prev_arm != base_arm || prev_axis != rec.key.compile_axis;
-                if distinct_owner && !prev_declared && !prov.declared_shared_binary {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::UndeclaredBinaryReuse,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "undeclared binary reuse: `{identity}` was used for both `{prev_arm}:{}` and `{base_arm}:{}`",
-                            prev_axis.label(),
-                            rec.key.compile_axis.label()
-                        ),
-                    });
+            for &rec in block_recs {
+                out.invalidation = out.invalidation.combine(&rec.invalidation);
+                if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
+                    block_window_ms = rec.window_ms;
                 }
-            } else {
-                binary_owners.insert(
-                    identity.to_owned(),
-                    (base_arm, rec.key.compile_axis, prov.declared_shared_binary),
-                );
-            }
-        }
-
-        // 4. Executable cache evidence.
-        match &prov.executable_cache_evidence {
-            ExecutableCacheEvidence::Missing { reason } => {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` is missing executable cache evidence: {reason}",
-                        rec.key.arm
-                    ),
-                });
-            }
-            ExecutableCacheEvidence::Mismatched { requested, applied } => {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` executable cache mismatch: requested `{}`, applied `{}`",
-                        rec.key.arm,
-                        requested.label(),
-                        applied.label()
-                    ),
-                });
-            }
-            ExecutableCacheEvidence::Verified { applied, method } => {
-                if method.trim().is_empty() {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "arm `{}` reported verified executable cache without naming verification method",
-                            rec.key.arm
-                        ),
-                    });
-                } else if let Some(req) = prov.requested_executable_cache
-                    && req != PageCacheMode::Unchanged
-                    && *applied != req
-                {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "arm `{}` requested executable cache `{}`, but evidence verified `{}`",
-                            rec.key.arm,
-                            req.label(),
-                            applied.label()
-                        ),
-                    });
+                if rec.is_failed_or_disqualified() {
+                    block_failed = true;
+                }
+                if rec.is_verified_delivery() {
+                    block_verified = block_verified.saturating_add(rec.verified_results);
+                }
+                out.total_false_success = out
+                    .total_false_success
+                    .saturating_add(rec.false_success_count);
+                out.resources.record_trial(rec);
+                out.mem.record_trial(rec);
+                if let Some(snap) = &rec.latency_histogram {
+                    out.snapshots.push(snap);
+                }
+                if let Some(f1) = rec.extraction_f1 {
+                    out.f1_values.push((f1, 1.0));
+                }
+                if let Some(rouge) = rec.extraction_rouge_lsum {
+                    out.rouge_values.push((rouge, 1.0));
                 }
             }
-            ExecutableCacheEvidence::NotRequired => {
-                if let Some(req) = prov.requested_executable_cache
-                    && req != PageCacheMode::Unchanged
-                {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::MissingExecutableCacheEvidence,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "arm `{}` requested executable cache `{}` without verification evidence",
-                            rec.key.arm,
-                            req.label()
-                        ),
-                    });
-                }
+
+            let block_window_secs = block_window_ms / 1000.0;
+            out.true_window_seconds += block_window_secs;
+            out.total_verified = out.total_verified.saturating_add(block_verified);
+            if !block_failed {
+                out.blocks_completed += 1;
+            }
+            if block_window_secs > 0.0 && block_verified > 0 {
+                out.block_rates.push((
+                    block_verified as f64 / block_window_secs,
+                    block_verified as f64,
+                ));
             }
         }
-
-        // 5. Browser sandbox parity (per-trial contract and cross-arm pairing).
-        let observed_sb = prov
-            .observed_browser_sandbox
-            .clone()
-            .or_else(|| rec.rendered_lifetime.as_ref().map(|lt| lt.sandbox.clone()));
-        if let Some(expected_sb) = &prov.expected_browser_sandbox {
-            match &observed_sb {
-                Some(obs) if obs == expected_sb => {}
-                Some(obs) => {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "arm `{}` browser sandbox mismatch: expected `{expected_sb:?}`, observed `{obs:?}`",
-                            rec.key.arm
-                        ),
-                    });
-                }
-                None => {
-                    violations.push(ProvenanceViolation {
-                        kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
-                        arm: rec.key.arm.clone(),
-                        family: rec.family.clone(),
-                        message: format!(
-                            "arm `{}` missing observed browser sandbox evidence (expected `{expected_sb:?}`)",
-                            rec.key.arm
-                        ),
-                    });
-                }
-            }
-        }
-        let join_key = rec.planned_block_join_key();
-        if let Some(obs) = observed_sb {
-            pair_sandboxes
-                .entry(join_key.clone())
-                .or_default()
-                .push((rec.key.arm.as_str(), obs));
-        }
-
-        // 6. Declared guarantees vs required guarantees & matched pair parity.
-        let declared_set: BTreeSet<String> = prov
-            .declared_guarantees
-            .iter()
-            .map(|g| g.trim().to_ascii_lowercase())
-            .filter(|g| !g.is_empty())
-            .collect();
-        for req_g in &prov.required_guarantees {
-            let norm = req_g.trim().to_ascii_lowercase();
-            if !norm.is_empty() && !declared_set.contains(&norm) {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::MissingDeclaredGuarantees,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` omitted required guarantee `{req_g}` from declared_guarantees",
-                        rec.key.arm
-                    ),
-                });
-            }
-        }
-        if rec.key.guarantee_axis == GuaranteeAxis::Matched && !declared_set.is_empty() {
-            pair_matched_guarantees
-                .entry(join_key.clone())
-                .or_default()
-                .push((rec.key.arm.as_str(), declared_set));
-        }
-
-        // 7. Unavoidable extra clean-stop work must be included in reported totals.
-        if let Some(cs) = &prov.unavoidable_clean_stop_work {
-            if !cs.included_in_totals {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` excluded unavoidable clean-stop work ({}) from simple-visit totals",
-                        rec.key.arm, cs.reason
-                    ),
-                });
-            } else if cs.extra_wall_ms.is_finite()
-                && cs.extra_wall_ms > 0.0
-                && rec.wall_ms + 1e-9 < cs.extra_wall_ms
-            {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` reported wall_ms={:.3} smaller than unavoidable clean-stop extra_wall_ms={:.3}",
-                        rec.key.arm, rec.wall_ms, cs.extra_wall_ms
-                    ),
-                });
-            } else if let Some(cpu) = rec
-                .usage
-                .cpu
-                .copied_value()
-                .map(crate::types::CpuUsage::total_seconds)
-                && cs.extra_cpu_seconds.is_finite()
-                && cs.extra_cpu_seconds > 0.0
-                && cpu + 1e-9 < cs.extra_cpu_seconds
-            {
-                violations.push(ProvenanceViolation {
-                    kind: ProvenanceViolationKind::ExcludedCleanStopWork,
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    message: format!(
-                        "arm `{}` reported cpu_seconds={cpu:.4} smaller than unavoidable clean-stop extra_cpu_seconds={:.4}",
-                        rec.key.arm, cs.extra_cpu_seconds
-                    ),
-                });
-            }
-        }
-
-        // 8. Required recovery capability: exclude tools lacking required recovery.
-        if let Some(RecoveryCapability::Lacking { required, reason }) = &prov.recovery_capability {
-            if seen_excluded.insert((rec.key.arm.clone(), rec.family.clone())) {
-                excluded_tools.push(ExcludedRecoveryTool {
-                    arm: rec.key.arm.clone(),
-                    family: rec.family.clone(),
-                    required: required.clone(),
-                    reason: reason.clone(),
-                });
-            }
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::LackingRequiredRecovery,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "arm `{}` lacks required recovery `{required}` ({reason}) and must be excluded from comparative ranking",
-                    rec.key.arm
-                ),
-            });
-        }
-
-        // 9. Historical vs functional version-track separation.
-        if let Some(track) = prov.version_track {
-            family_version_tracks
-                .entry((
-                    rec.family.as_str(),
-                    rec.key.compile_axis,
-                    rec.key.guarantee_axis,
-                    rec.key.concurrency,
-                ))
-                .or_default()
-                .insert(track);
-        }
-
-        // 10. Default pacing override must preserve all non-pacing normal work.
-        if rec.key.guarantee_axis == GuaranteeAxis::Default
-            && let Some(ovr) = &prov.default_pacing_override
-            && (!ovr.normal_work_preserved || !ovr.weakened_non_pacing_controls.is_empty())
-        {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::UnauthorizedDefaultWorkWeakening,
-                arm: rec.key.arm.clone(),
-                family: rec.family.clone(),
-                message: format!(
-                    "arm `{}` at Default weakened non-pacing normal work (normal_work_preserved={}, weakened={:?})",
-                    rec.key.arm, ovr.normal_work_preserved, ovr.weakened_non_pacing_controls
-                ),
-            });
-        }
-
-        // 11. Independent cold/warm executable cache & document-cache state tracking per pair.
-        if prov.requested_executable_cache.is_some() || prov.document_cache_state.is_some() {
-            pair_cache_states
-                .entry(join_key)
-                .or_default()
-                .insert((prov.requested_executable_cache, prov.document_cache_state));
-        }
-
-        // 12. Spider HTTP allocator set tracking under identical guarantees.
-        if base_arm.eq_ignore_ascii_case("spider")
-            && is_spider_http_workload(&rec.family)
-            && let Some(alloc) = rec.key.allocator.as_deref()
-        {
-            spider_http_allocators
-                .entry((
-                    rec.family.as_str(),
-                    rec.key.guarantee_axis,
-                    rec.lifecycle,
-                    rec.key.workload_digest.as_str(),
-                    rec.key.concurrency,
-                ))
-                .or_default()
-                .insert(alloc.trim().to_ascii_lowercase());
-        }
-    }
-
-    // Cross-arm pair checks.
-    for (join_key, entries) in pair_sandboxes {
-        if let Some((_, first)) = entries.first()
-            && let Some((other_arm, other_sb)) = entries.iter().find(|(_, sb)| sb != first)
-        {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::MismatchedBrowserSandbox,
-                arm: (*other_arm).to_owned(),
-                family: join_key.family.clone().unwrap_or_default(),
-                message: format!(
-                    "paired block {} has mismatched browser sandbox states (`{first:?}` vs `{other_sb:?}`)",
-                    join_key.block
-                ),
-            });
-        }
-    }
-
-    for (join_key, entries) in pair_matched_guarantees {
-        if let Some((first_arm, first_set)) = entries.first()
-            && let Some((other_arm, other_set)) = entries.iter().find(|(_, s)| s != first_set)
-        {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::MissingDeclaredGuarantees,
-                arm: (*other_arm).to_owned(),
-                family: join_key.family.clone().unwrap_or_default(),
-                message: format!(
-                    "matched pair block {} has unequal declared guarantees (`{first_arm}`={first_set:?} vs `{other_arm}`={other_set:?})",
-                    join_key.block
-                ),
-            });
-        }
-    }
-
-    for (join_key, states) in pair_cache_states {
-        if states.len() > 1 {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::MixedCacheStates,
-                arm: "pair".to_owned(),
-                family: join_key.family.clone().unwrap_or_default(),
-                message: format!(
-                    "block {} mixes independent executable/document cache states: {states:?}",
-                    join_key.block
-                ),
-            });
-        }
-    }
-
-    for ((family, compile_axis, guarantee_axis, concurrency), tracks) in family_version_tracks {
-        if tracks.len() > 1 {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::MixedVersionTrack,
-                arm: "all".to_owned(),
-                family: family.to_owned(),
-                message: format!(
-                    "family `{family}` ({}/{}/c{concurrency}) mixes historical and functional versions: {tracks:?}",
-                    compile_axis.label(),
-                    guarantee_axis.label()
-                ),
-            });
-        }
-    }
-
-    for ((family, guarantee_axis, lifecycle, _, concurrency), observed) in spider_http_allocators {
-        let missing: Vec<&str> = SPIDER_REQUIRED_HTTP_ALLOCATORS
-            .iter()
-            .copied()
-            .filter(|req| !observed.contains(*req))
-            .collect();
-        if !missing.is_empty() {
-            violations.push(ProvenanceViolation {
-                kind: ProvenanceViolationKind::IncompleteSpiderAllocatorSet,
-                arm: "spider".to_owned(),
-                family: family.to_owned(),
-                message: format!(
-                    "claimed Spider HTTP row `{family}` ({}/{}/c{concurrency}) must show all of {:?} under identical guarantees; missing {missing:?}",
-                    guarantee_axis.label(),
-                    lifecycle.label(),
-                    SPIDER_REQUIRED_HTTP_ALLOCATORS
-                ),
-            });
-        }
-    }
-
-    let claim_eligible = violations.is_empty();
-    let publishable = execution_class.publishable() && claim_eligible;
-    let preserved_exploratory_trials = if execution_class == ExecutionClass::DevIsolated {
-        active.len()
-    } else {
-        0
-    };
-
-    ProvenanceAudit {
-        execution_class,
-        publishable,
-        claim_eligible,
-        preserved_exploratory_trials,
-        violations,
-        excluded_tools,
+        out
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "cell aggregation computes all four ADR 0025 views, separated memory histories, and external service charges in one pass over canonically grouped blocks"
-)]
 #[expect(
     clippy::cast_precision_loss,
     reason = "verified result counts and block counts fit well within f64 exact integer precision"
@@ -1492,127 +1211,21 @@ fn aggregate_cell_view(
     let product = cell_records
         .first()
         .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
+    let rollup = CellBlockRollup::accumulate(cell_records);
+    let latency_quantiles = merge_histograms(&rollup.snapshots)?;
 
-    let mut by_block: BTreeMap<u32, Vec<&Layer3TrialRecord>> = BTreeMap::new();
-    for &rec in cell_records {
-        by_block.entry(rec.key.block).or_default().push(rec);
-    }
-
-    let blocks_total = by_block.len();
-    let mut blocks_completed = 0usize;
-    let mut invalidation = InvalidationState::Valid;
-    let mut true_window_seconds = 0.0_f64;
-    let mut total_verified = 0_u64;
-    let mut total_false_success = 0_u64;
-    let mut resources = TrialResourceAccumulator::default();
-    let mut peak_memory_bytes: Option<u64> = None;
-    let mut first_absent_peak: Option<Metric<u64>> = None;
-    let mut missing_peak_among = false;
-    let mut peak_sum_pss: Option<u64> = None;
-    let mut first_absent_pss: Option<Metric<u64>> = None;
-    let mut missing_pss_among = false;
-    let mut peak_cgroup: Option<u64> = None;
-    let mut first_absent_cgroup: Option<Metric<u64>> = None;
-    let mut missing_cgroup_among = false;
-    let mut peak_max_rss: Option<u64> = None;
-    let mut first_absent_max_rss: Option<Metric<u64>> = None;
-    let mut missing_max_rss_among = false;
-    let mut peak_idle: Option<u64> = None;
-    let mut first_absent_idle: Option<Metric<u64>> = None;
-    let mut missing_idle_among = false;
-    let mut block_rates: Vec<(f64, f64)> = Vec::new();
-    let mut snapshots: Vec<&HdrHistogramSnapshot> = Vec::new();
-    let mut f1_values: Vec<(f64, f64)> = Vec::new();
-    let mut rouge_values: Vec<(f64, f64)> = Vec::new();
-
-    for block_recs in by_block.values() {
-        let mut block_window_ms = 0.0_f64;
-        let mut block_verified = 0_u64;
-        let mut block_failed = false;
-
-        for &rec in block_recs {
-            invalidation = invalidation.combine(&rec.invalidation);
-            if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
-                block_window_ms = rec.window_ms;
-            }
-            if rec.is_failed_or_disqualified() {
-                block_failed = true;
-            }
-            if rec.is_verified_delivery() {
-                block_verified = block_verified.saturating_add(rec.verified_results);
-            }
-            total_false_success = total_false_success.saturating_add(rec.false_success_count);
-            resources.record_trial(rec);
-            accumulate_peak_u64(
-                &mut peak_memory_bytes,
-                &mut first_absent_peak,
-                &mut missing_peak_among,
-                &rec.usage.peak_memory_bytes,
-            );
-            accumulate_peak_u64(
-                &mut peak_sum_pss,
-                &mut first_absent_pss,
-                &mut missing_pss_among,
-                &rec.usage.memory_sample.sum_pss_bytes,
-            );
-            accumulate_peak_u64(
-                &mut peak_cgroup,
-                &mut first_absent_cgroup,
-                &mut missing_cgroup_among,
-                &rec.usage.memory_sample.cgroup_peak_bytes,
-            );
-            accumulate_peak_u64(
-                &mut peak_max_rss,
-                &mut first_absent_max_rss,
-                &mut missing_max_rss_among,
-                &rec.usage.memory_sample.max_rss_bytes,
-            );
-            accumulate_peak_u64(
-                &mut peak_idle,
-                &mut first_absent_idle,
-                &mut missing_idle_among,
-                &rec.usage.memory_sample.idle_memory_bytes,
-            );
-            if let Some(snap) = &rec.latency_histogram {
-                snapshots.push(snap);
-            }
-            if let Some(f1) = rec.extraction_f1 {
-                f1_values.push((f1, 1.0));
-            }
-            if let Some(rouge) = rec.extraction_rouge_lsum {
-                rouge_values.push((rouge, 1.0));
-            }
-        }
-
-        let block_window_secs = block_window_ms / 1000.0;
-        true_window_seconds += block_window_secs;
-        total_verified = total_verified.saturating_add(block_verified);
-        if !block_failed {
-            blocks_completed += 1;
-        }
-        if block_window_secs > 0.0 && block_verified > 0 {
-            block_rates.push((
-                block_verified as f64 / block_window_secs,
-                block_verified as f64,
-            ));
-        }
-    }
-
-    let throughput_verified_per_sec = if true_window_seconds > 0.0 {
-        total_verified as f64 / true_window_seconds
+    let throughput_verified_per_sec = if rollup.true_window_seconds > 0.0 {
+        rollup.total_verified as f64 / rollup.true_window_seconds
     } else {
         0.0
     };
-    let harmonic_mean_rate_per_sec = weighted_harmonic_mean(&block_rates);
-    let latency_quantiles = merge_histograms(&snapshots)?;
-
     let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
-        if total_verified > 0 {
-            let v = total_verified as f64;
-            let cpu_v = resources.total_cpu_seconds().map(|c| c / v);
-            let ram_v = resources.total_ram_gb_seconds().map(|r| r / v);
+        if rollup.total_verified > 0 {
+            let v = rollup.total_verified as f64;
+            let cpu_v = rollup.resources.total_cpu_seconds().map(|c| c / v);
+            let ram_v = rollup.resources.total_ram_gb_seconds().map(|r| r / v);
             (
-                Some((true_window_seconds * 1000.0) / v),
+                Some((rollup.true_window_seconds * 1000.0) / v),
                 cpu_v,
                 ram_v,
                 cpu_v.map(|c| c * 1000.0),
@@ -1621,66 +1234,8 @@ fn aggregate_cell_view(
         } else {
             (None, None, None, None, None)
         };
-    let peak_memory_metric = finalize_peak_u64(
-        peak_memory_bytes,
-        first_absent_peak,
-        missing_peak_among,
-        "peak_memory_bytes",
-    );
-    let peak_sum_pss_metric = finalize_peak_u64(
-        peak_sum_pss,
-        first_absent_pss,
-        missing_pss_among,
-        "sum_pss_bytes",
-    );
-    let cgroup_peak_metric = finalize_peak_u64(
-        peak_cgroup,
-        first_absent_cgroup,
-        missing_cgroup_among,
-        "cgroup_peak_bytes",
-    );
-    let max_child_rss_metric = finalize_peak_u64(
-        peak_max_rss,
-        first_absent_max_rss,
-        missing_max_rss_among,
-        "max_rss_bytes",
-    );
-    let idle_memory_metric = finalize_peak_u64(
-        peak_idle,
-        first_absent_idle,
-        missing_idle_among,
-        "idle_memory_bytes",
-    );
-
-    let dedicated_usd_per_1k = match (rate_card.dedicated_host_usd_per_hour, total_verified) {
-        (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 && true_window_seconds > 0.0 => {
-            let total_usd = (true_window_seconds / 3600.0) * hr;
-            CostValue::Usd((total_usd / v as f64) * 1000.0)
-        }
-        _ => CostValue::unknown(),
-    };
-
-    let density_usd_per_1k = match (
-        rate_card.usd_per_cpu_second,
-        rate_card.usd_per_ram_gb_second,
-        cpu_per_1k,
-        ram_per_1k,
-    ) {
-        (Some(cpu_rate), Some(ram_rate), Some(c1k), Some(r1k))
-            if cpu_rate.is_finite()
-                && cpu_rate >= 0.0
-                && ram_rate.is_finite()
-                && ram_rate >= 0.0 =>
-        {
-            CostValue::Usd(c1k * cpu_rate + r1k * ram_rate)
-        }
-        _ => CostValue::unknown(),
-    };
-
-    let external_service_charges = resources.external_service_view(total_verified);
-
-    let completion_rate = if blocks_total > 0 {
-        blocks_completed as f64 / blocks_total as f64
+    let completion_rate = if rollup.blocks_total > 0 {
+        rollup.blocks_completed as f64 / rollup.blocks_total as f64
     } else {
         0.0
     };
@@ -1700,41 +1255,47 @@ fn aggregate_cell_view(
         concurrency: key.concurrency,
         network_profile: key.network_profile,
         arm: key.arm.to_owned(),
-        blocks_total,
-        blocks_completed,
+        blocks_total: rollup.blocks_total,
+        blocks_completed: rollup.blocks_completed,
         completion_rate,
-        feasibility: FeasibilityStatus::from_counts(blocks_completed, blocks_total),
-        invalidation,
+        feasibility: FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total),
+        invalidation: rollup.invalidation,
         rate_card_version: rate_card.version.clone(),
         view1_raw: RawView {
             throughput_verified_per_sec,
-            harmonic_mean_rate_per_sec,
-            true_window_seconds,
-            verified_results: total_verified,
-            false_success_count: total_false_success,
+            harmonic_mean_rate_per_sec: weighted_harmonic_mean(&rollup.block_rates),
+            true_window_seconds: rollup.true_window_seconds,
+            verified_results: rollup.total_verified,
+            false_success_count: rollup.total_false_success,
             latency_quantiles,
         },
         view2_per_verified: PerVerifiedView {
             wall_ms_per_verified,
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
-            peak_memory_bytes: peak_memory_metric,
-            peak_sum_pss_bytes: peak_sum_pss_metric,
-            cgroup_peak_bytes: cgroup_peak_metric,
-            max_child_rss_bytes: max_child_rss_metric,
-            idle_memory_bytes: idle_memory_metric,
+            peak_memory_bytes: rollup.mem.peak_memory.finalize("peak_memory_bytes"),
+            peak_sum_pss_bytes: rollup.mem.peak_sum_pss.finalize("sum_pss_bytes"),
+            cgroup_peak_bytes: rollup.mem.cgroup_peak.finalize("cgroup_peak_bytes"),
+            max_child_rss_bytes: rollup.mem.max_child_rss.finalize("max_rss_bytes"),
+            idle_memory_bytes: rollup.mem.idle_memory.finalize("idle_memory_bytes"),
         },
         view3_dedicated_host: DedicatedHostView {
-            dedicated_host_seconds: true_window_seconds,
-            usd_per_1k_verified: dedicated_usd_per_1k,
+            dedicated_host_seconds: rollup.true_window_seconds,
+            usd_per_1k_verified: dedicated_host_usd_per_1k(
+                rate_card,
+                rollup.true_window_seconds,
+                rollup.total_verified,
+            ),
         },
         view4_compute_density: ComputeDensityView {
             cpu_seconds_per_1k_verified: cpu_per_1k,
             ram_gb_seconds_per_1k_verified: ram_per_1k,
-            usd_per_1k_verified: density_usd_per_1k,
+            usd_per_1k_verified: compute_density_usd_per_1k(rate_card, cpu_per_1k, ram_per_1k),
         },
-        external_service_charges,
-        mean_extraction_f1: weighted_arithmetic_mean(&f1_values),
-        mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rouge_values),
+        external_service_charges: rollup
+            .resources
+            .external_service_view(rollup.total_verified),
+        mean_extraction_f1: weighted_arithmetic_mean(&rollup.f1_values),
+        mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rollup.rouge_values),
     })
 }

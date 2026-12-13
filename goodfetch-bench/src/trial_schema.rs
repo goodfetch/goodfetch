@@ -375,6 +375,20 @@ impl Layer3TrialRecord {
         crate::types::is_descriptive_site_ledger_family(&self.family)
     }
 
+    /// Returns `true` when an attached `action_witness` recorded an invalid
+    /// observation, plan-count mismatch, forced-dispatch contract violation,
+    /// site-contradicted success, or tool failure (`#4791`).
+    #[must_use]
+    pub fn has_action_witness_failure(&self) -> bool {
+        self.action_witness.as_ref().is_some_and(|v| {
+            !v.forced_dispatch_contract_ok
+                || v.totals.invalid_observation > 0
+                || !v.totals.reconciles_to_plan()
+                || v.totals.reported_success_contradicted_by_site > 0
+                || v.totals.tool_failed > 0
+        })
+    }
+
     /// Returns `true` when this trial passed correctness, witness, and teardown
     /// checks without failing or timing out, so its `verified_results` may enter
     /// the verified delivery divisor (`#4789`).
@@ -384,13 +398,15 @@ impl Layer3TrialRecord {
             && self.same_work_ok
             && self.oracle_ok
             && self.witness_eligibility.is_eligible()
+            && !self.has_action_witness_failure()
             && self.failed_reason.is_none()
             && self.surviving_children == 0
             && self.verified_results > 0
     }
 
     /// Returns `true` when the trial failed, timed out, violated `same_work`,
-    /// failed the independent oracle, or leaked surviving child processes.
+    /// failed the independent oracle, failed action witness verification, or
+    /// leaked surviving child processes.
     ///
     /// Such blocks are never retried (`watch::retried` is deleted) and enter
     /// paired-block inference with worst rank alongside completion rate.
@@ -400,6 +416,7 @@ impl Layer3TrialRecord {
             || !self.same_work_ok
             || !self.oracle_ok
             || !self.witness_eligibility.is_eligible()
+            || self.has_action_witness_failure()
             || self.failed_reason.is_some()
             || self.surviving_children > 0
             || self.verified_results == 0

@@ -279,6 +279,18 @@ pub struct CalibrationConfig {
     pub alpha: f64,
     /// Calibrated `adblock` median-of-3 Callgrind tolerance percentage.
     pub adblock_callgrind_tolerance_pct: f64,
+    /// Number of A/A sign-flip replicates evaluated during calibration (required `>= 299` for strict Baseline 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_replicates_tested: Option<usize>,
+    /// False positives observed across the A/A calibration replicates (required `== 0` for strict Baseline 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_false_positives: Option<usize>,
+    /// Whether strict `0/299` A/A calibration passed on the quiet host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_zero_false_positives_met: Option<bool>,
+    /// Variance-derived paired block floor recorded during calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_blocks: Option<u32>,
 }
 
 impl CalibrationConfig {

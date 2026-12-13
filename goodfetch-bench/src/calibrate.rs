@@ -578,6 +578,10 @@ pub fn run_calibrate_aa_with_backend(
         counted_work_rope_delta: ROPE_DELTA_COUNTED_WORK,
         alpha: req.alpha,
         adblock_callgrind_tolerance_pct: adblock_tol,
+        aa_replicates_tested: Some(intra_binary_aa.replicates_tested),
+        aa_false_positives: Some(intra_binary_aa.false_positives),
+        aa_zero_false_positives_met: Some(intra_binary_aa.zero_false_positives_target_met),
+        variance_blocks: Some(derived_params.blocks),
     };
 
     let self_check = run_calibration_self_checks(
@@ -826,22 +830,6 @@ pub fn evaluate_intra_binary_aa_with_metric(
         sigma_exec,
         invalidated_host_blocks,
     }
-}
-
-/// Evaluates one paired A/A log-ratio series through the production
-/// [`compare_paired_blocks`] `Standing` evaluator (throughput).
-#[cfg(test)]
-fn evaluate_aa_standing_series(
-    campaign: &str,
-    pair_log_ratios: &[f64],
-    stats_cfg: &PairedStatsConfig,
-) -> StandingVerdict {
-    evaluate_aa_standing_series_with_metric(
-        campaign,
-        pair_log_ratios,
-        PrimaryMetric::ThroughputVerifiedPerSec,
-        stats_cfg,
-    )
 }
 
 /// Evaluates one paired A/A favorable log-ratio series for `metric` through
@@ -1303,11 +1291,6 @@ mod tests {
         );
         assert!((derived.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
 
-        let mut stats_cfg =
-            PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(derived.rope_delta);
-        stats_cfg.alpha = 0.05;
-        stats_cfg.correction = CorrectionMode::HolmBonferroni;
-
         // True 6% regression (`ln(0.94) ~= -0.06188`) with elevated symmetric per-block noise.
         let base_shift = 0.94_f64.ln();
         let noisy_regression: Vec<f64> = [
@@ -1318,7 +1301,8 @@ mod tests {
         .map(|&noise| base_shift + noise)
         .collect();
         let verdict_noisy =
-            evaluate_aa_standing_series("high-var-6pct-reg", &noisy_regression, &stats_cfg);
+            evaluate_intra_binary_aa(&noisy_regression, derived.rope_delta, 0.05, 4178, 0)
+                .observed_standing;
         assert!(
             matches!(
                 verdict_noisy,
@@ -1336,7 +1320,8 @@ mod tests {
         .map(|&noise| base_shift + noise)
         .collect();
         let verdict_moderate =
-            evaluate_aa_standing_series("mod-var-6pct-reg", &moderate_regression, &stats_cfg);
+            evaluate_intra_binary_aa(&moderate_regression, derived.rope_delta, 0.05, 4178, 0)
+                .observed_standing;
         assert_eq!(
             verdict_moderate,
             StandingVerdict::Behind,

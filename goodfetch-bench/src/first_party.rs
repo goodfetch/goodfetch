@@ -1350,6 +1350,24 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
         spec.concurrency,
         transport,
     );
+    if spec.guarantee_axis == GuaranteeAxis::Default {
+        let pacing_override = crate::types::DefaultPacingOverride {
+            declared_delay_ms: Some(0),
+            declared_domain_concurrency: Some(spec.concurrency.max(1)),
+            normal_work_preserved: true,
+            weakened_non_pacing_controls: Vec::new(),
+        };
+        if let Err(violations) = validate_foxhound_default_settings_preserve_normal_work(
+            &cfg.settings_json,
+            &pacing_override,
+        ) {
+            return Err(MicroError::InvalidArgument(format!(
+                "Default Foxhound settings weakened normal work for scenario `{}`: {}",
+                spec.scenario,
+                violations.join("; ")
+            )));
+        }
+    }
     let rendered_identity = if spec.scenario == "rendered" {
         Some(rendered_identity_from_spec(spec, &mut cfg.settings_json)?)
     } else {

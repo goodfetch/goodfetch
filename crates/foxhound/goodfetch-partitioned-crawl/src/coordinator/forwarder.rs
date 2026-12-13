@@ -379,7 +379,7 @@ impl ForwarderHandle {
         }
     }
 
-    fn fail_closed_post_exit(&self, items: Vec<ForwardedItem>) {
+    fn fail_closed_post_exit(&self, items: &[ForwardedItem]) {
         let newly_recorded = {
             let mut guard = self.state.lock();
             guard.closed = true;
@@ -492,11 +492,11 @@ impl PartitionRouter for LivePartitionRouter {
                     self.handle.push_overflow_inbox(items);
                 }
                 Err(mpsc::error::TrySendError::Closed(items)) => {
-                    self.handle.fail_closed_post_exit(items);
+                    self.handle.fail_closed_post_exit(&items);
                 }
             }
         } else if let Err(mpsc::error::SendError(items)) = self.outbound.blocking_send(items) {
-            self.handle.fail_closed_post_exit(items);
+            self.handle.fail_closed_post_exit(&items);
         }
     }
 
@@ -774,35 +774,38 @@ impl OutboxDb {
     }
 
     fn read_unloaded(
-        &self,
+        &mut self,
         loaded_seqs: &BTreeSet<u64>,
         limit: usize,
-    ) -> Vec<(u64, ForwardedLink)> {
+    ) -> Result<Vec<(u64, ForwardedLink)>, String> {
+        self.ensure_open()?;
         let Some(conn) = self.conn.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        conn.prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|iter| {
-                    iter.flatten()
-                        .filter_map(|(seq_i64, json)| {
-                            let seq = u64::try_from(seq_i64).ok()?;
-                            if loaded_seqs.contains(&seq) {
-                                return None;
-                            }
-                            let link = serde_json::from_str::<ForwardedLink>(&json).ok()?;
-                            Some((seq, link))
-                        })
-                        .take(limit)
-                        .collect()
-                })
+        let mut stmt = conn
+            .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
+            .map_err(|e| format!("prepare forward outbox scan: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
-            .unwrap_or_default()
+            .map_err(|e| format!("query forward outbox scan: {e}"))?;
+        let mut out = Vec::with_capacity(limit);
+        for row in rows {
+            let (seq_i64, json) = row.map_err(|e| format!("read forward outbox row: {e}"))?;
+            let seq = u64::try_from(seq_i64)
+                .map_err(|_| format!("invalid negative outbox seq `{seq_i64}`"))?;
+            if loaded_seqs.contains(&seq) {
+                continue;
+            }
+            let link = serde_json::from_str::<ForwardedLink>(&json)
+                .map_err(|e| format!("decode forward outbox row {seq}: {e}"))?;
+            out.push((seq, link));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn scan_domains(&self, target_filter: Option<(u32, &PartitionMap)>) -> BTreeSet<String> {
@@ -874,7 +877,7 @@ impl OutboxStore {
         &self,
         loaded_seqs: BTreeSet<u64>,
         limit: usize,
-    ) -> Vec<(u64, ForwardedLink)> {
+    ) -> Result<Vec<(u64, ForwardedLink)>, String> {
         let db = Arc::clone(&self.db);
         self.blocking
             .run(move || db.lock().read_unloaded(&loaded_seqs, limit))
@@ -892,6 +895,26 @@ impl OutboxStore {
     }
 }
 
+/// Terminal failure when [`ForwardOutbox`] cannot durably spill or reload
+/// links exceeding in-memory `CreditWindow` or memory-budget bounds (#4478).
+#[derive(Clone, Debug)]
+pub(super) struct SpillFailure {
+    pub(super) reason: &'static str,
+    pub(super) detail: String,
+    pub(super) dropped_count: usize,
+    pub(super) dropped_domains: BTreeSet<String>,
+}
+
+impl SpillFailure {
+    fn with_local_items(mut self, local_items: &[(u64, ForwardedLink)]) -> Self {
+        self.dropped_count = self.dropped_count.saturating_add(local_items.len());
+        for (_, link) in local_items {
+            self.dropped_domains.insert(link.domain_key.clone());
+        }
+        self
+    }
+}
+
 /// Durable + memory-bounded outbound link queue with SQLite spill (#4478).
 pub(super) struct ForwardOutbox {
     policy: ForwardDurabilityPolicy,
@@ -900,6 +923,9 @@ pub(super) struct ForwardOutbox {
     windows: BTreeMap<u32, TargetQueue>,
     in_memory_bytes: usize,
     loaded_seqs: BTreeSet<u64>,
+    /// Seqs currently tracked in memory (in `windows` or handed out as
+    /// `local_items`) that have NOT yet been persisted to SQLite.
+    unpersisted_loaded: BTreeSet<u64>,
     spilled_count: usize,
     /// Domain keys currently represented in in-memory windows per target.
     in_memory_domains: BTreeMap<u64, String>,
@@ -927,6 +953,7 @@ impl ForwardOutbox {
             windows: BTreeMap::new(),
             in_memory_bytes: 0,
             loaded_seqs: BTreeSet::new(),
+            unpersisted_loaded: BTreeSet::new(),
             spilled_count: 0,
             in_memory_domains: BTreeMap::new(),
         };
@@ -936,8 +963,10 @@ impl ForwardOutbox {
         {
             outbox.spilled_count = count;
             outbox.next_seq = max_seq.saturating_add(1);
-            if outbox.spilled_count > 0 {
-                local_items = outbox.refill_from_spill(map, local_partition).await;
+            if outbox.spilled_count > 0
+                && let Ok(recovered_local) = outbox.refill_from_spill(map, local_partition).await
+            {
+                local_items = recovered_local;
             }
         }
         (outbox, local_items)
@@ -963,18 +992,76 @@ impl ForwardOutbox {
         store.delete_seqs(seqs.to_vec()).await;
     }
 
+    /// Persists any unpersisted `overflow` items to SQLite (even under
+    /// `durability=off`) before incrementing `spilled_count`. If no spill store
+    /// is configured or the SQLite write fails, fails closed without bumping
+    /// `spilled_count` so links are never silently lost and the drain loop
+    /// cannot enter a 0-sleep livelock (#4478).
+    async fn persist_or_fail_spill_overflow(
+        &mut self,
+        overflow: Vec<(u64, ForwardedLink)>,
+    ) -> Result<(), SpillFailure> {
+        if overflow.is_empty() {
+            return Ok(());
+        }
+        let mut already_persisted = 0_usize;
+        let mut need_persist = Vec::new();
+        for (seq, link) in overflow {
+            if self.unpersisted_loaded.contains(&seq) {
+                need_persist.push((seq, link));
+            } else {
+                already_persisted = already_persisted.saturating_add(1);
+            }
+        }
+        if already_persisted > 0 {
+            self.spilled_count = self.spilled_count.saturating_add(already_persisted);
+        }
+        if need_persist.is_empty() {
+            return Ok(());
+        }
+        let persist_count = need_persist.len();
+        let persist_seqs: Vec<u64> = need_persist.iter().map(|(seq, _)| *seq).collect();
+        let domains: BTreeSet<String> = need_persist
+            .iter()
+            .map(|(_, link)| link.domain_key.clone())
+            .collect();
+        match self.persist_entries(need_persist).await {
+            Ok(()) => {
+                for seq in persist_seqs {
+                    self.unpersisted_loaded.remove(&seq);
+                }
+                self.spilled_count = self.spilled_count.saturating_add(persist_count);
+                Ok(())
+            }
+            Err(error) => {
+                for seq in persist_seqs {
+                    self.unpersisted_loaded.remove(&seq);
+                }
+                Err(SpillFailure {
+                    reason: "outbox_spill_failed",
+                    detail: format!(
+                        "failed spilling {persist_count} overflow forwarded link(s) to outbox: {error}"
+                    ),
+                    dropped_count: persist_count,
+                    dropped_domains: domains,
+                })
+            }
+        }
+    }
+
     /// Enqueues newly discovered items, persisting under the effective
     /// durability policy and spilling excess items to SQLite whenever the
     /// memory budget (or per-target `CreditWindow` cap) would be exceeded.
-    /// Returns any items already owned by `local_partition` under `map`.
+    /// Returns any items already owned by `local_partition` under `map`, or a
+    /// terminal [`SpillFailure`] if overflow links could not be spilled.
     pub(super) async fn enqueue(
         &mut self,
         items: Vec<ForwardedItem>,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Vec<(u64, ForwardedLink)> {
+    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
         if items.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut assigned: Vec<(u64, ForwardedLink)> = Vec::with_capacity(items.len());
         for item in items {
@@ -982,15 +1069,23 @@ impl ForwardOutbox {
             self.next_seq = self.next_seq.saturating_add(1);
             assigned.push((seq, item_into_link(item)));
         }
-        if self.policy.persist_pending
-            && self.store.is_some()
-            && let Err(error) = self.persist_entries(assigned.clone()).await
-        {
-            tracing::warn!(%error, "failed persisting pending forwarded links to outbox");
-        }
+        let batch_persisted = if self.policy.persist_pending && self.store.is_some() {
+            match self.persist_entries(assigned.clone()).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "failed persisting pending forwarded links to outbox");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let mut to_spill_only: Vec<(u64, ForwardedLink)> = Vec::new();
         let mut local_items: Vec<(u64, ForwardedLink)> = Vec::new();
         for (seq, link) in assigned {
+            if !batch_persisted {
+                self.unpersisted_loaded.insert(seq);
+            }
             let owner = map.owner_of(&link.domain_key).partition;
             if owner == local_partition {
                 local_items.push((seq, link));
@@ -1018,17 +1113,13 @@ impl ForwardOutbox {
                 to_spill_only.push((seq, link));
             }
         }
-        if !to_spill_only.is_empty() {
-            let spill_len = to_spill_only.len();
-            if !self.policy.persist_pending
-                && self.store.is_some()
-                && let Err(error) = self.persist_entries(to_spill_only).await
-            {
-                tracing::warn!(%error, "failed spilling excess forwarded links to outbox");
+        if let Err(err) = self.persist_or_fail_spill_overflow(to_spill_only).await {
+            for (seq, _) in &local_items {
+                self.unpersisted_loaded.remove(seq);
             }
-            self.spilled_count = self.spilled_count.saturating_add(spill_len);
+            return Err(err.with_local_items(&local_items));
         }
-        local_items
+        Ok(local_items)
     }
 
     /// Reloads spilled links from SQLite into in-memory windows as budget and
@@ -1038,26 +1129,56 @@ impl ForwardOutbox {
         &mut self,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Vec<(u64, ForwardedLink)> {
+    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
         if self.spilled_count == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let zero_budget = self.policy.memory_budget_bytes == 0;
         if zero_budget && !self.loaded_seqs.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if !zero_budget && self.in_memory_bytes >= self.policy.memory_budget_bytes {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(store) = self.store.as_ref() else {
-            return Vec::new();
+            return Err(SpillFailure {
+                reason: "outbox_spill_failed",
+                detail: format!(
+                    "outbox expected {} spilled link(s) with no spill store configured",
+                    self.spilled_count
+                ),
+                dropped_count: 0,
+                dropped_domains: BTreeSet::new(),
+            });
         };
         let limit = if zero_budget {
             MAX_BATCH_LINKS
         } else {
             MAX_BATCH_LINKS * 4
         };
-        let rows = store.read_unloaded(self.loaded_seqs.clone(), limit).await;
+        let rows = store
+            .read_unloaded(self.loaded_seqs.clone(), limit)
+            .await
+            .map_err(|error| SpillFailure {
+                reason: "outbox_spill_failed",
+                detail: format!(
+                    "failed reloading {} spilled forwarded link(s) from outbox: {error}",
+                    self.spilled_count
+                ),
+                dropped_count: 0,
+                dropped_domains: BTreeSet::new(),
+            })?;
+        if rows.is_empty() {
+            return Err(SpillFailure {
+                reason: "outbox_spill_failed",
+                detail: format!(
+                    "outbox expected {} spilled link(s) but SQLite returned no unloaded rows",
+                    self.spilled_count
+                ),
+                dropped_count: 0,
+                dropped_domains: BTreeSet::new(),
+            });
+        }
 
         let mut local_items = Vec::new();
         for (seq, link) in rows {
@@ -1086,11 +1207,17 @@ impl ForwardOutbox {
                 self.spilled_count = self.spilled_count.saturating_sub(1);
             }
         }
-        local_items
+        Ok(local_items)
     }
 
     pub(super) fn target_ids(&self) -> Vec<u32> {
         self.windows.keys().copied().collect()
+    }
+
+    pub(super) fn target_has_unacked(&self, target: u32) -> bool {
+        self.windows
+            .get(&target)
+            .is_some_and(TargetQueue::has_unacked)
     }
 
     pub(super) fn take_batch(&mut self, target: u32) -> Option<(Vec<u64>, Vec<ForwardedLink>)> {
@@ -1104,11 +1231,15 @@ impl ForwardOutbox {
         let (seqs, freed_bytes) = queue.acknowledge(credits_granted);
         let acked_count = seqs.len();
         self.in_memory_bytes = self.in_memory_bytes.saturating_sub(freed_bytes);
-        for seq in &seqs {
-            self.loaded_seqs.remove(seq);
-            self.in_memory_domains.remove(seq);
+        let mut persisted_seqs = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            self.loaded_seqs.remove(&seq);
+            self.in_memory_domains.remove(&seq);
+            if !self.unpersisted_loaded.remove(&seq) {
+                persisted_seqs.push(seq);
+            }
         }
-        self.delete_seqs(&seqs).await;
+        self.delete_seqs(&persisted_seqs).await;
         acked_count
     }
 
@@ -1117,31 +1248,42 @@ impl ForwardOutbox {
     /// `outbox` under `local_partition` so `total_unacked_count()`,
     /// `domains_for_target()`, and `all_unacked_domains()` remain exact and
     /// ownership can be re-resolved off the ended local Partition (#4478).
-    pub(super) fn restore_local_unadmitted(
+    /// Persists any `CreditWindow` overflow to SQLite (even on `durability=off`)
+    /// or returns a terminal [`SpillFailure`].
+    pub(super) async fn restore_local_unadmitted(
         &mut self,
         local_partition: u32,
         items: Vec<(u64, ForwardedLink)>,
-    ) {
+    ) -> Result<(), SpillFailure> {
+        let mut spill_overflow = Vec::new();
         for (seq, link) in items {
             let est_bytes = estimate_link_bytes(&link);
             let domain_key = link.domain_key.clone();
             let queue = self.windows.entry(local_partition).or_default();
-            if queue.push(seq, link, est_bytes).is_ok() {
-                self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
-                self.loaded_seqs.insert(seq);
-                self.in_memory_domains.insert(seq, domain_key);
-            } else {
-                self.spilled_count = self.spilled_count.saturating_add(1);
+            match queue.push(seq, link, est_bytes) {
+                Ok(()) => {
+                    self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+                    self.loaded_seqs.insert(seq);
+                    self.in_memory_domains.insert(seq, domain_key);
+                }
+                Err(overflow_link) => {
+                    spill_overflow.push((seq, *overflow_link));
+                }
             }
         }
+        self.persist_or_fail_spill_overflow(spill_overflow).await
     }
 
     pub(super) async fn mark_local_admitted(&mut self, seqs: &[u64]) {
-        for seq in seqs {
-            self.loaded_seqs.remove(seq);
-            self.in_memory_domains.remove(seq);
+        let mut persisted_seqs = Vec::with_capacity(seqs.len());
+        for &seq in seqs {
+            self.loaded_seqs.remove(&seq);
+            self.in_memory_domains.remove(&seq);
+            if !self.unpersisted_loaded.remove(&seq) {
+                persisted_seqs.push(seq);
+            }
         }
-        self.delete_seqs(seqs).await;
+        self.delete_seqs(&persisted_seqs).await;
     }
 
     pub(super) fn fail_in_flight(&mut self, target: u32) {
@@ -1158,12 +1300,14 @@ impl ForwardOutbox {
 
     /// Reclassifies all in-memory unacked items against an updated
     /// [`PartitionMap`], moving items whose domain owner changed to their new
-    /// target window and returning any items now owned by `local_partition`.
-    pub(super) fn reclassify_all(
+    /// target window, persisting any `CreditWindow` overflow to SQLite (even
+    /// under `durability=off`), and returning any items now owned by
+    /// `local_partition`.
+    pub(super) async fn reclassify_all(
         &mut self,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Vec<(u64, ForwardedLink)> {
+    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
         let targets: Vec<u32> = self.windows.keys().copied().collect();
         let mut drained = Vec::new();
         for target in targets {
@@ -1184,18 +1328,24 @@ impl ForwardOutbox {
                 continue;
             }
             let queue = self.windows.entry(owner).or_default();
-            if queue.push(seq, link, est_bytes).is_ok() {
-                self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
-            } else {
-                self.loaded_seqs.remove(&seq);
-                self.in_memory_domains.remove(&seq);
-                spill_overflow.push((seq, est_bytes));
+            match queue.push(seq, link, est_bytes) {
+                Ok(()) => {
+                    self.in_memory_bytes = self.in_memory_bytes.saturating_add(est_bytes);
+                }
+                Err(overflow_link) => {
+                    self.loaded_seqs.remove(&seq);
+                    self.in_memory_domains.remove(&seq);
+                    spill_overflow.push((seq, *overflow_link));
+                }
             }
         }
-        // Any entries already persisted in SQLite whose new window is full
-        // remain safely in SQLite spill and reload as credits free up.
-        self.spilled_count = self.spilled_count.saturating_add(spill_overflow.len());
-        local_items
+        if let Err(err) = self.persist_or_fail_spill_overflow(spill_overflow).await {
+            for (seq, _) in &local_items {
+                self.unpersisted_loaded.remove(seq);
+            }
+            return Err(err.with_local_items(&local_items));
+        }
+        Ok(local_items)
     }
 
     /// Distinct domain keys among all unacked (in-memory and spilled) links
@@ -1237,6 +1387,10 @@ impl ForwardOutbox {
         self.spilled_count > 0 || self.windows.values().any(TargetQueue::has_unacked)
     }
 
+    pub(super) fn has_spilled(&self) -> bool {
+        self.spilled_count > 0
+    }
+
     #[cfg(test)]
     pub(super) fn spilled_count(&self) -> usize {
         self.spilled_count
@@ -1270,6 +1424,17 @@ enum LocalAdmitOutcome {
     Admitted,
     LocalEnded(String),
     Failed(String),
+    SpillFailed(SpillFailure),
+}
+
+enum LocalHandled {
+    Progressed,
+    Retryable(String),
+}
+
+enum LocalFatal {
+    Incomplete(String, String),
+    Spill(SpillFailure),
 }
 
 async fn admit_local_reclassified(
@@ -1298,7 +1463,12 @@ async fn admit_local_reclassified(
         }
         Err(error) => {
             let msg = error.to_string();
-            outbox.restore_local_unadmitted(ctx.target.local_partition, local_items);
+            if let Err(spill_err) = outbox
+                .restore_local_unadmitted(ctx.target.local_partition, local_items)
+                .await
+            {
+                return LocalAdmitOutcome::SpillFailed(spill_err);
+            }
             let detail = format!(
                 "local Partition `{}` could not admit reclassified links: {msg}",
                 ctx.target.local_run_id
@@ -1320,23 +1490,60 @@ async fn handle_local_items(
     local_items: Vec<(u64, ForwardedLink)>,
     map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
-) -> Result<(), (String, String)> {
+) -> Result<LocalHandled, LocalFatal> {
+    if local_items.is_empty() {
+        return Ok(LocalHandled::Progressed);
+    }
     match admit_local_reclassified(outbox, local_items, ctx).await {
-        LocalAdmitOutcome::Admitted => Ok(()),
-        LocalAdmitOutcome::Failed(detail) => Err(("no_live_owner".to_owned(), detail)),
+        LocalAdmitOutcome::Admitted => Ok(LocalHandled::Progressed),
+        LocalAdmitOutcome::SpillFailed(err) => Err(LocalFatal::Spill(err)),
+        LocalAdmitOutcome::Failed(detail) => {
+            Err(LocalFatal::Incomplete("no_live_owner".to_owned(), detail))
+        }
         LocalAdmitOutcome::LocalEnded(detail) => {
             match refresh_ownership_for_target(outbox, ctx.target.local_partition, map, ctx).await {
-                RefreshOutcome::Refreshed => Ok(()),
+                RefreshOutcome::Refreshed => Ok(LocalHandled::Progressed),
                 RefreshOutcome::TerminalNoLiveOwner(term) => {
-                    Err(("no_live_owner".to_owned(), term))
+                    Err(LocalFatal::Incomplete("no_live_owner".to_owned(), term))
                 }
                 RefreshOutcome::Retryable(retry) => {
                     tracing::debug!(%detail, %retry, "ended local Partition owner refresh retryable");
-                    Ok(())
+                    Ok(LocalHandled::Retryable(retry))
                 }
             }
         }
     }
+}
+
+async fn report_local_fatal(
+    outbox: &mut ForwardOutbox,
+    fatal: LocalFatal,
+    ctx: &ForwarderDrainContext<'_>,
+) {
+    match fatal {
+        LocalFatal::Incomplete(reason, detail) => {
+            report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+        }
+        LocalFatal::Spill(err) => {
+            report_spill_failure(outbox, err, ctx).await;
+        }
+    }
+}
+
+async fn report_spill_failure(
+    outbox: &mut ForwardOutbox,
+    err: SpillFailure,
+    ctx: &ForwarderDrainContext<'_>,
+) {
+    report_incomplete_outcome_with_extra(
+        outbox,
+        err.reason,
+        err.detail,
+        err.dropped_count,
+        err.dropped_domains,
+        ctx,
+    )
+    .await;
 }
 
 async fn report_incomplete_outcome(
@@ -1345,15 +1552,33 @@ async fn report_incomplete_outcome(
     detail: String,
     ctx: &ForwarderDrainContext<'_>,
 ) {
-    let undelivered = u64::try_from(outbox.total_unacked_count().max(1)).unwrap_or(u64::MAX);
-    let domains = outbox.all_unacked_domains().await;
+    report_incomplete_outcome_with_extra(outbox, reason, detail, 0, BTreeSet::new(), ctx).await;
+}
+
+async fn report_incomplete_outcome_with_extra(
+    outbox: &mut ForwardOutbox,
+    reason: &str,
+    detail: String,
+    extra_undelivered: usize,
+    extra_domains: BTreeSet<String>,
+    ctx: &ForwarderDrainContext<'_>,
+) {
+    let undelivered = u64::try_from(
+        outbox
+            .total_unacked_count()
+            .saturating_add(extra_undelivered)
+            .max(1),
+    )
+    .unwrap_or(u64::MAX);
+    let mut domains: BTreeSet<String> = outbox.all_unacked_domains().await.into_iter().collect();
+    domains.extend(extra_domains);
     let record = ForwardingIncompleteRecord {
         code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
         message: detail,
         source_partition: ctx.target.local_partition,
         source_run_id: ctx.target.local_run_id.clone(),
         undelivered_count: undelivered,
-        domains,
+        domains: domains.into_iter().collect(),
         reason: reason.to_owned(),
     };
     tracing::warn!(
@@ -1467,17 +1692,132 @@ async fn absorb_ready_channels(
     map: &PartitionMap,
     local_partition: u32,
     handle: &ForwarderHandle,
-) -> Vec<(u64, ForwardedLink)> {
+) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
     let mut local_items = Vec::new();
     let overflow = handle.take_overflow_inbox();
     if !overflow.is_empty() {
-        local_items.extend(outbox.enqueue(overflow, map, local_partition).await);
+        local_items.extend(
+            outbox
+                .enqueue(overflow, map, local_partition)
+                .await
+                .map_err(|err| err.with_local_items(&local_items))?,
+        );
     }
     while let Ok(more) = rx.try_recv() {
-        local_items.extend(outbox.enqueue(more, map, local_partition).await);
+        local_items.extend(
+            outbox
+                .enqueue(more, map, local_partition)
+                .await
+                .map_err(|err| err.with_local_items(&local_items))?,
+        );
     }
-    local_items.extend(outbox.refill_from_spill(map, local_partition).await);
-    local_items
+    local_items.extend(
+        outbox
+            .refill_from_spill(map, local_partition)
+            .await
+            .map_err(|err| err.with_local_items(&local_items))?,
+    );
+    Ok(local_items)
+}
+
+#[derive(Default)]
+struct PerTargetStalls {
+    deadlines: BTreeMap<u32, tokio::time::Instant>,
+    next_retry_at: BTreeMap<u32, tokio::time::Instant>,
+    last_error: BTreeMap<u32, String>,
+    fallback_deadline: Option<tokio::time::Instant>,
+}
+
+impl PerTargetStalls {
+    fn mark_stalled(
+        &mut self,
+        target: u32,
+        now: tokio::time::Instant,
+        delivery_deadline: Duration,
+        detail: String,
+    ) {
+        self.deadlines
+            .entry(target)
+            .or_insert_with(|| now + delivery_deadline);
+        self.next_retry_at.insert(target, now + FORWARD_RETRY_DELAY);
+        self.last_error.insert(target, detail);
+    }
+
+    fn clear_target(&mut self, target: u32) {
+        self.deadlines.remove(&target);
+        self.next_retry_at.remove(&target);
+        self.last_error.remove(&target);
+    }
+
+    fn prune_inactive(&mut self, outbox: &ForwardOutbox) {
+        self.deadlines
+            .retain(|&target, _| outbox.target_has_unacked(target));
+        self.next_retry_at
+            .retain(|&target, _| outbox.target_has_unacked(target));
+        self.last_error
+            .retain(|&target, _| outbox.target_has_unacked(target));
+    }
+
+    fn earliest_expired(&self, now: tokio::time::Instant) -> Option<String> {
+        self.deadlines
+            .iter()
+            .filter(|(_, deadline)| now >= **deadline)
+            .min_by_key(|(target, deadline)| (**deadline, **target))
+            .map(|(&target, _)| {
+                self.last_error
+                    .get(&target)
+                    .cloned()
+                    .unwrap_or_else(|| format!("target Partition {target} stalled"))
+            })
+    }
+
+    fn next_wake(&self) -> Option<tokio::time::Instant> {
+        self.next_retry_at
+            .values()
+            .chain(self.deadlines.values())
+            .copied()
+            .min()
+    }
+}
+
+async fn sleep_or_cancel(
+    outbox: &mut ForwardOutbox,
+    duration: Duration,
+    ctx: &mut ForwarderDrainContext<'_>,
+) -> Option<DrainOutcome> {
+    tokio::select! {
+        () = ctx.starter.cancelled() => {
+            Some(
+                handle_cancelled_drain(
+                    outbox,
+                    format!(
+                        "forwarding cancelled during retry backoff with {} undelivered link(s)",
+                        outbox.total_unacked_count()
+                    ),
+                    ctx,
+                )
+                .await,
+            )
+        }
+        changed = ctx.cancel_rx.changed() => {
+            if changed.is_err() || *ctx.cancel_rx.borrow() {
+                Some(
+                    handle_cancelled_drain(
+                        outbox,
+                        format!(
+                            "forwarding cancelled during retry backoff with {} undelivered link(s)",
+                            outbox.total_unacked_count()
+                        ),
+                        ctx,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        }
+        () = ctx.clock.sleep(duration) => None,
+    }
 }
 
 fn is_cancelled(starter: &TaskStarter, cancel_rx: &watch::Receiver<bool>) -> bool {
@@ -1521,7 +1861,7 @@ async fn handle_cancelled_drain(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "single forwarder drain loop coordinating batch send, 3-streak ownership refresh under deadline, local reclassification, spill refill, and cancellation"
+    reason = "single forwarder drain loop coordinating batch send, 3-streak ownership refresh under per-target deadlines, local reclassification, spill refill, and cancellation"
 )]
 pub(super) async fn drain_outbound_windows(
     outbox: &mut ForwardOutbox,
@@ -1532,9 +1872,8 @@ pub(super) async fn drain_outbound_windows(
     let local_partition = ctx.target.local_partition;
     let local_run_id = &ctx.target.local_run_id;
     let mut not_live_streak: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut stall_deadline: Option<tokio::time::Instant> = None;
+    let mut stalls = PerTargetStalls::default();
     let mut last_map_epoch = ctx.target.map.read().map_epoch;
-    let mut last_error_detail = String::new();
 
     loop {
         if is_cancelled(ctx.starter, ctx.cancel_rx) {
@@ -1549,65 +1888,185 @@ pub(super) async fn drain_outbound_windows(
             .await;
         }
 
+        let mut made_progress = false;
         let map = Arc::clone(&ctx.target.map.read());
         if map.map_epoch != last_map_epoch {
             last_map_epoch = map.map_epoch;
             not_live_streak.clear();
-            let local_reclassified = outbox.reclassify_all(&map, local_partition);
-            if let Err((reason, detail)) =
-                handle_local_items(outbox, local_reclassified, &map, ctx).await
-            {
-                report_incomplete_outcome(outbox, &reason, detail, ctx).await;
-                return DrainOutcome::TerminalIncomplete;
+            stalls.next_retry_at.clear();
+            made_progress = true;
+            let local_reclassified = match outbox.reclassify_all(&map, local_partition).await {
+                Ok(local) => local,
+                Err(spill_err) => {
+                    report_spill_failure(outbox, spill_err, ctx).await;
+                    return DrainOutcome::TerminalIncomplete;
+                }
+            };
+            match handle_local_items(outbox, local_reclassified, &map, ctx).await {
+                Ok(LocalHandled::Progressed) => {}
+                Ok(LocalHandled::Retryable(detail)) => {
+                    stalls.mark_stalled(
+                        local_partition,
+                        ctx.clock.now(),
+                        ctx.target.delivery_deadline,
+                        detail,
+                    );
+                }
+                Err(fatal) => {
+                    report_local_fatal(outbox, fatal, ctx).await;
+                    return DrainOutcome::TerminalIncomplete;
+                }
             }
         }
 
         let local_absorbed =
-            absorb_ready_channels(outbox, rx, &map, local_partition, ctx.handle).await;
-        if let Err((reason, detail)) = handle_local_items(outbox, local_absorbed, &map, ctx).await {
-            report_incomplete_outcome(outbox, &reason, detail, ctx).await;
-            return DrainOutcome::TerminalIncomplete;
+            match absorb_ready_channels(outbox, rx, &map, local_partition, ctx.handle).await {
+                Ok(local) => local,
+                Err(spill_err) => {
+                    report_spill_failure(outbox, spill_err, ctx).await;
+                    return DrainOutcome::TerminalIncomplete;
+                }
+            };
+        if !local_absorbed.is_empty() {
+            match handle_local_items(outbox, local_absorbed, &map, ctx).await {
+                Ok(LocalHandled::Progressed) => {
+                    made_progress = true;
+                }
+                Ok(LocalHandled::Retryable(detail)) => {
+                    stalls.mark_stalled(
+                        local_partition,
+                        ctx.clock.now(),
+                        ctx.target.delivery_deadline,
+                        detail,
+                    );
+                }
+                Err(fatal) => {
+                    report_local_fatal(outbox, fatal, ctx).await;
+                    return DrainOutcome::TerminalIncomplete;
+                }
+            }
         }
 
         if !outbox.has_unacked() {
             return DrainOutcome::Drained;
         }
 
-        let mut any_failed = false;
+        stalls.prune_inactive(outbox);
+        if let Some(detail) = stalls.earliest_expired(ctx.clock.now()) {
+            report_incomplete_outcome(
+                outbox,
+                "deadline_exceeded",
+                format!(
+                    "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
+                    outbox.total_unacked_count()
+                ),
+                ctx,
+            )
+            .await;
+            return DrainOutcome::TerminalIncomplete;
+        }
+
         let targets = outbox.target_ids();
         for target in targets {
+            let now = ctx.clock.now();
+            if let Some(&deadline) = stalls.deadlines.get(&target)
+                && now >= deadline
+            {
+                let detail = stalls
+                    .last_error
+                    .get(&target)
+                    .cloned()
+                    .unwrap_or_else(|| format!("target Partition {target} stalled"));
+                report_incomplete_outcome(
+                    outbox,
+                    "deadline_exceeded",
+                    format!(
+                        "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
+                        outbox.total_unacked_count()
+                    ),
+                    ctx,
+                )
+                .await;
+                return DrainOutcome::TerminalIncomplete;
+            }
+            if let Some(&retry_at) = stalls.next_retry_at.get(&target)
+                && now < retry_at
+            {
+                continue;
+            }
+            stalls.next_retry_at.remove(&target);
+
             if target == local_partition {
                 // Items restored after `local_partition` ended: reclassify if
                 // map advanced, otherwise refresh ownership off `local_partition`.
                 let latest_map = Arc::clone(&ctx.target.map.read());
-                let re_local = outbox.reclassify_all(&latest_map, local_partition);
-                if !re_local.is_empty() {
-                    if let Err((reason, detail)) =
-                        handle_local_items(outbox, re_local, &latest_map, ctx).await
-                    {
-                        report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+                let re_local = match outbox.reclassify_all(&latest_map, local_partition).await {
+                    Ok(local) => local,
+                    Err(spill_err) => {
+                        report_spill_failure(outbox, spill_err, ctx).await;
                         return DrainOutcome::TerminalIncomplete;
                     }
-                    any_failed = true;
+                };
+                if re_local.is_empty() {
+                    made_progress = true;
+                } else {
+                    match handle_local_items(outbox, re_local, &latest_map, ctx).await {
+                        Ok(LocalHandled::Progressed) => {
+                            made_progress = true;
+                        }
+                        Ok(LocalHandled::Retryable(detail)) => {
+                            stalls.mark_stalled(
+                                local_partition,
+                                ctx.clock.now(),
+                                ctx.target.delivery_deadline,
+                                detail,
+                            );
+                        }
+                        Err(fatal) => {
+                            report_local_fatal(outbox, fatal, ctx).await;
+                            return DrainOutcome::TerminalIncomplete;
+                        }
+                    }
                 }
                 continue;
             }
             let Some(slot) = map.slot(target) else {
-                let local_reclassified = outbox.reclassify_all(&map, local_partition);
-                if let Err((reason, detail)) =
-                    handle_local_items(outbox, local_reclassified, &map, ctx).await
-                {
-                    report_incomplete_outcome(outbox, &reason, detail, ctx).await;
-                    return DrainOutcome::TerminalIncomplete;
+                let local_reclassified = match outbox.reclassify_all(&map, local_partition).await {
+                    Ok(local) => local,
+                    Err(spill_err) => {
+                        report_spill_failure(outbox, spill_err, ctx).await;
+                        return DrainOutcome::TerminalIncomplete;
+                    }
+                };
+                match handle_local_items(outbox, local_reclassified, &map, ctx).await {
+                    Ok(LocalHandled::Progressed) => {
+                        made_progress = true;
+                    }
+                    Ok(LocalHandled::Retryable(detail)) => {
+                        stalls.mark_stalled(
+                            local_partition,
+                            ctx.clock.now(),
+                            ctx.target.delivery_deadline,
+                            detail,
+                        );
+                    }
+                    Err(fatal) => {
+                        report_local_fatal(outbox, fatal, ctx).await;
+                        return DrainOutcome::TerminalIncomplete;
+                    }
                 }
                 continue;
             };
 
             if outbox.is_credit_stalled(target) {
-                any_failed = true;
-                last_error_detail = format!(
-                    "target Partition {target} granted zero send credits with {} pending link(s)",
-                    outbox.total_unacked_count()
+                stalls.mark_stalled(
+                    target,
+                    ctx.clock.now(),
+                    ctx.target.delivery_deadline,
+                    format!(
+                        "target Partition {target} granted zero send credits with {} pending link(s)",
+                        outbox.total_unacked_count()
+                    ),
                 );
                 continue;
             }
@@ -1670,19 +2129,28 @@ pub(super) async fn drain_outbound_windows(
                         not_live_streak.remove(&target);
                         let acked = outbox.acknowledge_batch(target, resp.credits_granted).await;
                         ctx.handle.note_resolved(acked);
-                        stall_deadline = None;
+                        made_progress = true;
+                        stalls.clear_target(target);
                         if resp.credits_granted == 0 && outbox.is_credit_stalled(target) {
-                            any_failed = true;
-                            last_error_detail = format!(
-                                "target Partition {target} acknowledged batch with zero credits while pending links remained"
+                            stalls.mark_stalled(
+                                target,
+                                ctx.clock.now(),
+                                ctx.target.delivery_deadline,
+                                format!(
+                                    "target Partition {target} acknowledged batch with zero credits while pending links remained"
+                                ),
                             );
                         }
                     }
                     Err(decode_err) => {
                         outbox.fail_in_flight(target);
-                        any_failed = true;
-                        last_error_detail = format!(
-                            "malformed `partition.forward_links` response from Partition {target}: {decode_err}"
+                        stalls.mark_stalled(
+                            target,
+                            ctx.clock.now(),
+                            ctx.target.delivery_deadline,
+                            format!(
+                                "malformed `partition.forward_links` response from Partition {target}: {decode_err}"
+                            ),
                         );
                     }
                 },
@@ -1692,7 +2160,7 @@ pub(super) async fn drain_outbound_windows(
                     // re-resolution and deduplication (ADR 0054, Q22, #4478).
                     outbox.fail_in_flight(target);
                     let msg = error.to_string();
-                    last_error_detail = format!(
+                    let err_detail = format!(
                         "forwarding to Partition {target} (`{}`) failed: {msg}",
                         slot.run_id
                     );
@@ -1706,9 +2174,19 @@ pub(super) async fn drain_outbound_windows(
                                     let updated_map = Arc::clone(&ctx.target.map.read());
                                     if updated_map.map_epoch != last_map_epoch {
                                         last_map_epoch = updated_map.map_epoch;
-                                        let local_reclassified =
-                                            outbox.reclassify_all(&updated_map, local_partition);
-                                        if let Err((reason, detail)) = handle_local_items(
+                                        stalls.next_retry_at.clear();
+                                        made_progress = true;
+                                        let local_reclassified = match outbox
+                                            .reclassify_all(&updated_map, local_partition)
+                                            .await
+                                        {
+                                            Ok(local) => local,
+                                            Err(spill_err) => {
+                                                report_spill_failure(outbox, spill_err, ctx).await;
+                                                return DrainOutcome::TerminalIncomplete;
+                                            }
+                                        };
+                                        match handle_local_items(
                                             outbox,
                                             local_reclassified,
                                             &updated_map,
@@ -1716,10 +2194,27 @@ pub(super) async fn drain_outbound_windows(
                                         )
                                         .await
                                         {
-                                            report_incomplete_outcome(outbox, &reason, detail, ctx)
-                                                .await;
-                                            return DrainOutcome::TerminalIncomplete;
+                                            Ok(LocalHandled::Progressed) => {}
+                                            Ok(LocalHandled::Retryable(detail)) => {
+                                                stalls.mark_stalled(
+                                                    local_partition,
+                                                    ctx.clock.now(),
+                                                    ctx.target.delivery_deadline,
+                                                    detail,
+                                                );
+                                            }
+                                            Err(fatal) => {
+                                                report_local_fatal(outbox, fatal, ctx).await;
+                                                return DrainOutcome::TerminalIncomplete;
+                                            }
                                         }
+                                    } else if outbox.target_has_unacked(target) {
+                                        stalls.mark_stalled(
+                                            target,
+                                            ctx.clock.now(),
+                                            ctx.target.delivery_deadline,
+                                            err_detail,
+                                        );
                                     }
                                 }
                                 RefreshOutcome::TerminalNoLiveOwner(detail) => {
@@ -1728,12 +2223,21 @@ pub(super) async fn drain_outbound_windows(
                                     return DrainOutcome::TerminalIncomplete;
                                 }
                                 RefreshOutcome::Retryable(detail) => {
-                                    last_error_detail = detail;
-                                    any_failed = true;
+                                    stalls.mark_stalled(
+                                        target,
+                                        ctx.clock.now(),
+                                        ctx.target.delivery_deadline,
+                                        detail,
+                                    );
                                 }
                             }
                         } else {
-                            any_failed = true;
+                            stalls.mark_stalled(
+                                target,
+                                ctx.clock.now(),
+                                ctx.target.delivery_deadline,
+                                err_detail,
+                            );
                         }
                     } else {
                         tracing::debug!(
@@ -1742,21 +2246,69 @@ pub(super) async fn drain_outbound_windows(
                             %error,
                             "forwarded link batch failed; requeuing for at-least-once delivery"
                         );
-                        any_failed = true;
+                        stalls.mark_stalled(
+                            target,
+                            ctx.clock.now(),
+                            ctx.target.delivery_deadline,
+                            err_detail,
+                        );
                     }
                 }
             }
         }
 
-        if any_failed {
-            let deadline = *stall_deadline
-                .get_or_insert_with(|| ctx.clock.now() + ctx.target.delivery_deadline);
-            if ctx.clock.now() >= deadline {
+        stalls.prune_inactive(outbox);
+        if !outbox.has_unacked() {
+            return DrainOutcome::Drained;
+        }
+        let now = ctx.clock.now();
+        if let Some(detail) = stalls.earliest_expired(now) {
+            report_incomplete_outcome(
+                outbox,
+                "deadline_exceeded",
+                format!(
+                    "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
+                    outbox.total_unacked_count()
+                ),
+                ctx,
+            )
+            .await;
+            return DrainOutcome::TerminalIncomplete;
+        }
+        if made_progress {
+            stalls.fallback_deadline = None;
+        }
+
+        let has_ready_target = outbox.target_ids().into_iter().any(|target| {
+            outbox.target_has_unacked(target)
+                && stalls
+                    .next_retry_at
+                    .get(&target)
+                    .is_none_or(|&at| now >= at)
+        });
+        if made_progress && (has_ready_target || outbox.has_spilled()) {
+            continue;
+        }
+
+        let sleep_dur = if let Some(wake_at) = stalls.next_wake() {
+            let dur = wake_at.saturating_duration_since(now);
+            if dur.is_zero() && !made_progress {
+                FORWARD_RETRY_DELAY
+            } else {
+                dur
+            }
+        } else {
+            // Defense-in-depth 0-sleep livelock guard: unacked items exist but
+            // no target made progress or scheduled a retry.
+            let deadline = *stalls
+                .fallback_deadline
+                .get_or_insert_with(|| now + ctx.target.delivery_deadline);
+            if now >= deadline {
                 report_incomplete_outcome(
                     outbox,
                     "deadline_exceeded",
                     format!(
-                        "forwarding delivery deadline exceeded with {} undelivered link(s): {last_error_detail}",
+                        "forwarding delivery deadline exceeded with {} undelivered link(s): no forwarder target could make progress",
                         outbox.total_unacked_count()
                     ),
                     ctx,
@@ -1764,33 +2316,12 @@ pub(super) async fn drain_outbound_windows(
                 .await;
                 return DrainOutcome::TerminalIncomplete;
             }
-            tokio::select! {
-                () = ctx.starter.cancelled() => {
-                    return handle_cancelled_drain(
-                        outbox,
-                        format!(
-                            "forwarding cancelled during retry backoff with {} undelivered link(s)",
-                            outbox.total_unacked_count()
-                        ),
-                        ctx,
-                    )
-                    .await;
-                }
-                changed = ctx.cancel_rx.changed() => {
-                    if changed.is_err() || *ctx.cancel_rx.borrow() {
-                        return handle_cancelled_drain(
-                            outbox,
-                            format!(
-                                "forwarding cancelled during retry backoff with {} undelivered link(s)",
-                                outbox.total_unacked_count()
-                            ),
-                            ctx,
-                        )
-                        .await;
-                    }
-                }
-                () = ctx.clock.sleep(FORWARD_RETRY_DELAY) => {}
-            }
+            FORWARD_RETRY_DELAY.min(deadline.saturating_duration_since(now))
+        };
+        if !sleep_dur.is_zero()
+            && let Some(outcome) = sleep_or_cancel(outbox, sleep_dur, ctx).await
+        {
+            return outcome;
         }
     }
 }
@@ -1803,6 +2334,52 @@ struct ForwarderTask {
     clock: Clock,
     starter: TaskStarter,
     handle: Arc<ForwarderHandle>,
+}
+
+async fn forward_existing_terminal_if_any(task: &ForwarderTask) {
+    if let Some(existing) = task.handle.terminal_error() {
+        forward_existing_terminal_to_lead(
+            &task.target.crawl_id,
+            &task.peer,
+            task.state.as_ref(),
+            existing,
+        )
+        .await;
+    }
+}
+
+async fn recv_next_forward_batch(
+    task: &ForwarderTask,
+    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<Vec<ForwardedItem>> {
+    loop {
+        tokio::select! {
+            () = task.starter.cancelled() => {
+                forward_existing_terminal_if_any(task).await;
+                return None;
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    forward_existing_terminal_if_any(task).await;
+                    return None;
+                }
+            }
+            () = task.handle.overflow_notify.notified() => {
+                let overflow = task.handle.take_overflow_inbox();
+                if !overflow.is_empty() {
+                    return Some(overflow);
+                }
+            }
+            batch = rx.recv() => {
+                let mut pending_items = batch?;
+                while let Ok(more) = rx.try_recv() {
+                    pending_items.extend(more);
+                }
+                return Some(pending_items);
+            }
+        }
+    }
 }
 
 async fn run_forwarder_task(
@@ -1839,10 +2416,10 @@ async fn run_forwarder_task(
             handle: &task.handle,
             cancel_rx: &mut cancel_rx,
         };
-        if let Err((reason, detail)) =
+        if let Err(fatal) =
             handle_local_items(&mut outbox, recovered_local, &initial_map, &drain_ctx).await
         {
-            report_incomplete_outcome(&mut outbox, &reason, detail, &drain_ctx).await;
+            report_local_fatal(&mut outbox, fatal, &drain_ctx).await;
             return;
         }
         if outbox.has_unacked()
@@ -1852,56 +2429,8 @@ async fn run_forwarder_task(
             return;
         }
     }
-    loop {
-        let pending_items = tokio::select! {
-            () = task.starter.cancelled() => {
-                if let Some(existing) = task.handle.terminal_error() {
-                    forward_existing_terminal_to_lead(
-                        &task.target.crawl_id,
-                        &task.peer,
-                        task.state.as_ref(),
-                        existing,
-                    )
-                    .await;
-                }
-                return;
-            }
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    if let Some(existing) = task.handle.terminal_error() {
-                        forward_existing_terminal_to_lead(
-                            &task.target.crawl_id,
-                            &task.peer,
-                            task.state.as_ref(),
-                            existing,
-                        )
-                        .await;
-                    }
-                    return;
-                }
-                continue;
-            }
-            () = task.handle.overflow_notify.notified() => {
-                let overflow = task.handle.take_overflow_inbox();
-                if overflow.is_empty() {
-                    continue;
-                }
-                overflow
-            }
-            batch = rx.recv() => {
-                let Some(mut pending_items) = batch else {
-                    return;
-                };
-                while let Ok(more) = rx.try_recv() {
-                    pending_items.extend(more);
-                }
-                pending_items
-            }
-        };
+    while let Some(pending_items) = recv_next_forward_batch(&task, &mut rx, &mut cancel_rx).await {
         let map = Arc::clone(&task.target.map.read());
-        let local_items = outbox
-            .enqueue(pending_items, &map, task.target.local_partition)
-            .await;
         let mut drain_ctx = ForwarderDrainContext {
             target: &task.target,
             state: task.state.as_ref(),
@@ -1912,10 +2441,18 @@ async fn run_forwarder_task(
             handle: &task.handle,
             cancel_rx: &mut cancel_rx,
         };
-        if let Err((reason, detail)) =
-            handle_local_items(&mut outbox, local_items, &map, &drain_ctx).await
+        let local_items = match outbox
+            .enqueue(pending_items, &map, task.target.local_partition)
+            .await
         {
-            report_incomplete_outcome(&mut outbox, &reason, detail, &drain_ctx).await;
+            Ok(local) => local,
+            Err(spill_err) => {
+                report_spill_failure(&mut outbox, spill_err, &drain_ctx).await;
+                return;
+            }
+        };
+        if let Err(fatal) = handle_local_items(&mut outbox, local_items, &map, &drain_ctx).await {
+            report_local_fatal(&mut outbox, fatal, &drain_ctx).await;
             return;
         }
         if drain_outbound_windows(&mut outbox, &mut rx, &mut drain_ctx).await
@@ -2053,7 +2590,7 @@ mod tests {
         .await;
         if let Some(items) = enqueue_items {
             handle.note_enqueued(items.len());
-            let local = outbox.enqueue(items, fixture.map, 0).await;
+            let local = outbox.enqueue(items, fixture.map, 0).await.unwrap();
             assert_eq!(local.len(), 0);
         } else {
             handle.set_pending_count(outbox.total_unacked_count());
@@ -2428,7 +2965,8 @@ mod tests {
             .await;
             let _ = outbox
                 .enqueue(forwarded_items(65, "beta.test", 1), &map_e1, 0)
-                .await;
+                .await
+                .unwrap();
             assert_eq!(
                 outbox.in_memory_bytes(),
                 0,
@@ -2530,7 +3068,8 @@ mod tests {
             .await;
             let _ = outbox_p
                 .enqueue(forwarded_items(65, "beta.test", 2), &map, 0)
-                .await;
+                .await
+                .unwrap();
             assert!(outbox_p.in_memory_bytes() <= 2048);
             assert!(outbox_p.spilled_count() > 0);
             assert_eq!(outbox_p.total_unacked_count(), 65);
@@ -2563,7 +3102,8 @@ mod tests {
         .await;
         let _ = outbox_off
             .enqueue(forwarded_items(10, "beta.test", 2), &map, 0)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(outbox_off.spilled_count(), 0);
         assert!(!env_off.folder().join(FORWARD_OUTBOX_FILE).exists());
         owner.stop().await;
@@ -2600,7 +3140,8 @@ mod tests {
         .await;
         let _ = outbox
             .enqueue(forwarded_items(2, "beta.test", 1), &map, 0)
-            .await;
+            .await
+            .unwrap();
         release.join().unwrap();
         drop(outbox);
 
@@ -2726,22 +3267,20 @@ mod tests {
 
     #[tokio::test]
     async fn outbox_sqlite_runs_on_blocking_threads_without_stalling_async_worker() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let env = TestEnv::new();
         let path = env.folder().join(FORWARD_OUTBOX_FILE);
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-        let release_lock = Arc::new(AtomicBool::new(false));
+        let release_lock = Arc::new(Mutex::new(false));
         let release_for_thread = Arc::clone(&release_lock);
-        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(Mutex::new(false));
         let timed_out_for_thread = Arc::clone(&timed_out);
         let holder = std::thread::spawn(move || {
             let start = std::time::Instant::now();
-            while !release_for_thread.load(Ordering::Acquire) {
+            while !*release_for_thread.lock() {
                 if start.elapsed() >= Duration::from_millis(400) {
-                    timed_out_for_thread.store(true, Ordering::Release);
+                    *timed_out_for_thread.lock() = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -2761,20 +3300,7 @@ mod tests {
         let starter: TaskStarter = (**owner).clone();
         let (tx, rx) = mpsc::channel(4);
         let (handle, cancel_rx) = ForwarderHandle::new();
-        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
-            "part-0",
-            |_, payload| {
-                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
-                Ok(serde_json::to_value(ForwardLinksResponse {
-                    accepted: req.links.len(),
-                    rerouted: 0,
-                    credits_granted: u32::try_from(req.links.len()).unwrap(),
-                    current_map_epoch: 1,
-                })
-                .unwrap())
-            },
-            |_, _| Ok(json!({ "ok": true })),
-        ));
+        let peer = ack_all_peer();
         let task = ForwarderTask {
             target: ForwarderTarget {
                 crawl_id: RunId::parse("fwd-blocking").unwrap(),
@@ -2800,7 +3326,7 @@ mod tests {
         // and release the SQLite lock before the 400ms stall timeout.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        release_lock.store(true, Ordering::Release);
+        *release_lock.lock() = true;
 
         tx.send(forwarded_items(1, "beta.test", 1)).await.unwrap();
         drop(tx);
@@ -2808,8 +3334,456 @@ mod tests {
         holder.join().unwrap();
 
         assert!(
-            !timed_out.load(Ordering::Acquire),
+            !*timed_out.lock(),
             "async Tokio worker was blocked by forward outbox SQLite I/O"
         );
+    }
+
+    fn ack_all_peer() -> Arc<dyn GroupPeer> {
+        Arc::new(ScriptedPeer::new(
+            "part-0",
+            |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 1,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ))
+    }
+
+    async fn run_custom_drain(
+        target: &ForwarderTarget,
+        (outbox, rx, cancel_rx): (
+            &mut ForwardOutbox,
+            &mut mpsc::Receiver<Vec<ForwardedItem>>,
+            &mut watch::Receiver<bool>,
+        ),
+        peer: &Arc<dyn GroupPeer>,
+        clock: &Clock,
+        owner: &Arc<TaskOwner>,
+        handle: &Arc<ForwarderHandle>,
+    ) -> DrainOutcome {
+        let runtime = CrawlRuntime::default();
+        let starter: TaskStarter = (**owner).clone();
+        let mut ctx = ForwarderDrainContext {
+            target,
+            state: None,
+            runtime: &runtime,
+            peer,
+            clock,
+            starter: &starter,
+            handle,
+            cancel_rx,
+        };
+        drain_outbound_windows(outbox, rx, &mut ctx).await
+    }
+
+    async fn assert_spill_overflow_fails_closed(
+        crawl_id: &str,
+        local_run_id: &str,
+        run_folder: Option<PathBuf>,
+        map: &PartitionMap,
+        peer: &Arc<dyn GroupPeer>,
+    ) {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let off_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse(crawl_id).unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse(local_run_id).unwrap(),
+            map: Arc::new(RwLock::new(Arc::new(map.clone()))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder,
+            durability: off_policy,
+            delivery_deadline: Duration::from_secs(2),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            off_policy,
+            map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let items = forwarded_items(4097, "beta.test", 1);
+        handle.note_enqueued(items.len());
+        tx.send(items).await.unwrap();
+
+        let clock = Clock::system();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_custom_drain(
+                &target,
+                (&mut outbox, &mut rx, &mut cancel_rx),
+                peer,
+                &clock,
+                &owner,
+                &handle,
+            ),
+        )
+        .await
+        .expect("spill failure must fail closed without livelock");
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
+        assert_eq!(outbox.spilled_count(), 0);
+        let err = handle.terminal_error().expect("terminal incomplete error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.undelivered_count, 4097);
+        assert_eq!(err.domains, vec!["beta.test".to_owned()]);
+    }
+
+    /// Under `durability: off`, `reclassify_all` overflowing a target's 4096
+    /// `CreditWindow` must persist the overflow to SQLite and deliver every
+    /// link rather than dropping them and livelocking.
+    #[tokio::test]
+    async fn reclassify_all_under_durability_off_spills_overflow_without_dropping() {
+        let env = TestEnv::new();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-reclass-p0"),
+                slot(1, "part-1", "fwd-reclass-p1"),
+                slot(2, "part-2", "fwd-reclass-p2"),
+            ],
+        );
+        map_e1.domain_overrides.insert("alpha.test".to_owned(), 1);
+        map_e1.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        let mut map_e2 = map_e1.clone();
+        map_e2.map_epoch = 2;
+        map_e2.domain_overrides.insert("alpha.test".to_owned(), 2);
+        map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        let map_handle = Arc::new(RwLock::new(Arc::new(map_e1.clone())));
+        let map_for_peer = Arc::clone(&map_handle);
+        let map_e2_for_peer = map_e2.clone();
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let bumped = Arc::new(Mutex::new(false));
+        let bumped_peer = Arc::clone(&bumped);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                {
+                    let mut flag = bumped_peer.lock();
+                    if !*flag && req.target_partition == 1 {
+                        *flag = true;
+                        *map_for_peer.write() = Arc::new(map_e2_for_peer.clone());
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "simulated handoff bump before ack",
+                        ));
+                    }
+                }
+                delivered_peer
+                    .lock()
+                    .extend(req.links.iter().map(|l| l.url.clone()));
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: map_for_peer.read().map_epoch,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let off_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse("fwd-reclass").unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse("fwd-reclass-p0").unwrap(),
+            map: Arc::clone(&map_handle),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(env.folder().to_path_buf()),
+            durability: off_policy,
+            delivery_deadline: Duration::from_secs(2),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            off_policy,
+            &map_e1,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let mut initial = forwarded_items(3000, "alpha.test", 1);
+        initial.extend(forwarded_items(2000, "beta.test", 2));
+        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        handle.note_enqueued(initial.len());
+        let local = outbox.enqueue(initial, &map_e1, 0).await.unwrap();
+        assert_eq!(local.len(), 0);
+        assert!(!env.folder().join(FORWARD_OUTBOX_FILE).exists());
+
+        let (_tx, mut rx) = mpsc::channel(8);
+        let clock = Clock::system();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_custom_drain(
+                &target,
+                (&mut outbox, &mut rx, &mut cancel_rx),
+                &peer,
+                &clock,
+                &owner,
+                &handle,
+            ),
+        )
+        .await
+        .expect("reclassify_all overflow must not livelock");
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(delivered.lock().len(), 5000);
+        assert_eq!(outbox.total_unacked_count(), 0);
+        assert_eq!(handle.pending_count(), 0);
+    }
+
+    /// Under `durability: off`, `restore_local_unadmitted` overflowing the
+    /// 4096 `CreditWindow` must persist overflow links to SQLite so live-owner
+    /// refresh delivers every single link without loss or livelock.
+    #[tokio::test]
+    async fn restore_local_unadmitted_under_durability_off_spills_overflow_without_dropping() {
+        let env = TestEnv::new();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-restore-p0"),
+                slot(1, "part-1", "fwd-restore-p1"),
+            ],
+        );
+        map_e1.domain_overrides.insert("local.test".to_owned(), 0);
+        let mut map_e2 = map_e1.clone();
+        map_e2.map_epoch = 2;
+        map_e2.domain_overrides.insert("local.test".to_owned(), 1);
+        let map_e2_for_lead = map_e2.clone();
+
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            move |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(req.target_partition, 1);
+                delivered_peer
+                    .lock()
+                    .extend(req.links.iter().map(|l| l.url.clone()));
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 2,
+                })
+                .unwrap())
+            },
+            move |method, _| {
+                if method == PEER_RESOLVE_FORWARD_OWNER {
+                    return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                        map: Some(map_e2_for_lead.clone()),
+                        owner: map_e2_for_lead.slot(1).cloned(),
+                        reason: None,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let off_policy =
+            ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse("fwd-restore").unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse("fwd-restore-p0").unwrap(),
+            map: Arc::new(RwLock::new(Arc::new(map_e1.clone()))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(env.folder().to_path_buf()),
+            durability: off_policy,
+            delivery_deadline: Duration::from_secs(2),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            off_policy,
+            &map_e1,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let items = forwarded_items(4200, "local.test", 0);
+        handle.note_enqueued(items.len());
+        tx.send(items).await.unwrap();
+
+        let clock = Clock::system();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_custom_drain(
+                &target,
+                (&mut outbox, &mut rx, &mut cancel_rx),
+                &peer,
+                &clock,
+                &owner,
+                &handle,
+            ),
+        )
+        .await
+        .expect("restore_local_unadmitted overflow must not livelock");
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(delivered.lock().len(), 4200);
+        assert_eq!(outbox.total_unacked_count(), 0);
+        assert_eq!(handle.pending_count(), 0);
+    }
+
+    /// When `CreditWindow(4096)` overflows and no spill store is available or
+    /// SQLite write fails, `ForwardOutbox` must NOT bump `spilled_count` and
+    /// must fail closed immediately with `partition_forward_incomplete` instead
+    /// of silently dropping links or livelocking.
+    #[tokio::test]
+    async fn spill_overflow_without_store_or_write_error_fails_closed_without_livelock() {
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-spill-fail-p0"),
+                slot(1, "part-1", "fwd-spill-fail-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        let peer = ack_all_peer();
+
+        assert_spill_overflow_fails_closed("fwd-no-store", "fwd-no-store-p0", None, &map, &peer)
+            .await;
+
+        let env = TestEnv::new();
+        std::fs::create_dir_all(env.folder().join(FORWARD_OUTBOX_FILE)).unwrap();
+        assert_spill_overflow_fails_closed(
+            "fwd-bad-store",
+            "fwd-bad-store-p0",
+            Some(env.folder().to_path_buf()),
+            &map,
+            &peer,
+        )
+        .await;
+    }
+
+    /// A healthy target acknowledging batches must NEVER reset another stalled
+    /// target's delivery deadline (`stall_deadlines` is per target).
+    #[tokio::test(start_paused = true)]
+    async fn healthy_target_acks_do_not_starve_stalled_target_deadline() {
+        let env = TestEnv::new();
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-per-target-p0"),
+                slot(1, "part-1", "fwd-per-target-p1"),
+                slot(2, "part-2", "fwd-per-target-p2"),
+            ],
+        );
+        map.domain_overrides.insert("alpha.test".to_owned(), 1);
+        map.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        let alpha_acked = Arc::new(Mutex::new(0_usize));
+        let alpha_acked_peer = Arc::clone(&alpha_acked);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                if req.target_partition == 1 {
+                    *alpha_acked_peer.lock() += req.links.len();
+                    return Ok(serde_json::to_value(ForwardLinksResponse {
+                        accepted: req.links.len(),
+                        rerouted: 0,
+                        credits_granted: u32::try_from(req.links.len()).unwrap(),
+                        current_map_epoch: 1,
+                    })
+                    .unwrap());
+                }
+                Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "partition 2 stalled",
+                ))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let start = clock.now();
+        let policy = ForwardDurabilityPolicy::default();
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse("fwd-per-target").unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse("fwd-per-target-p0").unwrap(),
+            map: Arc::new(RwLock::new(Arc::new(map.clone()))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(env.folder().to_path_buf()),
+            durability: policy,
+            delivery_deadline: Duration::from_millis(500),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let mut initial = forwarded_items(128, "alpha.test", 1);
+        initial.extend(forwarded_items(5, "beta.test", 2));
+        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        handle.note_enqueued(initial.len());
+        let local = outbox.enqueue(initial, &map, 0).await.unwrap();
+        assert_eq!(local.len(), 0);
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let feeder_handle = Arc::clone(&handle);
+        let feeder_clock = clock;
+        owner.spawn(async move {
+            for _ in 0..15_u32 {
+                feeder_clock.sleep(Duration::from_millis(100)).await;
+                let batch = forwarded_items(10, "alpha.test", 1);
+                feeder_handle.note_enqueued(batch.len());
+                if tx.send(batch).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let outcome = run_custom_drain(
+            &target,
+            (&mut outbox, &mut rx, &mut cancel_rx),
+            &peer,
+            &clock,
+            &owner,
+            &handle,
+        )
+        .await;
+        let elapsed = clock.now().saturating_duration_since(start);
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
+        assert!(elapsed < Duration::from_millis(700), "elapsed: {elapsed:?}");
+        assert!(*alpha_acked.lock() >= 158);
+        let err = handle.terminal_error().expect("deadline_exceeded error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.reason, "deadline_exceeded");
+        assert!(err.domains.contains(&"beta.test".to_owned()));
     }
 }

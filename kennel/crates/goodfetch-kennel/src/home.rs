@@ -101,15 +101,18 @@ pub(crate) fn major_folders(home: &Path) -> Vec<(VersionLine, PathBuf)> {
         .collect()
 }
 
+/// Whether `name` is a per-major folder's name (`0.4`, `1`, …).
+pub(crate) fn names_a_major_folder(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| VersionLine::parse(name).is_some())
+}
+
 /// Whether a change to the entry `name` of the home or of a per-major
 /// folder can change which Daemon runs: a per-major folder, or a runtime
 /// file, which a Daemon writes when it starts, by rename, and removes
 /// when it stops.
 pub(crate) fn names_a_daemons_file(name: &OsStr) -> bool {
-    name == DaemonFile::RuntimeFile.name()
-        || name
-            .to_str()
-            .is_some_and(|name| VersionLine::parse(name).is_some())
+    name == DaemonFile::RuntimeFile.name() || names_a_major_folder(name)
 }
 
 /// Whether a Daemon holds the serving lock in `folder`: taking it fails

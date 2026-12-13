@@ -413,11 +413,26 @@ fn a_daemon_that_starts_after_the_home_is_replaced_in_place_is_reached() {
     let folder = tempfile::tempdir().unwrap();
     let home = Home::new(folder.path().join("goodfetch"));
     fs::create_dir(home.path()).unwrap();
+
+    #[cfg(unix)]
     let mut kennel = Following::start(&home, false, NEVER);
+    #[cfg(not(unix))]
+    let mut kennel = Following::with_home_every(&home, Duration::from_millis(50));
     assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
 
-    fs::rename(home.path(), folder.path().join("moved")).unwrap();
-    fs::create_dir(home.path()).unwrap();
+    #[cfg(unix)]
+    {
+        // Atomic POSIX rename over an empty directory swaps the inode with
+        // no non-existence gap, so no missing-home timer is needed.
+        let replacement = folder.path().join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::rename(&replacement, home.path()).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(home.path(), folder.path().join("moved")).unwrap();
+        fs::create_dir(home.path()).unwrap();
+    }
     assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
 
     let daemon = ScriptedDaemon::start(
@@ -430,6 +445,77 @@ fn a_daemon_that_starts_after_the_home_is_replaced_in_place_is_reached() {
     assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
     drop(kennel);
     assert!(daemon.ended().success());
+}
+
+#[test]
+fn a_daemon_that_starts_after_its_major_folder_is_deleted_and_recreated_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    let major = home.path().join("0.4");
+    fs::create_dir_all(&major).unwrap();
+    let mut kennel = Following::start(&home, false, NEVER);
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    fs::remove_dir(&major).unwrap();
+    fs::create_dir(&major).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    let daemon = ScriptedDaemon::start_as(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+        "0.4.1",
+    );
+
+    assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
+    drop(kennel);
+    assert!(daemon.ended().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newer_daemon_started_after_the_home_is_moved_and_recreated_while_connected_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    fs::create_dir(home.path()).unwrap();
+    // Different per-major folder (`0.0`) from `newer` (`0.4`) so `older`'s
+    // exit cleanup does not unlink `newer`'s files at the recreated `home`.
+    let older = ScriptedDaemon::start(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+    );
+    let period = Duration::from_millis(50);
+    let mut kennel = Following::with_home_every(&home, period);
+    assert_eq!(kennel.next(1), [foxhound_0_4_1()]);
+
+    fs::rename(home.path(), folder.path().join("moved")).unwrap();
+    assert_eq!(
+        kennel.collect_for(period * 3).len(),
+        0,
+        "moving the home away keeps the existing Connection without spurious reports"
+    );
+
+    fs::create_dir(home.path()).unwrap();
+    let newer = ScriptedDaemon::start_as(
+        &engine,
+        &home,
+        &script("hello-accepted-by-collie.json"),
+        TOKEN,
+        "0.4.2",
+    );
+
+    assert_eq!(kennel.next_but_no_daemon(), collie_0_4_2());
+    assert!(
+        older.ended().success(),
+        "the Kennel closed its Connection to the older Daemon"
+    );
+    drop(kennel);
+    assert!(newer.ended().success());
 }
 
 #[test]

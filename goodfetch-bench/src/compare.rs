@@ -1472,6 +1472,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                                 rec.invalidation = rec.invalidation.combine(&breach);
                             }
                         }
+                    } else {
+                        backend.refresh_mid_block_baseline();
                     }
                 }
             }

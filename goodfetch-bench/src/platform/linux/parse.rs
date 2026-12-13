@@ -128,8 +128,20 @@ pub fn effective_external_cgroup_psi_avg10(
     {
         let delta_usec = current.total_usec.saturating_sub(prev);
         let window_secs = elapsed_secs.max(10.0);
-        let rate_pct = ((delta_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0);
-        return avg10.max(rate_pct);
+        let interval_rate_pct = ((delta_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0);
+        // Over intervals > 10s, a fresh unticked <2s tail burst (while avg10 has not
+        // yet ticked) would be diluted by `elapsed_secs`. Subtract the stall budget
+        // already explained by `avg10` over `elapsed_secs`, and evaluate any residual
+        // unticked stall against the 10-second PSI window so steady <2% noise never
+        // false-triggers while a 550ms-1150ms tail burst still breaches.
+        let unticked_tail_pct = if elapsed_secs > 10.0 {
+            let explained_usec = (avg10 * elapsed_secs * 10_000.0).max(0.0);
+            let unexplained_usec = (delta_usec as f64 - explained_usec).max(0.0);
+            (unexplained_usec / 100_000.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        return avg10.max(interval_rate_pct).max(unticked_tail_pct);
     }
     avg10
 }
@@ -520,6 +532,8 @@ const CONFLICTING_EXACT_BINARIES: &[&str] = &[
     "rustdoc",
     "clippy-driver",
     "miri",
+    "cc",
+    "c++",
     "cc1",
     "cc1plus",
     "ld",
@@ -535,7 +549,6 @@ const CONFLICTING_EXACT_BINARIES: &[&str] = &[
     "g++",
     "clang",
     "clang++",
-    "sccache",
     "cmake",
     "ninja",
     "make",
@@ -659,6 +672,16 @@ fn is_versioned_suffix(rest: &str) -> bool {
         && bytes.all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+fn strip_optional_version_suffix(name: &str) -> &str {
+    if let Some((prefix, suffix)) = name.rsplit_once('-')
+        && !prefix.is_empty()
+        && is_versioned_suffix(suffix)
+    {
+        return prefix;
+    }
+    name
+}
+
 fn match_exact_binary(name: &str) -> Option<&'static str> {
     if name == "valgrind.bin"
         || name.starts_with("memcheck-")
@@ -669,22 +692,59 @@ fn match_exact_binary(name: &str) -> Option<&'static str> {
     {
         return Some("valgrind");
     }
-    for (prefix, canonical) in [
-        ("gcc-", "gcc"),
-        ("g++-", "g++"),
-        ("clang-", "clang"),
-        ("clang++-", "clang++"),
+    let unversioned = strip_optional_version_suffix(name);
+    for (tool, canonical) in [
+        ("gcc", "gcc"),
+        ("g++", "g++"),
+        ("clang", "clang"),
+        ("clang++", "clang++"),
+        ("ld.lld", "ld.lld"),
+        ("ld.bfd", "ld.bfd"),
+        ("ld.gold", "ld.gold"),
+        ("ld.mold", "ld.mold"),
     ] {
-        if let Some(rest) = name.strip_prefix(prefix)
-            && is_versioned_suffix(rest)
+        if unversioned == tool
+            || unversioned
+                .strip_suffix(tool)
+                .is_some_and(|prefix| prefix.ends_with('-'))
         {
             return Some(canonical);
         }
+    }
+    if matches!(unversioned, "lld" | "ld64.lld") {
+        return Some(if unversioned == "lld" {
+            "lld"
+        } else {
+            "ld64.lld"
+        });
     }
     CONFLICTING_EXACT_BINARIES
         .iter()
         .copied()
         .find(|&candidate| candidate == name)
+}
+
+fn first_subcommand_skipping_value_opts<'a>(
+    args: &'a [String],
+    value_opts: &[&str],
+) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if value_opts.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
 }
 
 fn is_lsp_server_invocation(tool: &str, tool_args: &[String]) -> bool {
@@ -693,29 +753,86 @@ fn is_lsp_server_invocation(tool: &str, tool_args: &[String]) -> bool {
             .iter()
             .any(|arg| arg == "--lsp" || arg == "--language-server"),
         "ruff" => {
-            // Only `ruff server` (first positional subcommand), never `ruff check server.py`.
-            let first_subcmd = tool_args
-                .iter()
-                .find(|arg| !arg.starts_with('-'))
-                .map(String::as_str);
+            // Only `ruff [opts] server` (first positional subcommand), never `ruff check server.py`.
+            let first_subcmd = first_subcommand_skipping_value_opts(
+                tool_args,
+                &[
+                    "--config",
+                    "--cache-dir",
+                    "--line-length",
+                    "--target-version",
+                ],
+            );
             first_subcmd == Some("server")
         }
         "biome" => {
-            // Only `biome lsp-proxy` (first positional subcommand), never `biome check lsp-proxy.ts`.
-            let first_subcmd = tool_args
-                .iter()
-                .find(|arg| !arg.starts_with('-'))
-                .map(String::as_str);
-            first_subcmd == Some("lsp-proxy")
+            // Only `biome [opts] lsp-proxy` / `biome [opts] __run_server`, never `biome check ...`.
+            let first_subcmd = first_subcommand_skipping_value_opts(
+                tool_args,
+                &[
+                    "--config-path",
+                    "--colors",
+                    "--log-level",
+                    "--log-kind",
+                    "--log-prefix-name",
+                    "--diagnostic-level",
+                    "--max-diagnostics",
+                    "--vcs-client-kind",
+                    "--vcs-root",
+                ],
+            );
+            matches!(first_subcmd, Some("lsp-proxy" | "__run_server"))
         }
         "pyright" => tool_args.iter().any(|arg| {
             matches!(
                 arg.as_str(),
-                "--lsp" | "--stdio" | "--node-ipc" | "--socket"
-            )
+                "--lsp" | "--stdio" | "--node-ipc" | "--socket" | "--pipe"
+            ) || arg.starts_with("--socket=")
+                || arg.starts_with("--pipe=")
         }),
         _ => false,
     }
+}
+
+fn classify_sccache_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--start-server"
+                | "--stop-server"
+                | "--show-stats"
+                | "--show-adv-stats"
+                | "--zero-stats"
+                | "--dist-status"
+                | "--dist-auth"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+        ) {
+            return None;
+        }
+        if matches!(arg, "--stats-format" | "--color") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--stats-format=") || arg.starts_with("--color=") {
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some("sccache".to_owned());
+    }
+    args.get(i).map(|_| "sccache".to_owned())
 }
 
 fn match_interpreter_tool_name(candidate_name: &str) -> Option<&'static str> {
@@ -848,10 +965,33 @@ fn is_node_value_option(arg: &str) -> bool {
     )
 }
 
+fn match_node_package_runner(arg: &str) -> Option<&'static str> {
+    let base = argv_basename(arg);
+    let stem = strip_script_extension(base);
+    match stem {
+        "npm" | "npm-cli" => Some("npm"),
+        "npx" | "npx-cli" => Some("npx"),
+        "pnpm" | "pnpm-cli" => Some("pnpm"),
+        "pnpx" => Some("pnpx"),
+        "yarn" | "yarn-cli" => Some("yarn"),
+        _ => None,
+    }
+}
+
+fn classify_node_script(script: &str, script_args: &[String]) -> Option<String> {
+    if let Some(runner) = match_node_package_runner(script) {
+        return classify_package_runner_args(runner, script_args);
+    }
+    match_interpreter_tool(script).and_then(|tool| classify_matched_tool(tool, script_args))
+}
+
 fn classify_node_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--test" {
+            return Some("node".to_owned());
+        }
         if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
             return None;
         }
@@ -867,6 +1007,53 @@ fn classify_node_args(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
+        return classify_node_script(arg, &args[i + 1..]);
+    }
+    args.get(i)
+        .and_then(|arg| classify_node_script(arg, args.get(i + 1..).unwrap_or(&[])))
+}
+
+fn classify_python_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() >= 2 {
+            let flags = &arg[1..];
+            let mut consumes_next = false;
+            for (idx, ch) in flags.char_indices() {
+                match ch {
+                    'c' => return None,
+                    'm' => {
+                        let attached = &flags[idx + ch.len_utf8()..];
+                        let (module, tool_args) = if attached.is_empty() {
+                            let next_mod = args.get(i + 1)?;
+                            (next_mod.as_str(), args.get(i + 2..).unwrap_or(&[]))
+                        } else {
+                            (attached, args.get(i + 1..).unwrap_or(&[]))
+                        };
+                        let root_mod = module.split('.').next().unwrap_or(module);
+                        return match_interpreter_tool(root_mod)
+                            .and_then(|tool| classify_matched_tool(tool, tool_args));
+                    }
+                    'W' | 'X' => {
+                        let attached = &flags[idx + ch.len_utf8()..];
+                        consumes_next = attached.is_empty();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
         return match_interpreter_tool(arg)
             .and_then(|tool| classify_matched_tool(tool, &args[i + 1..]));
     }
@@ -874,38 +1061,6 @@ fn classify_node_args(args: &[String]) -> Option<String> {
         match_interpreter_tool(arg)
             .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])))
     })
-}
-
-fn classify_python_args(args: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "-c" || arg.starts_with("-c") {
-            return None;
-        }
-        if arg == "-m" {
-            let module = args.get(i + 1)?;
-            let root_mod = module.split('.').next().unwrap_or(module);
-            return match_interpreter_tool(root_mod)
-                .and_then(|tool| classify_matched_tool(tool, args.get(i + 2..).unwrap_or(&[])));
-        }
-        if let Some(attached) = arg.strip_prefix("-m").filter(|s| !s.is_empty()) {
-            let root_mod = attached.split('.').next().unwrap_or(attached);
-            return match_interpreter_tool(root_mod)
-                .and_then(|tool| classify_matched_tool(tool, args.get(i + 1..).unwrap_or(&[])));
-        }
-        if matches!(arg, "-W" | "-X") {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return match_interpreter_tool(arg)
-            .and_then(|tool| classify_matched_tool(tool, &args[i + 1..]));
-    }
-    None
 }
 
 fn classify_shell_args(args: &[String]) -> Option<String> {
@@ -921,7 +1076,7 @@ fn classify_shell_args(args: &[String]) -> Option<String> {
             if flags.contains('c') {
                 return None;
             }
-            if flags.ends_with('o') {
+            if flags.ends_with('o') || flags.ends_with('O') {
                 i += 2;
                 continue;
             }
@@ -929,7 +1084,7 @@ fn classify_shell_args(args: &[String]) -> Option<String> {
             continue;
         }
         if arg.starts_with('+') && arg.len() >= 2 {
-            if arg.ends_with('o') {
+            if arg.ends_with('o') || arg.ends_with('O') {
                 i += 2;
                 continue;
             }
@@ -953,6 +1108,26 @@ fn classify_just_args(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--list"
+                | "-l"
+                | "--summary"
+                | "--show"
+                | "--dump"
+                | "--evaluate"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "--dry-run"
+                | "-n"
+        ) {
+            return None;
+        }
+        if arg == "--" {
+            break;
+        }
         if arg == "--set" {
             i += 3;
             continue;
@@ -977,11 +1152,19 @@ fn classify_just_args(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        return CONFLICTING_JUST_RECIPES
-            .contains(&arg)
-            .then(|| "just".to_owned());
+        if CONFLICTING_JUST_RECIPES.contains(&arg) {
+            return Some("just".to_owned());
+        }
+        i += 1;
     }
     None
+}
+
+fn is_conflicting_package_script(script: &str) -> bool {
+    CONFLICTING_PACKAGE_SCRIPTS.contains(&script)
+        || script
+            .split_once(':')
+            .is_some_and(|(prefix, _)| CONFLICTING_PACKAGE_SCRIPTS.contains(&prefix))
 }
 
 fn is_package_runner_value_option(arg: &str) -> bool {
@@ -1010,7 +1193,7 @@ fn is_package_runner_value_option(arg: &str) -> bool {
 }
 
 fn classify_package_runner_args(runner: &str, args: &[String]) -> Option<String> {
-    let is_js_pkg_manager = matches!(runner, "pnpm" | "npm" | "yarn");
+    let is_js_pkg_manager = matches!(runner, "pnpm" | "npm" | "yarn" | "bun");
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1026,11 +1209,15 @@ fn classify_package_runner_args(runner: &str, args: &[String]) -> Option<String>
             i += 1;
             continue;
         }
-        if matches!(arg, "run" | "exec" | "dlx") {
+        if runner == "uv" && arg == "tool" && args.get(i + 1).map(String::as_str) == Some("run") {
+            i += 2;
+            continue;
+        }
+        if matches!(arg, "run" | "exec" | "dlx") || (runner == "bun" && arg == "x") {
             i += 1;
             continue;
         }
-        if is_js_pkg_manager && CONFLICTING_PACKAGE_SCRIPTS.contains(&arg) {
+        if is_js_pkg_manager && is_conflicting_package_script(arg) {
             return Some(runner.to_owned());
         }
         return classify_conflicting_process(&args[i..], None).or_else(|| {
@@ -1038,7 +1225,7 @@ fn classify_package_runner_args(runner: &str, args: &[String]) -> Option<String>
         });
     }
     args.get(i).and_then(|arg| {
-        if is_js_pkg_manager && CONFLICTING_PACKAGE_SCRIPTS.contains(&arg.as_str()) {
+        if is_js_pkg_manager && is_conflicting_package_script(arg) {
             return Some(runner.to_owned());
         }
         classify_conflicting_process(&args[i..], None).or_else(|| {
@@ -1057,6 +1244,10 @@ pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> O
     let base = argv_basename(argv0);
     let rest = &cmdline[1..];
 
+    if base == "sccache" {
+        return classify_sccache_args(rest);
+    }
+
     if let Some(matched) = match_exact_binary(base) {
         return classify_matched_tool(matched, rest);
     }
@@ -1067,13 +1258,17 @@ pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> O
         b if is_python_interpreter(b) => classify_python_args(rest),
         "bash" | "sh" | "dash" | "zsh" => classify_shell_args(rest),
         "just" => classify_just_args(rest),
-        "npx" | "pnpx" | "bunx" | "uv" | "uvx" | "pnpm" | "npm" | "yarn" => {
+        "npx" | "pnpx" | "bunx" | "bun" | "uv" | "uvx" | "pnpm" | "npm" | "yarn" => {
             classify_package_runner_args(base, rest)
         }
         _ => None,
     };
     if matched.is_some() {
         return matched;
+    }
+
+    if comm == Some("sccache") {
+        return classify_sccache_args(rest);
     }
 
     // Fallback: match exact binary name from `comm` (for symlinks or `/proc/self/exe`
@@ -1604,5 +1799,242 @@ mod tests {
         assert!(
             (effective_external_cgroup_psi_avg10(ticked, Some(1_000_000), 2.5) - 4.2).abs() < 1e-9
         );
+        // Unticked <2s tail burst after a 30s-60s quiet block MUST NOT be diluted below 2.0%.
+        let tail_30s = PsiSomeMetrics {
+            avg10: 0.0,
+            total_usec: 1_550_000,
+        };
+        assert!(
+            (effective_external_cgroup_psi_avg10(tail_30s, Some(1_000_000), 30.0) - 5.5).abs()
+                < 1e-9,
+            "550ms unticked tail burst on 30s block must report 5.5%, got {}",
+            effective_external_cgroup_psi_avg10(tail_30s, Some(1_000_000), 30.0)
+        );
+        let tail_60s = PsiSomeMetrics {
+            avg10: 0.0,
+            total_usec: 2_150_000,
+        };
+        assert!(
+            (effective_external_cgroup_psi_avg10(tail_60s, Some(1_000_000), 60.0) - 11.5).abs()
+                < 1e-9,
+            "1150ms unticked tail burst on 60s block must report 11.5%, got {}",
+            effective_external_cgroup_psi_avg10(tail_60s, Some(1_000_000), 60.0)
+        );
+        // Steady 1.5% background noise over 60s (900ms total, avg10=1.45%) must stay <= 2.0%.
+        let steady_60s = PsiSomeMetrics {
+            avg10: 1.45,
+            total_usec: 1_900_000,
+        };
+        assert!(
+            (effective_external_cgroup_psi_avg10(steady_60s, Some(1_000_000), 60.0) - 1.5).abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn excludes_idle_sccache_daemon_and_control_commands_while_flagging_active_compiles() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+
+        for idle_or_control in [
+            &["/Users/jb/.cargo/bin/sccache"][..],
+            &["sccache", "--start-server"][..],
+            &["sccache", "--stop-server"][..],
+            &["sccache", "--show-stats"][..],
+            &["sccache", "--show-adv-stats"][..],
+            &["sccache", "--stats-format", "json", "--show-stats"][..],
+            &["sccache", "--zero-stats"][..],
+            &["sccache", "--dist-status"][..],
+            &["sccache", "--version"][..],
+            &["sccache", "-V"][..],
+            &["sccache", "--help"][..],
+            &["sccache", "-h"][..],
+        ] {
+            assert_eq!(
+                classify_conflicting_process(&s(idle_or_control), Some("sccache")),
+                None,
+                "idle/control sccache must not be flagged: {idle_or_control:?}"
+            );
+        }
+        assert_eq!(
+            classify_conflicting_process(&s(&["/proc/self/exe"]), Some("sccache")),
+            None
+        );
+
+        for active in [
+            &[
+                "/Users/jb/.cargo/bin/sccache",
+                "/Users/jb/.rustup/toolchains/stable/bin/rustc",
+                "--crate-name",
+                "foo",
+            ][..],
+            &["sccache", "gcc", "-O2", "a.c"][..],
+            &["sccache", "clang++", "-O2", "a.cc"][..],
+            &["/proc/self/exe", "rustc", "src/lib.rs"][..],
+        ] {
+            assert_eq!(
+                classify_conflicting_process(&s(active), Some("sccache")),
+                Some("sccache".to_owned()),
+                "active sccache compile must be flagged: {active:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn excludes_idle_lsp_flags_and_benign_wrapper_invocations() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+
+        // Idle LSP servers with option-taking flags, __run_server, and --socket=/--pipe= forms.
+        for idle_lsp in [
+            &["ruff", "--config", "ruff.toml", "server"][..],
+            &["biome", "--config-path", "biome.json", "lsp-proxy"][..],
+            &["biome", "__run_server"][..],
+            &[
+                "node",
+                "/repo/node_modules/pyright/langserver.index.js",
+                "--socket=12345",
+            ][..],
+            &[
+                "node",
+                "/repo/node_modules/pyright/langserver.index.js",
+                "--pipe=/tmp/pyright.sock",
+            ][..],
+            &["python3", "-um", "ruff", "--config", "ruff.toml", "server"][..],
+            // Non-conflicting invocations of newly covered wrappers.
+            &["node", "/usr/local/bin/npm", "--version"][..],
+            &["bun", "server.ts"][..],
+            &["uv", "tool", "list"][..],
+            &["just", "--show", "test"][..],
+            &["python3", "-uc", "import pytest"][..],
+            &["clangd", "--background-index"][..],
+        ] {
+            assert_eq!(
+                classify_conflicting_process(&s(idle_lsp), None),
+                None,
+                "benign/idle invocation must not be flagged: {idle_lsp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closes_node_shebang_and_runner_classifier_gaps() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let flagged: &[(&[&str], Option<&str>, &str)] = &[
+            (
+                &["node", "/usr/local/bin/npm", "run", "build"],
+                Some("node"),
+                "npm",
+            ),
+            (
+                &[
+                    "node",
+                    "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
+                    "run",
+                    "test:e2e",
+                ],
+                Some("node"),
+                "npm",
+            ),
+            (
+                &["node", "/usr/local/bin/npx", "vitest", "run"],
+                Some("node"),
+                "vitest",
+            ),
+            (
+                &[
+                    "node",
+                    "/usr/local/lib/node_modules/npm/bin/npx-cli.js",
+                    "playwright",
+                    "test",
+                ],
+                Some("node"),
+                "playwright",
+            ),
+            (
+                &["node", "/usr/local/bin/pnpm", "test"],
+                Some("node"),
+                "pnpm",
+            ),
+            (
+                &[
+                    "node",
+                    "/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs",
+                    "run",
+                    "build:ci",
+                ],
+                Some("node"),
+                "pnpm",
+            ),
+            (
+                &[
+                    "node",
+                    "/usr/local/lib/node_modules/yarn/bin/yarn.js",
+                    "test",
+                ],
+                Some("node"),
+                "yarn",
+            ),
+            (&["node", "--test", "tests/"], Some("node"), "node"),
+            (&["node", "--test"], Some("node"), "node"),
+            (&["bun", "test"], Some("bun"), "bun"),
+            (&["bun", "build", "src/index.ts"], Some("bun"), "bun"),
+            (&["bun", "run", "test:unit"], Some("bun"), "bun"),
+            (&["pnpm", "run", "test:e2e"], Some("pnpm"), "pnpm"),
+            (&["npm", "run", "build:prod"], Some("npm"), "npm"),
+            (&["yarn", "run", "lint:fix"], Some("yarn"), "yarn"),
+        ];
+        for &(argv, comm, expected) in flagged {
+            assert_eq!(
+                classify_conflicting_process(&s(argv), comm),
+                Some(expected.to_owned()),
+                "node/runner classifier gap regression for argv={argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closes_compiler_shell_just_uv_and_python_classifier_gaps() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let flagged: &[(&[&str], Option<&str>, &str)] = &[
+            (
+                &["ruff", "--config", "ruff.toml", "check", "server.py"],
+                Some("ruff"),
+                "ruff",
+            ),
+            (
+                &["biome", "--config-path", "biome.json", "check", "."],
+                Some("biome"),
+                "biome",
+            ),
+            (&["cc", "-O2", "foo.c"], Some("cc"), "cc"),
+            (&["x86_64-linux-gnu-gcc-13", "-O2", "a.c"], None, "gcc"),
+            (&["aarch64-linux-gnu-clang-18", "-O2", "a.c"], None, "clang"),
+            (&["x86_64-linux-gnu-g++-13", "-O2", "a.cc"], None, "g++"),
+            (&["ld.lld-18", "a.o"], None, "ld.lld"),
+            (&["x86_64-linux-gnu-ld.lld-18", "a.o"], None, "ld.lld"),
+            (
+                &["uv", "tool", "run", "pytest", "tests/"],
+                Some("uv"),
+                "pytest",
+            ),
+            (&["just", "fmt", "test"], Some("just"), "just"),
+            (
+                &["bash", "-O", "extglob", "scripts/merge-pr.sh"],
+                Some("bash"),
+                "merge-pr",
+            ),
+            (
+                &["python3", "-um", "pytest.main"],
+                Some("python3"),
+                "pytest",
+            ),
+            (&["python3", "-umpytest.main"], Some("python3"), "pytest"),
+        ];
+        for &(argv, comm, expected) in flagged {
+            assert_eq!(
+                classify_conflicting_process(&s(argv), comm),
+                Some(expected.to_owned()),
+                "compiler/shell/python classifier gap regression for argv={argv:?}"
+            );
+        }
     }
 }

@@ -104,6 +104,13 @@ pub trait HostBackend: Send + Sync {
         }
     }
 
+    /// Opportunistically advances the sliding mid-block external PSI baseline
+    /// during long blocks (e.g. between trials) without re-anchoring block start
+    /// or blocking on a full `/proc/stat` sample (#4743).
+    ///
+    /// Default implementation is a no-op on OSes without cgroup v2 PSI tracking.
+    fn refresh_mid_block_baseline(&self) {}
+
     /// Builds a complete [`HostIdentity`] card from live OS metadata,
     /// capabilities, host probe, and caller run context.
     ///

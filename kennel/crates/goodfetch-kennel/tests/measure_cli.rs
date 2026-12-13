@@ -262,3 +262,83 @@ fn cli_live_mode_fails_closed_on_non_macos_host() {
     );
     assert_eq!(report.macmon, Metric::Unsupported);
 }
+
+#[test]
+fn cli_rehearsal_mode_fails_closed_when_os_signpost_or_redraw_ipc_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("rehearsal-missing.json");
+    let fixture = ProbeFixture {
+        host_identity_hard: Some(sample_hard_identity()),
+        host_identity_soft: Some(sample_soft_identity()),
+        processes: vec![FixtureProcessProbe::Samples {
+            pid: 4242,
+            samples: vec![
+                RusageSample {
+                    timestamp_ns: 0,
+                    phys_footprint_bytes: 13_000_000,
+                    user_time_ns: 0,
+                    system_time_ns: 0,
+                    pkg_idle_wakeups: 10,
+                    interrupt_wakeups: 30,
+                },
+                RusageSample {
+                    timestamp_ns: 5_000_000_000,
+                    phys_footprint_bytes: 13_500_000,
+                    user_time_ns: 10_000_000,
+                    system_time_ns: 5_000_000,
+                    pkg_idle_wakeups: 20,
+                    interrupt_wakeups: 55,
+                },
+            ],
+        }],
+        macmon: FixtureStreamProbe::Ndjson {
+            raw: r#"{"cpu_power":1.1,"gpu_power":0.2,"all_power":1.8,"sys_power":7.4,"temp":{"cpu_temp_avg":41.5,"gpu_temp_avg":37.0},"thermal_pressure":"nominal"}"#.to_owned(),
+        },
+        os_signpost: FixtureStreamProbe::NotApplicable,
+        redraw_ipc: FixtureStreamProbe::NotApplicable,
+    };
+    std::fs::write(
+        &fixture_path,
+        serde_json::to_string_pretty(&fixture).expect("serialize fixture"),
+    )
+    .expect("write fixture");
+
+    let output = Command::new(measure_bin())
+        .args(["--mode", "rehearsal", "--fixture"])
+        .arg(&fixture_path)
+        .output()
+        .expect("run goodfetch-kennel-measure");
+
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(EXIT_PROBE_DENIED_OR_FAILED)),
+        "rehearsal mode must not exit 0 when os_signpost/redraw_ipc are missing"
+    );
+    let report: MeasureReport =
+        serde_json::from_slice(&output.stdout).expect("parse failure report JSON");
+    assert_eq!(report.status, ReportStatus::Failed);
+    assert!(matches!(
+        report.os_signpost,
+        Metric::Missing(MissingReason::SourceUnavailable { .. })
+    ));
+    assert!(matches!(
+        report.redraw_ipc,
+        Metric::Missing(MissingReason::SourceUnavailable { .. })
+    ));
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("os_signpost") && e.contains("rehearsal")),
+        "expected os_signpost rehearsal error, got {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("redraw_ipc") && e.contains("rehearsal")),
+        "expected redraw_ipc rehearsal error, got {:?}",
+        report.errors
+    );
+}

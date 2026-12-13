@@ -535,3 +535,172 @@ fn chromium_perf_delta_fails_closed_on_disallowed_license_or_missing_paired_samp
     );
     assert!(too_few.stderr.contains("12"));
 }
+
+#[test]
+fn chromium_gate_check_prints_informational_perf_delta_regression_summary_and_exits_zero() {
+    let (workspace, digest, build_hash, test_hash) = setup_attested_workspace();
+    let good_attestations = json!({
+        "builds": [{ "digest": digest, "build_inputs": build_hash }],
+        "verdicts": [{ "digest": digest, "build_inputs": build_hash, "test_inputs": test_hash }]
+    });
+    workspace.write(
+        "attestations.json",
+        good_attestations.to_string().as_bytes(),
+    );
+    workspace.write(
+        "license-allowlist.toml",
+        include_bytes!("../../../license-allowlist.toml"),
+    );
+    write_perf_delta_fixture(&workspace, "target/perf-regressed.json", 0.97, 12, None);
+
+    let outcome = workspace.xtask(&[
+        "chromium",
+        "gate",
+        "check",
+        "--event",
+        "pull_request",
+        "--attestations",
+        "attestations.json",
+        "--perf-delta",
+        "target/perf-regressed.json",
+        "--perf-delta-mode",
+        "informational",
+    ]);
+    assert_eq!(
+        outcome.code, 0,
+        "informational perf-delta in gate check must still exit 0:\nstdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("perf_delta_mode=informational regressions=1"),
+        "gate check must print perf-delta summary in informational mode; stdout:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains(
+            "informational_regression: chromium-perf-regression (crossbench/speedometer_3_1)"
+        ),
+        "gate check must print informational regression finding; stdout:\n{}",
+        outcome.stdout
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn seed_stub_perf_tools(workspace: &Workspace) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let make_exec = |rel: &str, body: &str| {
+        let path = workspace.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    make_exec("bins/goodfetch-chrome", "#!/usr/bin/env sh\nexit 0\n");
+    make_exec("bins/control-chrome", "#!/usr/bin/env sh\nexit 0\n");
+
+    make_exec(
+        "tools/crossbench",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+suite = sys.argv[1]
+browser = sys.argv[sys.argv.index("--browser") + 1]
+out_dir = sys.argv[sys.argv.index("--out-dir") + 1]
+is_gf = browser.endswith("goodfetch-chrome")
+base = {"speedometer_3.1": 25.0, "jetstream_3.0": 320.0, "motionmark_1.3": 1800.0}[suite]
+# Make speedometer regress by 4% on goodfetch-chrome while others stay equivalent
+score = base * (0.96 if (suite == "speedometer_3.1" and is_gf) else 1.0)
+with open(os.path.join(out_dir, "cb.results.json"), "w") as fh:
+    json.dump({"score": score}, fh)
+"#,
+    );
+
+    make_exec(
+        "tools/browsertime",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+out_dir = sys.argv[sys.argv.index("--resultDir") + 1]
+# Exercise valid 0.0 ms LoAF alongside positive LCP
+with open(os.path.join(out_dir, "browsertime.json"), "w") as fh:
+    json.dump({"lcp_ms": 410.0, "loaf_ge_50ms_ms": 0.0}, fh)
+"#,
+    );
+
+    make_exec(
+        "tools/playwright",
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+assert sys.argv[1] == "open-pages"
+assert "--browser" in sys.argv and "--pages" in sys.argv and "--hold-ready" in sys.argv
+# Emit our own live PID so xtask reads real /proc/<pid>/smaps_rollup Pss: KiB
+print(json.dumps({"pids": [os.getpid()]}), flush=True)
+time.sleep(30)
+"#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn chromium_perf_delta_on_demand_runner_invokes_tools_and_collects_proc_sum_pss() {
+    let workspace = workspace_with_allowlist();
+    seed_stub_perf_tools(&workspace);
+
+    let out = workspace.xtask(&[
+        "chromium",
+        "gate",
+        "perf-delta",
+        "--goodfetch-browser",
+        "bins/goodfetch-chrome",
+        "--control-browser",
+        "bins/control-chrome",
+        "--crossbench-bin",
+        "tools/crossbench",
+        "--browsertime-bin",
+        "tools/browsertime",
+        "--playwright-bin",
+        "tools/playwright",
+        "--pairs",
+        "12",
+        "--mode",
+        "blocking",
+        "--out",
+        "target/live-perf-report.json",
+        "--junit",
+        "target/live-perf.xml",
+    ]);
+    assert_eq!(
+        out.code, 1,
+        "blocking on-demand runner must fail closed on 4% Speedometer regression:\nstdout={}\nstderr={}",
+        out.stdout, out.stderr
+    );
+    assert_eq!(
+        out.findings(),
+        vec![finding(
+            "chromium-perf-regression",
+            "crossbench/speedometer_3_1"
+        )]
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("target/live-perf-report.json")).unwrap();
+    assert_eq!(report["regressions_count"], 1);
+    let suites = report["suites"].as_array().unwrap();
+    assert_eq!(suites.len(), 8);
+    let loaf = suites
+        .iter()
+        .find(|s| s["id"] == "page_loads/loaf_ge_50ms_ms")
+        .unwrap();
+    assert_eq!(loaf["standing"], "equivalent");
+    for bucket in [
+        "multi_page_pss_kib/pages_1",
+        "multi_page_pss_kib/pages_8",
+        "multi_page_pss_kib/pages_16",
+    ] {
+        let suite = suites.iter().find(|s| s["id"] == bucket).unwrap();
+        assert_eq!(suite["pairs"], 12);
+    }
+    let junit = workspace.read_text("target/live-perf.xml");
+    assert!(junit.contains("chromium-control-perf-delta"), "{junit}");
+    assert!(junit.contains("<failure"), "{junit}");
+}

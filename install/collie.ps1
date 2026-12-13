@@ -62,16 +62,39 @@ try {
         throw "Checksum mismatch for $Archive (expected $Expected, got $Actual)"
     }
 
+    $Extracted = $false
     $PixzCmd = Get-Command "pixz" -ErrorAction SilentlyContinue
-    $XzCmd = Get-Command "xz" -ErrorAction SilentlyContinue
     if ($PixzCmd) {
-        & $PixzCmd.Source -d -i $ArchivePath -o (Join-Path $Scratch "$BinName.tar")
-        tar -xf (Join-Path $Scratch "$BinName.tar") -C $Scratch
-    } elseif ($XzCmd) {
-        & $XzCmd.Source -T0 -dk $ArchivePath
-        tar -xf (Join-Path $Scratch "$BinName-$Target.tar") -C $Scratch
-    } else {
+        $TarPath = Join-Path $Scratch "$BinName.tar"
+        & $PixzCmd.Source -d -i $ArchivePath -o $TarPath
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $TarPath)) {
+            tar -xf $TarPath -C $Scratch
+            if ($LASTEXITCODE -eq 0) {
+                $Extracted = $true
+            }
+        }
+    }
+    if (-not $Extracted) {
+        $XzCmd = Get-Command "xz" -ErrorAction SilentlyContinue
+        if ($XzCmd) {
+            & $XzCmd.Source -T0 --version *> $null
+            if ($LASTEXITCODE -eq 0) {
+                & $XzCmd.Source -T0 -dkf $ArchivePath
+                $TarPath = Join-Path $Scratch "$BinName-$Target.tar"
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $TarPath)) {
+                    tar -xf $TarPath -C $Scratch
+                    if ($LASTEXITCODE -eq 0) {
+                        $Extracted = $true
+                    }
+                }
+            }
+        }
+    }
+    if (-not $Extracted) {
         tar -xJf $ArchivePath -C $Scratch
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract $Archive (exit $LASTEXITCODE)"
+        }
     }
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -Path (Join-Path $Scratch "$BinName.exe") -Destination (Join-Path $InstallDir "$BinName.exe") -Force

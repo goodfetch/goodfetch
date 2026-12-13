@@ -370,37 +370,121 @@ fn containerfile_uses_zero_shell_symlink_entrypoint_and_runs_product_directly_wi
         );
     }
 
-    // Smoke test: invoking a symlinked entrypoint runs the selected Product binary
-    // directly with zero `/bin/sh` parent wrapper process.
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let xtask_bin = std::env::current_exe().unwrap();
-        for product_exe in ["goodfetch-collie", "goodfetch-foxhound"] {
-            let bin_dir = dir.path().join(product_exe);
-            std::fs::create_dir_all(&bin_dir).unwrap();
-            let target_bin = bin_dir.join(product_exe);
-            symlink(&xtask_bin, &target_bin).unwrap();
-            let entrypoint = bin_dir.join("goodfetch-entrypoint");
-            symlink(&target_bin, &entrypoint).unwrap();
+    assert_podman_scratch_entrypoint_runs_as_pid1();
+}
 
-            assert_eq!(
-                std::fs::read_link(&entrypoint).unwrap(),
-                target_bin,
-                "entrypoint symlink must resolve directly to {product_exe}"
-            );
-            // Execute a real binary via the symlink (`--list` on the test harness binary)
-            // and verify our own process spawns it directly without `/bin/sh`.
-            let output = std::process::Command::new(&entrypoint)
-                .arg("--list")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "direct execution through entrypoint symlink failed for {product_exe}"
-            );
+/// Offline podman smoke test (zero network pulls, `FROM scratch` with no `/bin/sh`
+/// in the image): proves that `ENTRYPOINT ["/usr/local/bin/goodfetch-entrypoint"]`
+/// pointing via build-time symlink to `/usr/local/bin/goodfetch-{collie,foxhound}`
+/// runs the Product binary directly as PID 1 (`ppid=0`) with zero `/bin/sh` parent.
+#[cfg(target_os = "linux")]
+fn assert_podman_scratch_entrypoint_runs_as_pid1() {
+    use std::os::unix::fs::symlink;
+
+    use goodfetch_test_support::container_engine;
+
+    struct ImageGuard {
+        engine: &'static str,
+        tag: String,
+    }
+    impl Drop for ImageGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(self.engine)
+                .args(["rmi", "-f", &self.tag])
+                .output();
         }
+    }
+
+    let engine = container_engine();
+    let stage = tempfile::tempdir().unwrap();
+    let probe_src = stage.path().join("probe.c");
+    std::fs::write(
+        &probe_src,
+        r#"#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    char exe[512];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    exe[n > 0 ? n : 0] = '\0';
+    printf("pid=%d ppid=%d exe=%s\n", (int)getpid(), (int)getppid(), exe);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = stage.path().join("probe");
+    let cc = std::process::Command::new("cc")
+        .args(["-static", "-O2", "-o"])
+        .arg(&probe_bin)
+        .arg(&probe_src)
+        .output()
+        .expect("cc compiles static PID-1 probe binary");
+    assert!(
+        cc.status.success(),
+        "cc -static failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let pid = std::process::id();
+    for product_exe in ["goodfetch-collie", "goodfetch-foxhound"] {
+        let ctx = stage.path().join(format!("ctx-{product_exe}"));
+        let rootfs_bin = ctx.join("usr/local/bin");
+        std::fs::create_dir_all(&rootfs_bin).unwrap();
+        std::fs::copy(&probe_bin, rootfs_bin.join(product_exe)).unwrap();
+        symlink(
+            format!("/usr/local/bin/{product_exe}"),
+            rootfs_bin.join("goodfetch-entrypoint"),
+        )
+        .unwrap();
+        std::fs::write(
+            ctx.join("Containerfile"),
+            "FROM scratch\nCOPY usr/ /usr/\nUSER 10001:10001\nENTRYPOINT [\"/usr/local/bin/goodfetch-entrypoint\"]\n",
+        )
+        .unwrap();
+
+        let tag = format!("localhost/goodfetch-entrypoint-smoke-{product_exe}:{pid}");
+        let _guard = ImageGuard {
+            engine,
+            tag: tag.clone(),
+        };
+        let build = std::process::Command::new(engine)
+            .args([
+                "build",
+                "--pull=never",
+                "--no-cache",
+                "-f",
+                &ctx.join("Containerfile").display().to_string(),
+                "-t",
+                &tag,
+            ])
+            .arg(&ctx)
+            .output()
+            .expect("container engine builds scratch smoke image");
+        assert!(
+            build.status.success(),
+            "{engine} build scratch image failed for {product_exe}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let run = std::process::Command::new(engine)
+            .args(["run", "--rm", "--network=none", &tag])
+            .output()
+            .expect("container engine runs scratch smoke image");
+        assert!(
+            run.status.success(),
+            "{engine} run scratch image failed for {product_exe}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let expected = format!("pid=1 ppid=0 exe=/usr/local/bin/{product_exe}");
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "symlinked entrypoint must run {product_exe} directly as PID 1 with zero /bin/sh parent"
+        );
     }
 }
 
@@ -629,6 +713,19 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
         assert!(
             ps1.contains("pixz") && ps1.contains("xz") && ps1.contains("tar -xJf"),
             "install/{product}.ps1 must support parallel decompression with tar -xJf fallback"
+        );
+        assert!(
+            ps1.contains("-T0 --version"),
+            "install/{product}.ps1 must probe `xz -T0 --version` before parallel xz extraction"
+        );
+        let exit_checks = ps1.matches("$LASTEXITCODE").count();
+        assert!(
+            exit_checks >= 8,
+            "install/{product}.ps1 must check $LASTEXITCODE after curl, pixz, xz, and tar calls (found {exit_checks})"
+        );
+        assert!(
+            ps1.contains("if (-not $Extracted)") && ps1.contains("Failed to extract $Archive"),
+            "install/{product}.ps1 must fall back cleanly to tar -xJf and throw on extraction failure"
         );
     }
 

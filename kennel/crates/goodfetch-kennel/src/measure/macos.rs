@@ -7,11 +7,12 @@
 
 use thiserror::Error;
 
-use super::parsers::{MacmonSummary, RusageSample};
+use super::parsers::{MachTimebase, MacmonSummary, ProfileKind, RusageSample};
 use super::schema::{HostIdentityHard, HostIdentitySoft};
 
 /// Fail-closed error from a native OS measurement probe.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ProbeError {
     /// OS security policy or Hardened Runtime denied inspecting the target process or sensor.
     #[error("permission denied probing {probe}: {detail}")]
@@ -55,27 +56,171 @@ pub enum ProbeError {
 
 #[cfg(target_os = "macos")]
 pub use platform_macos::{
-    capture_host_identity, collect_macmon_samples, collect_os_signpost_ndjson,
-    discover_kennel_pids, sample_pid_rusage,
+    LaunchSignpost, capture_host_identity, collect_macmon_samples, collect_os_signpost_ndjson,
+    discover_kennel_pids, host_mach_timebase, sample_pid_rusage,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use platform_unsupported::{
-    capture_host_identity, collect_macmon_samples, collect_os_signpost_ndjson,
-    discover_kennel_pids, sample_pid_rusage,
+    LaunchSignpost, capture_host_identity, collect_macmon_samples, collect_os_signpost_ndjson,
+    discover_kennel_pids, host_mach_timebase, sample_pid_rusage,
 };
 
 #[cfg(target_os = "macos")]
 mod platform_macos {
     use std::collections::BTreeMap;
+    use std::ffi::{CStr, c_char, c_void};
     use std::io::ErrorKind;
     use std::mem::MaybeUninit;
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
-    use super::{HostIdentityHard, HostIdentitySoft, MacmonSummary, ProbeError, RusageSample};
+    use super::{
+        HostIdentityHard, HostIdentitySoft, MachTimebase, MacmonSummary, ProbeError, ProfileKind,
+        RusageSample,
+    };
     use crate::measure::parsers::parse_macmon_ndjson;
     use crate::measure::schema::{OptimizationFlag, PgoDisclosure, TransparentHugePagesState};
+
+    const OS_SIGNPOST_INTERVAL_BEGIN: u8 = 0x01;
+    const OS_SIGNPOST_INTERVAL_END: u8 = 0x02;
+    const SIGNPOST_SUBSYSTEM: &CStr = c"dev.goodfetch.kennel";
+    const SIGNPOST_CATEGORY: &CStr = c"launch";
+    const SIGNPOST_NAME: &CStr = c"launch_to_tray";
+
+    #[expect(
+        unsafe_code,
+        reason = "macOS libSystem os_signpost C ABI has no safe std wrapper"
+    )]
+    unsafe extern "C" {
+        static __dso_handle: u8;
+        fn os_log_create(subsystem: *const c_char, category: *const c_char) -> *mut c_void;
+        fn os_signpost_enabled(log: *mut c_void) -> bool;
+        fn os_signpost_id_generate(log: *mut c_void) -> u64;
+        fn _os_signpost_emit_with_name_impl(
+            dso: *const c_void,
+            log: *mut c_void,
+            r#type: u8,
+            spid: u64,
+            name: *const c_char,
+            format: *const c_char,
+            buf: *const u8,
+            size: u32,
+        );
+        fn os_release(object: *mut c_void);
+    }
+
+    /// macOS `os_signpost` launch-to-tray interval guard (`dev.goodfetch.kennel`,
+    /// category `launch`, name `launch_to_tray`).
+    #[derive(Debug)]
+    pub struct LaunchSignpost {
+        log: *mut c_void,
+        spid: u64,
+        format: &'static CStr,
+        finished: bool,
+    }
+
+    impl LaunchSignpost {
+        /// Emits the `os_signpost` interval begin for tray launch.
+        #[expect(
+            unsafe_code,
+            reason = "calls macOS libSystem os_log_create / os_signpost_id_generate / _os_signpost_emit_with_name_impl"
+        )]
+        pub fn begin(profile: ProfileKind) -> Self {
+            let format = match profile {
+                ProfileKind::Empty => c"launch_kind=cold profile_kind=empty",
+                ProfileKind::Returning => c"launch_kind=cold profile_kind=returning",
+            };
+            // SAFETY: Static NUL-terminated CStr pointers remain valid for the call.
+            let log =
+                unsafe { os_log_create(SIGNPOST_SUBSYSTEM.as_ptr(), SIGNPOST_CATEGORY.as_ptr()) };
+            if log.is_null() {
+                return Self {
+                    log,
+                    spid: 0,
+                    format,
+                    finished: true,
+                };
+            }
+            // SAFETY: `log` is a valid non-null `os_log_t` returned by `os_log_create`.
+            let enabled = unsafe { os_signpost_enabled(log) };
+            if !enabled {
+                // SAFETY: `log` was created by `os_log_create` and is released once.
+                unsafe { os_release(log) };
+                return Self {
+                    log: std::ptr::null_mut(),
+                    spid: 0,
+                    format,
+                    finished: true,
+                };
+            }
+            // SAFETY: `log` is valid and non-null.
+            let spid = unsafe { os_signpost_id_generate(log) };
+            let empty_buf = [0u8; 2];
+            // SAFETY: `__dso_handle`, `log`, static CStr literals, and `empty_buf` (2 bytes,
+            // zero format arguments) satisfy libSystem's `_os_signpost_emit_with_name_impl` contract.
+            unsafe {
+                _os_signpost_emit_with_name_impl(
+                    std::ptr::addr_of!(__dso_handle).cast::<c_void>(),
+                    log,
+                    OS_SIGNPOST_INTERVAL_BEGIN,
+                    spid,
+                    SIGNPOST_NAME.as_ptr(),
+                    format.as_ptr(),
+                    empty_buf.as_ptr(),
+                    2,
+                );
+            }
+            Self {
+                log,
+                spid,
+                format,
+                finished: false,
+            }
+        }
+
+        /// Emits the matching `os_signpost` interval end (idempotent).
+        #[expect(
+            unsafe_code,
+            reason = "calls macOS libSystem _os_signpost_emit_with_name_impl for interval end"
+        )]
+        pub fn finish(&mut self) {
+            if self.finished || self.log.is_null() {
+                return;
+            }
+            self.finished = true;
+            let empty_buf = [0u8; 2];
+            // SAFETY: `self.log` is a valid `os_log_t` owned by `self` until `Drop`;
+            // static CStr literals and 2-byte zero-arg buffer satisfy libSystem's contract.
+            unsafe {
+                _os_signpost_emit_with_name_impl(
+                    std::ptr::addr_of!(__dso_handle).cast::<c_void>(),
+                    self.log,
+                    OS_SIGNPOST_INTERVAL_END,
+                    self.spid,
+                    SIGNPOST_NAME.as_ptr(),
+                    self.format.as_ptr(),
+                    empty_buf.as_ptr(),
+                    2,
+                );
+            }
+        }
+    }
+
+    impl Drop for LaunchSignpost {
+        #[expect(
+            unsafe_code,
+            reason = "releases the os_log_t handle created by os_log_create"
+        )]
+        fn drop(&mut self) {
+            if !self.log.is_null() {
+                // SAFETY: `self.log` was created by `os_log_create` and is released once on drop.
+                unsafe { os_release(self.log) };
+                self.log = std::ptr::null_mut();
+            }
+        }
+    }
 
     /// Reads one `proc_pid_rusage` (`RUSAGE_INFO_V4`) snapshot for `pid`.
     ///
@@ -124,43 +269,67 @@ mod platform_macos {
         Ok(RusageSample {
             timestamp_ns,
             phys_footprint_bytes: info.ri_phys_footprint,
-            user_time_ns: mach_time_to_ns(info.ri_user_time),
-            system_time_ns: mach_time_to_ns(info.ri_system_time),
+            user_time_ns: mach_time_to_ns(info.ri_user_time)?,
+            system_time_ns: mach_time_to_ns(info.ri_system_time)?,
             pkg_idle_wakeups: info.ri_pkg_idle_wkups,
             interrupt_wakeups: info.ri_interrupt_wkups,
         })
     }
 
+    /// Queries macOS `mach_timebase_info`, failing closed on kernel error or
+    /// invalid zero numerator/denominator.
     #[expect(
         unsafe_code,
-        reason = "macOS mach_timebase_info converts Mach absolute time ticks from proc_pid_rusage to nanoseconds"
+        reason = "macOS mach_timebase_info converts Mach absolute time ticks from proc_pid_rusage and os_signpost to nanoseconds"
     )]
     #[expect(
         deprecated,
         reason = "uses libc::mach_timebase_info directly to avoid adding a mach2 dependency to the standalone Kennel workspace"
     )]
-    fn mach_time_to_ns(ticks: u64) -> u64 {
+    pub fn host_mach_timebase() -> Result<MachTimebase, ProbeError> {
         let mut info = MaybeUninit::<libc::mach_timebase_info_data_t>::zeroed();
         // SAFETY: `info` is valid aligned storage for `mach_timebase_info_data_t`.
         let rc = unsafe { libc::mach_timebase_info(info.as_mut_ptr()) };
         if rc != 0 {
-            return ticks;
+            return Err(ProbeError::ToolFailed {
+                probe: "mach_timebase_info".to_owned(),
+                detail: format!("mach_timebase_info returned kern_return_t {rc}"),
+            });
         }
         // SAFETY: `mach_timebase_info` succeeded and initialized `info`.
         let info = unsafe { info.assume_init() };
-        let denom = u128::from(info.denom.max(1));
-        let scaled = u128::from(ticks) * u128::from(info.numer) / denom;
-        u64::try_from(scaled).unwrap_or(u64::MAX)
+        if info.denom == 0 || info.numer == 0 {
+            return Err(ProbeError::ToolFailed {
+                probe: "mach_timebase_info".to_owned(),
+                detail: format!(
+                    "invalid mach_timebase_info ratio {}/{}",
+                    info.numer, info.denom
+                ),
+            });
+        }
+        Ok(MachTimebase {
+            numerator: info.numer,
+            denominator: info.denom,
+        })
+    }
+
+    fn mach_time_to_ns(ticks: u64) -> Result<u64, ProbeError> {
+        let timebase = host_mach_timebase()?;
+        timebase
+            .scale_ticks(ticks)
+            .map_err(|err| ProbeError::ToolFailed {
+                probe: "mach_timebase_info".to_owned(),
+                detail: err.to_string(),
+            })
     }
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "standalone measurement CLI timestamps real wall-clock sample points"
+        reason = "standalone measurement CLI timestamps real monotonic sample points via Instant"
     )]
     fn monotonic_now_ns() -> u64 {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+        let elapsed = MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed();
         u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
 
@@ -379,8 +548,30 @@ mod platform_macos {
 mod platform_unsupported {
     use std::collections::BTreeMap;
 
-    use super::{HostIdentityHard, HostIdentitySoft, MacmonSummary, ProbeError, RusageSample};
+    use super::{
+        HostIdentityHard, HostIdentitySoft, MachTimebase, MacmonSummary, ProbeError, ProfileKind,
+        RusageSample,
+    };
     use crate::measure::schema::{OptimizationFlag, PgoDisclosure, TransparentHugePagesState};
+
+    /// Zero-cost no-op launch signpost guard on non-macOS hosts.
+    #[derive(Debug)]
+    pub struct LaunchSignpost;
+
+    impl LaunchSignpost {
+        /// No-op on non-macOS hosts.
+        pub const fn begin(_profile: ProfileKind) -> Self {
+            Self
+        }
+
+        /// No-op on non-macOS hosts.
+        pub const fn finish(&mut self) {}
+    }
+
+    /// Always returns the identity `1/1` nanosecond timebase on non-macOS hosts.
+    pub const fn host_mach_timebase() -> Result<MachTimebase, ProbeError> {
+        Ok(MachTimebase::NANOSECONDS)
+    }
 
     /// Always fails closed on non-macOS hosts.
     pub fn sample_pid_rusage(_pid: u32) -> Result<RusageSample, ProbeError> {

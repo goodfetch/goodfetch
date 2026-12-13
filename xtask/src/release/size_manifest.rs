@@ -8,11 +8,13 @@
 //!   packed;
 //! - published crate tarballs (`*.crate`) when present under `crates/`.
 //!
-//! Goodfetch Chromium (`goodfetch-chromium-*`) and split debug symbols
-//! (`*-debug.tar.xz`) are intentionally excluded: Chromium has no size ceiling
-//! (its +5 MB increase threshold is the Chromium build gate's, ADR 0074), and
-//! debug symbols are published beside the executables without counting against
-//! the executable or archive ceilings (ADR 0094).
+//! Goodfetch Chromium (`goodfetch-chromium-*`) archives are included when
+//! `--include-browser` is passed (enforced against the hard Chromium archive
+//! ceiling in `xtask size ceilings` alongside the Chromium build gate's +5 MB
+//! increase threshold, ADR 0074 / Spec #4669). Split debug symbols
+//! (`*-debug.tar.xz`) are intentionally excluded: debug symbols are published
+//! beside the executables without counting against the executable or archive
+//! ceilings (ADR 0094).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

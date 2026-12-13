@@ -3,25 +3,106 @@
 //! Replaces the legacy `kennel/scripts/measure.sh` shell script with a typed,
 //! fail-closed Rust harness emitting Spec #4659-compatible `Metric<T>`,
 //! `HostIdentityHard` (with `host_hard_hash`), and `HostIdentitySoft` JSON.
+//!
+//! Size: one cohesive `goodfetch-kennel-measure` measurement coordinator
+//! pairing its probe backend seam, fixture replay, CLI parser, redraw trace
+//! sink, and unit tests.
 
 pub mod macos;
 pub mod parsers;
 pub mod schema;
 
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use self::macos::ProbeError;
 use self::parsers::{
-    BUSY_CRAWL_CPU_TARGET_PERCENT, BusyCrawlEvaluation, LaunchBenchSummary, MacmonSummary,
-    ParseError, ProcessWindowSummary, RedrawIpcSummary, RusageSample, aggregate_rusage_samples,
-    evaluate_busy_crawl, parse_macmon_ndjson, parse_os_signpost_ndjson, parse_redraw_ipc_ndjson,
+    BUSY_CRAWL_CPU_TARGET_PERCENT, BusyCrawlEvaluation, LaunchBenchSummary, MachTimebase,
+    MacmonSummary, ParseError, ProcessWindowSummary, RedrawIpcEvent, RedrawIpcKind,
+    RedrawIpcSummary, RusageSample, aggregate_rusage_samples, evaluate_busy_crawl,
+    parse_macmon_ndjson, parse_os_signpost_ndjson, parse_os_signpost_ndjson_with_timebase,
+    parse_redraw_ipc_ndjson,
 };
 use self::schema::{HostIdentityHard, HostIdentitySoft, Metric, MissingReason};
+
+/// Opt-in append-only NDJSON trace sink for details-window redraw and Daemon
+/// IPC frame-pacing events (`GOODFETCH_KENNEL_REDRAW_LOG`).
+///
+/// Zero-cost when not constructed (`Option<RedrawTraceWriter>::None`).
+#[expect(
+    clippy::disallowed_types,
+    reason = "standalone opt-in Kennel measurement trace sink; poisoned lock stops writing rather than recovering state (ADR 0148)"
+)]
+#[derive(Clone, Debug)]
+pub struct RedrawTraceWriter {
+    writer: Arc<std::sync::Mutex<BufWriter<File>>>,
+}
+
+impl RedrawTraceWriter {
+    /// Opens or creates an append-only NDJSON trace file at `path`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opt-in Kennel measurement trace file opened explicitly by the app when GOODFETCH_KENNEL_REDRAW_LOG is set"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "standalone opt-in Kennel measurement trace sink; poisoned lock stops writing rather than recovering state (ADR 0148)"
+    )]
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self {
+            writer: Arc::new(std::sync::Mutex::new(BufWriter::new(file))),
+        })
+    }
+
+    /// Records one details-window frame draw duration in nanoseconds.
+    pub fn record_redraw(&self, duration: Duration, refresh_hz: Option<u32>) {
+        self.write_event(RedrawIpcKind::Redraw, duration, refresh_hz);
+    }
+
+    /// Records one Daemon-to-Kennel IPC report handling / roundtrip duration.
+    pub fn record_ipc_roundtrip(&self, duration: Duration) {
+        self.write_event(RedrawIpcKind::IpcRoundtrip, duration, None);
+    }
+
+    fn write_event(&self, kind: RedrawIpcKind, duration: Duration, refresh_hz: Option<u32>) {
+        let event = RedrawIpcEvent {
+            timestamp_ns: trace_monotonic_ns(),
+            kind,
+            duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+            refresh_hz,
+        };
+        let Ok(line) = serde_json::to_string(&event) else {
+            return;
+        };
+        if let Ok(mut guard) = self.writer.lock() {
+            let _ = writeln!(guard, "{line}");
+            let _ = guard.flush();
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opt-in redraw/IPC instrumentation timestamps monotonic frame instants via Instant"
+)]
+fn trace_monotonic_ns() -> u64 {
+    static TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = TRACE_EPOCH.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Schema version tag emitted on every Kennel measurement JSON report.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -583,8 +664,29 @@ pub fn run_measurement(config: &MeasureConfig, backend: &dyn ProbeBackend) -> Me
         Metric::NotApplicable
     };
 
-    let os_signpost = collect_signpost_metric(config, backend, &mut record_probe_failure);
-    let redraw_ipc = collect_redraw_metric(config, backend, &mut record_probe_failure);
+    let mut os_signpost = collect_signpost_metric(config, backend, &mut record_probe_failure);
+    let mut redraw_ipc = collect_redraw_metric(config, backend, &mut record_probe_failure);
+
+    if config.mode == MeasureMode::Rehearsal {
+        if matches!(os_signpost, Metric::NotApplicable) {
+            let err = ProbeError::ToolFailed {
+                probe: "os_signpost".to_owned(),
+                detail: "rehearsal mode requires os_signpost launch telemetry (--signpost-log or --signpost-last)"
+                    .to_owned(),
+            };
+            record_probe_failure(&err);
+            os_signpost = probe_error_to_metric(&err);
+        }
+        if matches!(redraw_ipc, Metric::NotApplicable) {
+            let err = ProbeError::ToolFailed {
+                probe: "redraw_ipc".to_owned(),
+                detail: "rehearsal mode requires redraw_ipc frame-pacing telemetry (--redraw-log)"
+                    .to_owned(),
+            };
+            record_probe_failure(&err);
+            redraw_ipc = probe_error_to_metric(&err);
+        }
+    }
 
     if processes.is_empty() && exit_code == 0 {
         errors.push("zero target processes measured".to_owned());
@@ -645,14 +747,27 @@ fn collect_signpost_metric(
         }
     } else if let Some(result) = backend.collect_os_signpost(config.signpost_last.as_deref()) {
         match result {
-            Ok(raw) => match parse_os_signpost_ndjson(&raw) {
-                Ok(summary) => Metric::measured(summary),
-                Err(err) => {
-                    let probe_err = parse_error_to_probe_error(err);
-                    record_failure(&probe_err);
-                    probe_error_to_metric(&probe_err)
+            Ok(raw) => {
+                let timebase = if config.signpost_last.is_some() {
+                    match macos::host_mach_timebase() {
+                        Ok(tb) => tb,
+                        Err(err) => {
+                            record_failure(&err);
+                            return probe_error_to_metric(&err);
+                        }
+                    }
+                } else {
+                    MachTimebase::NANOSECONDS
+                };
+                match parse_os_signpost_ndjson_with_timebase(&raw, timebase) {
+                    Ok(summary) => Metric::measured(summary),
+                    Err(err) => {
+                        let probe_err = parse_error_to_probe_error(err);
+                        record_failure(&probe_err);
+                        probe_error_to_metric(&probe_err)
+                    }
                 }
-            },
+            }
             Err(err) => {
                 record_failure(&err);
                 probe_error_to_metric(&err)
@@ -741,6 +856,7 @@ fn probe_error_to_metric<T>(err: &ProbeError) -> Metric<T> {
 
 /// CLI argument parsing error.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CliError {
     /// `--help` was requested.
     #[error("help requested")]
@@ -932,4 +1048,31 @@ pub fn execute_cli(
     }
 
     ExitCode::from(outcome.exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redraw_trace_writer_round_trips_through_redraw_ipc_parser() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("redraw.ndjson");
+        let writer = RedrawTraceWriter::open(&path).expect("open redraw trace");
+        writer.record_redraw(Duration::from_micros(4_000), Some(120));
+        writer.record_redraw(Duration::from_micros(9_500), Some(120));
+        writer.record_ipc_roundtrip(Duration::from_micros(1_200));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test reads temporary trace file written by RedrawTraceWriter"
+        )]
+        let raw = std::fs::read_to_string(&path).expect("read trace");
+        let summary = parse_redraw_ipc_ndjson(&raw).expect("parse trace");
+        assert_eq!(summary.redraw_count, 2);
+        assert_eq!(summary.htr_missed_frames, 1);
+        let ipc = summary.ipc_roundtrip_ms.expect("ipc summary");
+        assert_eq!(ipc.count, 1);
+        assert!((ipc.p50_ms - 1.2).abs() < 1e-6);
+    }
 }

@@ -21,6 +21,7 @@ pub const BUSY_CRAWL_CPU_TARGET_PERCENT: f64 = 0.5;
 
 /// Failure while parsing or aggregating Kennel measurement samples.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ParseError {
     /// Zero samples were provided where at least one (or two for deltas) is required.
     #[error("zero samples collected for {probe}")]
@@ -379,6 +380,46 @@ pub struct LaunchBenchSummary {
     pub cells: BTreeMap<String, LatencyDistributionMs>,
 }
 
+/// Mach absolute-time tick-to-nanosecond scaling ratio (`ticks * numerator / denominator`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachTimebase {
+    /// Numerator from `mach_timebase_info`.
+    pub numerator: u32,
+    /// Denominator from `mach_timebase_info` (must be non-zero).
+    pub denominator: u32,
+}
+
+impl MachTimebase {
+    /// Identity `1/1` ratio (already nanoseconds, e.g. `x86_64` macOS or synthetic fixtures).
+    pub const NANOSECONDS: Self = Self {
+        numerator: 1,
+        denominator: 1,
+    };
+
+    /// Standard Apple Silicon `24 MHz` Mach timebase (`125 / 3` ns per tick).
+    pub const APPLE_SILICON: Self = Self {
+        numerator: 125,
+        denominator: 3,
+    };
+
+    /// Converts Mach absolute-time ticks to nanoseconds, failing closed when
+    /// `denominator == 0` or `numerator == 0`.
+    pub fn scale_ticks(self, ticks: u64) -> Result<u64, ParseError> {
+        if self.denominator == 0 || self.numerator == 0 {
+            return Err(ParseError::InvalidPayload {
+                probe: "mach_timebase".to_owned(),
+                line: 0,
+                detail: format!(
+                    "invalid mach timebase ratio {}/{}",
+                    self.numerator, self.denominator
+                ),
+            });
+        }
+        let scaled = u128::from(ticks) * u128::from(self.numerator) / u128::from(self.denominator);
+        Ok(u64::try_from(scaled).unwrap_or(u64::MAX))
+    }
+}
+
 #[derive(Deserialize)]
 struct RawSignpostEvent {
     #[serde(default)]
@@ -387,22 +428,72 @@ struct RawSignpostEvent {
     category: Option<String>,
     #[serde(alias = "signpostName", alias = "name")]
     signpost_name: String,
-    #[serde(alias = "signpostType", alias = "eventType")]
-    signpost_type: String,
+    #[serde(default, alias = "signpostType")]
+    signpost_type: Option<String>,
+    #[serde(default, alias = "eventType")]
+    event_type: Option<String>,
     #[serde(alias = "signpostID", alias = "signpost_id", default)]
     signpost_id: u64,
-    #[serde(alias = "machTimestampNs", alias = "timestamp_ns")]
-    timestamp_ns: u64,
+    #[serde(default, alias = "machTimestampNs")]
+    timestamp_ns: Option<u64>,
+    #[serde(default, alias = "machTimestamp", alias = "mach_timestamp")]
+    mach_timestamp: Option<u64>,
+    #[serde(default, alias = "eventMessage", alias = "formatString")]
+    event_message: Option<String>,
     #[serde(default)]
     launch_kind: Option<LaunchKind>,
     #[serde(default)]
     profile_kind: Option<ProfileKind>,
 }
 
+fn parse_metadata_from_message(message: &str) -> (Option<LaunchKind>, Option<ProfileKind>) {
+    let mut launch = None;
+    let mut profile = None;
+    for token in message.split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';') {
+        if let Some((key, val)) = token.split_once('=') {
+            match key.to_ascii_lowercase().as_str() {
+                "launch_kind" | "launch" => match val.to_ascii_lowercase().as_str() {
+                    "cold" => launch = Some(LaunchKind::Cold),
+                    "warm" => launch = Some(LaunchKind::Warm),
+                    _ => {}
+                },
+                "profile_kind" | "profile" => match val.to_ascii_lowercase().as_str() {
+                    "empty" => profile = Some(ProfileKind::Empty),
+                    "returning" => profile = Some(ProfileKind::Returning),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    (launch, profile)
+}
+
 /// Parses NDJSON `os_signpost` begin/end events (from `log show --style ndjson
-/// --signpost` or fixture files) into paired cold/warm & empty/returning launch
-/// intervals. Fails closed when zero complete intervals are matched.
+/// --signpost` or fixture files) using the identity `1/1` timebase for raw
+/// `machTimestamp` fields. Fails closed when zero complete intervals are matched.
 pub fn parse_os_signpost_ndjson(raw: &str) -> Result<LaunchBenchSummary, ParseError> {
+    parse_os_signpost_ndjson_with_timebase(raw, MachTimebase::NANOSECONDS)
+}
+
+/// Parses NDJSON `os_signpost` begin/end events (from real macOS `log show
+/// --style ndjson --signpost` or fixture files), scaling `machTimestamp` ticks
+/// via `timebase`. Fails closed on invalid timebase, malformed lines, or zero
+/// complete intervals.
+pub fn parse_os_signpost_ndjson_with_timebase(
+    raw: &str,
+    timebase: MachTimebase,
+) -> Result<LaunchBenchSummary, ParseError> {
+    if timebase.denominator == 0 || timebase.numerator == 0 {
+        return Err(ParseError::InvalidPayload {
+            probe: "os_signpost".to_owned(),
+            line: 0,
+            detail: format!(
+                "invalid mach timebase ratio {}/{}",
+                timebase.numerator, timebase.denominator
+            ),
+        });
+    }
     let mut open: BTreeMap<(String, u64), (u64, LaunchKind, ProfileKind)> = BTreeMap::new();
     let mut intervals = Vec::new();
 
@@ -427,20 +518,42 @@ pub fn parse_os_signpost_ndjson(raw: &str) -> Result<LaunchBenchSummary, ParseEr
         {
             continue;
         }
+        let timestamp_ns = if let Some(ns) = event.timestamp_ns {
+            ns
+        } else if let Some(ticks) = event.mach_timestamp {
+            timebase.scale_ticks(ticks)?
+        } else {
+            return Err(ParseError::InvalidPayload {
+                probe: "os_signpost".to_owned(),
+                line: idx + 1,
+                detail: "missing `timestamp_ns`, `machTimestampNs`, or `machTimestamp`".to_owned(),
+            });
+        };
+        let phase = event
+            .signpost_type
+            .as_deref()
+            .or(event.event_type.as_deref())
+            .unwrap_or("");
+        let (msg_launch, msg_profile) = event
+            .event_message
+            .as_deref()
+            .map_or((None, None), parse_metadata_from_message);
+        let parsed_launch = event.launch_kind.or(msg_launch);
+        let parsed_profile = event.profile_kind.or(msg_profile);
         let key = (event.signpost_name.clone(), event.signpost_id);
-        match event.signpost_type.to_ascii_lowercase().as_str() {
-            "begin" | "interval_begin" => {
-                let launch_kind = event.launch_kind.unwrap_or(LaunchKind::Cold);
-                let profile_kind = event.profile_kind.unwrap_or(ProfileKind::Empty);
-                open.insert(key, (event.timestamp_ns, launch_kind, profile_kind));
+        match phase.to_ascii_lowercase().as_str() {
+            "begin" | "interval_begin" | "intervalbegin" => {
+                let launch_kind = parsed_launch.unwrap_or(LaunchKind::Cold);
+                let profile_kind = parsed_profile.unwrap_or(ProfileKind::Empty);
+                open.insert(key, (timestamp_ns, launch_kind, profile_kind));
             }
-            "end" | "interval_end" => {
+            "end" | "interval_end" | "intervalend" => {
                 if let Some((start_ns, launch_kind, profile_kind)) = open.remove(&key) {
-                    let duration_ns = event.timestamp_ns.saturating_sub(start_ns);
+                    let duration_ns = timestamp_ns.saturating_sub(start_ns);
                     intervals.push(SignpostInterval {
                         name: event.signpost_name,
-                        launch_kind: event.launch_kind.unwrap_or(launch_kind),
-                        profile_kind: event.profile_kind.unwrap_or(profile_kind),
+                        launch_kind: parsed_launch.unwrap_or(launch_kind),
+                        profile_kind: parsed_profile.unwrap_or(profile_kind),
                         duration_ns,
                     });
                 }
@@ -816,6 +929,30 @@ mod tests {
         assert_eq!(summary.total_intervals, 2);
         assert!((summary.cells["cold_empty"].p50_ms - 180.0).abs() < 1e-6);
         assert!((summary.cells["warm_returning"].p50_ms - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn os_signpost_parser_handles_real_macos_log_show_ndjson_with_mach_timebase() {
+        // Apple Silicon 24 MHz clock: 125/3 ns per tick -> 2,400,000 ticks = 100.0 ms.
+        let raw = r#"
+{"subsystem":"dev.goodfetch.kennel","category":"launch","eventType":"signpostEvent","signpostType":"intervalBegin","signpostName":"launch_to_tray","signpostID":7,"machTimestamp":10000000,"eventMessage":"launch_kind=cold profile_kind=empty"}
+{"subsystem":"dev.goodfetch.kennel","category":"launch","eventType":"signpostEvent","signpostType":"intervalEnd","signpostName":"launch_to_tray","signpostID":7,"machTimestamp":12400000,"eventMessage":"launch_kind=cold profile_kind=empty"}
+{"subsystem":"dev.goodfetch.kennel","category":"launch","eventType":"INTERVALBEGIN","signpostName":"launch_to_tray","signpostID":8,"machTimestamp":20000000,"eventMessage":"launch_kind=warm profile_kind=returning"}
+{"subsystem":"dev.goodfetch.kennel","category":"launch","eventType":"IntervalEnd","signpostName":"launch_to_tray","signpostID":8,"machTimestamp":21200000,"eventMessage":"launch_kind=warm profile_kind=returning"}
+"#;
+        let summary = parse_os_signpost_ndjson_with_timebase(raw, MachTimebase::APPLE_SILICON)
+            .expect("macos");
+        assert_eq!(summary.total_intervals, 2);
+        assert!((summary.cells["cold_empty"].p50_ms - 100.0).abs() < 1e-6);
+        assert!((summary.cells["warm_returning"].p50_ms - 50.0).abs() < 1e-6);
+
+        // Zero denominator fails closed.
+        let invalid = MachTimebase {
+            numerator: 1,
+            denominator: 0,
+        };
+        assert!(parse_os_signpost_ndjson_with_timebase(raw, invalid).is_err());
+        assert!(invalid.scale_ticks(42).is_err());
     }
 
     #[test]

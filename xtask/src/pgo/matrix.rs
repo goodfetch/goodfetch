@@ -5,6 +5,10 @@
 //! against a local Proving ground and emits Spec #4659-compatible structured
 //! JSON with tagged `Metric<T>` values and `HostIdentityHard` (plus
 //! deterministic `host_hard_hash`).
+//!
+//! Size: one cohesive `xtask pgo matrix` command combining its Spec #4659
+//! report schema, Proving ground + Foxhound/Collie JSON-RPC trial driver, host
+//! identity probe, and unit tests.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous: matrix benchmarks spawn child processes and read /proc host metadata (STYLE.md)"
@@ -281,15 +285,50 @@ struct SampleMs {
     install_to_first_verified_page: f64,
 }
 
-struct ProvingGroundGuard {
-    child: Child,
+struct ChildGuard {
+    child: Option<Child>,
 }
 
-impl Drop for ProvingGroundGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
     }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    fn wait_clean(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self
+            .child
+            .take()
+            .expect("invariant: ChildGuard holds child until wait_clean or drop");
+        child.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ServeLine {
+    address: String,
+}
+
+struct ProvingGroundTarget {
+    url: String,
+    host: String,
+    resolve_ip: Option<String>,
 }
 
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
@@ -321,7 +360,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         bail!("neither --musl nor --glibc manifest contains a matching Product executable");
     }
 
-    let (proving_ground_url, _pg_guard) = start_or_resolve_proving_ground(arguments, environment)?;
+    let (target, _pg_guard) = start_or_resolve_proving_ground(arguments, environment)?;
 
     let mut entries = Vec::with_capacity(products.len());
     for product in products {
@@ -334,7 +373,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             glibc_bin,
             musl_archive.as_deref(),
             glibc_archive.as_deref(),
-            &proving_ground_url,
+            &target,
             arguments.trials,
             &environment.goodfetch_variables,
         )?;
@@ -349,7 +388,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         host_hard_hash,
         host_identity_hard,
         host_identity_soft,
-        proving_ground_url,
+        proving_ground_url: target.url,
         entries,
     };
 
@@ -393,46 +432,103 @@ fn resolve_products(
     Ok(products)
 }
 
+/// Proving ground seed matching `xtask::rss::crawl`.
+const PROVING_GROUND_SEED: &str = "1574";
+
 fn start_or_resolve_proving_ground(
     arguments: &Arguments,
     environment: &Environment,
-) -> Result<(String, Option<ProvingGroundGuard>)> {
+) -> Result<(ProvingGroundTarget, Option<ChildGuard>)> {
     if let Some(url) = &arguments.proving_ground_url {
-        return Ok((url.clone(), None));
+        let host = extract_url_host(url)
+            .with_context(|| format!("extracting host from --proving-ground-url `{url}`"))?;
+        return Ok((
+            ProvingGroundTarget {
+                url: url.clone(),
+                host,
+                resolve_ip: None,
+            },
+            None,
+        ));
     }
     let Some(pg_manifest) = &arguments.proving_ground else {
         bail!("pass either --proving-ground <manifest> or --proving-ground-url <url>");
     };
     let manifest = ToolManifest::read(&environment.path(pg_manifest))?;
     let pg_bin = manifest.path(Tool::ProvingGround)?;
-    let mut child = Command::new(pg_bin)
-        .args(["serve", "--listen", "127.0.0.1:0"])
+    let child = Command::new(pg_bin)
+        .args([
+            "serve",
+            "--seed",
+            PROVING_GROUND_SEED,
+            "--copy",
+            "local",
+            "--address",
+            "127.0.0.1:0",
+            "--network-profile",
+            "none",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("spawning Proving ground {}", pg_bin.display()))?;
-    let stdout = child
-        .stdout
-        .take()
+    let mut guard = ChildGuard::new(child);
+    let stdout = guard
+        .take_stdout()
         .context("Proving ground stdout is piped")?;
     let mut reader = BufReader::new(stdout);
     let mut first_line = String::new();
     let bytes = reader
         .read_line(&mut first_line)
-        .context("reading Proving ground address")?;
+        .context("reading Proving ground ServeLine")?;
     if bytes == 0 {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("Proving ground exited before printing its listen address");
+        bail!("Proving ground exited before printing its ServeLine JSON");
     }
-    let trimmed = first_line.trim();
-    let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_owned()
+    let serve: ServeLine = serde_json::from_str(first_line.trim()).with_context(|| {
+        format!(
+            "parsing Proving ground ServeLine JSON: {}",
+            first_line.trim()
+        )
+    })?;
+    let (ip, port) = serve.address.rsplit_once(':').with_context(|| {
+        format!(
+            "Proving ground ServeLine address missing port: {}",
+            serve.address
+        )
+    })?;
+    let host = crate::rss::crawl::HOST.to_owned();
+    let url = format!("http://{host}:{port}/sites/100/1");
+    Ok((
+        ProvingGroundTarget {
+            url,
+            host,
+            resolve_ip: Some(ip.to_owned()),
+        },
+        Some(guard),
+    ))
+}
+
+fn extract_url_host(url: &str) -> Result<String> {
+    let without_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| anyhow::anyhow!("expected http:// or https:// URL, got `{url}`"))?;
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed
+            .split(']')
+            .next()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("malformed IPv6 host in `{url}`"))?
     } else {
-        format!("http://{trimmed}/")
+        authority
+            .split(':')
+            .next()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing host in `{url}`"))?
     };
-    Ok((url, Some(ProvingGroundGuard { child })))
+    Ok(host.to_owned())
 }
 
 #[expect(
@@ -445,7 +541,7 @@ fn measure_product(
     glibc_bin: &Path,
     musl_archive: Option<&Path>,
     glibc_archive: Option<&Path>,
-    proving_ground_url: &str,
+    target: &ProvingGroundTarget,
     trials: u32,
     goodfetch_variables: &[OsString],
 ) -> Result<MatrixEntry> {
@@ -465,18 +561,14 @@ fn measure_product(
         let mut glibc_sample = None;
         for variant in order {
             let sample = match variant {
-                Variant::MuslPie => measure_once(
-                    product,
-                    musl_bin,
-                    musl_archive,
-                    proving_ground_url,
-                    goodfetch_variables,
-                )?,
+                Variant::MuslPie => {
+                    measure_once(product, musl_bin, musl_archive, target, goodfetch_variables)?
+                }
                 Variant::Glibc => measure_once(
                     product,
                     glibc_bin,
                     glibc_archive,
-                    proving_ground_url,
+                    target,
                     goodfetch_variables,
                 )?,
             };
@@ -549,7 +641,7 @@ fn measure_once(
     product: Product,
     binary: &Path,
     archive: Option<&Path>,
-    proving_ground_url: &str,
+    target: &ProvingGroundTarget,
     goodfetch_variables: &[OsString],
 ) -> Result<SampleMs> {
     let cold_start = measure_cold_start_hello(product, binary, goodfetch_variables)?;
@@ -564,12 +656,8 @@ fn measure_once(
         (None, binary.to_path_buf())
     };
 
-    let first_verified_page = measure_first_verified_page(
-        product,
-        &page_binary,
-        proving_ground_url,
-        goodfetch_variables,
-    )?;
+    let first_verified_page =
+        measure_first_verified_page(product, &page_binary, target, goodfetch_variables)?;
     let install_to_first_verified_page = install_unpack.unwrap_or(0.0) + first_verified_page;
 
     Ok(SampleMs {
@@ -590,25 +678,28 @@ fn measure_cold_start_hello(
     let start = Instant::now();
     let mut cmd = Command::new(binary);
     as_shipped(&mut cmd, home.path(), goodfetch_variables);
-    let mut child = cmd
+    let child = cmd
         .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("spawning {} for cold-start hello", binary.display()))?;
+    let mut guard = ChildGuard::new(child);
     {
-        let mut stdin = child.stdin.take().context("engine stdin is piped")?;
+        let mut stdin = guard.take_stdin().context("engine stdin is piped")?;
         stdin.write_all(&hello).context("writing hello request")?;
         stdin.flush().context("flushing hello request")?;
     }
-    let stdout = child.stdout.take().context("engine stdout is piped")?;
+    let stdout = guard.take_stdout().context("engine stdout is piped")?;
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = reader
         .read_line(&mut line)
         .context("reading hello response")?;
-    let status = child.wait().context("waiting for cold-start engine")?;
+    let status = guard
+        .wait_clean()
+        .context("waiting for cold-start engine")?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if read == 0 {
         bail!("{} exited without answering hello", binary.display());
@@ -631,37 +722,233 @@ fn measure_cold_start_hello(
     Ok(elapsed_ms)
 }
 
+fn rpc_call(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    binary: &Path,
+    id: &str,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut payload = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))?;
+    payload.push(b'\n');
+    stdin
+        .write_all(&payload)
+        .and_then(|()| stdin.flush())
+        .with_context(|| format!("writing {method} to {}", binary.display()))?;
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .with_context(|| format!("reading {method} response from {}", binary.display()))?;
+        if bytes == 0 {
+            bail!(
+                "{} exited before answering `{method}` (id={id})",
+                binary.display()
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).with_context(|| {
+            format!(
+                "parsing JSON-RPC line from {} during `{method}`: {}",
+                binary.display(),
+                line.trim()
+            )
+        })?;
+        if parsed.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+            if parsed.get("error").is_some() {
+                bail!("{} `{method}` failed: {}", binary.display(), line.trim());
+            }
+            let Some(result) = parsed.get("result") else {
+                bail!(
+                    "{} `{method}` returned neither result nor error: {}",
+                    binary.display(),
+                    line.trim()
+                );
+            };
+            return Ok(result.clone());
+        }
+    }
+}
+
+fn build_target_settings(target: &ProvingGroundTarget, foxhound_crawl: bool) -> serde_json::Value {
+    let mut settings = serde_json::Map::new();
+    if let Some(ip) = &target.resolve_ip {
+        let mut resolve = serde_json::Map::new();
+        resolve.insert(target.host.clone(), json!([ip]));
+        settings.insert("network".to_owned(), json!({ "resolve": resolve }));
+    }
+    settings.insert(
+        "egress".to_owned(),
+        json!({ "private_ranges": [&target.host] }),
+    );
+    if foxhound_crawl {
+        settings.insert("fetch".to_owned(), json!({ "tier": "http" }));
+        settings.insert(
+            "politeness".to_owned(),
+            json!({
+                "sharing": "run",
+                "domain": { "delay": 0, "concurrency": 1 },
+            }),
+        );
+        settings.insert(
+            "crawl".to_owned(),
+            json!({ "handler": { "concurrency": 1 } }),
+        );
+    }
+    serde_json::Value::Object(settings)
+}
+
+fn drive_foxhound_first_page(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    binary: &Path,
+    target: &ProvingGroundTarget,
+) -> Result<()> {
+    let run_settings = build_target_settings(target, true);
+    rpc_call(
+        stdin,
+        reader,
+        binary,
+        "start",
+        "crawl.start",
+        &json!({
+            "run_id": "matrix",
+            "seeds": [{ "url": target.url, "label": "page" }],
+            "datasets": [],
+            "extraction": { "formats": {}, "follow": "none" },
+            "settings": run_settings,
+        }),
+    )?;
+    let report = rpc_call(
+        stdin,
+        reader,
+        binary,
+        "finish",
+        "run.finish",
+        &json!({ "run_id": "matrix" }),
+    )?;
+    if report["lifecycle"] != "finished" || report["completeness"] != "complete" {
+        bail!(
+            "{} crawl did not finish complete for {}: {report}",
+            binary.display(),
+            target.url
+        );
+    }
+    let requests = report["usage"]["requests"].as_u64().unwrap_or_default();
+    if requests < 1 {
+        bail!(
+            "{} crawl sent zero requests for {}: {report}",
+            binary.display(),
+            target.url
+        );
+    }
+    Ok(())
+}
+
+fn drive_collie_first_page(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    binary: &Path,
+    target: &ProvingGroundTarget,
+) -> Result<()> {
+    let run_settings = build_target_settings(target, false);
+    rpc_call(
+        stdin,
+        reader,
+        binary,
+        "start",
+        "run.start",
+        &json!({
+            "run_id": "matrix",
+            "settings": run_settings,
+        }),
+    )?;
+    let opened = rpc_call(
+        stdin,
+        reader,
+        binary,
+        "new-page",
+        "run.new_page",
+        &json!({
+            "run_id": "matrix",
+            "settings": {},
+        }),
+    )?;
+    let page_id = opened["page_id"].as_str().with_context(|| {
+        format!(
+            "{} `run.new_page` returned no page_id: {opened}",
+            binary.display()
+        )
+    })?;
+    let navigated = rpc_call(
+        stdin,
+        reader,
+        binary,
+        "goto",
+        "page.goto",
+        &json!({
+            "page_id": page_id,
+            "url": target.url,
+            "wait_until": "load",
+        }),
+    )?;
+    if let Some(status) = navigated["response"]["status"].as_u64()
+        && status != 200
+    {
+        bail!(
+            "{} `page.goto` returned HTTP {status} for {}: {navigated}",
+            binary.display(),
+            target.url
+        );
+    }
+    rpc_call(
+        stdin,
+        reader,
+        binary,
+        "close-page",
+        "page.close",
+        &json!({ "page_id": page_id }),
+    )?;
+    rpc_call(
+        stdin,
+        reader,
+        binary,
+        "finish",
+        "run.finish",
+        &json!({ "run_id": "matrix" }),
+    )?;
+    Ok(())
+}
+
 fn measure_first_verified_page(
     product: Product,
     binary: &Path,
-    proving_ground_url: &str,
+    target: &ProvingGroundTarget,
     goodfetch_variables: &[OsString],
 ) -> Result<f64> {
     let home = tempfile::tempdir().context("creating engine data directory")?;
     let hello = hello_line(product)?;
-    let crawl_req = serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "crawl.start",
-        "params": {
-            "start_urls": [proving_ground_url],
-            "max_pages": 1,
-            "tier": "http"
-        }
-    }))? + "\n";
 
     let start = Instant::now();
     let mut cmd = Command::new(binary);
     as_shipped(&mut cmd, home.path(), goodfetch_variables);
-    let mut child = cmd
+    let child = cmd
         .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("spawning {} for first verified page", binary.display()))?;
-    let mut stdin = child.stdin.take().context("engine stdin is piped")?;
-    let stdout = child.stdout.take().context("engine stdout is piped")?;
+    let mut guard = ChildGuard::new(child);
+    let mut stdin = guard.take_stdin().context("engine stdin is piped")?;
+    let stdout = guard.take_stdout().context("engine stdout is piped")?;
     let mut reader = BufReader::new(stdout);
 
     stdin.write_all(&hello).context("writing hello request")?;
@@ -672,50 +959,39 @@ fn measure_first_verified_page(
         .context("reading hello response")?
         == 0
     {
-        let _ = child.kill();
-        let _ = child.wait();
         bail!("{} exited before answering hello", binary.display());
     }
-
-    stdin
-        .write_all(crawl_req.as_bytes())
-        .context("writing first-page request")?;
-    stdin.flush().context("flushing first-page request")?;
-    drop(stdin);
-
-    let mut page_resp = String::new();
-    let mut verified = false;
-    while reader
-        .read_line(&mut page_resp)
-        .context("reading first-page response")?
-        > 0
-    {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(page_resp.trim())
-            && parsed.get("id") == Some(&json!(2))
-        {
-            if parsed.get("error").is_some() {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!(
-                    "{} failed verifying first page: {}",
-                    binary.display(),
-                    page_resp.trim()
-                );
-            }
-            if parsed.get("result").is_some() {
-                verified = true;
-                break;
-            }
-        }
-        page_resp.clear();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if !verified {
+    let hello_parsed: serde_json::Value =
+        serde_json::from_str(hello_resp.trim()).with_context(|| {
+            format!(
+                "parsing hello response from {}: {}",
+                binary.display(),
+                hello_resp.trim()
+            )
+        })?;
+    if hello_parsed.get("error").is_some() || hello_parsed.get("result").is_none() {
         bail!(
-            "{} exited before confirming first verified page at {proving_ground_url}",
-            binary.display()
+            "{} returned error on hello: {}",
+            binary.display(),
+            hello_resp.trim()
+        );
+    }
+
+    match product {
+        Product::Foxhound => drive_foxhound_first_page(&mut stdin, &mut reader, binary, target)?,
+        Product::Collie => drive_collie_first_page(&mut stdin, &mut reader, binary, target)?,
+    }
+
+    drop(stdin);
+    let status = guard
+        .wait_clean()
+        .with_context(|| format!("waiting for {} to exit", binary.display()))?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if !status.success() {
+        bail!(
+            "{} exited with {status} after verifying first page at {}",
+            binary.display(),
+            target.url
         );
     }
     Ok(elapsed_ms)

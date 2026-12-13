@@ -3,8 +3,10 @@
 //!
 //! Launches `goodfetch-proving-ground` pinned to its disjoint physical core set
 //! with bounded `--workers <N>` and lock-free `--benchmark-observations`, pins
-//! `oha` to the disjoint `harness_cores` set, and certifies all three conditions
-//! fail-closed before campaign execution begins:
+//! `oha` to the disjoint `harness_cores` set with an overall `-q` rate cap at
+//! the target headroom envelope (`ceil(min_headroom_ratio × target_rps)` plus
+//! pacing margin, #4742), and certifies all three conditions fail-closed before
+//! campaign execution begins:
 //! 1. Achieved throughput is at least `3×` the target campaign RPS
 //!    (`achieved_rps / target_rps >= 3.0`) with `successRate >= min_success_rate`.
 //! 2. Proving ground CPU utilization across its assigned physical cores stays
@@ -21,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -58,6 +60,16 @@ pub const DEFAULT_HEADROOM_DURATION_SECS: u64 = 5;
 
 /// Default `oha` client concurrency.
 pub const DEFAULT_HEADROOM_CONCURRENCY: usize = 32;
+
+/// Percentage pacing margin added above `ceil(min_headroom_ratio × target_rps)`
+/// when setting `oha -q` so loopback certification proves `>= min_headroom_ratio × target_rps`
+/// without saturating Proving ground CPU at unthrottled loopback throughput (#4742).
+pub const HEADROOM_RATE_CAP_MARGIN_PERCENT: u64 = 10;
+
+/// Upper bound on `ceil(min_headroom_ratio × target_rps)` accepted by
+/// [`compute_oha_rate_cap_qps`] so adding [`HEADROOM_RATE_CAP_MARGIN_PERCENT`]
+/// stays exact in `f64` and overflow-free in `u64`.
+const MAX_HEADROOM_RATE_CAP_BASE_QPS_F64: f64 = 1_000_000_000_000.0;
 
 /// Default Proving ground seed used for headroom certification.
 pub const DEFAULT_HEADROOM_SEED: u64 = 4690;
@@ -646,8 +658,58 @@ pub fn resolve_oha_binary(oha_bin: Option<&Path>) -> Result<(PathBuf, String), M
     }
 }
 
-/// Builds the exact `oha` CLI arguments targeting `address` with a `Host` header
-/// and JSON output (`--no-tui --output-format json`).
+/// Computes the overall `oha -q <QPS>` rate cap for pre-campaign headroom
+/// certification (`ceil(min_headroom_ratio × target_rps)` plus
+/// [`HEADROOM_RATE_CAP_MARGIN_PERCENT`]% pacing margin, at least `+1` QPS).
+///
+/// `oha -q` enforces a global rate limit across all concurrent `-c` connections,
+/// preventing unthrottled loopback load from saturating Proving ground CPU while
+/// preserving enough pacing headroom to prove `>= min_headroom_ratio × target_rps`.
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if `target_rps`, `min_headroom_ratio`,
+/// or their product is non-finite, `<= 0.0`, or exceeds the representable QPS bound.
+pub fn compute_oha_rate_cap_qps(
+    target_rps: f64,
+    min_headroom_ratio: f64,
+) -> Result<NonZeroU64, MicroError> {
+    if !target_rps.is_finite() || target_rps <= 0.0 {
+        return Err(MicroError::InvalidArgument(format!(
+            "target_rps must be finite and > 0 (got {target_rps})"
+        )));
+    }
+    if !min_headroom_ratio.is_finite() || min_headroom_ratio <= 0.0 {
+        return Err(MicroError::InvalidArgument(format!(
+            "min_headroom_ratio must be finite and > 0 (got {min_headroom_ratio})"
+        )));
+    }
+    let required_rps = target_rps * min_headroom_ratio;
+    if !required_rps.is_finite()
+        || required_rps <= 0.0
+        || required_rps > MAX_HEADROOM_RATE_CAP_BASE_QPS_F64
+    {
+        return Err(MicroError::InvalidArgument(format!(
+            "required headroom rate (target_rps * min_headroom_ratio = {required_rps}) must be finite and in (0, {MAX_HEADROOM_RATE_CAP_BASE_QPS_F64}]"
+        )));
+    }
+    let ceil_qps = required_rps.ceil();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "ceil_qps is validated finite, positive, integral, and <= 1e12"
+    )]
+    let base_qps = (ceil_qps as u64).max(1);
+    let margin_qps = base_qps
+        .saturating_mul(HEADROOM_RATE_CAP_MARGIN_PERCENT)
+        .div_ceil(100)
+        .max(1);
+    let rate_cap = base_qps.saturating_add(margin_qps);
+    Ok(NonZeroU64::new(rate_cap).expect("invariant: base_qps >= 1 so rate_cap >= 2"))
+}
+
+/// Builds the exact `oha` CLI arguments targeting `address` with a `Host` header,
+/// an overall `-q <rate_cap_qps>` rate cap, and JSON output (`--no-tui --output-format json`).
 #[must_use]
 pub fn build_oha_command_args(
     address: SocketAddr,
@@ -655,6 +717,7 @@ pub fn build_oha_command_args(
     path: &str,
     duration_secs: u64,
     concurrency: usize,
+    rate_cap_qps: NonZeroU64,
 ) -> Vec<String> {
     let normalized_path = if path.starts_with('/') {
         path.to_owned()
@@ -673,6 +736,8 @@ pub fn build_oha_command_args(
         concurrency.to_string(),
         "-H".to_owned(),
         format!("Host: {host}:{port}"),
+        "-q".to_owned(),
+        rate_cap_qps.get().to_string(),
         url,
     ]
 }
@@ -789,7 +854,7 @@ pub fn certify_headroom_with_backend(
     certify_headroom_with_backend_and_telemetry(req, backend, &NativeHeadroomTelemetry)
 }
 
-fn validate_headroom_request(req: &HeadroomRequest) -> Result<(), MicroError> {
+fn validate_headroom_request(req: &HeadroomRequest) -> Result<NonZeroU64, MicroError> {
     if !req.target_rps.is_finite() || req.target_rps <= 0.0 {
         return Err(MicroError::InvalidArgument(format!(
             "target_rps must be finite and > 0 (got {})",
@@ -806,7 +871,8 @@ fn validate_headroom_request(req: &HeadroomRequest) -> Result<(), MicroError> {
             "concurrency must be >= 1".to_owned(),
         ));
     }
-    req.thresholds.validate()
+    req.thresholds.validate()?;
+    compute_oha_rate_cap_qps(req.target_rps, req.thresholds.min_headroom_ratio)
 }
 
 struct OhaWindowResult {
@@ -821,6 +887,7 @@ fn run_oha_load_window(
     oha_binary: &Path,
     pg: ProvingGroundHandle,
     req: &HeadroomRequest,
+    rate_cap_qps: NonZeroU64,
     harness_cores: &[u32],
     pg_assigned_cores: usize,
     telemetry: &dyn HeadroomTelemetrySource,
@@ -840,6 +907,7 @@ fn run_oha_load_window(
         &req.path,
         req.duration_secs,
         req.concurrency,
+        rate_cap_qps,
     );
     let mut oha_cmd = Command::new(oha_binary);
     oha_cmd
@@ -978,7 +1046,7 @@ pub fn certify_headroom_with_backend_and_telemetry(
     backend: &dyn HostBackend,
     telemetry: &dyn HeadroomTelemetrySource,
 ) -> Result<HeadroomReport, MicroError> {
-    validate_headroom_request(req)?;
+    let rate_cap_qps = validate_headroom_request(req)?;
     let (oha_binary, oha_version) = resolve_oha_binary(req.oha_bin.as_deref())?;
     let execution_class = if req.allow_dev_slot {
         ExecutionClass::DevIsolated
@@ -1048,6 +1116,7 @@ pub fn certify_headroom_with_backend_and_telemetry(
         &oha_binary,
         pg,
         req,
+        rate_cap_qps,
         &harness_cores,
         pg_assigned_cores,
         telemetry,
@@ -1222,9 +1291,73 @@ mod tests {
     }
 
     #[test]
+    fn computes_oha_rate_cap_with_headroom_margin_and_rejects_invalid_inputs() {
+        // Default 3x headroom on 1,000 req/s -> 3,000 base + 10% margin = 3,300 QPS.
+        assert_eq!(
+            compute_oha_rate_cap_qps(1_000.0, 3.0)
+                .expect("1000 * 3.0")
+                .get(),
+            3_300
+        );
+        // Exact multiple avoids IEEE-754 300.0 * 1.10 = 330.00000000000006 -> 331 drift.
+        assert_eq!(
+            compute_oha_rate_cap_qps(100.0, 3.0)
+                .expect("100 * 3.0")
+                .get(),
+            330
+        );
+        // Fractional required RPS rounds up before adding the 10% pacing margin.
+        assert_eq!(
+            compute_oha_rate_cap_qps(333.33, 3.0)
+                .expect("333.33 * 3.0")
+                .get(),
+            1_100
+        );
+        // Small rates always get at least +1 QPS margin above ceil(ratio * target).
+        assert_eq!(
+            compute_oha_rate_cap_qps(1.0, 3.0).expect("1 * 3.0").get(),
+            4
+        );
+        assert_eq!(
+            compute_oha_rate_cap_qps(0.1, 3.0).expect("0.1 * 3.0").get(),
+            2
+        );
+        // Custom headroom ratio (5x on 200 req/s -> 1,000 base + 100 margin = 1,100).
+        assert_eq!(
+            compute_oha_rate_cap_qps(200.0, 5.0)
+                .expect("200 * 5.0")
+                .get(),
+            1_100
+        );
+
+        // Fail closed on non-positive, non-finite, or overflowing rates.
+        assert!(compute_oha_rate_cap_qps(0.0, 3.0).is_err());
+        assert!(compute_oha_rate_cap_qps(-10.0, 3.0).is_err());
+        assert!(compute_oha_rate_cap_qps(f64::NAN, 3.0).is_err());
+        assert!(compute_oha_rate_cap_qps(f64::INFINITY, 3.0).is_err());
+        assert!(compute_oha_rate_cap_qps(1_000.0, 0.0).is_err());
+        assert!(compute_oha_rate_cap_qps(1e308, 3.0).is_err());
+        assert!(compute_oha_rate_cap_qps(1e20, 3.0).is_err());
+    }
+
+    #[test]
+    fn certify_headroom_rejects_overflowing_rate_cap_before_probing_oha() {
+        let mut req = HeadroomRequest::for_target_rps(1e20);
+        req.oha_bin = Some(PathBuf::from("/nonexistent-goodfetch-oha-binary"));
+        let err = certify_headroom(&req)
+            .expect_err("overflowing target_rps * min_headroom_ratio must fail closed");
+        assert!(
+            matches!(err, MicroError::InvalidArgument(_)),
+            "expected InvalidArgument before oha probe, got: {err}"
+        );
+    }
+
+    #[test]
     fn builds_oha_cli_args_with_host_header_and_json_output() {
         let addr: SocketAddr = "127.0.0.1:18443".parse().expect("addr");
-        let args = build_oha_command_args(addr, "realistic.localhost", "/sites/100/1", 5, 32);
+        let rate_cap = NonZeroU64::new(3_300).expect("non-zero");
+        let args =
+            build_oha_command_args(addr, "realistic.localhost", "/sites/100/1", 5, 32, rate_cap);
         assert_eq!(
             args,
             vec![
@@ -1237,6 +1370,8 @@ mod tests {
                 "32",
                 "-H",
                 "Host: realistic.localhost:18443",
+                "-q",
+                "3300",
                 "http://127.0.0.1:18443/sites/100/1",
             ]
         );

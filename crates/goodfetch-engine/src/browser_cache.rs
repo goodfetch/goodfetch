@@ -963,6 +963,9 @@ impl BrowserCache {
             Failure::Refused(refused) => {
                 download_failed(pinned, host, DownloadFailure::Network, &refused.to_string())
             }
+            Failure::ClientCertificate(failure) => {
+                download_failed(pinned, host, DownloadFailure::Network, &failure.to_string())
+            }
             Failure::Status(status) => download_failed(
                 pinned,
                 host,

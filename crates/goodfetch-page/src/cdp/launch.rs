@@ -51,6 +51,7 @@ use goodfetch_engine::metrics::Counted;
 use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::sandbox_probe::{self, Probed};
+use goodfetch_engine::secrets::DriverSlot;
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
 use goodfetch_protocol::browser_cache::{
@@ -218,9 +219,11 @@ fn no_shell(layer: SettingsLayer) -> CallError {
 }
 
 /// What a download of a missing build may do under the Run's settings.
-async fn fetching(on: &RunIdentity) -> Fetching {
+async fn fetching(on: &RunIdentity, secrets: &DriverSlot) -> Fetching {
     match on.settings() {
-        Some(settings) => Fetching::of(settings.resolved(), on.clock(), on.owner()).await,
+        Some(settings) => {
+            Fetching::of(settings.resolved(), on.clock(), on.owner(), Some(secrets)).await
+        }
         None => Fetching::new(on.clock()),
     }
 }
@@ -313,7 +316,7 @@ fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
 /// (ADR 0056; ticket #737). Its blocking work runs on `on`'s owner, the
 /// browser's.
 async fn executable(
-    on: &RunIdentity,
+    (run, on): (&BrowserRun, &RunIdentity),
     (home, pins): (&Home, &Pins),
     shell: Option<SettingsLayer>,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
@@ -372,7 +375,7 @@ async fn executable(
             })?;
             let major = parse_major_version(&pinned.id.build);
             let now = on.clock().timestamp();
-            let fetching = fetching(on).await;
+            let fetching = fetching(on, run.engine.secret_driver()).await;
             let prepared = cache
                 .prepare(pinned, &pins.pinned_by, &fetching, now, &mut |_progress| {})
                 .await
@@ -566,7 +569,7 @@ pub(crate) async fn launch(
     let sandbox = get_or_default(settings, &SECURITY_BROWSER_SANDBOX);
     let probed = check_sandbox_probe(run, on, sandbox).await?;
     let (executable, held, kind, pinned_major) =
-        executable(on, (home, pins), shell, profile).await?;
+        executable((run, on), (home, pins), shell, profile).await?;
     let data_folder = prepare_data_folder(run, on, number, profile, &executable).await?;
     let remove_data_folder = profile.is_none().then(|| data_folder.clone());
     let user_agent = launch_user_agent(
@@ -693,7 +696,7 @@ async fn launch_cdp_endpoint(
         .find(|artifact| artifact.id.kind == ArtifactKind::Browser)
     {
         let cache = browser_cache(on, home);
-        let fetching = fetching(on).await;
+        let fetching = fetching(on, run.engine.secret_driver()).await;
         let prepared = cache
             .prepare(
                 pinned,

@@ -17,6 +17,7 @@ use hyper::{Request, StatusCode, Uri};
 use crate::egress::{ConfiguredKind, Gate, Policy, Refused, RequestKind};
 use crate::http_client::{self, EndpointFailure};
 use crate::pinned_download::{Fetching, USER_AGENT};
+use crate::tls::ClientCertificateFailure;
 
 /// The most redirects one GET follows, as a registry's blob that its
 /// storage serves needs one.
@@ -48,6 +49,10 @@ pub enum SourceFailure {
     /// `egress.no_private_endpoints` refuses.
     #[error("{0}")]
     Refused(Refused),
+    /// The client certificate `tls.client_certificates` lists for the
+    /// source's host cannot be presented, so nothing was sent.
+    #[error("{0}")]
+    ClientCertificate(ClientCertificateFailure),
     /// No answer, a connection that broke, or a certificate that failed.
     #[error("{host} did not answer")]
     Network {
@@ -273,6 +278,9 @@ async fn send(
         .await
         .map_err(|failure| match failure {
             EndpointFailure::Refused(refused) => SourceFailure::Refused(refused),
+            EndpointFailure::Failed(http_client::Failure::ClientCertificate(failure)) => {
+                SourceFailure::ClientCertificate(failure)
+            }
             EndpointFailure::Failed(_) => failed(),
         })
 }

@@ -1412,7 +1412,7 @@ impl RunPlugins {
             VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
         );
         let fetching = if self.shim.needs_cache() {
-            Some(Fetching::of(resolved, self.clock, &self.owner).await)
+            Some(Fetching::of(resolved, self.clock, &self.owner, None).await)
         } else {
             None
         };

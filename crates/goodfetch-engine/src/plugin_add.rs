@@ -121,7 +121,13 @@ pub(crate) async fn open_install_context(
         })
         .await
         .map_err(|error| settings_error(&error, context))?;
-    let fetching = Fetching::of(settings.resolved(), engine.clock(), engine.owner()).await;
+    let fetching = Fetching::of(
+        settings.resolved(),
+        engine.clock(),
+        engine.owner(),
+        Some(engine.secret_driver()),
+    )
+    .await;
     let blocking = engine.owner().blocking_threads();
     let store = PluginStore::new(engine.home().plugins());
     let location = CacheLocation::new(

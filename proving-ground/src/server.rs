@@ -52,11 +52,10 @@ use crate::interface::ServeLine;
 use crate::model::{self, Ending};
 use crate::network_fixture::NetworkFixtures;
 use crate::observation::{self, ObservationMode, Observations};
-use crate::online::Online;
 use crate::push::{self, EventStream, Push};
 use crate::raw;
 use crate::raw_site::{self, RawSite};
-use crate::site::{Pems, Site};
+use crate::site::{CopyState, Pems, Site};
 use crate::tap::{Tap, Wire};
 use crate::version;
 
@@ -117,7 +116,7 @@ impl Server {
         reached_on: Option<u16>,
         seed: u64,
         builds: BrowserBuilds,
-        online: Option<Online>,
+        copy: CopyState,
         observation_mode: ObservationMode,
     ) -> Result<Self> {
         let listener = TcpListener::bind(address)
@@ -157,7 +156,7 @@ impl Server {
                 },
                 Arc::clone(&observations),
                 builds,
-                online,
+                copy,
             )),
             tls,
             observations,

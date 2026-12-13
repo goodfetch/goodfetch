@@ -98,8 +98,9 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept, Observer, OwnFetch,
-    PageValue, PooledSession, ReleaseOptions, SparePageMode,
+    BrowserPages, DocumentReader, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept,
+    Observer, OwnFetch, PageValue, PooledSession, ReadDocument, Reader, Reading as DocumentReading,
+    ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_page::{Launcher, Party};
@@ -521,6 +522,20 @@ pub(crate) struct Counted {
     pub(crate) proxy_permit_opens: u64,
     /// `Network.getResponseBody` commands answered by the scripted browser (#2381).
     pub(crate) browser_body_reads: u64,
+    /// `Fetch.getResponseBody` commands answered by the scripted browser for
+    /// response recording or cache capture (spec #4662, #4698).
+    #[cfg_attr(test, expect(dead_code, reason = "read by examples/counts.rs"))]
+    pub(crate) fetch_body_reads: u64,
+    /// `locator.aria_snapshot` reads executed in a document holding a closed
+    /// author shadow root (`C2.closed_root_commands`, spec #4662, #4698).
+    #[cfg_attr(test, expect(dead_code, reason = "read by examples/counts.rs"))]
+    pub(crate) closed_root_reads: u64,
+    /// Total CDP commands observed across [`Self::closed_root_reads`].
+    #[cfg_attr(test, expect(dead_code, reason = "read by examples/counts.rs"))]
+    pub(crate) closed_root_commands: u64,
+    /// `DOM.getDocument(pierce: true)` calls observed across the session.
+    #[cfg_attr(test, expect(dead_code, reason = "read by examples/counts.rs"))]
+    pub(crate) closed_root_syncs: u64,
     /// Responses delivered to the page's registered response observer (#2381).
     pub(crate) observed_responses: u64,
     /// Navigations refused by the page's navigation gate and aborted by the browser (#2381).
@@ -730,6 +745,10 @@ struct Units {
     proxy_auth_answered: AtomicU64,
     /// `Network.getResponseBody` commands answered by the scripted browser (#2381).
     body_reads: AtomicU64,
+    /// `Fetch.getResponseBody` commands answered by the scripted browser (#4698).
+    fetch_body_reads: AtomicU64,
+    /// `DOM.getDocument(pierce: true)` calls observed by the scripted browser (#4698).
+    closed_root_syncs: AtomicU64,
     /// Navigations refused by the page's navigation gate (`Fetch.failRequest` with `Aborted`, #2381).
     gate_refused: AtomicU64,
 }
@@ -1122,9 +1141,9 @@ impl Requests {
     }
 
     /// Response-stage `Fetch.requestPaused` event for `request`, carrying
-    /// `Proxy-Status` when `proxy_auth_armed` is set so the proxy-or-site rule
-    /// parses it on every document response (#2376).
-    fn response_paused(id: &str, request: &Request, proxy_auth_armed: bool) -> Value {
+    /// `Proxy-Status` when `Armed::Proxied` (#2376) or chunked 200 HTML
+    /// headers when `Armed::CharsetRefetch` (#4698).
+    fn response_paused(id: &str, request: &Request, armed: Armed) -> Value {
         let (status, headers) = if request.hidden {
             (
                 200,
@@ -1139,12 +1158,20 @@ impl Requests {
             } else {
                 "text/html"
             };
-            if proxy_auth_armed {
+            if armed == Armed::Proxied {
                 (
                     304,
                     json!([
                         { "name": "Content-Type", "value": content_type },
                         { "name": "Proxy-Status", "value": PROXY_STATUS_HEADER },
+                    ]),
+                )
+            } else if armed == Armed::CharsetRefetch && request.url != CHALLENGE_PAGE {
+                (
+                    200,
+                    json!([
+                        { "name": "Content-Type", "value": content_type },
+                        { "name": "Transfer-Encoding", "value": "chunked" },
                     ]),
                 )
             } else {
@@ -1205,7 +1232,8 @@ impl Requests {
         units: &Units,
     ) -> Vec<Value> {
         let intercept_response = params["interceptResponse"] == json!(true);
-        let proxy_auth_armed = self.armed == Armed::Proxied;
+        let armed = self.armed;
+        let proxy_auth_armed = armed == Armed::Proxied;
         let request = self
             .paused
             .get_mut(id)
@@ -1263,7 +1291,7 @@ impl Requests {
                 request.phase = RequestPhase::Responded;
                 units.proxy_auth_answered.fetch_add(1, Ordering::Relaxed);
                 units.paused.fetch_add(1, Ordering::Relaxed);
-                vec![Self::response_paused(id, request, proxy_auth_armed)]
+                vec![Self::response_paused(id, request, armed)]
             }
             // A document's response pauses too, as does a subresource continued
             // with `interceptResponse: true` (for example, to store in the
@@ -1274,7 +1302,7 @@ impl Requests {
             {
                 request.phase = RequestPhase::Responded;
                 units.paused.fetch_add(1, Ordering::Relaxed);
-                vec![Self::response_paused(id, request, proxy_auth_armed)]
+                vec![Self::response_paused(id, request, armed)]
             }
             "Fetch.continueResponse" if request.hidden => {
                 let url = request.url.clone();
@@ -1320,46 +1348,14 @@ impl Requests {
             "Fetch.continueResponse" if request.kind == "Document" => {
                 let url = request.url.clone();
                 let loader = request.loader.clone();
+                let network_id = request.network_id.clone();
                 let frame_id = request.frame_id.clone();
-                let mut events = navigated(
-                    &url,
-                    &loader,
-                    &request.network_id,
-                    &frame_id,
+                self.finish_visible_document(
+                    (&url, &loader, &network_id, &frame_id),
+                    context_id,
                     proxy_auth_armed,
-                );
-                // The page's subresources, before its `load`: an egress-refused
-                // image, a Filter-list-blocked script, a redirect stand-in
-                // script, a plain image that `browser.block_resources` blocks
-                // when configured, and a cacheable script for Response cache
-                // hits.
-                let subresources = [
-                    (REFUSED, "Image"),
-                    (LIST_BLOCKED, "Script"),
-                    (STAND_IN, "Script"),
-                    (ALLOWED_IMAGE, "Image"),
-                    (CACHED_SUBRESOURCE, "Script"),
-                ];
-                let at = events
-                    .iter()
-                    .position(|event| event["params"]["name"] == "load")
-                    .expect("invariant: a navigation loads");
-                let load = events.split_off(at);
-                for (sub_url, kind) in subresources {
-                    events.extend(self.pause(
-                        sub_url,
-                        kind,
-                        (&url, &loader),
-                        &frame_id,
-                        false,
-                        units,
-                    ));
-                }
-                if let Some(attached) = self.attach_service_worker_if_due(&url, context_id, units) {
-                    events.push(attached);
-                }
-                events.extend(load);
-                events
+                    units,
+                )
             }
             "Fetch.fulfillRequest" => {
                 units.fulfilled.fetch_add(1, Ordering::Relaxed);
@@ -1367,6 +1363,20 @@ impl Requests {
                     units.cache_fulfilled.fetch_add(1, Ordering::Relaxed);
                 } else if request.url == ALLOWED_IMAGE {
                     units.route_fulfilled.fetch_add(1, Ordering::Relaxed);
+                } else if armed == Armed::CharsetRefetch
+                    && request.kind == "Document"
+                    && !request.hidden
+                {
+                    let url = request.url.clone();
+                    let loader = request.loader.clone();
+                    let network_id = request.network_id.clone();
+                    let frame_id = request.frame_id.clone();
+                    return self.finish_visible_document(
+                        (&url, &loader, &network_id, &frame_id),
+                        context_id,
+                        proxy_auth_armed,
+                        units,
+                    );
                 }
                 Vec::new()
             }
@@ -1397,6 +1407,39 @@ impl Requests {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Finishes a visible document navigation (`Fetch.continueResponse` or
+    /// charset-path `Fetch.fulfillRequest`), emitting navigation events and
+    /// subresource pauses before `load`.
+    fn finish_visible_document(
+        &mut self,
+        (url, loader, network_id, frame_id): (&str, &str, &str, &str),
+        context_id: &str,
+        proxy_auth_armed: bool,
+        units: &Units,
+    ) -> Vec<Value> {
+        let mut events = navigated(url, loader, network_id, frame_id, proxy_auth_armed);
+        let subresources = [
+            (REFUSED, "Image"),
+            (LIST_BLOCKED, "Script"),
+            (STAND_IN, "Script"),
+            (ALLOWED_IMAGE, "Image"),
+            (CACHED_SUBRESOURCE, "Script"),
+        ];
+        let at = events
+            .iter()
+            .position(|event| event["params"]["name"] == "load")
+            .expect("invariant: a navigation loads");
+        let load = events.split_off(at);
+        for (sub_url, kind) in subresources {
+            events.extend(self.pause(sub_url, kind, (url, loader), frame_id, false, units));
+        }
+        if let Some(attached) = self.attach_service_worker_if_due(url, context_id, units) {
+            events.push(attached);
+        }
+        events.extend(load);
+        events
     }
 
     /// The events the browser sends once it answered `method` with `params`:
@@ -1546,7 +1589,7 @@ pub(crate) fn answered_with(
     frame_id: &str,
     page: &mut Page,
 ) -> Result<(Value, Vec<Value>), Value> {
-    if let Some(handled) = benchmark_answered(method, params, frame_id, page) {
+    if let Some(handled) = benchmark_answered(method, params, frame_id, page, Armed::Nothing) {
         return handled;
     }
     let exchange = fake.handle_raw(raw);
@@ -1574,6 +1617,7 @@ fn benchmark_answered(
     params: &Value,
     frame_id: &str,
     page: &mut Page,
+    armed: Armed,
 ) -> Option<Result<(Value, Vec<Value>), Value>> {
     Some(Ok(match method {
         "Runtime.callFunctionOn" => return Some(call_function_on(params, frame_id, page)),
@@ -1595,19 +1639,17 @@ fn benchmark_answered(
                 Vec::new(),
             )
         }
-        "DOM.getDocument" => (
-            json!({ "root": {
-                "nodeId": 1,
-                "backendNodeId": 1,
-                "nodeType": 9,
-                "nodeName": "#document",
-                "localName": "",
-                "nodeValue": "",
-                "documentURL": page.url,
-                "baseURL": page.url,
-            } }),
-            Vec::new(),
-        ),
+        "DOM.getDocument" => (dom_get_document_result(page, params, armed), Vec::new()),
+        "DOM.resolveNode" => {
+            let backend = params["backendNodeId"].as_i64().unwrap_or(0);
+            (
+                json!({ "object": {
+                    "type": "object",
+                    "objectId": format!("closed-obj-{backend}"),
+                } }),
+                Vec::new(),
+            )
+        }
         "DOM.getOuterHTML" => {
             let outer_html = if page.url == SHIFT_JIS_PAGE {
                 SHIFT_JIS_SERIALIZED
@@ -1625,7 +1667,9 @@ fn benchmark_answered(
             json!({ "body": "/* cached */", "base64Encoded": false }),
             Vec::new(),
         ),
-        "Fetch.continueRequest"
+        "Runtime.releaseObjectGroup"
+        | "Runtime.releaseObject"
+        | "Fetch.continueRequest"
         | "Fetch.continueResponse"
         | "Fetch.continueWithAuth"
         | "Fetch.fulfillRequest"
@@ -1639,6 +1683,48 @@ fn benchmark_answered(
         | "Storage.setCookies" => (json!({}), Vec::new()),
         _ => return None,
     }))
+}
+
+fn dom_get_document_result(page: &Page, params: &Value, armed: Armed) -> Value {
+    if armed == Armed::ClosedShadow && params["pierce"] == json!(true) {
+        return json!({ "root": {
+            "nodeId": 1,
+            "backendNodeId": 1,
+            "nodeType": 9,
+            "nodeName": "#document",
+            "localName": "",
+            "nodeValue": "",
+            "documentURL": page.url,
+            "baseURL": page.url,
+            "children": [{
+                "nodeId": 2,
+                "backendNodeId": 10,
+                "nodeType": 1,
+                "nodeName": "DIV",
+                "localName": "div",
+                "nodeValue": "",
+                "shadowRoots": [{
+                    "nodeId": 3,
+                    "backendNodeId": 20,
+                    "nodeType": 11,
+                    "nodeName": "#document-fragment",
+                    "localName": "",
+                    "nodeValue": "",
+                    "shadowRootType": "closed",
+                }],
+            }],
+        } });
+    }
+    json!({ "root": {
+        "nodeId": 1,
+        "backendNodeId": 1,
+        "nodeType": 9,
+        "nodeName": "#document",
+        "localName": "",
+        "nodeValue": "",
+        "documentURL": page.url,
+        "baseURL": page.url,
+    } })
 }
 
 /// The browser's error for a call in `context`, a world of a document `page`
@@ -1662,6 +1748,9 @@ fn call_function_on(
     page: &mut Page,
 ) -> Result<(Value, Vec<Value>), Value> {
     if let Some(object_id) = params["objectId"].as_str() {
+        if object_id.starts_with("closed-obj-") {
+            return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
+        }
         if page.guards.contains_key(object_id) {
             gone_guard(page, object_id)?;
             let function = params["functionDeclaration"].as_str().unwrap_or_default();
@@ -1759,6 +1848,34 @@ fn gone_walker(page: &Page, object_id: &str) -> Result<(), Value> {
     Ok(())
 }
 
+fn called_aria_snapshot(function: &str, argument: &Value, document: &str) -> Option<Value> {
+    if function == goodfetch_page::aria_snapshot::PAGE_SCRIPT {
+        return Some(json!({
+            "status": "ok",
+            "tree": {
+                "r": "fragment",
+                "c": [{
+                    "r": "main",
+                    "c": [{ "r": "heading", "n": document, "l": 1 }],
+                }],
+            },
+        }));
+    }
+    if argument.get("locator").is_some()
+        && argument.get("boxes").is_some()
+        && argument.get("test_id_attribute").is_some()
+    {
+        return Some(json!({
+            "status": "ok",
+            "tree": {
+                "r": "fragment",
+                "c": [{ "r": "button", "n": "Closed Action" }],
+            },
+        }));
+    }
+    None
+}
+
 /// Answers a `READ_FIELDS` call with one placeholder element per requested field.
 fn called_read_fields(argument: &Value, document: &str) -> Value {
     let element = json!({ "tag": "p", "text": "read", "attributes": [] });
@@ -1789,20 +1906,8 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == goodfetch_page::aria_snapshot::PAGE_SCRIPT {
-        return (
-            value(json!({
-                "status": "ok",
-                "tree": {
-                    "r": "fragment",
-                    "c": [{
-                        "r": "main",
-                        "c": [{ "r": "heading", "n": document, "l": 1 }],
-                    }],
-                },
-            })),
-            Vec::new(),
-        );
+    if let Some(snapshot) = called_aria_snapshot(function, argument, document) {
+        return (value(snapshot), Vec::new());
     }
     if function == READ_FIELDS {
         return (value(called_read_fields(argument, document)), Vec::new());
@@ -2319,6 +2424,7 @@ fn dispatch_browser_command(
     command: &Value,
     (id, method, frame_id): (u64, &str, &str),
     (fake, page, attachments): (&mut CertifiedFakeCdp, &mut Page, &mut Attachments),
+    armed: Armed,
 ) -> (Vec<Value>, bool, Vec<Value>) {
     if command.get("sessionId").and_then(Value::as_str) == Some(SERVICE_WORKER_SESSION) {
         return (
@@ -2346,7 +2452,7 @@ fn dispatch_browser_command(
             })],
         );
     }
-    if let Some(handled) = benchmark_answered(method, &command["params"], frame_id, page) {
+    if let Some(handled) = benchmark_answered(method, &command["params"], frame_id, page, armed) {
         let (mut answer, events) = match handled {
             Ok((result, events)) => (json!({ "id": id, "result": result }), events),
             Err(error) => (json!({ "id": id, "error": error }), Vec::new()),
@@ -2491,6 +2597,18 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
             if method == "Network.getResponseBody" && !on_hop {
                 counts.units.body_reads.fetch_add(1, Ordering::Relaxed);
             }
+            if method == "Fetch.getResponseBody" && !on_hop {
+                counts
+                    .units
+                    .fetch_body_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if method == "DOM.getDocument" && command["params"]["pierce"] == json!(true) {
+                counts
+                    .units
+                    .closed_root_syncs
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Some(plant) = &plant {
             plant();
@@ -2508,6 +2626,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
             &command,
             (id, method, &frame_id),
             (&mut fake, &mut page, &mut attachments),
+            armed,
         );
         if first {
             let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
@@ -2760,8 +2879,13 @@ impl Client {
             }),
         )
         .await;
-        self.call("run.start", &json!({ "run_id": RUN, "settings": settings }))
-            .await;
+        let mut settings = settings;
+        let mut start = json!({ "run_id": RUN });
+        if let Some(recording) = settings.remove("recording") {
+            start["recording"] = recording;
+        }
+        start["settings"] = Value::Object(settings);
+        self.call("run.start", &start).await;
     }
 
     /// Calls `method`, failing the scenario on an error: a benchmark whose
@@ -2917,6 +3041,14 @@ pub(crate) enum Armed {
     /// observes document responses via a registered response observer
     /// (ADR 0140, #2381).
     GatedObserver,
+    /// Simulates a document holding an author closed shadow root and performs
+    /// repeated `locator.aria_snapshot` reads to verify navigation-generation
+    /// closed-shadow caching (`C2.closed_root_commands <= 3`, spec #4662, #4698).
+    ClosedShadow,
+    /// Equips pages with a [`DocumentReader`] that supplies a charset on chunked
+    /// 200 documents, exercising `sessions/charset_refetch.rs` (`C5.charset_refetches`,
+    /// spec #4662, #4698).
+    CharsetRefetch,
 }
 
 /// What the program hands the viewer once its Session's page opened: the
@@ -3239,6 +3371,8 @@ async fn program(
             blocks_found,
             routed_handled: 0,
             proxy_permit_opens,
+            closed_root_reads: 0,
+            closed_root_commands: 0,
         };
     }
     let session = client
@@ -3282,6 +3416,8 @@ async fn program(
             .expect("invariant: the viewer gets the Session's first frame");
         quiet(&heard.units, work).await;
     }
+    let mut closed_root_reads = 0u64;
+    let mut closed_root_commands = 0u64;
     for url in PAGES {
         let id = client
             .start(
@@ -3319,6 +3455,36 @@ async fn program(
             (during_reads, by_fields, &mut attempts),
         )
         .await;
+        if armed == Armed::ClosedShadow && url == PAGES[0] {
+            const CLOSED_READS: u64 = 5;
+            quiet(&heard.units, work).await;
+            let commands_before = heard.units.commands.load(Ordering::Relaxed);
+            for _ in 0..CLOSED_READS {
+                let snap = client
+                    .call(
+                        "locator.aria_snapshot",
+                        &json!({
+                            "locator": {
+                                "page_id": opened["page_id"],
+                                "selector": "#closed-btn"
+                            }
+                        }),
+                    )
+                    .await;
+                let text = snap["snapshot"].as_str().unwrap_or_default();
+                assert!(
+                    text.contains("Closed Action"),
+                    "closed-shadow locator.aria_snapshot missed expected node: {snap}"
+                );
+            }
+            quiet(&heard.units, work).await;
+            closed_root_reads += CLOSED_READS;
+            closed_root_commands += heard
+                .units
+                .commands
+                .load(Ordering::Relaxed)
+                .saturating_sub(commands_before);
+        }
     }
     Programmed {
         attempts,
@@ -3330,6 +3496,8 @@ async fn program(
         blocks_found,
         routed_handled: client.routed_handled(),
         proxy_permit_opens: 0,
+        closed_root_reads,
+        closed_root_commands,
     }
 }
 
@@ -3656,21 +3824,49 @@ fn pooled(name: &str) -> PooledSession {
     }
 }
 
+/// Document reader used by B2's `charset_refetch` cell to supply a charset on
+/// chunked 200 documents and trigger `sessions/charset_refetch.rs` (#4698).
+#[derive(Debug)]
+struct CharsetDocReader;
+
+impl DocumentReader for CharsetDocReader {
+    fn read(&self, document: &ReadDocument<'_>, _body: Option<&[u8]>) -> DocumentReading {
+        let is_chunked = document.status == 200
+            && document.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+            });
+        if is_chunked {
+            let charset = if document.url == SHIFT_JIS_PAGE {
+                "shift_jis"
+            } else {
+                "utf-8"
+            };
+            DocumentReading::Charset(charset.to_owned())
+        } else {
+            DocumentReading::AsItCame
+        }
+    }
+}
+
 /// The pages a program opens — with an empty value and no observer by default
-/// (as Collie's), or backed by a [`RecordingGate`] on B2's `gated_observer`
-/// cell (#2381) — and the handle through which the engine opens pool pages
-/// once composed.
+/// (as Collie's), backed by a [`RecordingGate`] on B2's `gated_observer`
+/// cell (#2381), or equipped with [`CharsetDocReader`] on B2's
+/// `charset_refetch` cell (#4698) — and the handle through which the engine
+/// opens pool pages once composed.
 #[derive(Clone, Default)]
 struct PoolPages {
     pages: Arc<OnceLock<Arc<dyn BrowserPages>>>,
     gate: Option<RecordingGate>,
+    charset_reader: bool,
 }
 
 impl PoolPages {
-    fn with_gate(gate: RecordingGate) -> Self {
+    fn configured(gate: Option<RecordingGate>, charset_reader: bool) -> Self {
         Self {
             pages: Arc::new(OnceLock::new()),
-            gate: Some(gate),
+            gate,
+            charset_reader,
         }
     }
 
@@ -3701,6 +3897,15 @@ impl HandlerPages for PoolPages {
         self.gate
             .as_ref()
             .and_then(|gate| gate.observer(run, session, opening))
+    }
+
+    fn reader(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Reader> {
+        self.charset_reader.then(|| Reader::new(CharsetDocReader))
     }
 
     fn opened(&self, pages: Arc<dyn BrowserPages>) {
@@ -3899,23 +4104,25 @@ pub(crate) fn engine_with_pins(
     launcher: Launcher,
     pins: Vec<PinnedArtifact>,
 ) -> Engine {
-    engine_with_pins_and_gate(metrics, launcher, pins, None)
+    engine_with_pins_and_gate(metrics, launcher, pins, None, false)
 }
 
 /// Like [`engine_with_pins`], optionally equipping pool pages with `gate`
-/// (navigation gate, lease check, and response observer; #2381).
+/// (navigation gate, lease check, and response observer; #2381) or
+/// [`CharsetDocReader`] (#4698).
 fn engine_with_pins_and_gate(
     metrics: Metrics,
     launcher: Launcher,
     pins: Vec<PinnedArtifact>,
     gate: Option<RecordingGate>,
+    charset_reader: bool,
 ) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
         channel: Channel::CratesIo,
     };
-    let pages = gate.map_or_else(PoolPages::default, PoolPages::with_gate);
+    let pages = PoolPages::configured(gate, charset_reader);
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
@@ -4025,7 +4232,13 @@ pub(crate) fn counted(
         let (listener, cdp_url) = devtools_listener().await;
         // The pool reads its loopback CDP endpoint's memory from this process's.
         let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
-        let engine = engine_with_pins_and_gate(metrics, launcher, pins, gate.clone());
+        let engine = engine_with_pins_and_gate(
+            metrics,
+            launcher,
+            pins,
+            gate.clone(),
+            armed == Armed::CharsetRefetch,
+        );
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
         let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
@@ -4177,6 +4390,8 @@ struct Programmed {
     blocks_found: u64,
     routed_handled: u64,
     proxy_permit_opens: u64,
+    closed_root_reads: u64,
+    closed_root_commands: u64,
 }
 
 fn build_counted(
@@ -4196,6 +4411,8 @@ fn build_counted(
         blocks_found,
         routed_handled,
         proxy_permit_opens,
+        closed_root_reads,
+        closed_root_commands,
     } = programmed;
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
@@ -4243,6 +4460,10 @@ fn build_counted(
         proxy_auth_answered: heard.units.proxy_auth_answered.load(Ordering::Relaxed),
         proxy_permit_opens,
         browser_body_reads: heard.units.body_reads.load(Ordering::Relaxed),
+        fetch_body_reads: heard.units.fetch_body_reads.load(Ordering::Relaxed),
+        closed_root_reads,
+        closed_root_commands,
+        closed_root_syncs: heard.units.closed_root_syncs.load(Ordering::Relaxed),
         observed_responses,
         gate_refused: heard.units.gate_refused.load(Ordering::Relaxed),
         lease_checks,

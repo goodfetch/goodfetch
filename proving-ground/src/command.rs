@@ -1,7 +1,7 @@
 //! The Proving ground's command line: `serve`, `tasks`, `firefox-profile`
 //! and their arguments.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -96,6 +96,12 @@ pub(crate) struct Serve {
     /// and validation readers fail closed (#4689).
     #[arg(long)]
     pub(crate) benchmark_observations: bool,
+    /// An explicit unicast peer IP permitted to call `POST /observations/reset`
+    /// and `DELETE /observations` under `--copy local` (for example the
+    /// host-side `veth` IP in symmetric `veth`/`IFB` shaping). Refused by
+    /// `--copy online`; rejects unspecified, multicast, and broadcast IPs.
+    #[arg(long)]
+    pub(crate) allow_reset_peer: Option<IpAddr>,
 }
 
 /// Which copy of the Proving ground runs (spec #152).

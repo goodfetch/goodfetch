@@ -33,7 +33,7 @@ use tungstenite::handshake::client::generate_key;
 use tungstenite::{Message, WebSocket};
 
 use crate::daemon::{StopsTheDaemon, json_of, runtime_file};
-use crate::daemon_run::{ANY_PORT, Foreground, opened, token};
+use crate::daemon_run::{ANY_PORT, Foreground, opened, token, took_a_free_port};
 use crate::endpoint::audit_verifier;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
@@ -457,6 +457,51 @@ fn a_started_daemon_listens_for_live_view_channels_only_while_the_setting_is_on(
         (None, Err(ErrorKind::ConnectionRefused), None)
     };
     assert_eq!((named, listens, opened), expected, "{status}");
+}
+
+/// Two machine Daemons started side by side in test homes bind distinct
+/// ephemeral loopback ports for Live view rather than colliding on the
+/// default `daemon.address` port (`#4496`).
+///
+/// Covers: story:12-144, setting:daemon.address, setting:live_view.enabled
+#[test]
+fn concurrent_test_daemons_bind_distinct_ephemeral_live_view_ports() {
+    let first = TestEnv::new();
+    let second = TestEnv::new();
+    first.user_configuration("daemon.idle_timeout = 60000\n");
+    second.user_configuration("daemon.idle_timeout = 60000\n");
+    let _stops_first = StopsTheDaemon::of(&first, COLLIE);
+    let _stops_second = StopsTheDaemon::of(&second, COLLIE);
+
+    json_of(COLLIE.as_ref(), &first, &["daemon", "start", "--json"]);
+    json_of(COLLIE.as_ref(), &second, &["daemon", "start", "--json"]);
+
+    let status_live_view = |env: &TestEnv| {
+        let found = RuntimeFile::read(&runtime_file(env)).unwrap();
+        let status = crate::daemon_client(&found).call(1, "daemon.status", &json!({}));
+        let address = status["result"]["live_view"]
+            .as_str()
+            .map(|at| at.parse::<SocketAddr>().unwrap());
+        (address, status)
+    };
+    let (first_live_view, first_status) = status_live_view(&first);
+    let (second_live_view, second_status) = status_live_view(&second);
+
+    assert_eq!(
+        (
+            first_live_view.map(|at| (
+                took_a_free_port(&DaemonEndpoint::Tcp(at)),
+                handshake(at).is_ok()
+            )),
+            second_live_view.map(|at| (
+                took_a_free_port(&DaemonEndpoint::Tcp(at)),
+                handshake(at).is_ok()
+            )),
+            first_live_view != second_live_view,
+        ),
+        (Some((true, true)), Some((true, true)), true),
+        "first={first_status}, second={second_status}"
+    );
 }
 
 /// A loopback address no socket holds: one the system picked for a

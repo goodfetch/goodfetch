@@ -375,6 +375,18 @@ fn assert_compose_properties(compose_text: &str) {
     assert!(hc.iter().any(|v| v.as_str() == Some("health")));
 }
 
+/// Removes `TestEnv`'s default `daemon.address` from user configuration so an
+/// unlocked `operator-policy.toml` resolves `daemon.address` (#4496).
+fn clear_user_daemon_address(layout: &HomeLayout) {
+    let lines: Vec<_> = std::fs::read_to_string(layout.user_configuration())
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("daemon.address"))
+        .map(str::to_owned)
+        .collect();
+    std::fs::write(layout.user_configuration(), lines.join("\n") + "\n").unwrap();
+}
+
 /// With a Secret canary in `GOODFETCH_TOKEN`, no written file and no CLI
 /// output contains the canary; rendered files name the installed executable,
 /// version and pinned image digest, pass YAML Compose validation (and
@@ -422,6 +434,7 @@ fn init_deploy_compose_redacts_canary_and_renders_valid_compose_and_policy() {
     // seccomp profile is valid JSON.
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
+    clear_user_daemon_address(&layout);
     std::fs::write(layout.operator_policy(), &policy_text).unwrap();
     let explained = cli(&env, COLLIE)
         .args([

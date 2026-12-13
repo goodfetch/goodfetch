@@ -58,9 +58,12 @@ const NAME_LENGTH: usize = 64;
 #[cfg(target_os = "linux")]
 const LAZYFS_PARENT: &str = "/tmp";
 
-/// The settings every test's user configuration starts with: every engine
-/// process writes its JSON log into the home's log folder (ADR 0122), at the test's level
-/// (`log.level`, [`TestEnv::log_level`]), keeping every process's files
+/// The settings every test's user configuration starts with: every machine
+/// Daemon binds an ephemeral loopback port (`daemon.address = "127.0.0.1:0"`)
+/// for Live view channels so parallel tests never collide on the default
+/// port 7600 (#4496); every engine process writes its JSON log into the
+/// home's log folder (ADR 0122), at the test's level (`log.level`,
+/// [`TestEnv::log_level`]), keeping every process's files
 /// (`log.file.max_files`): a process other than the Daemon keeps only its
 /// executable's newest sets at its start, and the test's exercise record
 /// reads every engine's log when the test ends, so a test that starts more
@@ -74,8 +77,7 @@ const LAZYFS_PARENT: &str = "/tmp";
 /// each group of dotted keys sharing a first segment together where its
 /// first key is, with `log.level` after them: a setting
 /// `config set` writes leaves every other byte of the file as it was.
-pub const TEST_SETTINGS: &str =
-    "governor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n";
+pub const TEST_SETTINGS: &str = "daemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n";
 
 /// The user configuration's file in the per-major folder.
 const USER_CONFIGURATION: &str = "configuration.toml";

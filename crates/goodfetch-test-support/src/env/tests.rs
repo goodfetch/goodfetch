@@ -297,8 +297,34 @@ fn user_configuration_turns_on_the_engines_json_log_with_the_dispatch_and_outcom
 
     assert_eq!(
         user_configuration(&env),
-        "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
+        "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
          log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n"
+    );
+}
+
+/// Every test's user configuration defaults `daemon.address` to loopback
+/// port `0` so parallel Daemons never collide on port 7600, and a test's
+/// own `daemon.address` setting wins (#4496).
+#[test]
+fn user_configuration_defaults_daemon_address_to_ephemeral_and_lets_test_override() {
+    let env = test_env("env::tests::daemon_address");
+    let created = user_configuration(&env);
+
+    env.user_configuration("daemon.address = \"127.0.0.1:7699\"\n");
+
+    assert_eq!(
+        (created, user_configuration(&env)),
+        (
+            "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\n\
+             log.output = \"file\"\nlog.file.max_files = 10000\n\
+             log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n"
+                .to_owned(),
+            "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.output = \"file\"\n\
+             log.file.max_files = 10000\n\
+             log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n\
+             daemon.address = \"127.0.0.1:7699\"\n"
+                .to_owned(),
+        )
     );
 }
 
@@ -318,11 +344,11 @@ fn with_no_gui_session_the_user_configuration_launches_the_headless_shell() {
     assert_eq!(
         (created, user_configuration(&env)),
         (
-            "version = \"0.1\"\n\n[settings]\nbrowser.headless_shell = true\ngovernor.host_memory = false\n\
+            "version = \"0.1\"\n\n[settings]\nbrowser.headless_shell = true\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\n\
              log.output = \"file\"\nlog.file.max_files = 10000\n\
              log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n"
                 .to_owned(),
-            "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.output = \"file\"\n\
+            "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.output = \"file\"\n\
              log.file.max_files = 10000\n\
              log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n\
              browser.headless_shell = false\n"
@@ -340,7 +366,7 @@ fn a_log_level_keeps_the_settings_the_test_wrote_and_its_own_settings_win() {
 
     assert_eq!(
         user_configuration(&env),
-        "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.file.max_files = 10000\ndaemon.idle_timeout = 500\n\
+        "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.file.max_files = 10000\ndaemon.idle_timeout = 500\n\
          log.output = \"none\"\nlog.level = \"trace\"\n"
     );
 }
@@ -356,7 +382,7 @@ fn a_setting_that_only_spells_a_defaults_key_keeps_the_default() {
 
     assert_eq!(
         user_configuration(&env),
-        "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
+        "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
          log.level = \"info,goodfetch::rpc::dispatch=trace,goodfetch::run::outcome=trace\"\n\
          log.output_format = \"json\"\nproxy.note = \"log.level\"\n"
     );
@@ -388,7 +414,7 @@ fn a_log_level_set_while_an_engine_reads_the_user_configuration_never_cuts_it() 
     assert_eq!(read, before);
     assert_eq!(
         user_configuration(&env),
-        "version = \"0.1\"\n\n[settings]\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
+        "version = \"0.1\"\n\n[settings]\ndaemon.address = \"127.0.0.1:0\"\ngovernor.host_memory = false\nlog.output = \"file\"\nlog.file.max_files = 10000\n\
          log.level = \"trace\"\n"
     );
 }

@@ -8,7 +8,10 @@
     "size-limit:prepare": "pnpm run build:ts && node website/scripts/prepare-size-limit.mts",
     "size-limit": "pnpm run size-limit:prepare && size-limit",
     "size-limit:json": "pnpm run size-limit:prepare && size-limit --json",
-    "size-limit:check": "pnpm run size-limit:prepare && node website/scripts/check-size-limit.mts"
+    "size-limit:check": "pnpm run size-limit:prepare && node website/scripts/check-size-limit.mts",
+    "bench:ts": "node scripts/bench/ts-sdk-mitata-elu.mts",
+    "bench:integrations": "node scripts/bench/integrations-n8n-activepieces.mts",
+    "bench:airbyte": "uv run python scripts/bench/integration-airbyte.py"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
@@ -25,6 +28,7 @@
     "allure": "catalog:",
     "jscpd": "catalog:",
     "json-schema-to-typescript": "16.0.0",
+    "mitata": "1.0.34",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
     "oxlint-tsgolint": "catalog:",

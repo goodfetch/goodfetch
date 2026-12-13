@@ -509,13 +509,21 @@ export interface Saved {
   readonly written: boolean;
 }
 
+/**
+ * Decodes a base64 `$/chunk` payload into a `Uint8Array` in a single allocation
+ * (`Buffer` is a `Uint8Array` subclass; avoids copying into a second `Uint8Array`).
+ */
+export function decodeBase64Chunk(data: string): Uint8Array {
+  return Buffer.from(data, "base64");
+}
+
 /** One `$/chunk` notification's bytes, or none when the params are no chunk. */
 function chunkOf(params: unknown): Uint8Array | undefined {
   if (typeof params !== "object" || params === null || !("data" in params)) {
     return undefined;
   }
   const { data } = params;
-  return typeof data === "string" ? new Uint8Array(Buffer.from(data, "base64")) : undefined;
+  return typeof data === "string" ? decodeBase64Chunk(data) : undefined;
 }
 
 /**
@@ -551,7 +559,8 @@ export async function saveFileOver<Result extends Saved>(
   throwIfAborted(options.signal);
   assertSavePath(path, options.call);
   const local = connection.engine().kind !== "remote";
-  const parts: Uint8Array[] = [];
+  const parts: (Uint8Array | undefined)[] = [];
+  let head = 0;
   let failed: unknown;
   let saving: FileSaving | undefined;
   let draining: Promise<void> | undefined;
@@ -559,8 +568,15 @@ export async function saveFileOver<Result extends Saved>(
   const stop = new AbortController();
   // Writes the chunks in order, one after the other; each written lets the engine send one more.
   const drain = async (): Promise<void> => {
-    for (let next = parts.shift(); next !== undefined; next = parts.shift()) {
-      if (failed !== undefined) {
+    while (head < parts.length) {
+      const next = parts[head];
+      parts[head] = undefined;
+      head += 1;
+      if (head === parts.length) {
+        parts.length = 0;
+        head = 0;
+      }
+      if (next === undefined || failed !== undefined) {
         continue;
       }
       try {

@@ -762,6 +762,39 @@ impl ExternalCgroupPsiSnapshot {
             .copied()
             .unwrap_or(0)
     }
+
+    fn is_live_own_sut_dir(&self, dir: &Path) -> bool {
+        self.own_sut_cpu_totals_usec
+            .keys()
+            .chain(self.own_sut_io_totals_usec.keys())
+            .any(|live| dir == live || dir.starts_with(live))
+    }
+
+    fn has_sut_baseline(&self, dir: &Path) -> bool {
+        self.own_sut_cpu_totals_usec.contains_key(dir)
+            || self.own_sut_io_totals_usec.contains_key(dir)
+            || self.lingering_sut_cpu_totals_usec.contains_key(dir)
+            || self.lingering_sut_io_totals_usec.contains_key(dir)
+            || self.cpu_totals_usec.contains_key(dir)
+            || self.io_totals_usec.contains_key(dir)
+    }
+
+    fn exact_live_matches_completed(&self, scope: &CompletedSutScopePsi) -> bool {
+        (self.own_sut_cpu_totals_usec.contains_key(&scope.cgroup_dir)
+            || self.own_sut_io_totals_usec.contains_key(&scope.cgroup_dir))
+            && self
+                .own_sut_cpu_totals_usec
+                .get(&scope.cgroup_dir)
+                .copied()
+                .unwrap_or(0)
+                == scope.cpu_total_usec
+            && self
+                .own_sut_io_totals_usec
+                .get(&scope.cgroup_dir)
+                .copied()
+                .unwrap_or(0)
+                == scope.io_total_usec
+    }
 }
 
 /// Inputs for kernel-accurate Linux mid-block external PSI measurement (#4743).
@@ -2225,13 +2258,13 @@ impl MidBlockPsiState {
             .retain(|ancestor, _| snap.ancestor_io_totals_usec.contains_key(ancestor));
 
         // Clear any stale prior-run completion record for paths that resurrected
-        // back to live in `snap` so their eventual exit records fresh completion credit (#4743).
+        // back to live in `snap` or were at-or-before the oldest retained ring
+        // baseline and have since unlinked from disk (`!has_sut_baseline`),
+        // preserving in-window completions still needed by retained baselines (#4743).
+        let oldest_retained_seq = self.snapshots.front().map_or(prev.seq, |entry| entry.seq);
         self.completed_sut_scopes.retain(|rec| {
-            !snap
-                .own_sut_cpu_totals_usec
-                .keys()
-                .chain(snap.own_sut_io_totals_usec.keys())
-                .any(|live| rec.scope.cgroup_dir == *live || rec.scope.cgroup_dir.starts_with(live))
+            !snap.is_live_own_sut_dir(&rec.scope.cgroup_dir)
+                && (rec.seq > oldest_retained_seq || snap.has_sut_baseline(&rec.scope.cgroup_dir))
         });
 
         let entry = SlidingRingEntry {
@@ -2251,6 +2284,16 @@ impl MidBlockPsiState {
     /// bursts can never false-trigger on a quiet block (#4743).
     pub fn anchor_block_start(&mut self, now: Instant, snap: ExternalCgroupPsiSnapshot) {
         self.snapshots.clear();
+        // Evict prior-block completion records whose cgroup unlinked before
+        // this block started (`!has_sut_baseline`, so `prev_sut_* == 0`) or
+        // resurrected back to live with distinct/reset counters, while keeping
+        // still-lingering on-disk records so recreated `libpod-<cid>.scope`
+        // paths neither drop Block-2 credit nor inherit phantom `.max()` credit (#4743).
+        self.completed_sut_scopes.retain(|rec| {
+            snap.has_sut_baseline(&rec.scope.cgroup_dir)
+                && (!snap.is_live_own_sut_dir(&rec.scope.cgroup_dir)
+                    || snap.exact_live_matches_completed(&rec.scope))
+        });
         let entry = self.init_fresh_entry(now, snap);
         self.snapshots.push_back(entry);
         self.peak_external_cpu_psi = None;
@@ -2298,6 +2341,17 @@ impl MidBlockPsiState {
                 self.snapshots.pop_front();
             }
         }
+        self.evict_unlinked_pre_window_completed_scopes();
+    }
+
+    fn evict_unlinked_pre_window_completed_scopes(&mut self) {
+        let Some(latest) = self.latest_checkpoint.as_ref() else {
+            return;
+        };
+        let oldest_retained_seq = self.snapshots.front().map_or(latest.seq, |entry| entry.seq);
+        self.completed_sut_scopes.retain(|rec| {
+            rec.seq > oldest_retained_seq || latest.snapshot.has_sut_baseline(&rec.scope.cgroup_dir)
+        });
     }
 
     /// Advances the post-block-start sliding snapshot ring if at least
@@ -2530,25 +2584,42 @@ impl MidBlockPsiState {
                 .iter()
                 .position(|rec| rec.scope.cgroup_dir == scope.cgroup_dir)
             {
-                let progressed = {
-                    let existing = &mut self.completed_sut_scopes[idx];
-                    let progressed = scope.cpu_total_usec > existing.scope.cpu_total_usec
-                        || scope.io_total_usec > existing.scope.io_total_usec;
-                    existing.scope.cpu_total_usec =
-                        existing.scope.cpu_total_usec.max(scope.cpu_total_usec);
-                    existing.scope.io_total_usec =
-                        existing.scope.io_total_usec.max(scope.io_total_usec);
-                    progressed
-                };
-                if progressed {
-                    // Counter strictly advanced on a restarted container path
-                    // (e.g. `podman start <cid>` completing between checkpoints):
-                    // refresh `completed_at` and causal `seq` so the new run gets
-                    // delta credit against its lingering baseline (#4743).
+                let replace_unlinked = self.latest_checkpoint.as_ref().is_some_and(|latest| {
+                    self.completed_sut_scopes[idx].seq <= latest.seq
+                        && !latest.snapshot.has_sut_baseline(&scope.cgroup_dir)
+                });
+                if replace_unlinked {
+                    // Prior completion belonged to a cgroup that unlinked by
+                    // `latest_checkpoint` (`prev_sut_* == 0`), so this new
+                    // completion is a recreated cgroup with reset kernel PSI
+                    // counters: replace outright rather than `.max()`-merging
+                    // stale totals (#4743).
                     let seq = self.alloc_seq();
                     let existing = &mut self.completed_sut_scopes[idx];
+                    existing.scope = scope;
                     existing.completed_at = now;
                     existing.seq = seq;
+                } else {
+                    let progressed = {
+                        let existing = &mut self.completed_sut_scopes[idx];
+                        let progressed = scope.cpu_total_usec > existing.scope.cpu_total_usec
+                            || scope.io_total_usec > existing.scope.io_total_usec;
+                        existing.scope.cpu_total_usec =
+                            existing.scope.cpu_total_usec.max(scope.cpu_total_usec);
+                        existing.scope.io_total_usec =
+                            existing.scope.io_total_usec.max(scope.io_total_usec);
+                        progressed
+                    };
+                    if progressed {
+                        // Counter strictly advanced on a restarted container path
+                        // (e.g. `podman start <cid>` completing between checkpoints):
+                        // refresh `completed_at` and causal `seq` so the new run gets
+                        // delta credit against its lingering baseline (#4743).
+                        let seq = self.alloc_seq();
+                        let existing = &mut self.completed_sut_scopes[idx];
+                        existing.completed_at = now;
+                        existing.seq = seq;
+                    }
                 }
             } else {
                 let seq = self.alloc_seq();
@@ -7316,6 +7387,272 @@ IpExt: 0 99999
         assert_eq!(
             with_live.snapshot.own_sut_cpu_totals_usec.get(&live_scope),
             Some(&100_000)
+        );
+    }
+
+    struct UnlinkedPodmanScopeFixture {
+        dir: tempfile::TempDir,
+        app_slice: PathBuf,
+        app_slice_rel: String,
+        scope_dir: PathBuf,
+        parents: Vec<String>,
+        self_pid: u32,
+        state: MidBlockPsiState,
+        t0: Instant,
+    }
+
+    impl UnlinkedPodmanScopeFixture {
+        fn scope_with_and_without_window(
+            &self,
+            now: Instant,
+            host_cpu: f64,
+            host_io: f64,
+            completed: &[CompletedSutScopePsi],
+        ) -> (MidBlockPsiScopeResult, MidBlockPsiScopeResult) {
+            let empty = BTreeSet::new();
+            let base = self.state.select_baseline(now).expect("baseline");
+            let window = self.state.select_window(now).expect("window");
+            let req = MidBlockPsiScopeRequest {
+                cgroup_root: self.dir.path(),
+                self_cgroup: Some("/user.slice/user-1000.slice/session-812.scope"),
+                self_pid: self.self_pid,
+                user_uid: Some(1000),
+                host_cpu_psi: Some(host_cpu),
+                host_io_psi: Some(host_io),
+                recent_sut_parent_cgroups: &self.parents,
+                external_userland_cgroups: &empty,
+                own_sut_cgroups: &empty,
+                own_container_ids: &empty,
+                completed_sut_scopes: completed,
+                prev_snapshot: Some((&base.1, base.2)),
+            };
+            (
+                scope_mid_block_psi_in_root_with_window(&req, Some(&window)),
+                scope_mid_block_psi_in_root(&req),
+            )
+        }
+    }
+
+    fn setup_unlinked_block1_podman_scope_fixture(self_pid: u32) -> UnlinkedPodmanScopeFixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_slice = setup_quiet_cgroup_tree(dir.path(), self_pid);
+        std::fs::remove_dir_all(app_slice.join(format!(
+            "goodfetch-warm-{self_pid}-1-1700000000000000000.scope"
+        )))
+        .expect("rm fixture warm scope");
+        std::fs::remove_dir_all(app_slice.join(format!(
+            "goodfetch-bench-{self_pid}-1700000001000000000.scope"
+        )))
+        .expect("rm fixture cold scope");
+
+        let cid = "bd22c0d09f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041451";
+        let scope_dir = app_slice.join(format!("libpod-{cid}.scope"));
+        let app_slice_rel = "/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned();
+
+        // Block 1: Podman scope stalls 800ms CPU + 200ms IO, exits, and unlinks before Block 2.
+        let t_b1_start = Instant::now();
+        let t_b1_end = t_b1_start + Duration::from_secs(2);
+        let psi_800 = "some avg10=8.00 avg60=3.00 avg300=1.00 total=800000\n";
+        let psi_200 = "some avg10=2.00 avg60=1.00 avg300=0.50 total=200000\n";
+        write_psi_pair(&app_slice, psi_800, psi_200);
+        write_psi_pair(&scope_dir, psi_800, psi_200);
+
+        let mut state = MidBlockPsiState::default();
+        state.anchor_block_start(t_b1_start, ExternalCgroupPsiSnapshot::default());
+        state.record_completed_sut_scope(
+            t_b1_end,
+            Some(app_slice_rel.clone()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: scope_dir.clone(),
+                cpu_total_usec: 800_000,
+                io_total_usec: 200_000,
+            }),
+        );
+        std::fs::remove_dir_all(&scope_dir).expect("unlink Block-1 libpod scope");
+
+        let t0 = t_b1_end + Duration::from_secs(1);
+        let parents = state.prune_and_list_parents(t0);
+        let b2_t0 = scope_quiet_app_slice_at(
+            dir.path(),
+            self_pid,
+            &parents,
+            8.00,
+            &[],
+            None,
+            state.select_window(t0).as_ref(),
+        );
+        assert_eq!(b2_t0.snapshot.prev_sut_cpu_total(&scope_dir), 0);
+        assert_eq!(b2_t0.snapshot.prev_sut_io_total(&scope_dir), 0);
+        state.anchor_block_start(t0, b2_t0.snapshot);
+
+        UnlinkedPodmanScopeFixture {
+            dir,
+            app_slice,
+            app_slice_rel,
+            scope_dir,
+            parents,
+            self_pid,
+            state,
+            t0,
+        }
+    }
+
+    #[test]
+    fn mid_block_psi_unlinked_podman_scope_recreated_smaller_preserves_block2_credit() {
+        let mut fx = setup_unlinked_block1_podman_scope_fixture(4242);
+
+        // Block 2 [t0, t1]: same `libpod-<cid>.scope` recreated with kernel PSI reset to 0,
+        // stalls (300ms CPU, 100ms IO) < Block 1 (800ms, 200ms), exits, and unlinks (0 external PSI).
+        let t1 = fx.t0 + Duration::from_millis(2_500);
+        write_psi_pair(
+            &fx.app_slice,
+            "some avg10=3.00 avg60=1.50 avg300=0.50 total=1100000\n",
+            "some avg10=1.00 avg60=0.50 avg300=0.20 total=300000\n",
+        );
+        fx.state.record_completed_sut_scope(
+            t1,
+            Some(fx.app_slice_rel.clone()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 300_000,
+                io_total_usec: 100_000,
+            }),
+        );
+        let completed_t1 = fx.state.completed_scopes_since(Some(fx.t0));
+        assert_eq!(
+            completed_t1,
+            vec![CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 300_000,
+                io_total_usec: 100_000,
+            }],
+            "recreated libpod scope with smaller (300ms, 100ms) stall must receive Block-2 credit"
+        );
+        let (win_t1, single_t1) = fx.scope_with_and_without_window(t1, 3.00, 1.00, &completed_t1);
+        assert!(win_t1.cpu_psi_some_avg10.expect("win t1 cpu").abs() < 1e-6);
+        assert!(win_t1.io_psi_some_avg10.expect("win t1 io").abs() < 1e-6);
+        assert!(single_t1.cpu_psi_some_avg10.expect("single t1 cpu").abs() < 1e-6);
+        assert!(single_t1.io_psi_some_avg10.expect("single t1 io").abs() < 1e-6);
+
+        // Advance checkpoint at t1 (scope unlinked at t1): in-window t0 credit stays preserved
+        // while t0 remains in the ring, and a second recreate in [t1, t2] with even smaller
+        // (150ms, 40ms) replaces the prior-checkpoint record rather than dropping credit.
+        fx.state.push_checkpoint_snapshot(t1, win_t1.snapshot);
+        assert_eq!(fx.state.completed_scopes_since(Some(fx.t0)).len(), 1);
+        assert_eq!(fx.state.completed_scopes_since(Some(t1)), Vec::new());
+
+        let t2 = t1 + Duration::from_millis(2_500);
+        write_psi_pair(
+            &fx.app_slice,
+            "some avg10=1.50 avg60=1.00 avg300=0.40 total=1250000\n",
+            "some avg10=0.40 avg60=0.30 avg300=0.10 total=340000\n",
+        );
+        fx.state.record_completed_sut_scope(
+            t2,
+            Some(fx.app_slice_rel.clone()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 150_000,
+                io_total_usec: 40_000,
+            }),
+        );
+        let completed_t2 = fx.state.completed_scopes_since(Some(t1));
+        assert_eq!(
+            completed_t2,
+            vec![CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 150_000,
+                io_total_usec: 40_000,
+            }]
+        );
+        let (win_t2, _) = fx.scope_with_and_without_window(t2, 1.50, 0.40, &completed_t2);
+        assert!(win_t2.cpu_psi_some_avg10.expect("win t2 cpu").abs() < 1e-6);
+        assert!(win_t2.io_psi_some_avg10.expect("win t2 io").abs() < 1e-6);
+    }
+
+    #[test]
+    fn mid_block_psi_unlinked_podman_scope_asymmetric_reset_grants_zero_phantom_credit() {
+        let mut fx = setup_unlinked_block1_podman_scope_fixture(4242);
+
+        // Block 2 [t0, t1]: recreated `libpod-<cid>.scope` stalls (900ms CPU > B1, 50ms IO < B1)
+        // alongside a genuine 150ms external IO burst on app.slice (total delta: +900ms CPU, +200ms IO).
+        let t1 = fx.t0 + Duration::from_millis(2_500);
+        write_psi_pair(
+            &fx.app_slice,
+            "some avg10=9.00 avg60=3.00 avg300=1.00 total=1700000\n",
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=400000\n",
+        );
+        fx.state.record_completed_sut_scope(
+            t1,
+            Some(fx.app_slice_rel.clone()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 900_000,
+                io_total_usec: 50_000,
+            }),
+        );
+        let completed_t1 = fx.state.completed_scopes_since(Some(fx.t0));
+        assert_eq!(
+            completed_t1,
+            vec![CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 900_000,
+                io_total_usec: 50_000,
+            }],
+            "asymmetric reset (CPU>B1, IO<B1) must NOT merge stale Block-1 200ms IO via max()"
+        );
+        let (win_t1, single_t1) = fx.scope_with_and_without_window(t1, 9.00, 2.00, &completed_t1);
+        assert!(win_t1.cpu_psi_some_avg10.expect("win t1 cpu").abs() < 1e-6);
+        assert!(
+            (win_t1.io_psi_some_avg10.expect("win t1 io") - 1.5).abs() < 1e-6,
+            "150ms external IO burst must report 1.5% without phantom Block-1 IO credit, got {:?}",
+            win_t1.io_psi_some_avg10
+        );
+        assert!(
+            (single_t1.io_psi_some_avg10.expect("single t1 io") - 1.5).abs() < 1e-6,
+            "single-interval 150ms external IO burst must report 1.5%, got {:?}",
+            single_t1.io_psi_some_avg10
+        );
+
+        // Mid-block checkpoint t1 (scope unlinked at t1), then symmetric asymmetric reset in
+        // [t1, t2]: recreated scope stalls (100ms CPU < t1, 250ms IO > t1) alongside a 400ms
+        // external CPU burst on app.slice (delta: +500ms CPU, +250ms IO).
+        fx.state.push_checkpoint_snapshot(t1, win_t1.snapshot);
+        let t2 = t1 + Duration::from_millis(2_500);
+        write_psi_pair(
+            &fx.app_slice,
+            "some avg10=5.00 avg60=2.00 avg300=0.80 total=2200000\n",
+            "some avg10=2.50 avg60=1.20 avg300=0.50 total=650000\n",
+        );
+        fx.state.record_completed_sut_scope(
+            t2,
+            Some(fx.app_slice_rel.clone()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 100_000,
+                io_total_usec: 250_000,
+            }),
+        );
+        let completed_t2 = fx.state.completed_scopes_since(Some(t1));
+        assert_eq!(
+            completed_t2,
+            vec![CompletedSutScopePsi {
+                cgroup_dir: fx.scope_dir.clone(),
+                cpu_total_usec: 100_000,
+                io_total_usec: 250_000,
+            }],
+            "mid-block asymmetric reset (CPU<t1, IO>t1) must replace rather than max() stale 900ms CPU"
+        );
+        let (win_t2, _) = fx.scope_with_and_without_window(t2, 5.00, 2.50, &completed_t2);
+        assert!(
+            (win_t2.cpu_psi_some_avg10.expect("win t2 cpu") - 4.0).abs() < 1e-6,
+            "400ms external CPU burst must report 4.0% without phantom CPU credit, got {:?}",
+            win_t2.cpu_psi_some_avg10
+        );
+        assert!(
+            (win_t2.io_psi_some_avg10.expect("win t2 io") - 1.5).abs() < 1e-6,
+            "windowed IO excess must remain 1.5% (150ms from [t0, t1] + 0ms from [t1, t2]), got {:?}",
+            win_t2.io_psi_some_avg10
         );
     }
 }

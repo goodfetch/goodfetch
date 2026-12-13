@@ -190,16 +190,12 @@ async fn anonymous_token(sources: &Sources, challenge: &str) -> Result<Option<St
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
-    use goodfetch_engine::audit::AuditLog;
     use goodfetch_engine::browser_cache::VerifyMode;
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::entropy::Entropy;
     use goodfetch_engine::home::Home;
     use goodfetch_engine::pinned_download::Fetching;
     use goodfetch_engine::response_limits::Limits;
-    use goodfetch_engine::secrets::{Carried, DriverSlot, Keychain, Secrets};
     use goodfetch_engine::settings::{Layers, Values, resolve};
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::catalog::Product;
@@ -208,6 +204,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::anonymous_token;
+    use crate::clean_up_versions::extra::tests::test_driver_slot;
     use crate::clean_up_versions::{Kept, Sources};
 
     #[tokio::test]
@@ -221,25 +218,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let home = Home::new(env.home().to_path_buf());
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test's Secrets draw their retry jitter from a seeded Entropy (ADR 0059)"
-        )]
-        let entropy = Entropy::seeded(0);
-        let driver = Secrets::new(
-            Carried {
-                environment: BTreeMap::new(),
-                keychain: Keychain::absent(),
-                home: home.clone(),
-                entropy,
-            },
-            audit,
-            Arc::new(owner.child()),
-            Clock::system(),
-        );
-        let keys = DriverSlot::default();
-        keys.fill(&driver);
+        let keys = test_driver_slot(&home, &owner);
         let Value::Object(user) = json!({
             "network": { "resolve": { "auth.test": ["127.0.0.1"] } },
             "tls": {

@@ -59,6 +59,16 @@ impl GestureWatch {
             }
         }
     }
+
+    /// Whether the main frame showed any navigation signal during this watch.
+    pub(crate) fn has_navigated(&self) -> bool {
+        self.navigation.has_navigated()
+    }
+
+    /// Whether the page's renderer crashed during this watch.
+    pub(crate) fn crashed(&self) -> bool {
+        self.navigation.crashed()
+    }
 }
 
 impl PageDriver {

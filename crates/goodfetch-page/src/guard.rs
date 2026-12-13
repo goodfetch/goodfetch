@@ -45,7 +45,8 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
-use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
+use goodfetch_engine::sync::{AtomicBool, Ordering};
+use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::actions::{InputFile, SelectOption};
 use goodfetch_protocol::page::input::MouseButton;
@@ -63,7 +64,7 @@ use self::check::{
     CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
     TAP_EVENTS, Target, TargetIdentity,
 };
-use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::{GestureWatch, PageDriver};
 use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
@@ -378,12 +379,61 @@ impl SentMark<'_> {
     }
 }
 
-/// Where a gesture landed.
+/// Where a gesture landed as reported by `disarm.js`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum Landed {
+enum DisarmOutcome {
     Landed,
-    Intercepted { observed: String },
+    Suppressed { observed: String },
+    Uncertain { observed: String },
+    Missing,
+}
+
+/// Resolved post-dispatch gesture outcome after checking navigation/crash
+/// signals when the guard witness disappeared (#4783).
+enum ResolvedOutcome {
+    Landed,
+    Suppressed(String),
+    Uncertain(String),
+}
+
+/// Resolves a raw [`DisarmOutcome`] answer from `disarm.js` (or `WorldGone`
+/// mapped to `Missing`) against the gesture's navigation watch: a missing
+/// witness is treated as `Landed` only when the main frame recorded a
+/// navigation signal, as `page_crashed` when the renderer crashed, and
+/// fail-closed as `Uncertain` otherwise (#4783).
+fn resolve_landed(
+    landed: DisarmOutcome,
+    watch: &GestureWatch,
+) -> Result<ResolvedOutcome, CallError> {
+    match landed {
+        DisarmOutcome::Landed => Ok(ResolvedOutcome::Landed),
+        DisarmOutcome::Suppressed { observed } => Ok(ResolvedOutcome::Suppressed(observed)),
+        DisarmOutcome::Uncertain { observed } => Ok(ResolvedOutcome::Uncertain(observed)),
+        DisarmOutcome::Missing => {
+            if watch.crashed() {
+                Err(crate::errors::renderer_crashed().non_retryable())
+            } else if watch.has_navigated() {
+                Ok(ResolvedOutcome::Landed)
+            } else {
+                Ok(ResolvedOutcome::Uncertain(
+                    "the guard's witness disappeared before confirming whether the gesture landed"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Outcome of disarming the guard on a consent [`Element`] click (#4783).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElementLanded {
+    /// Confirmed landed on the element, or its frame disappeared with the click.
+    Landed,
+    /// Proved suppressed before reaching the page; safe to retry.
+    Suppressed,
+    /// Outcome could not be confirmed; do not retry automatically.
+    Uncertain,
 }
 
 /// What an action completed through the guard observed of its target.
@@ -605,18 +655,30 @@ pub(crate) async fn act(
     let left = request.window.left();
     let total = request.window.duration;
     let progress = request.window.progress.clone();
+    let dispatched = AtomicBool::new(false);
     tokio::select! {
         biased;
-        acted = Box::pin(attempt(page, request, clock)) => acted,
-        () = sleep_window(clock, progress.as_ref(), left + SLICE) => Err(at_deadline(
-            asked,
-            Seen::Waiting {
-                step: Step::Attached,
-                observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
-                matches: Vec::new(),
-            },
-            total + SLICE,
-        )),
+        acted = Box::pin(attempt(page, request, clock, &dispatched)) => acted,
+        () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
+            if dispatched.load(Ordering::Acquire) {
+                Err(uncertain_at(
+                    asked,
+                    WaitedFor::BROWSER_ANSWER,
+                    "input was dispatched before the action's deadline passed without confirming whether it landed".to_owned(),
+                    total + SLICE,
+                ))
+            } else {
+                Err(at_deadline(
+                    asked,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
+                        matches: Vec::new(),
+                    },
+                    total + SLICE,
+                ))
+            }
+        }
     }
 }
 
@@ -630,6 +692,7 @@ async fn attempt(
     page: &PageDriver,
     request: Request<'_>,
     clock: &Clock,
+    dispatched: &AtomicBool,
 ) -> Result<Acted, CallError> {
     // Every command the attempt sends counts on its kind's row: its checks,
     // its input, its disarm and its wait for a navigation it started alike.
@@ -649,7 +712,7 @@ async fn attempt(
         turn_guard,
     );
     if let Action::DragTo(ref target) = request.action {
-        return drag::run(page, &request, target, turn, &mut budget, clock).await;
+        return drag::run(page, &request, target, turn, &mut budget, clock, dispatched).await;
     }
     let mut human_scrolled = false;
     let mut answered_any = false;
@@ -825,16 +888,31 @@ async fn attempt(
                 }
                 let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
-                match budget
+                let outcome = match budget
                     .track(perform_pointer(
                         page,
                         &mut turn,
                         &request,
                         (target, viewport, forced),
                         (clock, step_end),
+                        dispatched,
                     ))
-                    .await?
+                    .await
                 {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return Err(if dispatched.load(Ordering::Acquire) {
+                            post_dispatch_error(
+                                error,
+                                asked_of(&request),
+                                budget.spent() + request.window.spent,
+                            )
+                        } else {
+                            error
+                        });
+                    }
+                };
+                match outcome {
                     PointerOutcome::Landed(watch) => {
                         drop(turn);
                         if request.handle.is_none()
@@ -844,8 +922,12 @@ async fn attempt(
                         }
                         return Ok(Acted::default());
                     }
-                    PointerOutcome::Intercepted(observed) => {
+                    PointerOutcome::Suppressed(observed) => {
+                        dispatched.store(false, Ordering::Release);
                         last = Seen::waiting(Step::ReceivesEvents, observed);
+                    }
+                    PointerOutcome::Uncertain(observed) => {
+                        return Err(uncertain_error(&request, observed, budget.spent()));
                     }
                 }
             }
@@ -859,7 +941,7 @@ async fn attempt(
                     return Err(deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
-                match budget
+                let outcome = match budget
                     .track(Box::pin(perform_focused(
                         page,
                         &mut turn,
@@ -867,11 +949,28 @@ async fn attempt(
                         (set_value, password),
                         frame_url,
                         (clock, step_end),
+                        dispatched,
                     )))
-                    .await?
+                    .await
                 {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return Err(if dispatched.load(Ordering::Acquire) {
+                            post_dispatch_error(
+                                error,
+                                asked_of(&request),
+                                budget.spent() + request.window.spent,
+                            )
+                        } else {
+                            error
+                        });
+                    }
+                };
+                match outcome {
                     FocusedOutcome::Done(acted) => return Ok(acted),
-                    FocusedOutcome::Retry => {}
+                    FocusedOutcome::Retry => {
+                        dispatched.store(false, Ordering::Release);
+                    }
                     FocusedOutcome::Settle(watch) => {
                         drop(turn);
                         Box::pin(page.settle_gesture(*watch)).await;
@@ -1023,12 +1122,23 @@ async fn perform_focused(
     (set_value, password): (bool, bool),
     frame_url: &str,
     timing: (&Clock, tokio::time::Instant),
+    dispatched: &AtomicBool,
 ) -> Result<FocusedOutcome, CallError> {
     match &request.action {
         Action::Fill(value) => {
-            perform_fill(turn, request, value, (set_value, password), timing).await
+            perform_fill(
+                turn,
+                request,
+                value,
+                (set_value, password),
+                timing,
+                dispatched,
+            )
+            .await
         }
-        Action::Clear => perform_fill(turn, request, "", (set_value, password), timing).await,
+        Action::Clear => {
+            perform_fill(turn, request, "", (set_value, password), timing, dispatched).await
+        }
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
@@ -1039,6 +1149,7 @@ async fn perform_focused(
                         value.expose_secret(),
                         (set_value, password),
                         timing,
+                        dispatched,
                     )
                     .await
                 }
@@ -1055,6 +1166,7 @@ async fn perform_focused(
             delay,
         } => {
             request.sent.mark(request.operation).await?;
+            dispatched.store(true, Ordering::Release);
             let mut watch = page.watch_gesture();
             let call = Call::Action {
                 operation: request.operation,
@@ -1078,7 +1190,10 @@ async fn perform_focused(
             Ok(FocusedOutcome::Settle(Box::new(watch)))
         }
         Action::PressSequentially { text, delay } => {
-            type_sequentially(page, turn, request, text, *delay, password, timing).await
+            type_sequentially(
+                page, turn, request, text, *delay, password, timing, dispatched,
+            )
+            .await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
@@ -1092,6 +1207,7 @@ async fn perform_focused(
                         *delay,
                         password,
                         timing,
+                        dispatched,
                     )
                     .await
                 }
@@ -1109,6 +1225,10 @@ async fn perform_focused(
 /// Types `text` character by character as trusted keyboard input with optional
 /// per-key `delay`, or human-like split `keyDown`/`keyUp` dwell when
 /// `stealth.human_input` is active and `delay` is zero.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sequential keyboard dispatch passes page, turn, request, payload, timing, and dispatch tracker"
+)]
 async fn type_sequentially(
     page: &PageDriver,
     turn: &mut Turn,
@@ -1117,8 +1237,10 @@ async fn type_sequentially(
     delay: Duration,
     password: bool,
     timing: (&Clock, tokio::time::Instant),
+    dispatched: &AtomicBool,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
+    dispatched.store(true, Ordering::Release);
     if delay.is_zero()
         && !request.force
         && let Some(input) = &request.human_input
@@ -1185,8 +1307,10 @@ async fn perform_fill(
     value: &str,
     (set_value, password): (bool, bool),
     timing: (&Clock, tokio::time::Instant),
+    dispatched: &AtomicBool,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
+    dispatched.store(true, Ordering::Release);
     if set_value {
         if set_picked(turn, value).await? {
             return Ok(FocusedOutcome::Done(Acted::default()));
@@ -1208,14 +1332,30 @@ async fn perform_fill(
 
 /// What a pointer action produced before settling any navigation it started.
 enum PointerOutcome {
-    Landed(Option<Box<crate::cdp::driver::GestureWatch>>),
-    Intercepted(String),
+    Landed(Option<Box<GestureWatch>>),
+    Suppressed(String),
+    Uncertain(String),
+}
+
+/// Maps a resolved gesture outcome onto a [`PointerOutcome`], keeping `watch`
+/// only when it landed and may have started a navigation.
+fn pointer_outcome(
+    landed: DisarmOutcome,
+    watch: GestureWatch,
+    settle: bool,
+) -> Result<PointerOutcome, CallError> {
+    match resolve_landed(landed, &watch)? {
+        ResolvedOutcome::Landed => Ok(PointerOutcome::Landed(settle.then(|| Box::new(watch)))),
+        ResolvedOutcome::Suppressed(observed) => Ok(PointerOutcome::Suppressed(observed)),
+        ResolvedOutcome::Uncertain(observed) => Ok(PointerOutcome::Uncertain(observed)),
+    }
 }
 
 /// Runs a ready pointer action (`Click`, `Tap`, `Hover`, `Check`, or
 /// `PressAndHold`) inside a navigation watch when it can navigate. Returns
 /// `Landed(watch)` so the caller drops `turn` before settling any navigation
-/// (ADR 0085), or `Intercepted(observed)` so the guard retries.
+/// (ADR 0085), `Suppressed(observed)` when proved neutralized so the guard may
+/// retry, or `Uncertain(observed)` when delivery cannot be ruled out (#4783).
 #[expect(
     clippy::too_many_lines,
     reason = "dispatches all guarded pointer action variants (Click, Check, Tap, Hover, PressAndHold) inside navigation watch"
@@ -1226,6 +1366,7 @@ async fn perform_pointer(
     request: &Request<'_>,
     (target, viewport, forced): (Point, Viewport, bool),
     timing: (&Clock, tokio::time::Instant),
+    dispatched: &AtomicBool,
 ) -> Result<PointerOutcome, CallError> {
     let call = Call::Action {
         operation: request.operation,
@@ -1233,9 +1374,10 @@ async fn perform_pointer(
     match &request.action {
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
+            dispatched.store(true, Ordering::Release);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
-            let landed = if single_left
+            let outcome = if single_left
                 && !forced
                 && let Some(input) = &request.human_input
             {
@@ -1263,13 +1405,11 @@ async fn perform_pointer(
                 );
                 Box::pin(watch.during(clicked)).await?
             };
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            pointer_outcome(outcome, watch, true)
         }
         Action::Check(_) => {
             request.sent.mark(request.operation).await?;
+            dispatched.store(true, Ordering::Release);
             let mut watch = page.watch_gesture();
             let clicked = dispatch_click(
                 page,
@@ -1280,14 +1420,12 @@ async fn perform_pointer(
                 timing.0,
                 &call,
             );
-            let landed = Box::pin(watch.during(clicked)).await?;
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            let outcome = Box::pin(watch.during(clicked)).await?;
+            pointer_outcome(outcome, watch, true)
         }
         Action::Tap => {
             request.sent.mark(request.operation).await?;
+            dispatched.store(true, Ordering::Release);
             let contact = if !forced && let Some(input) = &request.human_input {
                 input
                     .touch_contact()
@@ -1307,35 +1445,35 @@ async fn perform_pointer(
                     .await?;
                 if forced {
                     settled(turn).await?;
-                    Ok(Landed::Landed)
+                    Ok(DisarmOutcome::Landed)
                 } else {
                     landed(turn).await
                 }
             };
             let outcome = Box::pin(watch.during(tapped)).await?;
-            Ok(match outcome {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            pointer_outcome(outcome, watch, true)
         }
         Action::Hover => {
             request.sent.mark(request.operation).await?;
-            CdpPage::of(page)
-                .mouse_move(((target.x, target.y), 1), turn.devices(), &call)
-                .await?;
-            let outcome = if forced {
-                settled(turn).await?;
-                Landed::Landed
-            } else {
-                landed(turn).await?
+            dispatched.store(true, Ordering::Release);
+            let mut watch = page.watch_gesture();
+            let hovered = async {
+                CdpPage::of(page)
+                    .mouse_move(((target.x, target.y), 1), turn.devices(), &call)
+                    .await?;
+                if forced {
+                    settled(turn).await?;
+                    Ok(DisarmOutcome::Landed)
+                } else {
+                    landed(turn).await
+                }
             };
-            Ok(match outcome {
-                Landed::Landed => PointerOutcome::Landed(None),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            let outcome = Box::pin(watch.during(hovered)).await?;
+            pointer_outcome(outcome, watch, false)
         }
         Action::PressAndHold(hold) => {
             request.sent.mark(request.operation).await?;
+            dispatched.store(true, Ordering::Release);
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
                 turn,
@@ -1343,11 +1481,8 @@ async fn perform_pointer(
                 (target, viewport, *hold),
                 timing,
             );
-            let landed = Box::pin(watch.during(action)).await?;
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            let outcome = Box::pin(watch.during(action)).await?;
+            pointer_outcome(outcome, watch, true)
         }
         _ => Err(mismatched(&"armed")),
     }
@@ -1363,7 +1498,7 @@ async fn dispatch_click(
     forced: bool,
     clock: &Clock,
     call: &Call,
-) -> Result<Landed, CallError> {
+) -> Result<DisarmOutcome, CallError> {
     if opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero() {
         turn.pointer_click(x, y).await?;
     } else if opts.delay.is_zero() {
@@ -1390,7 +1525,7 @@ async fn dispatch_click(
     }
     if forced {
         settled(turn).await?;
-        Ok(Landed::Landed)
+        Ok(DisarmOutcome::Landed)
     } else {
         landed(turn).await
     }
@@ -1487,26 +1622,29 @@ pub(crate) async fn check_element(
     }
 }
 
-/// Whether the click just sent at a ready [`Element`] landed on it: the
-/// guard's listener disarmed; a document gone with the click means it
-/// landed, since nothing was left to cancel it.
-pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool {
+/// Whether the click just sent at a ready [`Element`] landed on it, was proved
+/// suppressed before reaching the page, or ended uncertain: a frame gone with
+/// the click means it dismissed/navigated, while a missing or uncertain
+/// witness prevents automatic retries (#4783).
+pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> ElementLanded {
     let bundle = match element_bundle(page, element).await {
         Ok(bundle) => bundle,
-        Err(Unanswered::WorldGone) => return true,
-        Err(Unanswered::Failed(_)) => return false,
+        Err(Unanswered::WorldGone) => return ElementLanded::Landed,
+        Err(Unanswered::Failed(_)) => return ElementLanded::Uncertain,
     };
     match page
-        .call_handle_no_args_in_typed::<Landed>(element.session, &bundle, CALL_DISARM, false)
+        .call_handle_no_args_in_typed::<DisarmOutcome>(element.session, &bundle, CALL_DISARM, false)
         .await
     {
-        Ok(Some(Landed::Landed)) => true,
+        Ok(Some(DisarmOutcome::Landed)) => ElementLanded::Landed,
+        Ok(Some(DisarmOutcome::Suppressed { .. })) => ElementLanded::Suppressed,
         Err(Unanswered::WorldGone) => {
             page.worlds()
                 .forget_guard(&element.session.0, element.frame, element.context);
-            true
+            ElementLanded::Landed
         }
-        Ok(_) | Err(Unanswered::Failed(_)) => false,
+        Ok(Some(DisarmOutcome::Uncertain { .. } | DisarmOutcome::Missing) | None)
+        | Err(Unanswered::Failed(_)) => ElementLanded::Uncertain,
     }
 }
 
@@ -1525,16 +1663,17 @@ async fn settled(turn: &mut Turn) -> Result<(), CallError> {
     }
 }
 
-/// Where the gesture just sent landed; a document gone with it means it
-/// landed, since nothing was left to cancel it.
-async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
+/// Where the gesture just sent landed; a gone execution context maps to
+/// [`DisarmOutcome::Missing`] so the caller resolves it against navigation/crash
+/// signals (#4783).
+async fn landed(turn: &mut Turn) -> Result<DisarmOutcome, CallError> {
     match turn
-        .call_guard_no_args::<Landed>(&GUARD_BUNDLE, CALL_DISARM, false)
+        .call_guard_no_args::<DisarmOutcome>(&GUARD_BUNDLE, CALL_DISARM, false)
         .await
     {
         Ok(Some(landed)) => Ok(landed),
         Ok(None) => Err(no_value()),
-        Err(Unanswered::WorldGone) => Ok(Landed::Landed),
+        Err(Unanswered::WorldGone) => Ok(DisarmOutcome::Missing),
         Err(Unanswered::Failed(error)) => Err(error),
     }
 }
@@ -2033,7 +2172,7 @@ async fn probe_isolated_action(
         {
             let Some((ox, oy)) = cdp.child_frame_offset(&child.owner_chain).await else {
                 let _ = page
-                    .call_in_typed::<_, Landed>(&child.session, ctx, DISARM, &())
+                    .call_in_typed::<_, DisarmOutcome>(&child.session, ctx, DISARM, &())
                     .await;
                 continue;
             };
@@ -2293,6 +2432,73 @@ pub(crate) fn target_not_unique_at_deadline(
             elapsed,
         },
     )
+}
+
+/// Builds the [`Asked`] descriptor for `request`.
+fn asked_of<'a>(request: &'a Request<'a>) -> Asked<'a> {
+    Asked {
+        locator: request.locator,
+        form: request.form,
+        limit: request.window.limit.clone(),
+    }
+}
+
+/// Builds a non-retryable `deadline_exceeded` error reporting uncertain
+/// delivery after input may already have reached the site (#4783).
+fn uncertain_error(request: &Request<'_>, observed: String, spent: Duration) -> CallError {
+    uncertain_at(
+        asked_of(request),
+        Step::ReceivesEvents.waited_for(),
+        observed,
+        spent + request.window.spent,
+    )
+}
+
+/// Builds a non-retryable `deadline_exceeded` error carrying `observed` for an
+/// action whose input may already have reached the site (#4783).
+fn uncertain_at(
+    asked: Asked<'_>,
+    waited_for: WaitedFor,
+    observed: String,
+    elapsed: Duration,
+) -> CallError {
+    let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let target = locator::render(asked.form, asked.locator, None);
+    let limit = asked.limit;
+    CallError::new(
+        &DEADLINE_EXCEEDED,
+        format!(
+            "input for {target} may already have reached the site and could not be confirmed: {observed}."
+        ),
+        &DeadlineExceededDetails {
+            limit,
+            elapsed,
+            waited_for,
+            ended_by: None,
+            observed: Some(observed),
+        },
+    )
+    .non_retryable()
+}
+
+/// Marks a post-dispatch failure non-retryable, preserving cancellation and
+/// link/crash error codes while ensuring a deadline/lost-reply carries
+/// `observed` (#4783).
+fn post_dispatch_error(error: CallError, asked: Asked<'_>, elapsed: Duration) -> CallError {
+    if error.code() == DEADLINE_EXCEEDED.name
+        && error
+            .details()
+            .and_then(|details| details.get("observed"))
+            .is_none()
+    {
+        return uncertain_at(
+            asked,
+            WaitedFor::BROWSER_ANSWER,
+            "input was dispatched before the browser stopped answering without confirming whether it landed".to_owned(),
+            elapsed,
+        );
+    }
+    error.non_retryable()
 }
 
 /// The error of an action or a locator wait whose deadline passed with

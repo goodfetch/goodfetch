@@ -842,15 +842,21 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                 };
                 // A frame gone with the click never answers the disarm: the
                 // click landed, as when its document went away.
-                let landed = reached
-                    && pressed.is_ok()
-                    && tokio::time::timeout(GRACE, guard::landed_on(driver, &element))
+                let outcome = if !reached {
+                    guard::ElementLanded::Suppressed
+                } else if pressed.is_err() {
+                    guard::ElementLanded::Uncertain
+                } else {
+                    tokio::time::timeout(GRACE, guard::landed_on(driver, &element))
                         .await
-                        .unwrap_or(true);
+                        .unwrap_or(guard::ElementLanded::Landed)
+                };
                 shared.sheets.restore().await;
                 drop(pointer);
-                if landed {
-                    return true;
+                match outcome {
+                    guard::ElementLanded::Landed => return true,
+                    guard::ElementLanded::Suppressed => {}
+                    guard::ElementLanded::Uncertain => return false,
                 }
             }
             Readiness::Waiting => {}

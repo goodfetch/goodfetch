@@ -10,7 +10,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::{Landed, landed};
+use super::{DisarmOutcome, landed};
 use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
 use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
@@ -110,7 +110,7 @@ pub(super) async fn click(
     input: &PageHumanInput,
     (target, viewport): (Point, Viewport),
     (clock, end): (&Clock, tokio::time::Instant),
-) -> Result<Landed, CallError> {
+) -> Result<DisarmOutcome, CallError> {
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
@@ -158,7 +158,7 @@ pub(super) async fn press_and_hold(
     input: Option<&PageHumanInput>,
     (target, viewport, hold): (Point, Viewport, Duration),
     (clock, end): (&Clock, tokio::time::Instant),
-) -> Result<Landed, CallError> {
+) -> Result<DisarmOutcome, CallError> {
     let remaining = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_HOLD_CAP);

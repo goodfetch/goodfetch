@@ -27,7 +27,7 @@ use super::check::compact::compact_bundle_into;
 use super::check::{
     CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
 };
-use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
+use super::{Acted, Action, DisarmOutcome, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
 use crate::dialogs::Dialogs;
@@ -90,7 +90,9 @@ fn press_and_hold_checks_pointer_readiness_and_routes_human_input_counts() {
 /// Drives `human::press_and_hold` over a scripted CDP connection, returning
 /// the sequence of `(event_type, buttons)` dispatched by `Input.dispatchMouseEvent`
 /// and whether `press_and_hold` succeeded.
-async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(String, i64)>) {
+async fn run_press_and_hold(
+    fail_drag: bool,
+) -> (Result<DisarmOutcome, String>, Vec<(String, i64)>) {
     let (driver, mut played, mut connection) = played_page();
     let (mut order, _asks) = GestureOrder::new();
     let (tx, rx) = oneshot::channel();
@@ -186,7 +188,7 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
 fn press_and_hold_dispatches_approach_down_tremors_and_releases_on_error() {
     let runtime = goodfetch_test_support::runtime();
     let (ok, events) = runtime.block_on(run_press_and_hold(false));
-    assert!(matches!(ok, Ok(Landed::Landed)), "{ok:?}");
+    assert!(matches!(ok, Ok(DisarmOutcome::Landed)), "{ok:?}");
     let down_pos = events
         .iter()
         .position(|(kind, _)| kind == "mousePressed")
@@ -961,7 +963,7 @@ fn human_click_emits_hover_settle_and_press_dwell_using_clock() {
                 }
             }
         };
-        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
         let down_idx = events
             .iter()
             .position(|(kind, ..)| kind == "mousePressed")
@@ -1297,7 +1299,7 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
                 }
             }
         };
-        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
         let last_drag = *drag_points.last().expect("expected OU tremor drag moves");
         assert_ne!(last_drag, (target.x, target.y));
         assert_eq!(released_at, Some(last_drag));
@@ -1533,7 +1535,7 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
                 }
             }
         };
-        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        assert!(matches!(outcome, Ok(DisarmOutcome::Landed)), "{outcome:?}");
         let down_idx = events
             .iter()
             .position(|(k, _, _)| k == "mousePressed")
@@ -1586,7 +1588,7 @@ fn scripted_identity_reply(
                 json!({ "result": { "type": "object", "value": value } })
             } else {
                 let state = if *check_calls == 1 {
-                    json!({ "state": "intercepted", "observed": "target moved" })
+                    json!({ "state": "suppressed", "observed": "target moved" })
                 } else {
                     json!({ "state": "landed" })
                 };
@@ -1669,4 +1671,298 @@ fn guard_act_carries_verified_identity_across_protected_retries() {
         drop((owner, live, driver, played));
         tokio::join!(engine, connection);
     });
+}
+
+/// Answers one scripted CDP command for [`run_scripted_disarm`].
+async fn handle_scripted_disarm_command(
+    played: &mut replay::Played,
+    command: &Value,
+    disarm_reply: Option<&Value>,
+    event_to_send: &mut Option<Value>,
+    counts: &mut (usize, usize),
+) {
+    let method = command["method"].as_str().unwrap_or_default();
+    match method {
+        "Page.createIsolatedWorld" => {
+            played
+                .send(&[replay::answer(command, json!({ "executionContextId": 1 }))])
+                .await;
+        }
+        "Runtime.evaluate" => {
+            played
+                .send(&[replay::answer(
+                    command,
+                    json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                )])
+                .await;
+        }
+        "Input.dispatchMouseEvent" => {
+            if command["params"]["type"] == "mousePressed" {
+                counts.1 += 1;
+            }
+            played.send(&[replay::answer(command, json!({}))]).await;
+        }
+        "Runtime.callFunctionOn" => {
+            let func = command["params"]["functionDeclaration"]
+                .as_str()
+                .unwrap_or_default();
+            if func.contains("this.check(") {
+                counts.0 += 1;
+                let arg = &command["params"]["arguments"][0]["value"];
+                if arg["action"] == "drag_target" {
+                    // First target check records the last waiting state; second hangs so paused clock expires cleanly.
+                    if counts.0 == 2 {
+                        let value = json!({ "state": "waiting", "step": "attached", "observed": "no drop target" });
+                        played
+                            .send(&[replay::answer(
+                                command,
+                                json!({ "result": { "type": "object", "value": value } }),
+                            )])
+                            .await;
+                    }
+                } else {
+                    let value = json!({ "state": "armed", "x": 50.0, "y": 50.0, "width": 1280.0, "height": 720.0, "forced": false });
+                    played
+                        .send(&[replay::answer(
+                            command,
+                            json!({ "result": { "type": "object", "value": value } }),
+                        )])
+                        .await;
+                }
+            } else if func.contains("this.disarm()") {
+                match (event_to_send.take(), disarm_reply) {
+                    (Some(ev), Some(reply)) => {
+                        played
+                            .send(&[
+                                ev,
+                                replay::answer(
+                                    command,
+                                    json!({ "result": { "type": "object", "value": reply } }),
+                                ),
+                            ])
+                            .await;
+                    }
+                    (None, Some(reply)) => {
+                        played
+                            .send(&[replay::answer(
+                                command,
+                                json!({ "result": { "type": "object", "value": reply } }),
+                            )])
+                            .await;
+                    }
+                    (Some(ev), None) => {
+                        played.send(&[ev]).await;
+                    }
+                    (None, None) => {}
+                }
+            } else {
+                played.send(&[replay::answer(command, json!({}))]).await;
+            }
+        }
+        _ => {
+            played.send(&[replay::answer(command, json!({}))]).await;
+        }
+    }
+}
+
+/// Drives `guard::act` against a scripted CDP page where `disarm` replies with
+/// `disarm_reply` (or sends an optional event before `disarm` returns
+/// `missing`, or hangs on `disarm` when `disarm_reply` is `None`).
+async fn run_scripted_disarm(
+    request_action: Action,
+    disarm_reply: Option<Value>,
+    event_before_disarm: Option<Value>,
+) -> (Result<Acted, CallError>, usize, usize) {
+    let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+    let env = TestEnv::new();
+    let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+    let (driver, mut played, mut connection) = played_page();
+    let page_id = PageId("page-1".to_owned());
+    let session_id = SessionId("s-1".to_owned());
+    let cell = Arc::new(watch::Sender::new(page_id.clone()));
+    let parts = page_owner_tests::parts(
+        (&cell, &driver, &live),
+        &Dialogs::default(),
+        (
+            started(cell.subscribe(), &driver, &live),
+            hold_serving(&cell.subscribe(), &session_side()),
+        ),
+    );
+    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+    let owner = PageOwner::start(
+        (&session_tasks, session_tasks.child()),
+        &tracing::Span::none(),
+        (parts, GestureOrder::new().0),
+        CallError::new(
+            &CLOSED,
+            "the page is closed",
+            &json!({ "page_id": page_id }),
+        ),
+        &Metrics::default(),
+    );
+    let mut request = click_request(
+        Duration::from_millis(200),
+        &live,
+        &owner,
+        &page_id,
+        &session_id,
+    );
+    request.action = request_action;
+
+    let mut counts = (0usize, 0usize);
+    let mut event_to_send = event_before_disarm;
+    let outcome = {
+        let action = act(&driver, request, &clock);
+        tokio::pin!(action);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut action => break res,
+                () = &mut engine => panic!("engine ended early"),
+                () = &mut connection => panic!("connection ended early"),
+                command = played.command() => {
+                    handle_scripted_disarm_command(
+                        &mut played,
+                        &command,
+                        disarm_reply.as_ref(),
+                        &mut event_to_send,
+                        &mut counts,
+                    )
+                    .await;
+                }
+            }
+        }
+    };
+    session_tasks.cancel();
+    session_tasks.stop().await;
+    drop((owner, live, driver, played));
+    tokio::join!(engine, connection);
+    (outcome, counts.0, counts.1)
+}
+
+/// `Landed::Uncertain` never retries and returns a non-retryable
+/// `deadline_exceeded` carrying `observed` (#4783).
+#[test]
+fn uncertain_disarm_stops_without_retry_and_is_non_retryable() {
+    let runtime = goodfetch_test_support::runtime();
+    let (outcome, checks, presses) = runtime.block_on(run_scripted_disarm(
+        Action::Click(super::ClickOptions::default()),
+        Some(json!({ "state": "uncertain", "observed": "release intercepted after press" })),
+        None,
+    ));
+    let error = outcome.expect_err("uncertain disarm must fail");
+    assert_eq!(error.code(), "deadline_exceeded");
+    assert!(
+        !error.retryable(),
+        "uncertain outcome must not be retryable"
+    );
+    assert_eq!(
+        error.details().and_then(|d| d.get("observed")),
+        Some(&json!("release intercepted after press"))
+    );
+    assert_eq!(
+        (checks, presses),
+        (1, 1),
+        "must never retry after uncertain"
+    );
+}
+
+/// `Landed::Missing` resolves fail-closed as non-retryable uncertain when no
+/// navigation occurred, as `Landed` when navigation was observed, and as
+/// non-retryable `page_crashed` when the renderer crashed (#4783).
+#[test]
+fn missing_witness_resolves_against_navigation_and_crash_signals() {
+    let runtime = goodfetch_test_support::runtime();
+
+    let (no_nav, checks, presses) = runtime.block_on(run_scripted_disarm(
+        Action::Click(super::ClickOptions::default()),
+        Some(json!({ "state": "missing" })),
+        None,
+    ));
+    let error = no_nav.expect_err("missing witness without nav must fail");
+    assert_eq!(error.code(), "deadline_exceeded");
+    assert!(!error.retryable());
+    assert!(error.details().and_then(|d| d.get("observed")).is_some());
+    assert_eq!((checks, presses), (1, 1));
+
+    let (same_doc_nav, _, _) = runtime.block_on(run_scripted_disarm(
+        Action::Click(super::ClickOptions::default()),
+        Some(json!({ "state": "missing" })),
+        Some(replay::event(
+            "Page.navigatedWithinDocument",
+            json!({ "frameId": replay::FRAME, "url": "https://site.test/#done", "navigationType": "fragment" }),
+        )),
+    ));
+    assert!(
+        same_doc_nav.is_ok(),
+        "missing witness with navigation signal must resolve to Landed: {same_doc_nav:?}"
+    );
+
+    let (crashed, _, _) = runtime.block_on(run_scripted_disarm(
+        Action::Click(super::ClickOptions::default()),
+        Some(json!({ "state": "missing" })),
+        Some(replay::event("Inspector.targetCrashed", json!({}))),
+    ));
+    let crash_err = crashed.expect_err("renderer crash must surface page_crashed");
+    assert_eq!(crash_err.code(), "page_crashed");
+    assert!(!crash_err.retryable());
+}
+
+/// A lost reply after input dispatch fails with non-retryable
+/// `deadline_exceeded` carrying `observed` instead of a retryable pre-dispatch
+/// timeout (#4783).
+#[test]
+fn lost_reply_after_dispatch_is_non_retryable_with_observed() {
+    let runtime = goodfetch_test_support::runtime();
+    let (outcome, checks, presses) = runtime.block_on(run_scripted_disarm(
+        Action::Click(super::ClickOptions::default()),
+        None,
+        None,
+    ));
+    let error = outcome.expect_err("lost reply after dispatch must fail");
+    assert_eq!(error.code(), "deadline_exceeded");
+    assert!(
+        !error.retryable(),
+        "post-dispatch timeout must not be retryable"
+    );
+    assert!(
+        error.details().and_then(|d| d.get("observed")).is_some(),
+        "expected observed detail on post-dispatch lost reply: {:?}",
+        error.details()
+    );
+    assert_eq!((checks, presses), (1, 1));
+}
+
+/// When drag Phase 1 lands `pointerdown` on the source and Phase 2 times out
+/// waiting for the drop target, the error is non-retryable with `observed`
+/// (#4783).
+#[test]
+fn drag_phase2_timeout_is_non_retryable_with_observed() {
+    let runtime = goodfetch_test_support::runtime();
+    let (outcome, _, presses) = runtime.block_on(run_scripted_disarm(
+        Action::DragTo(goodfetch_protocol::page::Locator {
+            page_id: PageId("page-1".to_owned()),
+            selector: "#drop-zone".to_owned(),
+            by: None,
+            steps: Vec::new(),
+        }),
+        Some(json!({ "state": "landed" })),
+        None,
+    ));
+    let error = outcome.expect_err("drag Phase 2 timeout must fail");
+    assert_eq!(error.code(), "deadline_exceeded");
+    assert!(
+        !error.retryable(),
+        "drag Phase 2 timeout must not be retryable"
+    );
+    assert!(
+        error
+            .details()
+            .and_then(|d| d.get("observed"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("drag source press already landed")),
+        "expected drag Phase 2 observed detail: {:?}",
+        error.details()
+    );
+    assert_eq!(presses, 1);
 }

@@ -313,8 +313,30 @@ impl Deadlines {
 pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 
 /// What the guard's world holds before the guard does: a marker, which no
-/// page script can read, as the Proving ground's CDP probe checks.
-const GUARD_MARKER: &str = "globalThis.__goodfetch_guard__ = true;";
+/// page script can read, as the Proving ground's CDP probe checks, plus an
+/// early capture hook installed on `window` before any page script runs so
+/// `check.js` can prove whether an intercepted event was suppressed before
+/// any site listener could observe it (ADR 0019, #4783).
+const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
+(() => {
+  const key = Symbol.for("goodfetch.guard.hook");
+  if (globalThis[key]) return;
+  const types = [
+    "pointerdown", "pointerup", "pointermove", "pointerenter",
+    "mousedown", "mouseup", "mousemove", "mouseenter",
+    "click", "dblclick", "contextmenu", "touchstart", "touchend",
+  ];
+  const early =
+    (document.readyState === "loading" && !document.body) ||
+    (location.href === "about:blank" && document.scripts.length === 0);
+  const hook = { early, types, active: null };
+  const dispatch = (event) => {
+    const active = hook.active;
+    if (active) active(event);
+  };
+  for (const type of types) window.addEventListener(type, dispatch, true);
+  globalThis[key] = hook;
+})();"#;
 
 /// Whether the engine alone drives a browser or other code may also read and
 /// drive it (ADRs 0056 and 0114).

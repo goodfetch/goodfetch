@@ -466,6 +466,17 @@ impl Navigation {
         self.crashed
     }
 
+    /// Whether the main frame showed any navigation signal since the watch
+    /// began: a navigation request, start, commit, same-document navigation,
+    /// or download (#4783).
+    pub(crate) fn has_navigated(&self) -> bool {
+        self.requested.is_some()
+            || !self.started.is_empty()
+            || !self.committed.is_empty()
+            || self.within_document
+            || self.download.is_some()
+    }
+
     /// The URL the main frame was asked to navigate to in its own tab, as a
     /// gesture's input asks it to when it follows a link or submits a form.
     pub(super) fn requested(&self) -> Option<&str> {

@@ -6,12 +6,14 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::sync::{AtomicBool, Ordering};
 use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
-    Acted, ActionBudget, Asked, CheckOutcome, Landed, Request, SLICE, at_deadline, check_once,
-    deadline_error, landed, lift_hiding, lift_hiding_for, mismatched, settled,
+    Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, Request, ResolvedOutcome, SLICE,
+    asked_of, at_deadline, check_once, deadline_error, landed, lift_hiding, lift_hiding_for,
+    mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
@@ -37,6 +39,7 @@ pub(super) async fn run(
     mut turn: Turn,
     budget: &mut ActionBudget,
     clock: &Clock,
+    dispatched: &AtomicBool,
 ) -> Result<Acted, CallError> {
     let progress = request.window.progress.clone();
     let call = Call::Action {
@@ -94,20 +97,47 @@ pub(super) async fn run(
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
-                cdp.pointer_move_to(x, y, &call).await?;
-                cdp.pointer_down(x, y, &call).await?;
-                if forced {
-                    break (x, y);
-                }
-                match budget.track(landed(&mut turn)).await {
-                    Ok(Landed::Landed) => break (x, y),
-                    Ok(Landed::Intercepted { observed }) => {
-                        let _ = cdp.pointer_up(x, y, &call).await;
-                        last_source = Seen::waiting(Step::ReceivesEvents, observed);
-                    }
+                dispatched.store(true, Ordering::Release);
+                let mut watch = page.watch_gesture();
+                let pressed = budget
+                    .track(Box::pin(watch.during(async {
+                        cdp.pointer_move_to(x, y, &call).await?;
+                        cdp.pointer_down(x, y, &call).await?;
+                        if forced {
+                            Ok(DisarmOutcome::Landed)
+                        } else {
+                            landed(&mut turn).await
+                        }
+                    })))
+                    .await;
+                match pressed {
+                    Ok(landed_state) => match resolve_landed(landed_state, &watch) {
+                        Ok(ResolvedOutcome::Landed) => break (x, y),
+                        Ok(ResolvedOutcome::Suppressed(observed)) => {
+                            let _ = cdp.pointer_up(x, y, &call).await;
+                            dispatched.store(false, Ordering::Release);
+                            last_source = Seen::waiting(Step::ReceivesEvents, observed);
+                        }
+                        Ok(ResolvedOutcome::Uncertain(observed)) => {
+                            let _ = cdp.pointer_up(x, y, &call).await;
+                            return Err(uncertain_error(request, observed, budget.spent()));
+                        }
+                        Err(error) => {
+                            let _ = cdp.pointer_up(x, y, &call).await;
+                            return Err(post_dispatch_error(
+                                error,
+                                asked_of(request),
+                                budget.spent() + request.window.spent,
+                            ));
+                        }
+                    },
                     Err(error) => {
                         let _ = cdp.pointer_up(x, y, &call).await;
-                        return Err(error);
+                        return Err(post_dispatch_error(
+                            error,
+                            asked_of(request),
+                            budget.spent() + request.window.spent,
+                        ));
                     }
                 }
             }
@@ -225,7 +255,16 @@ pub(super) async fn run(
             if !released {
                 let _ = cdp.pointer_up(sx, sy, &call).await;
             }
-            Err(error)
+            let target_asked = Asked {
+                locator: target_ref,
+                form: request.form,
+                limit: request.window.limit.clone(),
+            };
+            Err(post_dispatch_error(
+                error,
+                target_asked,
+                budget.spent() + request.window.spent,
+            ))
         }
     }
 }
@@ -241,5 +280,22 @@ fn target_deadline(
         form: request.form,
         limit: request.window.limit.clone(),
     };
-    at_deadline(asked, last, budget.spent() + request.window.spent)
+    let elapsed = budget.spent() + request.window.spent;
+    match last {
+        Seen::Waiting {
+            step: Step::Unique, ..
+        } => at_deadline(asked, last, elapsed).non_retryable(),
+        Seen::Waiting { step, observed, .. } => uncertain_at(
+            asked,
+            step.waited_for(),
+            format!("drag source press already landed before drag target became ready: {observed}"),
+            elapsed,
+        ),
+        _ => uncertain_at(
+            asked,
+            Step::ReceivesEvents.waited_for(),
+            "drag source press already landed before drag target became ready".to_owned(),
+            elapsed,
+        ),
+    }
 }

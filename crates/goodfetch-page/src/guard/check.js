@@ -57,94 +57,81 @@ async function check(
   const PICKED = "color date datetime-local month range time week".split(" ");
   const LABELABLE = "button input meter output progress select textarea".split(" ");
   const ARIA_CHECKABLE = "checkbox radio switch menuitemcheckbox menuitemradio".split(" ");
-  const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
-  const describe = (element) => {
-    if (!element) return "nothing";
-    const attributes = [...element.attributes]
-      .filter((attribute) => attribute.name !== "style")
-      .map((attribute) =>
-        attribute.value
-          ? ` ${attribute.name}="${clip(attribute.value, 50)}"`
-          : ` ${attribute.name}`,
-      )
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  const describe = (el) => {
+    if (!el) return "nothing";
+    const attrs = [...el.attributes]
+      .filter((a) => a.name !== "style")
+      .map((a) => (a.value ? ` ${a.name}="${clip(a.value, 50)}"` : ` ${a.name}`))
       .join("");
-    const opening = `<${element.localName}${attributes}>`;
-    if (VOID.includes(element.localName)) return opening;
+    const open = `<${el.localName}${attrs}>`;
+    if (VOID.includes(el.localName)) return open;
     // Cut before it is normalized: a large element's text is read once.
-    const text = clip((element.textContent ?? "").slice(0, 200).replace(/\s+/g, " ").trim(), 50);
-    return `${opening}${text}</${element.localName}>`;
+    const text = clip((el.textContent ?? "").slice(0, 200).replace(/\s+/g, " ").trim(), 50);
+    return `${open}${text}</${el.localName}>`;
   };
   // Follow a `<label>`, or a non-interactive descendant inside one, to its
   // associated control (Playwright 1.64.1 / ADR 0085).
-  const retargetLabel = (element) => {
-    if (element.localName === "label") return element.control ?? element;
-    const label = element.closest("label");
-    if (!label?.control) return element;
+  const retargetLabel = (el) => {
+    if (el.localName === "label") return el.control ?? el;
+    const label = el.closest("label");
+    if (!label?.control) return el;
     if (
-      LABELABLE.includes(element.localName) ||
-      element.isContentEditable ||
-      element.localName === "a" ||
-      element.hasAttribute("role")
+      LABELABLE.includes(el.localName) ||
+      el.isContentEditable ||
+      el.localName === "a" ||
+      el.hasAttribute("role")
     ) {
-      return element;
+      return el;
     }
-    let ancestor = element.parentElement;
-    while (ancestor && ancestor !== label) {
-      if (
-        LABELABLE.includes(ancestor.localName) ||
-        ancestor.isContentEditable ||
-        ancestor.localName === "a"
-      ) {
-        return element;
+    let cur = el.parentElement;
+    while (cur && cur !== label) {
+      if (LABELABLE.includes(cur.localName) || cur.isContentEditable || cur.localName === "a") {
+        return el;
       }
-      ancestor = ancestor.parentElement;
+      cur = cur.parentElement;
     }
     return label.control;
   };
   // CSS and composed locator steps, inside open shadow roots too (ADR 0085).
-  const shown = (element) => {
-    const box = element.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible";
+  const shown = (el) => {
+    const b = el.getBoundingClientRect();
+    return b.width > 0 && b.height > 0 && getComputedStyle(el).visibility === "visible";
   };
   const query = () => {
     if (handle !== undefined) {
-      const element = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
-      return element?.isConnected ? [element] : [];
+      const el = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
+      return el?.isConnected ? [el] : [];
     }
     return resolveLocator(document, selector, steps, shown, by, test_id_attribute);
   };
-  const disabled = (element) =>
-    element.matches(":disabled") || element.closest('[aria-disabled="true"]') !== null;
-  const fillableKind = (element) =>
-    element.isContentEditable ||
-    element.localName === "textarea" ||
-    (element.localName === "input" &&
-      (FILLABLE.includes(element.type) || PICKED.includes(element.type)));
-  const editable = (element) => {
-    if (element.isContentEditable) return true;
-    if (element.localName === "textarea") return !element.readOnly;
-    if (element.localName === "input")
-      return (
-        (FILLABLE.includes(element.type) || PICKED.includes(element.type)) && !element.readOnly
-      );
-    return false;
-  };
-  const checkableKind = (element) => {
-    if (element.localName === "input" && element.type === "checkbox") return "native_checkbox";
-    if (element.localName === "input" && element.type === "radio") return "native_radio";
-    const raw = element.getAttribute("role");
+  const disabled = (el) => el.matches(":disabled") || el.closest('[aria-disabled="true"]') !== null;
+  const fillableKind = (el) =>
+    el.isContentEditable ||
+    el.localName === "textarea" ||
+    (el.localName === "input" && (FILLABLE.includes(el.type) || PICKED.includes(el.type)));
+  const editable = (el) =>
+    el.isContentEditable ||
+    (el.localName === "textarea" && !el.readOnly) ||
+    (el.localName === "input" &&
+      (FILLABLE.includes(el.type) || PICKED.includes(el.type)) &&
+      !el.readOnly);
+  const checkableKind = (el) => {
+    if (el.localName === "input" && el.type === "checkbox") return "native_checkbox";
+    if (el.localName === "input" && el.type === "radio") return "native_radio";
+    const raw = el.getAttribute("role");
     if (!raw) return null;
-    for (const token of raw.trim().toLowerCase().split(/\s+/)) {
-      if (ARIA_CHECKABLE.includes(token)) {
-        return token === "radio" || token === "menuitemradio" ? "aria_radio" : "aria_checkbox";
+    for (const tok of raw.trim().toLowerCase().split(/\s+/)) {
+      if (ARIA_CHECKABLE.includes(tok)) {
+        return tok === "radio" || tok === "menuitemradio" ? "aria_radio" : "aria_checkbox";
       }
     }
     return null;
   };
-  const isChecked = (element, kind) =>
+  const isChecked = (el, kind) =>
     kind === "native_checkbox" || kind === "native_radio"
-      ? Boolean(element.checked)
-      : element.getAttribute("aria-checked") === "true";
+      ? Boolean(el.checked)
+      : el.getAttribute("aria-checked") === "true";
   const STABLE_FRAMES = 2;
   const STABLE_MS = 32;
   const semanticIdentity = (el, ctrl) =>
@@ -564,65 +551,79 @@ async function check(
       nextHost = curRoot.host;
       curRoot = curRoot.host.getRootNode();
     }
-    const state = { intercepted: null, reached: false };
+    const hook = world[Symbol.for("goodfetch.guard.hook")];
+    const useHook = Boolean(hook?.early && events.every((t) => hook.types.includes(t)));
+    const state = {
+      intercepted: null,
+      uncertain: null,
+      reached: false,
+      passed: false,
+      suppressed: 0,
+      early: useHook,
+    };
     const verifiedIdentity = identity;
-    const blockEvent = (event, reason) => {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      state.intercepted ??= reason;
-    };
-    const targetIdentityIntact = () => {
-      if (!element.isConnected || !control.isConnected) return false;
-      const current = semanticIdentity(element, control);
-      if (!sameIdentity(current, verifiedIdentity)) {
-        state.intercepted ??= `${describe(control)} changed materially from ${describeIdentity(verifiedIdentity)} to ${describeIdentity(current)}`;
-        return false;
+    const missed = (ev) => `${describe(ev.target)} would have received the ${ev.type}`;
+    const block = (ev, reason, atWin) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const msg = reason ?? missed(ev);
+      state.intercepted ??= msg;
+      if (atWin && state.early && !state.reached && !state.passed && state.uncertain === null) {
+        state.suppressed += 1;
+      } else {
+        state.uncertain ??= msg;
       }
-      return true;
     };
-    const judgeEvent = (event, passthroughHost) => {
-      if (!event.isTrusted) return;
-      const path = event.composedPath();
+    const idErr = () => {
+      if (!element.isConnected || !control.isConnected) {
+        return `${describe(control)} detached before the gesture completed`;
+      }
+      const cur = semanticIdentity(element, control);
+      return sameIdentity(cur, verifiedIdentity)
+        ? null
+        : `${describe(control)} changed materially from ${describeIdentity(verifiedIdentity)} to ${describeIdentity(cur)}`;
+    };
+    const judge = (ev, host, atWin) => {
+      if (!ev.isTrusted) return;
+      if (state.intercepted !== null) return block(ev, state.intercepted, atWin);
+      const path = ev.composedPath();
       if (path.includes(element) || (control !== element && path.includes(control))) {
-        if (!targetIdentityIntact()) {
-          blockEvent(event, state.intercepted);
-          return;
-        }
+        const err = idErr();
+        if (err !== null) return block(ev, err, atWin);
         state.reached = true;
         return;
       }
-      if (passthroughHost && path.includes(passthroughHost)) {
-        if (
-          !targetIdentityIntact() ||
-          (typeof event.clientX === "number" && !hitsTarget(hitAt(event.clientX, event.clientY)))
-        ) {
-          blockEvent(event, `${describe(event.target)} would have received the ${event.type}`);
+      if (host && path.includes(host)) {
+        const err = idErr();
+        if (err !== null) return block(ev, err, atWin);
+        if (typeof ev.clientX === "number" && !hitsTarget(hitAt(ev.clientX, ev.clientY))) {
+          return block(ev, missed(ev), atWin);
         }
+        state.passed = true;
         return;
       }
-      blockEvent(event, `${describe(event.target)} would have received the ${event.type}`);
+      block(ev, missed(ev), atWin);
     };
-    const listener = (event) => judgeEvent(event, closedHost);
-    const shadowListeners = closedChain.map(({ shadowRoot, nextHost: innerHost }) => ({
+    const listener = (ev) => {
+      if (events.includes(ev.type)) judge(ev, closedHost, true);
+    };
+    const shadows = closedChain.map(({ shadowRoot, nextHost: inner }) => [
       shadowRoot,
-      shadowListener: (event) => judgeEvent(event, innerHost),
-    }));
-    for (const type of events) {
-      window.addEventListener(type, listener, true);
-      for (const { shadowRoot, shadowListener } of shadowListeners) {
-        shadowRoot.addEventListener(type, shadowListener, true);
-      }
-    }
+      (ev) => judge(ev, inner, false),
+    ]);
+    if (useHook) hook.active = listener;
+    else for (const t of events) window.addEventListener(t, listener, true);
+    for (const t of events) for (const [sr, fn] of shadows) sr.addEventListener(t, fn, true);
     const arm = {
       state,
       disarm() {
         clearTimeout(expiry);
-        for (const type of events) {
-          window.removeEventListener(type, listener, true);
-          for (const { shadowRoot, shadowListener } of shadowListeners) {
-            shadowRoot.removeEventListener(type, shadowListener, true);
-          }
+        if (useHook) {
+          if (hook.active === listener) hook.active = null;
+        } else {
+          for (const t of events) window.removeEventListener(t, listener, true);
         }
+        for (const t of events) for (const [sr, fn] of shadows) sr.removeEventListener(t, fn, true);
         if (world[ARM] === arm) delete world[ARM];
       },
     };

@@ -197,6 +197,29 @@ fn ends_with_dot_segment(path: &Path) -> bool {
     bytes.ends_with(b"/.") || (cfg!(windows) && bytes.ends_with(b"\\."))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
 fn resolve_report_path(report: &Path, base_dir: &Path) -> Result<PathBuf> {
     if report.as_os_str().is_empty()
         || has_trailing_separator(report)
@@ -208,7 +231,7 @@ fn resolve_report_path(report: &Path, base_dir: &Path) -> Result<PathBuf> {
             report.display()
         );
     }
-    let resolved = resolve_path(report, base_dir)?;
+    let resolved = normalize_lexical(&resolve_path(report, base_dir)?);
     if resolved.file_name().is_none() {
         bail!(
             "--report path {} must name a file, not a directory",
@@ -329,6 +352,12 @@ fn ensure_report_parent_dir(report_path: &Path) -> Result<()> {
                 report_path.display()
             )
         })?;
+    }
+    if report_path.is_dir() {
+        bail!(
+            "--report path {} must name a file, not a directory",
+            report_path.display()
+        );
     }
     Ok(())
 }
@@ -706,8 +735,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn run_rejects_existing_directory_report_path() {
+    #[rstest]
+    #[case::direct("existing-report-dir", None)]
+    #[case::parent_traversal("missing/../existing-report-dir", Some("missing"))]
+    fn run_rejects_existing_directory_report_path(
+        #[case] report: &str,
+        #[case] phantom_dir: Option<&str>,
+    ) {
         let dir = tempfile::tempdir().expect("creates tempdir");
         let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
         write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
@@ -723,7 +757,7 @@ mod tests {
             duration_secs: None,
             cycles: Some(1),
             warmup_cycles: None,
-            report: Some(PathBuf::from("existing-report-dir")),
+            report: Some(PathBuf::from(report)),
             dry_run: false,
         });
 
@@ -737,6 +771,12 @@ mod tests {
             !marker.exists(),
             "cargo must not run when --report points to a directory"
         );
+        if let Some(phantom) = phantom_dir {
+            assert!(
+                !dir.path().join(phantom).exists(),
+                "phantom directory {phantom} must not be created"
+            );
+        }
     }
 
     fn sentinel_cargo_stub(dir: &Path) -> (PathBuf, PathBuf) {

@@ -117,6 +117,7 @@ mod sdk_manifests;
 mod seccomp;
 mod semver_checks;
 mod size;
+mod soak;
 mod static_pie;
 mod stress;
 mod sweep_target;
@@ -523,6 +524,11 @@ enum Command {
     Size {
         #[command(subcommand)]
         mode: size::Command,
+    },
+    /// On-demand multi-hour soaks and endurance/scaling benchmarks (`Spec #4668`).
+    Soak {
+        #[command(subcommand)]
+        command: soak::Command,
     },
     /// Fails on a Product's executable built for a static musl target that is
     /// no static-PIE with packed relative relocations (ADR 0024).
@@ -957,6 +963,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Screenshots { command } => screenshots::run(command, environment),
         Command::Runtimes => Ok(check::report(&runtimes::check(root)?)),
         Command::Size { mode } => size::run(&mode, environment),
+        Command::Soak { command } => soak::run(&command, environment),
         Command::StaticPie { target, files } => {
             Ok(check::report(&static_pie::check(root, &files, &target)?))
         }

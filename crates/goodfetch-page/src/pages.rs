@@ -1956,8 +1956,13 @@ impl BrowserPages for Opener {
                 .interception
                 .served_cosmetic(&interception_run(run))
                 .await;
-            let reader =
-                served_formats::ServedFormatsReader::of(&run.identity, request, label, cosmetic);
+            let reader = served_formats::ServedFormatsReader::of(
+                &run.identity,
+                run.trace.logs_provenance(),
+                request,
+                label,
+                cosmetic,
+            );
             Some(Arc::new(reader) as Arc<dyn ServedFormatsAhead>)
         })
     }
@@ -3487,7 +3492,11 @@ impl Pages {
         let (plugin, read_request, raw) =
             plugin_extractor::chosen(request, resolved, (&session, label), &page.settings)?;
         let extractor = extractor::chosen(resolved, (&session, label), &page.settings);
-        let measure = clean_up::ShareMeasure::of(resolved);
+        let measure = page
+            .run
+            .trace
+            .logs_provenance()
+            .then(|| clean_up::ShareMeasure::of(resolved));
         let cosmetic = page.owner.interception().cosmetic();
         let hidden = page.owner.hiding().runner_hidden();
         let work = page.run.identity.metrics().counted_work().clone();
@@ -3512,8 +3521,9 @@ impl Pages {
             page.owner
                 .interception()
                 .record_removed_fields(read.removed_fields());
-            record_formats_provenance(&page, read.entry(&params.page_id, Some(&page.session)))
-                .await;
+            if let Some(entry) = read.entry(&params.page_id, Some(&page.session)) {
+                record_formats_provenance(&page, entry).await;
+            }
         }
         plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
     }
@@ -3534,7 +3544,9 @@ impl Pages {
             && let Some(formats) = ahead.answers(request)
         {
             served.removed_fields.record(ahead.removed_fields());
-            if let Some(entry) = ahead.entry(page_id) {
+            if served.run.trace.logs_provenance()
+                && let Some(entry) = ahead.entry(page_id)
+            {
                 trace::provenance(&served.run.trace, entry).await;
             }
             return Ok(formats.clone());
@@ -3546,7 +3558,11 @@ impl Pages {
         };
         let resolved = identity.settings().map(RunSettings::resolved);
         let extractor = extractor::served(resolved, served.extractor);
-        let measure = clean_up::ShareMeasure::of(resolved);
+        let measure = served
+            .run
+            .trace
+            .logs_provenance()
+            .then(|| clean_up::ShareMeasure::of(resolved));
         // A request that reads nothing takes no cosmetic rule, so it
         // loads no Filter list (#2573).
         let cosmetic = if clean_up::reads_nothing(&request) {
@@ -3586,7 +3602,9 @@ impl Pages {
         };
         if let Some(read) = read {
             served.removed_fields.record(read.removed_fields());
-            trace::provenance(&served.run.trace, read.entry(page_id, None)).await;
+            if let Some(entry) = read.entry(page_id, None) {
+                trace::provenance(&served.run.trace, entry).await;
+            }
         }
         Ok(formats)
     }

@@ -134,3 +134,20 @@ strip = "debuginfo"
 [profile.ci]
 inherits = "release"
 lto = "thin"
+
+# Fast unoptimized profile for smoke conformance validation (`#4485`,
+# `validate_core_competitors::...::case_1_spider`). Avoids fat LTO,
+# `codegen-units = 1`, and separate host/target vendored OpenSSL builds
+# (matching target and `build-override` settings lets Cargo unify
+# `openssl-sys` into a single `-O0` build) while keeping `[profile.release]`
+# untouched for timed `just bench compare` runs.
+[profile.validate]
+inherits = "dev"
+opt-level = 0
+debug = 0
+lto = false
+incremental = false
+
+[profile.validate.build-override]
+opt-level = 0
+debug = 0

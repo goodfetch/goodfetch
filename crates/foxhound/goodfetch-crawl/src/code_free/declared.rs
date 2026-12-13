@@ -41,8 +41,8 @@ pub(crate) struct LabelHandling {
 impl LabelHandling {
     /// What the readers of its pages' untouched trees read for it: the
     /// selectors of its follow rules, each once, and its fields' locators
-    /// when every one is a value field.
-    pub(super) fn demand(&self) -> Demand {
+    /// when `keeps_records` is on and every one is a value field.
+    pub(super) fn demand(&self, keeps_records: bool) -> Demand {
         let mut seen = BTreeSet::new();
         let links = self
             .follow
@@ -50,7 +50,12 @@ impl LabelHandling {
             .filter(|rule| seen.insert(rule.links.as_str()))
             .map(|rule| rule.links.clone())
             .collect();
-        (links, super::locators(self.fields.by_name()))
+        let fields = if keeps_records {
+            super::locators(self.fields.by_name())
+        } else {
+            Vec::new()
+        };
+        (links, fields)
     }
 }
 

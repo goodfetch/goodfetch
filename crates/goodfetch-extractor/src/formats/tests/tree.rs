@@ -10,7 +10,7 @@ use serde_json::json;
 use super::URL;
 use crate::{
     Attempts, BuiltIn, Chosen, CleanUp, Context, Document, Extractor, Found, Serialization,
-    measured_formats, page_signature,
+    main_content_length, measured_formats, page_signature,
 };
 
 /// A page with a main content.
@@ -241,4 +241,163 @@ fn a_page_the_step_finds_nothing_in_is_signed_by_its_text_outside_its_landmarks(
 
     assert_ne!(signed(&one), signed(&other));
     assert_eq!(signed(&one), signed(&page("A   red\nkite.")));
+}
+
+/// Lazy HTML serialization in `DomSmoothie` preserves `html.main` (including
+/// relative URI fixups), `markdown.main`, `markdown.fit`, `text`, and
+/// `main_content` across `Retry` and `SingleAttempt`, as well as non-absolute
+/// URLs like `about:blank`, and keeps `main_content_length` at 0 tree copies.
+#[rstest]
+fn lazy_html_and_text_paths_preserve_formats_relative_uris_and_counts(
+    #[values(Attempts::Retry, Attempts::SingleAttempt)] attempts: Attempts,
+) {
+    let html = include_str!("../fixtures/navigation-and-related.html");
+    let request: FormatsRequest = serde_json::from_value(json!({
+        "html": { "kind": "main" },
+        "markdown": { "content": "main" },
+        "text": true,
+    }))
+    .unwrap();
+    let fit_request: FormatsRequest = serde_json::from_value(json!({
+        "markdown": { "content": "fit" },
+    }))
+    .unwrap();
+    let extractor = Chosen {
+        built_in: BuiltIn::DomSmoothie,
+        attempts,
+    }
+    .extractor();
+
+    let work = CountedWork::default();
+    let measured = measured_formats(
+        &document(html),
+        &request,
+        &Context {
+            clean_up: None,
+            extractor,
+            work: work.clone(),
+        },
+    );
+    let main_html = measured.formats.html.as_deref().unwrap();
+    assert!(
+        main_html.contains("https://kites.test/images/line.jpg"),
+        "lazy Article::html() must preserve Readability relative URI fixups: {main_html}"
+    );
+    assert!(
+        measured
+            .formats
+            .markdown
+            .as_deref()
+            .unwrap()
+            .contains("Braided polyester")
+    );
+    assert!(
+        measured
+            .formats
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Braided polyester")
+    );
+    assert_eq!(
+        measured.formats.main_content,
+        Some(goodfetch_protocol::page::MainContent::Found)
+    );
+    let expected_copies = match attempts {
+        Attempts::Retry => 0,
+        Attempts::SingleAttempt => 1,
+    };
+    assert_eq!(counted(&work), (1, expected_copies, 1));
+
+    // `markdown.fit` works without eager HTML serialization.
+    let fit_measured = measured_formats(
+        &document(html),
+        &fit_request,
+        &Context {
+            clean_up: None,
+            extractor,
+            work: CountedWork::default(),
+        },
+    );
+    assert!(
+        fit_measured
+            .formats
+            .markdown
+            .as_deref()
+            .unwrap()
+            .contains("Braided polyester")
+    );
+
+    // Non-absolute URL (`about:blank`) extracts cleanly without failing.
+    let about_blank = measured_formats(
+        &Document {
+            html,
+            url: "about:blank",
+            base_url: "about:blank",
+            serialization: Serialization::Served,
+        },
+        &request,
+        &Context {
+            clean_up: None,
+            extractor,
+            work: CountedWork::default(),
+        },
+    );
+    assert!(
+        about_blank
+            .formats
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Braided polyester")
+    );
+
+    // `main_content_length` uses the text-focused path with 0 tree copies in
+    // both Retry and SingleAttempt modes.
+    let share_work = CountedWork::default();
+    let len = main_content_length(&document(html), extractor, &share_work);
+    assert_eq!(Some(len), measured.main_content_length);
+    assert_eq!(share_work.read(Row::PageTreeCopies), 0);
+    assert_eq!(share_work.read(Row::PageShareReadabilityRuns), 1);
+}
+
+/// Vendored `dom_smoothie`'s `*_without_html` paths skip eager HTML
+/// serialization while leaving `#readability-page-1` post-processing, relative
+/// URI fixups, and `text_content` bit-for-bit identical to `parse()`.
+#[test]
+fn dom_smoothie_without_html_matches_full_parse_tree_and_text() {
+    let html = include_str!("../fixtures/navigation-and-related.html");
+
+    let mut with_html = dom_smoothie::Readability::new(html, Some(URL), None).unwrap();
+    let full = with_html.parse().unwrap();
+
+    let mut without_html = dom_smoothie::Readability::new(html, Some(URL), None).unwrap();
+    let fast = without_html.parse_without_html().unwrap();
+    assert!(fast.content.is_empty());
+    assert_eq!(fast.text_content, full.text_content);
+    let root_id = CountedWork::default()
+        .literal_selector(Row::PageSelectorCompilations, "#readability-page-1");
+    assert_eq!(
+        without_html.doc.select_single_matcher(&root_id).html(),
+        full.content
+    );
+
+    let kept = dom_smoothie::Readability::new(html, Some(URL), None)
+        .unwrap()
+        .parse_keeping_without_html();
+    let (kept_article, kept_doc) = kept.parsed.unwrap();
+    assert!(kept_article.content.is_empty());
+    assert_eq!(kept_article.text_content, full.text_content);
+    assert_eq!(
+        kept_doc.select_single_matcher(&root_id).html(),
+        full.content
+    );
+
+    assert!(dom_smoothie::Readability::is_valid_document_url(URL));
+    assert!(!dom_smoothie::Readability::is_valid_document_url(
+        "about:blank"
+    ));
+    assert!(!dom_smoothie::Readability::is_valid_document_url(
+        "mailto:club@kites.test"
+    ));
 }

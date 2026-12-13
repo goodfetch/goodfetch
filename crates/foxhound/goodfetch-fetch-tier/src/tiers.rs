@@ -681,42 +681,41 @@ impl FetchTiers {
             cached::DeferredStores,
         ),
     ) -> Result<PageId, Stop> {
-        let status = fetched.status;
-        let (url, headers, body) = (
-            fetched.url.clone(),
-            fetched.headers.clone(),
-            fetched.body.clone(),
-        );
-        let certificate_exception = fetched.certificate_exception.as_ref().map(mark);
-        let origin = fetched.origin.clone();
-        let forwarded = fetched.forwarded;
         // The document is decoded and streamed on the page's own task, and
         // parsed and read on the CPU pool, in one hand-off, never on an
         // async worker (STYLE.md; ADR 0138; issue 2189).
-        let opened = if let Some(opened) = opened {
-            opened
+        let (opened, fetched) = if let Some(opened) = opened {
+            (opened, fetched)
         } else {
-            let (reading, extractor) = (Arc::clone(run), hand_over.extractor);
-            let readers = Arc::clone(&hand_over.untouched);
             let mut fetched = fetched;
             let passed = fetched.pass.take();
             let identity = &run.identity;
-            let decoding = Decoding::of(identity, &fetched, (forced, &readers, passed));
+            let decoding = Decoding::of(identity, &fetched, (forced, &hand_over.untouched, passed));
             if decoding.on_pool(&ahead) {
+                let (reading, extractor) = (Arc::clone(run), hand_over.extractor);
+                let readers = Arc::clone(&hand_over.untouched);
                 identity
                     .owner()
                     .analysis(identity.metrics().counted_work(), move || {
-                        decoding.finish_for_serve(
+                        let opened = decoding.finish_for_serve(
                             &reading,
-                            &fetched,
+                            &mut fetched,
                             extractor,
                             &readers,
                             Some(&ahead),
-                        )
+                        );
+                        (opened, fetched)
                     })
                     .await
             } else {
-                decoding.finish_for_serve(run, &fetched, extractor, &readers, None)
+                let opened = decoding.finish_for_serve(
+                    run,
+                    &mut fetched,
+                    hand_over.extractor,
+                    &hand_over.untouched,
+                    None,
+                );
+                (opened, fetched)
             }
         };
         // A document only a guess could read is never served: under a
@@ -724,11 +723,17 @@ impl FetchTiers {
         // its handler runs (ADR 0119). A page holding no document is never
         // decoded.
         let escalated = opened.check_escalation(choice)?;
+        let certificate_exception = fetched.certificate_exception.as_ref().map(mark);
         Ok(self.served.open_served_page(
             (tier, choice, hand_over),
             opened,
-            (&url, status, headers, body),
-            (escalated, certificate_exception, origin, forwarded),
+            (&fetched.url, fetched.status, fetched.headers, fetched.body),
+            (
+                escalated,
+                certificate_exception,
+                fetched.origin,
+                fetched.forwarded,
+            ),
             (redirects, deferred_cache, body_guard),
         ))
     }
@@ -1015,7 +1020,7 @@ impl FetchTiers {
             });
             (url, page.status(), crate::headers::Headers::new())
         };
-        let fetched = crate::driver::Fetched {
+        let mut fetched = crate::driver::Fetched {
             url,
             status,
             headers,
@@ -1040,13 +1045,19 @@ impl FetchTiers {
             run.identity
                 .owner()
                 .analysis(run.identity.metrics().counted_work(), move || {
-                    decoding.finish_for_serve(&reading, &fetched, extractor, &readers, Some(&ahead))
+                    decoding.finish_for_serve(
+                        &reading,
+                        &mut fetched,
+                        extractor,
+                        &readers,
+                        Some(&ahead),
+                    )
                 })
                 .await
         } else {
             decoding.finish_for_serve(
                 run,
-                &fetched,
+                &mut fetched,
                 hand_over.extractor,
                 &hand_over.untouched,
                 None,
@@ -1487,17 +1498,22 @@ impl FetchTiers {
         if page.not_document().is_some() {
             return None;
         }
-        let response = page.own_response()?.clone();
-        let run = Arc::clone(&page.document().run);
-        let found = if let Classified::Read(classified) = page.classified() {
-            let received = run.identity.clock().wall();
-            classified
-                .clone()
-                .map(|block| (block.clone(), blocked(block, &response, received)))
-        } else {
-            self.served
-                .classified(&run.identity, response, Arc::clone(page.document()))
-                .await
+        let response = page.own_response()?;
+        let found = match page.classified() {
+            Classified::Read(classified) => classified.as_ref().map(|block| {
+                let received = page.document().run.identity.clock().wall();
+                (block.clone(), blocked(block.clone(), response, received))
+            }),
+            Classified::NotRead => {
+                let run = Arc::clone(&page.document().run);
+                if classifies_blocks(&run.identity) && self.served.browser().is_some() {
+                    self.served
+                        .classified(&run.identity, response.clone(), Arc::clone(page.document()))
+                        .await
+                } else {
+                    None
+                }
+            }
         };
         if found.is_some() {
             page.pending_cache().keep_out();

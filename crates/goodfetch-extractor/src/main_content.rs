@@ -13,10 +13,12 @@
 //! as the step was handed it, which a built-in keeps and any other step
 //! copies first (#2639).
 
+use std::ops::ControlFlow;
+
 use dom_query::{Matcher, NodeData, NodeRef};
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 
-use crate::extractor::{Article, Extractor, Found};
+use crate::extractor::{Article, Extractor, Found, MainText, has_non_whitespace};
 use crate::whitespace;
 
 /// What holds no main content: navigation landmarks, and what no person
@@ -60,14 +62,16 @@ pub(crate) fn main_content(
     extractor: &dyn Extractor,
     work: &CountedWork,
 ) -> Option<(Article, usize)> {
-    let remaining = text_outside_landmarks(&tree, work);
-    if length(&remaining) == 0 {
+    if !has_text_outside_landmarks(&tree, work) {
         return None;
     }
     work.count(Row::PageReadabilityRuns);
     match extractor.main_content_or_document(tree, url, work) {
         Ok(Found { article, text }) => Some((article, length(&text))),
-        Err(document) => Some((outside_landmarks(document, work), length(&remaining))),
+        Err(document) => {
+            let remaining_len = text_length_outside_landmarks(&document, work);
+            Some((outside_landmarks(document, work), remaining_len))
+        }
     }
 }
 
@@ -81,25 +85,33 @@ pub(crate) fn main_text_length(
     extractor: &dyn Extractor,
     work: &CountedWork,
 ) -> usize {
-    let remaining = text_outside_landmarks(&tree, work);
-    if length(&remaining) == 0 {
+    if !has_text_outside_landmarks(&tree, work) {
         return 0;
     }
     work.count(Row::PageShareReadabilityRuns);
-    extractor
-        .main_content(tree, url)
-        .map(|found| length(&found.text))
-        .filter(|found| *found > 0)
-        .unwrap_or_else(|| length(&remaining))
+    match extractor.try_main_text_keeping(tree, url) {
+        MainText::Found(text) => length(&text),
+        MainText::Missed(document) => text_length_outside_landmarks(&document, work),
+        MainText::ConsumesDocument(document) => {
+            let remaining = text_length_outside_landmarks(&document, work);
+            extractor
+                .main_text(document, url)
+                .map(|text| length(&text))
+                .filter(|found| *found > 0)
+                .unwrap_or(remaining)
+        }
+    }
 }
 
 /// The text of `tree`'s main content, the page at `url`, found by
-/// `extractor`, with every run of white space made one space and none at
-/// either end, and its title, collapsed as `metadata.title` is (ASCII
-/// white space alone, as the HTML Standard reads a title); an empty text
-/// when it has no main content. The main-content step consumes the tree, the last reader of the
-/// page as it was served (ADR 0138), with its fallback as the formats read
-/// it, and no copy: the fallback's text is read before it.
+/// `extractor` (raw, before whitespace collapsing so callers such as
+/// [`crate::signature`] can stream words directly into SHA-256), and its
+/// title, collapsed as `metadata.title` is (ASCII white space alone, as the
+/// HTML Standard reads a title); an empty text when it has no main content.
+/// The main-content step consumes the tree, the last reader of the page as
+/// it was served (ADR 0138), with its fallback as the formats read it, and
+/// no copy: steps that keep the tree answer it on a miss with no copy, and
+/// steps that consume it in place read the fallback text first.
 pub(crate) fn title_and_main_text_of(
     tree: ParsedHtml,
     url: &str,
@@ -111,24 +123,22 @@ pub(crate) fn title_and_main_text_of(
             .select_matcher(&work.literal_selector(Row::PageSelectorCompilations, "head title"))
             .text(),
     );
-    let remaining = text_outside_landmarks(&tree, work);
-    if length(&remaining) == 0 {
+    if !has_text_outside_landmarks(&tree, work) {
         return (title, String::new());
     }
     work.count(Row::PageReadabilityRuns);
-    let text = extractor
-        .main_content(tree, url)
-        .map(|found| found.text)
-        .filter(|text| length(text) > 0)
-        .unwrap_or(remaining);
-    (title, spaced(&text))
-}
-
-/// `text` with each run of white space, Unicode's included, made one
-/// space, none at either end: a reader sees a no-break space in a page's
-/// text as any other.
-fn spaced(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let text = match extractor.try_main_text_keeping(tree, url) {
+        MainText::Found(text) => text,
+        MainText::Missed(document) => text_outside_landmarks(&document, work),
+        MainText::ConsumesDocument(document) => {
+            let remaining = text_outside_landmarks(&document, work);
+            extractor
+                .main_text(document, url)
+                .filter(|text| has_non_whitespace(text))
+                .unwrap_or(remaining)
+        }
+    };
+    (title, text)
 }
 
 /// The length of `text`, white space aside, in characters.
@@ -136,29 +146,74 @@ fn length(text: &str) -> usize {
     text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
-/// The text of `tree`'s body outside its navigation landmarks and what no
-/// person reads, in document order, read without removing anything.
-fn text_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> String {
+/// Walks text nodes of `tree`'s body outside its navigation landmarks and
+/// what no person reads, in document order, without removing anything.
+fn visit_text_outside_landmarks(
+    tree: &ParsedHtml,
+    work: &CountedWork,
+    mut visit: impl FnMut(&str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let not_content = work.literal_selector(Row::PageSelectorCompilations, NOT_CONTENT);
     let landmarks = work.literal_selector(Row::PageSelectorCompilations, "header, footer");
     let sectioning = work.literal_selector(Row::PageSelectorCompilations, SECTIONING);
     let body = tree.select_matcher(&work.literal_selector(Row::PageSelectorCompilations, "body"));
-    let mut text = String::new();
     // Depth first, by hand: a page's tree can be deeper than a thread's
     // stack allows a recursion.
     let mut next: Vec<NodeRef<'_>> = body.nodes().iter().rev().copied().collect();
     while let Some(node) = next.pop() {
         if node.is_text() {
+            let mut stopped = false;
             node.query(|tree_node| {
-                if let NodeData::Text { ref contents } = tree_node.data {
-                    text.push_str(contents);
+                if let NodeData::Text { ref contents } = tree_node.data
+                    && visit(contents).is_break()
+                {
+                    stopped = true;
                 }
             });
+            if stopped {
+                return ControlFlow::Break(());
+            }
         } else if node.is_element() && !is_landmark(&node, (&not_content, &landmarks, &sectioning))
         {
             next.extend(node.children_it(true));
         }
     }
+    ControlFlow::Continue(())
+}
+
+/// Whether `tree`'s body holds any non-whitespace text outside its
+/// navigation landmarks, exiting on the first non-whitespace character
+/// without allocating a string.
+fn has_text_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> bool {
+    visit_text_outside_landmarks(tree, work, |chunk| {
+        if has_non_whitespace(chunk) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// The non-whitespace character count of `tree`'s body outside its
+/// navigation landmarks, computed without allocating a string.
+fn text_length_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> usize {
+    let mut total = 0;
+    let _ = visit_text_outside_landmarks(tree, work, |chunk| {
+        total += length(chunk);
+        ControlFlow::Continue(())
+    });
+    total
+}
+
+/// The text of `tree`'s body outside its navigation landmarks and what no
+/// person reads, in document order, read without removing anything.
+fn text_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> String {
+    let mut text = String::new();
+    let _ = visit_text_outside_landmarks(tree, work, |chunk| {
+        text.push_str(chunk);
+        ControlFlow::Continue(())
+    });
     text
 }
 

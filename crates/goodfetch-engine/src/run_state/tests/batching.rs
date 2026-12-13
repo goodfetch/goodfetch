@@ -918,3 +918,62 @@ fn default_batch_syncs_each_and_configured_interval_syncs_on_commit_interval() {
     assert_eq!(idle_extra_txs, 0);
     assert_eq!(early_during_interval, 0);
 }
+
+/// A `seal()` coalesced into the same writer group as a failing write or
+/// failing batch commit receives the storage error, never `Ok(())` (#4884).
+///
+/// Covers: row:RT-03, story:3-25
+#[rstest::rstest]
+#[case::batched_group_interrupted(Durability::BATCH, false)]
+#[case::batched_commit_full(Durability::BATCH, true)]
+#[case::per_attempt_commit_full(Durability::FULL, true)]
+fn a_seal_coalesced_with_a_failing_group_receives_the_failure(
+    #[case] durability: Durability,
+    #[case] fail_commit: bool,
+) {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(
+        &env.unique_name(&format!("coalesced-seal-{fail_commit}")),
+        env.seed(),
+    )
+    .unwrap();
+    let opts = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        ..options(durability)
+    };
+    let path = env.folder().join("run.sqlite");
+
+    let (write_result, seal_result) = with_writer_options(&env, &opts, async |state| {
+        state.write(insert(0)).await.unwrap();
+        if fail_commit {
+            vfs.fail_at(vfs.operations(), IoFault::Full);
+        }
+        if fail_commit {
+            let write = state.reserve().await.unwrap().write(insert(1));
+            let seal = state.seal();
+            tokio::join!(write, seal)
+        } else {
+            let write = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, |connection| {
+                    GroupInterruption::DiskFull.run(connection)
+                });
+            let seal = state.seal();
+            tokio::join!(write, seal)
+        }
+    });
+    vfs.free_space();
+
+    let reader = open_reader(&path, Some(vfs.name())).unwrap();
+    assert_eq!(items(&reader).unwrap(), vec![0]);
+    assert!(
+        matches!(write_result, Err(RunStateError::Storage { .. })),
+        "write must fail with Storage: {write_result:?}"
+    );
+    assert!(
+        matches!(seal_result, Err(RunStateError::Storage { .. })),
+        "coalesced seal must fail with Storage, never Ok(()): {seal_result:?}"
+    );
+}

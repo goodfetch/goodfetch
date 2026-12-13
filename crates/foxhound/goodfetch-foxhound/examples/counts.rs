@@ -75,8 +75,10 @@
 //! cells, nor at `fast`. The cells at `batch` (`default`), `off` and `full`
 //! are each made two calls once their crawl started that no page will make
 //! again, a `key_value_store.set` outside a handler and a `run.add_seed` of
-//! a duplicate: `F2.batches` is the batches the writer sealed before their
-//! pages or their interval, less one for each such call, per Run.
+//! a duplicate: those explicit one-off calls seal under `BatchSeal::OneOff`
+//! separately from early seals, so `F2.batches` directly counts the batches
+//! the writer sealed early before their planned pages, bytes, or interval
+//! triggers, per Run.
 //!
 //! `F3.lease_reads` divides by the leases, a page's and a sitemap's, of the
 //! cells at a level that batches attempts whose memory budget holds their

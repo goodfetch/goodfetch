@@ -1100,6 +1100,11 @@ impl RunState {
         } else {
             self.stored.prune_frontier();
             let _ = self.kept.whole(|| self.stored.frontier_bytes());
+            let _ = self.revisits.holds_whole(|| {
+                self.stored
+                    .frontier_bytes()
+                    .saturating_add(self.kept.bytes())
+            });
         }
         Ok(())
     }

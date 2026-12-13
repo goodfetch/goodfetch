@@ -3,27 +3,23 @@
 //! interface (spec #4746, ticket #4780; ADR 0142).
 #![expect(
     clippy::disallowed_methods,
-    reason = "tests use loopback TCP, synthetic /proc files, and independent read-only SQLite inspection outside any Shared path (ADR 0140)"
+    reason = "tests use async loopback TCP, synthetic /proc files, and independent read-only SQLite inspection outside any Shared path (ADR 0140)"
 )]
 #![expect(
     clippy::disallowed_types,
-    reason = "integration tests use a loopback HTTP server and atomic shutdown flag on no loom path"
+    reason = "integration tests use atomic flags and mutexes on no loom path"
 )]
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use goodfetch_counted_work::{BatchSealCounts, CountedWork, Row};
-use goodfetch_engine::clock::Clock;
 use goodfetch_engine::governor::System;
 use goodfetch_engine::metrics::{METER, Metrics};
 use goodfetch_engine::run_state::RunStateOptions;
@@ -33,6 +29,9 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rstest::rstest;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use super::{
     Reply, crawl_on, default_dependencies, dependencies, engine_with, page_of, run_folder,
@@ -43,6 +42,15 @@ use super::{
 const FIRST_RECORD_BYTES: usize = 19_654;
 
 const MIB: u64 = 1 << 20;
+
+/// Yields to the current-thread Tokio runtime so ready in-memory tasks
+/// (writer, delivery loop, governor sampler) complete pending turns without
+/// advancing the paused clock or sleeping on real wall time.
+async fn yield_turns() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
 
 /// Builds a JSON object whose compact `serde_json::to_string` encoding is
 /// exactly `exact_bytes` UTF-8 bytes long.
@@ -55,38 +63,73 @@ fn record_of_exact_bytes(tag: &str, exact_bytes: usize) -> Value {
     value
 }
 
-/// Two-page loopback HTTP server serving `/root` immediately and holding
-/// `/leaf` until `release` is sent.
+async fn read_http_path(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = [0_u8; 4096];
+    let mut total = 0;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let req = String::from_utf8_lossy(&buf[..total]);
+    req.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_owned()
+}
+
+/// Async two-page loopback HTTP server on the test's Tokio runtime serving
+/// `/root` immediately and holding `/leaf` via `oneshot` barriers without
+/// OS threads or clock sleeps.
 struct LoopbackTwoPage {
     port: u16,
-    leaf_arrived: mpsc::Receiver<()>,
-    release_leaf: Option<mpsc::Sender<()>>,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    leaf_arrived: Option<oneshot::Receiver<()>>,
+    release_leaf: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl LoopbackTwoPage {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (arrived_tx, arrived_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_thread = Arc::clone(&shutdown);
-        let handle = std::thread::spawn(move || {
-            serve_two_pages(&listener, &arrived_tx, release_rx, &shutdown_thread);
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            serve_two_pages(listener, arrived_tx, release_rx).await;
         });
         Self {
             port,
-            leaf_arrived: arrived_rx,
+            leaf_arrived: Some(arrived_rx),
             release_leaf: Some(release_tx),
-            shutdown,
-            handle: Some(handle),
+            task,
         }
     }
 
     fn url(&self, path: &str) -> String {
         format!("http://loopback.test:{}{}", self.port, path)
+    }
+
+    async fn wait_for_leaf(
+        &mut self,
+        client: &mut super::Client,
+        handle: &mut impl FnMut(&Value) -> Reply,
+    ) {
+        let arrived = self
+            .leaf_arrived
+            .take()
+            .expect("invariant: wait_for_leaf called once");
+        client
+            .drive_until(arrived, handle)
+            .await
+            .expect("loopback server signaled /leaf");
+        yield_turns().await;
     }
 
     fn release(&mut self) {
@@ -96,50 +139,33 @@ impl LoopbackTwoPage {
     }
 }
 
-fn serve_two_pages(
-    listener: &TcpListener,
-    arrived_tx: &mpsc::Sender<()>,
-    release_rx: mpsc::Receiver<()>,
-    shutdown: &AtomicBool,
+async fn serve_two_pages(
+    listener: TcpListener,
+    arrived_tx: oneshot::Sender<()>,
+    release_rx: oneshot::Receiver<()>,
 ) {
     let mut served = 0_u8;
+    let mut arrived_tx = Some(arrived_tx);
     let mut release_rx = Some(release_rx);
-    while served < 2 && !shutdown.load(Ordering::Acquire) {
-        let Ok((mut stream, _)) = listener.accept() else {
+    while served < 2 {
+        let Ok((mut stream, _)) = listener.accept().await else {
             break;
         };
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let mut buf = [0_u8; 4096];
-        let mut total = 0;
-        while total < buf.len() {
-            match stream.read(&mut buf[total..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    total += n;
-                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-            }
-        }
-        let req = String::from_utf8_lossy(&buf[..total]);
-        let path = req
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/");
+        let path = read_http_path(&mut stream).await;
         if path == "/robots.txt" {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
             continue;
         }
         let body = if path == "/leaf" {
-            let _ = arrived_tx.send(());
+            if let Some(tx) = arrived_tx.take() {
+                let _ = tx.send(());
+            }
             if let Some(rx) = release_rx.take() {
-                let _ = rx.recv();
+                let _ = rx.await;
             }
             "<!doctype html><html><body>leaf</body></html>"
         } else {
@@ -150,19 +176,15 @@ fn serve_two_pages(
             body.len(),
             body
         );
-        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.write_all(resp.as_bytes()).await;
         served += 1;
     }
 }
 
 impl Drop for LoopbackTwoPage {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
         self.release();
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.task.abort();
     }
 }
 
@@ -285,13 +307,6 @@ fn loopback_start(run_id: &str, seed_urls: &[&str], run_state: Value) -> Value {
     start
 }
 
-/// System-clock [`goodfetch_engine::Dependencies`] for loopback TCP tests.
-fn system_deps(env: &TestEnv, options: RunStateOptions) -> goodfetch_engine::Dependencies {
-    let mut deps = default_dependencies(env, options);
-    deps.clock = Clock::system();
-    deps
-}
-
 fn open_ro(run_sqlite: &Path) -> Connection {
     Connection::open_with_flags(
         run_sqlite,
@@ -342,55 +357,6 @@ fn independent_work_items(run_sqlite: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn wait_for_held_leaf(
-    client: &mut super::Client,
-    run_id: &str,
-    server: &LoopbackTwoPage,
-    handle: &mut impl FnMut(&Value) -> Reply,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if server.leaf_arrived.try_recv().is_ok() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for /leaf");
-        let _ = client
-            .call("run.progress", json!({ "run_id": run_id }), handle)
-            .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-async fn wait_for_committed_records(
-    run_sqlite: &Path,
-    expected_count: usize,
-    timeout: Duration,
-) -> Vec<usize> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let records = independent_committed_records(run_sqlite);
-        if records.len() >= expected_count || Instant::now() >= deadline {
-            return records;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-async fn wait_for_memory_drop(
-    registry: &prometheus::Registry,
-    before: f64,
-    timeout: Duration,
-) -> f64 {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let current = metric_value(registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
-        if current < before || Instant::now() >= deadline {
-            return current;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-}
-
 /// Hold the leaf response on a real two-page loopback crawl. With pages and
 /// interval thresholds off, a first 19,654-byte Record crosses 1,024 and 2,048
 /// byte thresholds and is visible to an independent read-only connection while
@@ -407,17 +373,17 @@ fn first_record_visibility_follows_byte_threshold_while_leaf_is_held(
     #[case] expected_visible_while_held: bool,
 ) {
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let root_url = server.url("/root");
-    let leaf_url = server.url("/leaf");
     let run_id = format!("byte-threshold-{threshold_bytes}");
     let run_sqlite = run_folder(&env, &run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
     let ((observed_while_held, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let root_url = server.url("/root");
+            let leaf_url = server.url("/leaf");
             let root_for_handler = root_url.clone();
             let leaf_for_handler = leaf_url.clone();
             let mut handle = move |params: &Value| {
@@ -448,13 +414,8 @@ fn first_record_visibility_follows_byte_threshold_while_leaf_is_held(
                 json!({ "batch": { "pages": "none", "interval": "none", "bytes": threshold_bytes } }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, &run_id, &server, &mut handle).await;
-            let visible = if expected_visible_while_held {
-                wait_for_committed_records(&run_sqlite, 1, Duration::from_secs(2)).await
-            } else {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                independent_committed_records(&run_sqlite)
-            };
+            server.wait_for_leaf(client, &mut handle).await;
+            let visible = independent_committed_records(&run_sqlite);
             server.release();
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
@@ -483,7 +444,7 @@ fn staged_visibility_calls(params: &Value) -> Vec<(&'static str, Value)> {
     vec![
         (
             "run.add_seed",
-            json!({ "run_id": run_id, "seed": { "url": "https://shop.test/staged-seed", "label": "page" }, "attempt": attempt }),
+            json!({ "run_id": run_id, "seed": { "url": "http://loopback.test/staged-seed", "label": "page" }, "attempt": attempt }),
         ),
         (
             "key_value_store.set",
@@ -516,84 +477,23 @@ fn staged_visibility_calls(params: &Value) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Stage a seed and key under a handler Lease, read that key, inspect
-/// committed lists, counts, errors and outcomes, make a separate program-level
-/// write, and fail the attempt. Only the keyed read sees staged state; the
-/// separate write waits for its own commit under the effective sync policy and
-/// survives; observing progress neither forces a seal nor establishes a
-/// recovery point (spec #4746, #4780; ADR 0142).
-///
-/// Covers: operation:key_value_store.get, operation:key_value_store.keys,
-/// operation:run.add_seed, operation:run.progress, operation:run.outcomes,
-/// operation:run.failed_requests, operation:dataset.page
-#[test]
-fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_failure() {
-    let env = TestEnv::new();
-    let vfs = CountingVfs::register();
-    let run_id = "staged-visibility";
-    let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
-    let options = RunStateOptions {
-        vfs: Some(vfs.name().to_owned()),
-        ..RunStateOptions::default()
-    };
+struct StagedVisibilityObserved {
+    replies: Vec<Value>,
+    outcomes_replied_while_in_flight: bool,
+    outcomes_replied_after_progress: bool,
+    progress_standalone: Value,
+    progress_delta: (u64, u64, bool),
+    items_after_progress: Vec<(String, String)>,
+    sync_before_finish: u64,
+    sync_final: u64,
+    finished: Value,
+    outcomes: Value,
+    failed: Value,
+}
 
-    let ((replies, sync_before, sync_final, finished, outcomes, failed), _) = crawl_on(
-        &super::engine(),
-        || system_deps(&env, options.clone()),
-        async |client| {
-            let mut handle = |params: &Value| {
-                Reply::Calls(
-                    staged_visibility_calls(params),
-                    Box::new(Reply::Fails("handler_failed", false)),
-                )
-            };
-            let started = client
-                .call(
-                    "crawl.start",
-                    json!({
-                        "run_id": run_id,
-                        "seeds": [{ "url": "https://shop.test/page/1", "label": "page" }],
-                        "labels": { "page": {} },
-                        "settings": {
-                            "crawl": { "handler": { "concurrency": 1 }, "retry": { "max": 0, "handler_failed": false } },
-                            "run_state": { "batch": { "pages": "none", "interval": "none", "bytes": 65_536, "sync": "each" } }
-                        }
-                    }),
-                    &mut handle,
-                )
-                .await;
-            assert!(started["result"].is_object(), "{started}");
-            let sync_before = vfs.syncs();
-            let progress = client
-                .call("run.progress", json!({ "run_id": run_id }), &mut handle)
-                .await;
-            assert!(progress["result"].is_object());
-            let finished = client
-                .call("run.finish", json!({ "run_id": run_id }), &mut handle)
-                .await;
-            let sync_final = vfs.syncs();
-            let outcomes = client
-                .call("run.outcomes", json!({ "run_id": run_id }), &mut handle)
-                .await;
-            let failed = client
-                .call(
-                    "run.failed_requests",
-                    json!({ "run_id": run_id }),
-                    &mut handle,
-                )
-                .await;
-            (
-                client.replies.clone(),
-                sync_before,
-                sync_final,
-                finished,
-                outcomes,
-                failed,
-            )
-        },
-    );
-
-    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+fn assert_staged_visibility(observed: &StagedVisibilityObserved, run_sqlite: &Path) {
+    let replies = &observed.replies;
+    assert_eq!(observed.finished["result"]["lifecycle"], json!("finished"));
     assert_eq!(replies[2]["result"]["value"], json!("from_handler"));
     assert_eq!(replies[3]["result"]["value"], Value::Null);
     assert_eq!(replies[4]["result"]["count"], json!(0));
@@ -605,7 +505,8 @@ fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_fa
     );
     assert_eq!(
         replies[6]["result"]["seeds"].as_array().map(Vec::len),
-        Some(1)
+        Some(2),
+        "staged seed must not appear in committed run.seeds while in flight"
     );
     assert!(
         replies[7]["result"]["failed_requests"]
@@ -613,23 +514,177 @@ fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_fa
             .is_none_or(Vec::is_empty)
     );
     assert_eq!(replies[10]["result"]["value"], json!("survives"));
-    assert!(sync_final > sync_before);
+    assert!(
+        !observed.outcomes_replied_while_in_flight,
+        "run.outcomes must observe 0 committed outcomes while attempt is in flight or unsealed (even after program_k commits)"
+    );
+    assert!(
+        !observed.outcomes_replied_after_progress,
+        "standalone run.progress must not commit outcomes to live run.outcomes"
+    );
     assert_eq!(
-        outcomes["result"]["outcomes"][0]["error"]["code"],
+        observed.progress_standalone["result"]["requests"]["failed"],
+        json!(1),
+        "standalone run.progress must reflect in-memory failed count: {}",
+        observed.progress_standalone
+    );
+    assert_eq!(
+        observed.progress_delta,
+        (0, 0, true),
+        "standalone run.progress must add 0 syncs, 0 writer transactions, and 0 batch seals"
+    );
+    assert_eq!(
+        observed
+            .items_after_progress
+            .iter()
+            .find(|(url, _)| url.ends_with("/root"))
+            .map(|(_, status)| status.as_str()),
+        Some("leased"),
+        "program_k committed the claim while standalone run.progress must not seal /root's failed outcome: {:?}",
+        observed.items_after_progress
+    );
+    assert!(observed.sync_final > observed.sync_before_finish);
+    assert_eq!(
+        observed.outcomes["result"]["outcomes"][0]["error"]["code"],
         json!("handler_failed")
     );
     assert_eq!(
-        failed["result"]["requests"].as_array().map(Vec::len),
+        observed.failed["result"]["requests"]
+            .as_array()
+            .map(Vec::len),
         Some(1)
     );
     assert_eq!(
-        independent_committed_kvs(&run_sqlite),
+        independent_committed_kvs(run_sqlite),
         vec![("program_k".to_owned(), "\"survives\"".to_owned())]
     );
+    let final_items = independent_work_items(run_sqlite);
     assert_eq!(
-        independent_work_items(&run_sqlite),
-        vec![("https://shop.test/page/1".to_owned(), "failed".to_owned())]
+        final_items
+            .iter()
+            .map(|(url, status)| (
+                url.rsplit('/').next().unwrap_or(url.as_str()),
+                status.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("root", "failed"), ("leaf", "succeeded")]
     );
+}
+
+/// Stage a seed and key under a handler Lease, read that key, inspect
+/// committed lists, counts, errors and outcomes, make a separate program-level
+/// write, and fail the attempt. Only the keyed read sees staged state; the
+/// separate write waits for its own commit under the effective sync policy and
+/// survives; a live `run.outcomes` observer stays pending while staged work is
+/// in flight and while the failed outcome sits unsealed in the open batch; and
+/// a standalone `run.progress` while the failed attempt sits in an unsealed
+/// batch forces zero syncs, zero writer transactions, and zero seals and
+/// establishes no recovery point (spec #4746, #4780; ADR 0142).
+///
+/// Covers: operation:key_value_store.get, operation:key_value_store.keys,
+/// operation:run.add_seed, operation:run.progress, operation:run.outcomes,
+/// operation:run.failed_requests, operation:dataset.page
+#[test]
+fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_failure() {
+    let env = TestEnv::new();
+    let vfs = CountingVfs::register();
+    let (_registry, _provider, metrics, work) = metrics_rig();
+    let run_id = "staged-visibility";
+    let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        ..RunStateOptions::default()
+    };
+    let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
+
+    let (observed, _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, options.clone()),
+        async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
+            let root_for_handler = root_url.clone();
+            let mut handle = move |params: &Value| {
+                if page_of(params) == root_for_handler {
+                    Reply::Calls(
+                        staged_visibility_calls(params),
+                        Box::new(Reply::Fails("handler_failed", false)),
+                    )
+                } else {
+                    Reply::Records(Vec::new())
+                }
+            };
+            let mut start = loopback_start(
+                run_id,
+                &[&root_url, &leaf_url],
+                json!({ "batch": { "pages": "none", "interval": "none", "bytes": 65_536, "sync": "each" } }),
+            );
+            start["settings"]["crawl"]["retry"] = json!({ "max": 0, "handler_failed": false });
+            let started = client.call("crawl.start", start, &mut handle).await;
+            assert!(started["result"].is_object(), "{started}");
+
+            client
+                .send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "outcomes-live",
+                    "method": "run.outcomes",
+                    "params": { "run_id": run_id },
+                }))
+                .await;
+
+            server.wait_for_leaf(client, &mut handle).await;
+            let outcomes_replied_while_in_flight = client
+                .extra_replies
+                .iter()
+                .any(|reply| reply["id"] == json!("outcomes-live"));
+            let syncs_before_progress = vfs.syncs();
+            let txs_before_progress = work.read(Row::RunTransactions);
+            let seals_before_progress = work.batch_seals();
+            let progress_standalone = client
+                .call("run.progress", json!({ "run_id": run_id }), &mut handle)
+                .await;
+            let progress_delta = (
+                vfs.syncs() - syncs_before_progress,
+                work.read(Row::RunTransactions) - txs_before_progress,
+                work.batch_seals() == seals_before_progress,
+            );
+            let outcomes_replied_after_progress = client
+                .extra_replies
+                .iter()
+                .any(|reply| reply["id"] == json!("outcomes-live"));
+            let items_after_progress = independent_work_items(&run_sqlite);
+
+            let sync_before_finish = vfs.syncs();
+            server.release();
+            let finished = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handle)
+                .await;
+            let sync_final = vfs.syncs();
+            let outcomes = client.wait_for_reply("outcomes-live", &mut handle).await;
+            let failed = client
+                .call(
+                    "run.failed_requests",
+                    json!({ "run_id": run_id }),
+                    &mut handle,
+                )
+                .await;
+            StagedVisibilityObserved {
+                replies: client.replies.clone(),
+                outcomes_replied_while_in_flight,
+                outcomes_replied_after_progress,
+                progress_standalone,
+                progress_delta,
+                items_after_progress,
+                sync_before_finish,
+                sync_final,
+                finished,
+                outcomes,
+                failed,
+            }
+        },
+    );
+
+    assert_staged_visibility(&observed, &run_sqlite);
 }
 
 /// A zero-record attempt with no staged work contributes 0 bytes and does not
@@ -639,17 +694,17 @@ fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_fa
 #[test]
 fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let root_url = server.url("/root");
-    let leaf_url = server.url("/leaf");
     let run_id = "zero-record-attempt";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
     let ((items_while_held, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let root_url = server.url("/root");
+            let leaf_url = server.url("/leaf");
             let mut handle = |_: &Value| Reply::Records(Vec::new());
             let start = loopback_start(
                 run_id,
@@ -657,8 +712,7 @@ fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
                 json!({ "batch": { "pages": "none", "interval": "none", "bytes": 1 } }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.wait_for_leaf(client, &mut handle).await;
             let items = independent_work_items(&run_sqlite);
             server.release();
             let finished = client
@@ -686,17 +740,17 @@ fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
 #[test]
 fn staged_kv_work_crosses_byte_threshold_once_on_commit() {
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let root_url = server.url("/root");
-    let leaf_url = server.url("/leaf");
     let run_id = "staged-kv-bytes";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
     let ((kvs_while_held, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let root_url = server.url("/root");
+            let leaf_url = server.url("/leaf");
             let root_for_handler = root_url.clone();
             let mut handle = move |params: &Value| {
                 if page_of(params) == root_for_handler {
@@ -726,15 +780,8 @@ fn staged_kv_work_crosses_byte_threshold_once_on_commit() {
                 json!({ "batch": { "pages": "none", "interval": "none", "bytes": 1_024 } }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let kvs = loop {
-                let kvs = independent_committed_kvs(&run_sqlite);
-                if !kvs.is_empty() || Instant::now() >= deadline {
-                    break kvs;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            };
+            server.wait_for_leaf(client, &mut handle).await;
+            let kvs = independent_committed_kvs(&run_sqlite);
             server.release();
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
@@ -859,9 +906,6 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
 ) {
     let env = TestEnv::new();
     let vfs = CountingVfs::register();
-    let mut server = LoopbackTwoPage::start();
-    let root_url = server.url("/root");
-    let leaf_url = server.url("/leaf");
     let run_sqlite = run_folder(&env, name).join("run.sqlite");
     let (_registry, _provider, metrics, work) = metrics_rig();
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
@@ -869,7 +913,7 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
     let ((visible, txs_first, syncs_first, reader_extra_txs, finished), _) = crawl_on(
         &engine,
         || {
-            system_deps(
+            default_dependencies(
                 &env,
                 RunStateOptions {
                     vfs: Some(vfs.name().to_owned()),
@@ -878,6 +922,9 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
             )
         },
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let root_url = server.url("/root");
+            let leaf_url = server.url("/leaf");
             let root_for_handler = root_url.clone();
             let mut handle = move |params: &Value| {
                 if page_of(params) == root_for_handler {
@@ -890,8 +937,8 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
                 loopback_start(name, &[&root_url, &leaf_url], json!({ "batch": batch_cfg }));
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             let (tx_start, sync_start) = (work.read(Row::RunTransactions), vfs.syncs());
-            wait_for_held_leaf(client, name, &server, &mut handle).await;
-            let visible = wait_for_committed_records(&run_sqlite, 1, Duration::from_secs(2)).await;
+            server.wait_for_leaf(client, &mut handle).await;
+            let visible = independent_committed_records(&run_sqlite);
             let txs_first = work.read(Row::RunTransactions) - tx_start;
             let syncs_first = vfs.syncs() - sync_start;
 
@@ -928,28 +975,29 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
 #[test]
 fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let root_url = server.url("/root");
-    let leaf_url = server.url("/leaf");
     let run_id = "timer-only";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
     let ((before_timer, after_timer, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let root_url = server.url("/root");
+            let leaf_url = server.url("/leaf");
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "ok" })]);
             let start = loopback_start(
                 run_id,
                 &[&root_url, &leaf_url],
-                json!({ "batch": { "pages": "none", "interval": 250, "bytes": "none" } }),
+                json!({ "batch": { "pages": "none", "interval": 10_000, "bytes": "none" } }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
+            server.wait_for_leaf(client, &mut handle).await;
             let before_timer = independent_committed_records(&run_sqlite);
-            let after_timer =
-                wait_for_committed_records(&run_sqlite, 1, Duration::from_secs(2)).await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            yield_turns().await;
+            let after_timer = independent_committed_records(&run_sqlite);
             server.release();
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
@@ -973,15 +1021,15 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
 fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_outcome_barriers() {
     // 1. All-disabled with positive budget + one-off program write barrier.
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
     let run_id = "all-disabled-one-off";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
     let ((before_one_off, after_one_off, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "ok" })]);
             let start = loopback_start(
                 run_id,
@@ -992,8 +1040,7 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.wait_for_leaf(client, &mut handle).await;
             let before = independent_committed_records(&run_sqlite);
             let set = client
                 .call(
@@ -1017,15 +1064,15 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
 
     // 2. per_attempt: true with budget=0 + all thresholds none preserves claim & outcome barriers.
     let env2 = TestEnv::new();
-    let mut server2 = LoopbackTwoPage::start();
-    let (root2, leaf2) = (server2.url("/root"), server2.url("/leaf"));
     let run_id2 = "per-attempt-barriers";
     let run_sqlite2 = run_folder(&env2, run_id2).join("run.sqlite");
     let engine2 = engine_with(goodfetch_fetch_tier::FetchTiers::new());
     let ((items_held, records_held, finished2), _) = crawl_on(
         &engine2,
-        || system_deps(&env2, RunStateOptions::default()),
+        || default_dependencies(&env2, RunStateOptions::default()),
         async |client| {
+            let mut server2 = LoopbackTwoPage::start().await;
+            let (root2, leaf2) = (server2.url("/root"), server2.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "ok" })]);
             let start = loopback_start(
                 run_id2,
@@ -1037,7 +1084,7 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id2, &server2, &mut handle).await;
+            server2.wait_for_leaf(client, &mut handle).await;
             let items = independent_work_items(&run_sqlite2);
             let records = independent_committed_records(&run_sqlite2);
             server2.release();
@@ -1072,16 +1119,16 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
 #[test]
 fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
     let env = TestEnv::new();
-    let mut server = LoopbackTwoPage::start();
-    let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
     let run_id = "exhaustion-all-none";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
 
     let ((visible_after_overshoot, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let root_for_handler = root_url.clone();
             let mut handle = move |params: &Value| {
                 if page_of(params) == root_for_handler {
@@ -1099,8 +1146,8 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            let visible = wait_for_committed_records(&run_sqlite, 1, Duration::from_secs(2)).await;
+            server.wait_for_leaf(client, &mut handle).await;
+            let visible = independent_committed_records(&run_sqlite);
             server.release();
             let finished = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
@@ -1121,11 +1168,9 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
 #[test]
 fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
     let env = TestEnv::new();
-    configure_governor(&env, 25);
+    configure_governor(&env, 1_000);
     let proc = SyntheticProc::new(&env, "proc-all-none", 64 * MIB);
     let (registry, _provider, metrics, _) = metrics_rig();
-    let mut server = LoopbackTwoPage::start();
-    let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
     let run_id = "pressure-all-none";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new())
@@ -1134,8 +1179,10 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
 
     let ((before_pressure, after_pressure, mem_before, mem_after, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "small" })]);
             let start = loopback_start(
                 run_id,
@@ -1146,16 +1193,19 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.wait_for_leaf(client, &mut handle).await;
             let before = independent_committed_records(&run_sqlite);
             let mem_before =
                 metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
 
             proc.set_used(230 * MIB);
-            let after = wait_for_committed_records(&run_sqlite, 1, Duration::from_secs(3)).await;
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                yield_turns().await;
+            }
+            let after = independent_committed_records(&run_sqlite);
             let mem_after =
-                wait_for_memory_drop(&registry, mem_before, Duration::from_secs(2)).await;
+                metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
 
             server.release();
             let finished = client
@@ -1179,11 +1229,9 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
 #[test]
 fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal() {
     let env = TestEnv::new();
-    configure_governor(&env, 25);
+    configure_governor(&env, 1_000);
     let proc = SyntheticProc::new(&env, "proc-active-trigger", 64 * MIB);
     let (registry, _provider, metrics, _) = metrics_rig();
-    let mut server = LoopbackTwoPage::start();
-    let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
     let run_id = "pressure-active-trigger";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new())
@@ -1192,8 +1240,10 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
 
     let ((mem_before, mem_after, records_under_pressure, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackTwoPage::start().await;
+            let (root_url, leaf_url) = (server.url("/root"), server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "unsealed" })]);
             let start = loopback_start(
                 run_id,
@@ -1204,14 +1254,17 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, run_id, &server, &mut handle).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.wait_for_leaf(client, &mut handle).await;
             let mem_before =
                 metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
 
             proc.set_used(230 * MIB);
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                yield_turns().await;
+            }
             let mem_after =
-                wait_for_memory_drop(&registry, mem_before, Duration::from_secs(3)).await;
+                metric_value(&registry, "goodfetch_run_state_memory_bytes").unwrap_or(0.0);
             let records_under_pressure = independent_committed_records(&run_sqlite);
 
             server.release();
@@ -1310,63 +1363,41 @@ fn zero_budget_with_active_trigger_reads_both_committed_and_pending_state() {
     assert_eq!(independent_committed_records(&run_sqlite).len(), 2);
 }
 
-/// Reusable multi-page loopback HTTP server that serves `/p1` immediately and
-/// gates `/p2`, `/p3`, `/p4` one by one so tests can inspect committed SQLite
-/// state and batch-seal counts between independent real byte seals.
+/// Reusable async multi-page loopback HTTP server on the test's Tokio runtime
+/// that serves `/p1` immediately and gates `/p2`, `/p3`, `/p4` one by one via
+/// async channels so tests inspect committed SQLite state and batch-seal counts
+/// between independent real byte seals without OS threads or clock sleeps.
 struct LoopbackGated {
     port: u16,
-    arrived: mpsc::Receiver<String>,
-    release: mpsc::Sender<()>,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    arrived: async_mpsc::UnboundedReceiver<String>,
+    release: async_mpsc::UnboundedSender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl LoopbackGated {
-    fn start(total_pages: usize) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn start(total_pages: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (arrived_tx, arrived_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_thread = Arc::clone(&shutdown);
-        let handle = std::thread::spawn(move || {
+        let (arrived_tx, arrived_rx) = async_mpsc::unbounded_channel();
+        let (release_tx, mut release_rx) = async_mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
             let mut served = 0_usize;
-            while served < total_pages && !shutdown_thread.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = listener.accept() else {
+            while served < total_pages {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                if shutdown_thread.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut buf = [0_u8; 4096];
-                let mut total = 0;
-                while total < buf.len() {
-                    match stream.read(&mut buf[total..]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            total += n;
-                            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let req = String::from_utf8_lossy(&buf[..total]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_owned();
+                let path = read_http_path(&mut stream).await;
                 if path == "/robots.txt" {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
                     continue;
                 }
                 if path != "/p1" {
                     let _ = arrived_tx.send(path.clone());
-                    let _ = release_rx.recv();
+                    let _ = release_rx.recv().await;
                 }
                 let body = format!("<!doctype html><html><body>{path}</body></html>");
                 let resp = format!(
@@ -1374,7 +1405,7 @@ impl LoopbackGated {
                     body.len(),
                     body
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(resp.as_bytes()).await;
                 served += 1;
             }
         });
@@ -1382,13 +1413,26 @@ impl LoopbackGated {
             port,
             arrived: arrived_rx,
             release: release_tx,
-            shutdown,
-            handle: Some(handle),
+            task,
         }
     }
 
     fn url(&self, path: &str) -> String {
         format!("http://loopback.test:{}{}", self.port, path)
+    }
+
+    async fn wait_for_path(
+        &mut self,
+        client: &mut super::Client,
+        expected_path: &str,
+        handle: &mut impl FnMut(&Value) -> Reply,
+    ) {
+        let path = client
+            .drive_until(self.arrived.recv(), handle)
+            .await
+            .expect("gated server sent path");
+        assert_eq!(path, expected_path);
+        yield_turns().await;
     }
 
     fn release_next(&self) {
@@ -1398,38 +1442,7 @@ impl LoopbackGated {
 
 impl Drop for LoopbackGated {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        for _ in 0..8 {
-            let _ = self.release.send(());
-        }
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-async fn wait_for_gated_path(
-    client: &mut super::Client,
-    run_id: &str,
-    server: &LoopbackGated,
-    expected_path: &str,
-    handle: &mut impl FnMut(&Value) -> Reply,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(path) = server.arrived.try_recv() {
-            assert_eq!(path, expected_path);
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {expected_path}"
-        );
-        let _ = client
-            .call("run.progress", json!({ "run_id": run_id }), handle)
-            .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        self.task.abort();
     }
 }
 
@@ -1445,22 +1458,22 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
     // Part 1: Three independent real byte seals during one crawl.
     let env = TestEnv::new();
     let (_registry, _provider, metrics, work) = metrics_rig();
-    let server = LoopbackGated::start(4);
-    let urls = [
-        server.url("/p1"),
-        server.url("/p2"),
-        server.url("/p3"),
-        server.url("/p4"),
-    ];
-    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
     let run_id = "three-byte-seals";
     let run_sqlite = run_folder(&env, run_id).join("run.sqlite");
     let engine = engine_with(goodfetch_fetch_tier::FetchTiers::new()).with_metrics(metrics);
 
     let ((mid_seals, finished), _) = crawl_on(
         &engine,
-        || system_deps(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
+            let mut server = LoopbackGated::start(4).await;
+            let urls = [
+                server.url("/p1"),
+                server.url("/p2"),
+                server.url("/p3"),
+                server.url("/p4"),
+            ];
+            let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
             let mut handle = |params: &Value| {
                 let url = page_of(params);
                 if url.ends_with("/p4") {
@@ -1479,13 +1492,8 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             let mut mid_seals = Vec::new();
             for (expected_records, gate_path) in [(1, "/p2"), (2, "/p3"), (3, "/p4")] {
-                wait_for_gated_path(client, run_id, &server, gate_path, &mut handle).await;
-                let visible = wait_for_committed_records(
-                    &run_sqlite,
-                    expected_records,
-                    Duration::from_secs(3),
-                )
-                .await;
+                server.wait_for_path(client, gate_path, &mut handle).await;
+                let visible = independent_committed_records(&run_sqlite);
                 assert_eq!(
                     visible.len(),
                     expected_records,
@@ -1533,8 +1541,6 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
 fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
     let early_env = TestEnv::new();
     let (_reg2, _prov2, metrics2, work2) = metrics_rig();
-    let mut server2 = LoopbackTwoPage::start();
-    let (r_url, l_url) = (server2.url("/root"), server2.url("/leaf"));
     let early_run_id = "third-early-seal";
     let ckpt = early_env.folder().join("mid-early.sqlite");
     let ckpt_loc = ckpt.display().to_string();
@@ -1542,8 +1548,10 @@ fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
 
     let (finished2, _) = crawl_on(
         &engine2,
-        || system_deps(&early_env, RunStateOptions::default()),
+        || default_dependencies(&early_env, RunStateOptions::default()),
         async |client| {
+            let mut server2 = LoopbackTwoPage::start().await;
+            let (r_url, l_url) = (server2.url("/root"), server2.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![json!({ "page": "tiny" })]);
             let start = loopback_start(
                 early_run_id,
@@ -1553,7 +1561,7 @@ fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
-            wait_for_held_leaf(client, early_run_id, &server2, &mut handle).await;
+            server2.wait_for_leaf(client, &mut handle).await;
             let taken = client
                 .call(
                     "run.checkpoint",
@@ -1618,7 +1626,7 @@ fn keep_alive_shared_one_off_commit_and_repeated_empty_drain() {
                     outcomes["result"]["outcomes"][0]["kind"],
                     json!("succeeded")
                 );
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                yield_turns().await;
                 let after_drain = work.batch_seals();
 
                 let (kv, seed) = client
@@ -1677,14 +1685,12 @@ fn keep_alive_shared_one_off_commit_and_repeated_empty_drain() {
 fn default_batch_reports_and_enforces_effective_sync_each() {
     let each_env = TestEnv::new();
     let each_vfs = CountingVfs::register();
-    let mut each_server = LoopbackTwoPage::start();
-    let (e_root, e_leaf) = (each_server.url("/root"), each_server.url("/leaf"));
     let each_sqlite = run_folder(&each_env, "sync-each").join("run.sqlite");
     let each_engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
     let ((each_explain, each_syncs_added), _) = crawl_on(
         &each_engine,
         || {
-            system_deps(
+            default_dependencies(
                 &each_env,
                 RunStateOptions {
                     vfs: Some(each_vfs.name().to_owned()),
@@ -1693,6 +1699,8 @@ fn default_batch_reports_and_enforces_effective_sync_each() {
             )
         },
         async |client| {
+            let mut each_server = LoopbackTwoPage::start().await;
+            let (e_root, e_leaf) = (each_server.url("/root"), each_server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![record_of_exact_bytes("r", 18_000)]);
             let explained = client
                 .call(
@@ -1711,8 +1719,8 @@ fn default_batch_reports_and_enforces_effective_sync_each() {
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             let syncs_before_byte_seal = each_vfs.syncs();
-            wait_for_held_leaf(client, "sync-each", &each_server, &mut handle).await;
-            let visible = wait_for_committed_records(&each_sqlite, 1, Duration::from_secs(3)).await;
+            each_server.wait_for_leaf(client, &mut handle).await;
+            let visible = independent_committed_records(&each_sqlite);
             assert_eq!(visible.len(), 1);
             let syncs_added = each_vfs.syncs() - syncs_before_byte_seal;
             each_server.release();
@@ -1747,18 +1755,16 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
     std::fs::create_dir_all(&int_folder).unwrap();
     std::fs::write(
         int_folder.join("configuration.toml"),
-        "version = \"0.1\"\n\n[settings]\nrun_state.durability = \"batch\"\nrun_state.batch.sync = \"interval\"\nrun_state.commit_interval = 250\n",
+        "version = \"0.1\"\n\n[settings]\nrun_state.durability = \"batch\"\nrun_state.batch.sync = \"interval\"\nrun_state.commit_interval = 10000\n",
     )
     .unwrap();
     let int_vfs = CountingVfs::register();
-    let mut int_server = LoopbackTwoPage::start();
-    let (i_root, i_leaf) = (int_server.url("/root"), int_server.url("/leaf"));
     let int_sqlite = run_folder(&int_env, "sync-interval").join("run.sqlite");
     let int_engine = engine_with(goodfetch_fetch_tier::FetchTiers::new());
     let ((int_explain, syncs_at_seal, syncs_after_interval), _) = crawl_on(
         &int_engine,
         || {
-            system_deps(
+            default_dependencies(
                 &int_env,
                 RunStateOptions {
                     vfs: Some(int_vfs.name().to_owned()),
@@ -1767,6 +1773,8 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
             )
         },
         async |client| {
+            let mut int_server = LoopbackTwoPage::start().await;
+            let (i_root, i_leaf) = (int_server.url("/root"), int_server.url("/leaf"));
             let mut handle = |_: &Value| Reply::Records(vec![record_of_exact_bytes("r", 18_000)]);
             let explained = client
                 .call(
@@ -1786,16 +1794,17 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
                         "interval": "none",
                         "bytes": 16_384,
                     },
-                    "commit_interval": 250,
+                    "commit_interval": 10_000,
                 }),
             );
             assert!(client.call("crawl.start", start, &mut handle).await["result"].is_object());
             let syncs_after_start = int_vfs.syncs();
-            wait_for_held_leaf(client, "sync-interval", &int_server, &mut handle).await;
-            let visible = wait_for_committed_records(&int_sqlite, 1, Duration::from_secs(3)).await;
+            int_server.wait_for_leaf(client, &mut handle).await;
+            let visible = independent_committed_records(&int_sqlite);
             assert_eq!(visible.len(), 1);
             let syncs_at_seal = int_vfs.syncs() - syncs_after_start;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            yield_turns().await;
             let syncs_after_interval = int_vfs.syncs() - syncs_after_start;
             int_server.release();
             let _ = client
@@ -1821,7 +1830,7 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
             .iter()
             .find(|e| e["key"] == "run_state.commit_interval")
             .unwrap()["value"],
-        json!(250)
+        json!(10_000)
     );
     assert_eq!(
         syncs_at_seal, 0,
@@ -1864,12 +1873,17 @@ fn off_durability_clean_stop_abrupt_crash_and_live_checkpoint_recovery_with_deli
         &clean_engine_1,
         || dependencies(&clean_env, RunStateOptions::default()),
         async |client| {
-            let mut handle = |params: &Value| {
+            let (b_started_tx, b_started_rx) = oneshot::channel();
+            let mut b_started_tx = Some(b_started_tx);
+            let mut handle = move |params: &Value| {
                 let url = page_of(params);
                 if url == seed_a {
                     clean_log_1.lock().unwrap().push("A".to_owned());
                     Reply::Records(vec![json!({ "id": "A" })])
                 } else {
+                    if let Some(tx) = b_started_tx.take() {
+                        let _ = tx.send(());
+                    }
                     Reply::Silent
                 }
             };
@@ -1889,21 +1903,11 @@ fn off_durability_clean_stop_abrupt_crash_and_live_checkpoint_recovery_with_deli
                 )
                 .await;
             assert!(started["result"].is_object(), "{started}");
-            loop {
-                let _ = client
-                    .call(
-                        "run.progress",
-                        json!({ "run_id": "off-clean" }),
-                        &mut handle,
-                    )
-                    .await;
-                if !clean_log_1.lock().unwrap().is_empty() {
-                    // Let A's attempt outcome reach the open batch before pausing.
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            client
+                .drive_until(b_started_rx, &mut handle)
+                .await
+                .expect("handler observed seed B after A settled");
+            yield_turns().await;
             let paused = client
                 .call("run.pause", json!({ "run_id": "off-clean" }), &mut handle)
                 .await;
@@ -1964,12 +1968,17 @@ fn seed_abrupt_off_crawl_with_checkpoint(
         &super::engine(),
         || dependencies(crash_env, RunStateOptions::default()),
         async |client| {
-            let mut handle = |params: &Value| {
+            let (b_started_tx, b_started_rx) = oneshot::channel();
+            let mut b_started_tx = Some(b_started_tx);
+            let mut handle = move |params: &Value| {
                 let url = page_of(params);
                 if url == seed_a {
                     acks_1.lock().unwrap().push("A".to_owned());
                     Reply::Records(vec![json!({ "id": "A" })])
                 } else {
+                    if let Some(tx) = b_started_tx.take() {
+                        let _ = tx.send(());
+                    }
                     Reply::Silent
                 }
             };
@@ -1991,23 +2000,25 @@ fn seed_abrupt_off_crawl_with_checkpoint(
                     .await["result"]
                     .is_object()
             );
-            loop {
-                let taken = client
-                    .call(
-                        "run.checkpoint",
-                        json!({ "run_id": "off-abrupt", "location": ckpt_loc }),
-                        &mut handle,
-                    )
-                    .await;
-                assert!(taken["result"].is_object(), "{taken}");
-                let items = independent_work_items(crash_ckpt);
-                if items.iter().any(|(u, s)| u == seed_a && s == "succeeded")
-                    && items.iter().any(|(u, s)| u == seed_b && s != "succeeded")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            client
+                .drive_until(b_started_rx, &mut handle)
+                .await
+                .expect("handler observed seed B after A settled");
+            yield_turns().await;
+            let taken = client
+                .call(
+                    "run.checkpoint",
+                    json!({ "run_id": "off-abrupt", "location": ckpt_loc }),
+                    &mut handle,
+                )
+                .await;
+            assert!(taken["result"].is_object(), "{taken}");
+            let items = independent_work_items(crash_ckpt);
+            assert!(
+                items.iter().any(|(u, s)| u == seed_a && s == "succeeded")
+                    && items.iter().any(|(u, s)| u == seed_b && s != "succeeded"),
+                "live checkpoint must capture A succeeded and B pending/leased: {items:?}"
+            );
             let _ = client
                 .call("run.pause", json!({ "run_id": "off-abrupt" }), &mut handle)
                 .await;
@@ -2182,12 +2193,14 @@ fn record_notifications_for(arrivals: &[(Value, tokio::time::Instant)], id: &str
 fn spawn_ro_reader_thread(
     path: std::path::PathBuf,
     stop: Arc<AtomicBool>,
+    started_tx: std::sync::mpsc::Sender<()>,
 ) -> std::thread::JoinHandle<usize> {
     std::thread::spawn(move || {
         let conn = open_ro(&path);
         let mut prev = 0_usize;
         let mut reads = 0_usize;
-        while !stop.load(Ordering::Acquire) {
+        let mut started_tx = Some(started_tx);
+        loop {
             let count: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM records WHERE dataset = 'pages'",
@@ -2202,7 +2215,13 @@ fn spawn_ro_reader_thread(
             );
             prev = count;
             reads += 1;
-            std::thread::sleep(Duration::from_millis(2));
+            if let Some(tx) = started_tx.take() {
+                let _ = tx.send(());
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
         }
         reads
     })
@@ -2219,6 +2238,7 @@ async fn attach_observers(
     Option<(Connection, usize)>,
 ) {
     let mut handles = Vec::new();
+    let mut readies = Vec::new();
     match observers {
         ReaderObservers::Count(reader_count) => {
             for idx in 0..reader_count {
@@ -2238,10 +2258,18 @@ async fn attach_observers(
                         "params": { "id": stream_id, "credits": 100 },
                     }))
                     .await;
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 handles.push(spawn_ro_reader_thread(
                     run_sqlite.to_owned(),
                     Arc::clone(stop),
+                    ready_tx,
                 ));
+                readies.push(ready_rx);
+            }
+            // Wait synchronously without parking Tokio's paused timer driver so
+            // virtual time stays at 0 and leases cannot auto-advance to expiry.
+            for ready_rx in readies {
+                let _ = ready_rx.recv();
             }
             (handles, None)
         }
@@ -2270,7 +2298,6 @@ async fn attach_observers(
 
 async fn drain_reader_streams(
     client: &mut super::Client,
-    run_id: &str,
     observers: ReaderObservers,
     handle: &mut impl FnMut(&Value) -> Reply,
 ) -> (usize, Vec<usize>) {
@@ -2289,17 +2316,16 @@ async fn drain_reader_streams(
         ReaderObservers::PausedConsumer => vec!["paused-reader".to_owned()],
     };
     if !expected_ids.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !expected_ids
-            .iter()
-            .all(|id| record_notifications_for(&client.arrivals, id) == 6)
-        {
-            assert!(Instant::now() < deadline, "timed out draining run.records");
-            let _ = client
-                .call("run.outcomes", json!({ "run_id": run_id }), handle)
-                .await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        client
+            .wait_for_arrivals(
+                |arrivals| {
+                    expected_ids
+                        .iter()
+                        .all(|id| record_notifications_for(arrivals, id) == 6)
+                },
+                handle,
+            )
+            .await;
     }
     (
         paused_while_paused,
@@ -2354,7 +2380,7 @@ fn run_crawl_with_observers(observers: ReaderObservers) -> (u64, u64, BatchSealC
                 .call("run.finish", json!({ "run_id": run_id }), &mut handle)
                 .await;
             stop.store(true, Ordering::Release);
-            let stream_counts = drain_reader_streams(client, &run_id, observers, &mut handle).await;
+            let stream_counts = drain_reader_streams(client, observers, &mut handle).await;
             let paused_snapshot = paused_conn.map(|(conn, initial)| {
                 let while_paused: i64 = conn
                     .query_row(
@@ -2434,4 +2460,160 @@ fn concurrent_readers_and_paused_consumer_never_block_crawl_or_force_extra_commi
         assert_eq!(txs, base_txs, "{label}: zero extra writer transactions");
         assert_eq!(seals, base_seals, "{label}: zero extra batch seals");
     }
+}
+
+/// On a Continuous crawl with all batch thresholds set to `none` and a tight
+/// memory budget, `enforce_memory_budget` evicts `revisits.whole` once the
+/// budget is exceeded instead of re-sealing on every subsequent attempt
+/// (ADR 0142).
+///
+/// Covers: setting:crawl.continuous.enabled, setting:run_state.memory.budget
+#[test]
+fn continuous_all_none_spills_revisits_whole_instead_of_resealing_every_attempt() {
+    let env = TestEnv::new();
+    let (_registry, _provider, metrics, work) = metrics_rig();
+    let engine = super::engine().with_metrics(metrics);
+    let run_id = "continuous-revisits-evict";
+    let seeds: Vec<Value> = (1..=12)
+        .map(|i| json!({ "url": format!("https://shop.test/c{i}"), "label": "page" }))
+        .collect();
+
+    let (finished, _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let mut handle = |params: &Value| {
+                let url = page_of(params);
+                if url.ends_with("/c1")
+                    || url.ends_with("/c2")
+                    || url.ends_with("/c3")
+                    || url.ends_with("/c4")
+                    || url.ends_with("/c5")
+                    || url.ends_with("/c6")
+                {
+                    Reply::Records(vec![record_of_exact_bytes(&url, 1_500)])
+                } else {
+                    Reply::Fails("handler_failed", false)
+                }
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds,
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 3_600_000 },
+                                        "change_check": "none",
+                                    }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "handler": { "concurrency": 1 },
+                                "retry": { "max": 0, "handler_failed": false },
+                            },
+                            "run_state": {
+                                // Holds Frontier + initial revisits, then triggers budget enforcement
+                                // which must spill `revisits.whole` rather than re-sealing on c7..c12.
+                                "memory": { "budget": 4_096 },
+                                "batch": { "pages": "none", "interval": "none", "bytes": "none" },
+                            },
+                        },
+                    }),
+                    &mut handle,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handle)
+                .await
+        },
+    );
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    let seals = work.batch_seals();
+    // 12 attempts: at most 1 startup + 2-3 budget seals + drain/stop — never
+    // one extra seal for every remaining attempt (c7..c12).
+    assert!(
+        seals.early <= 6,
+        "revisits.whole must spill once over budget rather than re-sealing on every attempt: {seals:?}"
+    );
+}
+
+/// Reopening an ended crawl via `run.retry_failed` records its re-admission
+/// write under `BatchSeal::OneOff` rather than charging an early seal on
+/// `F2.batches` (ADR 0140, #4781).
+///
+/// Covers: operation:run.retry_failed, story:3-25
+#[test]
+fn stopped_reopened_retry_failed_counts_as_one_off_not_early() {
+    let env = TestEnv::new();
+    let run_id = "retry-failed-one-off";
+
+    let (first_finished, _) = crawl_on(
+        &super::engine(),
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let mut handle = |_: &Value| Reply::Fails("handler_failed", false);
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": [{ "url": "https://shop.test/retry-1", "label": "page" }],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": { "handler": { "concurrency": 1 }, "retry": { "max": 0, "handler_failed": false } },
+                            "run_state": { "batch": { "pages": 1_000, "interval": "none", "bytes": "none" } },
+                        },
+                    }),
+                    &mut handle,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handle)
+                .await
+        },
+    );
+    assert_eq!(first_finished["result"]["lifecycle"], json!("finished"));
+
+    let (_registry, _provider, metrics, work) = metrics_rig();
+    let engine = super::engine().with_metrics(metrics);
+    let ((retried, second_finished), _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let mut handle = |_: &Value| Reply::Records(vec![json!({ "retried": true })]);
+            let retried = client
+                .call("run.retry_failed", json!({ "run_id": run_id }), &mut handle)
+                .await;
+            let finished = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handle)
+                .await;
+            (retried, finished)
+        },
+    );
+    assert_eq!(retried["result"]["readmitted"], json!(1), "{retried}");
+    assert_eq!(second_finished["result"]["lifecycle"], json!("finished"));
+    let seals = work.batch_seals();
+    assert_eq!(
+        seals.one_off, 1,
+        "stopped/reopened run.retry_failed must classify its readmission write as BatchSeal::OneOff: {seals:?}"
+    );
+    assert_eq!(
+        seals.planned, 0,
+        "reopened retry_failed crawl below thresholds must not count planned seals: {seals:?}"
+    );
+    assert_eq!(
+        seals.early,
+        work.read(Row::RunBatches),
+        "early seals must reconcile 1:1 with Row::RunBatches without including the one-off retry write: {seals:?}"
+    );
 }

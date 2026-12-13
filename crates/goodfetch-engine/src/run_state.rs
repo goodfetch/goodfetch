@@ -57,7 +57,7 @@ use goodfetch_protocol::run::durability::{
     BATCH_BYTES, BATCH_INTERVAL_MS, BATCH_PAGES, BatchThreshold, MEMORY_BUDGET, SYNC_EACH,
     SYNC_INTERVAL, SYNC_NEVER, SYNC_OFF,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Reads additional [`goodfetch_protocol::run::LimitScope`]s stored inside an
@@ -1686,13 +1686,19 @@ impl Writer {
             }
         };
         if self.batching.is_some() {
-            self.batch(group, ticked, last, sent);
-            self.seal(seals);
+            match self.batch(group, ticked, last, sent) {
+                Ok(()) => self.seal(seals),
+                Err(error) => {
+                    for seal in seals {
+                        seal(None).0(Err(error.clone()));
+                    }
+                }
+            }
         } else {
-            self.commit_each(group, ticked, last, sent);
+            let result = self.commit_each(group, ticked, last, sent);
             // Each write committed in its group, answered once it did.
             for seal in seals {
-                seal(None).0(Ok(()));
+                seal(None).0(result.clone());
             }
         }
         if sent.already_full() && !last {
@@ -1723,7 +1729,13 @@ impl Writer {
 
     /// Commits `group` in a transaction of its own, each attempt a batch of
     /// its own (`run_state.batch.per_attempt`).
-    fn commit_each(&mut self, group: Vec<Queued>, ticked: bool, last: bool, sent: SentSync) {
+    fn commit_each(
+        &mut self,
+        group: Vec<Queued>,
+        ticked: bool,
+        last: bool,
+        sent: SentSync,
+    ) -> Result<(), RunStateError> {
         let mut planned = match &self.interval {
             Some(interval) => interval.plan(ticked, last),
             None => self.deferral.plan(&group),
@@ -1733,13 +1745,13 @@ impl Writer {
         let idle =
             group.is_empty() && !self.interval.as_ref().is_some_and(|interval| interval.owed);
         if idle {
-            return;
+            return Ok(());
         }
         let synced_stop = match self.synced_stop(last, sent.already_full()) {
             Ok(synced) => synced,
             Err(error) => {
                 self.fail_group(group, last, &error);
-                return;
+                return Err(error);
             }
         };
         let clean = self.marked && synced_stop;
@@ -1749,17 +1761,17 @@ impl Writer {
             declare: self.deferral.declaring(planned.declare),
             clean,
         };
-        if let Some(declared) = commit_group(
+        let declared = commit_group(
             on,
             &self.path,
             (self.epoch, marks),
             group,
             last,
             &self.signals,
-        ) {
-            self.deferral.committed(planned, declared);
-            self.committed(planned.synced, last);
-        }
+        )?;
+        self.deferral.committed(planned, declared);
+        self.committed(planned.synced, last);
+        Ok(())
     }
 
     /// Determines whether `group` holds an Effect's sent mark that must sync
@@ -2202,6 +2214,24 @@ fn open_file(
     Ok(connection)
 }
 
+/// Whether `connection` holds an `unclean` mark written at
+/// `run_state.durability: off`, returning `Ok(false)` when no `unclean` table
+/// exists yet (a file with no schema yet, or a Run that never ran at `off`).
+pub(crate) fn has_unclean_mark(connection: &Connection) -> rusqlite::Result<bool> {
+    let exists = connection
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unclean'")?
+        .query_row([], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Ok(false);
+    }
+    connection
+        .prepare_cached("SELECT count(*) FROM unclean")?
+        .query_row([], |row| row.get::<_, i64>(0))
+        .map(|marks| marks > 0)
+}
+
 /// Whether the run file at `path`, opened through the VFS `vfs`, is one a
 /// crash left at `off` (ADR 0138): it holds the "unclean" mark, or it is
 /// damaged and the Run's Durability level is `durability`, `off`, at which
@@ -2222,10 +2252,7 @@ pub(crate) fn unclean(
     // the file stays as its writer left it.
     let marked = opened.and_then(|connection| {
         sqlite_store::no_checkpoint_on_close(&connection)?;
-        connection
-            .prepare_cached("SELECT count(*) FROM unclean")?
-            .query_row([], |row| row.get::<_, i64>(0))
-            .map(|marks| marks > 0)
+        has_unclean_mark(&connection)
     });
     match marked {
         Ok(marked) => Ok(marked),
@@ -2236,8 +2263,6 @@ pub(crate) fn unclean(
             {
                 Ok(true)
             }
-            // A file of no table yet, or of a Run that never ran at `off`.
-            _ if error.to_string().starts_with("no such table") => Ok(false),
             _ => Err(sqlite_error(path, &error)),
         },
     }
@@ -2389,9 +2414,8 @@ fn commit_group(
     group: Vec<QueuedWrite>,
     last: bool,
     signals: &Signals,
-) -> Option<bool> {
+) -> Result<bool, RunStateError> {
     let grouped = u64::try_from(group.len().saturating_sub(1)).unwrap_or(u64::MAX);
-    let mut declared = None;
     let watch = signals.watch();
     let running = Running {
         connection,
@@ -2399,12 +2423,11 @@ fn commit_group(
         watch,
     };
     let ending = signals.ending();
-    let (completions, committed) = match commit_writes(running, ending, (epoch, marks), group) {
+    let (completions, outcome) = match commit_writes(running, ending, (epoch, marks), group) {
         Ok((completions, declaring)) => {
-            declared = Some(declaring);
             signals.work.count_many(Row::RunTransactions, grouped);
             signals.commits.send_modify(|count| *count += 1);
-            (completions, Ok(()))
+            (completions, Ok(declaring))
         }
         Err((completions, error)) => {
             if !last && matches!(error, RunStateError::Storage { .. }) {
@@ -2415,10 +2438,11 @@ fn commit_group(
             (completions, Err(error))
         }
     };
+    let committed = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
     for completion in completions {
         completion(committed.clone());
     }
-    declared
+    outcome
 }
 
 impl Signals {
@@ -2587,8 +2611,13 @@ fn is_fsync_error(error: &rusqlite::Error) -> bool {
 /// `hdr.mxFrame` by a failed `xSync`, rewriting page 1 with its unchanged
 /// `user_version` at `synchronous=OFF` to break the orphaned cumulative WAL
 /// checksum chain without changing logical data or calling `xSync`, then
-/// restoring `synchronous=FULL`.
+/// restoring the connection's prior `synchronous` level.
 fn discard_unsynced_wal_tail(connection: &Connection) {
+    let Ok(prior_synchronous) =
+        connection.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+    else {
+        return;
+    };
     let Ok(version) =
         connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
     else {
@@ -2606,7 +2635,7 @@ fn discard_unsynced_wal_tail(connection: &Connection) {
     if !connection.is_autocommit() {
         roll_back(connection);
     }
-    let _ = connection.pragma_update(None, "synchronous", "FULL");
+    let _ = connection.pragma_update(None, "synchronous", prior_synchronous);
 }
 
 /// Rolls back the transaction open on `connection`. SQLite may have rolled

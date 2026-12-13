@@ -887,15 +887,24 @@ impl PartitionHandoffs {
 }
 
 /// The delivery loop's turn once nothing is in flight: it ends a stopped
+/// Governor memory-pressure watch receiver threaded through the delivery loop
+/// and its idle waits so transitions between `deliver` and `waited` are never
+/// missed or observed redundantly.
+type PressureWatch = tokio::sync::watch::Receiver<(
+    goodfetch_protocol::governor::GovernorLevel,
+    Option<goodfetch_protocol::governor::PressureSource>,
+)>;
+
 /// Run, waits for a Connection while none serves, and otherwise asks the
 /// work items whether to admit more, wait, or drain the Run.
 async fn idled(
     (run, resolved): (&CrawlRun, &Resolved),
     (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
-    (maintenance, mut websub): (
+    (maintenance, mut websub, pressure): (
         Option<&ContinuousMaintenance>,
         Option<&mut websub::WebSubManager>,
+        &mut PressureWatch,
     ),
     (halt, starved): (Option<Halt>, bool),
 ) -> Idled {
@@ -928,7 +937,7 @@ async fn idled(
                 servers,
                 arrivals,
                 in_flight,
-                websub.as_deref_mut(),
+                (websub.as_deref_mut(), pressure),
                 (false, None),
             )
             .await,
@@ -951,7 +960,7 @@ async fn idled(
                     servers,
                     arrivals,
                     in_flight,
-                    (maintenance, websub),
+                    (maintenance, websub, pressure),
                 )
                 .await,
             )
@@ -1330,7 +1339,7 @@ async fn deliver(
             }
             let state = (&mut admission, &mut state, &mut handoffs);
             let serving = (&mut *servers, &mut *arrivals, in_flight);
-            let continuous = (maintenance.as_ref(), websub.as_deref_mut());
+            let continuous = (maintenance.as_ref(), websub.as_deref_mut(), &mut pressure);
             match idled(
                 (run, effective_resolved.as_ref()),
                 state,
@@ -2700,9 +2709,10 @@ async fn drained(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    (maintenance, websub): (
+    (maintenance, websub, pressure): (
         Option<&ContinuousMaintenance>,
         Option<&mut websub::WebSubManager>,
+        &mut PressureWatch,
     ),
 ) -> Waited {
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
@@ -2768,7 +2778,7 @@ async fn drained(
             servers,
             arrivals,
             in_flight,
-            websub,
+            (websub, pressure),
             (true, wake_at),
         )
         .await;
@@ -2825,11 +2835,10 @@ async fn waited(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    mut websub: Option<&mut websub::WebSubManager>,
+    (mut websub, pressure): (Option<&mut websub::WebSubManager>, &mut PressureWatch),
     (until_finish, wake_at): (bool, Option<Instant>),
 ) -> Waited {
     let has_websub = websub.is_some();
-    let mut pressure = run.governor().share().sample_pressure();
     loop {
         tokio::select! {
             biased;

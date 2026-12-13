@@ -33,7 +33,7 @@ use sha2::{Digest as _, Sha256};
 use crate::durable;
 use crate::run_files::{self, CarryError};
 use crate::run_key::{self, StoredKey};
-use crate::run_state::{RunStateError, open_reader};
+use crate::run_state::{RunStateError, has_unclean_mark, open_reader};
 use crate::sqlite_store::{self, Access};
 
 /// The name of the Checkpoint the engine keeps in a Run's folder: the
@@ -130,7 +130,12 @@ fn write_with_source(
     source_kind: CheckpointSource,
 ) -> Result<Written, WriteError> {
     let reader = open_reader(source, vfs)?;
-    if source_kind == CheckpointSource::Offline && has_unclean_mark(&reader, source)? {
+    if source_kind == CheckpointSource::Offline
+        && has_unclean_mark(&reader).map_err(|error| RunStateError::Sqlite {
+            path: source.to_owned(),
+            message: error.to_string(),
+        })?
+    {
         return Err(WriteError::Source(RunStateError::Sqlite {
             path: source.to_owned(),
             message: "the run file holds an unclean mark from an abrupt exit at `run_state.durability: off` and cannot be copied into a Checkpoint".to_owned(),
@@ -148,25 +153,6 @@ fn write_with_source(
         run_epoch,
         journal_position,
     })
-}
-
-/// Whether `reader` holds an `unclean` mark written at `run_state.durability: off`.
-fn has_unclean_mark(reader: &Connection, path: &Path) -> Result<bool, RunStateError> {
-    let query = reader
-        .prepare_cached("SELECT count(*) FROM unclean")
-        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)));
-    match query {
-        Ok(marks) => Ok(marks > 0),
-        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-            if message.contains("no such table: unclean") =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(RunStateError::Sqlite {
-            path: path.to_owned(),
-            message: error.to_string(),
-        }),
-    }
 }
 
 /// Makes the Checkpoint at `checkpoint` the run file at `run_file`, opened

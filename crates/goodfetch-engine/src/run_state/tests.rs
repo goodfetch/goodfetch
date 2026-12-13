@@ -1994,3 +1994,56 @@ fn at_off_a_sent_mark_commits_without_syncing_and_fails_on_commit_error() {
     );
     assert_eq!(after_fail_rows, vec![1]);
 }
+
+/// `discard_unsynced_wal_tail` restores the connection's prior `PRAGMA synchronous`
+/// level (`NORMAL` stays `NORMAL`, `FULL` stays `FULL`) rather than hardcoding `FULL`.
+///
+/// Covers: story:3-25, story:3-27
+#[rstest::rstest]
+#[case::normal("NORMAL", 1)]
+#[case::full("FULL", 2)]
+fn discard_unsynced_wal_tail_restores_prior_synchronous_level(
+    #[case] pragma_name: &str,
+    #[case] expected_level: i64,
+) {
+    let env = TestEnv::new();
+    let path = env.folder().join(format!("wal-tail-{pragma_name}.sqlite"));
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    connection
+        .pragma_update(None, "synchronous", pragma_name)
+        .unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
+
+    super::discard_unsynced_wal_tail(&connection);
+
+    let after_level: i64 = connection
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    let after_version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(after_level, expected_level);
+    assert_eq!(after_version, 7);
+}
+
+/// Shared `has_unclean_mark` checks `sqlite_master` without English SQLite
+/// error matching: false with no `unclean` table, false with an empty table,
+/// and true once marked.
+///
+/// Covers: story:3-27, story:3-34
+#[test]
+fn has_unclean_mark_reports_absent_empty_and_marked_tables() {
+    let connection = Connection::open_in_memory().unwrap();
+    assert!(!super::has_unclean_mark(&connection).unwrap());
+    connection
+        .execute("CREATE TABLE unclean (id INTEGER PRIMARY KEY) STRICT", [])
+        .unwrap();
+    assert!(!super::has_unclean_mark(&connection).unwrap());
+    connection
+        .execute("INSERT INTO unclean (id) VALUES (1)", [])
+        .unwrap();
+    assert!(super::has_unclean_mark(&connection).unwrap());
+}

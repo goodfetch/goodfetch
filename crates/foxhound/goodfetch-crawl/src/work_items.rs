@@ -1007,20 +1007,9 @@ fn nothing_committed_reason(
 /// naming its Provenance: its request, how its document was fetched and
 /// the Clean-up rules the Run holds to; marks its work item succeeded and
 /// writes its outcome, ended at `ended_at`, when its lease is the one the
-/// run file holds; answers whether it did. Its ending counts in `changed`.
-#[cfg(test)]
-pub(crate) fn commit(
-    connection: &Connection,
-    id: &str,
-    lease_epoch: u64,
-    committed: Committed<'_>,
-    changed: &mut Changed,
-) -> rusqlite::Result<bool> {
-    commit_counting(connection, id, lease_epoch, committed, changed).map(|bytes| bytes.is_some())
-}
-
-/// As [`commit`], answering `Some(bytes)` with the accepted Record row bytes
-/// written when the lease still held, or `None` when the lease was lost.
+/// run file holds. Answers `Some(bytes)` with the accepted Record row bytes
+/// written when the lease still held, or `None` when the lease was lost. Its
+/// ending counts in `changed`.
 pub(crate) fn commit_counting(
     connection: &Connection,
     id: &str,

@@ -1,0 +1,62 @@
+name = "chrome-devtools-mcp"
+display_name = "Chrome DevTools MCP"
+ecosystem = "node"
+tier = "full"
+version = "1.16.0"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://github.com/ChromeDevTools/chrome-devtools-mcp"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "--dir", "{dir}", "install", "--frozen-lockfile"]
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[run_cmd.env]
+CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS = "1"
+
+[profiles.base_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Chrome DevTools MCP 1.16.0 headless Chromium over stdio MCP on canonical CHROME_BIN with mandatory --no-performance-crux --no-usage-statistics."
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Chrome DevTools MCP 1.16.0 headless Chromium over stdio MCP on canonical CHROME_BIN with mandatory --no-performance-crux --no-usage-statistics and matched viewport."
+
+[profiles.peak_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Chrome DevTools MCP 1.16.0 headless Chromium over stdio MCP with mandatory --no-performance-crux --no-usage-statistics."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Chrome DevTools MCP 1.16.0 headless Chromium over stdio MCP tuned for matched guarantees with mandatory --no-performance-crux --no-usage-statistics."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Chrome DevTools MCP is a Chromium MCP server, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Chrome DevTools MCP has no built-in multi-domain crawler frontier or robots.txt engine."

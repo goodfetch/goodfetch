@@ -1,0 +1,5 @@
+# License exceptions for the isolated Chrome DevTools MCP competitor side
+# (`chrome-devtools-mcp@1.16.0`, Apache-2.0; spec #4667, ticket #4671).
+# Every locked package currently satisfies ADR 0018's allowlist directly.
+
+package = []

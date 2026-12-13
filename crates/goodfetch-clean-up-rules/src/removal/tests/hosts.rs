@@ -15,7 +15,7 @@ use crate::generic::GENERIC_PROBE;
 use crate::list::List;
 use crate::matching::Choices;
 use crate::rules::{
-    ADS_GENERIC_HIDE, ANNOYANCES_GENERIC_HIDE, FilterLists, TRACKERS_GENERIC_HIDE,
+    ADS_GENERIC_HIDE, ANNOYANCES_GENERIC_HIDE, FilterLists, ListTexts, TRACKERS_GENERIC_HIDE,
     UNBREAK_GENERIC_HIDE,
 };
 
@@ -175,6 +175,128 @@ fn two_sets_of_lists_on_one_host_get_their_own_rule_lists() {
     assert_eq!(
         (work.read(Row::PageRuleListBuilds), hosts.entries()),
         (2, 2)
+    );
+}
+
+/// A cached host with no host-specific rules stays within `F1.host_cache_bytes`'s
+/// per-host budget (`705_536 / 1_024 = 689` bytes for B4 `many_hosts`'s 18-byte
+/// hostnames and 71-byte `sha256:` version digest).
+#[test]
+fn host_cache_per_host_footprint_stays_within_f1_budget() {
+    const F1_MANY_HOSTS_BYTES_PER_HOST: u64 = 705_536 / 1_024;
+    const VERSION: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    let hosts = HostCache::new(1_024);
+    let work = CountedWork::default();
+    let rules = super::super::Rules {
+        lists: &EMBEDDED,
+        version: VERSION,
+        choices: &every_list(),
+        hosts: &hosts,
+    };
+
+    let _ = clean(
+        super::super::remove,
+        ADS,
+        "http://h0000.article.test/sites/16/1",
+        rules,
+        &work,
+    );
+
+    assert_eq!(hosts.entries(), 1);
+    assert!(
+        hosts.bytes() <= F1_MANY_HOSTS_BYTES_PER_HOST,
+        "per-host cache footprint {} B exceeds F1 budget of {} B/host",
+        hosts.bytes(),
+        F1_MANY_HOSTS_BYTES_PER_HOST,
+    );
+}
+
+/// Live and removal-only generic selector exceptions — including one selector
+/// excepted across multiple lists — match the reference on both cache miss and
+/// cache hit, and their stored entries are accounted in `HostCache::bytes`.
+#[test]
+fn host_cache_applies_live_and_removal_only_generic_exceptions_across_lists() {
+    let lists = FilterLists::compile(&ListTexts {
+        ads: concat!(
+            "##div[data-ad-live]\n",
+            "##div[data-shared]\n",
+            "news.example#@#div[data-ad-live]\n",
+            "news.example#@#div[data-shared]\n",
+        ),
+        trackers: concat!("##div[data-shared]\n", "news.example#@#div[data-shared]\n",),
+        annoyances: concat!(
+            "! *** easylist:easylist_cookie/easylist_cookie_general_hide.txt ***\n",
+            "##div[data-cookie-kept]\n",
+            "##div[data-cookie-removed]\n",
+            "news.example#@#div[data-cookie-kept]\n",
+        ),
+        unbreak: "",
+    });
+    let html = page(concat!(
+        r#"<div data-ad-live>live</div>"#,
+        r#"<div data-shared>shared</div>"#,
+        r#"<div data-cookie-kept>cookie-kept</div>"#,
+        r#"<div data-cookie-removed>cookie-removed</div>"#,
+        r#"<p>kept</p>"#,
+    ));
+    let pages = [
+        ("https://news.example/first", html.as_str()),
+        ("https://news.example/second", html.as_str()),
+        ("https://site.example/first", html.as_str()),
+    ];
+    let hosts = HostCache::new(1_024);
+    let work = CountedWork::default();
+
+    let cleaned = clean_all(
+        super::super::remove,
+        &pages,
+        &lists,
+        &every_list(),
+        &hosts,
+        &work,
+    );
+
+    assert_eq!(
+        cleaned
+            .iter()
+            .map(|entry| entry.kept.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "A page live shared cookie-kept kept",
+            "A page live shared cookie-kept kept",
+            "A page kept",
+        ]
+    );
+    assert_eq!(cleaned, by_reference(&pages, &lists, &every_list()));
+    assert_eq!(
+        (work.read(Row::PageRuleListBuilds), hosts.entries()),
+        (2, 2)
+    );
+
+    let excepted_only = HostCache::new(1_024);
+    let _ = clean_all(
+        super::super::remove,
+        &pages[..1],
+        &lists,
+        &every_list(),
+        &excepted_only,
+        &CountedWork::default(),
+    );
+    let plain_only = HostCache::new(1_024);
+    let _ = clean_all(
+        super::super::remove,
+        &pages[2..3],
+        &lists,
+        &every_list(),
+        &plain_only,
+        &CountedWork::default(),
+    );
+    assert!(
+        excepted_only.bytes() > plain_only.bytes(),
+        "excepted host ({} B) should account for more bytes than plain host ({} B)",
+        excepted_only.bytes(),
+        plain_only.bytes(),
     );
 }
 

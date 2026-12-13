@@ -3,6 +3,7 @@
 //! (zero AGPL/GPL linked into Foxhound/Collie), and live Proving ground
 //! validation.
 
+mod agpl_containers;
 mod late_2026;
 
 use std::collections::BTreeSet;

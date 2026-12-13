@@ -36,6 +36,7 @@ use crate::competitor::{
     CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping, TargetOs,
     resolve_executable_on_path,
 };
+use crate::container_pod::{ContainerPodEvidence, merge_pod_evidence_into_usage};
 use crate::types::{
     CommandSpec, ExecutionClass, HostError, PageCacheMode, ProcessTreeUsage,
     RenderedLifetimeEvidence, RenderedPageEvidence, RunTermination,
@@ -381,6 +382,35 @@ pub fn run_cold_trial(
     page_cache: PageCacheMode,
     pinned_cores: &[u32],
 ) -> Result<AdapterTrialExecution, AdapterError> {
+    let (exec, _pod) = run_cold_trial_with_pod_evidence(
+        backend,
+        competitor,
+        profile,
+        spec,
+        page_cache,
+        pinned_cores,
+    )?;
+    Ok(exec)
+}
+
+/// Executes a single `cold` trial and also returns any out-of-process
+/// [`ContainerPodEvidence`] emitted alongside the adapter JSON output (`#4672`, `#4744`).
+///
+/// When `container_pod` evidence is present, its `sum(PSS)` and monotonic CPU
+/// usage are merged into the returned [`AdapterTrialExecution::usage`].
+///
+/// # Errors
+///
+/// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
+/// `HostBackend::run_workload` fails.
+pub fn run_cold_trial_with_pod_evidence(
+    backend: &dyn HostBackend,
+    competitor: &LoadedCompetitor,
+    profile: &ProfileMapping,
+    spec: &AdapterTrialSpec,
+    page_cache: PageCacheMode,
+    pinned_cores: &[u32],
+) -> Result<(AdapterTrialExecution, Option<ContainerPodEvidence>), AdapterError> {
     let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
 
     let temp_dir = TempDir::new().map_err(|source| AdapterError::Io {
@@ -428,22 +458,37 @@ pub fn run_cold_trial(
 
     let run = backend.run_workload(&cmd_spec)?;
 
-    let (output, diagnostic) = if out_path.is_file() {
+    let (output, pod_evidence, diagnostic) = if out_path.is_file() {
         match std::fs::read_to_string(&out_path) {
-            Ok(raw) => match serde_json::from_str::<AdapterTrialOutput>(&raw) {
-                Ok(parsed) => (Some(parsed), None),
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(raw_val) => {
+                    let pod_ev = raw_val.get("container_pod").and_then(|v| {
+                        serde_json::from_value::<ContainerPodEvidence>(v.clone()).ok()
+                    });
+                    match serde_json::from_value::<AdapterTrialOutput>(raw_val) {
+                        Ok(parsed) => (Some(parsed), pod_ev, None),
+                        Err(err) => (
+                            None,
+                            pod_ev,
+                            Some(format!("invalid JSON in cold adapter output: {err}")),
+                        ),
+                    }
+                }
                 Err(err) => (
+                    None,
                     None,
                     Some(format!("invalid JSON in cold adapter output: {err}")),
                 ),
             },
             Err(err) => (
                 None,
+                None,
                 Some(format!("failed reading cold output file: {err}")),
             ),
         }
     } else {
         (
+            None,
             None,
             Some(format!(
                 "cold adapter did not write `--out` file (termination={:?})",
@@ -452,14 +497,22 @@ pub fn run_cold_trial(
         )
     };
 
-    Ok(AdapterTrialExecution {
-        lifecycle: LifecycleKind::Cold,
-        termination: run.termination,
-        usage: run.usage,
-        surviving_children: run.surviving_children,
-        output,
-        diagnostic,
-    })
+    let usage = match &pod_evidence {
+        Some(pod_ev) => merge_pod_evidence_into_usage(run.usage, pod_ev),
+        None => run.usage,
+    };
+
+    Ok((
+        AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: run.termination,
+            usage,
+            surviving_children: run.surviving_children,
+            output,
+            diagnostic,
+        },
+        pod_evidence,
+    ))
 }
 
 /// Persistent symmetric `warm` NDJSON session (`run_cmd --warm`) with OS-native
@@ -614,6 +667,22 @@ impl WarmAdapterSession {
         attempt_id: &str,
         spec: &AdapterTrialSpec,
     ) -> Result<AdapterTrialExecution, AdapterError> {
+        let (exec, _pod) = self.run_trial_with_pod_evidence(attempt_id, spec)?;
+        Ok(exec)
+    }
+
+    /// Sends one `run` trial to the warm session and also returns any
+    /// out-of-process [`ContainerPodEvidence`] emitted alongside the adapter
+    /// JSON output (`#4672`, `#4744`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError`] if writing to stdin fails.
+    pub fn run_trial_with_pod_evidence(
+        &mut self,
+        attempt_id: &str,
+        spec: &AdapterTrialSpec,
+    ) -> Result<(AdapterTrialExecution, Option<ContainerPodEvidence>), AdapterError> {
         let mut sampler = self.containment.begin_trial(self.root_pid);
 
         let msg = WarmMessageIn::Run {
@@ -631,11 +700,9 @@ impl WarmAdapterSession {
             if now >= deadline {
                 let survivors = self.force_kill();
                 let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
-                return Ok(warm_timeout_execution(
-                    attempt_id,
-                    spec.timeout_ms,
-                    usage,
-                    survivors,
+                return Ok((
+                    warm_timeout_execution(attempt_id, spec.timeout_ms, usage, survivors),
+                    None,
                 ));
             }
             let slice = Duration::from_millis(15).min(deadline.saturating_duration_since(now));
@@ -650,15 +717,18 @@ impl WarmAdapterSession {
                     let usage = self
                         .containment
                         .finish_trial(self.root_pid, sampler, wall_seconds);
-                    return Ok(decode_warm_done_line(attempt_id, &raw_line, usage));
+                    return Ok(decode_warm_done_line_with_pod(attempt_id, &raw_line, usage));
                 }
                 Ok(Err(io_err)) => {
                     let survivors = self.force_kill();
                     let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
-                    return Ok(warm_pipe_failure(
-                        usage,
-                        survivors,
-                        format!("warm stdout read error: {io_err}"),
+                    return Ok((
+                        warm_pipe_failure(
+                            usage,
+                            survivors,
+                            format!("warm stdout read error: {io_err}"),
+                        ),
+                        None,
                     ));
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -671,10 +741,13 @@ impl WarmAdapterSession {
                 Err(RecvTimeoutError::Disconnected) => {
                     let survivors = self.force_kill();
                     let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
-                    return Ok(warm_pipe_failure(
-                        usage,
-                        survivors,
-                        "warm adapter closed stdout before replying with `done`".to_owned(),
+                    return Ok((
+                        warm_pipe_failure(
+                            usage,
+                            survivors,
+                            "warm adapter closed stdout before replying with `done`".to_owned(),
+                        ),
+                        None,
                     ));
                 }
             }
@@ -913,56 +986,85 @@ fn spawn_stdout_reader(
     Ok((rx, reader_thread))
 }
 
-fn decode_warm_done_line(
+fn decode_warm_done_line_with_pod(
     attempt_id: &str,
     raw_line: &str,
     usage: ProcessTreeUsage,
-) -> AdapterTrialExecution {
+) -> (AdapterTrialExecution, Option<ContainerPodEvidence>) {
+    let pod_evidence = serde_json::from_str::<Value>(raw_line)
+        .ok()
+        .and_then(|v| {
+            v.get("result")
+                .and_then(|r| r.get("container_pod"))
+                .cloned()
+        })
+        .and_then(|ev| serde_json::from_value::<ContainerPodEvidence>(ev).ok());
     match serde_json::from_str::<WarmMessageOut>(raw_line) {
-        Ok(WarmMessageOut::Done { id, result }) if id == attempt_id => AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            termination: RunTermination::Exited { code: Some(0) },
-            usage,
-            surviving_children: 0,
-            output: Some(*result),
-            diagnostic: None,
-        },
-        Ok(WarmMessageOut::Done { id, .. }) => AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            termination: RunTermination::Exited { code: Some(1) },
-            usage,
-            surviving_children: 0,
-            output: None,
-            diagnostic: Some(format!(
-                "warm protocol id mismatch: expected `{attempt_id}`, got `{id}`"
-            )),
-        },
-        Ok(WarmMessageOut::Error { message, .. }) => AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            termination: RunTermination::Exited { code: Some(1) },
-            usage,
-            surviving_children: 0,
-            output: None,
-            diagnostic: Some(format!("warm adapter error: {message}")),
-        },
-        Ok(other) => AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            termination: RunTermination::Exited { code: Some(1) },
-            usage,
-            surviving_children: 0,
-            output: None,
-            diagnostic: Some(format!(
-                "unexpected warm message while awaiting `done`: {other:?}"
-            )),
-        },
-        Err(err) => AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            termination: RunTermination::Exited { code: Some(1) },
-            usage,
-            surviving_children: 0,
-            output: None,
-            diagnostic: Some(format!("malformed warm NDJSON line `{raw_line}`: {err}")),
-        },
+        Ok(WarmMessageOut::Done { id, result }) if id == attempt_id => {
+            let merged_usage = match &pod_evidence {
+                Some(pod_ev) => merge_pod_evidence_into_usage(usage, pod_ev),
+                None => usage,
+            };
+            (
+                AdapterTrialExecution {
+                    lifecycle: LifecycleKind::Warm,
+                    termination: RunTermination::Exited { code: Some(0) },
+                    usage: merged_usage,
+                    surviving_children: 0,
+                    output: Some(*result),
+                    diagnostic: None,
+                },
+                pod_evidence,
+            )
+        }
+        Ok(WarmMessageOut::Done { id, .. }) => (
+            AdapterTrialExecution {
+                lifecycle: LifecycleKind::Warm,
+                termination: RunTermination::Exited { code: Some(1) },
+                usage,
+                surviving_children: 0,
+                output: None,
+                diagnostic: Some(format!(
+                    "warm protocol id mismatch: expected `{attempt_id}`, got `{id}`"
+                )),
+            },
+            None,
+        ),
+        Ok(WarmMessageOut::Error { message, .. }) => (
+            AdapterTrialExecution {
+                lifecycle: LifecycleKind::Warm,
+                termination: RunTermination::Exited { code: Some(1) },
+                usage,
+                surviving_children: 0,
+                output: None,
+                diagnostic: Some(format!("warm adapter error: {message}")),
+            },
+            None,
+        ),
+        Ok(other) => (
+            AdapterTrialExecution {
+                lifecycle: LifecycleKind::Warm,
+                termination: RunTermination::Exited { code: Some(1) },
+                usage,
+                surviving_children: 0,
+                output: None,
+                diagnostic: Some(format!(
+                    "unexpected warm message while awaiting `done`: {other:?}"
+                )),
+            },
+            None,
+        ),
+        Err(err) => (
+            AdapterTrialExecution {
+                lifecycle: LifecycleKind::Warm,
+                termination: RunTermination::Exited { code: Some(1) },
+                usage,
+                surviving_children: 0,
+                output: None,
+                diagnostic: Some(format!("malformed warm NDJSON line `{raw_line}`: {err}")),
+            },
+            None,
+        ),
     }
 }
 

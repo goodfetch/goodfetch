@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::adapter::{
     AdapterError, AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor,
-    run_cold_trial,
+    run_cold_trial_with_pod_evidence,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -43,6 +43,10 @@ use crate::competitor::{
     CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ManifestError,
     ScenarioCapability, default_registry_dir, default_scaffolds_dir, default_workspace_root,
     load_competitor_dir, resolve_competitor,
+};
+use crate::container_pod::{
+    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerPodEvidence,
+    count_surviving_containers_by_label, detect_container_runtime, validate_container_pod_evidence,
 };
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
@@ -260,6 +264,8 @@ pub fn validate_competitor_with_backend(
         VALIDATE_PROVING_GROUND_SEED,
         req.proving_ground_bin.as_deref(),
     )?;
+    let container_run_label =
+        inject_container_run_label(&competitor, &mut profile, pg.address().port());
     let mut violations = Vec::new();
     if supported_scenarios.is_empty() {
         violations.push("no supported scenarios matched for validation".to_owned());
@@ -300,6 +306,8 @@ pub fn validate_competitor_with_backend(
             &mut violations,
         )?;
     }
+
+    verify_no_surviving_containers(container_run_label.as_deref(), &mut violations);
 
     let passed = violations.is_empty()
         && !scenario_reports.is_empty()
@@ -343,6 +351,11 @@ fn resolve_validation_canonical_chrome(
     competitor: &LoadedCompetitor,
     supported_scenarios: &[(String, ScenarioCapability)],
 ) -> Result<Option<CanonicalChrome>, MicroError> {
+    if competitor.manifest.container.is_some() {
+        // Container-only scaffolds bundle their own isolated runtime/browser image
+        // and must not require a host Chromium installation.
+        return Ok(None);
+    }
     let needs_chrome = supported_scenarios.iter().any(|(scenario, _)| {
         scenario_requires_canonical_chrome(scenario)
             || (scenario == "extraction" && competitor.manifest.name == "collie")
@@ -356,6 +369,73 @@ fn resolve_validation_canonical_chrome(
             brick: competitor.manifest.name.clone(),
             detail,
         })
+}
+
+fn inject_container_run_label(
+    competitor: &LoadedCompetitor,
+    profile: &mut crate::competitor::ProfileMapping,
+    pg_port: u16,
+) -> Option<String> {
+    competitor.manifest.container.as_ref()?;
+    let label = format!(
+        "validate-{}-{}-{pg_port}",
+        competitor.manifest.name,
+        std::process::id()
+    );
+    profile
+        .env
+        .insert(BENCH_POD_RUN_ENV.to_owned(), label.clone());
+    Some(label)
+}
+
+fn verify_no_surviving_containers(run_label: Option<&str>, violations: &mut Vec<String>) {
+    let Some(run_label) = run_label else {
+        return;
+    };
+    let Some(runtime) = detect_container_runtime() else {
+        return;
+    };
+    match count_surviving_containers_by_label(runtime, BENCH_POD_RUN_LABEL, run_label) {
+        Ok(0) => {}
+        Ok(leaked) => violations.push(format!(
+            "container scaffold left {leaked} surviving container(s) matching {BENCH_POD_RUN_LABEL}={run_label}"
+        )),
+        Err(err) => violations.push(format!(
+            "failed verifying surviving containers for {BENCH_POD_RUN_LABEL}={run_label}: {err}"
+        )),
+    }
+}
+
+fn check_container_pod_contract(
+    competitor: &LoadedCompetitor,
+    pod_evidence: Option<&ContainerPodEvidence>,
+    exec: &AdapterTrialExecution,
+    report: &mut ValidateScenarioReport,
+) {
+    let Some(container_manifest) = &competitor.manifest.container else {
+        return;
+    };
+    if exec.output.is_none() {
+        return;
+    }
+    match pod_evidence {
+        None => {
+            report.violations.push(
+                "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
+                    .to_owned(),
+            );
+            report.guarantees_ok = false;
+            report.passed = false;
+        }
+        Some(evidence) => {
+            let pod_violations = validate_container_pod_evidence(container_manifest, evidence);
+            if !pod_violations.is_empty() {
+                report.violations.extend(pod_violations);
+                report.guarantees_ok = false;
+                report.passed = false;
+            }
+        }
+    }
 }
 
 fn collect_supported_scenarios(
@@ -420,7 +500,7 @@ fn run_cold_validation(
         {
             inject_expected_chrome_version_spec(&mut spec.extra, chrome);
         }
-        let exec = match run_cold_trial(
+        let (exec, pod_evidence) = match run_cold_trial_with_pod_evidence(
             backend,
             competitor,
             profile,
@@ -428,7 +508,7 @@ fn run_cold_validation(
             PageCacheMode::Unchanged,
             &[],
         ) {
-            Ok(e) => e,
+            Ok(pair) => pair,
             Err(err) => {
                 scenario_reports.push(execution_error_report(
                     scenario_name,
@@ -439,7 +519,7 @@ fn run_cold_validation(
             }
         };
         let obs = pg.observations()?;
-        scenario_reports.push(evaluate_smoke_trial(
+        let mut report = evaluate_smoke_trial(
             &competitor.manifest.name,
             scenario_name,
             cap,
@@ -447,7 +527,9 @@ fn run_cold_validation(
             &exec,
             &obs,
             pg,
-        ));
+        );
+        check_container_pod_contract(competitor, pod_evidence.as_ref(), &exec, &mut report);
+        scenario_reports.push(report);
     }
     Ok(())
 }
@@ -498,10 +580,10 @@ fn run_warm_validation(
                     inject_expected_chrome_version_spec(&mut spec.extra, chrome);
                 }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
-                match session.run_trial(&attempt_id, &spec) {
-                    Ok(exec) => {
+                match session.run_trial_with_pod_evidence(&attempt_id, &spec) {
+                    Ok((exec, pod_evidence)) => {
                         let obs = pg.observations()?;
-                        scenario_reports.push(evaluate_smoke_trial(
+                        let mut report = evaluate_smoke_trial(
                             &competitor.manifest.name,
                             scenario_name,
                             cap,
@@ -509,7 +591,14 @@ fn run_warm_validation(
                             &exec,
                             &obs,
                             pg,
-                        ));
+                        );
+                        check_container_pod_contract(
+                            competitor,
+                            pod_evidence.as_ref(),
+                            &exec,
+                            &mut report,
+                        );
+                        scenario_reports.push(report);
                     }
                     Err(err) => {
                         scenario_reports.push(execution_error_report(

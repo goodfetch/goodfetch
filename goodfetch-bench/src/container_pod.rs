@@ -1,0 +1,1504 @@
+//! Reusable container-only `AGPL-3.0` pod lifecycle, completeness verification,
+//! and full pod/cgroup `sum(PSS)` + monotonic CPU telemetry accounting
+//! (spec `#4667`, tickets `#4672`, `#4744`, ADR 0018, ADR 0025).
+//!
+//! Enforces strict out-of-process container isolation for `AGPL-3.0` comparators
+//! (`firecrawl-local`, `lightpanda`, `webclaw`, and full self-hosted `firecrawl`)
+//! and ensures every auxiliary/sidecar container in the pod (for example Redis,
+//! PostgreSQL, RabbitMQ, or browser workers) is accounted for alongside the
+//! primary service, with explicit fail-closed checks for missing required
+//! services and omitted child containers.
+//!
+//! Size: one concern — container-only pod inspection, completeness/omitted-child
+//! verification, Linux `/proc` and cgroup v2 `sum(PSS)` + monotonic CPU
+//! accounting, and unit tests.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench inspects container runtimes and reads Linux /proc and cgroup telemetry synchronously (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::competitor::{
+    ContainerScaffoldManifest, ContainerServiceRole, ContainerServiceSpec,
+    resolve_executable_on_path,
+};
+use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
+
+/// Label key stamped on every benchmark container pod so the harness can
+/// independently verify zero surviving containers after teardown.
+pub const BENCH_POD_RUN_LABEL: &str = "goodfetch.bench.run";
+
+/// Environment variable passed to container-scaffold adapters carrying the
+/// unique per-validation run label value.
+pub const BENCH_POD_RUN_ENV: &str = "GOODFETCH_BENCH_RUN_LABEL";
+
+/// Supported OCI container runtime CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerRuntime {
+    /// Rootless or rootful `podman`.
+    Podman,
+    /// `docker` CLI.
+    Docker,
+}
+
+impl ContainerRuntime {
+    /// Executable name on `PATH`.
+    #[must_use]
+    pub const fn binary(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// Detects an available OCI container runtime on `PATH`, preferring rootless `podman`.
+#[must_use]
+pub fn detect_container_runtime() -> Option<ContainerRuntime> {
+    if resolve_executable_on_path("podman").is_some() {
+        Some(ContainerRuntime::Podman)
+    } else if resolve_executable_on_path("docker").is_some() {
+        Some(ContainerRuntime::Docker)
+    } else {
+        None
+    }
+}
+
+/// Source of CPU accounting for one container sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CpuAccountingSource {
+    /// Dedicated Linux cgroup v2 leaf (`cpu.stat`).
+    DedicatedCgroupV2,
+    /// Container PID namespace + descendant process tree (`/proc/<pid>/stat`).
+    ProcPidNamespace,
+}
+
+/// Observed metadata for one container inside a pod.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodContainerInfo {
+    /// Full container ID.
+    pub id: String,
+    /// Container name.
+    pub name: String,
+    /// Runtime state (e.g. `"running"`, `"exited"`).
+    pub state: String,
+    /// Host PID of container init process (`0` when stopped).
+    pub pid: u32,
+    /// Cgroup path reported by the runtime, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<String>,
+    /// Whether this container is the pod's pause/infra container.
+    #[serde(default)]
+    pub is_infra: bool,
+    /// Pinned image digest reported by the runtime, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+/// Point-in-time resource snapshot for a single container.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContainerSample {
+    /// Container name.
+    pub container_name: String,
+    /// Container ID.
+    pub container_id: String,
+    /// Service role (`primary` or `sidecar`).
+    pub role: ContainerServiceRole,
+    /// Observed image digest, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Deduplicated host PIDs observed inside this container.
+    pub pids: BTreeSet<u32>,
+    /// Sum of proportional set size (`sum(PSS)`) in bytes across all container PIDs.
+    pub sum_pss_bytes: u64,
+    /// Sum of unique set size (`Private_Clean + Private_Dirty`) in bytes.
+    pub sum_uss_bytes: u64,
+    /// Sum of resident set size (`RSS`) in bytes.
+    pub rss_bytes: u64,
+    /// Cgroup v2 `memory.current` when container owns a dedicated cgroup leaf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_working_set_bytes: Option<u64>,
+    /// Cgroup v2 `memory.peak` when container owns a dedicated cgroup leaf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_peak_bytes: Option<u64>,
+    /// Cumulative user CPU seconds measured for this container.
+    pub cpu_user_seconds: f64,
+    /// Cumulative system CPU seconds measured for this container.
+    pub cpu_system_seconds: f64,
+    /// Telemetry source used for CPU accounting.
+    pub cpu_source: CpuAccountingSource,
+}
+
+/// Finalized per-container resource summary across a trial window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContainerResourceSummary {
+    /// Container or service name.
+    pub name: String,
+    /// Role (`primary` or `sidecar`).
+    pub role: ContainerServiceRole,
+    /// Executable invoked inside the container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    /// Image digest observed or declared for this container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Peak `sum(PSS)` in bytes observed for this container.
+    pub peak_sum_pss_bytes: u64,
+    /// Peak `sum(USS)` in bytes observed for this container.
+    #[serde(default)]
+    pub peak_sum_uss_bytes: u64,
+    /// Monotonic user CPU seconds attributed to this container during the window.
+    pub cpu_user_seconds: f64,
+    /// Monotonic system CPU seconds attributed to this container during the window.
+    pub cpu_system_seconds: f64,
+    /// Monotonic total CPU seconds (`user + system`) attributed to this container.
+    pub cpu_total_seconds: f64,
+    /// Distinct host PIDs observed inside this container.
+    pub processes_observed: u32,
+    /// Telemetry source used for CPU accounting.
+    pub cpu_source: CpuAccountingSource,
+}
+
+/// Complete pod completeness audit report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodCompletenessReport {
+    /// Declared service names from `competitor.toml`.
+    pub declared_services: Vec<String>,
+    /// All non-infra containers observed in the running pod.
+    pub observed_containers: Vec<String>,
+    /// Containers included in resource accounting.
+    pub accounted_containers: Vec<String>,
+    /// Required services absent from the running pod (must be empty).
+    pub missing_required_services: Vec<String>,
+    /// Running non-infra containers omitted from accounting (must be empty).
+    pub omitted_children: Vec<String>,
+}
+
+/// Structured container pod evidence emitted by container-only HTTP scaffolds
+/// inside `AdapterTrialOutput.container_pod` (`#4672`, `#4744`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContainerPodEvidence {
+    /// Deployment shape matching `competitor.toml` (`standalone-zero-db-local`, etc.).
+    pub deployment_shape: String,
+    /// Unique pod name created for the trial or warm session.
+    pub pod_name: String,
+    /// Primary executable invoked inside the primary container.
+    pub executable: String,
+    /// Pinned image digest of the primary container.
+    pub image_digest: String,
+    /// Effective runtime options active during the run.
+    #[serde(default)]
+    pub effective_options: BTreeMap<String, String>,
+    /// Hosted-only features explicitly marked unavailable to local comparison.
+    #[serde(default)]
+    pub unavailable_hosted_features: Vec<String>,
+    /// Names of all non-infra containers accounted for in the pod.
+    #[serde(default)]
+    pub accounted_containers: Vec<String>,
+    /// Any child containers detected in the pod that were omitted from accounting (must be empty).
+    #[serde(default)]
+    pub omitted_children: Vec<String>,
+    /// Any declared required services missing from the pod (must be empty unless disclosed).
+    #[serde(default)]
+    pub missing_required_services: Vec<String>,
+    /// Per-container telemetry breakdown keyed by service name.
+    #[serde(default)]
+    pub per_container: BTreeMap<String, ContainerResourceSummary>,
+    /// Pod-wide peak `sum(PSS)` in bytes summed simultaneously across primary + all sidecars.
+    pub total_peak_sum_pss_bytes: u64,
+    /// Pod-wide integrated memory usage in `GB·s`.
+    #[serde(default)]
+    pub total_ram_gb_seconds: f64,
+    /// Pod-wide monotonic user CPU seconds across primary + all sidecars.
+    pub total_cpu_user_seconds: f64,
+    /// Pod-wide monotonic system CPU seconds across primary + all sidecars.
+    pub total_cpu_system_seconds: f64,
+    /// Pod-wide monotonic total CPU seconds across primary + all sidecars.
+    pub total_cpu_total_seconds: f64,
+    /// Total distinct host PIDs observed across the entire pod.
+    pub total_processes_observed: u32,
+    /// Number of memory samples collected across the trial window.
+    #[serde(default)]
+    pub memory_samples: u64,
+    /// Surviving container count reported after teardown (`0` required).
+    #[serde(default)]
+    pub surviving_containers: u32,
+}
+
+/// Typed errors returned by container pod inspection and telemetry accounting.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ContainerPodError {
+    /// No supported container runtime (`podman` or `docker`) is installed.
+    #[error("no container runtime (`podman` or `docker`) found on PATH")]
+    RuntimeUnavailable,
+    /// Container runtime CLI invocation failed.
+    #[error("container runtime `{runtime}` failed ({action}): {detail}")]
+    CommandFailed {
+        runtime: String,
+        action: String,
+        detail: String,
+    },
+    /// Failed parsing JSON output from the container runtime.
+    #[error("parsing container runtime output ({action}): {detail}")]
+    ParseFailed { action: String, detail: String },
+    /// One or more required services declared in `competitor.toml` are missing from the pod.
+    #[error("missing required pod service(s): {}", missing.join(", "))]
+    MissingRequiredService {
+        /// Names of missing required services.
+        missing: Vec<String>,
+    },
+    /// One or more running child containers in the pod were omitted from telemetry accounting.
+    #[error("omitted child container(s) not charged in pod accounting: {}", omitted.join(", "))]
+    OmittedChildContainer {
+        /// Names/IDs of omitted child containers.
+        omitted: Vec<String>,
+    },
+    /// One or more child PIDs inside a container's namespace/cgroup were omitted from accounting.
+    #[error("omitted child pid(s) not charged in container accounting: {omitted:?}")]
+    OmittedChildPids {
+        /// Host PIDs omitted from accounting.
+        omitted: Vec<u32>,
+    },
+}
+
+/// Checks whether a container name matches a declared service name (exact match
+/// or `<pod_prefix>-<service_name>` suffix).
+#[must_use]
+pub fn container_matches_service(container_name: &str, service_name: &str) -> bool {
+    container_name == service_name
+        || container_name
+            .strip_suffix(service_name)
+            .is_some_and(|prefix| prefix.ends_with('-') || prefix.ends_with('_'))
+}
+
+/// Verifies that every declared required service is running in `observed` and
+/// that zero running non-infra child containers in `observed` were omitted from
+/// `accounted_names_or_ids`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError::MissingRequiredService`] if any required service
+/// is absent, or [`ContainerPodError::OmittedChildContainer`] if any running
+/// non-infra container in the pod was omitted from accounting.
+pub fn verify_pod_completeness(
+    declared_services: &[ContainerServiceSpec],
+    observed: &[PodContainerInfo],
+    accounted_names_or_ids: &BTreeSet<String>,
+) -> Result<PodCompletenessReport, ContainerPodError> {
+    let workload_containers: Vec<&PodContainerInfo> = observed
+        .iter()
+        .filter(|c| !c.is_infra && c.state.eq_ignore_ascii_case("running"))
+        .collect();
+
+    let mut missing_required_services = Vec::new();
+    for svc in declared_services.iter().filter(|s| s.required) {
+        let present = workload_containers
+            .iter()
+            .any(|c| container_matches_service(&c.name, &svc.name));
+        if !present {
+            missing_required_services.push(svc.name.clone());
+        }
+    }
+
+    let mut omitted_children = Vec::new();
+    for container in &workload_containers {
+        let matched_service = declared_services
+            .iter()
+            .find(|s| container_matches_service(&container.name, &s.name))
+            .map(|s| s.name.as_str());
+        let is_accounted = accounted_names_or_ids.contains(&container.id)
+            || accounted_names_or_ids.contains(&container.name)
+            || matched_service.is_some_and(|svc| accounted_names_or_ids.contains(svc));
+        if !is_accounted {
+            omitted_children.push(container.name.clone());
+        }
+    }
+
+    if !missing_required_services.is_empty() {
+        return Err(ContainerPodError::MissingRequiredService {
+            missing: missing_required_services,
+        });
+    }
+    if !omitted_children.is_empty() {
+        return Err(ContainerPodError::OmittedChildContainer {
+            omitted: omitted_children,
+        });
+    }
+
+    Ok(PodCompletenessReport {
+        declared_services: declared_services.iter().map(|s| s.name.clone()).collect(),
+        observed_containers: workload_containers.iter().map(|c| c.name.clone()).collect(),
+        accounted_containers: accounted_names_or_ids.iter().cloned().collect(),
+        missing_required_services,
+        omitted_children,
+    })
+}
+
+/// Verifies that no observed PID inside a container's namespace/cgroup was
+/// omitted from `accounted_pids`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError::OmittedChildPids`] when `observed_pids` contains
+/// PIDs missing from `accounted_pids`.
+pub fn verify_no_omitted_pid_children(
+    accounted_pids: &BTreeSet<u32>,
+    observed_pids: &BTreeSet<u32>,
+) -> Result<(), ContainerPodError> {
+    let omitted: Vec<u32> = observed_pids.difference(accounted_pids).copied().collect();
+    if omitted.is_empty() {
+        Ok(())
+    } else {
+        Err(ContainerPodError::OmittedChildPids { omitted })
+    }
+}
+
+/// Parses Linux `/proc/<pid>/smaps_rollup` text into `(pss_bytes, uss_bytes, rss_bytes)`.
+#[must_use]
+pub fn parse_smaps_rollup_pss_uss_rss(text: &str) -> Option<(u64, u64, u64)> {
+    let mut pss_kb: Option<u64> = None;
+    let mut private_clean_kb: u64 = 0;
+    let mut private_dirty_kb: u64 = 0;
+    let mut saw_private = false;
+    let mut rss_kb: Option<u64> = None;
+
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "Pss:" => pss_kb = Some(val),
+            "Private_Clean:" => {
+                private_clean_kb = val;
+                saw_private = true;
+            }
+            "Private_Dirty:" => {
+                private_dirty_kb = val;
+                saw_private = true;
+            }
+            "Rss:" => rss_kb = Some(val),
+            _ => {}
+        }
+    }
+
+    let pss = pss_kb?.saturating_mul(1024);
+    let uss = if saw_private {
+        private_clean_kb
+            .saturating_add(private_dirty_kb)
+            .saturating_mul(1024)
+    } else {
+        0
+    };
+    let rss = rss_kb.unwrap_or(0).saturating_mul(1024);
+    Some((pss, uss, rss))
+}
+
+/// Parses Linux cgroup v2 `cpu.stat` text into `(user_seconds, system_seconds, usage_seconds)`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "microsecond CPU counters stay well within f64 precision for benchmark windows"
+)]
+pub fn parse_cgroup_cpu_stat(text: &str) -> Option<(f64, f64, f64)> {
+    let mut usage_usec: Option<u64> = None;
+    let mut user_usec: Option<u64> = None;
+    let mut system_usec: Option<u64> = None;
+
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "usage_usec" => usage_usec = Some(val),
+            "user_usec" => user_usec = Some(val),
+            "system_usec" => system_usec = Some(val),
+            _ => {}
+        }
+    }
+
+    let user = user_usec? as f64 / 1_000_000.0;
+    let sys = system_usec? as f64 / 1_000_000.0;
+    let total = usage_usec.map_or(user + sys, |u| u as f64 / 1_000_000.0);
+    Some((user, sys, total))
+}
+
+/// Parses Linux `/proc/<pid>/stat` into `(user_seconds, system_seconds, start_time_ticks)`,
+/// including reaped children (`cutime` / `cstime`) for monotonic accounting.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "clock tick counts convert cleanly to seconds in f64"
+)]
+pub fn parse_proc_stat_cpu_and_starttime(
+    text: &str,
+    ticks_per_sec: f64,
+) -> Option<(f64, f64, u64)> {
+    if !ticks_per_sec.is_finite() || ticks_per_sec <= 0.0 {
+        return None;
+    }
+    let rparen = text.rfind(')')?;
+    let fields: Vec<&str> = text[rparen + 1..].split_whitespace().collect();
+    // Fields after `comm)`: 0=state, ..., 11=utime, 12=stime, 13=cutime, 14=cstime, ..., 19=starttime.
+    if fields.len() <= 19 {
+        return None;
+    }
+    let utime: u64 = fields[11].parse().ok()?;
+    let stime: u64 = fields[12].parse().ok()?;
+    let child_user_ticks: u64 = fields[13].parse::<i64>().ok()?.max(0).cast_unsigned();
+    let child_sys_ticks: u64 = fields[14].parse::<i64>().ok()?.max(0).cast_unsigned();
+    let starttime: u64 = fields[19].parse().ok()?;
+    let user_s = utime.saturating_add(child_user_ticks) as f64 / ticks_per_sec;
+    let sys_s = stime.saturating_add(child_sys_ticks) as f64 / ticks_per_sec;
+    Some((user_s, sys_s, starttime))
+}
+
+/// Inspects all containers currently belonging to `pod_name` using `runtime`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError`] if `podman pod inspect` or container inspection fails.
+pub fn inspect_pod_containers(
+    runtime: ContainerRuntime,
+    pod_name: &str,
+) -> Result<Vec<PodContainerInfo>, ContainerPodError> {
+    if runtime != ContainerRuntime::Podman {
+        return Err(ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: "pod inspect".to_owned(),
+            detail: "pod inspection requires podman; use inspect_container for docker".to_owned(),
+        });
+    }
+    let out = Command::new(runtime.binary())
+        .args([
+            "pod",
+            "inspect",
+            pod_name,
+            "--format",
+            "{{json .Containers}}",
+        ])
+        .output()
+        .map_err(|err| ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("pod inspect {pod_name}"),
+            detail: err.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("pod inspect {pod_name}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let raw: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|err| ContainerPodError::ParseFailed {
+            action: format!("pod inspect {pod_name}"),
+            detail: err.to_string(),
+        })?;
+    let Some(entries) = raw.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut containers = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(id) = entry.get("Id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let mut info = inspect_container(runtime, id)?;
+        if info.name.is_empty()
+            && let Some(name) = entry.get("Name").and_then(serde_json::Value::as_str)
+        {
+            name.clone_into(&mut info.name);
+        }
+        if info.state.is_empty()
+            && let Some(state) = entry.get("State").and_then(serde_json::Value::as_str)
+        {
+            state.clone_into(&mut info.state);
+        }
+        containers.push(info);
+    }
+    Ok(containers)
+}
+
+/// Inspects a single container by ID or name using `runtime`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError`] if `inspect` fails or emits invalid JSON.
+pub fn inspect_container(
+    runtime: ContainerRuntime,
+    container_ref: &str,
+) -> Result<PodContainerInfo, ContainerPodError> {
+    let out = Command::new(runtime.binary())
+        .args(["inspect", container_ref, "--format", "json"])
+        .output()
+        .map_err(|err| ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("inspect {container_ref}"),
+            detail: err.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("inspect {container_ref}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|err| ContainerPodError::ParseFailed {
+            action: format!("inspect {container_ref}"),
+            detail: err.to_string(),
+        })?;
+    let item = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&parsed);
+    let id = item
+        .get("Id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(container_ref)
+        .to_owned();
+    let name = item
+        .get("Name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_owned();
+    let state_obj = item.get("State");
+    let state = state_obj
+        .and_then(|s| s.get("Status"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let pid = state_obj
+        .and_then(|s| s.get("Pid"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let cgroup_path = state_obj
+        .and_then(|s| s.get("CgroupPath"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_infra = item
+        .get("IsInfra")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| name.ends_with("-infra"));
+    let image_digest = item
+        .get("ImageDigest")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(PodContainerInfo {
+        id,
+        name,
+        state,
+        pid,
+        cgroup_path,
+        is_infra,
+        image_digest,
+    })
+}
+
+/// Counts containers (running or stopped) matching `label_key=label_value`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError`] if `ps` fails.
+pub fn count_surviving_containers_by_label(
+    runtime: ContainerRuntime,
+    label_key: &str,
+    label_value: &str,
+) -> Result<u32, ContainerPodError> {
+    let filter = format!("label={label_key}={label_value}");
+    let out = Command::new(runtime.binary())
+        .args(["ps", "-a", "--filter", &filter, "--format", "{{.ID}}"])
+        .output()
+        .map_err(|err| ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("ps --filter {filter}"),
+            detail: err.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("ps --filter {filter}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Force-removes a podman pod and returns any surviving containers still matching `pod_name`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError`] if the container runtime cannot be invoked.
+pub fn teardown_pod(runtime: ContainerRuntime, pod_name: &str) -> Result<u32, ContainerPodError> {
+    if runtime == ContainerRuntime::Podman {
+        let _ = Command::new(runtime.binary())
+            .args(["pod", "rm", "-f", "-t", "0", pod_name])
+            .output();
+        let exists = Command::new(runtime.binary())
+            .args(["pod", "exists", pod_name])
+            .status()
+            .map_err(|err| ContainerPodError::CommandFailed {
+                runtime: runtime.binary().to_owned(),
+                action: format!("pod exists {pod_name}"),
+                detail: err.to_string(),
+            })?;
+        return Ok(u32::from(exists.success()));
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ticks_per_sec() -> f64 {
+    // Standard Linux USER_HZ is 100 ticks/sec across x86_64 and aarch64.
+    100.0
+}
+
+#[cfg(target_os = "linux")]
+fn self_cgroup_v2_path() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            return Some(rest.trim().to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn collect_container_pids_linux(
+    info: &PodContainerInfo,
+) -> (BTreeSet<u32>, Option<std::path::PathBuf>) {
+    let mut pids = BTreeSet::new();
+    let self_cg = self_cgroup_v2_path();
+
+    // Prefer a dedicated cgroup v2 leaf when the container is NOT sharing the
+    // harness's ambient session cgroup (for example rootless podman with systemd delegation).
+    if let Some(cg_rel) = &info.cgroup_path {
+        let trimmed = cg_rel.trim();
+        let is_shared = self_cg.as_deref().is_some_and(|mine| mine == trimmed);
+        if !trimmed.is_empty() && !is_shared {
+            let cg_dir = Path::new("/sys/fs/cgroup").join(trimmed.trim_start_matches('/'));
+            let procs_path = cg_dir.join("cgroup.procs");
+            if let Ok(raw) = std::fs::read_to_string(&procs_path) {
+                for line in raw.lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        pids.insert(pid);
+                    }
+                }
+                if !pids.is_empty() || info.pid == 0 {
+                    return (pids, Some(cg_dir));
+                }
+            }
+        }
+    }
+
+    if info.pid == 0 {
+        return (pids, None);
+    }
+    pids.insert(info.pid);
+
+    // Match all processes sharing the container's unique PID namespace.
+    let host_ns = std::fs::read_link("/proc/self/ns/pid").ok();
+    let container_ns = std::fs::read_link(format!("/proc/{}/ns/pid", info.pid)).ok();
+    if let (Some(h_ns), Some(c_ns)) = (host_ns, container_ns)
+        && h_ns != c_ns
+        && let Ok(entries) = std::fs::read_dir("/proc")
+    {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Ok(ns) = std::fs::read_link(entry.path().join("ns/pid"))
+                && ns == c_ns
+            {
+                pids.insert(pid);
+            }
+        }
+    }
+
+    // Also traverse `/proc/<pid>/task/*/children` recursively in case namespace links are restricted.
+    let mut stack: Vec<u32> = pids.iter().copied().collect();
+    while let Some(pid) = stack.pop() {
+        let task_dir = format!("/proc/{pid}/task");
+        let Ok(tasks) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            let Ok(raw) = std::fs::read_to_string(&children_path) else {
+                continue;
+            };
+            for token in raw.split_whitespace() {
+                if let Ok(child_pid) = token.parse::<u32>()
+                    && pids.insert(child_pid)
+                {
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
+
+    (pids, None)
+}
+
+/// Per-`(pid, start_time_ticks)` cumulative `(user_seconds, system_seconds)` map.
+type ProcCpuMap = BTreeMap<(u32, u64), (f64, f64)>;
+
+#[cfg(target_os = "linux")]
+fn sample_container_linux(
+    info: &PodContainerInfo,
+    role: ContainerServiceRole,
+) -> (ContainerSample, ProcCpuMap) {
+    let (pids, dedicated_cgroup) = collect_container_pids_linux(info);
+    let mut sum_pss_bytes: u64 = 0;
+    let mut unique_set_bytes: u64 = 0;
+    let mut rss_bytes: u64 = 0;
+    let mut proc_cpu_by_key: ProcCpuMap = BTreeMap::new();
+    let ticks = linux_ticks_per_sec();
+
+    for &pid in &pids {
+        if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+            && let Some((pss, uss, rss)) = parse_smaps_rollup_pss_uss_rss(&raw)
+        {
+            sum_pss_bytes = sum_pss_bytes.saturating_add(pss);
+            unique_set_bytes = unique_set_bytes.saturating_add(uss);
+            rss_bytes = rss_bytes.saturating_add(rss);
+        }
+        if let Ok(stat_raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((u_s, s_s, start_ticks)) =
+                parse_proc_stat_cpu_and_starttime(&stat_raw, ticks)
+        {
+            proc_cpu_by_key.insert((pid, start_ticks), (u_s, s_s));
+        }
+    }
+
+    let mut cgroup_working_set_bytes = None;
+    let mut cgroup_peak_bytes = None;
+    let mut cpu_source = CpuAccountingSource::ProcPidNamespace;
+    let mut cpu_user_seconds: f64 = proc_cpu_by_key.values().map(|(u, _)| *u).sum();
+    let mut cpu_system_seconds: f64 = proc_cpu_by_key.values().map(|(_, s)| *s).sum();
+
+    if let Some(cg_dir) = dedicated_cgroup {
+        cgroup_working_set_bytes = std::fs::read_to_string(cg_dir.join("memory.current"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        cgroup_peak_bytes = std::fs::read_to_string(cg_dir.join("memory.peak"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Ok(cpu_raw) = std::fs::read_to_string(cg_dir.join("cpu.stat"))
+            && let Some((u_s, s_s, _)) = parse_cgroup_cpu_stat(&cpu_raw)
+        {
+            cpu_user_seconds = u_s;
+            cpu_system_seconds = s_s;
+            cpu_source = CpuAccountingSource::DedicatedCgroupV2;
+        }
+    }
+
+    let sample = ContainerSample {
+        container_name: info.name.clone(),
+        container_id: info.id.clone(),
+        role,
+        image_digest: info.image_digest.clone(),
+        pids,
+        sum_pss_bytes,
+        sum_uss_bytes: unique_set_bytes,
+        rss_bytes,
+        cgroup_working_set_bytes,
+        cgroup_peak_bytes,
+        cpu_user_seconds,
+        cpu_system_seconds,
+        cpu_source,
+    };
+    (sample, proc_cpu_by_key)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_container_linux(
+    info: &PodContainerInfo,
+    role: ContainerServiceRole,
+) -> (ContainerSample, ProcCpuMap) {
+    let mut pids = BTreeSet::new();
+    if info.pid > 0 {
+        pids.insert(info.pid);
+    }
+    (
+        ContainerSample {
+            container_name: info.name.clone(),
+            container_id: info.id.clone(),
+            role,
+            image_digest: info.image_digest.clone(),
+            pids,
+            sum_pss_bytes: 0,
+            sum_uss_bytes: 0,
+            rss_bytes: 0,
+            cgroup_working_set_bytes: None,
+            cgroup_peak_bytes: None,
+            cpu_user_seconds: 0.0,
+            cpu_system_seconds: 0.0,
+            cpu_source: CpuAccountingSource::ProcPidNamespace,
+        },
+        BTreeMap::new(),
+    )
+}
+
+/// Internal per-container monotonic accumulator state.
+#[derive(Clone, Debug)]
+struct ContainerAccumulator {
+    service_name: String,
+    role: ContainerServiceRole,
+    executable: Option<String>,
+    image_digest: Option<String>,
+    peak_sum_pss_bytes: u64,
+    peak_sum_uss_bytes: u64,
+    seen_pids: BTreeSet<u32>,
+    cpu_source: CpuAccountingSource,
+    /// Baseline cgroup CPU `(user_s, sys_s)` when using dedicated cgroup v2.
+    cgroup_baseline: Option<(f64, f64)>,
+    /// Latest cgroup CPU `(user_s, sys_s)` when using dedicated cgroup v2.
+    cgroup_latest: (f64, f64),
+    /// Baseline per-`(pid, starttime)` CPU `(user_s, sys_s)` at tracker attach.
+    proc_baseline: BTreeMap<(u32, u64), (f64, f64)>,
+    /// Monotonic high-water per-`(pid, starttime)` CPU `(user_s, sys_s)`.
+    proc_high_water: BTreeMap<(u32, u64), (f64, f64)>,
+}
+
+impl ContainerAccumulator {
+    fn monotonic_cpu_delta(&self) -> (f64, f64) {
+        if self.cpu_source == CpuAccountingSource::DedicatedCgroupV2
+            && let Some((base_u, base_s)) = self.cgroup_baseline
+        {
+            return (
+                (self.cgroup_latest.0 - base_u).max(0.0),
+                (self.cgroup_latest.1 - base_s).max(0.0),
+            );
+        }
+        let mut user_delta = 0.0;
+        let mut sys_delta = 0.0;
+        for (key, &(hi_u, hi_s)) in &self.proc_high_water {
+            let (base_u, base_s) = self.proc_baseline.get(key).copied().unwrap_or((0.0, 0.0));
+            user_delta += (hi_u - base_u).max(0.0);
+            sys_delta += (hi_s - base_s).max(0.0);
+        }
+        (user_delta, sys_delta)
+    }
+}
+
+/// Reusable tracker summing `sum(PSS)` and monotonic CPU time across a pod's
+/// primary container and every auxiliary/sidecar container (`#4672`, `#4744`).
+#[derive(Debug)]
+pub struct PodTelemetryTracker {
+    runtime: ContainerRuntime,
+    pod_name: String,
+    deployment_shape: String,
+    executable: String,
+    image_digest: String,
+    effective_options: BTreeMap<String, String>,
+    unavailable_hosted_features: Vec<String>,
+    declared_services: Vec<ContainerServiceSpec>,
+    accumulators: BTreeMap<String, ContainerAccumulator>,
+    total_peak_sum_pss_bytes: u64,
+    total_ram_gb_seconds: f64,
+    memory_samples: u64,
+}
+
+impl PodTelemetryTracker {
+    /// Attaches to an active podman pod, verifies pod completeness (no missing
+    /// required service, no omitted child container), and captures the baseline
+    /// monotonic CPU and memory snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerPodError`] if pod inspection fails, a required service
+    /// is absent, or any child container would be omitted.
+    pub fn attach_pod(
+        runtime: ContainerRuntime,
+        pod_name: impl Into<String>,
+        manifest: &ContainerScaffoldManifest,
+    ) -> Result<Self, ContainerPodError> {
+        let pod_name = pod_name.into();
+        let mut tracker = Self {
+            runtime,
+            pod_name,
+            deployment_shape: manifest.deployment_shape.clone(),
+            executable: manifest.executable.clone(),
+            image_digest: manifest.image_digest.clone(),
+            effective_options: manifest.effective_options.clone(),
+            unavailable_hosted_features: manifest.unavailable_hosted_features.clone(),
+            declared_services: manifest.services.clone(),
+            accumulators: BTreeMap::new(),
+            total_peak_sum_pss_bytes: 0,
+            total_ram_gb_seconds: 0.0,
+            memory_samples: 0,
+        };
+        tracker.sample_internal(0.0, true)?;
+        Ok(tracker)
+    }
+
+    /// Captures a new point-in-time pod sample across primary + all sidecar
+    /// containers, integrating `ram_gb_seconds` over `dt_seconds` and enforcing
+    /// zero missing required services and zero omitted child containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerPodError`] if pod inspection fails or a child is omitted.
+    pub fn sample(&mut self, dt_seconds: f64) -> Result<u64, ContainerPodError> {
+        self.sample_internal(dt_seconds.max(0.0), false)
+    }
+
+    fn sample_internal(
+        &mut self,
+        dt_seconds: f64,
+        is_baseline: bool,
+    ) -> Result<u64, ContainerPodError> {
+        let observed = inspect_pod_containers(self.runtime, &self.pod_name)?;
+        let workload: Vec<&PodContainerInfo> = observed
+            .iter()
+            .filter(|c| !c.is_infra && c.state.eq_ignore_ascii_case("running"))
+            .collect();
+
+        let accounted_names: BTreeSet<String> = workload.iter().map(|c| c.name.clone()).collect();
+        let _ = verify_pod_completeness(&self.declared_services, &observed, &accounted_names)?;
+
+        let mut simultaneous_pss_bytes: u64 = 0;
+        for info in workload {
+            let matched_spec = self
+                .declared_services
+                .iter()
+                .find(|s| container_matches_service(&info.name, &s.name));
+            let service_name = matched_spec.map_or_else(|| info.name.clone(), |s| s.name.clone());
+            let role = matched_spec.map_or(ContainerServiceRole::Sidecar, |s| s.role);
+            let executable = matched_spec.map(|s| s.executable.clone());
+
+            let (sample, proc_cpu) = sample_container_linux(info, role);
+            simultaneous_pss_bytes = simultaneous_pss_bytes.saturating_add(sample.sum_pss_bytes);
+
+            let acc = self
+                .accumulators
+                .entry(service_name.clone())
+                .or_insert_with(|| ContainerAccumulator {
+                    service_name,
+                    role,
+                    executable,
+                    image_digest: sample
+                        .image_digest
+                        .clone()
+                        .or_else(|| matched_spec.map(|s| s.image_digest.clone())),
+                    peak_sum_pss_bytes: 0,
+                    peak_sum_uss_bytes: 0,
+                    seen_pids: BTreeSet::new(),
+                    cpu_source: sample.cpu_source,
+                    cgroup_baseline: if is_baseline {
+                        Some((sample.cpu_user_seconds, sample.cpu_system_seconds))
+                    } else {
+                        Some((0.0, 0.0))
+                    },
+                    cgroup_latest: (sample.cpu_user_seconds, sample.cpu_system_seconds),
+                    proc_baseline: if is_baseline {
+                        proc_cpu.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    proc_high_water: proc_cpu.clone(),
+                });
+
+            acc.peak_sum_pss_bytes = acc.peak_sum_pss_bytes.max(sample.sum_pss_bytes);
+            acc.peak_sum_uss_bytes = acc.peak_sum_uss_bytes.max(sample.sum_uss_bytes);
+            acc.seen_pids.extend(sample.pids.iter().copied());
+            acc.cpu_source = sample.cpu_source;
+            if sample.cpu_source == CpuAccountingSource::DedicatedCgroupV2 {
+                acc.cgroup_latest.0 = acc.cgroup_latest.0.max(sample.cpu_user_seconds);
+                acc.cgroup_latest.1 = acc.cgroup_latest.1.max(sample.cpu_system_seconds);
+            } else {
+                for (key, (u_s, s_s)) in proc_cpu {
+                    let entry = acc.proc_high_water.entry(key).or_insert((0.0, 0.0));
+                    entry.0 = entry.0.max(u_s);
+                    entry.1 = entry.1.max(s_s);
+                }
+            }
+        }
+
+        self.total_peak_sum_pss_bytes = self.total_peak_sum_pss_bytes.max(simultaneous_pss_bytes);
+        self.memory_samples = self.memory_samples.saturating_add(1);
+        if dt_seconds > 0.0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "PSS byte counts convert cleanly to GiB for ram_gb_seconds integration"
+            )]
+            let gib = simultaneous_pss_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            self.total_ram_gb_seconds += gib * dt_seconds;
+        }
+        Ok(simultaneous_pss_bytes)
+    }
+
+    /// Captures a final sample and builds the finalized [`ContainerPodEvidence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerPodError`] if final pod inspection fails.
+    pub fn finish(
+        mut self,
+        dt_seconds: f64,
+        surviving_containers: u32,
+    ) -> Result<ContainerPodEvidence, ContainerPodError> {
+        let _ = self.sample(dt_seconds)?;
+        let mut per_container = BTreeMap::new();
+        let mut total_cpu_user_seconds = 0.0;
+        let mut total_cpu_system_seconds = 0.0;
+        let mut total_pids = BTreeSet::new();
+
+        for (name, acc) in &self.accumulators {
+            let (u_s, s_s) = acc.monotonic_cpu_delta();
+            let tot_s = u_s + s_s;
+            total_cpu_user_seconds += u_s;
+            total_cpu_system_seconds += s_s;
+            total_pids.extend(acc.seen_pids.iter().copied());
+            per_container.insert(
+                name.clone(),
+                ContainerResourceSummary {
+                    name: acc.service_name.clone(),
+                    role: acc.role,
+                    executable: acc.executable.clone(),
+                    image_digest: acc.image_digest.clone(),
+                    peak_sum_pss_bytes: acc.peak_sum_pss_bytes,
+                    peak_sum_uss_bytes: acc.peak_sum_uss_bytes,
+                    cpu_user_seconds: u_s,
+                    cpu_system_seconds: s_s,
+                    cpu_total_seconds: tot_s,
+                    processes_observed: u32::try_from(acc.seen_pids.len()).unwrap_or(u32::MAX),
+                    cpu_source: acc.cpu_source,
+                },
+            );
+        }
+
+        let accounted_containers: Vec<String> = per_container.keys().cloned().collect();
+        Ok(ContainerPodEvidence {
+            deployment_shape: self.deployment_shape,
+            pod_name: self.pod_name,
+            executable: self.executable,
+            image_digest: self.image_digest,
+            effective_options: self.effective_options,
+            unavailable_hosted_features: self.unavailable_hosted_features,
+            accounted_containers,
+            omitted_children: Vec::new(),
+            missing_required_services: Vec::new(),
+            per_container,
+            total_peak_sum_pss_bytes: self.total_peak_sum_pss_bytes,
+            total_ram_gb_seconds: self.total_ram_gb_seconds,
+            total_cpu_user_seconds,
+            total_cpu_system_seconds,
+            total_cpu_total_seconds: total_cpu_user_seconds + total_cpu_system_seconds,
+            total_processes_observed: u32::try_from(total_pids.len()).unwrap_or(u32::MAX),
+            memory_samples: self.memory_samples,
+            surviving_containers,
+        })
+    }
+}
+
+/// Merges out-of-process container pod resource accounting into the harness's
+/// local client [`ProcessTreeUsage`] so `compare` and `publish` charge the full
+/// client + container pod (primary + every sidecar).
+#[must_use]
+pub fn merge_pod_evidence_into_usage(
+    mut client_usage: ProcessTreeUsage,
+    evidence: &ContainerPodEvidence,
+) -> ProcessTreeUsage {
+    let pod_user = evidence.total_cpu_user_seconds.max(0.0);
+    let pod_sys = evidence.total_cpu_system_seconds.max(0.0);
+    client_usage.cpu = match client_usage.cpu {
+        Metric::Measured(c) => Metric::Measured(CpuUsage {
+            user_seconds: c.user_seconds + pod_user,
+            system_seconds: c.system_seconds + pod_sys,
+        }),
+        Metric::Partial { value: c, reason } => Metric::Partial {
+            value: CpuUsage {
+                user_seconds: c.user_seconds + pod_user,
+                system_seconds: c.system_seconds + pod_sys,
+            },
+            reason,
+        },
+        _ => Metric::Measured(CpuUsage {
+            user_seconds: pod_user,
+            system_seconds: pod_sys,
+        }),
+    };
+
+    let pod_pss = evidence.total_peak_sum_pss_bytes;
+    let pod_unique_bytes: u64 = evidence
+        .per_container
+        .values()
+        .fold(0u64, |acc, c| acc.saturating_add(c.peak_sum_uss_bytes));
+    client_usage.peak_memory_bytes = match client_usage.peak_memory_bytes {
+        Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
+        Metric::Partial { value, reason } => Metric::Partial {
+            value: value.saturating_add(pod_pss),
+            reason,
+        },
+        _ => Metric::Measured(pod_pss),
+    };
+    client_usage.memory_sample = MemorySample {
+        sum_pss_bytes: match client_usage.memory_sample.sum_pss_bytes {
+            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
+            Metric::Partial { value, reason } => Metric::Partial {
+                value: value.saturating_add(pod_pss),
+                reason,
+            },
+            _ => Metric::Measured(pod_pss),
+        },
+        sum_uss_bytes: match client_usage.memory_sample.sum_uss_bytes {
+            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_unique_bytes)),
+            Metric::Partial { value, reason } => Metric::Partial {
+                value: value.saturating_add(pod_unique_bytes),
+                reason,
+            },
+            _ => Metric::Measured(pod_unique_bytes),
+        },
+        ..client_usage.memory_sample
+    };
+    client_usage.ram_gb_seconds = match client_usage.ram_gb_seconds {
+        Metric::Measured(v) => Metric::Measured(v + evidence.total_ram_gb_seconds.max(0.0)),
+        Metric::Partial { value, reason } => Metric::Partial {
+            value: value + evidence.total_ram_gb_seconds.max(0.0),
+            reason,
+        },
+        _ => Metric::Measured(evidence.total_ram_gb_seconds.max(0.0)),
+    };
+    client_usage.processes_observed = client_usage
+        .processes_observed
+        .saturating_add(evidence.total_processes_observed);
+    client_usage.memory_samples = client_usage
+        .memory_samples
+        .saturating_add(evidence.memory_samples);
+    client_usage
+}
+
+/// Validates container pod telemetry evidence emitted by an adapter against its
+/// declared `[container]` scaffold manifest. Returns a list of violations (empty when valid).
+#[must_use]
+pub fn validate_container_pod_evidence(
+    manifest: &ContainerScaffoldManifest,
+    evidence: &ContainerPodEvidence,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if evidence.deployment_shape != manifest.deployment_shape {
+        violations.push(format!(
+            "container pod deployment_shape mismatch: expected `{}`, got `{}`",
+            manifest.deployment_shape, evidence.deployment_shape
+        ));
+    }
+    if evidence.executable != manifest.executable {
+        violations.push(format!(
+            "container pod executable mismatch: expected `{}`, got `{}`",
+            manifest.executable, evidence.executable
+        ));
+    }
+    if evidence.image_digest.trim().is_empty() || !evidence.image_digest.starts_with("sha256:") {
+        violations.push(format!(
+            "container pod image_digest `{}` must be a sha256 digest",
+            evidence.image_digest
+        ));
+    } else if manifest.containerfile.is_none() && evidence.image_digest != manifest.image_digest {
+        violations.push(format!(
+            "container pod image_digest mismatch: manifest pins `{}`, adapter ran `{}`",
+            manifest.image_digest, evidence.image_digest
+        ));
+    }
+    if !evidence.missing_required_services.is_empty() {
+        violations.push(format!(
+            "container pod missing required service(s): {}",
+            evidence.missing_required_services.join(", ")
+        ));
+    }
+    if !evidence.omitted_children.is_empty() {
+        violations.push(format!(
+            "container pod omitted child container(s): {}",
+            evidence.omitted_children.join(", ")
+        ));
+    }
+    for svc in manifest.services.iter().filter(|s| s.required) {
+        match evidence.per_container.get(&svc.name) {
+            None => violations.push(format!(
+                "container pod evidence missing required service `{}` in per_container accounting",
+                svc.name
+            )),
+            Some(summary) => {
+                if summary.peak_sum_pss_bytes == 0 {
+                    violations.push(format!(
+                        "container pod service `{}` reported zero sum(PSS) bytes",
+                        svc.name
+                    ));
+                }
+                if summary.cpu_total_seconds < 0.0 || !summary.cpu_total_seconds.is_finite() {
+                    violations.push(format!(
+                        "container pod service `{}` reported invalid monotonic CPU time: {}",
+                        svc.name, summary.cpu_total_seconds
+                    ));
+                }
+            }
+        }
+    }
+    if evidence.total_peak_sum_pss_bytes == 0 {
+        violations.push("container pod reported zero total_peak_sum_pss_bytes".to_owned());
+    }
+    if evidence.total_cpu_total_seconds < 0.0 || !evidence.total_cpu_total_seconds.is_finite() {
+        violations.push(format!(
+            "container pod reported invalid total_cpu_total_seconds: {}",
+            evidence.total_cpu_total_seconds
+        ));
+    }
+    if evidence.surviving_containers > 0 {
+        violations.push(format!(
+            "container pod reported {} surviving container(s) after teardown",
+            evidence.surviving_containers
+        ));
+    }
+    violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_services() -> Vec<ContainerServiceSpec> {
+        let digest = format!("sha256:{}", "1".repeat(64));
+        vec![
+            ContainerServiceSpec {
+                name: "api".to_owned(),
+                role: ContainerServiceRole::Primary,
+                image: "ghcr.io/firecrawl/firecrawl:latest".to_owned(),
+                image_digest: digest.clone(),
+                executable: "node".to_owned(),
+                required: true,
+                effective_options: BTreeMap::new(),
+            },
+            ContainerServiceSpec {
+                name: "redis".to_owned(),
+                role: ContainerServiceRole::Sidecar,
+                image: "docker.io/library/redis:alpine".to_owned(),
+                image_digest: digest,
+                executable: "redis-server".to_owned(),
+                required: true,
+                effective_options: BTreeMap::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn parses_smaps_rollup_cgroup_cpu_stat_and_proc_stat() {
+        let rollup = "\
+5b5183c0e000-7ffc4adfb000 ---p 00000000 00:00 0                          [rollup]
+Rss:                4096 kB
+Pss:                2048 kB
+Shared_Clean:       1024 kB
+Shared_Dirty:        512 kB
+Private_Clean:       512 kB
+Private_Dirty:      1024 kB
+";
+        assert_eq!(
+            parse_smaps_rollup_pss_uss_rss(rollup),
+            Some((2048 * 1024, 1536 * 1024, 4096 * 1024))
+        );
+
+        let cpu_stat = "usage_usec 1250000\nuser_usec 900000\nsystem_usec 350000\n";
+        let (u, s, tot) = parse_cgroup_cpu_stat(cpu_stat).expect("parse cpu.stat");
+        assert!((u - 0.9).abs() < 1e-9);
+        assert!((s - 0.35).abs() < 1e-9);
+        assert!((tot - 1.25).abs() < 1e-9);
+
+        // Synthetic /proc/<pid>/stat with parens inside comm field to verify rfind(')').
+        let proc_line = "1234 (firecrawl (local)) S 1 1 1 0 -1 4194304 0 0 0 0 150 50 25 10 20 0 1 0 987654 0 0";
+        let (pu, ps, boot_ticks) =
+            parse_proc_stat_cpu_and_starttime(proc_line, 100.0).expect("parse proc stat");
+        assert!((pu - 1.75).abs() < 1e-9);
+        assert!((ps - 0.60).abs() < 1e-9);
+        assert_eq!(boot_ticks, 987_654);
+    }
+
+    #[test]
+    fn verify_pod_completeness_catches_omitted_child_and_missing_required_service() {
+        let services = sample_services();
+        let observed = vec![
+            PodContainerInfo {
+                id: "infra-id".to_owned(),
+                name: "pod1-infra".to_owned(),
+                state: "running".to_owned(),
+                pid: 100,
+                cgroup_path: None,
+                is_infra: true,
+                image_digest: None,
+            },
+            PodContainerInfo {
+                id: "api-id".to_owned(),
+                name: "pod1-api".to_owned(),
+                state: "running".to_owned(),
+                pid: 101,
+                cgroup_path: None,
+                is_infra: false,
+                image_digest: None,
+            },
+            PodContainerInfo {
+                id: "redis-id".to_owned(),
+                name: "pod1-redis".to_owned(),
+                state: "running".to_owned(),
+                pid: 102,
+                cgroup_path: None,
+                is_infra: false,
+                image_digest: None,
+            },
+        ];
+
+        // Omitting the redis sidecar MUST fail closed with OmittedChildContainer.
+        let partial_accounted = BTreeSet::from(["pod1-api".to_owned()]);
+        let omitted_err = verify_pod_completeness(&services, &observed, &partial_accounted)
+            .expect_err("omitted sidecar must fail");
+        assert!(
+            matches!(omitted_err, ContainerPodError::OmittedChildContainer { ref omitted } if omitted == &vec!["pod1-redis".to_owned()]),
+            "expected OmittedChildContainer for pod1-redis, got {omitted_err:?}"
+        );
+
+        // Accounting both primary + sidecar passes.
+        let full_accounted = BTreeSet::from(["pod1-api".to_owned(), "pod1-redis".to_owned()]);
+        let report = verify_pod_completeness(&services, &observed, &full_accounted)
+            .expect("complete accounting passes");
+        assert_eq!(report.omitted_children, Vec::<String>::new());
+        assert_eq!(report.missing_required_services, Vec::<String>::new());
+
+        // Missing required redis service from the running pod MUST fail closed.
+        let missing_redis = vec![observed[0].clone(), observed[1].clone()];
+        let missing_err = verify_pod_completeness(&services, &missing_redis, &partial_accounted)
+            .expect_err("missing required sidecar must fail");
+        assert!(
+            matches!(missing_err, ContainerPodError::MissingRequiredService { ref missing } if missing == &vec!["redis".to_owned()]),
+            "expected MissingRequiredService for redis, got {missing_err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_no_omitted_pid_children_detects_unaccounted_pids() {
+        let accounted = BTreeSet::from([100, 101]);
+        let observed = BTreeSet::from([100, 101, 202]);
+        let err = verify_no_omitted_pid_children(&accounted, &observed)
+            .expect_err("unaccounted pid must fail");
+        assert!(
+            matches!(err, ContainerPodError::OmittedChildPids { ref omitted } if omitted == &vec![202]),
+            "expected OmittedChildPids([202]), got {err:?}"
+        );
+        assert!(verify_no_omitted_pid_children(&observed, &observed).is_ok());
+    }
+
+    #[test]
+    fn merge_pod_evidence_adds_pod_pss_and_cpu_to_client_usage() {
+        let client = ProcessTreeUsage {
+            cpu: Metric::Measured(CpuUsage {
+                user_seconds: 0.1,
+                system_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(10_000_000),
+            ram_gb_seconds: Metric::Measured(0.01),
+            memory_samples: 2,
+            memory_sample: MemorySample {
+                sum_pss_bytes: Metric::Measured(10_000_000),
+                sum_uss_bytes: Metric::Measured(8_000_000),
+                ..MemorySample::not_applicable()
+            },
+            processes_observed: 1,
+            wall_seconds: 1.0,
+        };
+        let evidence = ContainerPodEvidence {
+            deployment_shape: "self-hosted-multi-service-pod".to_owned(),
+            pod_name: "pod-1".to_owned(),
+            executable: "node".to_owned(),
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
+            accounted_containers: vec!["api".to_owned(), "redis".to_owned()],
+            omitted_children: Vec::new(),
+            missing_required_services: Vec::new(),
+            per_container: BTreeMap::from([
+                (
+                    "api".to_owned(),
+                    ContainerResourceSummary {
+                        name: "api".to_owned(),
+                        role: ContainerServiceRole::Primary,
+                        executable: Some("node".to_owned()),
+                        image_digest: None,
+                        peak_sum_pss_bytes: 50_000_000,
+                        peak_sum_uss_bytes: 40_000_000,
+                        cpu_user_seconds: 0.5,
+                        cpu_system_seconds: 0.1,
+                        cpu_total_seconds: 0.6,
+                        processes_observed: 2,
+                        cpu_source: CpuAccountingSource::ProcPidNamespace,
+                    },
+                ),
+                (
+                    "redis".to_owned(),
+                    ContainerResourceSummary {
+                        name: "redis".to_owned(),
+                        role: ContainerServiceRole::Sidecar,
+                        executable: Some("redis-server".to_owned()),
+                        image_digest: None,
+                        peak_sum_pss_bytes: 20_000_000,
+                        peak_sum_uss_bytes: 18_000_000,
+                        cpu_user_seconds: 0.2,
+                        cpu_system_seconds: 0.05,
+                        cpu_total_seconds: 0.25,
+                        processes_observed: 1,
+                        cpu_source: CpuAccountingSource::ProcPidNamespace,
+                    },
+                ),
+            ]),
+            total_peak_sum_pss_bytes: 70_000_000,
+            total_ram_gb_seconds: 0.07,
+            total_cpu_user_seconds: 0.7,
+            total_cpu_system_seconds: 0.15,
+            total_cpu_total_seconds: 0.85,
+            total_processes_observed: 3,
+            memory_samples: 4,
+            surviving_containers: 0,
+        };
+        let merged = merge_pod_evidence_into_usage(client, &evidence);
+        assert_eq!(merged.peak_memory_bytes.copied_value(), Some(80_000_000));
+        assert_eq!(
+            merged.memory_sample.sum_pss_bytes.copied_value(),
+            Some(80_000_000)
+        );
+        let cpu = merged.cpu.value().expect("cpu measured");
+        assert!((cpu.user_seconds - 0.8).abs() < 1e-9);
+        assert!((cpu.system_seconds - 0.2).abs() < 1e-9);
+        assert_eq!(merged.processes_observed, 4);
+    }
+}

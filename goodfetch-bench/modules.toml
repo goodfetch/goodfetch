@@ -13,7 +13,7 @@ ablation = [
     "types",
     "valgrind",
 ]
-adapter = ["backend", "collie_actions", "competitor", "platform", "types"]
+adapter = ["backend", "collie_actions", "competitor", "container_pod", "platform", "types"]
 backend = ["identity", "types"]
 baseline = [
     "ablation",
@@ -75,6 +75,7 @@ compare = [
     "witness",
 ]
 competitor = []
+container_pod = ["competitor", "types"]
 extraction = [
     "backend",
     "identity",
@@ -144,6 +145,7 @@ validate = [
     "chrome",
     "collie_actions",
     "competitor",
+    "container_pod",
     "proving_ground",
     "schema",
     "session",

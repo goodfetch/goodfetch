@@ -1,0 +1,97 @@
+name = "firecrawl-local"
+display_name = "Firecrawl Local"
+ecosystem = "http"
+tier = "full"
+version = "0.1.1"
+lockfile = "stdlib"
+license = "AGPL-3.0"
+homepage = "https://github.com/firecrawl/firecrawl/tree/main/apps/local"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["python3", "{dir}/build_image.py"]
+windows = ["python", "{dir}/build_image.py"]
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+windows = ["python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone zero-DB Rust binary firecrawl-local 0.1.1 (apps/local, AGPL-3.0) inside an isolated OCI container with FIRECRAWL_CLOUD=off and --browser never; distinct from full self-hosted multi-service firecrawl."
+
+[profiles.base_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone zero-DB Rust binary firecrawl-local 0.1.1 (apps/local, AGPL-3.0) with matched HTTP-only guarantees and FIRECRAWL_CLOUD=off."
+
+[profiles.peak_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone zero-DB Rust binary firecrawl-local 0.1.1 with native release build defaults."
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Standalone zero-DB Rust binary firecrawl-local 0.1.1 tuned for matched HTTP-only guarantees."
+
+[container]
+deployment_shape = "standalone-zero-db-local"
+distinct_from = ["firecrawl"]
+executable = "firecrawl-local"
+image = "localhost/goodfetch-firecrawl-local:0.1.1"
+image_digest = "sha256:1274b7cacb4dcafb6cf934e4016fbd3b030dfffc09e091e31492872ef2e0c761"
+containerfile = "Containerfile"
+unavailable_hosted_features = [
+    "firecrawl-cloud-search",
+    "firecrawl-cloud-anti-bot-fallback",
+    "firecrawl-alexandria-data-providers",
+]
+
+[container.effective_options]
+FIRECRAWL_CLOUD = "off"
+allow_private = "true"
+browser = "never"
+host = "127.0.0.1"
+
+[[container.services]]
+name = "firecrawl-local"
+role = "primary"
+image = "localhost/goodfetch-firecrawl-local:0.1.1"
+image_digest = "sha256:1274b7cacb4dcafb6cf934e4016fbd3b030dfffc09e091e31492872ef2e0c761"
+executable = "firecrawl-local"
+required = true
+
+[container.services.effective_options]
+FIRECRAWL_CLOUD = "off"
+allow_private = "true"
+browser = "never"
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Standalone firecrawl-local runs in zero-DB HTTP mode (--browser never) inside this minimal container without Chromium; full browser-worker rendering is evaluated separately under full self-hosted firecrawl."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Firecrawl Local is an HTTP scrape/crawl API server, not a single-page CDP automation driver."

@@ -17,6 +17,7 @@ pub mod chrome;
 pub mod collie_actions;
 pub mod compare;
 pub mod competitor;
+pub mod container_pod;
 pub mod extraction;
 pub mod first_party;
 pub mod gate;

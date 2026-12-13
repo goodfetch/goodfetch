@@ -13,6 +13,8 @@
     reason = "on-demand MCP benchmark measures wall latency with Instant::now (ADR 0071, #4708)"
 )]
 
+mod mcp_support;
+
 use std::time::Instant;
 
 use goodfetch_mcp::engine::{
@@ -24,26 +26,26 @@ use goodfetch_mcp::server::ServerOptions;
 use goodfetch_mcp::transports;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::jsonrpc::{Message, RequestId};
-use rmcp::handler::client::ClientHandler;
+use mcp_support::{BenchClient, ScriptedEngineConfig, percentile_us, run_scripted_engine};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::ServiceExt as _;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use secrecy::SecretString;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const SESSIONS: usize = 4;
 const CALLS_PER_SESSION: usize = 40;
-const SCREENSHOT_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-#[derive(Clone, Default)]
-struct BenchClient;
-
-impl ClientHandler for BenchClient {}
+const ENGINE_CONFIG: ScriptedEngineConfig = ScriptedEngineConfig {
+    engine_instance: "01benchmcphttpmux000000000",
+    page_url: "https://bench.test/mux",
+    page_title: "Bench Mux",
+    resource_uri: "goodfetch://runs/bench-mux/artifacts/shot.png",
+    include_dimensions: false,
+};
 
 struct ScriptedBenchConnector {
     tasks: TaskTracker,
@@ -57,44 +59,8 @@ impl EngineConnector for ScriptedBenchConnector {
     > {
         Box::pin(async move {
             let (engine_a, engine_b) = tokio::io::duplex(256 * 1024);
-            self.tasks.spawn(async move {
-                let (read, mut writer) = tokio::io::split(engine_b);
-                let mut reader = BufReader::new(read);
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    let msg: Message = serde_json::from_str(line.trim())
-                        .expect("invariant: valid JSON-RPC request");
-                    line.clear();
-                    if let Message::Request(req) = msg {
-                        let response = match req.method.as_str() {
-                            "hello" => hello_ok(&req.id),
-                            "events.subscribe" => {
-                                json!({"jsonrpc": "2.0", "id": req.id, "result": {}})
-                            }
-                            "page.goto" => json!({
-                                "jsonrpc": "2.0",
-                                "id": req.id,
-                                "result": {
-                                    "url": "https://bench.test/mux",
-                                    "status": 200,
-                                    "title": "Bench Mux"
-                                }
-                            }),
-                            "page.formats" => json!({
-                                "jsonrpc": "2.0",
-                                "id": req.id,
-                                "result": {
-                                    "mime_type": "image/png",
-                                    "data": SCREENSHOT_B64,
-                                    "resource_uri": "goodfetch://runs/bench-mux/artifacts/shot.png"
-                                }
-                            }),
-                            other => panic!("unexpected engine method `{other}`"),
-                        };
-                        write_line(&mut writer, &response).await;
-                    }
-                }
-            });
+            self.tasks
+                .spawn(run_scripted_engine(engine_b, ENGINE_CONFIG));
 
             let (link, _hello) = EngineLink::connect(
                 engine_a,
@@ -110,40 +76,6 @@ impl EngineConnector for ScriptedBenchConnector {
             Ok(link)
         })
     }
-}
-
-fn hello_ok(id: &RequestId) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "protocol_version": "0.1",
-            "product": "collie",
-            "product_version": "0.1.0",
-            "engine_instance": "01benchmcphttpmux000000000"
-        }
-    })
-}
-
-async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
-    let mut bytes = serde_json::to_vec(value).expect("invariant: JSON-RPC message serializes");
-    bytes.push(b'\n');
-    writer
-        .write_all(&bytes)
-        .await
-        .expect("invariant: write line to duplex stream");
-    writer
-        .flush()
-        .await
-        .expect("invariant: flush duplex stream");
-}
-
-fn percentile_us(sorted_us: &[u64], pct: usize) -> u64 {
-    if sorted_us.is_empty() {
-        return 0;
-    }
-    let idx = (sorted_us.len().saturating_sub(1) * pct) / 100;
-    sorted_us[idx]
 }
 
 async fn run_http_session(session_idx: usize, url: String, token: String) -> Vec<u64> {

@@ -72,6 +72,39 @@ describe("prepareWebsiteBudgets", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("fails fast when a manifest-referenced JS chunk is missing on disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-missing-"));
+    try {
+      const buildDir = join(dir, "build");
+      const docusaurusDir = join(dir, ".docusaurus");
+      const budgetDir = join(dir, "budget");
+      mkdirSync(join(buildDir, "assets", "js"), { recursive: true });
+      mkdirSync(docusaurusDir, { recursive: true });
+
+      writeFileSync(
+        join(docusaurusDir, "client-manifest.json"),
+        JSON.stringify({
+          origins: { rMissing: [1] },
+          assets: {
+            "1": { js: [{ file: "assets/js/ghost.js" }] },
+          },
+        }),
+      );
+      writeFileSync(
+        join(docusaurusDir, "routesChunkNames.json"),
+        JSON.stringify({
+          "/docs/missing": { content: "rMissing" },
+        }),
+      );
+
+      expect(() => prepareWebsiteBudgets({ buildDir, docusaurusDir, budgetDir })).toThrow(
+        /Manifest-referenced JS chunk missing on disk:.*ghost\.js/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("evaluateSizeLimitReport", () => {

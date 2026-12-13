@@ -3,9 +3,10 @@
 // SPA routing (asserting zero full-document reloads) and checks post-GC
 // retained DOM nodes, JS event listeners, detached DOM nodes, and JS heap
 // usage via Chrome DevTools Protocol.
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { expect, test, type CDPSession, type Page } from "@playwright/test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { expect, test } from "@goodfetch/test-support/playwright";
+import type { CDPSession, Page } from "@playwright/test";
 import {
   DEFAULT_LEAK_SOAK_BUDGETS,
   DEFAULT_SOAK_ROUTE_COUNT,
@@ -96,30 +97,107 @@ async function collectHeapSnapshot(cdp: CDPSession, page: Page): Promise<HeapMet
   };
 }
 
+interface RouteExpectation {
+  readonly pathname: string;
+  readonly expectedTitle: string;
+  readonly expectedH1: string;
+  readonly expectedDocIdClass: string | null;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&#x27;", "'");
+}
+
+function loadRouteExpectation(route: string): RouteExpectation {
+  const htmlPath = route === "" ? join(built, "index.html") : join(built, `${route}.html`);
+  const actualPath = existsSync(htmlPath) ? htmlPath : join(built, route, "index.html");
+  if (!existsSync(actualPath)) {
+    throw new Error(`Built HTML missing for soak route "${route}" under ${built}`);
+  }
+  const html = readFileSync(actualPath, "utf8");
+  const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/);
+  const mainMatch = html.match(/<main[\s\S]*?<\/main>/);
+  const h1Source = mainMatch?.[0] ?? html;
+  const h1Match = h1Source.match(/<h1[^>]*>([\s\S]*?)<\/h1>/);
+  const docIdMatch = html.match(/docs-doc-id-[^\s"]+/);
+  if (titleMatch?.[1] === undefined || h1Match?.[1] === undefined) {
+    throw new Error(`Built HTML for "${route}" missing <title> or <h1>`);
+  }
+  const expectedTitle = decodeHtmlEntities(titleMatch[1]).replace(/\s+/g, " ").trim();
+  const expectedH1 = decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, ""))
+    .replace(/\s+/g, " ")
+    .trim();
+  return {
+    pathname: route === "" ? base : `${base}${route}`,
+    expectedTitle,
+    expectedH1,
+    expectedDocIdClass: docIdMatch?.[0] ?? null,
+  };
+}
+
 /**
- * Triggers a client-side Docusaurus SPA navigation to `targetPathname` by
- * clicking a real internal link when present, or dispatching a React Router
- * client navigation via History API + popstate when the route is not linked
- * directly on the current page.
+ * Triggers a client-side Docusaurus SPA navigation to `target` by clicking a
+ * real internal link when present, or dispatching a React Router client
+ * navigation via History API + popstate when the route is not linked directly
+ * on the current page, then waits for the target route's async chunk to mount
+ * and render (canonical URL, document title, doc-id class, and non-404 `<h1>`).
  */
-async function spaNavigate(page: Page, targetPathname: string): Promise<void> {
-  const clicked = await page.evaluate((pathname) => {
+async function spaNavigate(page: Page, target: RouteExpectation): Promise<void> {
+  await page.evaluate((pathname) => {
     const anchors = document.querySelectorAll("a[href]");
     for (const anchor of anchors) {
       if (anchor instanceof HTMLAnchorElement) {
         const url = new URL(anchor.href, window.location.origin);
         if (url.origin === window.location.origin && url.pathname === pathname) {
           anchor.click();
-          return true;
+          return;
         }
       }
     }
     window.history.pushState(null, "", pathname);
     window.dispatchEvent(new PopStateEvent("popstate"));
-    return false;
-  }, targetPathname);
-  void clicked;
-  await expect(page).toHaveURL((url) => url.pathname === targetPathname, { timeout: 15_000 });
+  }, target.pathname);
+  await page.waitForFunction(
+    (expected) => {
+      if (window.location.pathname !== expected.pathname) {
+        return false;
+      }
+      const canonical = document.querySelector('link[rel="canonical"]');
+      if (!(canonical instanceof HTMLLinkElement)) {
+        return false;
+      }
+      try {
+        if (new URL(canonical.href, window.location.origin).pathname !== expected.pathname) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+      if (document.title.replace(/\s+/g, " ").trim() !== expected.expectedTitle) {
+        return false;
+      }
+      if (
+        expected.expectedDocIdClass !== null &&
+        !document.documentElement.classList.contains(expected.expectedDocIdClass)
+      ) {
+        return false;
+      }
+      const h1 = document.querySelector("main h1");
+      if (h1 === null) {
+        return false;
+      }
+      const heading = (h1.textContent ?? "").replace(/\s+/g, " ").trim();
+      return heading === expected.expectedH1 && !/page not found/i.test(heading);
+    },
+    target,
+    { timeout: 15_000 },
+  );
   await expect(page.locator("main")).toBeVisible({ timeout: 15_000 });
 }
 
@@ -136,8 +214,9 @@ test("100-route fuite-style SPA navigation soak leaks no retained DOM nodes, lis
     const allPages = sitemapPages();
     const routeCount = parseSoakRouteCount();
     const soakRoutes = selectSoakRoutes(allPages, routeCount);
+    const soakTargets = soakRoutes.map((route) => loadRouteExpectation(route));
     const startRoute = "collie";
-    const startPathname = `${base}${startRoute}`;
+    const startTarget = loadRouteExpectation(startRoute);
 
     const response = await page.goto(site.at(startRoute), { waitUntil: "load" });
     expect(response?.status()).toBe(200);
@@ -146,21 +225,19 @@ test("100-route fuite-style SPA navigation soak leaks no retained DOM nodes, lis
     // Pass 1: warm up lazy webpack chunk caches and one-time `<link rel="prefetch">`
     // entries across the 100 soak routes so Pass 2 isolates true per-navigation leaks
     // (matching fuite's warmup + repeated-iteration methodology).
-    for (const warmupRoute of soakRoutes) {
-      const targetPathname = warmupRoute === "" ? base : `${base}${warmupRoute}`;
-      await spaNavigate(page, targetPathname);
+    for (const warmupTarget of soakTargets) {
+      await spaNavigate(page, warmupTarget);
     }
-    await spaNavigate(page, startPathname);
+    await spaNavigate(page, startTarget);
 
     const baseline = await collectHeapSnapshot(cdp, page);
 
     // Pass 2: execute 100 client-side SPA navigations and verify zero unbounded
     // growth in DOM nodes, event listeners, detached DOM nodes, or JS heap.
-    for (const route of soakRoutes) {
-      const targetPathname = route === "" ? base : `${base}${route}`;
-      await spaNavigate(page, targetPathname);
+    for (const target of soakTargets) {
+      await spaNavigate(page, target);
     }
-    await spaNavigate(page, startPathname);
+    await spaNavigate(page, startTarget);
 
     const final = await collectHeapSnapshot(cdp, page);
 

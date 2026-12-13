@@ -10,14 +10,14 @@ import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import { bench, group, run } from "mitata";
-
-const execFileAsync = promisify(execFile);
 import { IntegrationHttpClient } from "../../integrations/collie/core/src/index.ts";
 import type {
   callCollieRpc as CallCollieRpcFn,
   CollieHttpHelper,
   verifyStandardWebhookSignature as VerifyStandardWebhookSignatureFn,
 } from "../../integrations/collie/n8n/nodes/GoodfetchCollie/rpc.ts";
+
+const execFileAsync = promisify(execFile);
 
 interface N8nRpcModule {
   readonly callCollieRpc: typeof CallCollieRpcFn;
@@ -26,25 +26,42 @@ interface N8nRpcModule {
 
 const require = createRequire(import.meta.url);
 
+function isN8nRpcModule(value: unknown): value is N8nRpcModule {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "callCollieRpc" in value &&
+    typeof value.callCollieRpc === "function" &&
+    "verifyStandardWebhookSignature" in value &&
+    typeof value.verifyStandardWebhookSignature === "function"
+  );
+}
+
 function loadN8nRpcModule(): N8nRpcModule {
   const loaded: unknown = require("../../integrations/collie/n8n/dist/nodes/GoodfetchCollie/rpc.js");
-  if (
-    typeof loaded !== "object" ||
-    loaded === null ||
-    !("callCollieRpc" in loaded) ||
-    typeof loaded.callCollieRpc !== "function" ||
-    !("verifyStandardWebhookSignature" in loaded) ||
-    typeof loaded.verifyStandardWebhookSignature !== "function"
-  ) {
+  if (!isN8nRpcModule(loaded)) {
     throw new Error(
       "Compiled n8n RPC module missing expected exports; run `pnpm --filter @goodfetch/n8n-nodes-collie run build` first",
     );
   }
-  return {
-    callCollieRpc: loaded.callCollieRpc as typeof CallCollieRpcFn,
-    verifyStandardWebhookSignature:
-      loaded.verifyStandardWebhookSignature as typeof VerifyStandardWebhookSignatureFn,
-  };
+  return loaded;
+}
+
+function normalizeHeaders(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== "object" || raw === null) {
+    return undefined;
+  }
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string") {
+      headers[key] = value;
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      headers[key] = String(value);
+    } else if (Array.isArray(value)) {
+      headers[key] = value.map(String).join(", ");
+    }
+  }
+  return headers;
 }
 
 const { callCollieRpc, verifyStandardWebhookSignature } = loadN8nRpcModule();
@@ -89,9 +106,10 @@ async function startMockDaemon(): Promise<{ baseUrl: string; close(): Promise<vo
 const daemon = await startMockDaemon();
 const n8nHelper: CollieHttpHelper = {
   async httpRequest(options) {
+    const headers = normalizeHeaders(options.headers);
     const response = await fetch(options.url, {
       method: options.method ?? "POST",
-      headers: options.headers as Record<string, string>,
+      ...(headers !== undefined ? { headers } : {}),
       body: typeof options.body === "string" ? options.body : JSON.stringify(options.body),
     });
     return response.json();

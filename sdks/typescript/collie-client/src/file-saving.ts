@@ -548,6 +548,54 @@ export async function saveFile<Result extends Saved>(
   return saveFileOver(connection, method, params, path, options);
 }
 
+/**
+ * Bounded-overhead FIFO ring buffer for incoming `$/chunk` payloads.
+ * Under credit-paced streaming (up to `CHUNKS_AHEAD` chunks in flight),
+ * its backing array stays fixed at `CHUNKS_AHEAD` slots with O(1) push/shift;
+ * if an engine bursts past credits, it grows geometrically in FIFO order.
+ */
+export class ChunkQueue {
+  private slots: (Uint8Array | undefined)[];
+  private head = 0;
+  private count = 0;
+
+  constructor(initialCapacity: number = CHUNKS_AHEAD) {
+    this.slots = Array.from<Uint8Array | undefined>({ length: Math.max(1, initialCapacity) });
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  get capacity(): number {
+    return this.slots.length;
+  }
+
+  push(chunk: Uint8Array): void {
+    if (this.count === this.slots.length) {
+      const next = Array.from<Uint8Array | undefined>({ length: this.slots.length * 2 });
+      for (let i = 0; i < this.count; i += 1) {
+        next[i] = this.slots[(this.head + i) % this.slots.length];
+      }
+      this.slots = next;
+      this.head = 0;
+    }
+    this.slots[(this.head + this.count) % this.slots.length] = chunk;
+    this.count += 1;
+  }
+
+  shift(): Uint8Array | undefined {
+    if (this.count === 0) {
+      return undefined;
+    }
+    const item = this.slots[this.head];
+    this.slots[this.head] = undefined;
+    this.head = (this.head + 1) % this.slots.length;
+    this.count -= 1;
+    return item;
+  }
+}
+
 /** Internal file-saving helper accepting the narrow `RunCopyConnection` interface. */
 export async function saveFileOver<Result extends Saved>(
   connection: RunCopyConnection,
@@ -559,8 +607,7 @@ export async function saveFileOver<Result extends Saved>(
   throwIfAborted(options.signal);
   assertSavePath(path, options.call);
   const local = connection.engine().kind !== "remote";
-  const parts: (Uint8Array | undefined)[] = [];
-  let head = 0;
+  const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;
   let saving: FileSaving | undefined;
   let draining: Promise<void> | undefined;
@@ -568,15 +615,8 @@ export async function saveFileOver<Result extends Saved>(
   const stop = new AbortController();
   // Writes the chunks in order, one after the other; each written lets the engine send one more.
   const drain = async (): Promise<void> => {
-    while (head < parts.length) {
-      const next = parts[head];
-      parts[head] = undefined;
-      head += 1;
-      if (head === parts.length) {
-        parts.length = 0;
-        head = 0;
-      }
-      if (next === undefined || failed !== undefined) {
+    for (let next = parts.shift(); next !== undefined; next = parts.shift()) {
+      if (failed !== undefined) {
         continue;
       }
       try {

@@ -5,8 +5,9 @@
 // via `GOODFETCH_LAB_BASE_DIR`.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { expect, test } from "@goodfetch/test-support/playwright";
 import { serveStatic } from "@goodfetch/test-support/serve-static";
-import { expect, test, type BrowserContext } from "@playwright/test";
+import type { BrowserContext } from "@playwright/test";
 import {
   comparePairedCwvRuns,
   computeInpMs,
@@ -161,7 +162,7 @@ async function measureRoute(
 
     // Trigger a real user interaction so PerformanceObserver("event") records an
     // interactionId for INP without navigating away from the route.
-    const themeToggle = page.locator("button.clean-btn[aria-label*='mode' i]").first();
+    const themeToggle = page.getByRole("button", { name: /mode/i }).first();
     const detailsToggle = page.locator("details summary").first();
     if ((await themeToggle.count()) > 0 && (await themeToggle.isVisible())) {
       await themeToggle.click();
@@ -288,6 +289,7 @@ test("measures paired LCP, INP, CLS, and LoAF >= 50 ms via native PerformanceObs
 
     for (const summary of headSummaries) {
       expect(summary.lcpMedianMs, `${summary.route} captured LCP`).not.toBeNull();
+      expect(summary.inpMedianMs, `${summary.route} captured INP`).not.toBeNull();
     }
     expect(
       evaluation.failures,

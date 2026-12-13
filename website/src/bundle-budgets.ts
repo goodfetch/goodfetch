@@ -186,7 +186,10 @@ export function prepareWebsiteBudgets(options: {
       return cached;
     }
     const abs = join(buildDir, relFile);
-    const bytes = existsSync(abs) ? brotliCompressSync(readFileSync(abs)).length : 0;
+    if (!existsSync(abs)) {
+      throw new Error(`Manifest-referenced JS chunk missing on disk: ${abs}`);
+    }
+    const bytes = brotliCompressSync(readFileSync(abs)).length;
     brotliCache.set(relFile, bytes);
     return bytes;
   };

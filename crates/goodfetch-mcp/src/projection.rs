@@ -250,7 +250,7 @@ fn check_value_for_inline_image_base64(value: &Value, path: &str) -> Result<(), 
 fn extract_and_strip_screenshot(value: &mut Value) -> Option<(String, String)> {
     let object = value.as_object_mut()?;
     if is_failed_capture(object) {
-        strip_raw_capture_fields(object);
+        strip_failed_capture_fields(object);
         if let Some(nested) = object.get_mut("screenshot").and_then(Value::as_object_mut) {
             strip_raw_capture_fields(nested);
         }
@@ -273,6 +273,32 @@ fn is_failed_capture(object: &Map<String, Value>) -> bool {
     object.get("ok").and_then(Value::as_bool) == Some(false)
         || object.get("failed").and_then(Value::as_bool) == Some(true)
         || object.get("error").is_some_and(|v| !v.is_null())
+}
+
+fn has_image_mime(object: &Map<String, Value>) -> bool {
+    object
+        .get("mime_type")
+        .or_else(|| object.get("content_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|mime| mime.starts_with("image/"))
+}
+
+fn is_inline_data_image_uri(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.contains("data:image/") && s.contains(";base64,"))
+}
+
+fn strip_failed_capture_fields(object: &mut Map<String, Value>) {
+    if has_image_mime(object) {
+        strip_raw_capture_fields(object);
+        return;
+    }
+    for key in ["data", "base64"] {
+        if object.get(key).is_some_and(is_inline_data_image_uri) {
+            object.remove(key);
+        }
+    }
 }
 
 fn strip_raw_capture_fields(object: &mut Map<String, Value>) {
@@ -319,11 +345,50 @@ fn strip_image_fields(object: &mut Map<String, Value>) -> Option<(String, String
 }
 
 fn decoded_base64_byte_len(data: &str) -> u64 {
-    if let Ok(decoded) = data_encoding::BASE64.decode(data.as_bytes()) {
-        return u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+    let mut symbols: usize = 0;
+    let mut padding: usize = 0;
+    let mut valid_base64 = true;
+
+    for byte in data.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                valid_base64 = false;
+            }
+            continue;
+        }
+        if padding > 0
+            || !matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_'
+            )
+        {
+            valid_base64 = false;
+        }
+        symbols += 1;
     }
-    if let Ok(decoded) = data_encoding::BASE64_NOPAD.decode(data.as_bytes()) {
-        return u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+
+    let total = symbols + padding;
+    if total == 0 {
+        return 0;
+    }
+    if valid_base64 && padding > 0 && total.is_multiple_of(4) {
+        // Every 4 padded base64 bytes decode to 3 bytes minus trailing `=` padding.
+        return u64::try_from((total / 4) * 3 - padding).unwrap_or(u64::MAX);
+    }
+    if valid_base64 && padding == 0 {
+        let tail = match symbols % 4 {
+            0 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            _ => None,
+        };
+        if let Some(tail) = tail {
+            return u64::try_from((symbols / 4) * 3 + tail).unwrap_or(u64::MAX);
+        }
     }
     u64::try_from(data.len())
         .unwrap_or(u64::MAX)

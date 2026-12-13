@@ -265,17 +265,14 @@ def test_clean_process_import_loads_no_ai_provider_or_playwright() -> None:
 @pytest.mark.covers("adapter:langchain", "story:11-242")
 def test_collie_tools_builds_pydantic_schemas_lazily_on_demand() -> None:
     """`collie_tools` defers Pydantic model creation until a schema is used."""
-    from goodfetch_collie_langchain import tools as tools_module
-
-    input_model_for = tools_module.__dict__["_input_model_for"]
-    input_model_for.cache_clear()
     connection = _StubConnection()
     built = collie_tools(connection, profile="full")
     assert len(built) > 1
-    assert input_model_for.cache_info().currsize == 0
+    assert all(tool.model_dump()["args_schema"] is None for tool in built)
 
     # Accessing args_schema on one tool builds only that tool's Pydantic model.
     first_schema = built[0].args_schema
     assert first_schema is not None
-    assert input_model_for.cache_info().currsize == 1
     assert built[0].args_schema is first_schema
+    assert built[0].model_dump()["args_schema"] is first_schema
+    assert all(tool.model_dump()["args_schema"] is None for tool in built[1:])

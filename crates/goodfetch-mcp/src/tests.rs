@@ -806,6 +806,95 @@ fn failed_capture_never_projects_screenshot_image_or_omitted_summary() {
 }
 
 #[test]
+fn non_image_failed_result_preserves_data_and_base64_while_stripping_inline_images_and_nested_screenshots()
+ {
+    use crate::projection::{success_tool_result, verify_zero_inline_base64_in_json};
+
+    // 1. Non-image failed payload must keep its structured `data` and non-image `base64` fields.
+    let non_image = success_tool_result(json!({
+        "ok": false,
+        "error": "validation failed",
+        "data": { "rows": 3 },
+        "base64": "plain-non-image-label"
+    }));
+    assert_eq!(non_image.content.len(), 1);
+    let non_image_parsed: Value =
+        serde_json::from_str(&non_image.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert_eq!(non_image_parsed.get("data"), Some(&json!({ "rows": 3 })));
+    assert_eq!(
+        non_image_parsed.get("base64"),
+        Some(&json!("plain-non-image-label"))
+    );
+    assert_eq!(
+        non_image.structured_content.as_ref(),
+        Some(&non_image_parsed)
+    );
+    verify_zero_inline_base64_in_json(&non_image)
+        .expect("non-image failed payload passes inline base64 guard");
+
+    // 2. Failed payload with an inline `data:image/...;base64,` URI strips that field even without mime_type.
+    let inline_uri = success_tool_result(json!({
+        "ok": false,
+        "error": "capture failed",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+    }));
+    let inline_parsed: Value =
+        serde_json::from_str(&inline_uri.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert!(inline_parsed.get("data").is_none());
+    assert_eq!(inline_parsed.get("error"), Some(&json!("capture failed")));
+    verify_zero_inline_base64_in_json(&inline_uri)
+        .expect("inline data:image URI stripped from failed payload");
+
+    // 3. Failed payload with both top-level non-image `data` and a nested `screenshot` preserves
+    // top-level `data` while still stripping raw fields from nested `screenshot`.
+    let mixed = success_tool_result(json!({
+        "ok": false,
+        "error": "step failed",
+        "data": { "rows": 3 },
+        "screenshot": {
+            "data": "iVBORw0KGgo=",
+            "base64": "iVBORw0KGgo="
+        }
+    }));
+    let mixed_parsed: Value =
+        serde_json::from_str(&mixed.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert_eq!(mixed_parsed.get("data"), Some(&json!({ "rows": 3 })));
+    let nested = mixed_parsed
+        .get("screenshot")
+        .and_then(Value::as_object)
+        .expect("nested screenshot preserved");
+    assert!(nested.get("data").is_none());
+    assert!(nested.get("base64").is_none());
+    verify_zero_inline_base64_in_json(&mixed)
+        .expect("mixed failed payload strips nested screenshot raw fields");
+}
+
+#[test]
+fn screenshot_projection_computes_exact_decoded_byte_len_across_padding_and_whitespace() {
+    let cases = [
+        ("YQ==", 1_u64),
+        ("YWI=", 2_u64),
+        ("YWJj", 3_u64),
+        ("YQ", 1_u64),
+        ("YWI", 2_u64),
+        ("iVBORw0K\nGgo=\n", 8_u64),
+    ];
+    for (encoded, expected_bytes) in cases {
+        let result = crate::projection::success_tool_result(json!({
+            "mime_type": "image/png",
+            "data": encoded
+        }));
+        let parsed: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).expect("valid JSON");
+        assert_eq!(
+            parsed.get("bytes"),
+            Some(&json!(expected_bytes)),
+            "decoded byte len mismatch for `{encoded}`"
+        );
+    }
+}
+
+#[test]
 fn zero_inline_base64_guard_passes_deduplicated_and_fails_closed_on_injected_base64() {
     use crate::projection::{success_tool_result, verify_zero_inline_base64_in_json};
 
@@ -901,7 +990,7 @@ fn per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed() {
     for (product, profile_name, max_bytes, max_tokens) in caps {
         let resolved = ResolvedProfile::for_product(product, profile_name);
         let tools = resolved.list_tools();
-        // Verify BorrowedListToolsResult wire bytes match rmcp's ListToolsResult exactly.
+        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
         let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
             tools.to_vec(),
         ))

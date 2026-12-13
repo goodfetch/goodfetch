@@ -11,7 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { ClientConnection } from "./client-connection.ts";
-import { decodeBase64Chunk, FileSaving, saveFile, writeFileWhole } from "./file-saving.ts";
+import {
+  ChunkQueue,
+  decodeBase64Chunk,
+  FileSaving,
+  saveFile,
+  writeFileWhole,
+} from "./file-saving.ts";
 import {
   collieErrorClasses,
   FileWriteFailedError,
@@ -481,5 +487,30 @@ describe("saveFile", () => {
     expect(Buffer.compare(written.subarray(0, raw.byteLength), raw)).toBe(0);
     expect(Buffer.compare(written.subarray(written.byteLength - raw.byteLength), raw)).toBe(0);
     await connection.close();
+  });
+
+  test("ChunkQueue stays O(CHUNKS_AHEAD) under sustained pipelined streaming and grows safely on bursts", () => {
+    const queue = new ChunkQueue(16);
+    for (let i = 0; i < 8; i += 1) {
+      queue.push(Uint8Array.of(i));
+    }
+    // Sustained pipelining where the queue never drains to empty.
+    for (let i = 8; i < 512; i += 1) {
+      const popped = queue.shift();
+      expect(popped?.[0]).toBe((i - 8) & 0xff);
+      queue.push(Uint8Array.of(i & 0xff));
+      expect(queue.capacity).toBe(16);
+      expect(queue.length).toBe(8);
+    }
+    // Burst past initial capacity preserves strict FIFO order across wrap-around.
+    for (let i = 512; i < 540; i += 1) {
+      queue.push(Uint8Array.of(i & 0xff));
+    }
+    expect(queue.capacity).toBeGreaterThanOrEqual(36);
+    for (let i = 504; i < 540; i += 1) {
+      expect(queue.shift()?.[0]).toBe(i & 0xff);
+    }
+    expect(queue.shift()).toBeUndefined();
+    expect(queue.length).toBe(0);
   });
 });

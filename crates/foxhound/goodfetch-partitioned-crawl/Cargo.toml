@@ -36,5 +36,8 @@ tokio = { workspace = true, features = ["io-util"] }
 tracing-subscriber.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 
+[package.metadata.goodfetch]
+runs = ["goodfetch-foxhound", "goodfetch-proving-ground"]
+
 [lints]
 workspace = true

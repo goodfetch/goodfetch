@@ -59,6 +59,7 @@ pub struct UslFit {
 
 /// Validation or numerical error when fitting a USL curve.
 #[derive(Clone, Debug, PartialEq, Error)]
+#[non_exhaustive]
 pub enum UslFitError {
     /// Fewer than three distinct Partition counts were supplied.
     #[error("USL fit requires at least {minimum} distinct partition counts, got {count}")]
@@ -113,10 +114,20 @@ const PIVOT_EPSILON: f64 = 1e-15;
 /// Fits non-negative USL parameters `(alpha, beta)` and baseline `lambda` from
 /// throughput observations across at least three distinct Partition counts.
 ///
-/// Replicate measurements at the same Partition count are averaged prior to
-/// fitting; `r_squared` and `rmse` are evaluated against all supplied points.
+/// Fits directly in throughput space `X(N) = lambda * N / (1 + alpha*(N-1) + beta*N*(N-1))`
+/// using scale-normalized variable projection and multi-start projected
+/// Levenberg–Marquardt optimization subject to `lambda > 0`, `alpha >= 0`, and
+/// `beta >= 0`. Replicate measurements at the same Partition count are averaged
+/// prior to fitting; `r_squared` and `rmse` are evaluated against all supplied
+/// points.
+///
+/// # Errors
+///
+/// Returns [`UslFitError`] if any Partition count is `0`, any throughput value
+/// is non-finite or non-positive, fewer than three distinct Partition counts
+/// are supplied, or the optimization cannot produce finite positive parameters.
 pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
-    let mut grouped: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+    let mut scale = 0.0_f64;
     for obs in observations {
         if obs.partitions == 0 {
             return Err(UslFitError::InvalidPartitions {
@@ -129,8 +140,15 @@ pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
                 throughput: obs.throughput_per_sec,
             });
         }
+        if obs.throughput_per_sec > scale {
+            scale = obs.throughput_per_sec;
+        }
+    }
+
+    let mut grouped: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+    for obs in observations {
         let entry = grouped.entry(obs.partitions).or_insert((0.0, 0));
-        entry.0 += obs.throughput_per_sec;
+        entry.0 += obs.throughput_per_sec / scale;
         entry.1 += 1;
     }
 
@@ -141,24 +159,21 @@ pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
         });
     }
 
-    // Gunther's reciprocal linearization:
-    //   N / X(N) = c0 + c1 * (N - 1) + c2 * N * (N - 1)
-    // where c0 = 1 / lambda > 0, c1 = alpha / lambda >= 0, c2 = beta / lambda >= 0.
-    let rows: Vec<([f64; 3], f64)> = grouped
+    let points: Vec<(f64, f64)> = grouped
         .into_iter()
-        .map(|(partitions, (sum_x, count))| {
-            let n = f64::from(partitions);
-            let mean_x = sum_x / usize_to_f64(count);
-            ([1.0, n - 1.0, n * (n - 1.0)], n / mean_x)
+        .map(|(partitions, (sum_scaled, count))| {
+            (f64::from(partitions), sum_scaled / usize_to_f64(count))
         })
         .collect();
 
-    let (c0, c1, c2) = solve_non_negative_usl(&rows)?;
-    let baseline_throughput = 1.0 / c0;
-    let alpha = (c1 / c0).max(0.0);
-    let beta = (c2 / c0).max(0.0);
+    let max_lambda_scaled = f64::MAX / scale;
+    let (lambda_scaled, alpha, beta) = solve_throughput_usl(&points, max_lambda_scaled)?;
+    let baseline_throughput = lambda_scaled * scale;
+    if !baseline_throughput.is_finite() || baseline_throughput <= 0.0 {
+        return Err(UslFitError::DegenerateDesign);
+    }
 
-    let (r_squared, rmse) = goodness_of_fit(observations, baseline_throughput, alpha, beta);
+    let (r_squared, rmse) = goodness_of_fit(observations, scale, lambda_scaled, alpha, beta);
     let regime = classify_regime(alpha, beta);
     let (peak_partitions, peak_throughput) = if beta > REGIME_EPSILON {
         let peak_n = if alpha < 1.0 {
@@ -166,7 +181,7 @@ pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
         } else {
             1.0
         };
-        let peak_x = usl_throughput(peak_n, baseline_throughput, alpha, beta);
+        let peak_x = (lambda_scaled * usl_capacity(peak_n, alpha, beta)) * scale;
         (Some(peak_n), Some(peak_x))
     } else {
         (None, None)
@@ -197,23 +212,25 @@ fn classify_regime(alpha: f64, beta: f64) -> ScalingRegime {
 
 fn goodness_of_fit(
     observations: &[UslObservation],
-    baseline: f64,
+    scale: f64,
+    lambda_scaled: f64,
     alpha: f64,
     beta: f64,
 ) -> (f64, f64) {
     let count = usize_to_f64(observations.len());
-    let mean_x: f64 = observations
+    let mean_scaled: f64 = observations
         .iter()
-        .map(|o| o.throughput_per_sec)
+        .map(|o| o.throughput_per_sec / scale)
         .sum::<f64>()
         / count;
     let mut ss_res = 0.0;
     let mut ss_tot = 0.0;
     for obs in observations {
-        let predicted = usl_throughput(f64::from(obs.partitions), baseline, alpha, beta);
-        let residual = obs.throughput_per_sec - predicted;
+        let observed_scaled = obs.throughput_per_sec / scale;
+        let predicted_scaled = lambda_scaled * usl_capacity(f64::from(obs.partitions), alpha, beta);
+        let residual = observed_scaled - predicted_scaled;
         ss_res += residual * residual;
-        let centered = obs.throughput_per_sec - mean_x;
+        let centered = observed_scaled - mean_scaled;
         ss_tot += centered * centered;
     }
     let r_squared = if ss_tot > PIVOT_EPSILON {
@@ -223,89 +240,356 @@ fn goodness_of_fit(
     } else {
         0.0
     };
-    let rmse = (ss_res / count).sqrt();
+    let rmse = (ss_res / count).sqrt() * scale;
     (r_squared, rmse)
 }
 
-/// Active-set non-negative least squares for `c0 > 0, c1 >= 0, c2 >= 0` across
-/// the four candidate active sets of the two non-negativity constraints.
-fn solve_non_negative_usl(rows: &[([f64; 3], f64)]) -> Result<(f64, f64, f64), UslFitError> {
-    let mut best: Option<((f64, f64, f64), f64)> = None;
-    let mut consider = |candidate: (f64, f64, f64)| {
-        let (c0, c1, c2) = candidate;
-        if !(c0.is_finite() && c1.is_finite() && c2.is_finite())
-            || c0 <= 0.0
-            || c1 < 0.0
-            || c2 < 0.0
+/// Closed-form optimal `lambda_scaled > 0` minimizing throughput SSE for fixed
+/// `(alpha, beta)` (variable projection), clamped to `max_lambda_scaled`.
+fn optimal_lambda(
+    points: &[(f64, f64)],
+    alpha: f64,
+    beta: f64,
+    max_lambda_scaled: f64,
+) -> Option<f64> {
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for &(n, y) in points {
+        let cap = usl_capacity(n, alpha, beta);
+        num += y * cap;
+        den += cap * cap;
+    }
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+        return None;
+    }
+    let lambda = (num / den).min(max_lambda_scaled);
+    (lambda.is_finite() && lambda > 0.0).then_some(lambda)
+}
+
+fn throughput_sse(points: &[(f64, f64)], lambda: f64, alpha: f64, beta: f64) -> f64 {
+    let mut sse = 0.0_f64;
+    for &(n, y) in points {
+        let err = y - lambda * usl_capacity(n, alpha, beta);
+        sse += err * err;
+    }
+    sse
+}
+
+struct GridSeeds {
+    amdahl_alpha: f64,
+    coherency_beta: f64,
+    interior: (f64, f64),
+    overall: (f64, f64),
+    candidate: Option<((f64, f64, f64), f64)>,
+}
+
+fn scan_grid_seeds(points: &[(f64, f64)], max_lambda_scaled: f64) -> GridSeeds {
+    const ALPHA_GRID: [f64; 12] = [
+        0.0, 1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 20.0,
+    ];
+    const BETA_GRID: [f64; 13] = [
+        0.0, 1e-5, 1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 20.0,
+    ];
+
+    let mut best_amdahl = (0.0_f64, f64::INFINITY);
+    let mut best_coherency = (0.0_f64, f64::INFINITY);
+    let mut best_interior = (0.05_f64, 0.05_f64, f64::INFINITY);
+    let mut best_overall = (0.0_f64, 0.0_f64, f64::INFINITY);
+    let mut best_candidate: Option<((f64, f64, f64), f64)> = None;
+
+    for &alpha in &ALPHA_GRID {
+        for &beta in &BETA_GRID {
+            let Some(lambda) = optimal_lambda(points, alpha, beta, max_lambda_scaled) else {
+                continue;
+            };
+            let sse = throughput_sse(points, lambda, alpha, beta);
+            if !sse.is_finite() {
+                continue;
+            }
+            if best_candidate.is_none_or(|(_, best_sse)| sse < best_sse) {
+                best_candidate = Some(((lambda, alpha, beta), sse));
+            }
+            if sse < best_overall.2 {
+                best_overall = (alpha, beta, sse);
+            }
+            if beta == 0.0 && sse < best_amdahl.1 {
+                best_amdahl = (alpha, sse);
+            }
+            if alpha == 0.0 && sse < best_coherency.1 {
+                best_coherency = (beta, sse);
+            }
+            if alpha > 0.0 && beta > 0.0 && sse < best_interior.2 {
+                best_interior = (alpha, beta, sse);
+            }
+        }
+    }
+
+    GridSeeds {
+        amdahl_alpha: best_amdahl.0,
+        coherency_beta: best_coherency.0,
+        interior: (best_interior.0, best_interior.1),
+        overall: (best_overall.0, best_overall.1),
+        candidate: best_candidate,
+    }
+}
+
+/// Multi-start projected Levenberg–Marquardt solver in direct throughput space
+/// subject to `0 < lambda <= max_lambda_scaled`, `alpha >= 0`, `beta >= 0`.
+fn solve_throughput_usl(
+    points: &[(f64, f64)],
+    max_lambda_scaled: f64,
+) -> Result<(f64, f64, f64), UslFitError> {
+    let grid = scan_grid_seeds(points, max_lambda_scaled);
+    let mut best = grid.candidate;
+    let mut consider = |lambda: f64, alpha: f64, beta: f64| {
+        if !(lambda.is_finite() && alpha.is_finite() && beta.is_finite())
+            || lambda <= 0.0
+            || lambda > max_lambda_scaled
+            || alpha < 0.0
+            || beta < 0.0
         {
             return;
         }
-        let sse: f64 = rows
-            .iter()
-            .map(|(x, y)| {
-                let err = y - (c0 * x[0] + c1 * x[1] + c2 * x[2]);
-                err * err
-            })
-            .sum();
-        if best.is_none_or(|(_, best_sse)| sse < best_sse) {
-            best = Some((candidate, sse));
+        let sse = throughput_sse(points, lambda, alpha, beta);
+        if sse.is_finite() && best.is_none_or(|(_, best_sse)| sse < best_sse) {
+            best = Some(((lambda, alpha, beta), sse));
         }
     };
 
-    // 1. Unconstrained 3x3 normal equations.
-    if let Some([c0, c1, c2]) = solve_normal_3x3(rows) {
-        consider((c0, c1, c2));
+    // 1. Face (alpha = 0, beta = 0): exact linear baseline.
+    if let Some(lambda) = optimal_lambda(points, 0.0, 0.0, max_lambda_scaled) {
+        consider(lambda, 0.0, 0.0);
     }
-    // 2. Boundary c2 = 0 (Amdahl contention only).
-    if let Some([c0, c1]) = solve_normal_2x2(rows, 0, 1) {
-        consider((c0, c1, 0.0));
+
+    // 2. Refine boundary face beta = 0 (Amdahl contention).
+    let amdahl_fit = refine_lm(
+        points,
+        grid.amdahl_alpha,
+        0.0,
+        false,
+        true,
+        max_lambda_scaled,
+    );
+    if let Some((lambda, alpha, beta)) = amdahl_fit {
+        consider(lambda, alpha, beta);
     }
-    // 3. Boundary c1 = 0 (pure coherency).
-    if let Some([c0, c2]) = solve_normal_2x2(rows, 0, 2) {
-        consider((c0, 0.0, c2));
+
+    // 3. Refine boundary face alpha = 0 (pure coherency).
+    let coherency_fit = refine_lm(
+        points,
+        0.0,
+        grid.coherency_beta,
+        true,
+        false,
+        max_lambda_scaled,
+    );
+    if let Some((lambda, alpha, beta)) = coherency_fit {
+        consider(lambda, alpha, beta);
     }
-    // 4. Boundary c1 = 0, c2 = 0 (ideal linear scaling).
-    let mean_z = rows.iter().map(|(_, y)| *y).sum::<f64>() / usize_to_f64(rows.len());
-    consider((mean_z, 0.0, 0.0));
+
+    // 4. Refine full (lambda, alpha, beta) from multiple diverse seeds.
+    let mut seeds = vec![grid.overall, grid.interior];
+    if let Some((_, alpha, _)) = amdahl_fit {
+        seeds.push((alpha, 1e-4));
+    }
+    if let Some((_, _, beta)) = coherency_fit {
+        seeds.push((1e-4, beta));
+    }
+    if let Some((alpha, beta)) = reciprocal_linear_seed(points) {
+        seeds.push((alpha, beta));
+    }
+
+    for (init_alpha, init_beta) in seeds {
+        if let Some((lambda, alpha, beta)) = refine_lm(
+            points,
+            init_alpha,
+            init_beta,
+            false,
+            false,
+            max_lambda_scaled,
+        ) {
+            consider(lambda, alpha, beta);
+        }
+    }
 
     best.map(|(params, _)| params)
         .ok_or(UslFitError::DegenerateDesign)
 }
 
-fn solve_normal_3x3(rows: &[([f64; 3], f64)]) -> Option<[f64; 3]> {
+/// Optional initial `(alpha, beta)` guess from Gunther's reciprocal linear fit
+/// when all three coefficients are feasible (`c0 > 0, c1 >= 0, c2 >= 0`).
+fn reciprocal_linear_seed(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     let mut a = [[0.0_f64; 3]; 3];
     let mut b = [0.0_f64; 3];
-    for (x, y) in rows {
+    for &(n, y) in points {
+        let row = [1.0, n - 1.0, n * (n - 1.0)];
+        let z = n / y;
+        if !z.is_finite() {
+            return None;
+        }
         for r in 0..3 {
-            b[r] += x[r] * y;
+            b[r] += row[r] * z;
             for c in 0..3 {
-                a[r][c] += x[r] * x[c];
+                a[r][c] += row[r] * row[c];
             }
         }
     }
-    gaussian_eliminate_3x3(a, b)
-}
-
-fn solve_normal_2x2(rows: &[([f64; 3], f64)], col_a: usize, col_b: usize) -> Option<[f64; 2]> {
-    let mut s00 = 0.0_f64;
-    let mut s01 = 0.0_f64;
-    let mut s11 = 0.0_f64;
-    let mut b0 = 0.0_f64;
-    let mut b1 = 0.0_f64;
-    for (x, y) in rows {
-        let xa = x[col_a];
-        let xb = x[col_b];
-        s00 += xa * xa;
-        s01 += xa * xb;
-        s11 += xb * xb;
-        b0 += xa * y;
-        b1 += xb * y;
-    }
-    let det = s00 * s11 - s01 * s01;
-    if det.abs() <= PIVOT_EPSILON {
+    let [c0, c1, c2] = gaussian_eliminate_3x3(a, b)?;
+    if !(c0.is_finite() && c1.is_finite() && c2.is_finite()) || c0 <= 0.0 || c1 < 0.0 || c2 < 0.0 {
         return None;
     }
-    Some([(b0 * s11 - b1 * s01) / det, (s00 * b1 - s01 * b0) / det])
+    let alpha = c1 / c0;
+    let beta = c2 / c0;
+    (alpha.is_finite() && beta.is_finite()).then_some((alpha, beta))
+}
+
+fn lm_normal_equations(
+    points: &[(f64, f64)],
+    lambda: f64,
+    alpha: f64,
+    beta: f64,
+    fix_alpha: bool,
+    fix_beta: bool,
+) -> ([[f64; 3]; 3], [f64; 3]) {
+    let mut jtj = [[0.0_f64; 3]; 3];
+    let mut jtr = [0.0_f64; 3];
+    for &(n, y) in points {
+        let nm1 = n - 1.0;
+        let denom = 1.0 + alpha * nm1 + beta * n * nm1;
+        let cap = n / denom;
+        let pred = lambda * cap;
+        let residual = pred - y;
+        let j = [
+            cap,
+            if fix_alpha { 0.0 } else { -pred * nm1 / denom },
+            if fix_beta {
+                0.0
+            } else {
+                -pred * n * nm1 / denom
+            },
+        ];
+        for r in 0..3 {
+            jtr[r] += j[r] * residual;
+            for c in 0..3 {
+                jtj[r][c] += j[r] * j[c];
+            }
+        }
+    }
+    (jtj, jtr)
+}
+
+fn lock_axis(h: &mut [[f64; 3]; 3], rhs: &mut [f64; 3], axis: usize) {
+    for row in h.iter_mut() {
+        row[axis] = 0.0;
+    }
+    h[axis] = [0.0; 3];
+    h[axis][axis] = 1.0;
+    rhs[axis] = 0.0;
+}
+
+/// Projected Levenberg–Marquardt refinement minimizing throughput SSE with
+/// exact analytic Jacobian and active-set handling for `alpha >= 0`, `beta >= 0`.
+fn refine_lm(
+    points: &[(f64, f64)],
+    init_alpha: f64,
+    init_beta: f64,
+    fix_alpha: bool,
+    fix_beta: bool,
+    max_lambda_scaled: f64,
+) -> Option<(f64, f64, f64)> {
+    const MAX_ITERS: usize = 200;
+
+    let mut alpha = if fix_alpha { 0.0 } else { init_alpha.max(0.0) };
+    let mut beta = if fix_beta { 0.0 } else { init_beta.max(0.0) };
+    let mut lambda = optimal_lambda(points, alpha, beta, max_lambda_scaled)?;
+    let mut sse = throughput_sse(points, lambda, alpha, beta);
+    if !sse.is_finite() {
+        return None;
+    }
+    let mut mu = 1e-3_f64;
+
+    for _ in 0..MAX_ITERS {
+        let (mut h, jtr) = lm_normal_equations(points, lambda, alpha, beta, fix_alpha, fix_beta);
+        let lock_alpha = fix_alpha || (alpha <= 0.0 && jtr[1] >= 0.0);
+        let lock_beta = fix_beta || (beta <= 0.0 && jtr[2] >= 0.0);
+
+        let mut rhs = [-jtr[0], -jtr[1], -jtr[2]];
+        for (k, row) in h.iter_mut().enumerate() {
+            row[k] += mu * row[k].max(1e-12);
+        }
+        if lock_alpha {
+            lock_axis(&mut h, &mut rhs, 1);
+        }
+        if lock_beta {
+            lock_axis(&mut h, &mut rhs, 2);
+        }
+
+        let Some(delta) = gaussian_eliminate_3x3(h, rhs) else {
+            mu *= 10.0;
+            if mu > 1e12 {
+                break;
+            }
+            continue;
+        };
+        if !delta.iter().all(|v| v.is_finite()) {
+            mu *= 10.0;
+            if mu > 1e12 {
+                break;
+            }
+            continue;
+        }
+
+        let cand_alpha = if lock_alpha {
+            0.0
+        } else {
+            (alpha + delta[1]).max(0.0)
+        };
+        let cand_beta = if lock_beta {
+            0.0
+        } else {
+            (beta + delta[2]).max(0.0)
+        };
+
+        let mut best_step: Option<(f64, f64)> = None;
+        let direct_lambda = (lambda + delta[0]).min(max_lambda_scaled);
+        if direct_lambda.is_finite() && direct_lambda > 0.0 {
+            let direct_sse = throughput_sse(points, direct_lambda, cand_alpha, cand_beta);
+            if direct_sse.is_finite() {
+                best_step = Some((direct_lambda, direct_sse));
+            }
+        }
+        if let Some(proj_lambda) = optimal_lambda(points, cand_alpha, cand_beta, max_lambda_scaled)
+        {
+            let proj_sse = throughput_sse(points, proj_lambda, cand_alpha, cand_beta);
+            if proj_sse.is_finite() && best_step.is_none_or(|(_, s)| proj_sse < s) {
+                best_step = Some((proj_lambda, proj_sse));
+            }
+        }
+
+        if let Some((cand_lambda, cand_sse)) = best_step
+            && cand_sse < sse
+        {
+            let improvement = sse - cand_sse;
+            let step_norm = (cand_lambda - lambda).abs()
+                + (cand_alpha - alpha).abs()
+                + (cand_beta - beta).abs();
+            lambda = cand_lambda;
+            alpha = cand_alpha;
+            beta = cand_beta;
+            sse = cand_sse;
+            mu = (mu * 0.3).max(1e-12);
+            if improvement <= 1e-18 * (1.0 + sse) && step_norm <= 1e-12 {
+                break;
+            }
+        } else {
+            mu *= 5.0;
+            if mu > 1e12 {
+                break;
+            }
+        }
+    }
+
+    Some((lambda, alpha, beta))
 }
 
 fn gaussian_eliminate_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
@@ -511,5 +795,93 @@ mod tests {
             ]),
             Err(UslFitError::NonPositiveThroughput { partitions: 1, .. })
         ));
+    }
+
+    #[test]
+    fn recovers_retrograde_regime_on_steep_high_partition_drop_curves() {
+        let cases: &[&[(u32, f64)]] = &[
+            &[(1, 100.0), (2, 160.0), (4, 180.0), (8, 40.0)],
+            &[(1, 100.0), (2, 120.0), (4, 100.0), (8, 20.0)],
+            &[(1, 100.0), (2, 80.0), (4, 40.0), (8, 10.0)],
+            &[(1, 100.0), (2, 180.0), (4, 200.0), (8, 50.0)],
+        ];
+
+        for &points in cases {
+            let obs: Vec<UslObservation> = points
+                .iter()
+                .map(|&(partitions, throughput_per_sec)| UslObservation {
+                    partitions,
+                    throughput_per_sec,
+                })
+                .collect();
+            let fit = fit_usl(&obs).expect("steep retrograde curve fits");
+            assert_eq!(
+                fit.regime,
+                ScalingRegime::Retrograde,
+                "expected Retrograde for {points:?}, got {fit:?}"
+            );
+            assert!(
+                fit.beta > 0.05,
+                "expected material positive beta for {points:?}, got {fit:?}"
+            );
+            assert!(
+                fit.r_squared > 0.5,
+                "expected positive R^2 > 0.5 for {points:?}, got {fit:?}"
+            );
+            assert!(
+                (70.0..=200.0).contains(&fit.baseline_throughput),
+                "expected sane baseline throughput near X(1)=100 for {points:?}, got {fit:?}"
+            );
+            assert!(fit.peak_partitions.is_some());
+            assert!(fit.peak_throughput.is_some());
+        }
+    }
+
+    #[test]
+    fn handles_extreme_throughput_magnitudes_without_overflow_or_nan() {
+        // Values around 1e160 would overflow unscaled squared residuals in f64.
+        let large = synthetic_curve(&[1, 2, 4, 8], 1e160, 0.1, 0.02);
+        let fit_large = fit_usl(&large).expect("1e160 throughput curve fits");
+        assert_eq!(fit_large.regime, ScalingRegime::Retrograde);
+        assert!(fit_large.r_squared.is_finite() && (fit_large.r_squared - 1.0).abs() < 1e-6);
+        assert!(fit_large.rmse.is_finite());
+        assert!(fit_large.baseline_throughput.is_finite() && fit_large.baseline_throughput > 0.0);
+
+        // Replicates at 1e308 would overflow unscaled replicate summation to Inf.
+        let extreme_replicates = [
+            UslObservation {
+                partitions: 1,
+                throughput_per_sec: 1e308,
+            },
+            UslObservation {
+                partitions: 1,
+                throughput_per_sec: 1e308,
+            },
+            UslObservation {
+                partitions: 2,
+                throughput_per_sec: 0.9e308,
+            },
+            UslObservation {
+                partitions: 2,
+                throughput_per_sec: 0.9e308,
+            },
+            UslObservation {
+                partitions: 4,
+                throughput_per_sec: 0.5e308,
+            },
+            UslObservation {
+                partitions: 8,
+                throughput_per_sec: 0.2e308,
+            },
+        ];
+        let fit_extreme =
+            fit_usl(&extreme_replicates).expect("1e308 replicates fit without overflow");
+        assert!(
+            fit_extreme.baseline_throughput.is_finite() && fit_extreme.baseline_throughput > 0.0
+        );
+        assert!(fit_extreme.alpha.is_finite() && fit_extreme.alpha >= 0.0);
+        assert!(fit_extreme.beta.is_finite() && fit_extreme.beta >= 0.0);
+        assert!(fit_extreme.r_squared.is_finite() && fit_extreme.r_squared > 0.9);
+        assert!(fit_extreme.rmse.is_finite());
     }
 }

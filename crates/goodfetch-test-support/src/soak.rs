@@ -156,6 +156,19 @@ pub enum SoakEvaluationError {
     /// A sample contained a non-finite floating-point value.
     #[error("non-finite value encountered in soak series")]
     NonFiniteInput,
+    /// Too few steady-state samples remain for Mann–Kendall significance to be
+    /// reachable at the configured `trend_alpha`.
+    #[error(
+        "steady-state sample count {remaining} cannot reach Mann-Kendall p < {trend_alpha} (minimum achievable p = {min_achievable_p:.4}); collect more steady-state samples or raise trend_alpha"
+    )]
+    InsufficientPowerForAlpha {
+        /// Remaining steady-state sample count.
+        remaining: usize,
+        /// Configured one-sided Mann–Kendall significance level.
+        trend_alpha: f64,
+        /// Minimum continuity-corrected `p_increasing` achievable for `remaining` samples.
+        min_achievable_p: f64,
+    },
 }
 
 /// Evaluates OLS 99% CI, Theil–Sen median slope, and Mann–Kendall monotonic
@@ -231,7 +244,9 @@ pub fn evaluate_series(points: &[(f64, f64)]) -> Result<TrendMetrics, SoakEvalua
 ///
 /// # Errors
 ///
-/// Returns [`SoakEvaluationError`] if fewer than 3 steady-state samples remain
+/// Returns [`SoakEvaluationError`] if fewer than 3 steady-state samples remain,
+/// the remaining sample count cannot mathematically reach `p < thresholds.trend_alpha`
+/// under continuity-corrected Mann–Kendall, any input or threshold is non-finite,
 /// or the steady-state time span is zero.
 pub fn evaluate_soak(
     samples: &[SoakSample],
@@ -245,6 +260,20 @@ pub fn evaluate_soak(
         return Err(SoakEvaluationError::TooFewSamples {
             warmup: thresholds.warmup_samples,
             remaining: steady.len(),
+        });
+    }
+    if !thresholds.trend_alpha.is_finite()
+        || !thresholds.max_pss_slope_bytes_per_min.is_finite()
+        || !thresholds.max_handle_slope_per_min.is_finite()
+    {
+        return Err(SoakEvaluationError::NonFiniteInput);
+    }
+    let min_achievable_p = min_achievable_mann_kendall_p(steady.len());
+    if thresholds.trend_alpha <= 0.0 || min_achievable_p >= thresholds.trend_alpha {
+        return Err(SoakEvaluationError::InsufficientPowerForAlpha {
+            remaining: steady.len(),
+            trend_alpha: thresholds.trend_alpha,
+            min_achievable_p,
         });
     }
 
@@ -402,6 +431,22 @@ fn theil_sen(points: &[(f64, f64)]) -> Result<f64, SoakEvaluationError> {
     }
 }
 
+/// Minimum achievable one-sided continuity-corrected Mann–Kendall `p_increasing`
+/// for `n` steady-state samples (strictly increasing with zero ties).
+fn min_achievable_mann_kendall_p(n: usize) -> f64 {
+    if n < 2 {
+        return 1.0;
+    }
+    let n_f = usize_to_f64(n);
+    let max_s = n_f * (n_f - 1.0) / 2.0;
+    let var_s = n_f * (n_f - 1.0) * (2.0 * n_f + 5.0) / 18.0;
+    if var_s <= 0.0 || max_s <= 1.0 {
+        return 0.5;
+    }
+    let max_z = (max_s - 1.0) / var_s.sqrt();
+    (0.5 * erfc(max_z / std::f64::consts::SQRT_2)).clamp(0.0, 1.0)
+}
+
 /// Computes Mann–Kendall `(S, Z, tau, p_two_sided, p_increasing)` with tie correction.
 fn mann_kendall(points: &[(f64, f64)]) -> (i64, f64, f64, f64, f64) {
     let n = points.len();
@@ -426,7 +471,12 @@ fn mann_kendall(points: &[(f64, f64)]) -> (i64, f64, f64, f64, f64) {
     let mut tie_correction = 0.0_f64;
     let mut run_len: usize = 1;
     for window in sorted_y.windows(2) {
-        if window[0].to_bits() == window[1].to_bits() {
+        #[expect(
+            clippy::float_cmp,
+            reason = "non-finite inputs are rejected before Mann-Kendall and -0.0 == +0.0 must be treated as a tie"
+        )]
+        let tied = window[0] == window[1];
+        if tied {
             run_len += 1;
         } else {
             if run_len > 1 {
@@ -1068,5 +1118,85 @@ Pss_Anon:           6000 kB
         let fds = process_tree_open_fds(pid).unwrap();
         assert!(pss > 0, "expected non-zero PSS for current process");
         assert!(fds > 0, "expected non-zero open FDs for current process");
+    }
+
+    #[test]
+    fn rejects_steady_state_sample_count_too_small_for_mann_kendall_alpha() {
+        // Catastrophic +300 MiB/min leak across 6 samples with warmup=2 (steady=4)
+        // must fail explicitly with InsufficientPowerForAlpha at trend_alpha=0.01
+        // instead of silently returning passed=true.
+        let leak_samples = |total: usize| -> Vec<SoakSample> {
+            (0..total)
+                .map(|minute| {
+                    sample(
+                        minute,
+                        (100 + u64::try_from(minute).unwrap() * 300) * MIB,
+                        40,
+                    )
+                })
+                .collect()
+        };
+        let thresholds = LeakThresholds::default_with_warmup(2);
+
+        let err_4 = evaluate_soak(&leak_samples(6), &thresholds, &[])
+            .expect_err("steady=4 cannot reach Mann-Kendall p < 0.01");
+        assert!(
+            matches!(
+                err_4,
+                SoakEvaluationError::InsufficientPowerForAlpha {
+                    remaining: 4,
+                    trend_alpha,
+                    min_achievable_p,
+                } if (trend_alpha - 0.01).abs() < 1e-12 && min_achievable_p > 0.01
+            ),
+            "unexpected error for steady=4: {err_4:?}"
+        );
+
+        let err_5 = evaluate_soak(&leak_samples(7), &thresholds, &[])
+            .expect_err("steady=5 cannot reach Mann-Kendall p < 0.01");
+        assert!(
+            matches!(
+                err_5,
+                SoakEvaluationError::InsufficientPowerForAlpha { remaining: 5, .. }
+            ),
+            "unexpected error for steady=5: {err_5:?}"
+        );
+
+        let report_6 = evaluate_soak(&leak_samples(8), &thresholds, &[])
+            .expect("steady=6 can reach Mann-Kendall p < 0.01");
+        assert!(
+            !report_6.passed,
+            "steady=6 catastrophic leak must fail: {report_6:?}"
+        );
+        assert!(
+            report_6.pss_trend.mann_kendall_p_increasing < 0.01,
+            "expected p < 0.01 at steady=6, got {}",
+            report_6.pss_trend.mann_kendall_p_increasing
+        );
+    }
+
+    #[test]
+    fn treats_negative_and_positive_zero_as_ties_in_mann_kendall() {
+        let with_neg_zero = [
+            (0.0, -0.0),
+            (1.0, 0.0),
+            (2.0, 1.0),
+            (3.0, 2.0),
+            (4.0, 3.0),
+            (5.0, 4.0),
+        ];
+        let with_pos_zero = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (2.0, 1.0),
+            (3.0, 2.0),
+            (4.0, 3.0),
+            (5.0, 4.0),
+        ];
+        let a = evaluate_series(&with_neg_zero).unwrap();
+        let b = evaluate_series(&with_pos_zero).unwrap();
+        assert_eq!(a.mann_kendall_s, b.mann_kendall_s);
+        assert!((a.mann_kendall_z - b.mann_kendall_z).abs() < 1e-12);
+        assert!((a.mann_kendall_p_increasing - b.mann_kendall_p_increasing).abs() < 1e-12);
     }
 }

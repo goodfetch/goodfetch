@@ -45,7 +45,7 @@ pub(crate) struct SoakArgs {
     /// Optional output path for the structured JSON soak evaluation report.
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Print the resolved `cargo nextest` command without executing it.
+    /// Print the resolved `cargo test` command without executing it.
     #[arg(long)]
     dry_run: bool,
 }
@@ -56,17 +56,21 @@ pub(crate) struct BenchmarkArgs {
     /// Optional output path for the structured JSON benchmark report.
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Print the resolved `cargo nextest` command without executing it.
+    /// Print the resolved `cargo test` command without executing it.
     #[arg(long)]
     dry_run: bool,
 }
 
-/// Resolved nextest invocation for an on-demand soak or benchmark.
+/// Resolved `cargo test` invocation for an on-demand soak or benchmark.
+///
+/// Runs via `cargo test` directly rather than `cargo nextest run` so multi-hour
+/// soaks and long endurance benchmarks are not killed at nextest's 300-second
+/// `[profile.default]` `slow-timeout` cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Plan {
     package: &'static str,
     test_target: &'static str,
-    filter: &'static str,
+    test_name: &'static str,
     env_vars: Vec<(String, String)>,
 }
 
@@ -76,49 +80,49 @@ impl Plan {
             Command::Collie(args) => Self {
                 package: "goodfetch-collie",
                 test_target: "it",
-                filter: "test(=browser::soak::collie_browser_soak)",
+                test_name: "browser::soak::collie_browser_soak",
                 env_vars: soak_env_vars(args),
             },
             Command::Foxhound(args) => Self {
                 package: "goodfetch-foxhound",
                 test_target: "it",
-                filter: "test(=soak::foxhound_disk_soak)",
+                test_name: "soak::foxhound_disk_soak",
                 env_vars: soak_env_vars(args),
             },
             Command::Resume1m(args) => Self {
                 package: "goodfetch-foxhound",
                 test_target: "it",
-                filter: "test(=soak::resume_1m_urls_benchmark)",
+                test_name: "soak::resume_1m_urls_benchmark",
                 env_vars: benchmark_env_vars(args),
             },
             Command::Usl(args) => Self {
                 package: "goodfetch-partitioned-crawl",
                 test_target: "usl_sweep",
-                filter: "test(=usl_sweep_1_2_4_8_partitions_across_link_skew)",
+                test_name: "usl_sweep_1_2_4_8_partitions_across_link_skew",
                 env_vars: benchmark_env_vars(args),
             },
             Command::Recipes(args) => Self {
                 package: "goodfetch-foxhound",
                 test_target: "it",
-                filter: "test(=soak::shipped_recipes_benchmark)",
+                test_name: "soak::shipped_recipes_benchmark",
                 env_vars: benchmark_env_vars(args),
             },
         }
     }
 
-    fn nextest_args(&self) -> Vec<String> {
+    fn cargo_test_args(&self) -> Vec<String> {
         vec![
-            "nextest".to_owned(),
-            "run".to_owned(),
+            "test".to_owned(),
             "-p".to_owned(),
             self.package.to_owned(),
             "--test".to_owned(),
             self.test_target.to_owned(),
-            "--run-ignored".to_owned(),
-            "ignored-only".to_owned(),
-            "--no-capture".to_owned(),
-            "-E".to_owned(),
-            self.filter.to_owned(),
+            "--no-fail-fast".to_owned(),
+            "--".to_owned(),
+            "--ignored".to_owned(),
+            "--exact".to_owned(),
+            self.test_name.to_owned(),
+            "--nocapture".to_owned(),
         ]
     }
 }
@@ -167,7 +171,7 @@ fn is_dry_run(command: &Command) -> bool {
 /// Runs or prints the resolved on-demand soak / endurance benchmark command.
 pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCode> {
     let plan = Plan::for_command(command);
-    let args = plan.nextest_args();
+    let args = plan.cargo_test_args();
 
     if is_dry_run(command) {
         let mut prefix = String::new();
@@ -188,7 +192,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
     }
     let status = cmd
         .status()
-        .with_context(|| format!("running on-demand soak target {}", plan.filter))?;
+        .with_context(|| format!("running on-demand soak target {}", plan.test_name))?;
     if status.success() {
         Ok(ExitCode::SUCCESS)
     } else {
@@ -210,10 +214,26 @@ mod tests {
             dry_run: true,
         });
         let plan = Plan::for_command(&cmd);
+        let args = plan.cargo_test_args();
         assert_eq!(plan.package, "goodfetch-collie");
         assert_eq!(plan.test_target, "it");
-        assert_eq!(plan.filter, "test(=browser::soak::collie_browser_soak)");
-        assert!(plan.nextest_args().contains(&"ignored-only".to_owned()));
+        assert_eq!(plan.test_name, "browser::soak::collie_browser_soak");
+        assert_eq!(
+            args,
+            vec![
+                "test",
+                "-p",
+                "goodfetch-collie",
+                "--test",
+                "it",
+                "--no-fail-fast",
+                "--",
+                "--ignored",
+                "--exact",
+                "browser::soak::collie_browser_soak",
+                "--nocapture",
+            ]
+        );
         assert!(
             plan.env_vars
                 .contains(&("GOODFETCH_SOAK_CYCLES".to_owned(), "12".to_owned()))
@@ -230,7 +250,11 @@ mod tests {
             dry_run: true,
         });
         let plan = Plan::for_command(&cmd);
+        let args = plan.cargo_test_args();
         assert_eq!(plan.package, "goodfetch-foxhound");
-        assert_eq!(plan.filter, "test(=soak::foxhound_disk_soak)");
+        assert_eq!(plan.test_name, "soak::foxhound_disk_soak");
+        assert!(!args.contains(&"nextest".to_owned()));
+        assert!(args.contains(&"--ignored".to_owned()));
+        assert!(args.contains(&"--exact".to_owned()));
     }
 }

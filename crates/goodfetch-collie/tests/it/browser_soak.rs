@@ -193,7 +193,7 @@ fn collie_browser_soak() {
     let warmup = read_env_usize("GOODFETCH_SOAK_WARMUP_CYCLES")
         .unwrap_or_else(|| (samples.len() / 3).clamp(1, 5));
     let thresholds = LeakThresholds {
-        warmup_samples: warmup.min(samples.len().saturating_sub(3)),
+        warmup_samples: warmup.min(samples.len().saturating_sub(6)),
         max_pss_slope_bytes_per_min: 1024.0 * 1024.0,
         max_handle_slope_per_min: 4.0,
         trend_alpha: 0.01,

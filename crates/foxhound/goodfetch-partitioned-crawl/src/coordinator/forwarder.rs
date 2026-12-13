@@ -500,13 +500,16 @@ impl ForwardOutbox {
             return Err("no run folder configured for forward outbox spill".to_owned());
         };
         let conn = Connection::open(path).map_err(|e| format!("open forward outbox: {e}"))?;
-        let _ = conn.busy_timeout(Duration::from_secs(5));
-        let sync_pragma = if self.policy.sync_writes {
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"
+        let busy_timeout = Duration::from_secs(5);
+        let _ = conn.busy_timeout(busy_timeout);
+        goodfetch_engine::sqlite_wal::enter(&conn, busy_timeout)
+            .map_err(|e| format!("enter forward outbox WAL: {e}"))?;
+        let sync_level = if self.policy.sync_writes {
+            "FULL"
         } else {
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
+            "NORMAL"
         };
-        conn.execute_batch(sync_pragma)
+        conn.pragma_update(None, "synchronous", sync_level)
             .map_err(|e| format!("configure forward outbox: {e}"))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pending_forwards (
@@ -2107,5 +2110,39 @@ mod tests {
         let _ = outbox_off.enqueue(forwarded_items(10, "beta.test", 2), &map, 0);
         assert_eq!(outbox_off.spilled_count(), 0);
         assert!(!env_off.folder().join(FORWARD_OUTBOX_FILE).exists());
+    }
+
+    #[test]
+    fn forward_outbox_switches_to_wal_beside_concurrent_write_lock() {
+        let env = TestEnv::new();
+        let path = env.folder().join(FORWARD_OUTBOX_FILE);
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-wal-p0"),
+                slot(1, "part-1", "fwd-wal-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(Some(env.folder()), policy, &map, 0);
+        let _ = outbox.enqueue(forwarded_items(2, "beta.test", 1), &map, 0);
+        release.join().unwrap();
+        drop(outbox);
+
+        let verify = Connection::open(&path).unwrap();
+        let mode: String = verify
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let (recovered, _) = ForwardOutbox::open_or_recover(Some(env.folder()), policy, &map, 0);
+        assert_eq!(recovered.total_unacked_count(), 2);
     }
 }

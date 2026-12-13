@@ -65,7 +65,7 @@ impl Sessions {
                 if effect == PageEffect::BrowserCrash {
                     // Its browser is gone: nothing is left to release, and
                     // the page no longer holds the dead browser in its pool.
-                    self.release(&run.identity, life).await;
+                    self.release(run, life).await;
                 }
             }
             PageEffect::ClosedInBrowser
@@ -101,7 +101,7 @@ impl Sessions {
             // A crashed page releases what is left, its admission and its
             // place in its browser, and stays `Crashed`: its later calls
             // raise `page_crashed` again (P33).
-            PageEffect::Release => self.release(&run.identity, life).await,
+            PageEffect::Release => self.release(run, life).await,
             PageEffect::Nothing
             | PageEffect::Serve
             | PageEffect::Wait
@@ -118,20 +118,22 @@ impl Sessions {
         }
     }
 
-    /// The crashed page of the Run `identity` names, whose state `life` is,
-    /// gives back its admission and its place in its browser, its events,
-    /// dialogs and routes, and stays `Crashed` for its later calls.
-    async fn release(&self, identity: &RunIdentity, life: &PageLife) {
+    /// The crashed page of `run`, whose state `life` is, gives back its
+    /// admission and its place in its browser, its events, dialogs and routes,
+    /// and stays `Crashed` for its later calls.
+    async fn release(&self, run: &BrowserRun, life: &PageLife) {
         let mut state = self.state.lock().await;
         let page_id = life.page_id();
         // It goes into the ended pages before it leaves its Session.
         if let Some(page) = self.index.page(&page_id) {
-            state
-                .crashed
-                .insert(page_id.clone(), (identity.id().clone(), page.life.clone()));
+            state.crashed.insert(
+                page_id.clone(),
+                (run.identity.id().clone(), page.life.clone()),
+            );
             self.index.remove_page(&page_id);
         }
         drop(state);
+        run.navigation_provenance.prune_page(&page_id);
         self.close_page_owners(&[page_id]);
     }
 

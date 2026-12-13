@@ -144,6 +144,18 @@ impl Documents {
         true
     }
 
+    /// The highest monotonic order applied to [`Part::Consent`] for `key`, if
+    /// any.
+    pub(super) fn consent_order(&self, key: &Key) -> Option<u64> {
+        self.orders.get(&(key.clone(), Part::Consent)).copied()
+    }
+
+    /// Whether another frame's click currently holds a lift suppressing writes
+    /// to `key`.
+    pub(super) fn is_lifted_for_other(&self, key: &Key) -> bool {
+        self.lifted.as_ref().is_some_and(|lifted| lifted != key)
+    }
+
     /// The effective consent-part text for `key` after filtering out lifted
     /// selectors (empty when no document or all consent rules were lifted).
     pub(super) fn effective_consent_text(&self, key: &Key) -> String {

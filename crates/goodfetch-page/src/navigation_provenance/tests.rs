@@ -785,3 +785,215 @@ fn trace_provenance_with_skips_closure_when_provenance_log_is_off() {
         assert_eq!(work.read(goodfetch_counted_work::Row::RunTraceSpawns), 0);
     });
 }
+
+#[test]
+fn is_final_hide_sheet_handles_all_adversarial_css_cases() {
+    // 1. String literal containing `; display: none;` must NOT match.
+    assert!(!is_final_hide_sheet(
+        r#"#banner::after { content: "x; display: none; y"; }"#
+    ));
+    assert!(!is_final_hide_sheet(
+        r"#banner::after { content: 'a\'; display: none; '; }"
+    ));
+    // 2. `/*` inside a string literal must NOT swallow the rest of the sheet.
+    assert!(is_final_hide_sheet(
+        r#"#banner::before { content: "/*"; } #cookie { display: none !important; }"#
+    ));
+    // 3. `@media screen` / `@media all` / feature queries MUST be entered.
+    assert!(is_final_hide_sheet(
+        "@media screen { #cookie { display: none !important; } }"
+    ));
+    assert!(is_final_hide_sheet(
+        "@media all and (min-width: 0px) { @media screen { #cookie { display: none; } } }"
+    ));
+    assert!(is_final_hide_sheet(
+        "@media print, screen { #cookie { display: none !important; } }"
+    ));
+    assert!(is_final_hide_sheet(
+        "@media not print { #cookie { display: none !important; } }"
+    ));
+    // 4. `@media print` / `@media speech` / `@media not screen` must be skipped.
+    assert!(!is_final_hide_sheet(
+        "@media print { #cookie { color: red; display: none !important; } }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "@media speech { #cookie { display: none !important; } }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "@media only print { #cookie { display: none !important; } }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "@media not screen { #cookie { display: none !important; } }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "@media not all { #cookie { display: none !important; } }"
+    ));
+    // 5. Invalid priority tokens (`!bogus`, `!important extra`, `!`) must be rejected.
+    assert!(!is_final_hide_sheet("#banner { display: none !bogus; }"));
+    assert!(!is_final_hide_sheet(
+        "#banner { display: none !important extra; }"
+    ));
+    assert!(!is_final_hide_sheet("#banner { visibility: hidden !; }"));
+    // 6. Same-rule override on visibility must return false.
+    assert!(!is_final_hide_sheet(
+        "#banner { visibility: hidden; visibility: visible !important; }"
+    ));
+    // 7. Same-rule override on display must return false; `!important` wins over
+    //    later normal declarations and is overridden by later `!important`.
+    assert!(!is_final_hide_sheet(
+        "#banner { display: none; display: block; }"
+    ));
+    assert!(is_final_hide_sheet(
+        "#banner { display: none !important; display: block; }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "#banner { display: none !important; display: block !important; }"
+    ));
+    assert!(is_final_hide_sheet(
+        "#banner { display: none; display: block !bogus; }"
+    ));
+}
+
+#[test]
+fn ordered_final_hide_witness_ignores_stale_out_of_order_updates() {
+    let ledger = NavigationProvenance::new();
+    let nav = key("p1", "l-order");
+
+    // Order 2 applies EffectiveFinalHide first; stale order 1 clear must NOT revoke it.
+    ledger.apply_final_hide_witness(&nav, "main", Some(2), true);
+    ledger.apply_final_hide_witness(&nav, "main", Some(1), false);
+    assert!(
+        ledger.snapshot()[&nav].consent_acted(),
+        "stale order=1 clear must not revoke newer order=2 EffectiveFinalHide"
+    );
+
+    // Order 3 clears it cleanly; stale order 2 hide returning late must NOT resurrect it.
+    ledger.apply_final_hide_witness(&nav, "main", Some(3), false);
+    assert!(!ledger.snapshot()[&nav].consent_acted());
+    ledger.apply_final_hide_witness(&nav, "main", Some(2), true);
+    assert!(
+        !ledger.snapshot()[&nav].consent_acted(),
+        "stale order=2 hide must not overwrite newer order=3 clear"
+    );
+}
+
+#[test]
+fn evict_run_excess_preserves_active_pending_ordinary_past_run_cap() {
+    let ledger = NavigationProvenance::new();
+    let active = key("page-active", "loader-active");
+    ledger.defer_ordinary(
+        &active,
+        DeferredOrdinary {
+            session_id: "s-active".to_owned(),
+            url: "https://example.test/active".to_owned(),
+            verdict: "passed",
+        },
+    );
+    ledger.record_witness(
+        &active,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+
+    // Insert more than MAX_RECORDS_PER_RUN settled navigations across other pages.
+    for i in 0..(MAX_RECORDS_PER_RUN + 64) {
+        let settled = key(&format!("page-other-{i}"), "loader-settled");
+        assert!(ledger.claim_ordinary(&settled).is_some());
+    }
+
+    let snap = ledger.snapshot();
+    assert!(
+        snap.len() <= MAX_RECORDS_PER_RUN,
+        "ledger must remain bounded at MAX_RECORDS_PER_RUN"
+    );
+    assert!(
+        snap.contains_key(&active),
+        "active pending_ordinary navigation must not be evicted by settled keys"
+    );
+    assert!(snap[&active].consent_acted());
+    assert!(
+        ledger.flush_deferred_ordinary(&active).is_some(),
+        "deferred ordinary on active navigation must still flush intact"
+    );
+}
+
+#[test]
+fn late_witnessed_failed_without_fallback_flushes_into_consent_extra() {
+    let ledger = NavigationProvenance::new();
+    let nav = key("p1", "l-late-fail");
+
+    // Ordinary already claimed by built-in detector before late prompt arrives.
+    assert!(ledger.claim_ordinary(&nav).is_some());
+    ledger.record_witness(
+        &nav,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    let d_failed = ledger.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late".to_owned(),
+        ConsentOutcomeKind::Failed,
+        "Onetrust".to_owned(),
+        ConsentVerification::Unverified,
+    );
+    // Does not burn ConsentExtra immediately so a fallback could still claim it.
+    assert_eq!(d_failed.slot, None);
+    assert!(d_failed.witnessed_intervention);
+
+    // No fallback arrived before settle: flush emits Failed in ConsentExtra.
+    let flushed = ledger
+        .flush_pending_failed(&nav)
+        .expect("witnessed Failed with no fallback must flush into ConsentExtra");
+    assert!(
+        ledger.flush_pending_failed(&nav).is_none(),
+        "flushed pending Failed must emit at most once"
+    );
+    let entry = build_flushed_failed_consent_entry(&nav, &flushed);
+    assert_eq!(entry["action"], json!("consent"));
+    assert_eq!(entry["answer"], json!("failed"));
+    assert_eq!(entry["slot"], json!("consent_extra"));
+    assert_eq!(entry["witnessed_intervention"], json!(true));
+    assert_eq!(entry["proves_visitor_choice"], json!(false));
+
+    let snap = ledger.snapshot();
+    assert_eq!(snap[&nav].ordinary_entries, 1);
+    assert_eq!(snap[&nav].consent_extra_entries, 1);
+    assert!(ledger.verify_q4().is_ok());
+
+    // When a fallback DOES follow Failed, flush_pending_failed emits nothing extra.
+    let nav_fb = key("p1", "l-late-fail-fb");
+    assert!(ledger.claim_ordinary(&nav_fb).is_some());
+    ledger.record_witness(
+        &nav_fb,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav_fb,
+                "main".to_owned(),
+                "https://example.test/late-fb".to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Onetrust".to_owned(),
+                ConsentVerification::Unverified,
+            )
+            .slot,
+        None
+    );
+    let d_hidden = ledger.record_consent_outcome(
+        &nav_fb,
+        "main".to_owned(),
+        "https://example.test/late-fb".to_owned(),
+        ConsentOutcomeKind::Hidden,
+        "heuristic".to_owned(),
+        ConsentVerification::Unknown,
+    );
+    assert_eq!(d_hidden.slot, Some(ProvenanceSlot::ConsentExtra));
+    assert!(ledger.flush_pending_failed(&nav_fb).is_none());
+    assert!(ledger.verify_q4().is_ok());
+}

@@ -83,11 +83,12 @@ use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
 use crate::guard::{self, Element, Readiness};
-use crate::hiding::Sheets;
+use crate::hiding::{ConsentSheetOutcome, Sheets};
 use crate::interception::{ConsentHandling, domain_key};
 use crate::navigation_provenance::{
     ConsentOutcomeKind, ConsentVerification, NavigationProvenance, ProvenanceActor,
-    RunnerInterventionWitness, is_final_hide_sheet, is_vendor_state_changing_snippet,
+    RunnerInterventionWitness, build_flushed_failed_consent_entry, is_final_hide_sheet,
+    is_vendor_state_changing_snippet,
 };
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::trace::provenance_with;
@@ -674,32 +675,36 @@ async fn answer(
             // A sheet for a document that went is never written into the
             // frame's next one.
             if current(shared, frame).await {
-                let requested_final_hide = is_final_hide_sheet(&text);
                 match shared
                     .sheets
                     .set_consent((&frame.session, &frame.id), text, sheet_order)
                     .await
                 {
-                    Ok(Some(written_consent))
-                        if shared.answering && is_final_hide_sheet(&written_consent) =>
-                    {
-                        shared.navigation_provenance.record_witness(
+                    Ok(ConsentSheetOutcome::Stale) => {}
+                    Ok(
+                        ConsentSheetOutcome::Written(effective_consent)
+                        | ConsentSheetOutcome::Unchanged(effective_consent),
+                    ) => {
+                        let is_final = shared.answering && is_final_hide_sheet(&effective_consent);
+                        shared.navigation_provenance.apply_final_hide_witness(
                             &frame.navigation,
-                            RunnerInterventionWitness::EffectiveFinalHide {
-                                frame_id: frame.id.clone(),
-                            },
+                            &frame.id,
+                            sheet_order,
+                            is_final,
                         );
                     }
-                    Ok(Some(_)) => {
-                        shared
-                            .navigation_provenance
-                            .revoke_final_hide(&frame.navigation, &frame.id);
-                    }
-                    Ok(None) => {
-                        if !requested_final_hide {
-                            shared
-                                .navigation_provenance
-                                .revoke_final_hide(&frame.navigation, &frame.id);
+                    Ok(ConsentSheetOutcome::DeferredWhileLifted(effective_consent)) => {
+                        // Defer recording `EffectiveFinalHide` until `restore()` actually
+                        // writes the stylesheet over CDP; if the deferred update cleared
+                        // the sheet to non-hiding, revoke any prior witness now since
+                        // the lifted sheet is already empty and will stay empty.
+                        if !shared.answering || !is_final_hide_sheet(&effective_consent) {
+                            shared.navigation_provenance.apply_final_hide_witness(
+                                &frame.navigation,
+                                &frame.id,
+                                sheet_order,
+                                false,
+                            );
                         }
                     }
                     Err(failure) => {
@@ -1004,6 +1009,20 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
             }
         }
         Message::Settled => {
+            if let Some(flushed) = shared
+                .navigation_provenance
+                .flush_pending_failed(&frame.navigation)
+            {
+                shared
+                    .identity
+                    .metrics()
+                    .counted_work()
+                    .count(Row::NavigationProvenanceEntries);
+                provenance_with(&shared.trace, || {
+                    build_flushed_failed_consent_entry(&frame.navigation, &flushed)
+                })
+                .await;
+            }
             if main && let Some(loader) = loader.as_deref() {
                 shared.walls.settled_for(loader);
             }
@@ -1068,7 +1087,27 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                     && tokio::time::timeout(GRACE, guard::landed_on(driver, &element))
                         .await
                         .unwrap_or(true);
-                shared.sheets.restore().await;
+                let restored = shared.sheets.restore().await;
+                if shared.answering && !restored.is_empty() {
+                    let frames = shared.frames.lock().await;
+                    for entry in restored {
+                        if is_final_hide_sheet(&entry.effective_consent)
+                            && entry.loader.as_deref().is_none_or(|loader| {
+                                frames.loader(&entry.session, &entry.frame_id).as_deref()
+                                    == Some(loader)
+                            })
+                            && let Some(navigation) =
+                                frames.navigation_of(&entry.session, &entry.frame_id)
+                        {
+                            shared.navigation_provenance.apply_final_hide_witness(
+                                &navigation,
+                                &entry.frame_id,
+                                entry.order,
+                                true,
+                            );
+                        }
+                    }
+                }
                 drop(pointer);
                 if landed {
                     return true;

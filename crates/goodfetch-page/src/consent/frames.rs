@@ -144,6 +144,18 @@ impl Frames {
         self.loaders.get(&(session.clone(), frame.clone())).cloned()
     }
 
+    /// The owning main-frame navigation key snapshotted for `frame`'s current
+    /// document, if known.
+    pub(super) fn navigation_of(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+    ) -> Option<NavigationKey> {
+        self.owning_navigations
+            .get(&(session.clone(), frame.clone()))
+            .cloned()
+    }
+
     /// The guard's world in `frame`'s current document.
     pub(super) fn context(
         &self,

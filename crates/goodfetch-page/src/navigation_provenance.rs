@@ -246,6 +246,31 @@ pub struct DeferredOrdinary {
     pub verdict: &'static str,
 }
 
+/// Witnessed `Action::Failed` consent outcome deferred while waiting to see
+/// whether a fallback (`Hidden` / `Refused` / `Accepted` / `Left` / `Wall`)
+/// arrives on the same navigation before claiming [`ProvenanceSlot::ConsentExtra`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFailedConsent {
+    /// Frame where the failed outcome occurred.
+    pub frame_id: String,
+    /// Document URL where the failed outcome occurred.
+    pub document_url: String,
+    /// Rule name (vendor rule or `heuristic`).
+    pub rule: String,
+    /// Post-action verification state.
+    pub verification: ConsentVerification,
+}
+
+/// Emission data returned when flushing a deferred witnessed `Failed` outcome
+/// into [`ProvenanceSlot::ConsentExtra`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlushedFailedConsent {
+    /// The deferred failed outcome metadata.
+    pub failed: PendingFailedConsent,
+    /// Snapshot of all ordered outcomes recorded on this navigation.
+    pub ordered_outcomes: Vec<ConsentOutcomeRecord>,
+}
+
 /// Per-navigation Provenance accounting record maintained by
 /// [`NavigationProvenance`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -274,9 +299,21 @@ pub struct NavigationRecord {
     pub site_preferences: Option<SitePreferencesNote>,
     /// Deferred built-in detector judgement waiting for `consent_verdict`.
     pending_ordinary: Option<DeferredOrdinary>,
+    /// Deferred witnessed `Failed` outcome waiting for either a fallback or
+    /// settlement so it can claim `ConsentExtra` without starving `Failed -> Hidden`.
+    pending_failed_extra: Option<PendingFailedConsent>,
+    /// Monotonic highest sheet order applied per frame for `EffectiveFinalHide`
+    /// witness updates, preventing an earlier concurrent task returning late
+    /// from revoking or overwriting a newer sheet's witness.
+    final_hide_order: BTreeMap<String, u64>,
 }
 
 impl NavigationRecord {
+    /// Whether this navigation holds an active deferred Provenance entry that
+    /// eviction should preserve over settled entries.
+    const fn has_pending(&self) -> bool {
+        self.pending_ordinary.is_some() || self.pending_failed_extra.is_some()
+    }
     /// Whether the Consent prompt runner actually acted on this navigation
     /// (at least one qualifying [`RunnerInterventionWitness`] was witnessed).
     pub fn consent_acted(&self) -> bool {
@@ -424,13 +461,15 @@ impl Ledger {
     fn touch_or_insert(&mut self, key: &NavigationKey) -> &mut NavigationRecord {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
-        if self.records.contains_key(key) {
-            let entry = self
+        if let Some(entry) = self.records.get_mut(key) {
+            entry.last_touched = seq;
+            self.order.push_back((seq, key.clone()));
+            self.compact_order_if_needed();
+            return &mut self
                 .records
                 .get_mut(key)
-                .expect("invariant: checked key presence");
-            entry.last_touched = seq;
-            return &mut entry.record;
+                .expect("invariant: checked key presence")
+                .record;
         }
         self.records.insert(
             key.clone(),
@@ -465,7 +504,7 @@ impl Ledger {
             if k == keep {
                 continue;
             }
-            if entry.record.pending_ordinary.is_none()
+            if !entry.record.has_pending()
                 && oldest_settled
                     .as_ref()
                     .is_none_or(|(seq, _)| entry.last_touched < *seq)
@@ -487,17 +526,55 @@ impl Ledger {
     }
 
     fn evict_run_excess(&mut self, keep: &NavigationKey) {
+        let mut skipped: Vec<(u64, NavigationKey)> = Vec::new();
         while self.records.len() > MAX_RECORDS_PER_RUN {
-            let Some((_, candidate)) = self.order.pop_front() else {
+            let Some((seq, candidate)) = self.order.pop_front() else {
                 break;
             };
-            if &candidate == keep || !self.records.contains_key(&candidate) {
+            let Some(entry) = self.records.get(&candidate) else {
+                continue;
+            };
+            if entry.last_touched != seq {
+                // Superseded by a newer touch of `candidate` later in `order`.
+                continue;
+            }
+            if &candidate == keep || entry.record.has_pending() {
+                skipped.push((seq, candidate));
                 continue;
             }
             self.records.remove(&candidate);
         }
+        for item in skipped.into_iter().rev() {
+            self.order.push_front(item);
+        }
+        // Hard-cap fallback: if every remaining record has pending work, evict
+        // the oldest non-`keep` entry so Run memory stays strictly bounded.
+        while self.records.len() > MAX_RECORDS_PER_RUN {
+            let Some((seq, candidate)) = self.order.pop_front() else {
+                break;
+            };
+            if &candidate == keep {
+                self.order.push_back((seq, candidate));
+                break;
+            }
+            let Some(entry) = self.records.get(&candidate) else {
+                continue;
+            };
+            if entry.last_touched != seq {
+                continue;
+            }
+            self.records.remove(&candidate);
+        }
+        self.compact_order_if_needed();
+    }
+
+    fn compact_order_if_needed(&mut self) {
         if self.order.len() > self.records.len().saturating_mul(2).max(64) {
-            self.order.retain(|(_, k)| self.records.contains_key(k));
+            self.order.retain(|(seq, k)| {
+                self.records
+                    .get(k)
+                    .is_some_and(|entry| entry.last_touched == *seq)
+            });
         }
     }
 
@@ -512,9 +589,7 @@ impl Ledger {
         for victim in victims {
             self.records.remove(&victim);
         }
-        if self.order.len() > self.records.len().saturating_mul(2).max(64) {
-            self.order.retain(|(_, k)| self.records.contains_key(k));
-        }
+        self.compact_order_if_needed();
     }
 }
 
@@ -563,20 +638,62 @@ impl NavigationProvenance {
             .push(witness);
     }
 
-    /// Revokes any `EffectiveFinalHide` witness previously recorded for
-    /// `frame_id` on `key` (for example when a subsequent `Message::Sheet`
-    /// clears the frame's hiding stylesheet back to empty `""` or non-hiding
-    /// CSS).
-    pub fn revoke_final_hide(&self, key: &NavigationKey, frame_id: &str) {
+    /// Applies an ordered `EffectiveFinalHide` witness update for `frame_id` on
+    /// `key` at monotonic `order`. If a higher `order` was already applied for
+    /// `(key, frame_id)`, this stale update is ignored so an earlier concurrent
+    /// task returning late can never revoke or overwrite a newer sheet's witness.
+    pub fn apply_final_hide_witness(
+        &self,
+        key: &NavigationKey,
+        frame_id: &str,
+        order: Option<u64>,
+        is_final_hide: bool,
+    ) {
         let mut ledger = self.ledger.lock();
-        if let Some(entry) = ledger.records.get_mut(key) {
-            entry.record.witnesses.retain(|witness| {
+        if !is_final_hide && order.is_none() && !ledger.records.contains_key(key) {
+            return;
+        }
+        let record = ledger.touch_or_insert(key);
+        if let Some(order) = order {
+            if record
+                .final_hide_order
+                .get(frame_id)
+                .is_some_and(|&last| order < last)
+            {
+                return;
+            }
+            record.final_hide_order.insert(frame_id.to_owned(), order);
+        }
+        if is_final_hide {
+            let already_recorded = record.witnesses.iter().any(|witness| {
+                matches!(
+                    witness,
+                    RunnerInterventionWitness::EffectiveFinalHide { frame_id: f } if f == frame_id
+                )
+            });
+            if !already_recorded {
+                record
+                    .witnesses
+                    .push(RunnerInterventionWitness::EffectiveFinalHide {
+                        frame_id: frame_id.to_owned(),
+                    });
+            }
+        } else {
+            record.witnesses.retain(|witness| {
                 !matches!(
                     witness,
                     RunnerInterventionWitness::EffectiveFinalHide { frame_id: f } if f == frame_id
                 )
             });
         }
+    }
+
+    /// Revokes any `EffectiveFinalHide` witness previously recorded for
+    /// `frame_id` on `key` (for example when a subsequent `Message::Sheet`
+    /// clears the frame's hiding stylesheet back to empty `""` or non-hiding
+    /// CSS).
+    pub fn revoke_final_hide(&self, key: &NavigationKey, frame_id: &str) {
+        self.apply_final_hide_witness(key, frame_id, None, false);
     }
 
     /// Records a non-runner event (`Person`, `GuardLift`, `OrdinaryFiltering`,
@@ -730,29 +847,42 @@ impl NavigationProvenance {
             ConsentOutcomeKind::Refused | ConsentOutcomeKind::Accepted
         ) && has_choice_witness;
         record.outcomes.push(ConsentOutcomeRecord {
-            frame_id,
-            document_url,
+            frame_id: frame_id.clone(),
+            document_url: document_url.clone(),
             actor: ProvenanceActor::Runner,
             outcome,
-            rule,
+            rule: rule.clone(),
             verification,
             proves_visitor_choice,
         });
         // Intermediate `Failed` outcomes claim the `Ordinary` slot when free
         // (clearing any deferred built-in verdict) and never consume the
-        // single `ConsentExtra` slot so a subsequent fallback (`Hidden` /
-        // `Refused` / `Accepted`) can emit cleanly with `[Failed, Hidden]`.
+        // single `ConsentExtra` slot immediately so a subsequent fallback
+        // (`Hidden` / `Refused` / `Accepted`) can emit cleanly with
+        // `[Failed, Hidden]`. When `Ordinary` is already claimed and a
+        // qualifying witness exists, stash the `Failed` outcome so settlement
+        // flushes it into `ConsentExtra` if no fallback follows.
         let slot = if outcome == ConsentOutcomeKind::Failed {
             if record.ordinary_entries == 0 {
                 record.ordinary_entries = 1;
                 record.pending_ordinary = None;
+                record.pending_failed_extra = None;
                 Some(ProvenanceSlot::Ordinary)
             } else {
+                if witnessed_intervention && record.consent_extra_entries == 0 {
+                    record.pending_failed_extra = Some(PendingFailedConsent {
+                        frame_id,
+                        document_url,
+                        rule,
+                        verification,
+                    });
+                }
                 None
             }
         } else if witnessed_intervention {
             if record.consent_extra_entries == 0 {
                 record.consent_extra_entries = 1;
+                record.pending_failed_extra = None;
                 Some(ProvenanceSlot::ConsentExtra)
             } else {
                 None
@@ -774,6 +904,58 @@ impl NavigationProvenance {
             ordered_outcomes: record.outcomes.clone(),
             site_preferences,
         }
+    }
+
+    /// Flushes a deferred witnessed `Action::Failed` consent outcome on `key`
+    /// into [`ProvenanceSlot::ConsentExtra`] when no fallback claimed that slot
+    /// and a qualifying witness is still present (`consent_acted() == true`).
+    pub fn flush_pending_failed(&self, key: &NavigationKey) -> Option<FlushedFailedConsent> {
+        let mut ledger = self.ledger.lock();
+        let record = &mut ledger.records.get_mut(key)?.record;
+        let failed = record.pending_failed_extra.take()?;
+        if record.consent_acted() && record.consent_extra_entries == 0 {
+            record.consent_extra_entries = 1;
+            Some(FlushedFailedConsent {
+                failed,
+                ordered_outcomes: record.outcomes.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Flushes all deferred witnessed `Action::Failed` outcomes belonging to
+    /// `page_id` into [`ProvenanceSlot::ConsentExtra`] when no fallback claimed
+    /// the slot and a qualifying witness is still present.
+    pub fn flush_pending_failed_for_page(
+        &self,
+        page_id: &PageId,
+    ) -> Vec<(NavigationKey, FlushedFailedConsent)> {
+        let mut ledger = self.ledger.lock();
+        let start = NavigationKey::new(page_id.clone(), String::new());
+        let mut flushed = Vec::new();
+        for (key, entry) in ledger
+            .records
+            .range_mut((Bound::Included(start), Bound::Unbounded))
+        {
+            if &key.page_id != page_id {
+                break;
+            }
+            if let Some(failed) = entry.record.pending_failed_extra.take()
+                && entry.record.consent_acted()
+                && entry.record.consent_extra_entries == 0
+            {
+                entry.record.consent_extra_entries = 1;
+                flushed.push((
+                    key.clone(),
+                    FlushedFailedConsent {
+                        failed,
+                        ordered_outcomes: entry.record.outcomes.clone(),
+                    },
+                ));
+            }
+        }
+        flushed
     }
 
     /// Returns a cloned snapshot of all per-navigation records recorded in this
@@ -965,62 +1147,482 @@ pub fn build_weakly_checked_entry(
     Value::Object(object)
 }
 
+/// Builds the JSON Provenance payload for a flushed witnessed `Action::Failed`
+/// consent outcome that received no subsequent fallback.
+pub fn build_flushed_failed_consent_entry(
+    key: &NavigationKey,
+    flushed: &FlushedFailedConsent,
+) -> Value {
+    let mut entry = json!({
+        "action": "consent",
+        "page_id": &key.page_id,
+        "loader_id": &key.loader_id,
+        "frame_id": &flushed.failed.frame_id,
+        "url": &flushed.failed.document_url,
+        "answer": ConsentOutcomeKind::Failed,
+        "rule": &flushed.failed.rule,
+        "actor": ProvenanceActor::Runner,
+        "verification": flushed.failed.verification,
+        "witnessed_intervention": true,
+        "proves_visitor_choice": false,
+        "slot": ProvenanceSlot::ConsentExtra,
+    });
+    if flushed.ordered_outcomes.len() > 1 {
+        entry["outcomes"] = json!(&flushed.ordered_outcomes);
+    }
+    entry
+}
+
 /// Whether CSS `text` sent in `Message::Sheet` contains an effective final
-/// hiding declaration (`display: none` or `visibility: hidden` after stripping
-/// CSS `/* ... */` comments) inside a rule block with a non-empty selector.
+/// hiding declaration (`display: none` or `visibility: hidden` winning within
+/// its rule block) inside a screen-applicable rule block with a non-empty
+/// selector.
 ///
-/// Uses a strict positive allowlist rather than a denylist so non-hiding rules
-/// (e.g. `sourcepoint-top-scroll-unlock`'s `overflow: auto !important`),
-/// temporary opacity pre-hiding (`opacity: 0`), empty declarations, comment-only
-/// blocks, and arbitrary style tweaks never qualify as an effective final hide.
+/// Uses a strict positive allowlist with a proper CSS tokenizer/block parser
+/// that respects single/double-quoted strings with escapes, `/* ... */`
+/// comments outside strings, nested `@media` blocks (skipping `print`/`speech`
+/// while entering `screen`/`all`), strict `!important` validation (rejecting
+/// invalid priorities such as `!bogus`), and intra-block cascade override
+/// semantics (so `display: none; display: block;` and
+/// `visibility: hidden; visibility: visible !important;` return `false`).
 pub fn is_final_hide_sheet(css: &str) -> bool {
-    let cleaned = strip_css_comments(css);
-    for segment in cleaned.split('}') {
-        let Some((selector, body)) = segment.split_once('{') else {
-            continue;
-        };
-        if selector.trim().is_empty() {
+    let tokens = tokenize_css(css);
+    let mut pos = 0;
+    has_final_hide_in_rules(&tokens, &mut pos)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CssToken {
+    Space,
+    String,
+    AtKeyword(String),
+    Atom(String),
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Semicolon,
+    Colon,
+    Bang,
+    Comma,
+}
+
+fn push_space(tokens: &mut Vec<CssToken>) {
+    if !matches!(tokens.last(), Some(CssToken::Space)) {
+        tokens.push(CssToken::Space);
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || ch == '-' || !ch.is_ascii()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || !ch.is_ascii()
+}
+
+fn is_css_delimiter(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '{' | '}' | '(' | ')' | '[' | ']' | ';' | ':' | '!' | ','
+        )
+}
+
+fn tokenize_css(css: &str) -> Vec<CssToken> {
+    let mut tokens = Vec::new();
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_whitespace() {
+            push_space(&mut tokens);
             continue;
         }
-        for decl in body.split(';') {
-            let Some((prop, val)) = decl.split_once(':') else {
-                continue;
-            };
-            let prop = prop.trim().to_ascii_lowercase();
-            let val_lower = val.trim().to_ascii_lowercase();
-            let val_core = val_lower
-                .split_once('!')
-                .map_or(val_lower.as_str(), |(before, _)| before)
-                .trim();
-            if matches!(
-                (prop.as_str(), val_core),
-                ("display", "none") | ("visibility", "hidden")
-            ) {
-                return true;
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                break;
+            }
+            push_space(&mut tokens);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some('\r') = chars.next()
+                        && chars.peek() == Some(&'\n')
+                    {
+                        chars.next();
+                    }
+                    continue;
+                }
+                if c == quote || c == '\n' || c == '\r' || c == '\x0C' {
+                    break;
+                }
+            }
+            tokens.push(CssToken::String);
+            continue;
+        }
+        match ch {
+            '{' => tokens.push(CssToken::LBrace),
+            '}' => tokens.push(CssToken::RBrace),
+            '(' => tokens.push(CssToken::LParen),
+            ')' => tokens.push(CssToken::RParen),
+            '[' => tokens.push(CssToken::LBracket),
+            ']' => tokens.push(CssToken::RBracket),
+            ';' => tokens.push(CssToken::Semicolon),
+            ':' => tokens.push(CssToken::Colon),
+            '!' => tokens.push(CssToken::Bang),
+            ',' => tokens.push(CssToken::Comma),
+            '@' if chars.peek().copied().is_some_and(is_ident_start) => {
+                let mut kw = String::new();
+                while let Some(&next) = chars.peek() {
+                    if is_ident_continue(next) {
+                        kw.push(next.to_ascii_lowercase());
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(CssToken::AtKeyword(kw));
+            }
+            _ => {
+                let mut atom = String::new();
+                if ch == '\\' {
+                    atom.push(ch);
+                    if let Some(escaped) = chars.next() {
+                        atom.push(escaped);
+                    }
+                } else {
+                    atom.push(ch);
+                }
+                while let Some(&next) = chars.peek() {
+                    if next == '/' {
+                        let mut lookahead = chars.clone();
+                        lookahead.next();
+                        if lookahead.peek() == Some(&'*') {
+                            break;
+                        }
+                    }
+                    if is_css_delimiter(next) {
+                        break;
+                    }
+                    chars.next();
+                    if next == '\\' {
+                        atom.push(next);
+                        if let Some(escaped) = chars.next() {
+                            atom.push(escaped);
+                        }
+                    } else {
+                        atom.push(next);
+                    }
+                }
+                tokens.push(CssToken::Atom(atom));
             }
         }
     }
-    false
+    tokens
 }
 
-/// Strips CSS `/* ... */` comments from `css`, dropping any unclosed trailing
-/// comment so commented-out declarations cannot masquerade as active rules.
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + 2..];
-        if let Some(end) = after_start.find("*/") {
-            out.push(' ');
-            rest = &after_start[end + 2..];
-        } else {
-            rest = "";
-            break;
+fn trim_spaces(slice: &[CssToken]) -> &[CssToken] {
+    let start = slice
+        .iter()
+        .position(|t| !matches!(t, CssToken::Space))
+        .unwrap_or(slice.len());
+    let end = slice
+        .iter()
+        .rposition(|t| !matches!(t, CssToken::Space))
+        .map_or(start, |idx| idx + 1);
+    &slice[start..end]
+}
+
+fn skip_balanced_block(tokens: &[CssToken], pos: &mut usize) {
+    let mut depth = 1usize;
+    while *pos < tokens.len() && depth > 0 {
+        match tokens[*pos] {
+            CssToken::LBrace => depth += 1,
+            CssToken::RBrace => depth -= 1,
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+fn media_query_matches_screen(query: &[CssToken]) -> bool {
+    let mut words = Vec::new();
+    for token in query {
+        match token {
+            CssToken::Space => {}
+            CssToken::Atom(word) => words.push(word.to_ascii_lowercase()),
+            _ => break,
         }
     }
-    out.push_str(rest);
-    out
+    let (negated, rest) = match words.first().map(String::as_str) {
+        Some("not") => (true, &words[1..]),
+        Some("only") => (false, &words[1..]),
+        _ => (false, words.as_slice()),
+    };
+    match rest.first().map(String::as_str) {
+        None | Some("and") => true,
+        Some(ty) => {
+            let base_matches = matches!(ty, "all" | "screen");
+            if negated { !base_matches } else { base_matches }
+        }
+    }
+}
+
+fn media_matches_screen(prelude: &[CssToken]) -> bool {
+    let trimmed = trim_spaces(prelude);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, token) in trimmed.iter().enumerate() {
+        match token {
+            CssToken::LParen | CssToken::LBracket => depth += 1,
+            CssToken::RParen | CssToken::RBracket => depth = depth.saturating_sub(1),
+            CssToken::Comma if depth == 0 => {
+                if media_query_matches_screen(&trimmed[start..idx]) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    media_query_matches_screen(&trimmed[start..])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclState {
+    Unset,
+    Normal(bool),
+    Important(bool),
+}
+
+impl DeclState {
+    fn apply(&mut self, important: bool, hides: bool) {
+        if important {
+            *self = Self::Important(hides);
+        } else if !matches!(self, Self::Important(_)) {
+            *self = Self::Normal(hides);
+        }
+    }
+
+    const fn hides(self) -> bool {
+        matches!(self, Self::Normal(true) | Self::Important(true))
+    }
+}
+
+fn apply_declaration(
+    decl: &[CssToken],
+    display_state: &mut DeclState,
+    visibility_state: &mut DeclState,
+) {
+    let mut depth = 0usize;
+    let mut colon_idx = None;
+    for (idx, token) in decl.iter().enumerate() {
+        match token {
+            CssToken::LParen | CssToken::LBracket => depth += 1,
+            CssToken::RParen | CssToken::RBracket => depth = depth.saturating_sub(1),
+            CssToken::Colon if depth == 0 => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(colon_idx) = colon_idx else { return };
+    let prop_tokens: Vec<&CssToken> = decl[..colon_idx]
+        .iter()
+        .filter(|t| !matches!(t, CssToken::Space))
+        .collect();
+    let [CssToken::Atom(prop)] = prop_tokens.as_slice() else {
+        return;
+    };
+    let target = if prop.eq_ignore_ascii_case("display") {
+        (display_state, "none")
+    } else if prop.eq_ignore_ascii_case("visibility") {
+        (visibility_state, "hidden")
+    } else {
+        return;
+    };
+
+    let val = &decl[colon_idx + 1..];
+    let mut val_depth = 0usize;
+    let mut bang_idx = None;
+    for (idx, token) in val.iter().enumerate() {
+        match token {
+            CssToken::LParen | CssToken::LBracket => val_depth += 1,
+            CssToken::RParen | CssToken::RBracket => val_depth = val_depth.saturating_sub(1),
+            CssToken::Bang if val_depth == 0 => {
+                bang_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (value_slice, important) = if let Some(bang) = bang_idx {
+        let after_bang: Vec<&CssToken> = val[bang + 1..]
+            .iter()
+            .filter(|t| !matches!(t, CssToken::Space))
+            .collect();
+        let valid_important = matches!(
+            after_bang.as_slice(),
+            [CssToken::Atom(word)] if word.eq_ignore_ascii_case("important")
+        );
+        if !valid_important {
+            return;
+        }
+        (&val[..bang], true)
+    } else {
+        (val, false)
+    };
+    let value_tokens: Vec<&CssToken> = value_slice
+        .iter()
+        .filter(|t| !matches!(t, CssToken::Space))
+        .collect();
+    if value_tokens.is_empty() {
+        return;
+    }
+    let hides = matches!(
+        value_tokens.as_slice(),
+        [CssToken::Atom(word)] if word.eq_ignore_ascii_case(target.1)
+    );
+    target.0.apply(important, hides);
+}
+
+fn declaration_block_hides(tokens: &[CssToken], pos: &mut usize) -> bool {
+    let mut display_state = DeclState::Unset;
+    let mut visibility_state = DeclState::Unset;
+    let mut decl_start = *pos;
+    let mut depth = 0usize;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            CssToken::LBrace => {
+                *pos += 1;
+                skip_balanced_block(tokens, pos);
+                decl_start = *pos;
+            }
+            CssToken::RBrace if depth == 0 => {
+                apply_declaration(
+                    &tokens[decl_start..*pos],
+                    &mut display_state,
+                    &mut visibility_state,
+                );
+                *pos += 1;
+                return display_state.hides() || visibility_state.hides();
+            }
+            CssToken::LParen | CssToken::LBracket => {
+                depth += 1;
+                *pos += 1;
+            }
+            CssToken::RParen | CssToken::RBracket => {
+                depth = depth.saturating_sub(1);
+                *pos += 1;
+            }
+            CssToken::Semicolon if depth == 0 => {
+                apply_declaration(
+                    &tokens[decl_start..*pos],
+                    &mut display_state,
+                    &mut visibility_state,
+                );
+                *pos += 1;
+                decl_start = *pos;
+            }
+            _ => {
+                *pos += 1;
+            }
+        }
+    }
+    apply_declaration(
+        &tokens[decl_start..*pos],
+        &mut display_state,
+        &mut visibility_state,
+    );
+    display_state.hides() || visibility_state.hides()
+}
+
+fn has_final_hide_in_rules(tokens: &[CssToken], pos: &mut usize) -> bool {
+    while *pos < tokens.len() {
+        if tokens[*pos] == CssToken::RBrace {
+            *pos += 1;
+            return false;
+        }
+        let prelude_start = *pos;
+        let mut depth = 0usize;
+        while *pos < tokens.len() {
+            match tokens[*pos] {
+                CssToken::LParen | CssToken::LBracket => {
+                    depth += 1;
+                    *pos += 1;
+                }
+                CssToken::RParen | CssToken::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    *pos += 1;
+                }
+                CssToken::LBrace | CssToken::RBrace | CssToken::Semicolon if depth == 0 => break,
+                _ => *pos += 1,
+            }
+        }
+        if *pos >= tokens.len() {
+            return false;
+        }
+        match tokens[*pos] {
+            CssToken::Semicolon => {
+                *pos += 1;
+            }
+            CssToken::RBrace => {
+                *pos += 1;
+                return false;
+            }
+            CssToken::LBrace => {
+                let prelude = trim_spaces(&tokens[prelude_start..*pos]);
+                *pos += 1;
+                if prelude.is_empty() {
+                    skip_balanced_block(tokens, pos);
+                    continue;
+                }
+                match &prelude[0] {
+                    CssToken::AtKeyword(kw) => match kw.as_str() {
+                        "media" => {
+                            if media_matches_screen(&prelude[1..]) {
+                                if has_final_hide_in_rules(tokens, pos) {
+                                    return true;
+                                }
+                            } else {
+                                skip_balanced_block(tokens, pos);
+                            }
+                        }
+                        "supports" | "layer" | "container" | "scope" | "document" => {
+                            if has_final_hide_in_rules(tokens, pos) {
+                                return true;
+                            }
+                        }
+                        _ => skip_balanced_block(tokens, pos),
+                    },
+                    _ => {
+                        if declaration_block_hides(tokens, pos) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => *pos += 1,
+        }
+    }
+    false
 }
 
 /// Whether an autoconsent main-world `eval` `snippet` actually mutates vendor

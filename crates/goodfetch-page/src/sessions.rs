@@ -3249,7 +3249,11 @@ impl Sessions {
         }
         // Its pages go once the index no longer names it: a page kept
         // meanwhile is among them.
-        self.page_owners.close(&open.pages.end());
+        let ended_pages = open.pages.end();
+        for page_id in &ended_pages {
+            open.run.navigation_provenance.prune_page(page_id);
+        }
+        self.page_owners.close(&ended_pages);
         open.interception.close();
         open.seat.release_provider_permit().await;
         if open.life.pooled() {

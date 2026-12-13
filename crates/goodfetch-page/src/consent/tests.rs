@@ -1447,3 +1447,304 @@ fn noop_lifted_sheet_scroll_unlock_and_empty_clear_grant_zero_final_hide_witness
         h.finish().await;
     });
 }
+
+/// Regression for Finding 1b: when an iframe click holds `Sheets::lift` while
+/// the main frame sends `Message::Sheet` with final-hide CSS, `EffectiveFinalHide`
+/// is NOT recorded while lifted; once the iframe click calls `Sheets::restore()`
+/// and writes the main frame's hiding sheet over CDP, `EffectiveFinalHide` IS
+/// recorded so `consent_acted() == true` matches the live browser stylesheet.
+#[expect(
+    clippy::too_many_lines,
+    reason = "drives main + subframe navigation, iframe click lift, deferred main-frame final hide, and restore over scripted CDP"
+)]
+#[test]
+fn lift_then_deferred_final_hide_then_restore_records_effective_final_hide_over_cdp() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+
+        // 1. Navigate main frame and a same-process subframe.
+        h.played
+            .send(&[frame_navigated("loader-lift", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_main, 91).await;
+
+        let subframe_nav = replay::event(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": "subframe-1",
+                    "parentId": FRAME,
+                    "loaderId": "sub-loader-1",
+                    "url": "https://consent.test/iframe",
+                    "domainAndRegistry": "consent.test",
+                    "securityOrigin": "https://consent.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        );
+        h.played.send(&[subframe_nav]).await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_sub, 92).await;
+
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-lift",
+        );
+
+        // 2. Start a click in subframe-1; pause right after `sheets.lift()` (when
+        //    `reach` / `pointer_move` starts) so the lift is actively held.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({ "kind": "click", "id": 1, "handle": 1 }),
+            )])
+            .await;
+
+        let mut sent_deferred_sheet = false;
+        let mut pending_pointer_cmd: Option<Value> = None;
+        let mut saw_deferred_sheet_answer = false;
+        let mut disarmed = false;
+        let mut saw_restored_css = false;
+        let mut answered_click = false;
+        while !answered_click {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "sub-handle-1" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.getFrameOwner") => {
+                    h.played
+                        .send(&[replay::answer(&cmd, json!({ "backendNodeId": 42 }))])
+                        .await;
+                }
+                Some("DOM.scrollIntoViewIfNeeded" | "Input.dispatchMouseEvent") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("DOM.getBoxModel") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({
+                                "model": {
+                                    "content": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "padding": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "border": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "margin": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "width": 100,
+                                    "height": 100,
+                                }
+                            }),
+                        )])
+                        .await;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let fn_decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if fn_decl.contains("this.check(") {
+                        let value = if disarmed {
+                            json!({ "result": { "type": "object", "value": { "state": "done" } } })
+                        } else {
+                            json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } })
+                        };
+                        h.played.send(&[replay::answer(&cmd, value)]).await;
+                    } else if fn_decl.contains("function pointer(") {
+                        // `sheets.lift()` has already run before `reach()` calls `pointer()`.
+                        if sent_deferred_sheet {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "over" } }),
+                                )])
+                                .await;
+                        } else {
+                            sent_deferred_sheet = true;
+                            pending_pointer_cmd = Some(cmd);
+                            h.played
+                                .send(&[binding_called(
+                                    91,
+                                    &json!({
+                                        "kind": "sheet",
+                                        "id": 2,
+                                        "text": "#notice { display: none !important; }",
+                                    }),
+                                )])
+                                .await;
+                        }
+                    } else if fn_decl.contains("this.disarm()") {
+                        // Report the click as intercepted so no `DeliveredInput`
+                        // witness is recorded; the subsequent `sheets.restore()`
+                        // must be the sole source of `EffectiveFinalHide`.
+                        disarmed = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "value": { "state": "intercepted", "observed": "overlay" } } }),
+                            )])
+                            .await;
+                    } else if fn_decl.contains("function answer(") {
+                        let answer_id = cmd["params"]["arguments"][0]["value"]["id"].as_u64();
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                        if answer_id == Some(2) {
+                            saw_deferred_sheet_answer = true;
+                            assert!(
+                                !saw_restored_css,
+                                "deferred main-frame sheet must not write CSS over CDP while lifted"
+                            );
+                            let lifted_snap = h.live.run.navigation_provenance.snapshot();
+                            assert!(
+                                lifted_snap.get(&nav).is_none_or(|r| !r.consent_acted()),
+                                "EffectiveFinalHide must NOT be recorded while sheet is lifted"
+                            );
+                            if let Some(pointer_cmd) = pending_pointer_cmd.take() {
+                                h.played
+                                    .send(&[replay::answer(
+                                        &pointer_cmd,
+                                        json!({ "result": { "type": "string", "value": "over" } }),
+                                    )])
+                                    .await;
+                            }
+                        } else if answer_id == Some(1) {
+                            answered_click = true;
+                        }
+                    } else {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    }
+                }
+                Some("CSS.createStyleSheet") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "styleSheetId": "s-restored" }),
+                        )])
+                        .await;
+                }
+                Some("CSS.setStyleSheetText") => {
+                    if cmd["params"]["text"] == "#notice { display: none !important; }" {
+                        saw_restored_css = true;
+                    }
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                other => panic!("unexpected CDP command during lift/restore test: {other:?} ({cmd})"),
+            }
+        }
+
+        assert!(saw_deferred_sheet_answer, "deferred main-frame sheet must settle while lifted");
+        assert!(saw_restored_css, "restore() must write deferred main-frame final-hide CSS over CDP");
+        let snap = h.live.run.navigation_provenance.snapshot();
+        let record = &snap[&nav];
+        assert!(
+            !record.witnesses.iter().any(|w| matches!(
+                w,
+                crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput { .. }
+            )),
+            "intercepted click must not record DeliveredInput: {:?}",
+            record.witnesses
+        );
+        assert!(
+            record.witnesses.iter().any(|w| matches!(
+                w,
+                crate::navigation_provenance::RunnerInterventionWitness::EffectiveFinalHide { frame_id }
+                if frame_id == FRAME
+            )),
+            "restore() writing deferred main-frame hiding sheet must record EffectiveFinalHide: {:?}",
+            record.witnesses
+        );
+        assert!(record.consent_acted());
+
+        h.finish().await;
+    });
+}
+
+/// Regression for Finding 4: `recovery::detect` with `ConsentCheck::Off`
+/// (used by `judge_unjudged_once` / `judge_waited` / `judge_after_pause`)
+/// must NEVER defer `pending_ordinary` in `by_built_in` even while
+/// `consent_walls().pending()` is true, because no `consent_verdict` consumer
+/// will flush it.
+#[test]
+fn consent_check_off_does_not_defer_ordinary_while_wall_pending() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let h = Harness::start(&env).await;
+        h.walls.detected_for("loader-off");
+        assert!(h.walls.pending());
+
+        let checking = Checking {
+            declared: None,
+            login: Arc::new(LoginState::default()),
+        };
+        let response = page_response("loader-off", WALL_URL);
+        let judging = Judging {
+            run: &h.live.run,
+            session: &h.session_id,
+            page_id: &h.page_id,
+            driver: &h.driver,
+            owner: &h.owner,
+            blocks: &NoBlocks,
+            checking: &checking,
+            refetch_eligibility: RefetchEligibility {
+                logged_in: false,
+                identified: false,
+                exit_kept: false,
+            },
+            requested: Some(WALL_URL),
+            operation: Some("page.wait_for_url"),
+        };
+        let detected = recovery::detect(
+            &judging,
+            &response,
+            DetectionPlan {
+                markers: &[],
+                consent: ConsentCheck::Off,
+                read_encoding: false,
+                loader: Some("loader-off"),
+            },
+        )
+        .await
+        .expect("ConsentCheck::Off detect succeeds without CDP");
+        recovery::judge_with_read(&judging, &response, detected)
+            .await
+            .expect("judge_with_read succeeds");
+
+        let nav = crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-off");
+        let snap = h.live.run.navigation_provenance.snapshot();
+        assert_eq!(
+            snap[&nav].ordinary_entries, 1,
+            "ConsentCheck::Off must claim ordinary immediately instead of leaking pending_ordinary"
+        );
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .flush_deferred_ordinary(&nav)
+                .is_none(),
+            "no pending_ordinary may remain leaked after ConsentCheck::Off judgement"
+        );
+
+        h.finish().await;
+    });
+}

@@ -3345,7 +3345,7 @@ impl Pages {
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
                     let form = context.map_or(Form::Catalog, CallContext::form);
-                    Box::pin(self.run_challenge_ladder(
+                    let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
                         page_id,
                         page,
                         Destination::Url(&requested),
@@ -3355,6 +3355,13 @@ impl Pages {
                         form,
                     ))
                     .await?;
+                    if let Err(error) = self
+                        .consent_verdict(page_id, page, consent_observed, context)
+                        .await
+                    {
+                        page.owner.interception().discard_cached_navigation();
+                        return Err(error);
+                    }
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
                 }
@@ -3372,6 +3379,13 @@ impl Pages {
                         context,
                     ))
                     .await?;
+                    if let Err(error) = self
+                        .consent_verdict(page_id, page, ConsentObserved::None, context)
+                        .await
+                    {
+                        page.owner.interception().discard_cached_navigation();
+                        return Err(error);
+                    }
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
                 }

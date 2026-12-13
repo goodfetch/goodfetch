@@ -131,7 +131,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       () => undefined,
       () => undefined,
     );
-    return sent;
+    return syncing;
   };
   const hide = (key, rule) => {
     hiding.rules.set(key, rule);
@@ -383,8 +383,6 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
             acting = false;
             report({ action: "failed", rule: message.cmp });
             fallBack();
-          } else {
-            acting = false;
           }
           break;
         case "autoconsentDone":
@@ -395,6 +393,11 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           settle();
           break;
         case "report":
+          if (message.state.lifecycle === "optOutSucceeded") {
+            await settlePending();
+            if (generation !== passes) return;
+            acting = false;
+          }
           if (
             !found &&
             (message.state.findCmpAttempts >= 2 || message.state.lifecycle === "nothingDetected")

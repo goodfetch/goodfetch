@@ -350,6 +350,11 @@ pub(crate) struct NavigationRead {
     read: Read,
     ran: bool,
     loader: String,
+    /// Whether this detection plan requested a consent check (`ConsentCheck::On`)
+    /// paired with a downstream `consent_verdict` / `flush_deferred_provenance`
+    /// consumer. When `false` (`ConsentCheck::Off`), `by_built_in` must never
+    /// defer `pending_ordinary` because no verdict consumer will flush it.
+    check_consent: bool,
 }
 
 impl NavigationRead {
@@ -448,6 +453,7 @@ pub(crate) async fn detect(
             read: Read::default(),
             ran: false,
             loader,
+            check_consent,
         });
     }
     if let ConsentCheck::On {
@@ -502,6 +508,7 @@ pub(crate) async fn detect(
         read,
         ran: true,
         loader,
+        check_consent,
     })
 }
 
@@ -616,7 +623,8 @@ async fn by_built_in(
     } else {
         holds_login && detected.ran && detected.read.password
     };
-    let consent_detected = detected.consent_detected() || judging.owner.consent_walls().pending();
+    let consent_detected = detected.check_consent
+        && (detected.consent_detected() || judging.owner.consent_walls().pending());
     let key = NavigationKey::new(judging.page_id.clone(), detected.loader);
     let deferred = DeferredOrdinary {
         session_id: judging.session.0.clone(),
@@ -667,11 +675,26 @@ pub(crate) async fn flush_deferred_provenance(
             })
             .await;
         }
+        if let Some(flushed) = run.navigation_provenance.flush_pending_failed(&key) {
+            trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+                crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
+            })
+            .await;
+        }
         return;
     }
     for (key, deferred, site_prefs) in run.navigation_provenance.flush_deferred_for_page(page_id) {
         trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
             build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+        })
+        .await;
+    }
+    for (key, flushed) in run
+        .navigation_provenance
+        .flush_pending_failed_for_page(page_id)
+    {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
         })
         .await;
     }

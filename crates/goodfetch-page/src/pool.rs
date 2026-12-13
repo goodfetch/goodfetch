@@ -1861,10 +1861,22 @@ impl Seat {
     }
 
     /// Captures the Session's current cookies and `localStorage` from its
-    /// browser context (ADR 0035; ticket #736).
-    pub(crate) async fn capture_carried(&self) -> Result<Carried, CallError> {
+    /// browser context when seated, returning `Ok(None)` if no browser context
+    /// exists yet and `Ok(Some(carried))` (including empty state after deleting
+    /// the last cookie) once seated (ADR 0035, ADR 0092; #736, #4784).
+    pub(crate) async fn capture_carried_if_seated(&self) -> Result<Option<Carried>, CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.capture(&self.shared.origins).await
+        driver.capture_if_seated(&self.shared.origins).await
+    }
+
+    /// Reads the live `localStorage` of a single departed `origin` in the
+    /// Session's browser context (#4784).
+    pub(crate) async fn capture_origin_local_storage(
+        &self,
+        origin: &str,
+    ) -> Result<Option<Vec<(String, String)>>, CallError> {
+        let (_number, driver, _opening) = self.shared.seated(None).await?;
+        driver.capture_origin_local_storage(origin).await
     }
 
     /// Reads the Session's cookies from its browser context (ADR 0092; #746).

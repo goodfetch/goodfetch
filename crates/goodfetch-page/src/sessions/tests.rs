@@ -2878,3 +2878,91 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
         ));
     }
 }
+
+/// `SavedState` keeps `last_durable` independent from `latest_observation` so a
+/// captured state that has not yet been confirmed written to SQLite never masks
+/// a later durable write (#4784).
+#[test]
+fn saved_state_keeps_last_durable_distinct_from_latest_observation() {
+    let initial = crate::cdp::carried::Carried::default();
+    let mut state = super::SavedState::seeded(initial.clone());
+    assert_eq!(state.last_durable, initial);
+    assert_eq!(state.latest_observation, initial);
+
+    let observed = crate::cdp::carried::Carried::from_captured_storage(
+        crate::cdp::carried::Carried::default(),
+        vec![(
+            "https://origin-a.test".to_owned(),
+            vec![("k".to_owned(), "v1".to_owned())],
+        )],
+    );
+    state.latest_observation = observed.clone();
+    // Until SQLite confirms the write, `last_durable` stays at the prior state.
+    assert_eq!(state.last_durable, initial);
+    assert_ne!(state.last_durable, state.latest_observation);
+
+    state.last_durable = observed.clone();
+    assert_eq!(state.last_durable, observed);
+}
+
+/// `encode_session_source_blob` preserves `reimport_source_known`, explicit
+/// `null` (`own_source: Some(None)`), `reimport_source`, `source_domains`,
+/// `was_lent`, `is_profile_directory`, `holds_login`, and `accepted_consent`
+/// across serialization (#4784).
+#[test]
+fn recorded_source_blob_preserves_source_authority_and_consent_scope() {
+    let mut consent = crate::consent_walls::ConsentAcceptedState::default();
+    let mut items = crate::cdp::ConsentAcceptedItems::default();
+    items.cookies.insert((
+        "consent.example".to_owned(),
+        "/".to_owned(),
+        "cmp".to_owned(),
+    ));
+    items
+        .storage
+        .insert(("https://consent.example".to_owned(), "gdpr".to_owned()));
+    consent.record("consent.example", items);
+
+    let bounds = crate::approvals::SourceDomains::from_snapshot(
+        "cdp_url",
+        true,
+        vec!["allowed.example".to_owned()],
+    );
+    let own_source = Some(None);
+    let reimport = (
+        goodfetch_protocol::settings::session_source::SessionSource::CookieHeader {
+            header: "sid=acct-b".to_owned(),
+            domain: "allowed.example".to_owned(),
+        },
+        SettingsLayer::Run,
+    );
+    let encoded = super::encode_session_source_blob(
+        &super::RecordedSourceBase::default(),
+        own_source.as_ref(),
+        Some("machine-1"),
+        Some(&reimport),
+        Some(&bounds),
+        false,
+        true,
+        true,
+        &consent,
+    );
+    let parsed: Value = serde_json::from_str(&encoded).expect("valid JSON");
+    assert_eq!(parsed["reimport_source_known"], json!(true));
+    assert_eq!(parsed["own_source"], json!(null));
+    assert_eq!(parsed["was_lent"], json!(true));
+    assert_eq!(parsed["holds_login"], json!(true));
+    assert_eq!(
+        parsed["source_domains"]["allowed"],
+        json!(["allowed.example"])
+    );
+    assert_eq!(
+        parsed["reimport_source"]["source"]["kind"],
+        json!("cookie_header")
+    );
+    assert!(
+        parsed["accepted_consent"]["consent.example"]["cookies"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1)
+    );
+}

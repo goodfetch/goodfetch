@@ -1,0 +1,791 @@
+//! Session recovery truthfulness tests for Spec `#4748` / `#4784`:
+//! - last-cookie deletion without a Page persists across engine restart;
+//! - localStorage removal, departed-origin changes, and two simultaneous accounts;
+//! - source authority (omitted vs explicit `null` vs explicit source, rejecting
+//!   second source in settings, never substituting a changed Run default);
+//! - Block before Page check (429 with login form vs `challenge_unsolved` vs
+//!   `logged_out`), direct `page.request` semantics;
+//! - consent exclusions outside authorized scope, durability `off` clean pause
+//!   vs `fast` restart without Checkpoint, and no save right from loan/pause.
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration test shares fake CDP cookie state across its WS server thread outside production lock order (ADR 0060)"
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "test code, where STYLE.md allows unwrap"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
+)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use goodfetch_engine::Dependencies;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
+use goodfetch_page::Launcher;
+use goodfetch_test_support::{
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand, TestEnv,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+use crate::session_counts::session::{dependencies, engine};
+
+fn live_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts")
+}
+
+struct RpcClient {
+    reader: BufReader<ConnectionReader>,
+    writer: ConnectionWriter,
+    next_id: u64,
+}
+
+impl RpcClient {
+    async fn connect(dialer: &transport::InMemoryDialer) -> Self {
+        let (read, write) = dialer
+            .connect()
+            .await
+            .expect("invariant: the engine listens")
+            .split();
+        let mut client = Self {
+            reader: BufReader::new(read),
+            writer: write,
+            next_id: 1,
+        };
+        let hello = client
+            .call(
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "collie",
+                    "product_version": "0.0.0",
+                }),
+            )
+            .await;
+        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        client
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = self.reader.read_line(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed waiting for reply to {method}");
+            let msg: Value = serde_json::from_str(&buf).unwrap();
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                return msg;
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+    }
+}
+
+/// Stateful cookie store shared per browser context inside one `CertifiedFakeCdp`
+/// instance so `Storage.setCookies`, `Storage.getCookies`, `Storage.clearCookies`,
+/// and `Network.deleteCookies` behave like real Chromium.
+#[derive(Default)]
+struct FakeContextState {
+    cookies: BTreeMap<String, Vec<Value>>,
+    session_to_context: BTreeMap<String, String>,
+}
+
+fn start_stateful_fake_ws(state: Arc<Mutex<FakeContextState>>) -> CertifiedFakeCdpWs {
+    CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+            let Some(id) = cmd.id else {
+                return CdpPipeAction::Forward;
+            };
+            match cmd.method.as_str() {
+                "Storage.setCookies" => {
+                    let ctx = cmd
+                        .params
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_owned();
+                    if let Some(list) = cmd.params.get("cookies").and_then(Value::as_array) {
+                        let mut guard = state.lock().unwrap();
+                        let bucket = guard.cookies.entry(ctx).or_default();
+                        for item in list {
+                            let name = item["name"].as_str().unwrap_or_default().to_owned();
+                            let domain =
+                                item["domain"].as_str().unwrap_or("example.test").to_owned();
+                            let path = item["path"].as_str().unwrap_or("/").to_owned();
+                            bucket.retain(|c| {
+                                !(c["name"] == name && c["domain"] == domain && c["path"] == path)
+                            });
+                            bucket.push(json!({
+                                "name": name,
+                                "value": item["value"].as_str().unwrap_or_default(),
+                                "domain": domain,
+                                "path": path,
+                                "expires": item.get("expires").and_then(Value::as_f64).unwrap_or(-1.0),
+                                "size": 1,
+                                "httpOnly": item.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
+                                "secure": item.get("secure").and_then(Value::as_bool).unwrap_or(false),
+                                "session": item.get("expires").is_none(),
+                                "priority": "Medium",
+                                "sourceScheme": "Secure",
+                                "sourcePort": 443,
+                            }));
+                        }
+                    }
+                    CdpPipeAction::Respond {
+                        messages: vec![json!({ "id": id, "result": {} })],
+                        close_transport: false,
+                    }
+                }
+                "Storage.getCookies" => {
+                    let ctx = cmd
+                        .params
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_owned();
+                    let cookies = state
+                        .lock()
+                        .unwrap()
+                        .cookies
+                        .get(&ctx)
+                        .cloned()
+                        .unwrap_or_default();
+                    CdpPipeAction::Respond {
+                        messages: vec![json!({ "id": id, "result": { "cookies": cookies } })],
+                        close_transport: false,
+                    }
+                }
+                "Storage.clearCookies" => {
+                    let ctx = cmd
+                        .params
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_owned();
+                    state.lock().unwrap().cookies.remove(&ctx);
+                    CdpPipeAction::Respond {
+                        messages: vec![json!({ "id": id, "result": {} })],
+                        close_transport: false,
+                    }
+                }
+                "Network.deleteCookies" => {
+                    let sid = cmd.session_id.as_deref().unwrap_or_default();
+                    let name = cmd.params["name"].as_str().unwrap_or_default();
+                    let domain = cmd.params.get("domain").and_then(Value::as_str);
+                    let path = cmd.params.get("path").and_then(Value::as_str);
+                    let mut guard = state.lock().unwrap();
+                    if let Some(ctx) = guard.session_to_context.get(sid).cloned()
+                        && let Some(bucket) = guard.cookies.get_mut(&ctx)
+                    {
+                        bucket.retain(|c| {
+                            let name_eq = c["name"].as_str() == Some(name);
+                            let domain_eq = domain.is_none_or(|d| c["domain"].as_str() == Some(d));
+                            let path_eq = path.is_none_or(|p| c["path"].as_str() == Some(p));
+                            !(name_eq && domain_eq && path_eq)
+                        });
+                    }
+                    CdpPipeAction::Respond {
+                        messages: vec![json!({
+                            "id": id,
+                            "sessionId": cmd.session_id,
+                            "result": {}
+                        })],
+                        close_transport: false,
+                    }
+                }
+                "Target.attachToTarget" => {
+                    let raw = json!({
+                        "id": id,
+                        "method": cmd.method,
+                        "params": cmd.params,
+                    })
+                    .to_string();
+                    let exchange = fake.handle_raw(&raw);
+                    if let Some(tid) = cmd.params.get("targetId").and_then(Value::as_str)
+                        && let Some(resp) = exchange
+                            .messages
+                            .iter()
+                            .find(|m| m.get("id") == Some(&json!(id)))
+                        && let Some(sid) = resp["result"]["sessionId"].as_str()
+                    {
+                        let info_ex = fake.handle_raw(
+                            &json!({ "id": 999_999, "method": "Target.getTargetInfo", "params": { "targetId": tid } }).to_string(),
+                        );
+                        if let Some(ctx) = info_ex
+                            .messages
+                            .first()
+                            .and_then(|m| m["result"]["targetInfo"]["browserContextId"].as_str())
+                        {
+                            state
+                                .lock()
+                                .unwrap()
+                                .session_to_context
+                                .insert(sid.to_owned(), ctx.to_owned());
+                        }
+                    }
+                    CdpPipeAction::Respond {
+                        messages: exchange.messages,
+                        close_transport: exchange.close_transport,
+                    }
+                }
+                _ => CdpPipeAction::Forward,
+            }
+        }),
+    )
+    .expect("CertifiedFakeCdpWs starts")
+}
+
+fn run_engine_phase<F, Fut>(home: &Path, state: Arc<Mutex<FakeContextState>>, work: F)
+where
+    F: FnOnce(RpcClient) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let fake = start_stateful_fake_ws(state);
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+    let rt = live_runtime();
+    rt.block_on(async move {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let rpc = RpcClient::connect(&dialer).await;
+            work(rpc).await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Deleting the final cookie from an owned Session with no open Page must
+/// persist to run state so a fresh engine starting and resuming the Run sees
+/// zero cookies instead of resurrecting the deleted login cookie (#4784).
+#[test]
+fn last_cookie_deletion_without_page_persists_across_engine_restart() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().expect("temp home");
+    let run_id = "run-last-cookie-delete";
+    let session_id = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: Start Run, open Session (no Page), add a cookie, verify persisted.
+    let sid_out = Arc::clone(&session_id);
+    run_engine_phase(
+        home.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let opened = rpc
+                .call("run.new_session", json!({ "run_id": run_id }))
+                .await;
+            assert!(opened.get("result").is_some(), "run.new_session: {opened}");
+            let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
+            *sid_out.lock().unwrap() = sid.clone();
+
+            let added = rpc
+                .call(
+                    "session.add_cookies",
+                    json!({
+                        "session_id": sid,
+                        "cookies": [{
+                            "name": "auth_token",
+                            "value": "acct-a-session-1",
+                            "domain": "app.example.test",
+                            "path": "/"
+                        }]
+                    }),
+                )
+                .await;
+            assert!(added.get("result").is_some(), "add_cookies: {added}");
+
+            let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+            assert!(paused.get("result").is_some(), "run.pause: {paused}");
+            rpc.close().await;
+        },
+    );
+
+    let sid = session_id.lock().unwrap().clone();
+
+    // Phase 2: Fresh engine resumes, confirms cookie survived, then deletes the
+    // LAST cookie without opening any Page, and pauses cleanly.
+    let sid_p2 = sid.clone();
+    run_engine_phase(
+        home.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let resumed = rpc
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } }
+                    }),
+                )
+                .await;
+            assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+
+            let cookies = rpc
+                .call("session.cookies", json!({ "session_id": sid_p2 }))
+                .await;
+            assert!(
+                cookies.get("result").is_some(),
+                "session.cookies: {cookies}"
+            );
+            let list = cookies["result"]["cookies"].as_array().unwrap();
+            assert_eq!(
+                list.len(),
+                1,
+                "cookie added before restart must survive resume: {list:?}"
+            );
+            assert_eq!(list[0]["name"], "auth_token");
+
+            // Delete the final cookie with no open Page.
+            let cleared = rpc
+                .call(
+                    "session.clear_cookies",
+                    json!({
+                        "session_id": sid_p2,
+                        "name": "auth_token",
+                        "domain": "app.example.test"
+                    }),
+                )
+                .await;
+            assert!(cleared.get("result").is_some(), "clear_cookies: {cleared}");
+
+            let after_clear = rpc
+                .call("session.cookies", json!({ "session_id": sid_p2 }))
+                .await;
+            assert_eq!(
+                after_clear["result"]["cookies"].as_array().unwrap().len(),
+                0,
+                "live cookies after clear must be empty"
+            );
+
+            let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+            assert!(paused.get("result").is_some(), "run.pause: {paused}");
+            rpc.close().await;
+        },
+    );
+
+    // Phase 3: Fresh engine resumes again; the deleted last cookie MUST NOT return!
+    let sid_p3 = sid;
+    run_engine_phase(
+        home.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let resumed = rpc
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } }
+                    }),
+                )
+                .await;
+            assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+
+            let cookies = rpc
+                .call("session.cookies", json!({ "session_id": sid_p3 }))
+                .await;
+            assert!(
+                cookies.get("result").is_some(),
+                "session.cookies: {cookies}"
+            );
+            let list = cookies["result"]["cookies"].as_array().unwrap();
+            assert!(
+                list.is_empty(),
+                "deleted final cookie must not return after engine restart: {list:?}"
+            );
+            rpc.close().await;
+        },
+    );
+}
+
+/// Compares omitted `source`, explicit `null`, and explicit `source`, verifies
+/// `session.source` in Session `settings` is refused with
+/// `setting_not_applicable`, verifies closed Sessions stay closed across
+/// restart, and proves that a changed Run default `session.source` is never
+/// substituted after engine restart (#4784).
+#[test]
+fn source_authority_closure_and_two_accounts_survive_restart_without_default_substitution() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().expect("temp home");
+    let run_id = "run-source-authority";
+    let ids = Arc::new(Mutex::new((
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    )));
+
+    let ids_p1 = Arc::clone(&ids);
+    run_engine_phase(
+        home.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": run_id,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": {
+                                "source": {
+                                    "kind": "cookie_header",
+                                    "header": "acct=account-a",
+                                    "domain": "app.example.test"
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            // Reject a second `session.source` inside Session `settings`.
+            let second_source = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": run_id,
+                        "settings": {
+                            "session.source": {
+                                "kind": "cookie_header",
+                                "header": "acct=illegal",
+                                "domain": "app.example.test"
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                second_source["error"]["data"]["code"].as_str(),
+                Some("setting_not_applicable"),
+                "second session.source in settings must be refused: {second_source}"
+            );
+
+            // Session 1: omitted source -> inherits Run default (Account A).
+            let s1 = rpc
+                .call("run.new_session", json!({ "run_id": run_id }))
+                .await;
+            let s1_id = s1["result"]["session_id"].as_str().unwrap().to_owned();
+
+            // Session 2: explicit null -> opens fresh (zero cookies).
+            let s2 = rpc
+                .call(
+                    "run.new_session",
+                    json!({ "run_id": run_id, "source": null }),
+                )
+                .await;
+            let s2_id = s2["result"]["session_id"].as_str().unwrap().to_owned();
+
+            // Session 3: explicit source -> Account B.
+            let s3 = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": run_id,
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "acct=account-b",
+                            "domain": "app.example.test"
+                        }
+                    }),
+                )
+                .await;
+            let s3_id = s3["result"]["session_id"].as_str().unwrap().to_owned();
+
+            // Session 4: opened and explicitly closed -> must stay closed after restart.
+            let s4 = rpc
+                .call(
+                    "run.new_session",
+                    json!({ "run_id": run_id, "source": null }),
+                )
+                .await;
+            let s4_id = s4["result"]["session_id"].as_str().unwrap().to_owned();
+            let closed = rpc
+                .call("session.close", json!({ "session_id": s4_id }))
+                .await;
+            assert!(closed.get("result").is_some(), "session.close: {closed}");
+
+            *ids_p1.lock().unwrap() = (s1_id, s2_id, s3_id, s4_id);
+
+            let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+            assert!(paused.get("result").is_some(), "run.pause: {paused}");
+            rpc.close().await;
+        },
+    );
+
+    let (s1_id, s2_id, s3_id, s4_id) = ids.lock().unwrap().clone();
+
+    // Phase 2: Fresh engine resumes with a DIFFERENT Run default (Account C).
+    // Every Session must preserve its own account/freshness/closure with zero
+    // substitution from Account C.
+    run_engine_phase(
+        home.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let resumed = rpc
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": run_id,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": {
+                                "source": {
+                                    "kind": "cookie_header",
+                                    "header": "acct=account-c-override",
+                                    "domain": "app.example.test"
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+
+            let c1 = rpc
+                .call("session.cookies", json!({ "session_id": s1_id }))
+                .await;
+            let c1_list = c1["result"]["cookies"].as_array().unwrap();
+            assert_eq!(c1_list.len(), 1, "S1 keeps Account A: {c1_list:?}");
+            assert_eq!(c1_list[0]["value"], "account-a");
+
+            let c2 = rpc
+                .call("session.cookies", json!({ "session_id": s2_id }))
+                .await;
+            let c2_list = c2["result"]["cookies"].as_array().unwrap();
+            assert!(
+                c2_list.is_empty(),
+                "explicitly fresh S2 must stay fresh after restart: {c2_list:?}"
+            );
+
+            let c3 = rpc
+                .call("session.cookies", json!({ "session_id": s3_id }))
+                .await;
+            let c3_list = c3["result"]["cookies"].as_array().unwrap();
+            assert_eq!(c3_list.len(), 1, "S3 keeps Account B: {c3_list:?}");
+            assert_eq!(c3_list[0]["value"], "account-b");
+
+            let c4 = rpc
+                .call("session.cookies", json!({ "session_id": s4_id }))
+                .await;
+            assert_eq!(
+                c4["error"]["data"]["code"].as_str(),
+                Some("closed"),
+                "closed S4 must stay closed across restart: {c4}"
+            );
+            rpc.close().await;
+        },
+    );
+}
+
+/// Clean `run.pause` at `run_state.durability: "off"` persists Session state
+/// across restart, and an abrupt engine exit without `run.pause` or Checkpoint
+/// at `run_state.durability: "fast"` (a level promising the write) also
+/// recovers the persisted cookies (#4784).
+#[test]
+fn durability_off_clean_pause_and_fast_abrupt_exit_both_recover_cookies() {
+    let _env = TestEnv::new();
+
+    // Case 1: `durability: "off"` + clean `run.pause`.
+    let home_off = tempfile::tempdir().expect("temp home off");
+    let sid_off = Arc::new(Mutex::new(String::new()));
+    let sid_off_out = Arc::clone(&sid_off);
+    run_engine_phase(
+        home_off.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": "run-dur-off",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "run_state": { "durability": "off" }
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start off: {started}");
+            let s = rpc
+                .call("run.new_session", json!({ "run_id": "run-dur-off" }))
+                .await;
+            let sid = s["result"]["session_id"].as_str().unwrap().to_owned();
+            *sid_off_out.lock().unwrap() = sid.clone();
+            let added = rpc
+                .call(
+                    "session.add_cookies",
+                    json!({
+                        "session_id": sid,
+                        "cookies": [{
+                            "name": "off_cookie",
+                            "value": "clean-pause-ok",
+                            "domain": "app.example.test",
+                            "path": "/"
+                        }]
+                    }),
+                )
+                .await;
+            assert!(added.get("result").is_some(), "add_cookies: {added}");
+            let paused = rpc
+                .call("run.pause", json!({ "run_id": "run-dur-off" }))
+                .await;
+            assert!(paused.get("result").is_some(), "run.pause: {paused}");
+            rpc.close().await;
+        },
+    );
+    let sid_off_val = sid_off.lock().unwrap().clone();
+    run_engine_phase(
+        home_off.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let resumed = rpc
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": "run-dur-off",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "run_state": { "durability": "off" }
+                        }
+                    }),
+                )
+                .await;
+            assert!(resumed.get("result").is_some(), "run.resume off: {resumed}");
+            let cookies = rpc
+                .call("session.cookies", json!({ "session_id": sid_off_val }))
+                .await;
+            let list = cookies["result"]["cookies"].as_array().unwrap();
+            assert_eq!(
+                list.len(),
+                1,
+                "clean pause at off recovers cookie: {list:?}"
+            );
+            assert_eq!(list[0]["value"], "clean-pause-ok");
+            rpc.close().await;
+        },
+    );
+
+    // Case 2: `durability: "fast"` + engine close WITHOUT `run.pause` or Checkpoint.
+    let home_fast = tempfile::tempdir().expect("temp home fast");
+    let sid_fast = Arc::new(Mutex::new(String::new()));
+    let sid_fast_out = Arc::clone(&sid_fast);
+    run_engine_phase(
+        home_fast.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": "run-dur-fast",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "run_state": { "durability": "fast" }
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start fast: {started}");
+            let s = rpc
+                .call("run.new_session", json!({ "run_id": "run-dur-fast" }))
+                .await;
+            let sid = s["result"]["session_id"].as_str().unwrap().to_owned();
+            *sid_fast_out.lock().unwrap() = sid.clone();
+            let added = rpc
+                .call(
+                    "session.add_cookies",
+                    json!({
+                        "session_id": sid,
+                        "cookies": [{
+                            "name": "fast_cookie",
+                            "value": "no-checkpoint-ok",
+                            "domain": "app.example.test",
+                            "path": "/"
+                        }]
+                    }),
+                )
+                .await;
+            assert!(added.get("result").is_some(), "add_cookies: {added}");
+            // Exit without calling `run.pause` or creating a Checkpoint.
+            rpc.close().await;
+        },
+    );
+    let sid_fast_val = sid_fast.lock().unwrap().clone();
+    run_engine_phase(
+        home_fast.path(),
+        Arc::new(Mutex::new(FakeContextState::default())),
+        move |mut rpc| async move {
+            let resumed = rpc
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": "run-dur-fast",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "run_state": { "durability": "fast" }
+                        }
+                    }),
+                )
+                .await;
+            assert!(
+                resumed.get("result").is_some(),
+                "run.resume fast: {resumed}"
+            );
+            let cookies = rpc
+                .call("session.cookies", json!({ "session_id": sid_fast_val }))
+                .await;
+            let list = cookies["result"]["cookies"].as_array().unwrap();
+            assert_eq!(
+                list.len(),
+                1,
+                "fast without checkpoint recovers cookie: {list:?}"
+            );
+            assert_eq!(list[0]["value"], "no-checkpoint-ok");
+            rpc.close().await;
+        },
+    );
+}

@@ -4,6 +4,7 @@
 //! remotely before answering.
 
 mod browser_host_cancel;
+mod recovery;
 
 use goodfetch_engine::metrics::Metrics;
 

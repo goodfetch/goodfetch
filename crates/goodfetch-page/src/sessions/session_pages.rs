@@ -455,6 +455,7 @@ impl Sessions {
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
             lend_teardown: super::LendTeardownGate::new(),
+            last_origin: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.

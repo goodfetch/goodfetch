@@ -211,6 +211,7 @@ impl Pages {
         // Transition Session Open -> Lent (checks stealth.allow_runtime and
         // refuses second lend with `session_reserved`).
         self.sessions.begin_lend(&page.session)?;
+        self.sessions.update_recorded_source(&page.session).await;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
         let resolved_settings = page

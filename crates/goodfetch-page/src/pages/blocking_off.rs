@@ -292,7 +292,6 @@ impl Pages {
         let Some((response, judged, block, consent_observed)) = loaded? else {
             return Ok((Navigated { response: None }, ConsentObserved::None));
         };
-        judged?;
         if let Some(block) = block {
             let received = self
                 .events(page_id)?
@@ -300,6 +299,7 @@ impl Pages {
                 .unwrap_or_else(|| page.clock.wall());
             return Err(blocked(block, &response, received));
         }
+        judged?;
         Ok((
             Navigated {
                 response: Some(response),

@@ -161,6 +161,32 @@ impl SourceDomains {
         }
     }
 
+    /// Snapshots these domain bounds for run-state persistence across recovery
+    /// (#4784).
+    pub(crate) fn snapshot(&self) -> (&'static str, bool, Vec<String>) {
+        let allowed = self.allowed.lock().iter().cloned().collect();
+        (self.source_kind, self.requires_human_approval, allowed)
+    }
+
+    /// Reconstructs navigation domain bounds persisted in run state (#4784).
+    pub(crate) fn from_snapshot(
+        source_kind: &'static str,
+        requires_human_approval: bool,
+        allowed: Vec<String>,
+    ) -> Self {
+        let mut normalized = BTreeSet::new();
+        for domain in allowed {
+            if let Some(entry) = normalize_domain(&domain) {
+                normalized.insert(entry);
+            }
+        }
+        Self {
+            source_kind,
+            requires_human_approval,
+            allowed: Mutex::new(normalized),
+        }
+    }
+
     /// Snapshot of currently allowed registrable domains, sorted.
     pub(crate) fn allowed_list(&self) -> Vec<String> {
         self.allowed.lock().iter().cloned().collect()

@@ -107,6 +107,16 @@ impl Carried {
         }
     }
 
+    /// Replaces the `localStorage` map in `base` with `storage`, keeping its
+    /// cookies and extra storage intact (#4784).
+    pub(crate) fn from_captured_storage(
+        mut base: Self,
+        storage: Vec<(String, Vec<(String, String)>)>,
+    ) -> Self {
+        base.storage = storage;
+        base
+    }
+
     pub(super) fn cookies(&self) -> &[network::CookieParam] {
         &self.cookies
     }

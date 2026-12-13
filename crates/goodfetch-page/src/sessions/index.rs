@@ -250,6 +250,11 @@ impl HeldPages {
         self.login.mark_held();
     }
 
+    /// Whether the Session currently holds a login (#4784).
+    pub(super) fn holds_login(&self) -> bool {
+        self.login.holds_login()
+    }
+
     /// The Session's shared login state for one page's built-in detector,
     /// marked held first when `held`.
     pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {

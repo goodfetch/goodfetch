@@ -2203,6 +2203,17 @@ impl Pages {
             settle_request(&page, request_reservation, true).await;
             return Err(error);
         }
+        // Capture cookies and localStorage for the departed origin before
+        // navigating away so updates or removals made on the current origin
+        // survive cross-origin navigation and recovery (#4784).
+        if self
+            .events(page_id)
+            .ok()
+            .and_then(|ev| ev.document())
+            .is_some()
+        {
+            self.sessions.persist_page_state(&page).await;
+        }
         let navigated = page
             .life
             .call(
@@ -3162,6 +3173,23 @@ impl Pages {
         })
     }
 
+    /// Formats a `blocked` error for `block` on `response`, recording the
+    /// response's wall-clock arrival time from `page_id`'s events (#4784).
+    fn blocked_error(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        block: Block,
+        response: &PageResponse,
+    ) -> CallError {
+        let received = self
+            .events(page_id)
+            .ok()
+            .and_then(|ev| ev.answered_at(&response.request_id))
+            .unwrap_or_else(|| page.clock.wall());
+        blocked::blocked(block, response, received)
+    }
+
     /// Raises the consent wall the Consent prompt runner left in the main
     /// document of `page`, the page `page_id`, once, after waiting, within
     /// the page's action deadline, for the verdict on a prompt the runner's
@@ -3227,6 +3255,7 @@ impl Pages {
                 context,
             )
             .await;
+            self.sessions.update_recorded_source(&page.session).await;
             return Ok(());
         }
         self.consent_wall(page_id)
@@ -3300,6 +3329,7 @@ impl Pages {
         match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
                 page.owner.interception().commit_cached_navigation().await;
+                self.sessions.persist_page_state(page).await;
                 Ok(())
             }
             Err(error) => {

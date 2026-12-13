@@ -758,38 +758,32 @@ impl Pages {
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
-        let consent = if crate::interception::ConsentHandling::of(&page.run.identity)
-            == crate::interception::ConsentHandling::Off
-        {
-            recovery::ConsentCheck::Off
-        } else {
-            let (_, wait_limit) = page.action_timeout;
-            recovery::ConsentCheck::On {
-                loader: loader.as_deref(),
-                wait_limit,
-            }
-        };
-        let mut detected = Box::pin(recovery::detect(
+        let super::DetectedNavigation {
+            block,
+            consent_observed,
+            read,
+        } = Box::pin(self.detect_navigation(
+            page,
             &judging,
-            &response,
-            recovery::DetectionPlan {
-                markers: &[],
-                consent,
-                read_encoding,
-            },
+            &mut response,
+            loader.as_deref(),
+            read_encoding,
         ))
         .await
         .map_err(|error| RejudgeError::StepFailed(error.to_string()))?;
-        if read_encoding {
-            response.encoding = detected.take_encoding();
+        if let Some(block) = block {
+            page.owner.interception().discard_cached_navigation();
+            return Err(RejudgeError::Fatal(
+                self.blocked_error(page_id, page, block, &response),
+            ));
         }
-        if detected.consent_detected() {
+        if let super::ConsentObserved::Detected { loader } = consent_observed {
             match loader.as_deref() {
                 Some(loader) => page.owner.consent_walls().detected_for(loader),
                 None => page.owner.consent_walls().detected(),
             }
         }
-        match Box::pin(recovery::judge_with_read(&judging, &response, detected)).await {
+        match Box::pin(recovery::judge_with_read(&judging, &response, read)).await {
             Ok(()) => Ok(Navigated {
                 response: Some(response),
             }),

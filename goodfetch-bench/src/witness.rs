@@ -7,4 +7,5 @@
 
 pub mod handled;
 pub mod raw_visit;
+pub mod rendered;
 pub mod snapshot;

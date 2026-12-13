@@ -614,6 +614,7 @@ fn synthetic_collie_trial_with_axes(
         }),
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
     }
 }
 
@@ -1554,6 +1555,8 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     main_text: Some(main_text),
                     format: None,
                     fields: None,
+                    script_marker: None,
+                    rendered_page: None,
                     bytes,
                 });
             }
@@ -1570,6 +1573,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             delivery_timing: None,
             handler_calls: None,
             handled_mode: None,
+            rendered_lifetime: None,
         };
         std::fs::write(
             out_path,

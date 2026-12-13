@@ -331,6 +331,23 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
                             "bytes": len(response.body),
                         },
                     )
+                elif render_js and response.status == 200:
+                    script_marker = response.css(
+                        "ul.pages::attr(data-rendered-marker)",
+                    ).get()
+                    items.append(
+                        {
+                            "url": url,
+                            "status": int(response.status),
+                            "script_marker": script_marker,
+                            "rendered_page": {
+                                "account": "public",
+                                "viewport": {"width": 1280, "height": 720},
+                                "sandbox": {"state": "full"},
+                            },
+                            "bytes": len(response.body),
+                        },
+                    )
                 else:
                     items.append(
                         {

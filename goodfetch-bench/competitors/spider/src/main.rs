@@ -329,6 +329,7 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
     }
 
     let is_handled = spec.scenario == "handled";
+    let is_rendered = spec.render_js;
     let capacity = subscribe_capacity(spec.concurrency);
     let mut pages = website.subscribe(capacity);
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
@@ -358,6 +359,19 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
                         "title": title,
                         "format": "fields",
                         "fields": fields,
+                        "bytes": bytes,
+                    }));
+                } else if is_rendered && status == 200 {
+                    let script_marker = extract_rendered_script_marker(page.get_html_bytes_u8());
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "script_marker": script_marker,
+                        "rendered_page": {
+                            "account": "public",
+                            "viewport": { "width": 1280, "height": 720 },
+                            "sandbox": { "state": "full" },
+                        },
                         "bytes": bytes,
                     }));
                 } else {
@@ -450,6 +464,15 @@ fn compute_steady_rate_per_sec(
         return None;
     }
     Some(((fetched - 1) as f64) / ((last - first) / 1000.0))
+}
+
+fn extract_rendered_script_marker(html: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-marker=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
 }
 
 #[cfg(feature = "handled")]

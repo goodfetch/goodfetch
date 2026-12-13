@@ -1019,12 +1019,46 @@ fn check_specialized_crawl_contract(
             violations,
         ),
         KnownScenario::Auto => check_auto_contract(exec, observed_requests, violations),
+        KnownScenario::Rendered => {
+            check_rendered_contract(spec, exec, raw_observations, violations)
+        }
         KnownScenario::Polite
-        | KnownScenario::Rendered
         | KnownScenario::Extraction
         | KnownScenario::Browser
         | KnownScenario::Collie => true,
     }
+}
+
+fn check_rendered_contract(
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
+    violations: &mut Vec<String>,
+) -> bool {
+    let Some(output) = &exec.output else {
+        return false;
+    };
+    let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
+    let verdict = crate::witness::rendered::verify_rendered_trial(
+        &crate::witness::rendered::RenderedTrialInput {
+            spec,
+            adapter_ok: output.ok,
+            reported_pages: output.pages_fetched,
+            items: &output.items,
+            browser_launched: output.browser_launched,
+            observations: Some(raw_observations),
+            rendered_lifetime: output.rendered_lifetime.as_ref(),
+            contract: &contract,
+        },
+    );
+    if !verdict.ok {
+        if let Some(reason) = verdict.failure_reason {
+            violations.push(format!("rendered witness failed: {reason}"));
+        } else {
+            violations.push("rendered witness failed".to_owned());
+        }
+    }
+    verdict.ok
 }
 
 fn check_raw_contract(
@@ -1471,6 +1505,8 @@ mod tests {
                 main_text: Some("Oak Bench & Co.".to_owned()),
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 15,
             }],
             browser_launched: false,
@@ -1479,6 +1515,7 @@ mod tests {
             delivery_timing: None,
             handler_calls: None,
             handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
         let ok = check_extraction_oracle(&output, &answers, 1, &mut violations);
@@ -1513,6 +1550,8 @@ mod tests {
                 main_text: Some(full_body),
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
             browser_launched: false,
@@ -1521,6 +1560,7 @@ mod tests {
             delivery_timing: None,
             handler_calls: None,
             handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1544,6 +1584,8 @@ mod tests {
                 main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
             browser_launched: false,
@@ -1552,6 +1594,7 @@ mod tests {
             delivery_timing: None,
             handler_calls: None,
             handled_mode: None,
+            rendered_lifetime: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1619,6 +1662,7 @@ mod tests {
                 delivery_timing: None,
                 handler_calls: None,
                 handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         }
@@ -1862,6 +1906,8 @@ mod tests {
             main_text: None,
             format: Some("fields".to_owned()),
             fields: Some(fields),
+            script_marker: None,
+            rendered_page: None,
             bytes: 256,
         }
     }
@@ -2056,6 +2102,8 @@ mod tests {
                 main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             }],
         );

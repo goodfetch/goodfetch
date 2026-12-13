@@ -646,6 +646,24 @@ pub struct CompareRequest {
     pub reproduction_command: String,
 }
 
+/// Unsupported rival recorded transparently in [`CompetitiveReport`] with its
+/// capability-gap reason and strictly NO comparative speedup ratio or Standing (`#4778`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsupportedRivalRecord {
+    /// Rival identifier from `competitor.toml`.
+    pub rival: String,
+    /// Human-readable rival display name.
+    pub display_name: String,
+    /// Scenario / family name (e.g. `"rendered"`).
+    pub family: String,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Explicit capability-gap reason from `competitor.toml` or profile availability.
+    pub reason: String,
+}
+
 /// Complete Layer 3 unified competitive report JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompetitiveReport {
@@ -669,6 +687,13 @@ pub struct CompetitiveReport {
     pub views: Vec<CellThreePlusOneViews>,
     /// Paired-block Standings for candidate products against every rival.
     pub standings: Vec<StandingComparison>,
+    /// Unsupported rivals recorded with capability-gap reasons and zero ratios (`#4778`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_rivals: Vec<UnsupportedRivalRecord>,
+    /// Whether host isolation and calm conditions allow this campaign to settle
+    /// default browser/identity configurations (`#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_settlement: Option<crate::witness::rendered::DefaultsSettlementVerdict>,
     /// Optional 2-point marginal Callgrind slopes (`A8`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marginal_callgrind: Vec<MarginalCallgrindSlope>,
@@ -828,12 +853,24 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         })
     });
     let canonical_chrome: Option<CanonicalChrome> = if needs_canonical_chrome {
-        Some(
+        let resolved =
             resolve_canonical_chrome(None, None).map_err(|detail| MicroError::WorkerFailed {
                 brick: "compare".to_owned(),
                 detail,
-            })?,
-        )
+            })?;
+        let build_req = crate::witness::rendered::RenderedBuildRequirement {
+            build_name: "canonical-chrome".to_owned(),
+            resolved_executable: Some(resolved.executable.clone()),
+            required_version: Some(resolved.version_string.clone()),
+            probed_version: Some(resolved.version_string.clone()),
+        };
+        crate::witness::rendered::verify_required_rendered_build(&build_req).map_err(|detail| {
+            MicroError::WorkerFailed {
+                brick: "compare".to_owned(),
+                detail,
+            }
+        })?;
+        Some(resolved)
     } else {
         None
     };
@@ -967,6 +1004,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             });
     }
     let mut any_invalidation = !session_invalidation.is_valid();
+    let unsupported_rivals = collect_unsupported_rivals(&selected, &axes, &scenarios);
+    let mut last_host_probe: Option<HostProbe> = None;
 
     for &(compile, guarantee) in &axes {
         for scenario in &scenarios {
@@ -1214,6 +1253,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                                     return Err(MicroError::Host(err));
                                 }
                             };
+                        last_host_probe = Some(probe.clone());
                         if let Err(boxed) = evaluate_mid_block_breach(
                             &probe,
                             &block_gate_req,
@@ -1248,6 +1288,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         survivors,
                     );
                 }
+            }
+            if invalidate_mislabeled_lifecycle_records(&mut new_records[cell_records_start..]) {
+                any_invalidation = true;
             }
         }
     }
@@ -1300,6 +1343,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         collie::build_collie_scenario_report(&final_records, collie_page_load_readings.as_ref());
 
     shipped_binaries.record_into_host(&mut host_identity)?;
+    let defaults_settlement = Some(crate::witness::rendered::evaluate_defaults_settlement(
+        execution_class,
+        host_identity.is_publishable(),
+        session_invalidation.reason(),
+        last_host_probe.as_ref(),
+    ));
 
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
@@ -1314,6 +1363,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         rate_card,
         views,
         standings,
+        unsupported_rivals,
+        defaults_settlement,
         marginal_callgrind: Vec::new(),
         targets_summary,
         collie_scenario,
@@ -1565,6 +1616,124 @@ fn failed_exec(lifecycle: LifecycleKind, detail: String) -> AdapterTrialExecutio
     }
 }
 
+/// Records every selected competitor that cannot run a `(compile, guarantee, scenario)`
+/// cell with its capability-gap reason and zero comparative ratio (`#4778`).
+#[must_use]
+pub fn collect_unsupported_rivals(
+    selected: &[LoadedCompetitor],
+    axes: &[(CompileAxis, GuaranteeAxis)],
+    scenarios: &[String],
+) -> Vec<UnsupportedRivalRecord> {
+    let mut unsupported = Vec::new();
+    for &(compile, guarantee) in axes {
+        for scenario in scenarios {
+            for comp in selected {
+                let cap = comp.manifest.scenarios.get(scenario.as_str());
+                let scenario_supported = cap.is_some_and(|c| c.supported);
+                let has_profile = comp.manifest.profiles.get(compile, guarantee).is_some();
+                if scenario_supported && has_profile {
+                    continue;
+                }
+                let reason = if scenario_supported {
+                    format!(
+                        "profile `{}-{}` is not configured for `{}`",
+                        compile.label(),
+                        guarantee.label(),
+                        comp.manifest.name
+                    )
+                } else {
+                    cap.and_then(|c| c.not_supported_reason.clone())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "scenario `{scenario}` is not supported by `{}`",
+                                comp.manifest.name
+                            )
+                        })
+                };
+                unsupported.push(UnsupportedRivalRecord {
+                    rival: comp.manifest.name.clone(),
+                    display_name: comp.manifest.display_name.clone(),
+                    family: scenario.clone(),
+                    compile_axis: compile,
+                    guarantee_axis: guarantee,
+                    reason,
+                });
+            }
+        }
+    }
+    unsupported
+}
+
+/// Audits per-arm lifecycle sequences (`warm` vs `cold`) on a completed cell's
+/// trial records and invalidates any mislabeled warm run (e.g. a persistent
+/// driver spawning a new engine per job) or cold boundary reuse (`#4778`).
+///
+/// Returns `true` if any record was invalidated.
+pub(crate) fn invalidate_mislabeled_lifecycle_records(
+    cell_records: &mut [Layer3TrialRecord],
+) -> bool {
+    let mut by_arm_lifecycle: BTreeMap<(String, LifecycleKind), Vec<usize>> = BTreeMap::new();
+    for (idx, rec) in cell_records.iter().enumerate() {
+        if rec.rendered_lifetime.is_some() {
+            by_arm_lifecycle
+                .entry((rec.key.arm.clone(), rec.lifecycle))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut any_invalidated = false;
+    for ((arm, lifecycle), indices) in by_arm_lifecycle {
+        let evidence: Vec<&crate::types::RenderedLifetimeEvidence> = indices
+            .iter()
+            .filter_map(|&idx| cell_records[idx].rendered_lifetime.as_ref())
+            .collect();
+        if evidence.is_empty() {
+            continue;
+        }
+        // Only require persistent browser processes when any trial claims browser reuse
+        // or the scenario is a browser-backed crawl whose adapter declares warm browser reuse.
+        let browser_condition = if evidence
+            .iter()
+            .any(|e| e.browser_lifetime == crate::types::BrowserLifetimeScope::ReusedAcrossJobs)
+        {
+            crate::witness::rendered::BrowserLifetimeCondition::PersistentAcrossJobs
+        } else {
+            crate::witness::rendered::BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob
+        };
+        let verdict = crate::witness::rendered::verify_lifecycle_sequence(
+            lifecycle,
+            &evidence,
+            browser_condition,
+        );
+        if !verdict.ok {
+            any_invalidated = true;
+            let detail = format!(
+                "lifecycle audit failed for `{arm}` ({}): {}",
+                lifecycle.label(),
+                verdict.violations.join("; ")
+            );
+            let breach = InvalidationState::InvalidatedOracle {
+                reason: detail.clone(),
+            };
+            for idx in indices {
+                let rec = &mut cell_records[idx];
+                rec.invalidation = rec.invalidation.combine(&breach);
+                rec.same_work_ok = false;
+                rec.oracle_ok = false;
+                rec.verified_results = 0;
+                match &mut rec.failed_reason {
+                    Some(existing) => {
+                        existing.push_str("; ");
+                        existing.push_str(&detail);
+                    }
+                    None => rec.failed_reason = Some(detail.clone()),
+                }
+            }
+        }
+    }
+    any_invalidated
+}
+
 /// Propagates any non-zero surviving-child count returned by
 /// [`WarmAdapterSession::close`] into every warm trial recorded for `product`
 /// in the current cell, failing those blocks and the cell (#4719).
@@ -1678,6 +1847,26 @@ fn evaluate_scenario_witnesses(
             handler_calls,
         )
     });
+    let rendered_verdict = (scenario == "rendered").then(|| {
+        let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
+        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
+        let rendered_lifetime = exec
+            .output
+            .as_ref()
+            .and_then(|o| o.rendered_lifetime.as_ref());
+        crate::witness::rendered::verify_rendered_trial(
+            &crate::witness::rendered::RenderedTrialInput {
+                spec,
+                adapter_ok,
+                reported_pages: adapter_reported,
+                items: adapter_items,
+                browser_launched,
+                observations,
+                rendered_lifetime,
+                contract: &contract,
+            },
+        )
+    });
     let raw_visit_verdict = evaluate_raw_visit_if_applicable(
         scenario,
         spec,
@@ -1689,6 +1878,7 @@ fn evaluate_scenario_witnesses(
     let witness_eligibility = handled_verdict
         .as_ref()
         .map(|v| v.eligibility.clone())
+        .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
         .unwrap_or(crate::types::WitnessEligibility::Eligible);
     let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
@@ -1702,6 +1892,7 @@ fn evaluate_scenario_witnesses(
             collie_actions.as_ref(),
             extraction_verdict.as_ref(),
             handled_verdict.as_ref(),
+            rendered_verdict.as_ref(),
             raw_visit_verdict.as_ref(),
         );
     let (extraction_f1, extraction_rouge_lsum) =
@@ -1799,6 +1990,10 @@ pub(crate) fn build_trial_record(
         collie_actions: w.collie_actions,
         delivery_timing,
         witness_eligibility: w.witness_eligibility,
+        rendered_lifetime: exec
+            .output
+            .as_ref()
+            .and_then(|o| o.rendered_lifetime.clone()),
     }
 }
 
@@ -1939,7 +2134,7 @@ fn project_witness_verdict(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "trial verification combines HTTP oracle counts with Collie, extraction, handled, and raw-visit verdicts"
+    reason = "trial verification combines HTTP oracle counts with Collie, extraction, handled, rendered, and raw-visit verdicts"
 )]
 fn evaluate_trial_verification(
     arm_name: &str,
@@ -1951,9 +2146,20 @@ fn evaluate_trial_verification(
     collie_actions: Option<&collie::CollieActionSummary>,
     extraction_verdict: Option<&ExtractionOracleVerdict>,
     handled_verdict: Option<&crate::witness::handled::HandledTrialVerdict>,
+    rendered_verdict: Option<&crate::witness::rendered::RenderedTrialVerdict>,
     raw_visit_verdict: Option<&crate::witness::raw_visit::RawVisitTrialVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
     if let Some(v) = handled_verdict {
+        return project_witness_verdict(
+            adapter_ok,
+            v.eligibility.is_eligible(),
+            v.verified_pages,
+            v.false_success_count,
+            v.ok,
+            v.failure_reason.as_ref(),
+        );
+    }
+    if let Some(v) = rendered_verdict {
         return project_witness_verdict(
             adapter_ok,
             v.eligibility.is_eligible(),
@@ -2307,6 +2513,7 @@ mod tests {
                 delivery_timing: None,
                 handler_calls: None,
                 handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         };
@@ -2395,6 +2602,7 @@ mod tests {
                 delivery_timing: None,
                 handler_calls: None,
                 handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         };
@@ -2478,6 +2686,7 @@ mod tests {
                 delivery_timing: None,
                 handler_calls: None,
                 handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         };
@@ -2720,6 +2929,7 @@ mod tests {
                     delivery_timing: None,
                     handler_calls: None,
                     handled_mode: None,
+                    rendered_lifetime: None,
                 };
                 let encoded = serde_json::to_vec(&payload).expect("encode mock output");
                 std::fs::write(out_path, encoded).expect("write mock out.json");
@@ -3612,6 +3822,8 @@ done\n",
             rate_card: ComputeRateCard::default_public(),
             views,
             standings: Vec::new(),
+            unsupported_rivals: Vec::new(),
+            defaults_settlement: None,
             marginal_callgrind: Vec::new(),
             targets_summary: summary,
             collie_scenario: None,
@@ -3731,6 +3943,7 @@ done\n",
                 delivery_timing: None,
                 handler_calls: None,
                 handled_mode: None,
+                rendered_lifetime: None,
             }),
             diagnostic: None,
         }
@@ -3799,6 +4012,8 @@ done\n",
                 main_text: Some(ans.title.clone()),
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: ans.title.len() as u64,
             })
             .collect();
@@ -3879,6 +4094,8 @@ done\n",
                     main_text: Some(body),
                     format: None,
                     fields: None,
+                    script_marker: None,
+                    rendered_page: None,
                     bytes,
                 }
             })
@@ -4356,6 +4573,8 @@ done\n",
                         main_text: None,
                         format: None,
                         fields: None,
+                        script_marker: None,
+                        rendered_page: None,
                         bytes: 0,
                     }
                 })
@@ -4403,6 +4622,7 @@ done\n",
                     )),
                     handler_calls: None,
                     handled_mode: None,
+                    rendered_lifetime: None,
                 }),
                 diagnostic: None,
             };
@@ -4597,6 +4817,8 @@ done\n",
                     main_text: None,
                     format: Some("fields".to_owned()),
                     fields: Some(fields),
+                    script_marker: None,
+                    rendered_page: None,
                     bytes: 512,
                 }
             })
@@ -4681,6 +4903,8 @@ done\n",
                 main_text: None,
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 64,
             })
             .collect();
@@ -4694,6 +4918,187 @@ done\n",
                 .is_some_and(|r| r.contains("count-only")),
             "count-only adapter must be rejected: {:?}",
             count_only.failed_reason
+        );
+    }
+
+    #[test]
+    fn unsupported_rivals_are_recorded_with_reason_and_zero_ratio() {
+        let ws = default_workspace_root();
+        let registry = default_registry_dir(&ws);
+        let foxhound = load_competitor_dir(&registry.join("foxhound"), &ws).expect("load foxhound");
+        let crawlee_js =
+            load_competitor_dir(&registry.join("crawlee-js"), &ws).expect("load crawlee-js");
+        let axes = vec![(CompileAxis::Peak, GuaranteeAxis::Matched)];
+        let scenarios = vec!["rendered".to_owned()];
+
+        let unsupported = collect_unsupported_rivals(&[foxhound, crawlee_js], &axes, &scenarios);
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0].rival, "crawlee-js");
+        assert_eq!(unsupported[0].family, "rendered");
+        assert!(
+            unsupported[0].reason.contains("Playwright"),
+            "expected manifest not_supported_reason, got {:?}",
+            unsupported[0].reason
+        );
+    }
+
+    fn rendered_warm_test_exec(
+        pages: u64,
+        engine_pid: u32,
+        engine_label: &str,
+    ) -> AdapterTrialExecution {
+        let items: Vec<crate::adapter::AdapterItem> = (1..=pages)
+            .map(|n| crate::adapter::AdapterItem {
+                url: format!("http://rendered.localhost:8080/sites/{pages}/{n}"),
+                status: 200,
+                title: None,
+                main_text: None,
+                format: None,
+                fields: None,
+                script_marker: Some(crate::witness::rendered::expected_rendered_script_marker(
+                    pages, n,
+                )),
+                rendered_page: Some(crate::types::RenderedPageEvidence {
+                    account: Some(crate::witness::rendered::DEFAULT_RENDERED_ACCOUNT.to_owned()),
+                    viewport: Some(crate::witness::rendered::DEFAULT_RENDERED_VIEWPORT),
+                    sandbox: Some(crate::types::SandboxCondition::Full),
+                    session_id: None,
+                    browser_context_id: None,
+                    browser_pid: None,
+                }),
+                bytes: 512,
+            })
+            .collect();
+        AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.4,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: pages,
+                items,
+                browser_launched: true,
+                elapsed_ms: 400.0,
+                collie_actions: None,
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: Some(crate::types::RenderedLifetimeEvidence {
+                    driver_process: crate::types::ProcessStartIdentity {
+                        pid: 9001,
+                        start_time_ticks: Some(500),
+                        boot_id: Some("boot-a".to_owned()),
+                    },
+                    engine_process: Some(crate::types::ProcessStartIdentity {
+                        pid: engine_pid,
+                        start_time_ticks: Some(u64::from(engine_pid)),
+                        boot_id: Some("boot-a".to_owned()),
+                    }),
+                    engine_instance_id: engine_label.to_owned(),
+                    browser_processes: Vec::new(),
+                    browser_instance_ids: Vec::new(),
+                    browser_lifetime: crate::types::BrowserLifetimeScope::FreshPerJob,
+                    session_reuse: crate::types::SessionReuseScope::FreshPerJob,
+                    requested_page_cache: PageCacheMode::Unchanged,
+                    applied_page_cache: PageCacheMode::Unchanged,
+                    requested_browser_cache_verify: crate::types::BrowserCacheVerifyMode::Changed,
+                    applied_browser_cache_verify: crate::types::BrowserCacheVerifyMode::Changed,
+                    opening_metrics: crate::types::BrowserOpeningMetrics::default(),
+                    identity_settings: None,
+                    lending_isolation: crate::types::LendingIsolationEvidence::default(),
+                    sandbox: crate::types::SandboxCondition::Full,
+                    chrome_version: None,
+                }),
+            }),
+            diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn mislabeled_warm_engine_spawn_invalidates_cell_records() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
+            .expect("load foxhound");
+        let mut req = test_compare_request(ws, "foxhound", "rendered", 5, 42);
+        req.lifecycle = LifecycleKind::Warm;
+        let host = test_host_identity();
+        let spec = AdapterTrialSpec {
+            scenario: "rendered".to_owned(),
+            seed_url: "http://rendered.localhost:8080/sites/5/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 5,
+            concurrency: 16,
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "peak-matched".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let obs = serde_json::json!({
+            "requests": (1..=5).map(|n| crate::witness::raw_visit::tests::test_obs_req(
+                n,
+                "rendered.localhost",
+                &format!("/sites/5/{n}"),
+                200,
+            )).collect::<Vec<_>>(),
+            "unrecorded_requests": 0,
+        });
+        let exec_a = rendered_warm_test_exec(5, 9101, "eng-1");
+        let exec_b = rendered_warm_test_exec(5, 9102, "eng-2");
+        let mut records = vec![
+            build_trial_record(
+                &req,
+                "abc",
+                &host,
+                &comp,
+                "foxhound",
+                "rendered",
+                CompileAxis::Peak,
+                GuaranteeAxis::Matched,
+                0,
+                "warm-b0",
+                &spec,
+                &exec_a,
+                Some(&obs),
+                None,
+                &InvalidationState::Valid,
+            ),
+            build_trial_record(
+                &req,
+                "abc",
+                &host,
+                &comp,
+                "foxhound",
+                "rendered",
+                CompileAxis::Peak,
+                GuaranteeAxis::Matched,
+                1,
+                "warm-b1",
+                &spec,
+                &exec_b,
+                Some(&obs),
+                None,
+                &InvalidationState::Valid,
+            ),
+        ];
+        assert!(records[0].same_work_ok && records[1].same_work_ok);
+        assert!(invalidate_mislabeled_lifecycle_records(&mut records));
+        assert!(!records[0].invalidation.is_valid() && !records[1].invalidation.is_valid());
+        assert!(!records[0].same_work_ok && !records[1].same_work_ok);
+        assert_eq!(records[0].verified_results, 0);
+        assert!(
+            records[1]
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("spawned a new engine per job"))
         );
     }
 }

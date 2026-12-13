@@ -84,7 +84,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "witness"]
+first_party = ["ablation", "adapter", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
 gate = ["identity", "types"]
 headroom = [
     "backend",

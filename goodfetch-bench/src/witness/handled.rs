@@ -953,6 +953,8 @@ mod tests {
                 main_text: None,
                 format: Some("fields".to_owned()),
                 fields: Some(fields_from_answer(answers, ans)),
+                script_marker: None,
+                rendered_page: None,
                 bytes: 512,
             })
             .collect()
@@ -1015,6 +1017,8 @@ mod tests {
                 main_text: None,
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 128,
             })
             .collect();

@@ -6,6 +6,10 @@
 //! exact identities, multiplicity, independent content markers, and requested
 //! format at the consumer, and records delivery lifecycle timings through
 //! mandatory close.
+//!
+//! Size: one concern, the pinned `dataset.page` snapshot drain state machine,
+//! extraction/handled/rendered Record parsers, independent article-delivery
+//! verifier, and unit tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -257,6 +261,8 @@ pub enum SnapshotPayloadMode {
     Extraction(ExtractionFormat),
     /// Handled crawl records carrying the 20 structured fields pushed by a handler (`#4777`).
     HandledFields,
+    /// Rendered crawl records carrying per-page script-execution markers (`#4778`).
+    RenderedMarker,
 }
 
 /// Pure, zero-lifetime state machine driving a pinned `dataset.page` snapshot
@@ -291,6 +297,12 @@ impl SnapshotDrainState {
     #[must_use]
     pub fn new_handled(page_limit: u32, started: Instant) -> Self {
         Self::with_mode(page_limit, SnapshotPayloadMode::HandledFields, started)
+    }
+
+    /// Starts a new pinned snapshot drain for rendered per-page script markers (`#4778`).
+    #[must_use]
+    pub fn new_rendered(page_limit: u32, started: Instant) -> Self {
+        Self::with_mode(page_limit, SnapshotPayloadMode::RenderedMarker, started)
     }
 
     fn with_mode(page_limit: u32, payload_mode: SnapshotPayloadMode, started: Instant) -> Self {
@@ -621,6 +633,8 @@ fn parse_snapshot_record_item(
                 main_text: Some(main_text.to_owned()),
                 format: Some(requested_format.label().to_owned()),
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes,
             })
         }
@@ -646,6 +660,26 @@ fn parse_snapshot_record_item(
                 main_text: None,
                 format: Some("fields".to_owned()),
                 fields: Some(fields),
+                script_marker: None,
+                rendered_page: None,
+                bytes,
+            })
+        }
+        SnapshotPayloadMode::RenderedMarker => {
+            let script_marker = rec["value"]["script_marker"]
+                .as_str()
+                .or_else(|| rec["value"]["fields"]["script_marker"].as_str())
+                .map(str::to_owned);
+            let bytes = script_marker.as_deref().map_or(0, str::len) as u64;
+            Ok(AdapterItem {
+                url,
+                status: 200,
+                title: None,
+                main_text: None,
+                format: None,
+                fields: None,
+                script_marker,
+                rendered_page: None,
                 bytes,
             })
         }
@@ -1255,6 +1289,8 @@ mod tests {
                 main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
                 format: Some("text".to_owned()),
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 48,
             })
             .collect();
@@ -1276,6 +1312,8 @@ mod tests {
                 main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
                 format: Some("text".to_owned()),
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 48,
             })
             .collect();

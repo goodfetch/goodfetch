@@ -1381,6 +1381,7 @@ fn synthesize_baseline_0_layer3_trials(
                     collie_actions: None,
                     delivery_timing: None,
                     witness_eligibility: crate::types::WitnessEligibility::Eligible,
+                    rendered_lifetime: None,
                 });
             }
         }

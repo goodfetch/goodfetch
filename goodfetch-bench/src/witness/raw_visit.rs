@@ -1264,6 +1264,8 @@ impl RawOutcomesDrainState {
                 main_text: None,
                 format: None,
                 fields: None,
+                script_marker: None,
+                rendered_page: None,
                 bytes: 0,
             });
         }
@@ -1309,6 +1311,8 @@ pub(crate) mod tests {
             main_text: None,
             format: None,
             fields: None,
+            script_marker: None,
+            rendered_page: None,
             bytes: 0,
         }
     }

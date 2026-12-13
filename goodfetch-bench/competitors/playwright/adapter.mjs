@@ -361,8 +361,23 @@ async function crawlRenderedPool(context, seedUrl, targetPages, concurrency, tim
           const status = resp?.status() ?? 0;
           if (status === 200 && items.length < targetPages) {
             const html = await page.content();
+            const pageEvidence = await page.evaluate(() => ({
+              scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
+              width: window.innerWidth,
+              height: window.innerHeight,
+            }));
             if (items.length < targetPages) {
-              items.push({ url, status, bytes: Buffer.byteLength(html) });
+              items.push({
+                url,
+                status,
+                script_marker: pageEvidence.scriptMarker,
+                rendered_page: {
+                  account: "public",
+                  viewport: { width: pageEvidence.width, height: pageEvidence.height },
+                  sandbox: { state: "full" },
+                },
+                bytes: Buffer.byteLength(html),
+              });
             }
             if (items.length < targetPages) {
               const hrefs = await page.evaluate(() =>

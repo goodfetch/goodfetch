@@ -328,6 +328,14 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
         if status == 200 or status >= 400:
             seen.add(context.request.url)
             seen.add(url)
+            page_evidence = await context.page.evaluate(
+                "() => ({"
+                " scriptMarker: document.querySelector('ul.pages')"
+                "?.dataset?.renderedMarker ?? null,"
+                " width: window.innerWidth,"
+                " height: window.innerHeight"
+                "})",
+            )
             now_ms = (time.perf_counter() - started) * 1000.0
             if first_result_ms is None:
                 first_result_ms = now_ms
@@ -336,6 +344,15 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
                 {
                     "url": url,
                     "status": status,
+                    "script_marker": page_evidence.get("scriptMarker"),
+                    "rendered_page": {
+                        "account": "public",
+                        "viewport": {
+                            "width": int(page_evidence.get("width", 1280)),
+                            "height": int(page_evidence.get("height", 720)),
+                        },
+                        "sandbox": {"state": "full"},
+                    },
                     "bytes": len(html_text.encode("utf-8")),
                 },
             )

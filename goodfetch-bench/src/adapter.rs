@@ -37,7 +37,8 @@ use crate::competitor::{
     resolve_executable_on_path,
 };
 use crate::types::{
-    CommandSpec, ExecutionClass, HostError, PageCacheMode, ProcessTreeUsage, RunTermination,
+    CommandSpec, ExecutionClass, HostError, PageCacheMode, ProcessTreeUsage,
+    RenderedLifetimeEvidence, RenderedPageEvidence, RunTermination,
 };
 
 /// Wire protocol version for symmetric `warm` NDJSON sessions.
@@ -97,6 +98,12 @@ pub struct AdapterItem {
     /// Independently verified structured fields for the `handled` scenario (`#4777`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, Value>>,
+    /// Script-execution marker read from the rendered DOM (including leaves; `#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_marker: Option<String>,
+    /// Per-page rendered identity, viewport, and sandbox evidence (`#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_page: Option<RenderedPageEvidence>,
     /// Response body size in bytes.
     #[serde(default)]
     pub bytes: u64,
@@ -135,6 +142,9 @@ pub struct AdapterTrialOutput {
     /// Handled reader mode (`"read"` for `#2857` `page.read`, `"getters"` reserved for `#2859`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handled_mode: Option<String>,
+    /// Auditable process, engine, browser, cache, and identity lifetime evidence (`#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.

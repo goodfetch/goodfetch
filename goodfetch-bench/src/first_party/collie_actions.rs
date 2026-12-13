@@ -306,6 +306,8 @@ pub(super) fn execute_collie_actions_trial(
             main_text: None,
             format: None,
             fields: None,
+            script_marker: None,
+            rendered_page: None,
             bytes: 0,
         })
         .collect();
@@ -332,6 +334,7 @@ pub(super) fn execute_collie_actions_trial(
         delivery_timing: None,
         handler_calls: None,
         handled_mode: None,
+        rendered_lifetime: None,
     })
 }
 

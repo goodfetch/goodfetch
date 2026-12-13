@@ -103,6 +103,7 @@ fn make_trial(
         collie_actions: None,
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
     }
 }
 

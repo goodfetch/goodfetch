@@ -749,6 +749,7 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
         collie_actions: None,
         delivery_timing: None,
         witness_eligibility: crate::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
     }
 }
 

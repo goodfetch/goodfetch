@@ -14,6 +14,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod rendered;
+
+pub use rendered::{
+    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
+    ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
+    RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition, SessionReuseScope,
+    SessionRotationSettings, ViewportSize,
+};
+
 /// Execution class governing host isolation, locking, and publishability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

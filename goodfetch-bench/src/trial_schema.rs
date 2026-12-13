@@ -13,7 +13,10 @@ use thiserror::Error;
 use crate::collie_actions::CollieActionSummary;
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
-use crate::types::{DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, WitnessEligibility};
+use crate::types::{
+    DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
+    WitnessEligibility,
+};
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
 pub const LAYER3_TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.trial.v1";
@@ -292,6 +295,10 @@ pub struct Layer3TrialRecord {
     /// Independent witness eligibility status (`#4776`).
     #[serde(default)]
     pub witness_eligibility: WitnessEligibility,
+    /// Auditable rendered browser lifetime, process start identity, opening cost,
+    /// and identity-configuration evidence (`#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic

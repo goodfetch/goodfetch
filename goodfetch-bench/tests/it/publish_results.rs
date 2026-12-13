@@ -322,6 +322,7 @@ fn make_trial(
         collie_actions: None,
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
     }
 }
 
@@ -418,6 +419,8 @@ fn build_synthetic_run(
         rate_card,
         views,
         standings,
+        unsupported_rivals: Vec::new(),
+        defaults_settlement: None,
         marginal_callgrind: Vec::new(),
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,
@@ -1651,6 +1654,8 @@ fn write_variant_arm_run(run_dir: &Path) {
         rate_card,
         views,
         standings,
+        unsupported_rivals: Vec::new(),
+        defaults_settlement: None,
         marginal_callgrind: Vec::new(),
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,
@@ -2141,6 +2146,8 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         rate_card,
         views,
         standings,
+        unsupported_rivals: Vec::new(),
+        defaults_settlement: None,
         marginal_callgrind: Vec::new(),
         targets_summary: TargetsSummary::default(),
         collie_scenario: None,

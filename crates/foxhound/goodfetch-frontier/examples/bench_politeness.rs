@@ -17,11 +17,15 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::SystemTime;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use goodfetch_counted_work::{CountedWork, Row};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use goodfetch_engine::politeness::store::PolitenessStore;
 use goodfetch_engine::politeness::{
     Ending, Holder, Politeness, PolitenessOptions, SharedRule, Taken,
@@ -30,9 +34,12 @@ use goodfetch_engine::settings::{Layers, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_frontier::{POLITENESS_TABLES, domain_rule};
 use goodfetch_protocol::catalog::Product;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use goodfetch_protocol::politeness::store::PolitenessStoreConfiguration;
 use goodfetch_protocol::settings::SettingsLayer;
-use goodfetch_test_support::{CountingVfs, TestEnv, Valkey};
+use goodfetch_test_support::CountingVfs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use goodfetch_test_support::{TestEnv, Valkey};
 use serde_json::{Value, json};
 
 #[global_allocator]
@@ -272,6 +279,7 @@ async fn bench_sqlite(domains: usize, permits: usize, rule: SharedRule) -> Value
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn valkey_calls(valkey: &Valkey, command: &str) -> u64 {
     let stats = valkey.info("commandstats");
     let prefix = format!("cmdstat_{command}:calls=");
@@ -286,6 +294,7 @@ fn valkey_calls(valkey: &Valkey, command: &str) -> u64 {
         })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_async_permits(
     politeness: &Politeness,
     keys: &[String],
@@ -320,6 +329,7 @@ async fn run_async_permits(
     (granted, started.elapsed().as_secs_f64() * 1_000.0)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bench_valkey(
     domains: usize,
     permits: usize,
@@ -435,6 +445,14 @@ async fn bench_valkey(
     })
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn bench_valkey_unsupported(_permits: usize, _url_override: Option<&str>) -> Value {
+    json!({
+        "skipped": true,
+        "reason": "Valkey benchmark harness requires Linux or macOS",
+    })
+}
+
 fn main() {
     let config = Config::from_args();
     let rule = real_domain_rule();
@@ -454,12 +472,20 @@ fn main() {
     let valkey = if config.skip_valkey {
         json!({ "skipped": true })
     } else {
-        rt.block_on(bench_valkey(
-            config.domains,
-            config.permits_valkey,
-            rule,
-            config.valkey_url.as_deref(),
-        ))
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            rt.block_on(bench_valkey(
+                config.domains,
+                config.permits_valkey,
+                rule,
+                config.valkey_url.as_deref(),
+            ))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            drop(rule);
+            bench_valkey_unsupported(config.permits_valkey, config.valkey_url.as_deref())
+        }
     };
 
     println!(

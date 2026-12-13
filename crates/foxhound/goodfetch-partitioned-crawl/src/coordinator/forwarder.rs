@@ -160,6 +160,10 @@ impl ForwarderHandle {
         self.terminal_error.lock().clone()
     }
 
+    pub(super) fn is_finished(&self) -> bool {
+        self.cancel_tx.is_closed()
+    }
+
     pub(super) fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
     }

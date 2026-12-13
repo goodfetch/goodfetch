@@ -37,7 +37,8 @@ use serde_json::{Value, json};
 use super::{
     ActivatedHandoffKey, HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase,
     PEER_PREPARE_MEMBER, PEER_REGISTER, PendingAddedHandoff, PreparedPartition, ReconcileControl,
-    State, is_host_handles_uninitialized, warm_member_host_handles,
+    State, best_effort_unprepare_slot, build_member_start_params, is_host_handles_uninitialized,
+    prepare_response_supports_marker, warm_member_host_handles,
 };
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DrainDomainsRequest, DrainDomainsResponse,
@@ -2252,9 +2253,9 @@ async fn prepare_and_start_added_partition(
     };
     let prepared_payload =
         serde_json::to_value(&prepared).expect("invariant: PreparedPartition encodes");
-    let mut prepared_ok = false;
+    let mut prepare_response = None;
     for attempt in 0..30_u32 {
-        if ctx
+        if let Ok(resp) = ctx
             .peer
             .call_member_extension(
                 new_slot.member.clone(),
@@ -2263,27 +2264,22 @@ async fn prepare_and_start_added_partition(
                 prepared_payload.clone(),
             )
             .await
-            .is_ok()
         {
-            prepared_ok = true;
+            prepare_response = Some(resp);
             break;
         }
         if attempt + 1 < 30 {
             ctx.clock.sleep(Duration::from_millis(100)).await;
         }
     }
-    if !prepared_ok {
+    let Some(prepare_response) = prepare_response else {
+        best_effort_unprepare_slot(&ctx.peer, new_slot).await;
         return false;
-    }
-    let mut member_params = params.clone();
-    member_params.run_id = Some(new_slot.run_id.as_str().to_owned());
-    member_params.partitions = None;
-    member_params.group_member = None;
-    member_params.limits.clear();
-    if params.extraction.is_some() || params.declaration.is_some() {
-        member_params.detached = true;
-    }
-    ctx.peer
+    };
+    let include_marker = prepare_response_supports_marker(&prepare_response);
+    let member_params = build_member_start_params(params, &new_slot.run_id, include_marker);
+    let started = ctx
+        .peer
         .call_member_rpc(
             new_slot.member.clone(),
             new_slot.peer_address.clone(),
@@ -2291,7 +2287,11 @@ async fn prepare_and_start_added_partition(
             serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes"),
         )
         .await
-        .is_ok()
+        .is_ok();
+    if !started {
+        best_effort_unprepare_slot(&ctx.peer, new_slot).await;
+    }
+    started
 }
 
 const RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(50);

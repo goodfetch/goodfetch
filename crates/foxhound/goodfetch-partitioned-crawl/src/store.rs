@@ -299,3 +299,83 @@ pub async fn load_record(
         })
         .await
 }
+
+/// Deletes a Partitioned crawl record by `crawl_id` from the Lead Daemon's
+/// store, used to reclaim failed starts that were registered before
+/// `launch_partitions` failed (#4426).
+///
+/// # Errors
+///
+/// Store write errors.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops waiting for confirmation; a delete already queued
+/// on the store actor may still commit.
+pub async fn delete_record(store: &UserStore, crawl_id: &RunId) -> Result<(), UserStoreError> {
+    let key = crawl_id.as_str().to_owned();
+    store
+        .write(move |connection| {
+            connection
+                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
+                .execute([key])?;
+            Ok(())
+        })
+        .await
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests use #[tokio::test] for async UserStore round-trips"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_engine::user_store::UserStore;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::TestEnv;
+
+    use super::{PartitionedCrawlRecord, STORE, delete_record, load_record, save_record};
+    use crate::rendezvous::{PartitionMap, PartitionSlot};
+
+    #[tokio::test]
+    async fn delete_record_removes_persisted_crawl_row() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let path = env.home().join("0.1").join(STORE.file());
+        let store = UserStore::open(path, &STORE, None, Arc::clone(&owner));
+
+        let crawl_id = RunId::parse("failed-start-crawl").unwrap();
+        let record = PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: RunId::parse("failed-start-crawl-p0").unwrap(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            ),
+            created_at: 42,
+            domain_keys: BTreeMap::new(),
+            start_params: None,
+            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+
+        save_record(&store, record.clone()).await.unwrap();
+        assert_eq!(load_record(&store, &crawl_id).await.unwrap(), Some(record));
+
+        delete_record(&store, &crawl_id).await.unwrap();
+        assert_eq!(load_record(&store, &crawl_id).await.unwrap(), None);
+
+        // Idempotent second delete succeeds.
+        delete_record(&store, &crawl_id).await.unwrap();
+        owner.stop().await;
+    }
+}

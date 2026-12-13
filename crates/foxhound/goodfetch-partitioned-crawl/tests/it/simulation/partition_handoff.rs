@@ -8361,3 +8361,208 @@ fn forward_to_ended_partition_without_live_owner_surfaces_structured_incomplete(
         assert_eq!(epoch, 1, "ended Partition {member} must never be reopened");
     }
 }
+
+/// Regression for #4426: when Phase 1 `partition.prepare_member` fails on one
+/// Group member during `crawl.start` (`partitions = 2`), the coordinator must
+/// send `partition.unprepare_member` to clean up already-prepared slots,
+/// reclaim `known`/`by_partition_run` and `partitioned-crawls.sqlite` rows on
+/// Lead and workers via `partition.unregister`, and allow a clean retry under
+/// the same `crawl_id`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end #4426 turmoil test verifying failed-start unprepare + SQLite/memory reclamation and clean retry across real Daemons"
+)]
+fn failed_partitioned_start_reclaims_prepared_and_sqlite_and_allows_clean_retry() {
+    let crawl_id = "sim-4426-reclaim";
+    let env = TestEnv::new();
+    let root = env.folder().to_path_buf();
+    let start = env.start_time();
+    let fixture = pick_added_member_domains(crawl_id);
+    let lead_domain = fixture.lead_domain;
+    let worker_domain = fixture.moving_domain;
+
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_once_hook = Arc::clone(&fail_once);
+    let unprepare_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unprepare_count_hook = Arc::clone(&unprepare_count);
+    let unregister_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unregister_count_hook = Arc::clone(&unregister_count);
+
+    let cluster = SimCluster::new(
+        LEAD,
+        &[LEAD, WORKER_A],
+        Arc::new(move |member, req_params| {
+            let url = req_params["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            HandlePlan {
+                delay: Duration::from_millis(10),
+                enqueue: Vec::new(),
+                record: json!({ "url": url, "member": member }),
+            }
+        }),
+    )
+    .with_peer_extension_fault(Arc::new(move |_sender, target, method| {
+        if method == "partition.unprepare_member" {
+            unprepare_count_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if method == "partition.unregister" {
+            unregister_count_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if method == "partition.prepare_member"
+            && target == WORKER_A
+            && fail_once_hook.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some(PeerExtensionFault::FailBeforeExec);
+        }
+        None
+    }));
+
+    let stop = Arc::new(Notify::new());
+    let mut sim = Simulation::new(env.seed(), start);
+    for (member, offset) in [(LEAD, 131_u64), (WORKER_A, 132_u64)] {
+        let dir = root.join(member);
+        let c = cluster.clone();
+        let stop_m = Arc::clone(&stop);
+        let seed = env.seed().wrapping_add(offset);
+        sim.host(member, move |host: Host| {
+            let dir = dir.clone();
+            let c = c.clone();
+            let stop_m = Arc::clone(&stop_m);
+            async move {
+                let running = start_member_host(member, seed, dir, &host, c)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                stop_m.notified().await;
+                running.shutdown().await;
+                Ok(())
+            }
+        });
+    }
+
+    let retry_report = Arc::new(Mutex::new(Option::<Value>::None));
+    let retry_report_driver = Arc::clone(&retry_report);
+    {
+        let lead_domain = lead_domain.clone();
+        let worker_domain = worker_domain.clone();
+        let root_driver = root.clone();
+        let stop_driver = Arc::clone(&stop);
+        sim.client("driver", move |host: Host| {
+            let lead_domain = lead_domain.clone();
+            let worker_domain = worker_domain.clone();
+            let root_driver = root_driver.clone();
+            let stop_driver = Arc::clone(&stop_driver);
+            let retry_report_driver = Arc::clone(&retry_report_driver);
+            async move {
+                host.clock().sleep(Duration::from_millis(25)).await;
+                let seeds = vec![
+                    json!({ "url": format!("https://{lead_domain}/p1"), "label": "page" }),
+                    json!({ "url": format!("https://{worker_domain}/p1"), "label": "page" }),
+                ];
+                let params = build_crawl_start_params(
+                    crawl_id,
+                    2,
+                    &seeds,
+                    &[lead_domain.as_str(), worker_domain.as_str()],
+                    false,
+                );
+
+                // First start fails in Phase 1 on WORKER_A.
+                let first_res =
+                    unary_member_rpc(host.owner(), LEAD, "crawl.start", params.clone()).await;
+                if first_res.is_ok() {
+                    return Err(
+                        "expected first crawl.start to fail on injected Phase 1 fault"
+                            .to_owned()
+                            .into(),
+                    );
+                }
+
+                // Failed crawl must NOT be retained in `known` on LEAD.
+                let missing_report = unary_member_rpc(
+                    host.owner(),
+                    LEAD,
+                    "run.report",
+                    json!({ "run_id": crawl_id }),
+                )
+                .await;
+                if missing_report.is_ok() {
+                    return Err(
+                        "failed-start crawl_id must be reclaimed from Lead CrawlRegistry::known"
+                            .to_owned()
+                            .into(),
+                    );
+                }
+
+                // Failed crawl must NOT be retained in `partitioned-crawls.sqlite`
+                // on either Lead or Worker.
+                for member in [LEAD, WORKER_A] {
+                    let store_file = root_driver
+                        .join(member)
+                        .join("0.1")
+                        .join("partitioned-crawls.sqlite");
+                    if store_file.exists() {
+                        let conn = Connection::open(&store_file)?;
+                        let count: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM partitioned_crawls WHERE crawl_id = ?1",
+                                [crawl_id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        if count != 0 {
+                            return Err(format!(
+                                "failed-start crawl `{crawl_id}` leaked into `{}` ({count} rows)",
+                                store_file.display()
+                            )
+                            .into());
+                        }
+                    }
+                }
+
+                // Retry under the same `crawl_id` succeeds cleanly!
+                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+                    .await
+                    .map_err(|e| format!("retried crawl.start failed: {e}"))?;
+                let report = unary_member_rpc(
+                    host.owner(),
+                    LEAD,
+                    "run.report",
+                    json!({ "run_id": crawl_id }),
+                )
+                .await
+                .map_err(|e| format!("retried run.report failed: {e}"))?;
+                *retry_report_driver
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(report);
+                stop_driver.notify_waiters();
+                Ok(())
+            }
+        });
+    }
+
+    sim.run()
+        .expect("#4426 failed-start reclamation simulation must complete");
+
+    assert!(
+        unprepare_count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "Phase 1 failure must trigger partition.unprepare_member cleanup"
+    );
+    assert!(
+        unregister_count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "failed start must trigger partition.unregister cleanup"
+    );
+    let report = retry_report
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .expect("retried run.report returned");
+    assert_eq!(
+        report["lifecycle"], "finished",
+        "retried crawl must finish cleanly: {report}"
+    );
+    assert_eq!(
+        report["completeness"], "complete",
+        "retried crawl must be complete: {report}"
+    );
+}

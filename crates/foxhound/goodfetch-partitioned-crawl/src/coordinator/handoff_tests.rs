@@ -254,10 +254,72 @@ async fn send_rpc(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "shared test harness booting an in-memory Engine, preparing a Partition, and driving a caller closure"
-)]
+fn build_test_engine(
+    env: &TestEnv,
+    runtime: &CrawlRuntime,
+    peer: Arc<dyn GroupPeer>,
+    seed: u64,
+) -> (
+    Engine,
+    Dependencies,
+    BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
+) {
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+        .with(goodfetch_crawl::contribution_with(runtime))
+        .with(crate::contribution(runtime.clone()));
+    let extensions = composition.peer_extensions();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("0.1.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_group_peer(peer);
+    let dependencies = Dependencies {
+        home: Home::new(env.home().to_path_buf()),
+        clock: Clock::system(),
+        entropy: Entropy::seeded(seed),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::default(),
+        run_state: RunStateOptions::default(),
+        politeness: PolitenessOptions::default(),
+        environment: BTreeMap::new(),
+        keychain: Keychain::absent(),
+    };
+    (engine, dependencies, extensions)
+}
+
+async fn connect_and_hello(
+    dialer: transport::InMemoryDialer,
+) -> (
+    transport::ConnectionWriter,
+    tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+) {
+    let conn = dialer.connect().await.unwrap();
+    let (reader, mut writer) = conn.split();
+    let mut lines = BufReader::new(reader).lines();
+    let hello = send_rpc(
+        &mut writer,
+        &mut lines,
+        "1",
+        "hello",
+        json!({
+            "protocol_version": "0.1",
+            "surface": "rust",
+            "needs": "foxhound",
+            "product_version": "0.1.0",
+        }),
+    )
+    .await;
+    assert!(hello.get("result").is_some(), "hello failed: {hello}");
+    (writer, lines)
+}
+
 async fn with_live_partition<F, Fut>(spec: LivePartitionSpec, peer: Arc<dyn GroupPeer>, body: F)
 where
     F: FnOnce(PartitionSession) -> Fut,
@@ -273,33 +335,7 @@ where
         Page::html("<html><body>ok</body></html>")
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
-    let composition = Composition::default()
-        .with(goodfetch_engine::contribution())
-        .with(goodfetch_frontier::contribution())
-        .with(goodfetch_session_pool::contribution())
-        .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
-        .with(goodfetch_crawl::contribution_with(&runtime))
-        .with(crate::contribution(runtime.clone()));
-    let extensions = composition.peer_extensions();
-    let identity = Identity {
-        product: Product::Foxhound,
-        product_version: ProductVersion::parse("0.1.0").unwrap(),
-        channel: Channel::CratesIo,
-    };
-    let engine = Engine::new(identity, &composition)
-        .unwrap()
-        .with_group_peer(peer);
-    let dependencies = Dependencies {
-        home: Home::new(env.home().to_path_buf()),
-        clock: Clock::system(),
-        entropy: Entropy::seeded(spec.seed),
-        blocking: BlockingPolicy::Inline,
-        run_state_location: RunStateLocation::default(),
-        run_state: RunStateOptions::default(),
-        politeness: PolitenessOptions::default(),
-        environment: BTreeMap::new(),
-        keychain: Keychain::absent(),
-    };
+    let (engine, dependencies, extensions) = build_test_engine(&env, &runtime, peer, spec.seed);
     let (network, dialer) = transport::in_memory();
     let run_file = env
         .home()
@@ -309,24 +345,7 @@ where
         .join(RUN_FILE);
 
     let driver = async move {
-        let conn = dialer.connect().await.unwrap();
-        let (reader, mut writer) = conn.split();
-        let mut lines = BufReader::new(reader).lines();
-
-        let hello = send_rpc(
-            &mut writer,
-            &mut lines,
-            "1",
-            "hello",
-            json!({
-                "protocol_version": "0.1",
-                "surface": "rust",
-                "needs": "foxhound",
-                "product_version": "0.1.0",
-            }),
-        )
-        .await;
-        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
 
         let map = PartitionMap::new(
             spec.map_epoch,
@@ -1023,11 +1042,73 @@ async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
 /// MUST warm remote `HostHandles` via `run.progress` and retry
 /// `partition.list_domains` when a restarted Worker fails closed with
 /// `HOST_HANDLES_UNINITIALIZED`.
+fn running_progress_json(run_id: &str) -> Value {
+    json!({
+        "run_id": run_id,
+        "position": 1,
+        "at": "2026-12-09T00:00:00Z",
+        "lifecycle": "running",
+        "writer": "live",
+        "epoch": 1,
+        "pauses": [],
+        "last": false
+    })
+}
+
+async fn run_on_member_added_fixture(
+    crawl_id_str: &str,
+    part_id_str: &str,
+    peer: Arc<dyn GroupPeer>,
+) -> (Arc<State>, RunId) {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl_id = RunId::parse(crawl_id_str).unwrap();
+    let start_params: CrawlStartParams = serde_json::from_value(json!({
+        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+    }))
+    .unwrap();
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: RunId::parse(part_id_str).unwrap(),
+                peer_address: "worker-a:9671".to_owned(),
+            }],
+        ),
+        created_at: 1,
+        domain_keys: BTreeMap::new(),
+        start_params: Some(start_params),
+        known_domains: BTreeSet::new(),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    });
+    let ctx = GroupMembershipContext {
+        home: Home::new(env.home().to_path_buf()),
+        product_version: version,
+        peer,
+        run_index,
+        clock: Clock::system(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+    };
+    let hook = PartitionMembershipHook(Arc::clone(&state));
+    hook.on_member_added("worker-b".to_owned(), "worker-b:9671".to_owned(), ctx)
+        .await;
+    owner.stop().await;
+    (state, crawl_id)
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies on_member_added warms a restarted Worker and retries partition.list_domains"
-)]
 async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains() {
     let list_calls = Arc::new(Mutex::new(0_usize));
     let warm_calls = Arc::new(Mutex::new(0_usize));
@@ -1073,64 +1154,11 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
                 *warm_calls_rpc.lock() += 1;
                 *warmed_rpc.lock() = true;
             }
-            Ok(json!({
-                "run_id": "m5-p0",
-                "position": 1,
-                "at": "2026-12-09T00:00:00Z",
-                "lifecycle": "running",
-                "writer": "live",
-                "epoch": 1,
-                "pauses": [],
-                "last": false
-            }))
+            Ok(running_progress_json("m5-p0"))
         },
     ));
 
-    let env = TestEnv::new();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-    let version = ProductVersion::parse("0.1.0").unwrap();
-    let run_index = RunIndex::of(
-        env.home().join("0.1").join("run-index.sqlite"),
-        &version,
-        None,
-        Arc::clone(&owner),
-    );
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    let crawl_id = RunId::parse("m5-crawl").unwrap();
-    let start_params: CrawlStartParams = serde_json::from_value(json!({
-        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
-    }))
-    .unwrap();
-    state.cache_record(PartitionedCrawlRecord {
-        crawl_id: crawl_id.clone(),
-        map: PartitionMap::new(
-            1,
-            vec![PartitionSlot {
-                partition: 0,
-                member: "worker-a".to_owned(),
-                run_id: RunId::parse("m5-p0").unwrap(),
-                peer_address: "worker-a:9671".to_owned(),
-            }],
-        ),
-        created_at: 1,
-        domain_keys: BTreeMap::new(),
-        start_params: Some(start_params),
-        known_domains: BTreeSet::new(),
-        departed: Vec::new(),
-        incomplete_forwards: Vec::new(),
-    });
-
-    let ctx = GroupMembershipContext {
-        home: Home::new(env.home().to_path_buf()),
-        product_version: version,
-        peer,
-        run_index,
-        clock: Clock::system(),
-        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    };
-    let hook = PartitionMembershipHook(Arc::clone(&state));
-    hook.on_member_added("worker-b".to_owned(), "worker-b:9671".to_owned(), ctx)
-        .await;
+    let (state, crawl_id) = run_on_member_added_fixture("m5-crawl", "m5-p0", peer).await;
 
     assert_eq!(
         *warm_calls.lock(),
@@ -1147,6 +1175,275 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
         domains.contains(&"discovered.test".to_owned()),
         "retried list_domains must record discovered.test, got: {domains:?}"
     );
+}
 
-    owner.stop().await;
+#[tokio::test]
+async fn scale_up_unprepares_added_member_when_crawl_start_fails() {
+    let unprepared = Arc::new(Mutex::new(Vec::<String>::new()));
+    let unprepared_ext = Arc::clone(&unprepared);
+    let saw_marker = Arc::new(Mutex::new(false));
+    let saw_marker_rpc = Arc::clone(&saw_marker);
+
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == super::PEER_PREPARE_MEMBER {
+                return Ok(json!({ "ok": true, super::PREPARED_MARKER_CAPABILITY: true }));
+            }
+            if method == super::PEER_UNPREPARE_MEMBER {
+                unprepared_ext
+                    .lock()
+                    .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
+                return Ok(json!({ "ok": true, "removed": true }));
+            }
+            if method == PEER_LIST_DOMAINS {
+                return Ok(serde_json::to_value(ListDomainsResponse {
+                    domains: vec!["alpha.test".to_owned()],
+                })
+                .expect("invariant: ListDomainsResponse encodes"));
+            }
+            Ok(json!({ "ok": true }))
+        },
+        move |method, payload| {
+            if method == CRAWL_START.name {
+                if payload["settings"]
+                    .get(super::PARTITION_MEMBER_START_MARKER)
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    *saw_marker_rpc.lock() = true;
+                }
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "simulated scale-up crawl.start failure",
+                ));
+            }
+            Ok(running_progress_json("su-p0"))
+        },
+    ));
+
+    let _ = run_on_member_added_fixture("su-crawl", "su-crawl-p0", peer).await;
+
+    assert!(
+        *saw_marker.lock(),
+        "scale-up crawl.start must include PARTITION_MEMBER_START_MARKER"
+    );
+    assert_eq!(
+        unprepared.lock().as_slice(),
+        &["su-crawl-p1".to_owned()],
+        "scale-up crawl.start failure must send partition.unprepare_member for the new Partition"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies fail-closed Phase 2 crawl.start (with marker and with registered partition run_id), valid marker stripping, and unaffected unpartitioned crawl.start against a real in-memory Engine"
+)]
+async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_unpartitioned() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_url: &Url| Page::html("<html><body>ok</body></html>"));
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("worker-a"));
+    let (engine, dependencies, extensions) = build_test_engine(&env, &runtime, peer, 99);
+    let (network, dialer) = transport::in_memory();
+    let home_dir = env.home().to_path_buf();
+
+    let driver = async move {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+        let base_settings = || {
+            json!({
+                "crawl": { "scope": { "strategy": "all" } },
+                "network": { "resolve": goodfetch_memory_site::resolve(["stay.test"]) },
+                "politeness": { "sharing": "run", "domain": { "concurrency": 1, "delay": 0 } }
+            })
+        };
+
+        // 1. Explicit Phase 2 marker with missing `prepared` MUST fail closed
+        //    with retryable `run_busy` and never start an unpartitioned crawl.
+        let mut marked_settings = base_settings();
+        marked_settings
+            .as_object_mut()
+            .unwrap()
+            .insert(super::PARTITION_MEMBER_START_MARKER.to_owned(), json!(true));
+        let missing_marked = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "crawl.start",
+            json!({
+                "run_id": "missing-prep-p0",
+                "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": marked_settings,
+            }),
+        )
+        .await;
+        assert_eq!(
+            missing_marked["error"]["data"]["code"],
+            json!("run_busy"),
+            "missing prepared with marker must fail closed with run_busy: {missing_marked}"
+        );
+        assert_eq!(
+            missing_marked["error"]["data"]["retryable"],
+            json!(true),
+            "missing prepared failure must be retryable: {missing_marked}"
+        );
+        assert!(
+            !home_dir.join("0.1/runs/missing-prep-p0").exists(),
+            "failed-closed Phase 2 start must not create an unpartitioned run folder"
+        );
+
+        // 2. Registered Partition Run ID without `prepared` (even without
+        //    marker) MUST also fail closed with `run_busy`.
+        let reg_crawl = RunId::parse("reg-only").unwrap();
+        let reg_part = RunId::parse("reg-only-p0").unwrap();
+        let reg_map = PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: reg_part.clone(),
+                peer_address: "worker-a:9671".to_owned(),
+            }],
+        );
+        let reg_handler = extensions
+            .get(super::PEER_REGISTER)
+            .cloned()
+            .expect("register registered");
+        let _ = reg_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PartitionedCrawlRecord {
+                    crawl_id: reg_crawl,
+                    map: reg_map,
+                    created_at: 1,
+                    domain_keys: BTreeMap::new(),
+                    start_params: None,
+                    known_domains: BTreeSet::new(),
+                    departed: Vec::new(),
+                    incomplete_forwards: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let missing_known = send_rpc(
+            &mut writer,
+            &mut lines,
+            "3",
+            "crawl.start",
+            json!({
+                "run_id": reg_part.as_str(),
+                "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": base_settings(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            missing_known["error"]["data"]["code"],
+            json!("run_busy"),
+            "missing prepared for registered Partition run_id must fail closed: {missing_known}"
+        );
+
+        // 3. Valid prepared Partition WITH marker succeeds (marker stripped
+        //    before settings validation).
+        let valid_crawl = RunId::parse("valid-prep").unwrap();
+        let valid_part = RunId::parse("valid-prep-p0").unwrap();
+        let valid_map = PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: valid_part.clone(),
+                peer_address: "worker-a:9671".to_owned(),
+            }],
+        );
+        let prep_handler = extensions
+            .get(super::PEER_PREPARE_MEMBER)
+            .cloned()
+            .expect("prepare_member registered");
+        let _ = prep_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PreparedPartition {
+                    crawl_id: valid_crawl,
+                    partition: 0,
+                    run_id: valid_part.clone(),
+                    map: valid_map,
+                    initial_seeds: vec![seed("https://stay.test/valid")],
+                    initial_held_domains: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut valid_settings = base_settings();
+        valid_settings
+            .as_object_mut()
+            .unwrap()
+            .insert(super::PARTITION_MEMBER_START_MARKER.to_owned(), json!(true));
+        let valid_started = send_rpc(
+            &mut writer,
+            &mut lines,
+            "4",
+            "crawl.start",
+            json!({
+                "run_id": valid_part.as_str(),
+                "seeds": [{ "url": "https://stay.test/valid", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": valid_settings,
+            }),
+        )
+        .await;
+        assert!(
+            valid_started.get("result").is_some(),
+            "valid prepared start with marker must succeed: {valid_started}"
+        );
+        let _ = send_rpc(
+            &mut writer,
+            &mut lines,
+            "4a",
+            "run.abort",
+            json!({ "run_id": valid_part.as_str() }),
+        )
+        .await;
+
+        // 4. Ordinary unpartitioned crawl.start still succeeds normally.
+        let unpart_started = send_rpc(
+            &mut writer,
+            &mut lines,
+            "5",
+            "crawl.start",
+            json!({
+                "run_id": "ordinary-unpartitioned",
+                "seeds": [{ "url": "https://stay.test/plain", "label": "page" }],
+                "extraction": { "formats": { "text": true } },
+                "settings": base_settings(),
+            }),
+        )
+        .await;
+        assert!(
+            unpart_started.get("result").is_some(),
+            "ordinary unpartitioned crawl.start must succeed: {unpart_started}"
+        );
+        let _ = send_rpc(
+            &mut writer,
+            &mut lines,
+            "5a",
+            "run.abort",
+            json!({ "run_id": "ordinary-unpartitioned" }),
+        )
+        .await;
+    };
+
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+    served.unwrap();
 }

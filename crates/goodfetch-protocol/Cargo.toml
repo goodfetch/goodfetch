@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/scenarios.rs is a module of the bench targets, not a target.
+autobenches = false
 
 [dependencies]
 # A crawl request's body in Base64.
@@ -25,11 +27,22 @@ thiserror.workspace = true
 [dev-dependencies]
 # The naming rule's property tests take the suite's case count and seed (ADR 0060).
 goodfetch-test-support.workspace = true
+gungraun.workspace = true
 jsonschema.workspace = true
+mimalloc.workspace = true
 proptest.workspace = true
 regex.workspace = true
 rstest.workspace = true
 toml.workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
 
 [lints]
 workspace = true

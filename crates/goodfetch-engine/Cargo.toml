@@ -230,6 +230,13 @@ path = "examples/wal_checkpoint_tail.rs"
 name = "response-cache-eviction"
 path = "examples/response_cache_eviction.rs"
 
+# On-demand real-PID Resource governor control-loop stress benchmark
+# (Spec #4662 / ticket #4701): kept as an example so `xtask perf` never runs
+# real-PID stress loops under Valgrind and PR merge gates stay fast.
+[[example]]
+name = "governor-stress"
+path = "examples/governor_stress.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

@@ -120,6 +120,14 @@ path = "examples/counts.rs"
 name = "chromium-actions"
 path = "examples/chromium_actions.rs"
 
+# On-demand live-Chromium browser-pool lifecycle benchmark (open, reuse, crash
+# recovery, teardown; Spec #4662 / ticket #4701). Kept as an `[[example]]` so
+# `xtask perf` never runs live Chromium under Valgrind and fast PR gates stay
+# unaffected.
+[[example]]
+name = "pool-lifecycle"
+path = "examples/pool_lifecycle.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"
@@ -135,8 +143,8 @@ harness = false
 runs = ["goodfetch-proving-ground"]
 
 [package.metadata.cargo-shear]
-# Included via `#[path]` from `examples/counts.rs` and `tests/it/session_counts.rs`.
-ignored-paths = ["benches/session.rs"]
+# Included via `#[path]` from `examples/counts.rs`, `tests/it/session_counts.rs`, and `examples/`.
+ignored-paths = ["benches/session.rs", "examples/support/chromium_bench.rs"]
 
 [lints]
 workspace = true

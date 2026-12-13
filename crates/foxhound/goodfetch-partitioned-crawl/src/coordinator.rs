@@ -67,7 +67,7 @@ use tokio::sync::mpsc;
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, HandoffDomainHandler,
     HandoffInstall, ListDomainsHandler, PartitionMembershipHook, PublishMapHandler,
-    RemoveMemberMapHandler, RerouteAdoptedDomainHandler,
+    RemoveMemberMapHandler, RerouteAdoptedDomainHandler, SourceCleanup,
 };
 use crate::aggregation::{aggregate_lifecycle, aggregate_reports, running_placeholder, sum_usage};
 use crate::forwarding::{
@@ -216,6 +216,56 @@ struct ActivatedHandoffKey {
     map_epoch: u64,
 }
 
+/// Source-side identity of one outbound domain handoff so repeated
+/// `partition.drain_domains` calls after a lost drain or activate reply stay
+/// idempotent without re-fencing, re-exporting, or duplicating trace events
+/// (#4512).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OutboundHandoffKey {
+    source_run_id: RunId,
+    to_run_id: RunId,
+    domain_key: String,
+    map_epoch: u64,
+}
+
+/// Source-side progress for an outbound domain handoff (#4512).
+#[derive(Clone)]
+enum OutboundHandoffPhase {
+    /// `partition.handoff_domain` was acked by the destination and durable
+    /// `__goodfetch_draining_out` (if live) was persisted on the source; only
+    /// `partition.activate_domain` and source cleanup remain.
+    PendingActivate {
+        had_refetch_stops: bool,
+        cleanup: SourceCleanup,
+        transferred_areas: Vec<String>,
+    },
+    /// Destination activation and source cleanup both succeeded.
+    Completed,
+}
+
+/// Unconfirmed member-addition domain handoff awaiting bounded retry or
+/// membership-generation reconciliation on Lead (#4512).
+#[derive(Clone, Debug)]
+struct PendingAddedHandoff {
+    map_epoch: u64,
+    source_peer_address: String,
+    mv: crate::handoff::DomainMove,
+}
+
+/// Control signal for a crawl's tracked member-addition handoff reconciler
+/// (#4512).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileControl {
+    Active(u64),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct ReconcilerTable {
+    next_id: u64,
+    active: BTreeMap<RunId, (u64, tokio::sync::watch::Sender<ReconcileControl>)>,
+}
+
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
 /// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
 /// queries observe a single consistent snapshot without nested locks.
@@ -256,9 +306,16 @@ struct CrawlRegistry {
     /// Partitioned crawl ID, so a later `runs adopt` emits `adopt_handoff`
     /// directly without duplicating `fence_domain` (ADRs 0054 and 0060).
     fenced_removals: BTreeMap<RunId, BTreeSet<FencedDomainMove>>,
+    /// Source-side outbound handoff phases so repeated `partition.drain_domains`
+    /// calls after a lost drain or activate reply resume idempotently (#4512).
+    outbound_handoffs: BTreeMap<OutboundHandoffKey, OutboundHandoffPhase>,
+    /// Unconfirmed member-addition domain handoffs awaiting Lead reconciliation
+    /// (#4512).
+    pending_added_handoffs: BTreeMap<RunId, Vec<PendingAddedHandoff>>,
 }
 
 type DomainHandoffLocks = Mutex<BTreeMap<(RunId, String), Arc<AsyncMutex<()>>>>;
+type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
 
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
@@ -279,6 +336,13 @@ struct State {
     /// `HandoffDomainHandler` so concurrent handoff retries never interleave
     /// `refetch_stops` insert, snapshot commit, and rollback (#4502).
     handoff_locks: DomainHandoffLocks,
+    /// Per-`source_run_id` async serialization locks for outbound
+    /// `DrainDomainsHandler` retries so a repeated `partition.drain_domains`
+    /// waits for an in-flight call and observes its recorded phase (#4512).
+    outbound_handoff_locks: OutboundRunLocks,
+    /// Active member-addition reconciliation task channels keyed by crawl ID
+    /// (#4512).
+    reconcilers: Mutex<ReconcilerTable>,
     /// Serializes writes to `partitioned-crawls.sqlite` so concurrent map
     /// updates never persist a lower epoch after a higher epoch (#4501).
     store_write_lock: Arc<Mutex<()>>,
@@ -292,6 +356,8 @@ impl State {
             hydrated: Mutex::new(false),
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: Mutex::new(BTreeMap::new()),
+            outbound_handoff_locks: Mutex::new(BTreeMap::new()),
+            reconcilers: Mutex::new(ReconcilerTable::default()),
             store_write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -304,6 +370,133 @@ impl State {
                 .entry((target_run_id.clone(), domain_key.to_owned()))
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
+    }
+
+    fn outbound_handoff_lock(&self, source_run_id: &RunId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.outbound_handoff_locks.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(
+            locks
+                .entry(source_run_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn outbound_handoff_phase(&self, key: &OutboundHandoffKey) -> Option<OutboundHandoffPhase> {
+        self.registry.read().outbound_handoffs.get(key).cloned()
+    }
+
+    fn set_outbound_handoff_phase(&self, key: OutboundHandoffKey, phase: OutboundHandoffPhase) {
+        self.registry.write().outbound_handoffs.insert(key, phase);
+    }
+
+    fn record_pending_added_handoffs(&self, crawl_id: &RunId, items: Vec<PendingAddedHandoff>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut registry = self.registry.write();
+        let entry = registry
+            .pending_added_handoffs
+            .entry(crawl_id.clone())
+            .or_default();
+        for item in items {
+            let duplicate = entry.iter().any(|existing| {
+                existing.map_epoch == item.map_epoch
+                    && existing.mv.from_partition == item.mv.from_partition
+                    && existing.mv.to_partition == item.mv.to_partition
+                    && existing.mv.domain_key == item.mv.domain_key
+            });
+            if !duplicate {
+                entry.push(item);
+            }
+        }
+    }
+
+    fn pending_added_handoffs(&self, crawl_id: &RunId) -> Vec<PendingAddedHandoff> {
+        self.registry
+            .read()
+            .pending_added_handoffs
+            .get(crawl_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn retain_pending_added_handoffs(
+        &self,
+        crawl_id: &RunId,
+        mut keep: impl FnMut(&PendingAddedHandoff) -> bool,
+    ) -> bool {
+        let mut registry = self.registry.write();
+        let Some(entries) = registry.pending_added_handoffs.get_mut(crawl_id) else {
+            return false;
+        };
+        entries.retain(|item| keep(item));
+        let has_remaining = !entries.is_empty();
+        if !has_remaining {
+            registry.pending_added_handoffs.remove(crawl_id);
+        }
+        has_remaining
+    }
+
+    fn clear_pending_added_handoffs(&self, crawl_id: &RunId) {
+        self.registry
+            .write()
+            .pending_added_handoffs
+            .remove(crawl_id);
+    }
+
+    fn ensure_reconciler_channel(
+        &self,
+        crawl_id: &RunId,
+    ) -> Option<(u64, tokio::sync::watch::Receiver<ReconcileControl>)> {
+        let mut table = self.reconcilers.lock();
+        if let Some((_, tx)) = table.active.get(crawl_id) {
+            tx.send_modify(|ctrl| {
+                *ctrl = match *ctrl {
+                    ReconcileControl::Active(seq) => ReconcileControl::Active(seq.wrapping_add(1)),
+                    ReconcileControl::Cancelled => ReconcileControl::Active(1),
+                };
+            });
+            return None;
+        }
+        table.next_id = table.next_id.wrapping_add(1);
+        let id = table.next_id;
+        let (tx, rx) = tokio::sync::watch::channel(ReconcileControl::Active(1));
+        table.active.insert(crawl_id.clone(), (id, tx));
+        Some((id, rx))
+    }
+
+    fn wake_reconciler(&self, crawl_id: &RunId) {
+        let table = self.reconcilers.lock();
+        if let Some((_, tx)) = table.active.get(crawl_id) {
+            tx.send_if_modified(|ctrl| {
+                if let ReconcileControl::Active(seq) = *ctrl {
+                    *ctrl = ReconcileControl::Active(seq.wrapping_add(1));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn cancel_reconciler(&self, crawl_id: &RunId) {
+        self.clear_pending_added_handoffs(crawl_id);
+        let removed = self.reconcilers.lock().active.remove(crawl_id);
+        if let Some((_, tx)) = removed {
+            let _ = tx.send(ReconcileControl::Cancelled);
+        }
+    }
+
+    fn finish_reconciler(&self, crawl_id: &RunId, reconciler_id: u64) {
+        let mut table = self.reconcilers.lock();
+        if table
+            .active
+            .get(crawl_id)
+            .is_some_and(|(id, _)| *id == reconciler_id)
+        {
+            table.active.remove(crawl_id);
+        }
     }
 
     fn is_acked(&self, key: &ActivatedHandoffKey) -> bool {
@@ -1638,17 +1831,20 @@ fn dispatch_partitioned_run_op(
         name if name == RUN_STOP.name => {
             let params = typed.get::<RunStopParams>()?.clone();
             Some(Box::pin(async move {
+                state.cancel_reconciler(&record.crawl_id);
                 let report = handle_stop(&record, params, &context).await?;
                 Answered::encode(&context, &report)
             }))
         }
         name if name == RUN_PAUSE.name => Some(Box::pin(async move {
+            state.cancel_reconciler(&record.crawl_id);
             let report = handle_fanout_report(&record, RUN_PAUSE.name, &context).await?;
             Answered::encode(&context, &report)
         })),
         name if name == RUN_ABORT.name => {
             let params = typed.get::<RunAbortParams>()?.clone();
             Some(Box::pin(async move {
+                state.cancel_reconciler(&record.crawl_id);
                 let report = handle_abort(&record, params, &context).await?;
                 Answered::encode(&context, &report)
             }))

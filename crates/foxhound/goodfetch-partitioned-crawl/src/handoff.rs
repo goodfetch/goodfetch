@@ -192,6 +192,11 @@ pub struct DrainDomainsRequest {
     pub map_epoch: u64,
     /// Moving domains and their target Partition slots.
     pub moves: Vec<DomainMove>,
+    /// `true` when Lead is reconciling an unconfirmed member-addition move
+    /// whose destination member was withdrawn from the cluster map before
+    /// handoff completed (#4512).
+    #[serde(default)]
+    pub reconcile_withdrawn_target: bool,
 }
 
 /// Response for `partition.drain_domains`.
@@ -277,6 +282,10 @@ pub struct ActivateDomainRequest {
     pub domain_key: String,
     /// Partition-map epoch of the completed handoff.
     pub map_epoch: u64,
+    /// `true` when Lead is reconciling a stuck `held_incoming` domain whose
+    /// source member was withdrawn from the cluster map (#4512).
+    #[serde(default)]
+    pub reconcile_withdrawn_source: bool,
 }
 
 /// A domain handoff already fenced during `on_removal_drain` for a specific
@@ -997,6 +1006,7 @@ async fn activate_adopted_domain(
         member: owner.member.clone(),
         domain_key,
         map_epoch,
+        reconcile_withdrawn_source: false,
     };
     let _ = target
         .peer

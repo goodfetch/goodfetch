@@ -35,8 +35,9 @@ use goodfetch_protocol::run::{
 use serde_json::{Value, json};
 
 use super::{
-    ActivatedHandoffKey, HOST_HANDLES_UNINITIALIZED, PEER_PREPARE_MEMBER, PEER_REGISTER,
-    PreparedPartition, State, is_host_handles_uninitialized, warm_member_host_handles,
+    ActivatedHandoffKey, HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase,
+    PEER_PREPARE_MEMBER, PEER_REGISTER, PendingAddedHandoff, PreparedPartition, ReconcileControl,
+    State, is_host_handles_uninitialized, warm_member_host_handles,
 };
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DrainDomainsRequest, DrainDomainsResponse,
@@ -112,7 +113,8 @@ enum HandoffOrigin {
 }
 
 /// Source-side post-ack cleanup metadata for a single handoff batch.
-enum SourceCleanup {
+#[derive(Clone)]
+pub(super) enum SourceCleanup {
     Live,
     Ended {
         run_file: PathBuf,
@@ -182,19 +184,30 @@ impl PeerExtensionHandler for DrainDomainsHandler {
                     ),
                 ));
             };
-            let handed_off = execute_domain_handoffs(
-                &state,
-                &peer,
-                &run_index,
-                &clock,
-                &req.crawl_id,
-                &req.source_run_id,
-                req.source_partition,
-                req.map_epoch,
-                req.moves,
-                HandoffOrigin::Rebalance,
-            )
-            .await?;
+            let handed_off = if req.reconcile_withdrawn_target {
+                reconcile_withdrawn_target_moves(
+                    &state,
+                    &run_index,
+                    &req.source_run_id,
+                    req.map_epoch,
+                    req.moves,
+                )
+                .await?
+            } else {
+                execute_domain_handoffs(
+                    &state,
+                    &peer,
+                    &run_index,
+                    &clock,
+                    &req.crawl_id,
+                    &req.source_run_id,
+                    req.source_partition,
+                    req.map_epoch,
+                    req.moves,
+                    HandoffOrigin::Rebalance,
+                )
+                .await?
+            };
             Ok(serde_json::to_value(DrainDomainsResponse { handed_off })
                 .expect("invariant: DrainDomainsResponse encodes"))
         })
@@ -463,7 +476,9 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                 state
                     .unfence_domain_if_live(&req.target_run_id, req.domain_key.clone())
                     .await?;
-                if state.record_activated(activated_key) {
+                if (!req.reconcile_withdrawn_source || state.is_acked(&activated_key))
+                    && state.record_activated(activated_key)
+                {
                     trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
                 }
             }
@@ -543,6 +558,7 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
                 if let Some(peer) = state.peer() {
                     broadcast_publish_map(&peer, &req.crawl_id, &new_map, &hold_by_member).await;
                 }
+                state.wake_reconciler(&req.crawl_id);
             }
             if !req.from_removal_drain
                 && let Some(peer) = state.peer()
@@ -1172,6 +1188,48 @@ struct AckedMoveContext<'a> {
     rollback_live: bool,
 }
 
+async fn activate_and_cleanup_acked_move(
+    ctx: &AckedMoveContext<'_>,
+    mv: crate::handoff::DomainMove,
+    outbound_key: OutboundHandoffKey,
+    had_refetch_stops: bool,
+    cleanup: &SourceCleanup,
+    transferred_areas: Vec<String>,
+) -> Option<String> {
+    if let Err(error) =
+        activate_acked_domain(ctx.peer, ctx.clock, ctx.crawl_id, &mv, ctx.map_epoch).await
+    {
+        tracing::warn!(
+            crawl_id = %ctx.crawl_id,
+            source_run_id = %ctx.source_run_id,
+            target_run_id = %mv.to_run_id,
+            to_member = %mv.to_member,
+            domain = %mv.domain_key,
+            map_epoch = ctx.map_epoch,
+            %error,
+            "failed activating acked domain on receiver after retries; keeping durable draining_out fence and skipping source cleanup"
+        );
+        return None;
+    }
+    let cleaned = cleanup_acked_source_domain(
+        ctx.state,
+        ctx.run_index,
+        ctx.source_run_id,
+        &mv.domain_key,
+        had_refetch_stops,
+        cleanup,
+        transferred_areas,
+    )
+    .await;
+    if cleaned {
+        ctx.state
+            .set_outbound_handoff_phase(outbound_key, OutboundHandoffPhase::Completed);
+        Some(mv.domain_key)
+    } else {
+        None
+    }
+}
+
 async fn finish_acked_or_unacked_move(
     ctx: &AckedMoveContext<'_>,
     mv: crate::handoff::DomainMove,
@@ -1216,32 +1274,29 @@ async fn finish_acked_or_unacked_move(
         }
         return None;
     }
-    if let Err(error) =
-        activate_acked_domain(ctx.peer, ctx.clock, ctx.crawl_id, &mv, ctx.map_epoch).await
-    {
-        tracing::warn!(
-            crawl_id = %ctx.crawl_id,
-            source_run_id = %ctx.source_run_id,
-            target_run_id = %mv.to_run_id,
-            to_member = %mv.to_member,
-            domain = %mv.domain_key,
-            map_epoch = ctx.map_epoch,
-            %error,
-            "failed activating acked domain on receiver after retries; keeping durable draining_out fence and skipping source cleanup"
-        );
-        return None;
-    }
-    cleanup_acked_source_domain(
-        ctx.state,
-        ctx.run_index,
-        ctx.source_run_id,
-        &mv.domain_key,
+    let outbound_key = OutboundHandoffKey {
+        source_run_id: ctx.source_run_id.clone(),
+        to_run_id: mv.to_run_id.clone(),
+        domain_key: mv.domain_key.clone(),
+        map_epoch: ctx.map_epoch,
+    };
+    ctx.state.set_outbound_handoff_phase(
+        outbound_key.clone(),
+        OutboundHandoffPhase::PendingActivate {
+            had_refetch_stops,
+            cleanup: ctx.cleanup.clone(),
+            transferred_areas: transferred_areas.clone(),
+        },
+    );
+    activate_and_cleanup_acked_move(
+        ctx,
+        mv,
+        outbound_key,
         had_refetch_stops,
         ctx.cleanup,
         transferred_areas,
     )
     .await
-    .then_some(mv.domain_key)
 }
 
 #[expect(
@@ -1324,6 +1379,190 @@ async fn fence_and_export_handoff_source(
     }
 }
 
+async fn reconcile_withdrawn_target_moves(
+    state: &State,
+    run_index: &RunIndex,
+    source_run_id: &RunId,
+    map_epoch: u64,
+    moves: Vec<crate::handoff::DomainMove>,
+) -> Result<Vec<String>, CallError> {
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outbound_lock = state.outbound_handoff_lock(source_run_id);
+    let _outbound_guard = outbound_lock.lock().await;
+    let mut reconciled = Vec::with_capacity(moves.len());
+    for mv in moves {
+        let key = OutboundHandoffKey {
+            source_run_id: source_run_id.clone(),
+            to_run_id: mv.to_run_id.clone(),
+            domain_key: mv.domain_key.clone(),
+            map_epoch,
+        };
+        match state.outbound_handoff_phase(&key) {
+            Some(OutboundHandoffPhase::Completed) => {
+                reconciled.push(mv.domain_key);
+            }
+            Some(OutboundHandoffPhase::PendingActivate {
+                had_refetch_stops,
+                cleanup,
+                transferred_areas,
+            }) => {
+                // Withdrawn target already durably acked `PEER_HANDOFF_DOMAIN`:
+                // commit source cleanup so this Partition clears `__goodfetch_draining_out`
+                // without double-fetching; the withdrawn target's volume holds the
+                // transferred work items for `runs adopt` (#4512).
+                if cleanup_acked_source_domain(
+                    state,
+                    run_index,
+                    source_run_id,
+                    &mv.domain_key,
+                    had_refetch_stops,
+                    &cleanup,
+                    transferred_areas,
+                )
+                .await
+                {
+                    state.set_outbound_handoff_phase(key, OutboundHandoffPhase::Completed);
+                    reconciled.push(mv.domain_key);
+                }
+            }
+            None => {
+                // Withdrawn target never acked `PEER_HANDOFF_DOMAIN` from this source:
+                // this Partition still holds the authoritative pending items, so lift
+                // any `held_incoming` fence applied by `on_member_removed` (#4512).
+                state
+                    .unfence_domain_if_live(source_run_id, mv.domain_key.clone())
+                    .await?;
+                reconciled.push(mv.domain_key);
+            }
+        }
+    }
+    Ok(reconciled)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resumes prior outbound handoff phases for one drain_domains batch"
+)]
+async fn resume_prior_outbound_handoffs(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    run_index: &RunIndex,
+    clock: &Clock,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    map_epoch: u64,
+    moves: Vec<crate::handoff::DomainMove>,
+) -> (Vec<String>, Vec<crate::handoff::DomainMove>) {
+    let mut handed_off = Vec::new();
+    let mut pending_activations = Vec::new();
+    let mut fresh_moves = Vec::new();
+    for mv in moves {
+        let key = OutboundHandoffKey {
+            source_run_id: source_run_id.clone(),
+            to_run_id: mv.to_run_id.clone(),
+            domain_key: mv.domain_key.clone(),
+            map_epoch,
+        };
+        match state.outbound_handoff_phase(&key) {
+            Some(OutboundHandoffPhase::Completed) => {
+                handed_off.push(mv.domain_key);
+            }
+            Some(OutboundHandoffPhase::PendingActivate {
+                had_refetch_stops,
+                cleanup,
+                transferred_areas,
+            }) => {
+                pending_activations.push((mv, key, had_refetch_stops, cleanup, transferred_areas));
+            }
+            None => fresh_moves.push(mv),
+        }
+    }
+    for (mv, key, had_refetch_stops, cleanup, transferred_areas) in pending_activations {
+        let retry_ctx = AckedMoveContext {
+            state,
+            peer,
+            run_index,
+            clock,
+            crawl_id,
+            source_run_id,
+            map_epoch,
+            cleanup: &cleanup,
+            rollback_live: false,
+        };
+        if let Some(done_domain) = activate_and_cleanup_acked_move(
+            &retry_ctx,
+            mv,
+            key,
+            had_refetch_stops,
+            &cleanup,
+            transferred_areas,
+        )
+        .await
+        {
+            handed_off.push(done_domain);
+        }
+    }
+    (handed_off, fresh_moves)
+}
+
+async fn send_and_finish_fresh_move(
+    ctx: &AckedMoveContext<'_>,
+    source_partition: u32,
+    from_member: &str,
+    run_epoch: u64,
+    mv: crate::handoff::DomainMove,
+    snapshot: DomainHandoffSnapshot,
+    remaining_domains: &mut BTreeSet<String>,
+) -> Result<Option<String>, CallError> {
+    let refetch_stops =
+        match read_source_refetch_stops(ctx.run_index, ctx.source_run_id, &mv.domain_key).await {
+            Ok(stops) => stops,
+            Err(error) => {
+                rollback_live_if_enabled(
+                    ctx.state,
+                    ctx.rollback_live,
+                    ctx.source_run_id,
+                    std::mem::take(remaining_domains),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+    let had_refetch_stops = !refetch_stops.is_empty();
+    let transferred_areas: Vec<String> = snapshot.domain_state.keys().cloned().collect();
+    trace_send_handoff(&mv.domain_key, from_member, &mv.to_member, ctx.map_epoch);
+    let payload = build_handoff_payload(
+        ctx.crawl_id,
+        source_partition,
+        from_member,
+        &mv,
+        ctx.map_epoch,
+        run_epoch,
+        snapshot,
+        refetch_stops,
+    );
+    let ack = match send_handoff_with_retry(ctx.peer, ctx.clock, &mv, &payload).await {
+        Ok(ack) => ack,
+        Err(error) => {
+            rollback_live_if_enabled(
+                ctx.state,
+                ctx.rollback_live,
+                ctx.source_run_id,
+                std::mem::take(remaining_domains),
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    remaining_domains.remove(&mv.domain_key);
+    Ok(
+        finish_acked_or_unacked_move(ctx, mv, ack.acked, had_refetch_stops, transferred_areas)
+            .await,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "handoff coordinator helper passing peer, run_index, clock, crawl/run ids, epoch, moves and origin"
@@ -1343,15 +1582,33 @@ async fn execute_domain_handoffs(
     if moves.is_empty() {
         return Ok(Vec::new());
     }
+    let outbound_lock = state.outbound_handoff_lock(source_run_id);
+    let _outbound_guard = outbound_lock.lock().await;
+
+    let (mut handed_off, fresh_moves) = resume_prior_outbound_handoffs(
+        state,
+        peer,
+        run_index,
+        clock,
+        crawl_id,
+        source_run_id,
+        map_epoch,
+        moves,
+    )
+    .await;
+    if fresh_moves.is_empty() {
+        return Ok(handed_off);
+    }
+
     let from_member = peer.member_name().to_owned();
-    let domains: Vec<String> = moves.iter().map(|m| m.domain_key.clone()).collect();
+    let domains: Vec<String> = fresh_moves.iter().map(|m| m.domain_key.clone()).collect();
     let (cleanup, run_epoch, snapshots) = fence_and_export_handoff_source(
         state,
         clock,
         source_run_id,
         &from_member,
         map_epoch,
-        &moves,
+        &fresh_moves,
         &domains,
         origin,
     )
@@ -1374,58 +1631,23 @@ async fn execute_domain_handoffs(
         .into_iter()
         .map(|s| (s.domain_key.clone(), s))
         .collect();
-    let mut handed_off = Vec::new();
-    for mv in moves {
+    for mv in fresh_moves {
         trace_drain_inflight(&mv.domain_key, &from_member, map_epoch);
         let Some(snapshot) = by_domain.remove(&mv.domain_key) else {
             remaining_domains.remove(&mv.domain_key);
             rollback_live_if_enabled(state, rollback_live, source_run_id, [mv.domain_key]).await;
             continue;
         };
-        let refetch_stops =
-            match read_source_refetch_stops(run_index, source_run_id, &mv.domain_key).await {
-                Ok(stops) => stops,
-                Err(error) => {
-                    rollback_live_if_enabled(
-                        state,
-                        rollback_live,
-                        source_run_id,
-                        remaining_domains,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-        let had_refetch_stops = !refetch_stops.is_empty();
-        let transferred_areas: Vec<String> = snapshot.domain_state.keys().cloned().collect();
-        trace_send_handoff(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
-        let payload = build_handoff_payload(
-            crawl_id,
+        if let Some(done_domain) = send_and_finish_fresh_move(
+            &move_ctx,
             source_partition,
             &from_member,
-            &mv,
-            map_epoch,
             run_epoch,
-            snapshot,
-            refetch_stops,
-        );
-        let ack = match send_handoff_with_retry(peer, clock, &mv, &payload).await {
-            Ok(ack) => ack,
-            Err(error) => {
-                rollback_live_if_enabled(state, rollback_live, source_run_id, remaining_domains)
-                    .await;
-                return Err(error);
-            }
-        };
-        remaining_domains.remove(&mv.domain_key);
-        if let Some(done_domain) = finish_acked_or_unacked_move(
-            &move_ctx,
             mv,
-            ack.acked,
-            had_refetch_stops,
-            transferred_areas,
+            snapshot,
+            &mut remaining_domains,
         )
-        .await
+        .await?
         {
             handed_off.push(done_domain);
         }
@@ -1451,6 +1673,7 @@ async fn activate_acked_domain(
         member: mv.to_member.clone(),
         domain_key: mv.domain_key.clone(),
         map_epoch,
+        reconcile_withdrawn_source: false,
     };
     let payload =
         serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes");
@@ -1559,7 +1782,7 @@ async fn list_slot_domains_with_warm_retry(
 }
 
 async fn rebalance_crawl_for_added_member(
-    state: &State,
+    state: &Arc<State>,
     mut record: PartitionedCrawlRecord,
     member: &str,
     peer_address: &str,
@@ -1633,13 +1856,13 @@ async fn rebalance_crawl_for_added_member(
     hold_by_member.insert(new_slot.member.clone(), held_for_new.clone());
     broadcast_publish_map(&ctx.peer, &record.crawl_id, &committed_map, &hold_by_member).await;
     drain_and_activate_added_domains(
-        &ctx.peer,
+        state,
+        ctx,
         &record.crawl_id,
         &old_map,
         &committed_map,
         &new_slot,
         moves,
-        held_for_new,
     )
     .await;
 }
@@ -1749,101 +1972,434 @@ async fn prepare_and_start_added_partition(
         .is_ok()
 }
 
-async fn drain_and_activate_added_domains(
+const RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const RECONCILE_MAX_BACKOFF: Duration = Duration::from_millis(250);
+const RECONCILE_MAX_ATTEMPTS: u32 = 40;
+
+async fn read_partition_lifecycle(
     peer: &Arc<dyn GroupPeer>,
+    member: &str,
+    peer_address: &str,
+    run_id: &RunId,
+) -> Option<Lifecycle> {
+    let val = peer
+        .call_member_rpc(
+            member.to_owned(),
+            peer_address.to_owned(),
+            RUN_PROGRESS_READ.name.to_owned(),
+            json!({ "run_id": run_id }),
+        )
+        .await
+        .ok()?;
+    serde_json::from_value::<RunProgress>(val)
+        .ok()
+        .map(|progress| progress.lifecycle)
+}
+
+async fn send_drain_domains_with_warm_retry(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    from_member: &str,
+    from_peer_address: &str,
+    drain_req: &DrainDomainsRequest,
+) -> Result<Vec<String>, CallError> {
+    let drain_payload =
+        serde_json::to_value(drain_req).expect("invariant: DrainDomainsRequest encodes");
+    let call_result = match peer
+        .call_member_extension(
+            from_member.to_owned(),
+            from_peer_address.to_owned(),
+            PEER_DRAIN_DOMAINS.to_owned(),
+            drain_payload.clone(),
+        )
+        .await
+    {
+        Ok(raw) => Ok(raw),
+        Err(error) if is_host_handles_uninitialized(&error) => {
+            warm_member_host_handles(
+                peer,
+                from_member,
+                from_peer_address,
+                &drain_req.source_run_id,
+            )
+            .await;
+            peer.call_member_extension(
+                from_member.to_owned(),
+                from_peer_address.to_owned(),
+                PEER_DRAIN_DOMAINS.to_owned(),
+                drain_payload,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    match call_result {
+        Ok(raw) => serde_json::from_value::<DrainDomainsResponse>(raw)
+            .map(|resp| resp.handed_off)
+            .map_err(|error| {
+                tracing::warn!(
+                    crawl_id = %crawl_id,
+                    source_run_id = %drain_req.source_run_id,
+                    from_member = %from_member,
+                    map_epoch = drain_req.map_epoch,
+                    %error,
+                    "failed decoding `partition.drain_domains` response during member addition"
+                );
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("decoding `partition.drain_domains` response failed: {error}"),
+                )
+            }),
+        Err(error) => {
+            tracing::warn!(
+                crawl_id = %crawl_id,
+                source_run_id = %drain_req.source_run_id,
+                from_member = %from_member,
+                map_epoch = drain_req.map_epoch,
+                %error,
+                "`partition.drain_domains` failed during member addition"
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn run_added_drain_batch(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    items: &[PendingAddedHandoff],
+    publish_map: Option<&PartitionMap>,
+    reconcile_withdrawn_target: bool,
+) -> BTreeSet<(u64, u32, String)> {
+    type BatchKey = (u64, u32);
+    let mut grouped: BTreeMap<BatchKey, Vec<&PendingAddedHandoff>> = BTreeMap::new();
+    for item in items {
+        grouped
+            .entry((item.map_epoch, item.mv.from_partition))
+            .or_default()
+            .push(item);
+    }
+    let mut confirmed = BTreeSet::new();
+    for ((map_epoch, from_partition), group) in grouped {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let from_member = first.mv.from_member.as_str();
+        let from_addr = publish_map
+            .and_then(|map| map.slots.iter().find(|slot| slot.member == from_member))
+            .map_or(first.source_peer_address.as_str(), |slot| {
+                slot.peer_address.as_str()
+            });
+        if let Some(map) = publish_map {
+            let req = PublishMapRequest {
+                crawl_id: crawl_id.clone(),
+                map: map.clone(),
+                hold_incoming_domains: Vec::new(),
+                target_run_id: None,
+            };
+            let _ = peer
+                .call_member_extension(
+                    from_member.to_owned(),
+                    from_addr.to_owned(),
+                    PEER_PUBLISH_MAP.to_owned(),
+                    serde_json::to_value(&req).expect("invariant: PublishMapRequest encodes"),
+                )
+                .await;
+        }
+        let drain_req = DrainDomainsRequest {
+            crawl_id: crawl_id.clone(),
+            source_run_id: first.mv.from_run_id.clone(),
+            source_partition: from_partition,
+            map_epoch,
+            moves: group.iter().map(|entry| entry.mv.clone()).collect(),
+            reconcile_withdrawn_target,
+        };
+        if let Ok(handed_off) =
+            send_drain_domains_with_warm_retry(peer, crawl_id, from_member, from_addr, &drain_req)
+                .await
+        {
+            for domain_key in handed_off {
+                confirmed.insert((map_epoch, from_partition, domain_key));
+            }
+        }
+    }
+    confirmed
+}
+
+async fn drain_and_activate_added_domains(
+    state: &Arc<State>,
+    ctx: &GroupMembershipContext,
     crawl_id: &RunId,
     old_map: &PartitionMap,
     new_map: &PartitionMap,
     new_slot: &PartitionSlot,
     moves: Vec<crate::handoff::DomainMove>,
-    held_for_new: Vec<String>,
 ) {
-    let mut moves_by_old: BTreeMap<u32, Vec<crate::handoff::DomainMove>> = BTreeMap::new();
-    for mv in moves {
-        moves_by_old.entry(mv.from_partition).or_default().push(mv);
+    let pending_items: Vec<PendingAddedHandoff> = moves
+        .into_iter()
+        .filter_map(|mv| {
+            let old_slot = old_map.slot(mv.from_partition)?;
+            Some(PendingAddedHandoff {
+                map_epoch: new_map.map_epoch,
+                source_peer_address: old_slot.peer_address.clone(),
+                mv,
+            })
+        })
+        .collect();
+    if pending_items.is_empty() {
+        return;
     }
-    let mut activated = BTreeSet::new();
-    for (old_part, part_moves) in moves_by_old {
-        let Some(old_slot) = old_map.slot(old_part) else {
-            continue;
-        };
-        let drain_req = DrainDomainsRequest {
-            crawl_id: crawl_id.clone(),
-            source_run_id: old_slot.run_id.clone(),
-            source_partition: old_slot.partition,
-            map_epoch: new_map.map_epoch,
-            moves: part_moves,
-        };
-        let drain_payload =
-            serde_json::to_value(&drain_req).expect("invariant: DrainDomainsRequest encodes");
-        let call_result = match peer
-            .call_member_extension(
-                old_slot.member.clone(),
-                old_slot.peer_address.clone(),
-                PEER_DRAIN_DOMAINS.to_owned(),
-                drain_payload.clone(),
-            )
-            .await
-        {
-            Ok(raw) => Ok(raw),
-            Err(error) if is_host_handles_uninitialized(&error) => {
-                warm_member_host_handles(
-                    peer,
-                    &old_slot.member,
-                    &old_slot.peer_address,
-                    &old_slot.run_id,
-                )
-                .await;
-                peer.call_member_extension(
-                    old_slot.member.clone(),
-                    old_slot.peer_address.clone(),
-                    PEER_DRAIN_DOMAINS.to_owned(),
-                    drain_payload,
-                )
-                .await
+    let confirmed = run_added_drain_batch(&ctx.peer, crawl_id, &pending_items, None, false).await;
+    let remaining: Vec<PendingAddedHandoff> = pending_items
+        .into_iter()
+        .filter(|item| {
+            !confirmed.contains(&(
+                item.map_epoch,
+                item.mv.from_partition,
+                item.mv.domain_key.clone(),
+            ))
+        })
+        .collect();
+    if remaining.is_empty() {
+        return;
+    }
+    for item in &remaining {
+        tracing::warn!(
+            crawl_id = %crawl_id,
+            target_run_id = %new_slot.run_id,
+            to_member = %new_slot.member,
+            domain = %item.mv.domain_key,
+            map_epoch = new_map.map_epoch,
+            "domain was not acked during member-addition drain; scheduling bounded reconciliation while keeping destination fenced"
+        );
+    }
+    state.record_pending_added_handoffs(crawl_id, remaining);
+    ensure_added_handoff_reconciler(Arc::clone(state), crawl_id.clone(), ctx);
+}
+
+fn ensure_added_handoff_reconciler(
+    state: Arc<State>,
+    crawl_id: RunId,
+    ctx: &GroupMembershipContext,
+) {
+    let Some((reconciler_id, mut control_rx)) = state.ensure_reconciler_channel(&crawl_id) else {
+        return;
+    };
+    let peer = Arc::clone(&ctx.peer);
+    let clock = ctx.clock;
+    let starter = ctx.task_starter.clone();
+    let task_starter = starter.clone();
+    starter.spawn(async move {
+        let mut attempts = 0_u32;
+        let mut backoff = RECONCILE_INITIAL_BACKOFF;
+        loop {
+            let woken_by_change = tokio::select! {
+                () = task_starter.cancelled() => break,
+                changed = control_rx.changed() => {
+                    if changed.is_err() || *control_rx.borrow() == ReconcileControl::Cancelled {
+                        break;
+                    }
+                    true
+                }
+                () = clock.sleep(backoff) => false,
+            };
+            if woken_by_change {
+                backoff = RECONCILE_INITIAL_BACKOFF;
             }
-            Err(error) => Err(error),
-        };
-        match call_result {
-            Ok(raw) => match serde_json::from_value::<DrainDomainsResponse>(raw) {
-                Ok(resp) => {
-                    activated.extend(resp.handed_off);
+            let (has_remaining, made_progress) =
+                reconcile_added_handoffs_once(&state, &peer, &crawl_id).await;
+            if !has_remaining {
+                break;
+            }
+            if made_progress {
+                attempts = 0;
+                backoff = RECONCILE_INITIAL_BACKOFF;
+            } else {
+                if !woken_by_change {
+                    attempts = attempts.saturating_add(1);
+                    if attempts >= RECONCILE_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            crawl_id = %crawl_id,
+                            attempts,
+                            "member-addition handoff reconciliation exhausted bounded retries; leaving un-drained domains fenced"
+                        );
+                        break;
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        crawl_id = %crawl_id,
-                        source_run_id = %old_slot.run_id,
-                        from_member = %old_slot.member,
-                        map_epoch = new_map.map_epoch,
-                        %error,
-                        "failed decoding `partition.drain_domains` response during member addition"
-                    );
+                backoff = backoff.saturating_mul(2).min(RECONCILE_MAX_BACKOFF);
+            }
+        }
+        state.finish_reconciler(&crawl_id, reconciler_id);
+    });
+}
+
+async fn reconcile_withdrawn_source_item(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    current_map: &PartitionMap,
+    item: &PendingAddedHandoff,
+) -> bool {
+    let to_addr = current_map
+        .slots
+        .iter()
+        .find(|slot| slot.member == item.mv.to_member)
+        .map_or(item.mv.to_peer_address.as_str(), |slot| {
+            slot.peer_address.as_str()
+        });
+    let activate = ActivateDomainRequest {
+        crawl_id: crawl_id.clone(),
+        from_member: item.mv.from_member.clone(),
+        from_partition: item.mv.from_partition,
+        target_run_id: item.mv.to_run_id.clone(),
+        member: item.mv.to_member.clone(),
+        domain_key: item.mv.domain_key.clone(),
+        map_epoch: item.map_epoch,
+        reconcile_withdrawn_source: true,
+    };
+    peer.call_member_extension(
+        item.mv.to_member.clone(),
+        to_addr.to_owned(),
+        PEER_ACTIVATE_DOMAIN.to_owned(),
+        serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
+    )
+    .await
+    .is_ok()
+}
+
+type ResolvedAddedKey = (u64, u32, u32, String);
+
+fn resolved_added_key(item: &PendingAddedHandoff) -> ResolvedAddedKey {
+    (
+        item.map_epoch,
+        item.mv.from_partition,
+        item.mv.to_partition,
+        item.mv.domain_key.clone(),
+    )
+}
+
+async fn reconcile_drain_batch(
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    current_map: &PartitionMap,
+    items: &[PendingAddedHandoff],
+    reconcile_withdrawn_target: bool,
+    resolved: &mut BTreeSet<ResolvedAddedKey>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let confirmed = run_added_drain_batch(
+        peer,
+        crawl_id,
+        items,
+        Some(current_map),
+        reconcile_withdrawn_target,
+    )
+    .await;
+    for item in items {
+        if confirmed.contains(&(
+            item.map_epoch,
+            item.mv.from_partition,
+            item.mv.domain_key.clone(),
+        )) {
+            resolved.insert(resolved_added_key(item));
+        }
+    }
+}
+
+async fn reconcile_added_handoffs_once(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+) -> (bool, bool) {
+    let pending = state.pending_added_handoffs(crawl_id);
+    if pending.is_empty() {
+        return (false, false);
+    }
+    let Some(record) = state.get_known(crawl_id) else {
+        state.clear_pending_added_handoffs(crawl_id);
+        return (false, true);
+    };
+    let current_map = record.map;
+    let mut resolved: BTreeSet<ResolvedAddedKey> = BTreeSet::new();
+    let mut retry_live = Vec::new();
+    let mut withdrawn_target = Vec::new();
+    let mut lifecycle_cache: BTreeMap<RunId, Option<Lifecycle>> = BTreeMap::new();
+
+    for item in pending {
+        let key = resolved_added_key(&item);
+        let from_slot = current_map
+            .slots
+            .iter()
+            .find(|slot| slot.member == item.mv.from_member);
+        let to_slot = current_map
+            .slots
+            .iter()
+            .find(|slot| slot.member == item.mv.to_member);
+        match (from_slot, to_slot) {
+            (None, None) => {
+                resolved.insert(key);
+            }
+            (Some(_), None) => {
+                withdrawn_target.push(item);
+            }
+            (None, Some(_)) => {
+                if reconcile_withdrawn_source_item(peer, crawl_id, &current_map, &item).await {
+                    resolved.insert(key);
                 }
-            },
-            Err(error) => {
-                tracing::warn!(
-                    crawl_id = %crawl_id,
-                    source_run_id = %old_slot.run_id,
-                    from_member = %old_slot.member,
-                    map_epoch = new_map.map_epoch,
-                    %error,
-                    "`partition.drain_domains` failed during member addition"
-                );
+            }
+            (Some(_), Some(to)) => {
+                let to_lc = if let Some(cached) = lifecycle_cache.get(&to.run_id) {
+                    *cached
+                } else {
+                    let lc =
+                        read_partition_lifecycle(peer, &to.member, &to.peer_address, &to.run_id)
+                            .await;
+                    lifecycle_cache.insert(to.run_id.clone(), lc);
+                    lc
+                };
+                if let Some(lc) = to_lc
+                    && !matches!(lc, Lifecycle::Running | Lifecycle::Finished)
+                {
+                    // Target Partition was stopped, paused, aborted, or failed:
+                    // stop reconciling so durably held items stay explicitly
+                    // pending at recovery.
+                    resolved.insert(key);
+                    continue;
+                }
+                retry_live.push(item);
             }
         }
     }
-    for domain_key in held_for_new {
-        if !activated.contains(&domain_key) {
-            tracing::warn!(
-                crawl_id = %crawl_id,
-                target_run_id = %new_slot.run_id,
-                to_member = %new_slot.member,
-                domain = %domain_key,
-                map_epoch = new_map.map_epoch,
-                "domain was not acked during member-addition drain; leaving fenced on new Partition"
-            );
-        }
-    }
+
+    reconcile_drain_batch(
+        peer,
+        crawl_id,
+        &current_map,
+        &withdrawn_target,
+        true,
+        &mut resolved,
+    )
+    .await;
+    reconcile_drain_batch(
+        peer,
+        crawl_id,
+        &current_map,
+        &retry_live,
+        false,
+        &mut resolved,
+    )
+    .await;
+
+    let made_progress = !resolved.is_empty();
+    let has_remaining = if made_progress {
+        state.retain_pending_added_handoffs(crawl_id, |item| {
+            !resolved.contains(&resolved_added_key(item))
+        })
+    } else {
+        !state.pending_added_handoffs(crawl_id).is_empty()
+    };
+    (has_remaining, made_progress)
 }
 
 impl GroupMembershipHook for PartitionMembershipHook {
@@ -1901,6 +2457,7 @@ impl GroupMembershipHook for PartitionMembershipHook {
                 trace_publish_map(new_map.map_epoch);
                 state.persist_record_async(updated).await;
                 broadcast_publish_map(&ctx.peer, &record.crawl_id, &new_map, &hold_by_member).await;
+                state.wake_reconciler(&record.crawl_id);
             }
         })
     }

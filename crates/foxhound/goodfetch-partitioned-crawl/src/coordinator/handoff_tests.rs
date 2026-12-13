@@ -472,6 +472,7 @@ async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded
                         source_partition: 0,
                         map_epoch: 2,
                         moves: vec![drain_move(&source_run_id, &target_run_id)],
+                        reconcile_withdrawn_target: false,
                     })
                     .unwrap(),
                 )
@@ -644,6 +645,7 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
                         member: "worker-b".to_owned(),
                         domain_key: "moving.test".to_owned(),
                         map_epoch: 2,
+                        reconcile_withdrawn_source: false,
                     })
                     .unwrap(),
                 )
@@ -870,6 +872,7 @@ async fn commit_drained_domain_clears_held_incoming_so_emptied_partition_finishe
                         source_partition: 0,
                         map_epoch: 2,
                         moves: vec![drain_move(&source_run_id, &target_run_id)],
+                        reconcile_withdrawn_target: false,
                     })
                     .unwrap(),
                 )

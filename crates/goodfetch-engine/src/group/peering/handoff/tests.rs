@@ -250,6 +250,51 @@ fn adopt_runs_refuses_machine_bound_run_with_session_bound_to_machine() {
     });
 }
 
+async fn dead_peer_address() -> String {
+    let listener = listen_peer("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_address().unwrap().to_string();
+    drop(listener);
+    addr
+}
+
+fn assert_unreachable(
+    err: &crate::call_error::CallError,
+    expected_code: &str,
+    expected_prefix: &str,
+    context: &str,
+) {
+    assert_eq!(err.code(), expected_code, "unexpected {context} error code");
+    assert!(
+        err.message().starts_with(expected_prefix),
+        "unexpected {context} error: {}",
+        err.message()
+    );
+}
+
+async fn seed_adopter_home(kept: &crate::group::identity::KeptIdentity) -> TestEnv {
+    let adopter_env = TestEnv::new();
+    let adopter_home = Home::new(adopter_env.home().to_owned());
+    let adopter_store_path = adopter_home
+        .per_major(&identity().product_version)
+        .join(store::STORE.file());
+    std::fs::create_dir_all(adopter_store_path.parent().unwrap()).unwrap();
+    let adopter_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let adopter_store = UserStore::open(
+        adopter_store_path,
+        &store::STORE,
+        None,
+        Arc::clone(&adopter_owner),
+    );
+    assert!(
+        store::joined(&adopter_store, kept.clone(), LeadEpoch::new(1))
+            .await
+            .unwrap()
+    );
+    drop(adopter_store);
+    adopter_owner.wait().await;
+    adopter_env
+}
+
 /// Offline `runs adopt` dials keep `group_lead_unreachable` + Lead Daemon prose
 /// for Lead Daemon RPCs (`adopt_runs` lookup, `place_for_adopt`, and
 /// `KeptAdoptPeerClient::call_lead_extension`) while `call_member_extension`
@@ -259,39 +304,13 @@ fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
     goodfetch_test_support::runtime().block_on(async {
         let clock = clock_at(now());
         let lead = loopback::lead(clock, now() + Duration::from_hours(12)).await;
-
-        let dead_lead_listener = listen_peer("127.0.0.1:0").await.unwrap();
-        let dead_lead_addr = dead_lead_listener.local_address().unwrap().to_string();
-        drop(dead_lead_listener);
-
-        let dead_member_listener = listen_peer("127.0.0.1:0").await.unwrap();
-        let dead_member_addr = dead_member_listener.local_address().unwrap().to_string();
-        drop(dead_member_listener);
+        let dead_lead_addr = dead_peer_address().await;
+        let dead_member_addr = dead_peer_address().await;
 
         let (mut kept_b, cert_b) = lead.member("worker-b", now() + Duration::from_hours(12));
         lead.admit("worker-b", cert_b).await;
         kept_b.lead_address = dead_lead_addr.clone();
-
-        let adopter_env = TestEnv::new();
-        let adopter_home = Home::new(adopter_env.home().to_owned());
-        let adopter_store_path = adopter_home
-            .per_major(&identity().product_version)
-            .join(store::STORE.file());
-        std::fs::create_dir_all(adopter_store_path.parent().unwrap()).unwrap();
-        let adopter_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-        let adopter_store = UserStore::open(
-            adopter_store_path,
-            &store::STORE,
-            None,
-            Arc::clone(&adopter_owner),
-        );
-        assert!(
-            store::joined(&adopter_store, kept_b.clone(), LeadEpoch::new(1))
-                .await
-                .unwrap()
-        );
-        drop(adopter_store);
-        adopter_owner.wait().await;
+        let adopter_env = seed_adopter_home(&kept_b).await;
 
         let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
         let client = KeptAdoptPeerClient {
@@ -301,36 +320,34 @@ fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
             opening_timeout: timeout,
             lead_epoch: LeadEpoch::new(1),
         };
+        let lead_prefix = format!("No Lead Daemon answered at `{dead_lead_addr}`:");
+        let member_prefix = format!("No Group member answered at `{dead_member_addr}`:");
 
         let lead_ext_err = client
             .call_lead_extension("ext.lead".to_owned(), serde_json::json!({}))
             .await
             .expect_err("call_lead_extension to unreachable Lead must fail");
-        assert_eq!(lead_ext_err.code(), GROUP_LEAD_UNREACHABLE.name);
-        assert!(
-            lead_ext_err
-                .message()
-                .starts_with(&format!("No Lead Daemon answered at `{dead_lead_addr}`:")),
-            "unexpected call_lead_extension error: {}",
-            lead_ext_err.message()
+        assert_unreachable(
+            &lead_ext_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "call_lead_extension",
         );
 
         let member_ext_err = client
             .call_member_extension(
                 "worker-a".to_owned(),
-                dead_member_addr.clone(),
+                dead_member_addr,
                 "ext.member".to_owned(),
                 serde_json::json!({}),
             )
             .await
             .expect_err("call_member_extension to unreachable member must fail");
-        assert_eq!(member_ext_err.code(), GROUP_MEMBER_UNREACHABLE.name);
-        assert!(
-            member_ext_err.message().starts_with(&format!(
-                "No Group member answered at `{dead_member_addr}`:"
-            )),
-            "unexpected call_member_extension error: {}",
-            member_ext_err.message()
+        assert_unreachable(
+            &member_ext_err,
+            GROUP_MEMBER_UNREACHABLE.name,
+            &member_prefix,
+            "call_member_extension",
         );
 
         let place_err = place_for_adopt(
@@ -345,13 +362,11 @@ fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
         )
         .await
         .expect_err("place_for_adopt to unreachable Lead must fail");
-        assert_eq!(place_err.code(), GROUP_LEAD_UNREACHABLE.name);
-        assert!(
-            place_err
-                .message()
-                .starts_with(&format!("No Lead Daemon answered at `{dead_lead_addr}`:")),
-            "unexpected place_for_adopt error: {}",
-            place_err.message()
+        assert_unreachable(
+            &place_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "place_for_adopt",
         );
 
         let kept_vol = TestEnv::new();
@@ -366,13 +381,11 @@ fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
         )
         .await
         .expect_err("adopt_runs lookup against unreachable Lead must fail");
-        assert_eq!(adopt_err.code(), GROUP_LEAD_UNREACHABLE.name);
-        assert!(
-            adopt_err
-                .message()
-                .starts_with(&format!("No Lead Daemon answered at `{dead_lead_addr}`:")),
-            "unexpected adopt_runs error: {}",
-            adopt_err.message()
+        assert_unreachable(
+            &adopt_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "adopt_runs",
         );
     });
 }

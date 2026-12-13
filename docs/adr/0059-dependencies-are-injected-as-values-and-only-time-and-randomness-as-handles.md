@@ -10,7 +10,7 @@ The owner required every external dependency (time, network, storage, system ser
 
 Tokio's paused clock covers monotonic time and timers in one current-thread runtime, but "the `Instant` in std continues to work as normal", and nothing reaches wall time in another process. libfaketime "cannot work with statically linked binaries", so it can't reach the static musl binary (ADR 0024), and the hardened runtime of ADR 0039 ignores `DYLD_` variables.
 
-Decided in [Injection and determinism: time, randomness, storage, network and OS services](https://github.com/goodfetch/goodfetch/issues/274), on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) ([findings](https://github.com/goodfetch/goodfetch/blob/research/deterministic-testing/rnd/research/2026-10-13-deterministic-testing.md)). The rules every test follows are in `TESTING.md`.
+Decided in [Injection and determinism: time, randomness, storage, network and OS services](https://github.com/goodfetch/goodfetch/issues/274), on the facts of [Deterministic time, randomness, storage and OS services in a multi-process Tokio system](https://github.com/goodfetch/goodfetch/issues/264) ([findings](../../rnd/research/testing-and-ci/testing-domains-2026-10-13/2026-10-13-deterministic-testing.md)). The rules every test follows are in `TESTING.md`.
 
 ## Decision
 

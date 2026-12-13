@@ -43,7 +43,20 @@ pub(crate) enum Command {
         /// Optional path to write a JUnit XML report for the `chromium-build` tier.
         #[arg(long)]
         junit: Option<PathBuf>,
+        /// Optional paired Goodfetch Chromium vs Control build performance delta
+        /// fixture (`Crossbench`, `Browsertime`/`Playwright`, `1`/`8`/`16`-page
+        /// `sum(PSS)`), evaluated only when `chromium/manifest.json` is non-empty.
+        #[arg(long)]
+        perf_delta: Option<PathBuf>,
+        /// Enforcement mode for `--perf-delta` (`informational` default during
+        /// Area 8 bring-up; `blocking` for owner promotion under `#4688` / `D6`).
+        #[arg(long, value_enum, default_value_t = super::perf_delta::GateMode::Informational)]
+        perf_delta_mode: super::perf_delta::GateMode,
     },
+    /// On-demand paired Goodfetch Chromium vs same-revision Control build
+    /// performance delta evaluation (`Crossbench`, `Browsertime`/`Playwright`,
+    /// multi-process `sum(PSS)` at `1`/`8`/`16` pages; ADR 0074, `D6`).
+    PerfDelta(super::perf_delta::Arguments),
 }
 
 #[derive(Default, Deserialize)]
@@ -99,6 +112,8 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             event,
             attestations,
             junit,
+            perf_delta,
+            perf_delta_mode,
         } => {
             let (build_hash, test_hash) = input_tree_hashes(root)?;
             output::line(&format!("build_inputs={build_hash}"));
@@ -108,7 +123,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 output::line("verdict=pass");
                 output::line("fast_path=empty-manifest");
                 if let Some(junit_path) = junit {
-                    write_junit(
+                    super::write_junit(
                         &environment.path(junit_path),
                         "fast-path-empty-manifest",
                         None,
@@ -120,7 +135,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 Some(path) => read_attestations(&environment.path(path))?,
                 None => fetch_github_attestations(&manifest.builds),
             };
-            let findings = verify_builds(
+            let mut findings = verify_builds(
                 root,
                 &manifest.builds,
                 &attestations,
@@ -128,11 +143,32 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 &test_hash,
                 event,
             );
+            if let Some(perf_path) = perf_delta {
+                let report = super::perf_delta::evaluate_file(
+                    root,
+                    &environment.path(perf_path),
+                    *perf_delta_mode,
+                    super::perf_delta::DEFAULT_TOST_MARGIN_PCT,
+                )?;
+                super::perf_delta::print_summary(&report);
+                let perf_findings = super::perf_delta::regression_findings(&report);
+                match *perf_delta_mode {
+                    super::perf_delta::GateMode::Blocking => findings.extend(perf_findings),
+                    super::perf_delta::GateMode::Informational => {
+                        for finding in &perf_findings {
+                            output::line(&format!(
+                                "informational_regression: {} ({}): {}",
+                                finding.kind, finding.subject, finding.message
+                            ));
+                        }
+                    }
+                }
+            }
             if findings.is_empty() {
                 output::line("verdict=pass");
                 output::line("fast_path=hit");
                 if let Some(junit_path) = junit {
-                    write_junit(&environment.path(junit_path), "fast-path", None)?;
+                    super::write_junit(&environment.path(junit_path), "fast-path", None)?;
                 }
                 Ok(ExitCode::SUCCESS)
             } else {
@@ -144,11 +180,12 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                     .collect::<Vec<_>>()
                     .join("; ");
                 if let Some(junit_path) = junit {
-                    write_junit(&environment.path(junit_path), "fast-path", Some(&summary))?;
+                    super::write_junit(&environment.path(junit_path), "fast-path", Some(&summary))?;
                 }
                 Ok(check::report(&findings))
             }
         }
+        Command::PerfDelta(arguments) => super::perf_delta::run(arguments, environment),
     }
 }
 
@@ -446,34 +483,4 @@ fn executable_mode(path: &Path) -> Result<&'static str> {
 #[cfg(not(unix))]
 fn executable_mode(_path: &Path) -> Result<&'static str> {
     Ok("100644")
-}
-
-fn write_junit(path: &Path, name: &str, failure: Option<&str>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let (failures, body) = match failure {
-        None => (
-            0,
-            format!("    <testcase classname=\"chromium-build\" name=\"{name}\" time=\"0.0\"/>\n"),
-        ),
-        Some(message) => {
-            let escaped = message
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;");
-            (
-                1,
-                format!(
-                    "    <testcase classname=\"chromium-build\" name=\"{name}\" time=\"0.0\">\n      <failure message=\"{escaped}\"/>\n    </testcase>\n"
-                ),
-            )
-        }
-    };
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"1\" failures=\"{failures}\">\n  <testsuite name=\"chromium-build\" tests=\"1\" failures=\"{failures}\">\n{body}  </testsuite>\n</testsuites>\n"
-    );
-    std::fs::write(path, xml).with_context(|| format!("writing {}", path.display()))
 }

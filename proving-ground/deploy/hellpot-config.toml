@@ -1,0 +1,16 @@
+# HellPot v0.5.4 slow-drip HTTP stream tarpit configuration (#4639):
+# Listens strictly on loopback (127.0.0.1:8928) behind cloudflared for
+# `/hellpot/trap/*`.
+[http]
+bind_addr = "127.0.0.1"
+bind_port = "8928"
+use_unix_socket = false
+router.catchall = true
+
+[performance]
+restrict_concurrency = true
+max_workers = 64
+
+[logger]
+use_colors = false
+nocolor = true

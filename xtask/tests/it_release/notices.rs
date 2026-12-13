@@ -587,3 +587,51 @@ reason = "no longer locked"
         outcome.stderr
     );
 }
+
+#[test]
+fn proving_ground_detectors_manifest_passes_with_mit_and_fails_on_disallowed_license() {
+    let workspace = installed_workspace();
+    let manifest = br#"
+set = "proving-ground-detectors"
+
+[[input]]
+name = "fpscanner"
+version = "1.0.8"
+license = "MIT"
+source = "https://registry.npmjs.org/fpscanner/-/fpscanner-1.0.8.tgz"
+sha256 = "75abba497a00625ed053ce7a0bc9353fa5d5c9859cc67438141fe83d8d0946b2"
+use = "unmodified"
+"#;
+    workspace.write("proving-ground/third-party.toml", manifest);
+
+    let passing = workspace.xtask(&["notices", "--out", "target/notices.json"]);
+    assert_eq!(
+        (passing.findings(), passing.code),
+        (vec![], 0),
+        "{}",
+        passing.stderr
+    );
+    let inv = inventory(&workspace);
+    let entry = notice(&inv, "proving-ground-detectors", "fpscanner");
+    assert_eq!(entry["license"], "MIT");
+    assert_eq!(entry["version"], "1.0.8");
+
+    workspace.edit(
+        "proving-ground/third-party.toml",
+        r#"license = "MIT""#,
+        r#"license = "AGPL-3.0""#,
+    );
+    let failing = workspace.xtask(&["notices"]);
+    assert_eq!(
+        (failing.findings(), failing.code),
+        (
+            vec![finding(
+                "gpl-embedded",
+                "proving-ground-detectors fpscanner@1.0.8"
+            )],
+            1
+        ),
+        "{}",
+        failing.stderr
+    );
+}

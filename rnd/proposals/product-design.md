@@ -118,7 +118,7 @@ The product's character comes from the **timeline linked to evidence**, not from
 
 ### shadcn and behavior
 
-Candidate components: navigation/sidebar, resizable panels, data table, tabs, dialog/sheet, command palette, forms, select, progress, tooltip and notifications. They are composed around the product contracts; a base component does not prove the accessibility of the final application. [shadcn/ui](https://ui.shadcn.com/docs), [React](https://react.dev/learn), [console options](../research/2026-10-07-product-platform-options.md).
+Candidate components: navigation/sidebar, resizable panels, data table, tabs, dialog/sheet, command palette, forms, select, progress, tooltip and notifications. They are composed around the product contracts; a base component does not prove the accessibility of the final application. [shadcn/ui](https://ui.shadcn.com/docs), [React](https://react.dev/learn), [console options](../research/market-and-cloud/archive/2026-10-07-product-platform-options.md).
 
 Review of the design stance: keep states and actions comparable across lists, timeline and repair; remove statistics and accents that do not help decide. Tokens do not replace checking the mockup at different sizes.
 
@@ -128,7 +128,7 @@ SwiftUI for window, sidebar, lists, inspector and commands; AppKit when needed f
 
 App and daemon share plans/states via a local contract; closing the window is not equivalent to stopping the engine. The user chooses whether runs continue, sees background activity and can stop/drain. Sleep/wake triggers health/reconnect and reconciliation if necessary; the CDP socket is not assumed to have survived.
 
-Mac-specific features: Keychain, file picker and destination permissions, notifications for run/decision, shortcuts, command menu, management of local identities and a signed/notarized engine. A permanent launch agent is activated by explicit choice and through the system mechanism. The cloud uses the same business views, with its context visible. [Apple sources and constraints](../research/2026-10-07-product-platform-options.md).
+Mac-specific features: Keychain, file picker and destination permissions, notifications for run/decision, shortcuts, command menu, management of local identities and a signed/notarized engine. A permanent launch agent is activated by explicit choice and through the system mechanism. The cloud uses the same business views, with its context visible. [Apple sources and constraints](../research/market-and-cloud/archive/2026-10-07-product-platform-options.md).
 
 ## 9. UI states and qualification
 

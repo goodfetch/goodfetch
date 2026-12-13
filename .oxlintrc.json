@@ -185,6 +185,7 @@
     "ci/proofs/**",
     "crates/goodfetch-clean-up-rules/stand-ins/**",
     "crates/goodfetch-clean-up-rules/consent/autoconsent/**",
+    "proving-ground/pages/access/detectors/vendor/**",
     "xtask/tests/fixtures/codegen-forms/forms.types.ts",
     "xtask/tests/fixtures/no-retry/src/sample.test.ts"
   ]

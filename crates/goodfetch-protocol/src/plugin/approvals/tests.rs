@@ -150,7 +150,7 @@ fn any_permission() -> impl Strategy<Value = Permission> {
         }),
         Just(Permission::Direct),
         Just(Permission::TargetConnections),
-        Just(Permission::Unblocker),
+        Just(Permission::RemoteFetchVendor),
         word.prop_map(|image| Permission::BridgeSink { image }),
     ]
 }
@@ -194,20 +194,20 @@ fn target_connections_approval_states_outside_effects_check() {
     approved.approve(&Permission::TargetConnections);
     assert!(approved.covers(&Permission::TargetConnections));
     assert!(!approved.covers(&Permission::Direct));
-    assert!(!approved.covers(&Permission::Unblocker));
+    assert!(!approved.covers(&Permission::RemoteFetchVendor));
 }
 
 /// Covers: story:7-234
 #[test]
-fn unblocker_fetch_backend_approval_states_vendor_limit() {
-    let unblocker_manifest = PluginManifest::read(
+fn remote_fetch_vendor_approval_states_vendor_limit() {
+    let vendor_manifest = PluginManifest::read(
         json!({
             "manifest_version": "0.1",
-            "name": "vendor-unblocker",
+            "name": "vendor-fetch",
             "version": "1.0.0",
             "kinds": ["fetch"],
             "protocol": { "min": "0.1", "max": "0.1" },
-            "entrypoint": "vendor-unblocker",
+            "entrypoint": "vendor-fetch",
             "network_level": "none",
             "spend": {
                 "pages": { "max_per_call": 1, "price": "0.002 USD" },
@@ -216,13 +216,31 @@ fn unblocker_fetch_backend_approval_states_vendor_limit() {
         .to_string()
         .as_bytes(),
     )
-    .expect("the unblocker Fetch backend manifest reads");
+    .expect("the remote-fetch-vendor Fetch backend manifest reads");
 
     assert_eq!(
-        Permission::needed_by(&unblocker_manifest),
-        vec![Permission::Unblocker]
+        Permission::needed_by(&vendor_manifest),
+        vec![Permission::RemoteFetchVendor]
     );
-    let statement = stated(Permission::Unblocker);
+    assert_eq!(Permission::RemoteFetchVendor.field(), "remote_fetch_vendor");
+    assert_eq!(
+        serde_json::to_value(Permission::RemoteFetchVendor).expect("serializes"),
+        json!({ "permission": "remote_fetch_vendor" })
+    );
+    assert!(
+        serde_json::from_value::<Permission>(json!({ "permission": "unblocker" })).is_err(),
+        "legacy `unblocker` wire key must be rejected under pre-release rules"
+    );
+    assert!(
+        serde_json::from_value::<Approvals>(json!({ "unblocker": true })).is_err(),
+        "legacy `approved.unblocker` key must be rejected under pre-release rules"
+    );
+
+    let statement = stated(Permission::RemoteFetchVendor);
+    assert_eq!(
+        statement.lets,
+        "delegate fetch calls to a remote fetch vendor under your vendor account and key"
+    );
     assert!(
         statement
             .cannot_check
@@ -237,11 +255,15 @@ fn unblocker_fetch_backend_approval_states_vendor_limit() {
     );
 
     let mut approved = Approvals::default();
-    assert!(!approved.covers(&Permission::Unblocker));
-    approved.approve(&Permission::Unblocker);
-    assert!(approved.covers(&Permission::Unblocker));
+    assert!(!approved.covers(&Permission::RemoteFetchVendor));
+    approved.approve(&Permission::RemoteFetchVendor);
+    assert!(approved.covers(&Permission::RemoteFetchVendor));
     assert!(!approved.covers(&Permission::TargetConnections));
     assert!(!approved.covers(&Permission::Direct));
+    assert_eq!(
+        serde_json::to_value(&approved).expect("serializes"),
+        json!({ "remote_fetch_vendor": true })
+    );
 }
 
 /// Covers: story:7-215

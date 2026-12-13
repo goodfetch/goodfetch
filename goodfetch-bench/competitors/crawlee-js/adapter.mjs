@@ -36,14 +36,59 @@ function isDisallowed(pathname, rules) {
   return false;
 }
 
+const HANDLED_ITEM = "article.item";
+const HANDLED_FIELDS = {
+  title: ["title"],
+  name: [`${HANDLED_ITEM} > h1.name`],
+  id: [HANDLED_ITEM, "data-id"],
+  home: ["nav > a", "href"],
+  home_label: ["nav > a"],
+  header: ["header > p"],
+  nav: ["nav > p"],
+  footer: ["footer > p"],
+  first_child: ["ul.pages > li:nth-child(1) > a", "href"],
+  first_child_name: ["ul.pages > li:nth-child(1) > a"],
+  second_child: ["ul.pages > li:nth-child(2) > a", "href"],
+  second_child_name: ["ul.pages > li:nth-child(2) > a"],
+  ...Object.fromEntries(
+    Array.from({ length: 8 }, (_, index) => [
+      `paragraph_${index + 1}`,
+      [`${HANDLED_ITEM} > p:nth-of-type(${index + 1})`],
+    ]),
+  ),
+};
+
+function collapseWhitespace(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function extractHandledFields($) {
+  const fields = {};
+  for (const [name, [selector, attribute]] of Object.entries(HANDLED_FIELDS)) {
+    const el = $(selector).first();
+    if (el.length === 0) {
+      fields[name] = null;
+    } else if (attribute !== undefined) {
+      const raw = el.attr(attribute);
+      fields[name] = raw === undefined ? null : collapseWhitespace(raw);
+    } else {
+      fields[name] = collapseWhitespace(el.text());
+    }
+  }
+  return fields;
+}
+
 async function runTrial(spec) {
   const started = performance.now();
+  const isHandled = spec.scenario === "handled";
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));
   const respectRobots = Boolean(spec.respect_robots);
   const robotsCache = new Map();
   const items = [];
   const seen = new Set();
+  let firstResultMs = null;
+  let lastConsumedMs = null;
 
   async function allowedByRobots(rawUrl) {
     if (!respectRobots) return true;
@@ -68,10 +113,21 @@ async function runTrial(spec) {
       maxRequestRetries: 0,
       async requestHandler({ request, $, body, enqueueLinks, response }) {
         const status = response?.statusCode ?? 200;
-        const url = request.url;
-        if (status === 200 && !seen.has(url) && items.length < targetPages) {
+        const url = request.loadedUrl ?? request.url;
+        if ((status === 200 || status >= 400) && items.length < targetPages) {
+          seen.add(request.url);
           seen.add(url);
-          const title = $("title").first().text().replace(/\s+/g, " ").trim() || undefined;
+          const nowMs = performance.now() - started;
+          if (firstResultMs === null) firstResultMs = nowMs;
+          lastConsumedMs = nowMs;
+          const fields = isHandled && status === 200 ? extractHandledFields($) : undefined;
+          const title = isHandled
+            ? typeof fields?.title === "string"
+              ? fields.title
+              : undefined
+            : spec.extract_main_content
+              ? $("title").first().text().replace(/\s+/g, " ").trim() || undefined
+              : undefined;
           const mainText = spec.extract_main_content
             ? $("article, main").first().text().replace(/\s+/g, " ").trim()
             : undefined;
@@ -80,6 +136,11 @@ async function runTrial(spec) {
             status,
             title,
             main_text: mainText,
+            ...(isHandled
+              ? { format: "fields", fields }
+              : spec.extract_main_content
+                ? { format: "text" }
+                : {}),
             bytes: Buffer.byteLength(body ?? ""),
           });
         }
@@ -126,6 +187,14 @@ async function runTrial(spec) {
   }
   await crawler.teardown();
 
+  const closeCompletedMs = performance.now() - started;
+  const steadyRatePerSec =
+    items.length >= 2 &&
+    firstResultMs !== null &&
+    lastConsumedMs !== null &&
+    lastConsumedMs > firstResultMs
+      ? (items.length - 1) / ((lastConsumedMs - firstResultMs) / 1000)
+      : null;
   const ok = items.length >= targetPages;
   return {
     ok,
@@ -133,7 +202,13 @@ async function runTrial(spec) {
     pages_fetched: items.length,
     items,
     browser_launched: false,
-    elapsed_ms: performance.now() - started,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: steadyRatePerSec,
+    },
   };
 }
 

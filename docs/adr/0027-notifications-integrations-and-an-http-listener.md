@@ -10,7 +10,7 @@ Workflow tools force one change to ADR 0024. n8n's verification rules forbid run
 
 Apify, Firecrawl, Bright Data and ScrapingBee all ship verified n8n nodes, Make apps and Zapier apps. Users' most frequent complaint is a run that looks green but delivered nothing, which is what Notifications and per-page events address. Decided in [Export connectors and integrations catalog](https://github.com/goodfetch/goodfetch/issues/88).
 
-Evidence: [workflow tools, Airbyte and AI loaders](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/b1-integrations.md) and [notification channels](https://github.com/goodfetch/goodfetch/blob/research/sinks-integrations-catalog/rnd/research/2026-10-11-sinks-integrations/a3-notify-vendors.md).
+Evidence: [workflow tools, Airbyte and AI loaders](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/b1-integrations.md) and [notification channels](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-10-11-sinks-integrations/a3-notify-vendors.md).
 
 ## Considered Options
 

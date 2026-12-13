@@ -904,11 +904,15 @@ impl Site {
 
     /// What the pages of `task` reported beyond having run: each a finding,
     /// since a page's script reports only what must not have worked.
+    /// Structured Rung 1 detector reports (`access::DETECTOR_REPORT_CHECK`)
+    /// are graded differentially by `access::judge` instead.
     fn reported(&self, task: &str) -> Vec<Finding> {
         self.observations
             .reports_of(task)
             .into_iter()
-            .filter(|report| report.check != observation::RAN)
+            .filter(|report| {
+                report.check != observation::RAN && report.check != access::DETECTOR_REPORT_CHECK
+            })
             .map(|report| Finding {
                 check: report.check,
                 at: report.page,

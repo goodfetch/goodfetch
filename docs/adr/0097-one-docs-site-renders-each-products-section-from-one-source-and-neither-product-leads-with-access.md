@@ -10,7 +10,7 @@ ADR 0084 made Collie and Foxhound two Products under the Goodfetch brand, Foxhou
 
 ADR 0030's site at `goodfetch.dev/docs` gets a section per Product, `/docs/collie/` and `/docs/foxhound/`. Each section is rendered from one source with its own Product's names, so Foxhound's docs contain Collie's as its executable contains Collie's code. A chooser at the docs root asks one question. Each Product leads with what Goodfetch guarantees and runs locally, never with stealth or access. Migration guides follow every leader the SDK API was judged against and every parity reference of ADR 0037, and ADR 0035's wording policy reaches every text published about either Product, under a check.
 
-The [docs-site, migration-guide and stealth-wording research](https://github.com/goodfetch/goodfetch/blob/research/docs-positioning/rnd/research/2026-10-15-docs-positioning.md) found, on 2026-10-15:
+The [docs-site, migration-guide and stealth-wording research](../../rnd/research/market-and-cloud/2026-10-15-docs-positioning.md) found, on 2026-10-15:
 - **Vendors join several products' docs under one shell.**
   - Crawlee runs two Docusaurus builds on one domain, joined by a switcher.
   - Astral runs three MkDocs builds under `docs.astral.sh`.
@@ -22,8 +22,8 @@ The [docs-site, migration-guide and stealth-wording research](https://github.com
 - **Stealth tools put detection-defeat words in their registry metadata.** Examples: "Undetected", `cloudflare-bypass`, `anti-bot`. Camoufox's registry text says only "fingerprint".
 
 Decided in [Docs site and positioning of two Products](https://github.com/goodfetch/goodfetch/issues/499), on the map [Goodfetch products: Collie and Foxhound as separately installable products](https://github.com/goodfetch/goodfetch/issues/447), by the agent on the owner's delegation of 2026-10-14 ([round 1](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6181529601), [grilling record](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6181537258), [first addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189095221), [second addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189273442), [third addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189439625), [fourth addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189609030), [fifth addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189891111), [sixth addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6189910256), [seventh addendum](https://github.com/goodfetch/goodfetch/issues/499#issuecomment-6190078367)). It builds on ADR 0087 (what each executable embeds), ADR 0088 (what Collie carries), ADR 0089 (lending a page and borrowing a crawler's), ADR 0090 (names and the Product version), ADR 0094 (which Product's executable a test runs on), ADR 0095 (the catalog's mark and the shared client packages) and ADR 0096 (what the Browser host and Goodfetch Cloud run), and also on:
-- the [browser-automation products research](https://github.com/goodfetch/goodfetch/blob/research/browser-automation-products/rnd/research/2026-10-14-browser-automation-products.md);
-- the [naming and packaging research](https://github.com/goodfetch/goodfetch/blob/research/product-packaging-and-names/rnd/research/2026-10-14-product-packaging-and-names.md) §5;
+- the [browser-automation products research](../../rnd/research/competition/2026-10-14-browser-automation-products.md);
+- the [naming and packaging research](../../rnd/research/market-and-cloud/2026-10-14-product-packaging-and-names.md) §5;
 - the stealth legal note of 2026-10-10, now kept in a private record (ADR 0150).
 
 ## Decision

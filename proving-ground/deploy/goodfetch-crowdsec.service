@@ -1,0 +1,26 @@
+# CrowdSec v1.8.3 local LAPI + local AppSec (#4639):
+# Runs strictly on loopback (`127.0.0.1:8080` LAPI, `127.0.0.1:7422` AppSec)
+# with zero external CAPI enrollment or telemetry, and confines writes to
+# `/etc/crowdsec` and `/var/lib/crowdsec`. Both the LAPI server and the local
+# security engine/AppSec acquisition listener run (never `-no-cs`).
+[Unit]
+Description=CrowdSec v1.8.3 local LAPI and AppSec for Goodfetch Proving ground
+After=network-online.target goodfetch-proving-ground.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/goodfetch-proving-ground/crowdsec -c /etc/crowdsec/config.yaml
+Environment=CROWDSEC_LAPI_BIND=127.0.0.1:8080
+Environment=CROWDSEC_APPSEC_BIND=127.0.0.1:7422
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+ReadWritePaths=/etc/crowdsec /var/lib/crowdsec
+
+[Install]
+WantedBy=multi-user.target

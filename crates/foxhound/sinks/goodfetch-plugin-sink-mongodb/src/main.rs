@@ -6,19 +6,15 @@
 //! equals `goodfetch-plugin-protocol`. All diagnostic logs go to stderr via
 //! `tracing`; stdout carries strictly newline-delimited JSON-RPC 2.0 frames.
 
-mod error;
-mod mongo;
-mod protocol;
-
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use goodfetch_plugin_sink_mongodb::error::StartupError;
+use goodfetch_plugin_sink_mongodb::mongo::{DEFAULT_TARGET, MongoBackend, MongoConfig};
+use goodfetch_plugin_sink_mongodb::protocol;
 use goodfetch_protocol::plugin::{COOKIE, COOKIE_VARIABLE};
 use secrecy::SecretString;
 use tracing_subscriber::EnvFilter;
-
-use crate::error::StartupError;
-use crate::mongo::{DEFAULT_TARGET, MongoBackend, MongoConfig};
 
 /// Environment variable supplying the resolved MongoDB connection URI.
 const ENV_DESTINATION: &str = "GOODFETCH_SINK_DESTINATION";

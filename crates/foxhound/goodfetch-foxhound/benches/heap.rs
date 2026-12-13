@@ -13,6 +13,11 @@
 //!
 //! `admit_seeds`: the allocations of a crawl's seed admission, a thousand
 //! seeds the Run's start admits through the crawl's Run state (#2167).
+//!
+//! `residual`: whole-process diagnostic isolation cells (#4792) that keep
+//! `crawl::in_memory_pages` (and its 2× ceiling / Exception X3) untouched while
+//! separating fixed process setup, small-page per-page overhead, streaming
+//! links-only, text extraction, and Markdown extraction (#4696 overlap only).
 #![expect(clippy::disallowed_methods, reason = "benchmark harness, ADR 0071")]
 
 #[expect(
@@ -23,8 +28,10 @@ mod scenarios;
 
 use std::hint::black_box;
 
+use goodfetch_engine::metrics::Metrics;
 use gungraun::prelude::*;
 use gungraun::{Dhat, EntryPoint, Tool};
+use scenarios::ResidualDiagnostic;
 
 #[library_benchmark(
     config = LibraryBenchmarkConfig::default()
@@ -69,6 +76,86 @@ fn admit_seeds(links: Vec<String>) -> usize {
 
 library_benchmark_group!(name = seeds, benchmarks = admit_seeds);
 
+fn run_residual(kind: ResidualDiagnostic, expect_full_body: bool) -> usize {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let crawled = scenarios::crawl_diagnostic(
+        home.path(),
+        std::time::UNIX_EPOCH,
+        0,
+        kind,
+        Metrics::default(),
+    );
+    if expect_full_body {
+        assert_eq!(
+            crawled.body_bytes,
+            scenarios::body_bytes(),
+            "invariant: the site sends each body once"
+        );
+    }
+    assert_eq!(
+        crawled.attempts,
+        u64::try_from(scenarios::PAGES.len() + 1).unwrap_or(u64::MAX),
+        "the site serves each page to one attempt"
+    );
+    black_box(crawled.records.len())
+}
+
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Dhat::default().entry_point(EntryPoint::None))
+)]
+fn fixed_setup() -> u64 {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    black_box(scenarios::fixed_setup(
+        home.path(),
+        std::time::UNIX_EPOCH,
+        0,
+    ))
+}
+
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Dhat::default().entry_point(EntryPoint::None))
+)]
+fn small_pages() -> usize {
+    run_residual(ResidualDiagnostic::SmallPages, false)
+}
+
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Dhat::default().entry_point(EntryPoint::None))
+)]
+fn links_only() -> usize {
+    run_residual(ResidualDiagnostic::LinksOnlyStreaming, true)
+}
+
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Dhat::default().entry_point(EntryPoint::None))
+)]
+fn text_format() -> usize {
+    run_residual(ResidualDiagnostic::TextFormat, true)
+}
+
+#[library_benchmark(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Dhat::default().entry_point(EntryPoint::None))
+)]
+fn markdown_format() -> usize {
+    run_residual(ResidualDiagnostic::MarkdownFormat, true)
+}
+
+library_benchmark_group!(
+    name = residual,
+    benchmarks = [
+        fixed_setup,
+        small_pages,
+        links_only,
+        text_format,
+        markdown_format
+    ]
+);
+
 // BoringSSL, which goodfetch-page's egress relay links, brings libstdc++,
 // whose emergency exception pool is allocated while the loader starts the
 // process, on a stack DHAT unwinds into frames with no location, which
@@ -78,5 +165,5 @@ main!(
     config = LibraryBenchmarkConfig::default()
         .default_tool(Tool::DHAT)
         .env("GLIBCXX_TUNABLES", "glibcxx.eh_pool.obj_count=0"),
-    library_benchmark_groups = [crawl, seeds]
+    library_benchmark_groups = [crawl, seeds, residual]
 );

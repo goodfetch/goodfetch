@@ -687,18 +687,21 @@ fn hidden_text_removed(
 }
 
 /// Under each value of `extraction.removal_share`, Provenance records the
-/// share of `/hiding`'s and `/removal`'s main content their removal took
-/// and how it was measured: by default the estimate, the text removed over
-/// that text plus the main content left, which is never below the exact
-/// share `exact` measures; both leave `/hiding`'s removal unflagged and flag
-/// `/removal`'s.
+/// share of `/hiding`'s and `/removal`'s Main content their removal took
+/// and how it was measured: by default `estimate` (the approximate ratio
+/// `removed_text / (removed_text + after)` without a second read, which can
+/// understate or overstate actual Main content loss); under `exact`, the
+/// selected Extractor's Main content lengths on the untouched and cleaned
+/// documents at the cost of an extra untouched-page read (comparing lengths
+/// only and flagging strictly above 20%). Both leave `/hiding`'s removal
+/// unflagged and flag `/removal`'s.
 fn removal_share_measures(
     connection: &mut Connection,
     target: &EngineTarget,
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let mut shares = Vec::new();
+    let mut records = Vec::new();
     for (measure, settings) in [
         ("estimate", json!({})),
         (
@@ -723,6 +726,9 @@ fn removal_share_measures(
                     line["share"].as_f64().unwrap_or(-1.0),
                     line["share_measure"].clone(),
                     line["flagged"].clone(),
+                    line["removed_text"].as_u64(),
+                    line["main_content"]["before"].as_u64(),
+                    line["main_content"]["after"].as_u64(),
                 )
             })
         });
@@ -730,28 +736,42 @@ fn removal_share_measures(
             format!("under `{measure}`, Provenance records each share as measured by `{measure}`"),
             [&hiding, &removal].iter().all(|line| {
                 line.as_ref()
-                    .is_some_and(|(_, named, _)| *named == json!(measure))
+                    .is_some_and(|(_, named, ..)| *named == json!(measure))
             }),
         );
         checks.check(
-            format!("under `{measure}`, `/hiding`'s removal is unflagged and `/removal`'s flagged, over a fifth"),
-            hiding.as_ref().is_some_and(|(_, _, flagged)| *flagged == json!(false))
-                && removal.as_ref().is_some_and(|(share, _, flagged)| {
+            format!("under `{measure}`, `/hiding`'s removal is unflagged and `/removal`'s flagged, strictly above 20%"),
+            hiding
+                .as_ref()
+                .is_some_and(|(share, _, flagged, ..)| *flagged == json!(false) && *share <= 0.2)
+                && removal.as_ref().is_some_and(|(share, _, flagged, ..)| {
                     *flagged == json!(true) && *share > 0.2
                 }),
         );
-        shares.push([
-            hiding.map(|(share, ..)| share),
-            removal.map(|(share, ..)| share),
-        ]);
+        records.push([hiding, removal]);
     }
     checks.check(
-        "each page's estimated share is at least its exact share",
-        shares.len() == 2
-            && shares[0]
-                .iter()
-                .zip(&shares[1])
-                .all(|(estimate, exact)| matches!((estimate, exact), (Some(estimate), Some(exact)) if estimate >= exact)),
+        "under `estimate`, `main_content.before` uses the approximate `after + removed_text` formula",
+        records.first().is_some_and(|pages| {
+            pages.iter().all(|page| {
+                matches!(
+                    page,
+                    Some((_, _, _, Some(removed_text), Some(before), Some(after)))
+                        if *before == *after + *removed_text
+                )
+            })
+        }),
+    );
+    checks.check(
+        "under `exact`, the extra untouched-page read records measured Main content lengths before and after",
+        records.get(1).is_some_and(|pages| {
+            pages.iter().all(|page| {
+                matches!(
+                    page,
+                    Some((_, _, _, _, Some(before), Some(after))) if *before > *after
+                )
+            })
+        }),
     );
     Ok(())
 }

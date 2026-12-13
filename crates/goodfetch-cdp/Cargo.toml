@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/scenarios.rs is a module of the bench targets, not a target.
+autobenches = false
 
 [dependencies]
 bytes.workspace = true
@@ -21,11 +23,29 @@ tracing.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
+goodfetch-runtime.workspace = true
 goodfetch-test-support.workspace = true
+gungraun.workspace = true
+mimalloc.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["rt", "test-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
+
+# On-demand high-rate CDP event-storm benchmark (10k-50k events/s) exercising
+# bounded subscriber queue limits and SubscriptionEnd::FellBehind handling.
+[[example]]
+name = "cdp-event-storm"
+path = "examples/event_storm.rs"
 
 [lints]
 workspace = true

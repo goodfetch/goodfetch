@@ -2,8 +2,9 @@
 //! page's document, such as its main content as Markdown, through
 //! [`formats`] over the document serialized with its URL and base URL. The
 //! main content is the [`Extractor`] `content.extractor` chose, dom-smoothie
-//! by default or rs-trafilatura, and the Markdown htmd's, with ADR 0007's
-//! two fixes. Its own crate because it is the Extractor Plugin kind's seam
+//! by default or rs-trafilatura, and the Markdown converter walks the parsed
+//! DOM directly with ADR 0007's two fixes. Its own crate because it is the
+//! Extractor Plugin kind's seam
 //! (STYLE.md, reason 4; ADR 0033) and pulls heavy parsers nothing else
 //! needs. Pure over its input: no I/O, no clock, and no Foxhound type, so a
 //! Collie page and a Foxhound handler's page read alike (ADRs 0087, 0088).

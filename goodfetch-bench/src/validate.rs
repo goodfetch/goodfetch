@@ -1083,11 +1083,45 @@ fn check_collie_smoke_same_work(
             return false;
         }
     } else {
-        // External unguarded competitors (e.g. native Puppeteer) are not required
-        // to enforce Collie's ADR 0085 forced-dispatch UniqueTarget guarantee to
-        // pass adapter validation; `witness/action.rs` still records
-        // `forced_dispatch_contract_ok = false` and `can_win = false` for compare
-        // and release gates.
+        // External unguarded competitors (e.g. native Puppeteer) are exempt ONLY
+        // from ADR 0085 `ForcedDispatchGuarantee::UniqueTarget` violations on
+        // persistent-duplicate tasks (`actionability/9`); `witness/action.rs`
+        // still records `forced_dispatch_contract_ok = false` and `can_win = false`
+        // for compare and release gates. We STILL enforce valid observations,
+        // `InitiatedNavigationCommitted` (and all other forced-dispatch
+        // guarantees), zero `tool_failed`, verified expected-success tasks, and
+        // zero `false_success` on non-overlay expected-success tasks
+        // (`actionability/1`, `actionability/20`).
+        let persistent_dup_tasks: BTreeSet<&str> = action_verdict
+            .task_outcomes
+            .iter()
+            .filter(|o| {
+                o.expectation
+                    == crate::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
+            })
+            .map(|o| o.task.as_str())
+            .collect();
+        let disallowed_forced: Vec<&crate::collie_actions::ForcedDispatchViolation> =
+            action_verdict
+                .forced_violations
+                .iter()
+                .filter(|v| {
+                    !(v.guarantee == crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
+                        && v.task
+                            .as_deref()
+                            .is_some_and(|t| persistent_dup_tasks.contains(t)))
+                })
+                .collect();
+        let core_expected_success_failed: Vec<&str> = action_verdict
+            .task_outcomes
+            .iter()
+            .filter(|o| {
+                matches!(o.task.as_str(), "actionability/1" | "actionability/20")
+                    && o.kind
+                        != crate::collie_actions::ActionTaskOutcomeKind::ExpectedSuccessVerified
+            })
+            .map(|o| o.task.as_str())
+            .collect();
         let observations_valid = action_verdict.eligibility.is_eligible()
             && action_verdict.totals.invalid_observation == 0
             && action_verdict.unexpected_tasks.is_empty()
@@ -1099,6 +1133,23 @@ fn check_collie_smoke_same_work(
                     "action witness observation validation failed for unguarded competitor `{competitor_name}`"
                 )
             }));
+            return false;
+        }
+        if !disallowed_forced.is_empty() {
+            for v in disallowed_forced {
+                violations.push(v.detail.clone());
+            }
+            return false;
+        }
+        if action_verdict.totals.tool_failed > 0
+            || action_verdict.totals.expected_success_verified == 0
+            || !core_expected_success_failed.is_empty()
+        {
+            violations.push(format!(
+                "unguarded competitor `{competitor_name}` failed expected-success smoke verification (expected_success_verified={}, tool_failed={}, failed_core_tasks={core_expected_success_failed:?})",
+                action_verdict.totals.expected_success_verified,
+                action_verdict.totals.tool_failed
+            ));
             return false;
         }
     }
@@ -1286,11 +1337,12 @@ fn check_w8_antibot_contract(
     let Some(output) = &exec.output else {
         return false;
     };
+    let exited_ok = matches!(exec.termination, RunTermination::Exited { code: Some(0) });
     let verdict =
         crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
             arm: competitor_name,
             spec,
-            adapter_ok: output.ok,
+            adapter_ok: exited_ok && output.ok,
             browser_launched: output.browser_launched,
             items: &output.items,
             observations: Some(raw_observations),
@@ -2649,5 +2701,96 @@ mod tests {
                 .any(|v| v.contains("actionability/9") || v.contains("unique_target")),
             "expected forced-dispatch violation naming actionability/9 or unique_target, got {violations:?}"
         );
+    }
+
+    #[test]
+    fn collie_smoke_same_work_rejects_broken_or_nav_violating_external_unguarded_adapter() {
+        use crate::collie_actions::{
+            ActionabilityPageResult, CollieActionSummary, CollieGuardMode,
+        };
+
+        // 1. 0/5 failing external adapter (tool_succeeded=false, oracle_outcome="failed") MUST fail.
+        let all_failed = CollieActionSummary {
+            guard_mode: CollieGuardMode::GuardOff,
+            force: true,
+            actions_attempted: 5,
+            actions_succeeded: 0,
+            actionability_pages_ran: 5,
+            actionability_pages_right: 0,
+            actionability_results: [1, 2, 8, 9, 20]
+                .into_iter()
+                .map(|n| ActionabilityPageResult {
+                    task: format!("actionability/{n}"),
+                    tool_succeeded: false,
+                    oracle_outcome: "failed".to_owned(),
+                    verified: false,
+                    actions_attempted: 1,
+                    actions_succeeded: 0,
+                    tool_error_code: Some("action_error".to_owned()),
+                    oracle_observation_valid: true,
+                    oracle_observation_error: None,
+                    oracle_missing_effects: 1,
+                    oracle_extra_effects: 0,
+                    oracle_findings: 0,
+                    initiated_navigation: None,
+                    navigation_committed: None,
+                    unique_target_enforced: None,
+                })
+                .collect(),
+            provenance_unguarded_actions: None,
+            provenance_forced_missing_unguarded: 0,
+            cdp_commands: None,
+        };
+        let mut fail_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&all_failed),
+                &mut fail_violations
+            ),
+            "0/5 failing external unguarded adapter must fail check_collie_smoke_same_work"
+        );
+        assert!(!fail_violations.is_empty());
+
+        // 2. External unguarded adapter violating InitiatedNavigationCommitted MUST fail
+        //    even when expected-success tasks otherwise passed.
+        let mut nav_broken = unguarded_actionability_summary_clicking_duplicate(None);
+        nav_broken.actionability_results[0].initiated_navigation = Some(true);
+        nav_broken.actionability_results[0].navigation_committed = Some(false);
+        let mut nav_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&nav_broken),
+                &mut nav_violations
+            ),
+            "InitiatedNavigationCommitted violation must fail external unguarded validate"
+        );
+        assert!(
+            nav_violations
+                .iter()
+                .any(|v| v.contains("navigation") || v.contains("actionability/1")),
+            "expected navigation commitment diagnostic, got {nav_violations:?}"
+        );
+
+        // 3. External unguarded adapter with false_success on normal expected-success task
+        //    (`actionability/1`) MUST fail.
+        let mut normal_false_success = unguarded_actionability_summary_clicking_duplicate(None);
+        normal_false_success.actionability_results[0] =
+            actionability_page_result("actionability/1", "false_success", 1, 0, 1);
+        normal_false_success.actionability_pages_right = 2;
+        let mut fs_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&normal_false_success),
+                &mut fs_violations
+            ),
+            "false_success on normal expected-success task must fail external unguarded validate"
+        );
+        assert!(!fs_violations.is_empty());
     }
 }

@@ -899,3 +899,130 @@ fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
         "docker teardown_pod must remove pod network; calls={docker_calls:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn python_container_pod_sigterm_closes_active_pods_and_firecrawl_ports_are_bounded() {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let root = workspace_root();
+    let helper = root.join("goodfetch-bench/scaffolds/http/container_pod.py");
+    let firecrawl_adapter = root.join("goodfetch-bench/competitors/firecrawl/adapter.py");
+
+    let tmp = tempfile::tempdir().expect("tempdir for sigterm/port test");
+    let log_path = tmp.path().join("sigterm-podman.log");
+    let fake_podman = tmp.path().join("podman");
+    let fake_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "import pathlib, sys\n",
+            "log = pathlib.Path({})\n",
+            "args = sys.argv[1:]\n",
+            "with log.open('a', encoding='utf-8') as f:\n",
+            "    f.write(' '.join(args) + '\\n')\n",
+            "if args[:2] == ['ps', '-a']:\n",
+            "    if any('rm -f --volumes' in line for line in log.read_text(encoding='utf-8').splitlines()):\n",
+            "        sys.exit(0)\n",
+            "    print('cid-sigterm-1')\n",
+            "    sys.exit(0)\n",
+            "if args[:2] == ['pod', 'exists']:\n",
+            "    sys.exit(1)\n",
+            "sys.exit(0)\n",
+        ),
+        serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+    );
+    std::fs::write(&fake_podman, fake_script).expect("write fake podman");
+    std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake podman");
+
+    let driver = r#"
+import importlib.util, sys, time
+helper_path, runtime_bin = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("container_pod", helper_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.create_pod(runtime_bin, "gf-sigterm-pod", network="host")
+print("READY", flush=True)
+time.sleep(30)
+"#;
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(driver)
+        .arg(&helper)
+        .arg(&fake_podman)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 sigterm driver");
+
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut ready_line = String::new();
+    stdout.read_line(&mut ready_line).expect("read READY line");
+    assert_eq!(ready_line.trim(), "READY", "driver must print READY");
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success(), "kill -TERM must succeed");
+    let _ = child.wait().expect("wait for sigterm driver");
+
+    let calls: Vec<String> = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .any(|line| line == "rm -f --volumes -t 0 cid-sigterm-1"),
+        "SIGTERM handler must remove active pod containers with --volumes; calls={calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|line| line == "pod rm -f -t 0 gf-sigterm-pod"),
+        "SIGTERM handler must remove active pod on SIGTERM; calls={calls:?}"
+    );
+
+    // Firecrawl port hygiene: _pick_distinct_ports bounds attempts and __init__ reserves proxy + pg ports.
+    let port_check = r#"
+import importlib.util, inspect, sys
+adapter_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("firecrawl_adapter", adapter_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Bounded attempts when pick_free_port only returns >= 58000.
+orig_pick = mod.container_pod.pick_free_port
+try:
+    mod.container_pod.pick_free_port = lambda: 60000
+    try:
+        mod._pick_distinct_ports(2, set(), max_attempts=8)
+    except RuntimeError as exc:
+        assert "8" in str(exc), f"unexpected error message: {exc}"
+    else:
+        raise AssertionError("_pick_distinct_ports must raise RuntimeError after max_attempts")
+finally:
+    mod.container_pod.pick_free_port = orig_pick
+
+# 2. _FirecrawlFullPodSession reserves both self.proxy.port and pg_port.
+src = inspect.getsource(mod._FirecrawlFullPodSession.__init__)
+assert "self.proxy.port" in src and "pg_port" in src, f"missing port reservation in:\n{src}"
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(port_check)
+        .arg(&firecrawl_adapter)
+        .output()
+        .expect("run firecrawl port check");
+    assert!(
+        out.status.success(),
+        "firecrawl port hygiene check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

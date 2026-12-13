@@ -1474,10 +1474,14 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let obs = pg.observations().ok();
                     let w8_oracle_answers =
                         crate::antibot_w8::is_w8_scenario(scenario).then(|| {
-                            let (adapter_ok, items) = exec
-                                .output
-                                .as_ref()
-                                .map_or((false, &[][..]), |o| (o.ok, o.items.as_slice()));
+                            let exited_ok = matches!(
+                                exec.termination,
+                                RunTermination::Exited { code: Some(0) }
+                            );
+                            let (adapter_ok, items) =
+                                exec.output.as_ref().map_or((false, &[][..]), |o| {
+                                    (exited_ok && o.ok, o.items.as_slice())
+                                });
                             crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
                                 &pg, arm_name, &spec, adapter_ok, items,
                             )
@@ -2141,9 +2145,9 @@ pub(crate) fn invalidate_mislabeled_lifecycle_records(
     any_invalidated
 }
 
-/// Propagates any non-zero surviving-child count returned by
-/// [`WarmAdapterSession::close`] into every warm trial recorded for `product`
-/// in the current cell, failing those blocks and the cell (#4719).
+/// Injects a unique per-run `GOODFETCH_BENCH_RUN_LABEL` environment variable
+/// into container-scaffold profiles so post-trial verification can detect and
+/// clean up surviving containers/pods/volumes belonging to this run (#4744).
 pub(crate) fn inject_compare_container_run_label(
     competitor: &LoadedCompetitor,
     profile: &mut crate::competitor::ProfileMapping,
@@ -2327,12 +2331,13 @@ fn evaluate_scenario_witnesses(
     w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
 ) -> ScenarioWitnessResults {
     let observed_200 = count_observed_200_requests(scenario, observations);
+    let exited_ok = matches!(exec.termination, RunTermination::Exited { code: Some(0) });
     let (adapter_ok, adapter_reported, adapter_items, collie_actions, handler_calls) = exec
         .output
         .as_ref()
         .map_or((false, 0, &[][..], None, None), |o| {
             (
-                o.ok,
+                exited_ok && o.ok,
                 o.pages_fetched,
                 o.items.as_slice(),
                 o.collie_actions.clone(),
@@ -6844,5 +6849,103 @@ done\n",
                 "`{slug}` must declare `[scenarios.w8-antibot]` in competitor.toml"
             );
         }
+    }
+
+    #[test]
+    fn timed_out_cold_trial_with_ok_json_never_passes_oracle_or_same_work() {
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("discover");
+        let comp = all
+            .into_iter()
+            .find(|c| c.manifest.name == "collie")
+            .expect("collie manifest");
+        let plan = crate::antibot_w8::rung1_core_browser_tasks();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+            serde_json::to_value(&plan).expect("serialize plan"),
+        );
+        let spec = AdapterTrialSpec {
+            scenario: crate::antibot_w8::W8_SCENARIO_NAME.to_owned(),
+            seed_url: "http://2.access.test:18080/probe".to_owned(),
+            proving_ground_addr: "127.0.0.1:18080".to_owned(),
+            expected_pages: 3,
+            concurrency: 1,
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Default,
+            profile_name: "peak-default".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 1000,
+            extra,
+        };
+        let items: Vec<crate::adapter::AdapterItem> = plan
+            .iter()
+            .map(|t| {
+                let mut fields = BTreeMap::new();
+                fields.insert("task_id".to_owned(), serde_json::json!(t.task_id));
+                crate::adapter::AdapterItem {
+                    url: format!("http://{}:18080{}", t.host, t.path),
+                    status: 200,
+                    title: Some(t.task_id.clone()),
+                    main_text: None,
+                    format: None,
+                    fields: Some(fields),
+                    script_marker: None,
+                    rendered_page: None,
+                    bytes: 64,
+                }
+            })
+            .collect();
+        let mut answers = BTreeMap::new();
+        for t in &plan {
+            answers.insert(
+                t.task_id.clone(),
+                serde_json::json!({ "task": t.task_id, "outcome": "verified", "findings": [] }),
+            );
+        }
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::TimedOut,
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 1.0,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                pages_fetched: 3,
+                browser_launched: true,
+                elapsed_ms: 1000.0,
+                items,
+                error: None,
+                collie_actions: None,
+                handler_calls: None,
+                handled_mode: None,
+                delivery_timing: None,
+                rendered_lifetime: None,
+                container_pod: None,
+            }),
+            diagnostic: Some("timed out".to_owned()),
+        };
+        let results = evaluate_scenario_witnesses(
+            "collie-stealth-engine",
+            crate::antibot_w8::W8_SCENARIO_NAME,
+            &spec,
+            &exec,
+            None,
+            None,
+            Some(&answers),
+        );
+        assert!(
+            !results.oracle_ok,
+            "timed-out cold trial with ok=true out.json must never set oracle_ok=true"
+        );
+        assert!(
+            !results.same_work_ok,
+            "timed-out cold trial with ok=true out.json must never set same_work_ok=true"
+        );
+        let _ = comp;
     }
 }

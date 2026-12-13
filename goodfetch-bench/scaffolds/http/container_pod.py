@@ -10,10 +10,12 @@ lockfile (`Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`).
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -26,6 +28,61 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 BENCH_POD_RUN_LABEL = "goodfetch.bench.run"
 BENCH_POD_NAME_LABEL = "goodfetch.bench.pod"
 BENCH_POD_RUN_ENV = "GOODFETCH_BENCH_RUN_LABEL"
+
+_ACTIVE_PODS_LOCK = threading.Lock()
+_ACTIVE_PODS: list[tuple[str, str]] = []
+_SIGTERM_INSTALLED = False
+
+
+def _register_active_pod(runtime: str, pod_name: str) -> None:
+    key = (runtime, pod_name)
+    with _ACTIVE_PODS_LOCK:
+        if key not in _ACTIVE_PODS:
+            _ACTIVE_PODS.append(key)
+
+
+def _unregister_active_pod(runtime: str, pod_name: str) -> None:
+    key = (runtime, pod_name)
+    with _ACTIVE_PODS_LOCK:
+        if key in _ACTIVE_PODS:
+            _ACTIVE_PODS.remove(key)
+
+
+def cleanup_active_pods() -> int:
+    """Force-remove every active pod registered by this process; return survivors."""
+    with _ACTIVE_PODS_LOCK:
+        pending = list(reversed(_ACTIVE_PODS))
+        _ACTIVE_PODS.clear()
+    total_survivors = 0
+    for runtime, pod_name in pending:
+        try:
+            total_survivors += teardown_pod(runtime, pod_name)
+        except Exception:
+            total_survivors += 1
+    return total_survivors
+
+
+def install_sigterm_handler() -> bool:
+    """Install a SIGTERM handler on the main thread to close active pods cleanly."""
+    global _SIGTERM_INSTALLED
+    if _SIGTERM_INSTALLED:
+        return True
+    if not hasattr(signal, "SIGTERM"):
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+
+    def _handle_sigterm(signum: int, _frame: object) -> None:
+        cleanup_active_pods()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    _SIGTERM_INSTALLED = True
+    return True
+
+
+atexit.register(cleanup_active_pods)
+install_sigterm_handler()
 
 
 def detect_runtime() -> str:
@@ -304,12 +361,15 @@ def inspect_pod_containers(runtime: str, pod_name: str) -> list[dict[str, Any]]:
 
 def create_pod(runtime: str, pod_name: str, network: str = "host") -> None:
     """Create a rootless pod with the benchmark run label stamped when configured."""
+    install_sigterm_handler()
     cmd = [runtime, "pod", "create", "--name", pod_name, f"--network={network}"]
     run_label = os.environ.get(BENCH_POD_RUN_ENV)
     if run_label:
         cmd.extend(["--label", f"{BENCH_POD_RUN_LABEL}={run_label}"])
+    _register_active_pod(runtime, pod_name)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
+        _unregister_active_pod(runtime, pod_name)
         raise RuntimeError(
             f"{runtime} pod create {pod_name} failed: {proc.stderr.strip()}"
         )
@@ -379,6 +439,7 @@ def _list_containers_by_filters(runtime: str, filters: list[str]) -> list[str]:
 
 def teardown_pod(runtime: str, pod_name: str) -> int:
     """Force-remove a pod, its containers, and anonymous volumes; return survivors."""
+    _unregister_active_pod(runtime, pod_name)
     if "podman" in os.path.basename(runtime):
         cids = _list_containers_by_filters(runtime, [f"pod={pod_name}"])
         if cids:

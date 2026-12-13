@@ -1257,22 +1257,53 @@ static WORDING_POLICY: LazyLock<CompiledWordingPolicy> = LazyLock::new(|| {
 
 /// Scans `text` against every ADR 0150 wording family defined in `wording.toml`.
 ///
-/// Splits clauses on sentence/table boundaries (`.`, `;`, `!`, `?`, `|`, `\n`) so
-/// cross-clause prose never produces false positives while any in-clause forbidden
-/// phrase fails closed.
+/// Treats single newline wraps (`\n` / `\r\n`) as spaces (matching
+/// `xtask/src/wording.rs`) and splits clauses only on blank lines, Markdown
+/// headings, table pipes, and sentence/clause punctuation (`.`, `;`, `!`, `?`,
+/// `|`) so wrapped forbidden phrases always fail closed while cross-clause
+/// prose never produces false positives.
 #[must_use]
 pub fn validate_adr0150_wording(text: &str, location: &str) -> Vec<Adr0150Violation> {
     let policy = &*WORDING_POLICY;
     let mut violations = Vec::new();
-    for clause in text.split(['\n', '|', ';', '!', '?']) {
-        for subclause in split_sentence_periods(clause) {
-            let words = tokenize_clause(subclause);
-            if words.is_empty() {
-                continue;
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
             }
-            check_policy_terms(&words, &policy.terms, location, &mut violations);
-            for combo in &policy.combinations {
-                check_combination(&words, combo, location, &mut violations);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            blocks.push(trimmed.to_owned());
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(trimmed);
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    for block in &blocks {
+        for clause in block.split(['|', ';', '!', '?']) {
+            for subclause in split_sentence_periods(clause) {
+                let words = tokenize_clause(subclause);
+                if words.is_empty() {
+                    continue;
+                }
+                check_policy_terms(&words, &policy.terms, location, &mut violations);
+                for combo in &policy.combinations {
+                    check_combination(&words, combo, location, &mut violations);
+                }
             }
         }
     }
@@ -1296,6 +1327,7 @@ pub fn validate_w8_trial_wording(
     }
     for task in &evidence.task_outcomes {
         for (field_name, value) in [
+            ("task_id", Some(task.task_id.as_str())),
             ("vendor", task.vendor.as_deref()),
             ("detector", task.detector.as_deref()),
             ("oracle_outcome", task.oracle_outcome.as_deref()),
@@ -1704,6 +1736,61 @@ mod tests {
         assert_eq!(
             expand_w8_competitor_rows("playwright", &explicit),
             vec!["stock-headful-chrome"]
+        );
+    }
+
+    #[test]
+    fn adr0150_wording_catches_single_newline_wraps_and_banned_task_id() {
+        for wrapped in [
+            "CAPTCHA\nsolver",
+            "avoid\ngetting blocked",
+            "evade\nbot detection",
+            "beats\nCloudflare Turnstile",
+            "CAPTCHA\r\nsolver",
+        ] {
+            let hits = validate_adr0150_wording(wrapped, "multiline");
+            assert!(
+                !hits.is_empty(),
+                "single-newline wrapped forbidden phrase `{wrapped}` must be rejected"
+            );
+        }
+
+        // Blank-line paragraph break and headings still separate clauses cleanly.
+        assert!(
+            validate_adr0150_wording("Status passed.\n\nCloudflare Turnstile metadata.", "para")
+                .is_empty()
+        );
+        assert!(
+            validate_adr0150_wording("### Passed\nCloudflare Turnstile metadata.", "heading")
+                .is_empty()
+        );
+
+        // Banned wording inside task.task_id must be caught by validate_w8_trial_wording.
+        let dims = W8AccessDimensions::new(
+            FingerprintMethod::Engine,
+            BrowserEngine::Chromium,
+            AccessMode::Stealth,
+            159,
+            None,
+        );
+        let ev = AntibotW8TrialEvidence::from_task_outcomes(
+            dims,
+            vec![W8TaskOutcome {
+                task_id: "captcha-solver/1".to_owned(),
+                rung: ChallengeRung::Rung2Online,
+                vendor: None,
+                detector: None,
+                outcome: W8VerificationOutcome::Inconclusive,
+                oracle_outcome: Some("failed".to_owned()),
+                vendor_verdict_outcome: Some("inconclusive".to_owned()),
+                reason: Some("out_of_quota".to_owned()),
+                findings: Vec::new(),
+            }],
+        );
+        let hits = validate_w8_trial_wording(&ev, None, "trial-x");
+        assert!(
+            !hits.is_empty() && hits.iter().any(|h| h.location.ends_with(":task_id")),
+            "banned task_id must be caught by validate_w8_trial_wording, got {hits:?}"
         );
     }
 }

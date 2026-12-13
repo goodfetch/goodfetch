@@ -1110,7 +1110,9 @@ pub fn competitor_dir_candidates(arm: &str) -> Vec<String> {
         | "goodfetch-collie-guard-off" => {
             vec!["collie".to_owned()]
         }
-        "playwright" | "playwright-guard-off" => vec!["playwright".to_owned()],
+        "playwright" | "playwright-guard-off" | "stock-headful-chrome" => {
+            vec!["playwright".to_owned()]
+        }
         "puppeteer" | "puppeteer-guard-off" => {
             vec!["puppeteer".to_owned(), "puppeteer-stagehand".to_owned()]
         }
@@ -1503,6 +1505,18 @@ mod tests {
         let loaded_pw =
             resolve_competitor("playwright-guard-off", &reg, &scaffolds, tmp.path()).expect("pw");
         assert_eq!(loaded_pw.manifest.name, "playwright");
+
+        assert_eq!(
+            competitor_dir_candidates("stock-headful-chrome"),
+            vec!["playwright".to_owned()]
+        );
+        let headful_paths = resolve_arm_paths("stock-headful-chrome", &reg)
+            .expect("stock-headful-chrome resolves to playwright");
+        assert_eq!(headful_paths.competitor_dir, "playwright");
+        assert_eq!(
+            headful_paths.licenses_path,
+            Some(reg.join("playwright").join(COMPETITOR_LICENSES_FILE))
+        );
     }
 
     #[test]

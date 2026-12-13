@@ -5048,6 +5048,7 @@ guarantees = ["executes-java-script"]
                 competitors: vec![
                     "collie-stealth-engine".to_owned(),
                     "playwright".to_owned(),
+                    "stock-headful-chrome".to_owned(),
                     "puppeteer".to_owned(),
                 ],
                 scenarios: vec![W8_SCENARIO_NAME.to_owned()],
@@ -5094,8 +5095,8 @@ guarantees = ["executes-java-script"]
                     .expect("parse trials.ndjson");
             assert_eq!(
                 records.len(),
-                108,
-                "expected 3 axis pairs x 12 blocks x 3 arms = 108 trials"
+                144,
+                "expected 3 axis pairs x 12 blocks x 4 arms = 144 trials"
             );
 
             // 1. Live Proving ground W8 witness verification on every arm.
@@ -5140,8 +5141,8 @@ guarantees = ["executes-java-script"]
                                 (rec.key.workload_digest.clone(), rec.key.workload_size)
                             });
                     }
-                    "playwright" => {
-                        assert!(rec.oracle_ok, "playwright failed oracle");
+                    "playwright" | "stock-headful-chrome" => {
+                        assert!(rec.oracle_ok, "{} failed oracle", rec.key.arm);
                         assert_eq!(rec.false_success_count, 0);
                         assert_eq!(w8.tasks_verified, w8.tasks_planned);
                         assert_eq!(w8.tasks_refuted, 0);
@@ -5165,7 +5166,7 @@ guarantees = ["executes-java-script"]
             let host_hash = cmp_report.host.host_hard_hash.clone();
             let mut claims = Vec::new();
             for ((compile_axis, guarantee_axis), (digest, size)) in &axis_workload {
-                for rival in ["playwright", "puppeteer"] {
+                for rival in ["playwright", "stock-headful-chrome", "puppeteer"] {
                     claims.push(PreRegisteredClaim {
                         id: Some(format!(
                             "w8-{}-{}-vs-{rival}",
@@ -5311,7 +5312,14 @@ maintainer_corrected = false
                 .nutrition_label
                 .as_ref()
                 .expect("nutrition_label");
-            assert_eq!(label.antibot_w8_cells.len(), 9);
+            assert_eq!(label.antibot_w8_cells.len(), 12);
+            assert!(
+                label
+                    .antibot_w8_cells
+                    .iter()
+                    .any(|row| row.arm == "stock-headful-chrome"),
+                "expected published Nutrition Label W8 cell for stock-headful-chrome"
+            );
             assert!(
                 label
                     .antibot_w8_cells

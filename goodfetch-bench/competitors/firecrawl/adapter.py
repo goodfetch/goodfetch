@@ -337,10 +337,19 @@ def _wait_postgres_nuq_ready(
     )
 
 
-def _pick_distinct_ports(count: int, reserved: set[int]) -> list[int]:
+def _pick_distinct_ports(
+    count: int, reserved: set[int], max_attempts: int = 256
+) -> list[int]:
     """Allocate `count` distinct ephemeral loopback ports spaced apart cleanly."""
     ports: list[int] = []
+    attempts = 0
     while len(ports) < count:
+        if attempts >= max_attempts:
+            raise RuntimeError(
+                f"unable to allocate {count} distinct free loopback ports "
+                f"after {max_attempts} attempts (allocated {len(ports)})"
+            )
+        attempts += 1
         p = container_pod.pick_free_port()
         if p >= 58_000:
             continue
@@ -388,7 +397,7 @@ class _FirecrawlFullPodSession:
     def __init__(self, pg_host: str, pg_port: int) -> None:
         self.runtime = container_pod.detect_runtime()
         self.proxy = container_pod.LocalForwardProxy(pg_host, pg_port)
-        reserved_ports: set[int] = set()
+        reserved_ports: set[int] = {self.proxy.port, pg_port}
         (
             self.redis_port,
             self.db_port,

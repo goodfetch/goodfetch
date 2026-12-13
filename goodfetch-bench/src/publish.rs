@@ -3025,7 +3025,7 @@ fn validate_active_trials<'a>(
                 });
             }
         }
-        let w8_rung2_inconclusive_publishable = validate_w8_trial_for_publish(trial)?;
+        let w8_rung2_inconclusive_publishable = validate_w8_trial_for_publish(trial, first_party)?;
         if first_party
             && ((!trial.oracle_ok && !w8_rung2_inconclusive_publishable)
                 || trial.false_success_count > 0
@@ -3105,20 +3105,46 @@ fn validate_w8_trial_wording_for_publish(trial: &Layer3TrialRecord) -> Result<()
     Ok(())
 }
 
-fn validate_w8_trial_for_publish(trial: &Layer3TrialRecord) -> Result<bool, PublishError> {
+fn validate_w8_trial_for_publish(
+    trial: &Layer3TrialRecord,
+    first_party: bool,
+) -> Result<bool, PublishError> {
     validate_w8_trial_wording_for_publish(trial)?;
     let Some(w8) = trial.antibot_w8.as_ref() else {
         return Ok(false);
     };
-    Ok(!trial.timed_out
+    let w8_invariants_ok = !trial.timed_out
         && w8.rung1_verified == w8.rung1_total
         && w8.tasks_inconclusive == w8.rung2_inconclusive
-        && w8.rung2_inconclusive > 0
         && w8.tasks_refuted == 0
         && trial.same_work_ok
         && trial.false_success_count == 0
         && trial.witness_eligibility.is_eligible()
-        && trial.surviving_children == 0)
+        && trial.surviving_children == 0;
+    // Enforce W8 invariants unconditionally on every first-party W8 trial AND
+    // on any W8 trial claiming `oracle_ok = true`, so timed-out trials, partial
+    // Rung 1 verification, or refuted W8 tasks can never slip past publication.
+    if (first_party || trial.oracle_ok) && !w8_invariants_ok {
+        return Err(PublishError::FailedSameWork {
+            reason: format!(
+                "W8 trial `{}` ({}/{}) failed W8 publish verification (timed_out={}, oracle_ok={}, same_work_ok={}, rung1={}/{}, tasks_refuted={}, tasks_inconclusive={}, rung2_inconclusive={}, false_success={}, surviving_children={})",
+                trial.key.attempt_id,
+                trial.family,
+                trial.key.arm,
+                trial.timed_out,
+                trial.oracle_ok,
+                trial.same_work_ok,
+                w8.rung1_verified,
+                w8.rung1_total,
+                w8.tasks_refuted,
+                w8.tasks_inconclusive,
+                w8.rung2_inconclusive,
+                trial.false_success_count,
+                trial.surviving_children
+            ),
+        });
+    }
+    Ok(w8_invariants_ok && w8.rung2_inconclusive > 0)
 }
 
 fn validate_view_cells(
@@ -5445,5 +5471,89 @@ mod tests {
                 "expected Adr0150WordingViolation for field `{field_case}`"
             );
         }
+    }
+
+    #[test]
+    fn validate_active_trials_rejects_timed_out_partial_rung1_and_refuted_w8_even_when_oracle_ok() {
+        use crate::antibot_w8::{
+            AntibotW8TrialEvidence, ChallengeRung, W8TaskOutcome, W8VerificationOutcome,
+        };
+
+        // 1. Timed-out W8 trial with oracle_ok=true must fail closed.
+        let mut timed_out_ok = sample_w8_trial(W8VerificationOutcome::Verified, "ok", true);
+        timed_out_ok.timed_out = true;
+        assert!(matches!(
+            validate_active_trials(&[&timed_out_ok]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // 2. Partial Rung 1 (1/2 verified + 1/2 unavailable) with oracle_ok=true must fail closed.
+        let mut partial_r1 = sample_w8_trial(W8VerificationOutcome::Verified, "ok", true);
+        let dims = partial_r1.antibot_w8.as_ref().unwrap().dimensions.clone();
+        partial_r1.antibot_w8 = Some(AntibotW8TrialEvidence::from_task_outcomes(
+            dims.clone(),
+            vec![
+                W8TaskOutcome {
+                    task_id: "access/2".to_owned(),
+                    rung: ChallengeRung::Rung1Local,
+                    vendor: None,
+                    detector: Some("probe".to_owned()),
+                    outcome: W8VerificationOutcome::Verified,
+                    oracle_outcome: Some("verified".to_owned()),
+                    vendor_verdict_outcome: None,
+                    reason: None,
+                    findings: Vec::new(),
+                },
+                W8TaskOutcome {
+                    task_id: "access/3".to_owned(),
+                    rung: ChallengeRung::Rung1Local,
+                    vendor: None,
+                    detector: Some("cdp".to_owned()),
+                    outcome: W8VerificationOutcome::Unavailable,
+                    oracle_outcome: None,
+                    vendor_verdict_outcome: None,
+                    reason: Some("probe_unavailable".to_owned()),
+                    findings: Vec::new(),
+                },
+            ],
+        ));
+        assert!(matches!(
+            validate_active_trials(&[&partial_r1]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // 3. Refuted W8 task (tasks_refuted > 0) with oracle_ok=true must fail closed.
+        let mut refuted_ok = sample_w8_trial(W8VerificationOutcome::Refuted, "detected", true);
+        refuted_ok.antibot_w8 = Some(AntibotW8TrialEvidence::from_task_outcomes(
+            dims,
+            vec![
+                W8TaskOutcome {
+                    task_id: "access/2".to_owned(),
+                    rung: ChallengeRung::Rung1Local,
+                    vendor: None,
+                    detector: Some("probe".to_owned()),
+                    outcome: W8VerificationOutcome::Verified,
+                    oracle_outcome: Some("verified".to_owned()),
+                    vendor_verdict_outcome: None,
+                    reason: None,
+                    findings: Vec::new(),
+                },
+                W8TaskOutcome {
+                    task_id: "challenges/1".to_owned(),
+                    rung: ChallengeRung::Rung2Online,
+                    vendor: Some("turnstile".to_owned()),
+                    detector: None,
+                    outcome: W8VerificationOutcome::Refuted,
+                    oracle_outcome: Some("failed".to_owned()),
+                    vendor_verdict_outcome: Some("failed".to_owned()),
+                    reason: Some("challenge_rejected".to_owned()),
+                    findings: vec!["vendor_verdict".to_owned()],
+                },
+            ],
+        ));
+        assert!(matches!(
+            validate_active_trials(&[&refuted_ok]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
     }
 }

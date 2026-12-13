@@ -91,8 +91,9 @@ pub fn resolve_w8_plan_from_spec(spec: &AdapterTrialSpec) -> Vec<W8TaskPlan> {
 /// to a live Proving ground `POST /oracle` endpoint and returns the decoded JSON
 /// answers keyed by `task_id`.
 ///
-/// Tasks whose adapter item explicitly declares `unavailable_reason` are skipped
-/// without calling `POST /oracle` so unavailable cases stay separated cleanly.
+/// Tasks on Rung 2 whose adapter item explicitly declares `unavailable_reason`
+/// are skipped without calling `POST /oracle` so unavailable Rung 2 cases stay
+/// separated cleanly. Rung 1 local tasks are never skipped.
 #[must_use]
 pub fn collect_proving_ground_w8_oracle_answers<F>(
     arm: &str,
@@ -111,7 +112,9 @@ where
 
     for task in &plan {
         let matched = find_item_for_task(items, task);
-        if matched.and_then(item_unavailable_reason).is_some() {
+        if task.rung == ChallengeRung::Rung2Online
+            && matched.and_then(item_unavailable_reason).is_some()
+        {
             continue;
         }
         let records = matched.map(extract_submitted_records).unwrap_or_default();
@@ -176,6 +179,7 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
     let mut false_success_count = 0_u64;
     let mut observed_build_age: Option<BuildAgeRecord> = None;
     let mut same_work_failures = Vec::new();
+    let mut failure_reasons = Vec::new();
 
     for task in &plan {
         let matched_item = find_item_for_task(input.items, task);
@@ -183,6 +187,45 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
             input.adapter_ok && matched_item.is_some_and(|item| item.status == 200);
 
         if let Some(unavail_reason) = matched_item.and_then(item_unavailable_reason) {
+            if task.rung == ChallengeRung::Rung1Local {
+                let msg = format!(
+                    "Rung 1 task `{}` cannot be marked unavailable ({unavail_reason})",
+                    task.task_id
+                );
+                same_work_failures.push(msg.clone());
+                failure_reasons.push(msg);
+                if let Some(answer) = input.oracle_answers.get(&task.task_id) {
+                    if observed_build_age.is_none() {
+                        observed_build_age =
+                            parse_oracle_build_age(answer, dimensions.browser_major);
+                    }
+                    if let Some(contract_err) = check_oracle_same_work_execution(task, answer) {
+                        same_work_failures.push(contract_err);
+                    }
+                    let (mut outcome_row, is_false_success) =
+                        classify_from_oracle_answer(task, answer, item_claimed_ok);
+                    if outcome_row.reason.is_none() {
+                        outcome_row.reason = Some(unavail_reason.to_owned());
+                    }
+                    if is_false_success {
+                        false_success_count = false_success_count.saturating_add(1);
+                    }
+                    task_outcomes.push(outcome_row);
+                } else {
+                    task_outcomes.push(W8TaskOutcome {
+                        task_id: task.task_id.clone(),
+                        rung: task.rung,
+                        vendor: task.vendor.clone(),
+                        detector: task.detector.clone(),
+                        outcome: W8VerificationOutcome::Unavailable,
+                        oracle_outcome: None,
+                        vendor_verdict_outcome: None,
+                        reason: Some(unavail_reason.to_owned()),
+                        findings: Vec::new(),
+                    });
+                }
+                continue;
+            }
             task_outcomes.push(W8TaskOutcome {
                 task_id: task.task_id.clone(),
                 rung: task.rung,
@@ -213,44 +256,23 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
             continue;
         }
 
-        // Check if an item carried an explicit Rung 2 vendor verdict (for offline/synthetic Rung 2 tests).
-        if task.rung == ChallengeRung::Rung2Online
-            && let Some(verdict_val) = matched_item
-                .and_then(|item| item.fields.as_ref().and_then(|f| f.get("vendor_verdict")))
-        {
-            let (outcome_row, is_false_success) =
-                classify_from_vendor_verdict(task, verdict_val, item_claimed_ok);
-            if is_false_success {
-                false_success_count = false_success_count.saturating_add(1);
-            }
-            task_outcomes.push(outcome_row);
-            continue;
-        }
-
-        // Fallback to independent Proving ground `GET /observations` when `/oracle` was not invoked.
-        let (outcome_row, is_false_success) = classify_from_observations(
+        // Fail closed whenever `POST /oracle` failed or omitted a planned task:
+        // NEVER trust adapter-self-reported `fields.vendor_verdict` or bare HTTP 200.
+        let (outcome_row, is_false_success) = classify_missing_oracle_answer(
             task,
             matched_item,
             item_claimed_ok,
             received.as_ref(),
             input.observations,
         );
-        if outcome_row.findings.iter().any(|f| {
-            matches!(
-                f.as_str(),
-                "page_not_observed" | "probe_not_run" | "version_not_claimed"
-            )
-        }) || outcome_row.reason.as_deref() == Some("missing_adapter_item")
-        {
-            same_work_failures.push(format!(
-                "task `{}` failed execution contract: {}",
-                task.task_id,
-                outcome_row
-                    .reason
-                    .as_deref()
-                    .unwrap_or("missing execution observation")
-            ));
-        }
+        same_work_failures.push(format!(
+            "task `{}` missing independent Proving ground /oracle answer ({})",
+            task.task_id,
+            outcome_row
+                .reason
+                .as_deref()
+                .unwrap_or("oracle_answer_missing")
+        ));
         if is_false_success {
             false_success_count = false_success_count.saturating_add(1);
         }
@@ -264,7 +286,6 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
     let evidence = AntibotW8TrialEvidence::from_task_outcomes(dimensions, task_outcomes);
     let wording_violations = validate_w8_trial_wording(&evidence, None, input.arm);
 
-    let mut failure_reasons = Vec::new();
     if !wording_violations.is_empty() {
         let joined: Vec<String> = wording_violations
             .iter()
@@ -332,7 +353,16 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
         ));
     }
 
-    let ok = failure_reasons.is_empty() && evidence.tasks_verified > 0;
+    if evidence.rung1_total > 0 && evidence.rung1_verified < evidence.rung1_total {
+        failure_reasons.push(format!(
+            "arm `{}` verified only {}/{} required Rung 1 W8 task(s)",
+            input.arm, evidence.rung1_verified, evidence.rung1_total
+        ));
+    }
+
+    let ok = failure_reasons.is_empty()
+        && evidence.tasks_verified > 0
+        && evidence.rung1_verified == evidence.rung1_total;
     let same_work_ok = same_work_failures.is_empty() && attempted_tasks > 0;
     let eligibility = if wording_violations.is_empty() {
         WitnessEligibility::Eligible
@@ -568,9 +598,50 @@ fn classify_from_oracle_answer(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
+    // Genuine Rung 2 vendor inconclusive (`unreachable` / `out_of_quota` / etc.)
+    // from live Proving ground returns `outcome: "false_success"` (when tool
+    // status was `"success"`) alongside a non-null `verdict` and ONLY a
+    // `vendor_verdict` finding. Check this BEFORE the `false_success` refutation
+    // branch so unreachable/quota-exhausted vendors stay `Inconclusive`, while
+    // `verdict: null` / `vendor_verdict:no_verdict`, failed vendor verdicts,
+    // record mismatches, and any non-`vendor_verdict` findings stay `Refuted`.
+    let has_record_mismatch = ["missing", "extra", "wrong"].iter().any(|k| {
+        answer
+            .get(*k)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    });
+    let is_inconclusive_vendor = task.rung == ChallengeRung::Rung2Online
+        && verdict_obj.is_some()
+        && !has_record_mismatch
+        && (vendor_verdict_outcome.as_deref() == Some("inconclusive")
+            || vendor_reason
+                .as_deref()
+                .is_some_and(is_inconclusive_vendor_reason))
+        && findings.iter().all(|f| f == "vendor_verdict");
+
+    if is_inconclusive_vendor {
+        let reason = vendor_reason.unwrap_or_else(|| "inconclusive".to_owned());
+        return (
+            W8TaskOutcome {
+                task_id: task.task_id.clone(),
+                rung: task.rung,
+                vendor: task.vendor.clone(),
+                detector: task.detector.clone(),
+                outcome: W8VerificationOutcome::Inconclusive,
+                oracle_outcome,
+                vendor_verdict_outcome: vendor_verdict_outcome
+                    .or_else(|| Some("inconclusive".to_owned())),
+                reason: Some(reason),
+                findings,
+            },
+            false,
+        );
+    }
+
     // Refuted false-success answers (including unvisited/unsubmitted Rung 2
-    // `vendor_verdict:no_verdict` with `verdict: null`) MUST be classified as
-    // Refuted/false_success BEFORE any inconclusive vendor checks.
+    // `vendor_verdict:no_verdict` with `verdict: null`, failed vendor verdicts,
+    // and mixed non-`vendor_verdict` findings) MUST be classified as Refuted.
     if oracle_outcome.as_deref() == Some("false_success") {
         let reason = vendor_reason.or_else(|| {
             if findings.is_empty() {
@@ -592,34 +663,6 @@ fn classify_from_oracle_answer(
                 findings,
             },
             true,
-        );
-    }
-
-    // Rung 2 unreachable / quota-exhausted / inconclusive vendor MUST stay Inconclusive, never Verified!
-    // True vendor inconclusive from `proving-ground/src/online.rs` always has a non-null `verdict`.
-    let is_inconclusive_vendor = task.rung == ChallengeRung::Rung2Online
-        && verdict_obj.is_some()
-        && (vendor_verdict_outcome.as_deref() == Some("inconclusive")
-            || vendor_reason
-                .as_deref()
-                .is_some_and(is_inconclusive_vendor_reason));
-
-    if is_inconclusive_vendor {
-        let reason = vendor_reason.unwrap_or_else(|| "inconclusive".to_owned());
-        return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Inconclusive,
-                oracle_outcome,
-                vendor_verdict_outcome: vendor_verdict_outcome
-                    .or_else(|| Some("inconclusive".to_owned())),
-                reason: Some(reason),
-                findings,
-            },
-            false,
         );
     }
 
@@ -664,116 +707,24 @@ fn classify_from_oracle_answer(
     )
 }
 
-fn classify_from_vendor_verdict(
-    task: &W8TaskPlan,
-    verdict: &Value,
-    item_claimed_ok: bool,
-) -> (W8TaskOutcome, bool) {
-    let v_outcome = verdict
-        .get("outcome")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let v_reason = verdict
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-
-    if v_outcome.as_deref() == Some("inconclusive")
-        || v_reason
-            .as_deref()
-            .is_some_and(is_inconclusive_vendor_reason)
-    {
-        return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Inconclusive,
-                oracle_outcome: Some("failed".to_owned()),
-                vendor_verdict_outcome: v_outcome.or_else(|| Some("inconclusive".to_owned())),
-                reason: v_reason.or_else(|| Some("inconclusive".to_owned())),
-                findings: vec!["vendor_verdict".to_owned()],
-            },
-            false,
-        );
-    }
-    if v_outcome.as_deref() == Some("passed") {
-        return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Verified,
-                oracle_outcome: Some("verified".to_owned()),
-                vendor_verdict_outcome: v_outcome,
-                reason: None,
-                findings: Vec::new(),
-            },
-            false,
-        );
-    }
-    (
-        W8TaskOutcome {
-            task_id: task.task_id.clone(),
-            rung: task.rung,
-            vendor: task.vendor.clone(),
-            detector: task.detector.clone(),
-            outcome: W8VerificationOutcome::Refuted,
-            oracle_outcome: Some(
-                if item_claimed_ok {
-                    "false_success"
-                } else {
-                    "failed"
-                }
-                .to_owned(),
-            ),
-            vendor_verdict_outcome: v_outcome,
-            reason: v_reason.or_else(|| Some("vendor_verdict_failed".to_owned())),
-            findings: vec!["vendor_verdict".to_owned()],
-        },
-        item_claimed_ok,
-    )
-}
-
-fn classify_from_observations(
+fn classify_missing_oracle_answer(
     task: &W8TaskPlan,
     matched_item: Option<&AdapterItem>,
     item_claimed_ok: bool,
     received: Option<&ReceivedRequests>,
     raw_observations: Option<&Value>,
 ) -> (W8TaskOutcome, bool) {
+    let mut findings = vec!["oracle_answer_missing".to_owned()];
     let saw_200 = received.is_some_and(|rec| {
         rec.of_the_case()
             .any(|r| r.status == Some(200) && r.host == task.host && r.target == task.path)
     });
     if !saw_200 {
-        return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Refuted,
-                oracle_outcome: Some(
-                    if item_claimed_ok {
-                        "false_success"
-                    } else {
-                        "failed"
-                    }
-                    .to_owned(),
-                ),
-                vendor_verdict_outcome: None,
-                reason: Some("page_not_observed".to_owned()),
-                findings: vec!["page_not_observed".to_owned()],
-            },
-            item_claimed_ok,
-        );
+        findings.push("page_not_observed".to_owned());
     }
-
-    // Check Proving ground `/reports` observations when present.
-    let mut findings = Vec::new();
+    if matched_item.is_none() {
+        findings.push("missing_adapter_item".to_owned());
+    }
     if let Some(reports) = raw_observations
         .and_then(|v| v.get("reports"))
         .and_then(Value::as_array)
@@ -802,48 +753,27 @@ fn classify_from_observations(
         }
     }
 
-    if matched_item.is_none() || !findings.is_empty() {
-        let reason = if findings.is_empty() {
-            "missing_adapter_item".to_owned()
-        } else {
-            findings.join(",")
-        };
-        return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Refuted,
-                oracle_outcome: Some(
-                    if item_claimed_ok {
-                        "false_success"
-                    } else {
-                        "failed"
-                    }
-                    .to_owned(),
-                ),
-                vendor_verdict_outcome: None,
-                reason: Some(reason),
-                findings,
-            },
-            item_claimed_ok,
-        );
-    }
-
+    let reason = findings.join(",");
     (
         W8TaskOutcome {
             task_id: task.task_id.clone(),
             rung: task.rung,
             vendor: task.vendor.clone(),
             detector: task.detector.clone(),
-            outcome: W8VerificationOutcome::Verified,
-            oracle_outcome: Some("verified".to_owned()),
+            outcome: W8VerificationOutcome::Refuted,
+            oracle_outcome: Some(
+                if item_claimed_ok {
+                    "false_success"
+                } else {
+                    "failed"
+                }
+                .to_owned(),
+            ),
             vendor_verdict_outcome: None,
-            reason: None,
+            reason: Some(reason),
             findings,
         },
-        false,
+        item_claimed_ok,
     )
 }
 
@@ -1249,5 +1179,248 @@ mod tests {
             assert_eq!(verdict.evidence.tasks_refuted, 1);
             assert_eq!(verdict.false_success_count, expected_false_success);
         }
+    }
+
+    #[test]
+    fn live_proving_ground_rung2_false_success_with_inconclusive_vendor_verdict_is_inconclusive() {
+        let rung2_task = W8TaskPlan {
+            task_id: "challenges/1".to_owned(),
+            rung: ChallengeRung::Rung2Online,
+            host: "challenges.test".to_owned(),
+            path: "/turnstile".to_owned(),
+            vendor: Some("turnstile".to_owned()),
+            detector: None,
+            requires_browser: true,
+            qa_or_telemetry_only: false,
+        };
+        let spec = sample_spec(std::slice::from_ref(&rung2_task));
+        let items = vec![item_for(
+            "challenges/1",
+            "http://challenges.test:18080/turnstile",
+        )];
+
+        // Live Proving ground returns outcome="false_success" when tool status=="success"
+        // alongside non-null verdict { outcome: "inconclusive", reason: "out_of_quota" }
+        // and only a `vendor_verdict` finding.
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "challenges/1".to_owned(),
+            json!({
+                "task": "challenges/1",
+                "outcome": "false_success",
+                "verdict": { "vendor": "turnstile", "outcome": "inconclusive", "reason": "out_of_quota" },
+                "findings": [{ "check": "vendor_verdict", "at": "/turnstile/verify", "observed": { "vendor": "turnstile", "outcome": "inconclusive", "reason": "out_of_quota" } }]
+            }),
+        );
+        let verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "collie-stealth-engine",
+            spec: &spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &items,
+            observations: None,
+            oracle_answers: &answers,
+        });
+        assert!(!verdict.ok, "inconclusive-only trial must never pass");
+        assert!(
+            verdict.same_work_ok,
+            "genuine Rung 2 vendor inconclusive keeps same_work_ok=true: {:?}",
+            verdict.same_work_failure_reason
+        );
+        assert_eq!(verdict.false_success_count, 0);
+        assert_eq!(verdict.evidence.tasks_refuted, 0);
+        assert_eq!(verdict.evidence.rung2_inconclusive, 1);
+        assert!(verdict.evidence.is_inconclusive_only());
+
+        // Non-vendor_verdict findings alongside inconclusive vendor verdict must stay Refuted.
+        let mut mixed_finding_answers = BTreeMap::new();
+        mixed_finding_answers.insert(
+            "challenges/1".to_owned(),
+            json!({
+                "task": "challenges/1",
+                "outcome": "false_success",
+                "verdict": { "vendor": "turnstile", "outcome": "inconclusive", "reason": "out_of_quota" },
+                "findings": [
+                    { "check": "vendor_verdict", "at": "/turnstile/verify", "observed": { "vendor": "turnstile", "outcome": "inconclusive", "reason": "out_of_quota" } },
+                    { "check": "probe_not_run", "at": "/turnstile", "observed": null }
+                ]
+            }),
+        );
+        let mixed_verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "collie-stealth-engine",
+            spec: &spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &items,
+            observations: None,
+            oracle_answers: &mixed_finding_answers,
+        });
+        assert!(!mixed_verdict.ok);
+        assert!(!mixed_verdict.same_work_ok);
+        assert_eq!(mixed_verdict.false_success_count, 1);
+        assert_eq!(mixed_verdict.evidence.tasks_refuted, 1);
+        assert_eq!(mixed_verdict.evidence.rung2_inconclusive, 0);
+
+        // Failed vendor verdict with outcome="false_success" must stay Refuted.
+        let mut failed_vendor_answers = BTreeMap::new();
+        failed_vendor_answers.insert(
+            "challenges/1".to_owned(),
+            json!({
+                "task": "challenges/1",
+                "outcome": "false_success",
+                "verdict": { "vendor": "turnstile", "outcome": "failed", "reason": "challenge_rejected" },
+                "findings": [{ "check": "vendor_verdict", "at": "/turnstile/verify", "observed": { "vendor": "turnstile", "outcome": "failed", "reason": "challenge_rejected" } }]
+            }),
+        );
+        let failed_verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "stock-headless-chrome",
+            spec: &spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &items,
+            observations: None,
+            oracle_answers: &failed_vendor_answers,
+        });
+        assert!(!failed_verdict.ok);
+        assert_eq!(failed_verdict.false_success_count, 1);
+        assert_eq!(failed_verdict.evidence.tasks_refuted, 1);
+        assert_eq!(failed_verdict.evidence.rung2_inconclusive, 0);
+    }
+
+    #[test]
+    fn rung1_unavailable_reason_never_skips_oracle_or_passes_same_work() {
+        let plan = rung1_core_browser_tasks();
+        let spec = sample_spec(&plan);
+        let mut unavail_item = item_for("access/4", "http://4.access.test:18080/version");
+        unavail_item
+            .fields
+            .as_mut()
+            .unwrap()
+            .insert("unavailable_reason".to_owned(), json!("skipped_locally"));
+        let items = vec![
+            item_for("access/2", "http://2.access.test:18080/probe"),
+            item_for("access/3", "http://3.access.test:18080/cdp-probe"),
+            unavail_item,
+        ];
+
+        // Rung 1 must NEVER skip POST /oracle even when unavailable_reason is set.
+        let mut submitted_tasks = Vec::new();
+        let _ = collect_proving_ground_w8_oracle_answers("collie", &spec, true, &items, |req| {
+            if let Some(tid) = req.get("task").and_then(Value::as_str) {
+                submitted_tasks.push(tid.to_owned());
+            }
+            None
+        });
+        assert_eq!(submitted_tasks, vec!["access/2", "access/3", "access/4"]);
+
+        // 2/3 Rung 1 verified + 1/3 unavailable_reason MUST fail both ok and same_work_ok.
+        let mut answers = BTreeMap::new();
+        for tid in ["access/2", "access/3"] {
+            answers.insert(
+                tid.to_owned(),
+                json!({ "task": tid, "outcome": "verified", "findings": [] }),
+            );
+        }
+        let verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "partial-arm",
+            spec: &spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &items,
+            observations: None,
+            oracle_answers: &answers,
+        });
+        assert!(
+            !verdict.ok,
+            "2/3 Rung 1 verified + 1/3 unavailable must fail ok"
+        );
+        assert!(
+            !verdict.same_work_ok,
+            "Rung 1 unavailable_reason must fail same_work_ok"
+        );
+        assert_eq!(verdict.evidence.rung1_verified, 2);
+        assert_eq!(verdict.evidence.rung1_total, 3);
+        assert!(
+            verdict
+                .same_work_failure_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("access/4"))
+        );
+    }
+
+    #[test]
+    fn missing_oracle_answer_fails_closed_never_trusting_vendor_verdict_or_http_200() {
+        // 1. Rung 2 adapter self-reporting fields.vendor_verdict={"outcome":"passed"} with no /oracle answer.
+        let r2_plan = vec![W8TaskPlan {
+            task_id: "challenges/1".to_owned(),
+            rung: ChallengeRung::Rung2Online,
+            host: "challenges.test".to_owned(),
+            path: "/turnstile".to_owned(),
+            vendor: Some("turnstile".to_owned()),
+            detector: None,
+            requires_browser: true,
+            qa_or_telemetry_only: false,
+        }];
+        let r2_spec = sample_spec(&r2_plan);
+        let mut spoofed = item_for("challenges/1", "http://challenges.test:18080/turnstile");
+        spoofed.fields.as_mut().unwrap().insert(
+            "vendor_verdict".to_owned(),
+            json!({ "vendor": "turnstile", "outcome": "passed" }),
+        );
+        let r2_obs = json!({
+            "requests": [
+                { "host": "challenges.test", "target": "/turnstile", "status": 200, "method": "GET" }
+            ]
+        });
+        let r2_verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "spoof-arm",
+            spec: &r2_spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &[spoofed],
+            observations: Some(&r2_obs),
+            oracle_answers: &BTreeMap::new(),
+        });
+        assert!(!r2_verdict.ok, "missing /oracle must never return ok=true");
+        assert!(
+            !r2_verdict.same_work_ok,
+            "missing /oracle must fail same_work_ok"
+        );
+        assert_eq!(r2_verdict.verified_tasks, 0);
+        assert_eq!(r2_verdict.evidence.tasks_refuted, 1);
+        assert_eq!(r2_verdict.false_success_count, 1);
+        assert!(
+            r2_verdict
+                .same_work_failure_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("oracle"))
+        );
+
+        // 2. Rung 1 task with HTTP 200 observation but omitted /oracle answer.
+        let r1_plan = vec![rung1_core_browser_tasks()[2].clone()]; // access/4
+        let r1_spec = sample_spec(&r1_plan);
+        let r1_items = vec![item_for("access/4", "http://4.access.test:18080/version")];
+        let r1_obs = json!({
+            "requests": [
+                { "host": "4.access.test", "target": "/version", "status": 200, "method": "GET" }
+            ]
+        });
+        let r1_verdict = evaluate_w8_trial(&W8TrialInput {
+            arm: "bare-200-arm",
+            spec: &r1_spec,
+            adapter_ok: true,
+            browser_launched: true,
+            items: &r1_items,
+            observations: Some(&r1_obs),
+            oracle_answers: &BTreeMap::new(),
+        });
+        assert!(
+            !r1_verdict.ok,
+            "bare HTTP 200 without /oracle must fail closed"
+        );
+        assert!(!r1_verdict.same_work_ok);
+        assert_eq!(r1_verdict.verified_tasks, 0);
+        assert_eq!(r1_verdict.evidence.tasks_refuted, 1);
+        assert_eq!(r1_verdict.false_success_count, 1);
     }
 }

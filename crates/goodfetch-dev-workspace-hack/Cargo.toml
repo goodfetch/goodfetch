@@ -152,7 +152,6 @@ smallvec = { version = "1", default-features = false, features = ["const_new"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 spki = { version = "0.8", default-features = false, features = ["pem", "std"] }
 stable_deref_trait = { version = "1" }
-string_cache = { version = "0.9", default-features = false, features = ["serde_support"] }
 subtle = { version = "2", features = ["const-generics"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 tempfile = { version = "3" }
@@ -175,7 +174,6 @@ unic-langid = { version = "0.9" }
 unicode-normalization = { version = "0.1" }
 url = { version = "2" }
 uuid = { version = "1", features = ["serde", "v4"] }
-web_atoms = { version = "0.2", default-features = false, features = ["serde"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc", "either"] }
 yoke = { version = "0.8", default-features = false, features = ["alloc", "derive"] }

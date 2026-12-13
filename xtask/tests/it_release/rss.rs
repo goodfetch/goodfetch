@@ -934,3 +934,296 @@ fn the_crawl_scenario_refuses_a_manifest_without_the_proving_ground() {
     );
     assert_eq!(workspace.read("target/rss/peaks.jsonl"), None);
 }
+
+/// The string value the probe printed as `<name>=<value>`.
+fn probed_str<'a>(outcome: &'a Outcome, name: &str) -> Option<&'a str> {
+    outcome
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// On Linux, `xtask rss probe` runs the child tree inside a rootless `cgroup v2`
+/// leaf, captures a forked short-lived child's memory in simultaneous `sum(PSS)`
+/// plus working-set bytes, and distinguishes the child's individual peak from
+/// the whole-group maximum (#4727).
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_rootless_cgroup_v2_probe_captures_forked_child_sum_pss_and_distinguishes_group_max() {
+    let workspace = Workspace::from_fixture("empty");
+    let script = concat!(
+        "import os, time\n",
+        "parent = bytearray(20 * 1024 * 1024)\n",
+        "for i in range(0, len(parent), 4096): parent[i] = 1\n",
+        "pid = os.fork()\n",
+        "if pid == 0:\n",
+        "    child = bytearray(48 * 1024 * 1024)\n",
+        "    for i in range(0, len(child), 4096): child[i] = 2\n",
+        "    time.sleep(0.25)\n",
+        "    os._exit(0)\n",
+        "os.waitpid(pid, 0)\n",
+        "time.sleep(0.05)\n",
+    );
+
+    let outcome = workspace.xtask(&["rss", "probe", "--", "python3", "-c", script]);
+
+    assert_eq!(
+        outcome.code, 0,
+        "stdout={}\nstderr={}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome.stdout.starts_with("peak-bytes="),
+        "peak-bytes must remain the first stdout line:\n{}",
+        outcome.stdout
+    );
+    assert_eq!(
+        probed_str(&outcome, "metric"),
+        Some("sum_pss"),
+        "stdout={}",
+        outcome.stdout
+    );
+    let peak = probed(&outcome, "peak-bytes").expect("peak-bytes emitted");
+    let working_set = probed(&outcome, "working-set-bytes").expect("working-set-bytes emitted");
+    let child_peak = probed(&outcome, "child-peak-bytes").expect("child-peak-bytes emitted");
+    let descendants =
+        probed(&outcome, "descendants-observed").expect("descendants-observed emitted");
+
+    assert!(
+        descendants >= 1,
+        "expected at least 1 forked descendant, got {descendants}\n{}",
+        outcome.stdout
+    );
+    assert!(
+        child_peak >= 40 * MIB,
+        "expected forked child peak >= 40 MiB, got {child_peak}\n{}",
+        outcome.stdout
+    );
+    // Simultaneous parent (~20 MiB) + forked child (~48 MiB) must exceed single-process child peak.
+    assert!(
+        peak >= 64 * MIB && peak > child_peak,
+        "expected simultaneous group peak >= 64 MiB and > child peak ({child_peak}), got {peak}\n{}",
+        outcome.stdout
+    );
+    assert!(
+        working_set >= 48 * MIB,
+        "expected working-set-bytes >= 48 MiB, got {working_set}\n{}",
+        outcome.stdout
+    );
+    if let Some(cgroup_peak) = probed(&outcome, "cgroup-peak-bytes") {
+        assert!(
+            cgroup_peak >= child_peak,
+            "expected cgroup-peak-bytes ({cgroup_peak}) >= child-peak-bytes ({child_peak})\n{}",
+            outcome.stdout
+        );
+    }
+}
+
+#[cfg(unix)]
+fn write_standin_attached_engine(workspace: &Workspace) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let engine_script = workspace.path().join("standin-engine.sh");
+    std::fs::write(
+        &engine_script,
+        "#!/bin/sh\nread hello\necho '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}'\ncat > /dev/null\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&engine_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&engine_script, perms).unwrap();
+    engine_script
+}
+
+/// The additive probe stdout protocol (`peak-bytes`, `metric=sum_pss`,
+/// `working-set-bytes`, and phase figures) round-trips cleanly through
+/// `xtask rss measure`, `peaks.jsonl`, `xtask rss check`, and `xtask targets report` (#4727).
+#[cfg(unix)]
+#[test]
+fn stdout_protocol_round_trips_through_measure_check_and_targets_reader() {
+    let workspace = Workspace::from_fixture("empty");
+    let engine_script = write_standin_attached_engine(&workspace);
+    let manifest = serde_json::json!({ "collie": engine_script, "foxhound": engine_script });
+    workspace.write("target/test-tools.json", manifest.to_string().as_bytes());
+    let lock_path = workspace.path().join("rss-roundtrip.lock");
+
+    let measured = workspace.xtask_with_env(
+        &[
+            "rss",
+            "measure",
+            "idle-attached-engine",
+            "--tools",
+            "target/test-tools.json",
+            "--out",
+            "target/rss/peaks.jsonl",
+            "--allow-dev-slot",
+        ],
+        &[("GOODFETCH_QUIET_SHARE_LOCK", lock_path.as_os_str())],
+    );
+    assert_eq!(
+        measured.code, 0,
+        "stdout={}\nstderr={}",
+        measured.stdout, measured.stderr
+    );
+
+    let peaks_text = workspace.read_text("target/rss/peaks.jsonl");
+    let records: Vec<serde_json::Value> = peaks_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{peaks_text}");
+    for record in &records {
+        assert!(record["bytes"].as_u64().unwrap() > 0, "{record}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(record["metric"].as_str(), Some("sum_pss"), "{record}");
+        } else {
+            assert!(record["metric"].as_str().is_some(), "{record}");
+        }
+        assert!(
+            record["working_set_bytes"].as_u64().unwrap() > 0,
+            "{record}"
+        );
+        assert!(
+            record["first_exchange_bytes"].as_u64().unwrap() > 0,
+            "{record}"
+        );
+        assert!(record["idle_bytes"].as_u64().unwrap() > 0, "{record}");
+    }
+
+    let checked = check(&workspace);
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    assert!(
+        checked.stdout.contains("### Probe metrics and disclosures")
+            && checked.stdout.contains("working-set=")
+            && checked.stdout.contains("first-exchange=")
+            && checked.stdout.contains("idle="),
+        "{}",
+        checked.stdout
+    );
+    let junit = workspace.read_text("target/junit/rss.xml");
+    assert!(
+        junit.contains("name=\"metric\"")
+            && junit.contains("name=\"working-set-bytes\"")
+            && junit.contains("name=\"first-exchange-bytes\"")
+            && junit.contains("name=\"idle-bytes\""),
+        "{junit}"
+    );
+
+    workspace.write("target/targets/peaks.jsonl", peaks_text.as_bytes());
+    let targets = workspace.xtask(&[
+        "targets",
+        "report",
+        "--measured",
+        "target/targets",
+        "--spider",
+        "target/bench/absent-compare.json",
+    ]);
+    assert_eq!(targets.code, 0, "{}", targets.stderr);
+    let report: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("target/targets/report.json")).unwrap();
+    let collie_idle = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["target"] == "idle-attached-engine" && r["product"] == "collie")
+        .unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(collie_idle["metric"].as_str(), Some("sum_pss"));
+    } else {
+        assert!(collie_idle["metric"].as_str().is_some());
+    }
+    assert!(
+        collie_idle["working_set"].as_str().is_some(),
+        "{collie_idle}"
+    );
+}
+
+/// `xtask rss check` discloses fallback metrics and invalid samples in both
+/// its Markdown summary and its JUnit XML properties (#4727).
+#[test]
+fn check_discloses_fallback_metric_and_invalid_samples_in_summary_and_junit() {
+    let workspace = Workspace::from_fixture("empty");
+    let peak_line = serde_json::json!({
+        "product": "collie",
+        "platform": "linux-x64",
+        "scenario": "idle-attached-engine",
+        "bytes": 4 * MIB,
+        "metric": "cgroup_memory_peak",
+        "working_set_bytes": 3 * MIB,
+        "fallback_metric": "cgroup_memory_peak",
+        "fallback_reason": "sum_pss collected no live sample before process exit",
+        "invalid_samples": 1,
+        "invalid_sample_reason": "process exited before live sum_pss sample",
+    })
+    .to_string();
+    write_peaks(&workspace, &[format!("{peak_line}\n")]);
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains("fallback=`cgroup_memory_peak`")
+            && outcome.stdout.contains("invalid-samples=1")
+            && outcome
+                .stdout
+                .contains("process exited before live sum_pss sample"),
+        "{}",
+        outcome.stdout
+    );
+    let junit = workspace.read_text("target/junit/rss.xml");
+    assert!(
+        junit.contains("name=\"fallback-metric\" value=\"cgroup_memory_peak\"")
+            && junit.contains("name=\"invalid-samples\" value=\"1\"")
+            && junit.contains(
+                "name=\"invalid-sample-reason\" value=\"process exited before live sum_pss sample\""
+            ),
+        "{junit}"
+    );
+}
+
+/// Under decision D3 (Two-Speed Operating Model), RSS ceiling enforcement runs
+/// strictly on demand (`just rss`, `just rss-check`), at milestone `#1933`, and
+/// in Release-suite checkpoints (`just release`, `ci/release/cell.sh rss`),
+/// never inside fast PR merge gates (`quick`, `t2`), while leaving owner
+/// ceiling approval intact under `#440` and `#1932` (#4727).
+#[test]
+fn rss_ceilings_stay_out_of_fast_pr_merge_gates_and_preserve_owner_approval_checkpoints() {
+    let workspace = Workspace::from_fixture("empty");
+    for form in ["quick", "t2"] {
+        let steps = workspace.xtask(&["gate", "steps", "--form", form]);
+        assert_eq!(steps.code, 0, "form={form}: {}", steps.stderr);
+        assert!(
+            !steps.stdout.contains("rss"),
+            "fast PR merge gate form `{form}` must never invoke RSS checks:\n{}",
+            steps.stdout
+        );
+    }
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let quick_sh = std::fs::read_to_string(repo_root.join("ci/quick.sh")).unwrap();
+    assert!(
+        !quick_sh.contains("rss"),
+        "ci/quick.sh must never invoke RSS checks"
+    );
+    let perf_just = std::fs::read_to_string(repo_root.join("ci/just/perf.just")).unwrap();
+    assert!(
+        perf_just.contains("rss *scenarios:") && perf_just.contains("rss-check "),
+        "ci/just/perf.just must expose on-demand rss and rss-check recipes"
+    );
+    let release_just = std::fs::read_to_string(repo_root.join("ci/just/release.just")).unwrap();
+    assert!(
+        release_just.contains("\"$just\" rss"),
+        "ci/just/release.just must wire rss into Release checkpoints"
+    );
+    let cell_sh = std::fs::read_to_string(repo_root.join("ci/release/cell.sh")).unwrap();
+    assert!(
+        cell_sh.contains("rss check --peaks"),
+        "ci/release/cell.sh must wire rss check into Release cells"
+    );
+    assert!(
+        !repo_root.join(CEILINGS).exists(),
+        "ci/rss-ceilings.toml must remain uncommitted until owner approval under #440/#1932"
+    );
+}

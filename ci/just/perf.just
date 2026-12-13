@@ -1,24 +1,34 @@
 # Performance, counted work, RSS, PGO, and benchmark release-gate recipes (`R4`, #4347).
 
-# The resident-memory check (ADRs 0071, 0094 and 0134): builds both Products'
-# executables with the `ci` profile the Release suite's cells build, for the
-# Rust target they ship for here (the static musl one on Linux, ADR 0024),
-# runs the scenario (every scenario when none is named: idle-attached-engine,
-# idle-daemon, and Foxhound's crawl of 100, 1,000 and 10,000 pages against a
-# Proving ground it serves, each size with `governor.huge_pages` off and, on
-# Linux alone, on: crawl-100, crawl-1000, crawl-10000 and each with
-# -huge-pages) on each executable it runs on, each run once the executable
-# is dropped from the page cache, then holds each peak to its ceiling in
-# ci/rss-ceilings.toml and shows it against its Performance target. With no
-# ceilings file it reports and gates nothing. The JUnit file and the figures
-# the results store keeps go to target/junit/.
-# Runs the resident-memory check: `just rss [scenario…]`.
+# The resident-memory check (ADRs 0071, 0094, 0134, and 2026-12-09 decision D3):
+# builds both Products' executables with the `ci` profile the Release suite's
+# cells build, for the Rust target they ship for here (the static musl one on
+# Linux, ADR 0024), measures multi-process rootless `cgroup v2` `sum(PSS)` and
+# working set on Linux (with cross-platform process-tree accounting on macOS
+# and Windows) across every scenario (idle-attached-engine, idle-daemon, and
+# Foxhound's crawl of 100, 1,000 and 10,000 pages against a Proving ground it
+# serves, each size with `governor.huge_pages` off and, on Linux alone, on:
+# crawl-100, crawl-1000, crawl-10000 and each with -huge-pages) once each
+# executable is dropped from the page cache, then holds each peak to its
+# ceiling in ci/rss-ceilings.toml and shows it against its Performance target.
+# Enforced strictly on demand, at milestone #1933, and in Release-suite
+# checkpoints per D3 (never invoked in fast PR merge gates). With no ceilings
+# file it reports and gates nothing until owner ceiling approval lands (#440,
+# #1932). The JUnit file and figures go to target/junit/.
+# Runs the resident-memory check on demand: `just rss [scenario…]`.
 rss *scenarios:
     {{ if os() == "linux" { "ci/musl/install.sh" } else { "true" } }}
     {{ _xtask }} test-tools build --cargo-profile ci --shipped-target --out "$PWD/target/rss/test-tools.json"
     rm -f target/rss/peaks.jsonl
     {{ _xtask }} rss measure {{ scenarios }} --tools target/rss/test-tools.json --out target/rss/peaks.jsonl
     {{ _xtask }} rss check --peaks target/rss/peaks.jsonl
+
+# Evaluates measured resident-memory peaks against committed or candidate
+# ceilings strictly on demand, at milestone #1933, or in Release-suite
+# checkpoints per decision D3 (never in fast PR merge gates). Preserves #440
+# and #1932 owner ceiling approval when ci/rss-ceilings.toml is absent.
+rss-check peaks="target/rss/peaks.jsonl" ceilings="ci/rss-ceilings.toml":
+    {{ _xtask }} rss check --peaks {{ quote(peaks) }} --ceilings {{ quote(ceilings) }}
 
 # Proposes the resident-memory ceilings of this platform from 20 runs of each
 # scenario on each executable it runs on, built as `just rss` builds them:

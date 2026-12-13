@@ -495,6 +495,23 @@ pub struct WorkerOutput {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Serialized JSON payload written by `goodfetch-bench __worker --out` and
+/// read by parent orchestrators (`runner` and `calibrate-aa`).
+///
+/// Flattens [`WorkerOutput`] so callers deserializing [`WorkerOutput`]
+/// directly remain compatible while requiring the in-worker `wall_ns` duration
+/// measured strictly around the brick workload (excluding outer process launch
+/// and `systemd-run` scope setup/teardown overhead).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerFileOutput {
+    /// Core brick measurements returned by the brick function.
+    #[serde(flatten)]
+    pub output: WorkerOutput,
+    /// Monotonic wall-clock duration measured inside `__worker` strictly around
+    /// the brick workload, in nanoseconds.
+    pub wall_ns: u64,
+}
+
 /// Typed errors returned by the `goodfetch-bench` microbenchmark runner.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -542,4 +559,62 @@ pub enum MicroError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_worker_output() -> WorkerOutput {
+        WorkerOutput {
+            family: "parse-extract".to_owned(),
+            case: "dom-query-tree".to_owned(),
+            units_completed: 60,
+            unit_label: "pages".to_owned(),
+            counted_work: Metric::Measured(BTreeMap::new()),
+            counting_vfs: Metric::NotApplicable,
+            tokio_runtime: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn worker_file_output_round_trips_required_wall_ns() {
+        let payload = WorkerFileOutput {
+            output: sample_worker_output(),
+            wall_ns: 12_345_678,
+        };
+        let encoded = serde_json::to_string(&payload).expect("serialize WorkerFileOutput");
+        assert!(
+            encoded.contains("\"wall_ns\":12345678"),
+            "expected top-level wall_ns in JSON: {encoded}"
+        );
+        let decoded: WorkerFileOutput =
+            serde_json::from_str(&encoded).expect("deserialize WorkerFileOutput");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn worker_file_output_deserializes_as_worker_output() {
+        let payload = WorkerFileOutput {
+            output: sample_worker_output(),
+            wall_ns: 12_345_678,
+        };
+        let encoded = serde_json::to_string(&payload).expect("serialize WorkerFileOutput");
+        let as_worker_output: WorkerOutput =
+            serde_json::from_str(&encoded).expect("deserialize as WorkerOutput");
+        assert_eq!(as_worker_output, payload.output);
+    }
+
+    #[test]
+    fn worker_file_output_rejects_missing_wall_ns() {
+        let legacy_json =
+            serde_json::to_string(&sample_worker_output()).expect("serialize bare WorkerOutput");
+        let err = serde_json::from_str::<WorkerFileOutput>(&legacy_json)
+            .expect_err("WorkerFileOutput must fail closed when wall_ns is absent");
+        assert!(
+            err.to_string().contains("wall_ns"),
+            "expected missing wall_ns error, got: {err}"
+        );
+    }
 }

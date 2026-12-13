@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use goodfetch_engine::clock::Clock;
@@ -23,7 +24,9 @@ use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{CallContext as EngineCallContext, Handler, Identity};
 use goodfetch_engine::{CallError, Channel, Composition, Contribution, Dependencies, Engine};
-use goodfetch_model_provider::{CallContext, ModelProvider as _};
+use goodfetch_model_provider::{
+    CallContext, ModelProvider, ObservedModelProvider, StreamTelemetry,
+};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
     schema_of,
@@ -31,7 +34,7 @@ use goodfetch_protocol::catalog::{
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::model::{
     ModelContent, ModelMessage, ModelRequest, ModelResponse, ModelResponsePart, ModelTokens,
-    ModelToolCall, ModelToolChoice,
+    ModelTool, ModelToolCall, ModelToolChoice,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::TestEnv;
@@ -387,4 +390,341 @@ fn an_unused_reply_fails_on_drop() {
     );
 
     drop(model);
+}
+
+/// Calls an [`ObservedModelProvider`] wrapping `model` with each of `requests`
+/// under a paused Tokio clock, returning the observed wrapper and answers.
+fn called_observed(
+    model: ScriptedModel,
+    requests: Vec<ModelRequest>,
+) -> (ObservedModelProvider<ScriptedModel>, Vec<Answer>) {
+    struct ObservedCalls {
+        model: ObservedModelProvider<ScriptedModel>,
+        requests: Vec<ModelRequest>,
+        answers: Mutex<Vec<Answer>>,
+    }
+
+    let calls = Arc::new(ObservedCalls {
+        model: ObservedModelProvider::new(model),
+        requests,
+        answers: Mutex::new(Vec::new()),
+    });
+    let handled = Arc::clone(&calls);
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(
+            Contribution::new("test-observed-scripted-model").with_handler(Handler::new(
+                &CALLS,
+                move |params: Value, context: EngineCallContext| {
+                    let calls = Arc::clone(&handled);
+                    async move {
+                        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                        let run = context.runs().live(run_id).await.map_err(failed)?;
+                        let reservation = Reservation::default();
+                        let cancellation = CancellationToken::new();
+                        let mut answers = Vec::new();
+                        for request in &calls.requests {
+                            let context = CallContext {
+                                run: &run.identity,
+                                reservation: &reservation,
+                                deadline: None,
+                                cancellation: &cancellation,
+                            };
+                            answers.push(calls.model.call(request, context).collect().await);
+                        }
+                        *calls.answers.lock().await = answers;
+                        Ok::<Value, CallError>(json!({ "called": true }))
+                    }
+                },
+            )),
+        );
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: goodfetch_test_client::product_version(),
+        channel: Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition).expect("invariant: the composition composes");
+    let env = TestEnv::new();
+    goodfetch_test_support::runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer
+                .connect()
+                .await
+                .expect("invariant: the engine listens")
+                .split();
+            let mut lines = BufReader::new(reader).lines();
+            for message in [
+                goodfetch_test_client::hello(Product::Collie),
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "run.start", "params": { "run_id": RUN } }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": CALLS.name, "params": { "run_id": RUN } }),
+            ] {
+                let mut line = serde_json::to_vec(&message).expect("invariant: JSON");
+                line.push(b'\n');
+                writer.write_all(&line).await.expect("invariant: in memory");
+                let reply = loop {
+                    let line = lines
+                        .next_line()
+                        .await
+                        .expect("invariant: in memory")
+                        .expect("invariant: the engine answers");
+                    let reply: Value =
+                        serde_json::from_str(&line).expect("invariant: the engine writes JSON");
+                    if reply["id"] == message["id"] {
+                        break reply;
+                    }
+                };
+                assert!(reply.get("result").is_some(), "{reply}");
+            }
+            writer.shutdown().await.expect("invariant: in memory");
+        };
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies(&env)),
+            client
+        );
+        served.expect("invariant: the engine got its Connection");
+    });
+    drop(engine);
+    drop(composition);
+    let calls = Arc::into_inner(calls).expect("invariant: the engine let go of its handler");
+    (calls.model, calls.answers.into_inner())
+}
+
+fn mcp_tools(click_description: &str) -> Vec<ModelTool> {
+    vec![
+        ModelTool {
+            name: "collie_page_click".to_owned(),
+            description: click_description.to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "selector": { "type": "string" } },
+                "required": ["selector"]
+            }),
+        },
+        ModelTool {
+            name: "collie_page_read".to_owned(),
+            description: "Read structured fields from the active page.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "format": { "type": "string" } }
+            }),
+        },
+    ]
+}
+
+fn multi_turn_request(
+    system_prompt: &str,
+    tools: Vec<ModelTool>,
+    extra_turns: Vec<ModelMessage>,
+) -> ModelRequest {
+    let mut messages = vec![
+        ModelMessage::System {
+            text: system_prompt.to_owned(),
+        },
+        ModelMessage::User {
+            content: vec![ModelContent::Text {
+                text: "Extract the product price.".to_owned(),
+            }],
+        },
+    ];
+    messages.extend(extra_turns);
+    ModelRequest {
+        model: "openai/gpt-5.4-nano".to_owned(),
+        messages,
+        tools,
+        tool_choice: ModelToolChoice::Auto,
+        response_schema: None,
+        max_output_tokens: None,
+    }
+}
+
+/// Paced `ScriptedModel` replies advance deterministically under `PausedClock`
+/// with zero real wall-clock wait and report exact `TTFT`, `interChunkMs`,
+/// `TPOT`, `E2EL`, and `cached_input_tokens`.
+#[test]
+fn observed_scripted_model_records_exact_paused_clock_timing_and_cache_tokens() {
+    let wall_before = std::time::Instant::now();
+    let token_usage = ModelTokens {
+        input_tokens: 1_200,
+        cache_read_tokens: 960,
+        cache_write_tokens: 0,
+        output_tokens: 5,
+        reasoning_tokens: 0,
+    };
+    let reply = Reply::stream(["Good", "fetch", " ", "Collie", "."], token_usage)
+        .with_pacing(Duration::from_millis(5_000), Duration::from_millis(250));
+    let (observed, mut answers) =
+        called_observed(ScriptedModel::new([reply]), vec![request("paced stream")]);
+    let wall_elapsed = wall_before.elapsed();
+    // 5s TTFT + 4 * 250ms = 6s of virtual time must execute far below real wall time.
+    assert!(
+        wall_elapsed < Duration::from_secs(3),
+        "paused-clock pacing waited in wall time: {wall_elapsed:?}"
+    );
+
+    let streamed = parts(answers.remove(0));
+    assert_eq!(streamed.len(), 6);
+
+    let observations: Vec<StreamTelemetry> = observed.observations();
+    assert_eq!(observations.len(), 1);
+    let telemetry = &observations[0];
+    assert_eq!(telemetry.ttft_ms, Some(5_000.0));
+    assert_eq!(telemetry.inter_chunk_ms, vec![250.0, 250.0, 250.0, 250.0]);
+    assert_eq!(telemetry.e2el_ms, 6_000.0);
+    // (6000 - 5000) / (5 - 1) = 250.0 ms/token
+    assert_eq!(telemetry.tpot_ms, Some(250.0));
+    assert_eq!(telemetry.cached_input_tokens, 960);
+    assert_eq!(telemetry.output_tokens, 5);
+    assert_eq!(telemetry.prefix_mutations, 0);
+    observed.inner().assert_done();
+}
+
+/// `TPOT` is strictly `None` whenever `output_tokens < 2` (`0` or `1`), and
+/// `Some` once `output_tokens >= 2`.
+#[test]
+fn observed_tpot_is_none_for_fewer_than_two_output_tokens() {
+    let (observed, _) = called_observed(
+        ScriptedModel::new([
+            Reply::tool_calls(vec![tool_call()], usage(50, 0)).with_ttft(Duration::from_millis(40)),
+            Reply::text("ok", usage(50, 1)).with_ttft(Duration::from_millis(40)),
+            Reply::stream(["a", "b"], usage(50, 2))
+                .with_pacing(Duration::from_millis(40), Duration::from_millis(15)),
+        ]),
+        vec![request("zero"), request("one"), request("two")],
+    );
+
+    let observations = observed.observations();
+    assert_eq!(observations.len(), 3);
+    assert_eq!(observations[0].tpot_ms, None);
+    assert_eq!(observations[1].tpot_ms, None);
+    assert_eq!(observations[2].tpot_ms, Some(15.0));
+    observed.inner().assert_done();
+}
+
+/// Deterministic T1 prompt-prefix immutability check: multi-turn recordings
+/// keeping the system prompt and MCP tool schemas byte-identical across turns
+/// record `0` SHA-256 prefix mutations.
+#[test]
+fn multi_turn_system_and_mcp_tool_prefix_has_zero_sha256_mutations() {
+    let system = "You are Collie, a deterministic browser agent.";
+    let tools = mcp_tools("Click the element matching a CSS selector.");
+
+    let turn_1 = multi_turn_request(system, tools.clone(), Vec::new());
+    let turn_2 = multi_turn_request(
+        system,
+        tools.clone(),
+        vec![
+            ModelMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![tool_call()],
+            },
+            ModelMessage::Tool {
+                tool_call_id: "call-1".to_owned(),
+                text: r#"{"ok":true}"#.to_owned(),
+            },
+        ],
+    );
+    let turn_3 = multi_turn_request(
+        system,
+        tools,
+        vec![
+            ModelMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![tool_call()],
+            },
+            ModelMessage::Tool {
+                tool_call_id: "call-1".to_owned(),
+                text: r#"{"ok":true}"#.to_owned(),
+            },
+            ModelMessage::Assistant {
+                text: "Reading the price now.".to_owned(),
+                tool_calls: Vec::new(),
+            },
+            ModelMessage::User {
+                content: vec![ModelContent::Text {
+                    text: "Confirm currency.".to_owned(),
+                }],
+            },
+        ],
+    );
+
+    let (observed, _) = called_observed(
+        ScriptedModel::new([
+            Reply::tool_calls(vec![tool_call()], usage(500, 12)),
+            Reply::text("Reading the price now.", usage(560, 8)),
+            Reply::text("EUR 42.00", usage(620, 4)),
+        ]),
+        vec![turn_1, turn_2, turn_3],
+    );
+
+    assert_eq!(observed.prefix_mutations(), 0);
+    observed
+        .assert_zero_prefix_mutations()
+        .expect("identical multi-turn prefix must pass");
+    let observations = observed.observations();
+    assert_eq!(observations.len(), 3);
+    assert_eq!(
+        observations[0].prompt_prefix_sha256,
+        observations[1].prompt_prefix_sha256
+    );
+    assert_eq!(
+        observations[1].prompt_prefix_sha256,
+        observations[2].prompt_prefix_sha256
+    );
+    observed.inner().assert_done();
+}
+
+/// Negative T1 control: altering a single byte of either the system prompt or
+/// an MCP tool schema between turns increments `prefix_mutations` and fails
+/// `assert_zero_prefix_mutations`.
+#[test]
+fn single_byte_system_or_mcp_tool_prefix_mutation_fails_check() {
+    let base_system = "You are Collie, a deterministic browser agent.";
+    let base_tools = mcp_tools("Click the element matching a CSS selector.");
+
+    // System prompt 1-byte mutation ('.' -> '!')
+    let (system_observed, _) = called_observed(
+        ScriptedModel::new([
+            Reply::text("t1", usage(100, 2)),
+            Reply::text("t2", usage(120, 2)),
+        ]),
+        vec![
+            multi_turn_request(base_system, base_tools.clone(), Vec::new()),
+            multi_turn_request(
+                "You are Collie, a deterministic browser agent!",
+                base_tools.clone(),
+                Vec::new(),
+            ),
+        ],
+    );
+    assert_eq!(system_observed.prefix_mutations(), 1);
+    let err = system_observed
+        .assert_zero_prefix_mutations()
+        .expect_err("single-byte system mutation must fail");
+    assert_eq!(err.mutations, 1);
+    assert_eq!(err.first_mutated_turn, 2);
+    system_observed.inner().assert_done();
+
+    // MCP tool description 1-byte mutation ('.' -> '!')
+    let (tool_observed, _) = called_observed(
+        ScriptedModel::new([
+            Reply::text("t1", usage(100, 2)),
+            Reply::text("t2", usage(120, 2)),
+        ]),
+        vec![
+            multi_turn_request(base_system, base_tools, Vec::new()),
+            multi_turn_request(
+                base_system,
+                mcp_tools("Click the element matching a CSS selector!"),
+                Vec::new(),
+            ),
+        ],
+    );
+    assert_eq!(tool_observed.prefix_mutations(), 1);
+    let err = tool_observed
+        .assert_zero_prefix_mutations()
+        .expect_err("single-byte MCP tool mutation must fail");
+    assert_eq!(err.mutations, 1);
+    assert_eq!(err.first_mutated_turn, 2);
+    tool_observed.inner().assert_done();
 }

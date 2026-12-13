@@ -12,6 +12,9 @@ publish = false
 futures-util.workspace = true
 goodfetch-engine.workspace = true
 goodfetch-protocol.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-util.workspace = true
 goodfetch-workspace-hack.workspace = true
 

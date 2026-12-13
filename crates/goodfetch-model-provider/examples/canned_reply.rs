@@ -5,7 +5,7 @@
 use std::error::Error;
 
 use futures_util::stream::{self, BoxStream, StreamExt as _};
-use goodfetch_model_provider::{CallContext, ModelProvider};
+use goodfetch_model_provider::{CallContext, ModelProvider, ObservedModelProvider};
 use goodfetch_protocol::model::{ModelRequest, ModelResponse, ModelResponsePart, ModelTokens};
 
 /// Answers each call with `reply`.
@@ -47,5 +47,7 @@ fn main() {
     let canned = Canned {
         reply: "Dune.".to_owned(),
     };
-    uses(&canned);
+    let observed = ObservedModelProvider::new(canned);
+    uses(observed.inner());
+    uses(&observed);
 }

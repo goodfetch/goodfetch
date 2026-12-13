@@ -1,16 +1,36 @@
 //! One reply of a script: how the Scripted model answers one call.
 
 use std::error::Error;
+use std::time::Duration;
 
 use goodfetch_protocol::model::{ModelResponse, ModelResponsePart, ModelTokens, ModelToolCall};
 use serde_json::Value;
 
+/// Streamed parts produced by one scripted [`Reply`].
+pub(crate) type Parts = Vec<Result<ModelResponsePart, Box<dyn Error + Send + Sync>>>;
+
+/// Deterministic pacing applied to a [`Reply`] stream under [`Clock::paused`](goodfetch_engine::clock::Clock::paused).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pacing {
+    /// Delay before the first streamed part (`TTFT`).
+    pub(crate) ttft: Duration,
+    /// Delay between consecutive streamed `Text` chunks (`interChunkMs`).
+    pub(crate) inter_chunk: Duration,
+}
+
+impl Pacing {
+    pub(crate) fn is_zero(self) -> bool {
+        self.ttft.is_zero() && self.inter_chunk.is_zero()
+    }
+}
+
 /// How the Scripted model answers one call: text, tool calls, structured
 /// output, a stream of chunks, each with the token usage the call reports,
-/// or a provider error.
+/// or a provider error, with optional deterministic pacing.
 #[derive(Debug)]
 pub struct Reply {
     kind: Kind,
+    pacing: Pacing,
 }
 
 #[derive(Debug)]
@@ -68,25 +88,51 @@ impl Reply {
     pub fn error(error: impl Error + Send + Sync + 'static) -> Self {
         Self {
             kind: Kind::Failure(Box::new(error)),
+            pacing: Pacing::default(),
         }
+    }
+
+    /// Applies deterministic time-to-first-token (`ttft`) and inter-chunk
+    /// (`inter_chunk`) delays executed on the Run's clock (advancing with zero
+    /// real wall-clock wait under a paused clock).
+    #[must_use]
+    pub fn with_pacing(mut self, ttft: Duration, inter_chunk: Duration) -> Self {
+        self.pacing = Pacing { ttft, inter_chunk };
+        self
+    }
+
+    /// Sets the deterministic delay before the first streamed part (`TTFT`).
+    #[must_use]
+    pub fn with_ttft(mut self, ttft: Duration) -> Self {
+        self.pacing.ttft = ttft;
+        self
+    }
+
+    /// Sets the deterministic delay between consecutive streamed `Text` chunks.
+    #[must_use]
+    pub fn with_inter_chunk(mut self, inter_chunk: Duration) -> Self {
+        self.pacing.inter_chunk = inter_chunk;
+        self
     }
 
     fn answer(chunks: Vec<String>, response: ModelResponse) -> Self {
         Self {
             kind: Kind::Answer { chunks, response },
+            pacing: Pacing::default(),
         }
     }
 
     /// What the call's stream yields: each piece of text, then the whole
-    /// response; or the provider's failure alone.
-    pub(crate) fn into_parts(self) -> Vec<Result<ModelResponsePart, Box<dyn Error + Send + Sync>>> {
-        match self.kind {
+    /// response; or the provider's failure alone; together with its pacing.
+    pub(crate) fn into_parts_and_pacing(self) -> (Parts, Pacing) {
+        let parts = match self.kind {
             Kind::Answer { chunks, response } => chunks
                 .into_iter()
                 .map(|text| Ok(ModelResponsePart::Text { text }))
                 .chain([Ok(ModelResponsePart::Done { response })])
                 .collect(),
             Kind::Failure(error) => vec![Err(error)],
-        }
+        };
+        (parts, self.pacing)
     }
 }

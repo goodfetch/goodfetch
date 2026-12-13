@@ -8,7 +8,7 @@ use futures_util::stream::{self, BoxStream, StreamExt as _};
 use goodfetch_model_provider::{CallContext, ModelProvider};
 use goodfetch_protocol::model::{ModelRequest, ModelResponsePart};
 
-use crate::reply::Reply;
+use crate::reply::{Pacing, Reply};
 use crate::sync::{Mutex, MutexGuard};
 
 /// A Model provider that answers call *n* with reply *n* of its script.
@@ -126,20 +126,47 @@ impl ModelProvider for ScriptedModel {
     fn call<'a>(
         &'a self,
         request: &'a ModelRequest,
-        _context: CallContext<'a>,
+        context: CallContext<'a>,
     ) -> BoxStream<'a, Result<ModelResponsePart, Box<dyn Error + Send + Sync>>> {
-        let parts = {
+        let (parts, pacing) = {
             let mut script = self.script();
             script.requests.push(request.clone());
             match script.replies.pop_front() {
-                Some(reply) => reply.into_parts(),
-                None => vec![Err(Box::new(ScriptExhausted {
-                    call: script.requests.len(),
-                    replies: script.length,
-                }) as Box<dyn Error + Send + Sync>)],
+                Some(reply) => reply.into_parts_and_pacing(),
+                None => (
+                    vec![Err(Box::new(ScriptExhausted {
+                        call: script.requests.len(),
+                        replies: script.length,
+                    }) as Box<dyn Error + Send + Sync>)],
+                    Pacing::default(),
+                ),
             }
         };
-        stream::iter(parts).boxed()
+        if pacing.is_zero() {
+            return stream::iter(parts).boxed();
+        }
+        let clock = context.run.clock();
+        let queue = VecDeque::from(parts);
+        stream::unfold(
+            (queue, clock, pacing, false, false),
+            |(mut queue, clock, pacing, emitted_any, emitted_text)| async move {
+                let part = queue.pop_front()?;
+                if !emitted_any {
+                    if !pacing.ttft.is_zero() {
+                        clock.sleep(pacing.ttft).await;
+                    }
+                } else if emitted_text
+                    && matches!(part, Ok(ModelResponsePart::Text { .. }))
+                    && !pacing.inter_chunk.is_zero()
+                {
+                    clock.sleep(pacing.inter_chunk).await;
+                }
+                let next_emitted_text =
+                    emitted_text || matches!(part, Ok(ModelResponsePart::Text { .. }));
+                Some((part, (queue, clock, pacing, true, next_emitted_text)))
+            },
+        )
+        .boxed()
     }
 }
 

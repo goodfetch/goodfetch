@@ -8,5 +8,10 @@
 //! test adapter, takes the interface without the code ADR 0065 tests.
 
 mod call;
+mod telemetry;
 
 pub use call::{CallContext, ModelProvider};
+pub use telemetry::{
+    ObservedModelProvider, PrefixMutationError, StreamTelemetry, compute_tpot_ms,
+    prompt_prefix_sha256, prompt_prefix_sha256_hex,
+};

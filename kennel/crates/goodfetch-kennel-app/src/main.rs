@@ -211,6 +211,7 @@ fn start_tasks(
             look_again: looks,
             keep_daemon_alive,
             health_every: client::HEALTH_EVERY,
+            home_every: client::HOME_EVERY,
             wanted,
             calls,
         },

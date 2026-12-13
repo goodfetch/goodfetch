@@ -60,7 +60,19 @@ impl Following {
     /// Follows the Daemon of `home`, with the keep-alive setting
     /// `keep_daemon_alive` and a health poll every `health_every`.
     pub(crate) fn start(home: &Home, keep_daemon_alive: bool, health_every: Duration) -> Self {
-        Self::wanting(home, keep_daemon_alive, health_every, Wanted::default())
+        Self::start_with(
+            home,
+            keep_daemon_alive,
+            health_every,
+            NEVER,
+            Wanted::default(),
+        )
+    }
+
+    /// Follows the Daemon of `home`, checking for a missing home every
+    /// `home_every`.
+    fn with_home_every(home: &Home, home_every: Duration) -> Self {
+        Self::start_with(home, false, NEVER, home_every, Wanted::default())
     }
 
     /// Follows the Daemon of `home`, asked first for `wanted`.
@@ -68,6 +80,16 @@ impl Following {
         home: &Home,
         keep_daemon_alive: bool,
         health_every: Duration,
+        wanted: Wanted,
+    ) -> Self {
+        Self::start_with(home, keep_daemon_alive, health_every, NEVER, wanted)
+    }
+
+    fn start_with(
+        home: &Home,
+        keep_daemon_alive: bool,
+        health_every: Duration,
+        home_every: Duration,
         wanted: Wanted,
     ) -> Self {
         let runtime = runtime();
@@ -83,6 +105,7 @@ impl Following {
                 look_again,
                 keep_daemon_alive: keep_alive,
                 health_every,
+                home_every,
                 wanted,
                 calls,
             },
@@ -130,6 +153,24 @@ impl Following {
     /// The next `count` reports, each a change of the Connection.
     pub(crate) fn next(&mut self, count: usize) -> Vec<ConnectionChange> {
         (0..count).map(|_| self.next_change()).collect()
+    }
+
+    /// Every report the Client sends during `duration`.
+    fn collect_for(&mut self, duration: Duration) -> Vec<Report> {
+        self.runtime.block_on(async {
+            let mut seen = Vec::new();
+            let sleep = tokio::time::sleep(duration);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => return seen,
+                    report = self.reports.recv() => match report {
+                        Some(report) => seen.push(report),
+                        None => return seen,
+                    },
+                }
+            }
+        })
     }
 
     /// The reports up to the first that is not `NoDaemon`, which a Daemon
@@ -248,6 +289,62 @@ fn a_daemon_that_starts_while_none_runs_is_reached() {
     assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
     drop(kennel);
     assert!(daemon.ended().success());
+}
+
+#[test]
+fn a_daemon_that_starts_after_the_home_is_created_is_reached() {
+    let engine = scripted_engine();
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    let mut kennel = Following::with_home_every(&home, Duration::from_millis(50));
+    let before = kennel.next(1);
+
+    fs::create_dir(home.path()).unwrap();
+    let daemon = ScriptedDaemon::start(
+        &engine,
+        &home,
+        &script("hello-accepted-by-foxhound.json"),
+        TOKEN,
+    );
+
+    assert_eq!(before, [ConnectionChange::NoDaemon]);
+    assert_eq!(kennel.next_but_no_daemon(), foxhound_0_4_1());
+    drop(kennel);
+    assert!(daemon.ended().success());
+}
+
+#[test]
+fn once_the_home_exists_no_further_look_comes_from_the_timer() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().join("goodfetch"));
+    let period = Duration::from_millis(50);
+    let mut kennel = Following::with_home_every(&home, period);
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    // While the home still does not exist, each tick only checks that the
+    // folder exists and does not trigger a Daemon look.
+    assert_eq!(
+        kennel.collect_for(period * 3).len(),
+        0,
+        "no Daemon look is reported while the home stays missing"
+    );
+
+    // Once the home exists, the watch is set and the Client looks once.
+    fs::create_dir(home.path()).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
+
+    // Over several further periods, the timer is stopped and causes no look.
+    let after_home_exists = kennel.collect_for(period * 6);
+    assert_eq!(
+        after_home_exists.len(),
+        0,
+        "once the home exists, no further look comes from the timer: {after_home_exists:?}"
+    );
+
+    // From then on, file notifications make the Client look again.
+    let major = dead_daemons_runtime_file(home.path(), "0.1");
+    File::create(major.join(DaemonFile::ServingLock.name())).unwrap();
+    assert_eq!(kennel.next(1), [ConnectionChange::NoDaemon]);
 }
 
 #[test]

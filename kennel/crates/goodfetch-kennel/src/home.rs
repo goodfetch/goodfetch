@@ -57,6 +57,11 @@ impl Home {
         self.0.join(INSTALLED_EXECUTABLES)
     }
 
+    /// Whether the home folder exists on disk. Blocks.
+    pub fn exists(&self) -> bool {
+        folder_exists(&self.0)
+    }
+
     /// The running Daemon's runtime file. Each per-major folder may hold a
     /// Daemon (ADR 0098); a Daemon runs only while its runtime file exists
     /// and its serving lock is held, as the Products' Clients judge it, so
@@ -119,6 +124,11 @@ fn serving_lock_held(folder: &Path) -> bool {
 /// `folder`'s canonical path, or `folder` when it has none. Blocks.
 pub(crate) fn canonical(folder: &Path) -> PathBuf {
     fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
+}
+
+/// Whether `folder` exists as a directory. Blocks.
+pub(crate) fn folder_exists(folder: &Path) -> bool {
+    folder.is_dir()
 }
 
 /// Reads the file at `path`, or none when it does not exist. Blocks.

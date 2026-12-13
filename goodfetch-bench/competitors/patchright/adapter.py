@@ -8,6 +8,7 @@ Playwright Chromium driver on the canonical `CHROME_BIN` with strict version par
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -17,9 +18,12 @@ import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from patchright.async_api import async_playwright
+
+if TYPE_CHECKING:
+    from patchright.async_api import Page, Response
 
 _PROTO_OUT = sys.stdout
 
@@ -265,6 +269,60 @@ def _compute_steady_rate(
     return (delivered - 1) / ((last_consumed_ms - first_result_ms) / 1000.0)
 
 
+def _w8_url_pathname(url: str, fallback_path: str) -> str:
+    return urllib.parse.urlparse(url).path or fallback_path
+
+
+def _is_w8_report_page(pathname: str) -> bool:
+    return pathname in ("/probe", "/cdp-probe") or pathname.startswith("/detectors/")
+
+
+def _is_w8_terminal_report_response(res: Response, expected_pathname: str) -> bool:
+    req = res.request
+    if req.method != "POST":
+        return False
+    if not _w8_url_pathname(res.url, "").endswith("/reports"):
+        return False
+    body = req.post_data or ""
+    try:
+        parsed = json.loads(body)
+        if not isinstance(parsed, dict):
+            return False
+        if parsed.get("check") not in ("ran", "detector_error"):
+            return False
+        page_path = parsed.get("page")
+        return not isinstance(page_path, str) or page_path == expected_pathname
+    except (TypeError, ValueError):
+        return '"ran"' in body or '"detector_error"' in body
+
+
+async def _goto_w8_page(
+    page: Page, url: str, task_path: str, timeout_ms: int
+) -> Response | None:
+    pathname = _w8_url_pathname(url, task_path)
+    if _is_w8_report_page(pathname):
+        resp: Response | None = None
+        try:
+            async with page.expect_response(
+                lambda res: _is_w8_terminal_report_response(res, pathname),
+                timeout=min(timeout_ms, 16_000),
+            ):
+                resp = await page.goto(url, wait_until="load", timeout=timeout_ms)
+        except Exception as exc:
+            if resp is None:
+                raise
+            if (
+                "Timeout" not in type(exc).__name__
+                and "timeout" not in str(exc).lower()
+            ):
+                raise
+        return resp
+    resp = await page.goto(url, wait_until="load", timeout=timeout_ms)
+    with contextlib.suppress(Exception):
+        await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5_000))
+    return resp
+
+
 async def _run_w8_trial(
     spec: dict[str, Any],
     started: float,
@@ -342,9 +400,7 @@ async def _run_w8_trial(
                         url = str(
                             overrides.get(task_id) or f"http://{host}:{pg_port}{path}"
                         )
-                        resp = await page.goto(
-                            url, wait_until="networkidle", timeout=timeout_ms
-                        )
+                        resp = await _goto_w8_page(page, url, path, timeout_ms)
                         status = resp.status if resp is not None else 0
                         html = await page.content()
                         title = await page.title()

@@ -11,6 +11,7 @@ preserving `Host` headers and full Firefox rendering/JS execution.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -19,9 +20,12 @@ import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from camoufox.async_api import AsyncCamoufox
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page, Response
 
 _PROTO_OUT = sys.stdout
 
@@ -210,9 +214,56 @@ async def _pipe_bytes(
             writer.close()
 
 
+class _W8ReportTracker:
+    """Observes terminal `POST /reports` forwarded through the local proxy.
+
+    Firefox/Camoufox does not surface `fetch(..., { keepalive: true })` responses
+    to Playwright's `page.on("response")` hook, so observing the forwarded proxy
+    exchange directly avoids browser-side injection while guaranteeing Proving
+    ground has processed the terminal report before navigation moves on.
+    """
+
+    def __init__(self) -> None:
+        self._events: dict[str, asyncio.Event] = {}
+
+    def arm(self, pathname: str) -> asyncio.Event:
+        event = asyncio.Event()
+        self._events[pathname] = event
+        return event
+
+    def observe_report_body(self, body: bytes) -> None:
+        try:
+            parsed = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if not isinstance(parsed, dict):
+            return
+        if parsed.get("check") not in ("ran", "detector_error"):
+            return
+        page_path = parsed.get("page")
+        if isinstance(page_path, str):
+            event = self._events.get(page_path)
+            if event is not None:
+                event.set()
+            return
+        for event in self._events.values():
+            event.set()
+
+
+def _parse_content_length(headers: list[bytes]) -> int | None:
+    for hdr in headers:
+        low = hdr.lower()
+        if low.startswith(b"content-length:"):
+            raw = hdr.split(b":", 1)[1].strip()
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
 async def _start_local_http_forward_proxy(
     pg_host: str,
     pg_port: int,
+    report_tracker: _W8ReportTracker | None = None,
 ) -> tuple[asyncio.AbstractServer, int]:
     async def handle_client(
         client_reader: asyncio.StreamReader,
@@ -258,6 +309,21 @@ async def _start_local_http_forward_proxy(
             for hdr in headers:
                 upstream_writer.write(hdr)
             upstream_writer.write(b"Connection: close\r\n\r\n")
+
+            if (
+                report_tracker is not None
+                and method.upper() == "POST"
+                and parsed.path.endswith("/reports")
+            ):
+                content_length = _parse_content_length(headers)
+                if content_length is not None and 0 <= content_length <= 65_536:
+                    body_bytes = await client_reader.readexactly(content_length)
+                    upstream_writer.write(body_bytes)
+                    await upstream_writer.drain()
+                    await _pipe_bytes(upstream_reader, client_writer)
+                    report_tracker.observe_report_body(body_bytes)
+                    return
+
             await upstream_writer.drain()
 
             await asyncio.gather(
@@ -265,7 +331,12 @@ async def _start_local_http_forward_proxy(
                 _pipe_bytes(upstream_reader, client_writer),
                 return_exceptions=True,
             )
-        except (ConnectionError, OSError, asyncio.CancelledError):
+        except (
+            ConnectionError,
+            OSError,
+            asyncio.CancelledError,
+            asyncio.IncompleteReadError,
+        ):
             return
         finally:
             if upstream_writer is not None and not upstream_writer.is_closing():
@@ -277,6 +348,39 @@ async def _start_local_http_forward_proxy(
     sock = server.sockets[0]
     port = int(sock.getsockname()[1])
     return server, port
+
+
+def _w8_url_pathname(url: str, fallback_path: str) -> str:
+    return urllib.parse.urlparse(url).path or fallback_path
+
+
+def _is_w8_report_page(pathname: str) -> bool:
+    return pathname in ("/probe", "/cdp-probe") or pathname.startswith("/detectors/")
+
+
+async def _goto_w8_page(
+    page: Page,
+    url: str,
+    task_path: str,
+    timeout_ms: int,
+    report_tracker: _W8ReportTracker,
+) -> Response | None:
+    pathname = _w8_url_pathname(url, task_path)
+    report_event = (
+        report_tracker.arm(pathname) if _is_w8_report_page(pathname) else None
+    )
+    resp = await page.goto(url, wait_until="load", timeout=timeout_ms)
+    if report_event is not None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                report_event.wait(), timeout=min(timeout_ms, 16_000) / 1000.0
+            )
+    else:
+        with contextlib.suppress(Exception):
+            await page.wait_for_load_state(
+                "networkidle", timeout=min(timeout_ms, 5_000)
+            )
+    return resp
 
 
 async def _run_w8_trial(
@@ -305,7 +409,10 @@ async def _run_w8_trial(
     observed_ua: str | None = None
     observed_as_of = _W8_DEFAULT_AS_OF
 
-    proxy_server, proxy_port = await _start_local_http_forward_proxy(pg_host, pg_port)
+    report_tracker = _W8ReportTracker()
+    proxy_server, proxy_port = await _start_local_http_forward_proxy(
+        pg_host, pg_port, report_tracker=report_tracker
+    )
     items: list[dict[str, Any]] = []
     first_result_ms: float | None = None
     last_consumed_ms: float | None = None
@@ -340,8 +447,8 @@ async def _run_w8_trial(
                         url = str(
                             overrides.get(task_id) or f"http://{host}:{pg_port}{path}"
                         )
-                        resp = await page.goto(
-                            url, wait_until="networkidle", timeout=timeout_ms
+                        resp = await _goto_w8_page(
+                            page, url, path, timeout_ms, report_tracker
                         )
                         status = resp.status if resp is not None else 0
                         html = await page.content()

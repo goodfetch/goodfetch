@@ -905,6 +905,51 @@ function extractChromeMajor(text, fallback) {
   return fallback;
 }
 
+function w8UrlPathname(url, fallbackPath) {
+  try {
+    return new URL(url).pathname || fallbackPath;
+  } catch {
+    return fallbackPath;
+  }
+}
+
+function isW8ReportPage(pathname) {
+  return pathname === "/probe" || pathname === "/cdp-probe" || pathname.startsWith("/detectors/");
+}
+
+async function isW8TerminalReportResponse(res, expectedPathname) {
+  const req = res.request();
+  if (req.method() !== "POST") return false;
+  if (!w8UrlPathname(res.url(), "").endsWith("/reports")) return false;
+  const body =
+    req.postData() ?? (req.hasPostData() ? await req.fetchPostData().catch(() => "") : "") ?? "";
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed?.check !== "ran" && parsed?.check !== "detector_error") return false;
+    return typeof parsed?.page !== "string" || parsed.page === expectedPathname;
+  } catch {
+    return body.includes('"ran"') || body.includes('"detector_error"');
+  }
+}
+
+async function gotoW8Page(page, url, taskPath, timeoutMs) {
+  const pathname = w8UrlPathname(url, taskPath);
+  const reportWaiter = isW8ReportPage(pathname)
+    ? page
+        .waitForResponse((res) => isW8TerminalReportResponse(res, pathname), {
+          timeout: Math.min(timeoutMs, 16_000),
+        })
+        .catch(() => null)
+    : null;
+  const resp = await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
+  if (reportWaiter) {
+    await reportWaiter;
+  } else {
+    await page.waitForNetworkIdle({ timeout: Math.min(timeoutMs, 5_000) }).catch(() => null);
+  }
+  return resp;
+}
+
 async function runW8AntibotTrial(spec, started, engineInstanceId) {
   const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
   const pgAddr = String(spec.proving_ground_addr || "127.0.0.1:80");
@@ -954,7 +999,7 @@ async function runW8AntibotTrial(spec, started, engineInstanceId) {
           const host = String(task.host || "2.access.test");
           const taskPath = String(task.path || "/probe");
           const url = String(urlOverrides[taskId] || `http://${host}:${pgPort}${taskPath}`);
-          const resp = await page.goto(url, { waitUntil: "networkidle0", timeout });
+          const resp = await gotoW8Page(page, url, taskPath, timeout);
           const status = resp ? resp.status() : 0;
           const html = await page.content();
           const title = await page.title();

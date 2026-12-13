@@ -32,6 +32,8 @@ Only a real trade-off still unmade is `open`, and it becomes a grilling ticket o
 > - **The re-read.** Q3: "each time a line of Features is next, before its spec is written, every listed tool is re-read from the version last read to its latest release, and one tool is re-read when its pinned version is moved for a comparison run; new capabilities arrive as rows "to decide" and come to the owner in one batch; the list keeps, per tool, the version and date last read". Q33 put its mechanism: "How a line is cut" gains a first step, the re-read, whose new capabilities are rows marked open under one grilling ticket, and the spec waits for the owner's answers on it; "A pull request that marks a row `excluded` quotes the owner's words and links where they were said; the code-review standard checks it." The step is in "How a line is cut" of [`docs/agents/rollout-order.md`](../agents/rollout-order.md).
 >
 > Note (the grilling session's own, 2026-11-11, same grilling, awaiting the owner's reading): held is `decided` or `spec`, to decide is `open → #N`, and refused is `excluded`, so the batch of a re-read is one grilling ticket, as the paragraph above already makes of an `open` row. Which existing row covers a need, and so gets a note rather than a row, is the grilling session's reading. The capabilities an earlier decision refuses by name are `excluded` citing it, and five that rested on a reading went back to the owner, who answered them (Q30, Q31). ADR 0025's own list of tools (:51) and `just compare`'s arms (the `justfile`'s `compare` recipe) do not point to the table yet.
+>
+> Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` in the notes above has been retired and replaced by `just bench compare` in the unified Rust harness (`goodfetch-bench/`).
 
 > Note (the owner's decision of 2026-11-17, on [#2743](https://github.com/goodfetch/goodfetch/issues/2743), the grilling of the compared tools' re-read of that day, answered « Mes 11 recos (Recommandé) », each question on its recommended option): Q1 to Q7 and Q9 take their capability, each as a setting off by default, so CO-98, CO-99, RT-43, RT-44, RT-45, SC-14, CO-100 and AI-43 are `spec`, the spec of the Features line that holds their area picking them up. Q8, Q10 and Q11 are covered, so AI-42, AI-44 and ST-11 are `decided`, each citing the row that covers it (AI-20; AI-33; CO-15 and ST-09), whose note now names the need; Q10 also refuses a marketplace of paid tools with billing between providers. The matrix has no `open` row, and no area waits on #2743. That the covered rows stay as `decided` rows citing their cover, rather than being folded into it, is the recording session's choice: it keeps the Feature inventory's rows unchanged.
 
@@ -41,20 +43,20 @@ One spec per area. An area goes to `/to-spec` only after every area whose contra
 
 | # | Area | ADRs | Waits on |
 |---:|---|---|---|
-| 1 | Repository, CI and release | 0018, 0030, 0032, 0034, 0039, 0049, 0057, 0060, 0061, 0062, 0064, 0065, 0066, 0067, 0068, 0069, 0071, 0072, 0073, 0074, 0075, 0076, 0084, 0087, 0088, 0090, 0094, 0095, 0097, 0099, 0108, 0124, 0125, 0126 |  |
-| 2 | Proving ground and conformance | 0025, 0063, 0065, 0067, 0069, 0071, 0072, 0073, 0074, 0075, 0094, 0119, 0121, 0123 |  |
-| 3 | Engine runtime | 0002–0004, 0024, 0028, 0040, 0041, 0049–0051, 0053–0057, 0060, 0066, 0071, 0073, 0075, 0080, 0082, 0083, 0084, 0086, 0087, 0088, 0093, 0094, 0095, 0096, 0098, 0099, 0101, 0102, 0103, 0104, 0106, 0107, 0113, 0115, 0116, 0117, 0118, 0122, 0127, 0128, 0129 |  |
-| 4 | Security and egress | 0015–0017, 0042–0044, 0049–0051, 0055, 0056, 0066, 0067, 0086, 0089, 0092, 0093, 0120, 0121, 0124 |  |
-| 5 | Site access | 0019–0023, 0045, 0047–0049, 0052, 0053, 0056, 0066, 0080, 0081, 0083, 0085, 0086, 0087, 0088, 0089, 0090, 0092, 0093, 0096, 0100, 0103, 0104, 0110, 0113, 0114, 0115, 0117, 0118, 0119, 0121, 0127, 0128, 0129 |  |
-| 6 | Collection | 0005–0008, 0026, 0040, 0046, 0054, 0056, 0066, 0073, 0082, 0086, 0087, 0088, 0093, 0102, 0103, 0104, 0105, 0106, 0107, 0110, 0116, 0119, 0120, 0121, 0122, 0123, 0127, 0129 |  |
-| 7 | Plugin protocol | 0033, 0049, 0056, 0066, 0088, 0101, 0104, 0129 |  |
-| 8 | Stealth and Challenge solving | 0035, 0056, 0074, 0083, 0088, 0092, 0121 |  |
+| 1 | Repository, CI and release | 0018, 0030, 0032, 0034, 0039, 0049, 0057, 0060, 0061, 0062, 0064, 0065, 0066, 0067, 0068, 0069, 0071, 0072, 0073, 0074, 0075, 0076, 0084, 0087, 0088, 0090, 0094, 0095, 0097, 0099, 0108, 0124, 0125, 0126, 0134, 0135, 0140, 0144 |  |
+| 2 | Proving ground and conformance | 0025, 0063, 0065, 0067, 0069, 0071, 0072, 0073, 0074, 0075, 0094, 0119, 0121, 0123, 0132, 0134, 0140 |  |
+| 3 | Engine runtime | 0002–0004, 0024, 0028, 0040, 0041, 0049–0051, 0053–0057, 0060, 0066, 0071, 0073, 0075, 0080, 0082, 0083, 0084, 0086, 0087, 0088, 0093, 0094, 0095, 0096, 0098, 0099, 0101, 0102, 0103, 0104, 0106, 0107, 0113, 0115, 0116, 0117, 0118, 0122, 0127, 0128, 0129, 0132, 0134, 0138–0140, 0142, 0145, 0148, 0149 |  |
+| 4 | Security and egress | 0015–0017, 0042–0044, 0049–0051, 0055, 0056, 0066, 0067, 0086, 0089, 0092, 0093, 0120, 0121, 0124, 0140, 0149 |  |
+| 5 | Site access | 0019–0023, 0045, 0047–0049, 0052, 0053, 0056, 0066, 0080, 0081, 0083, 0085, 0086, 0087, 0088, 0089, 0090, 0092, 0093, 0096, 0100, 0103, 0104, 0110, 0113, 0114, 0115, 0117, 0118, 0119, 0121, 0127, 0128, 0129, 0138, 0140, 0143, 0146 |  |
+| 6 | Collection | 0005–0008, 0026, 0040, 0046, 0054, 0056, 0066, 0073, 0082, 0086, 0087, 0088, 0093, 0102, 0103, 0104, 0105, 0106, 0107, 0110, 0116, 0119, 0120, 0121, 0122, 0123, 0127, 0129, 0134, 0138–0140, 0142, 0143, 0147 |  |
+| 7 | Plugin protocol | 0033, 0049, 0056, 0066, 0088, 0101, 0104, 0129, 0140 |  |
+| 8 | Stealth and Challenge solving | 0035, 0056, 0074, 0083, 0088, 0092, 0121, 0150 |  |
 | 9 | AI and agent | 0009–0014, 0051, 0056, 0065, 0066, 0082, 0088, 0091, 0092, 0100, 0101, 0106, 0107, 0114, 0117, 0121, 0123, 0125, 0127, 0129 |  |
-| 10 | Scheduling | 0036, 0041, 0055, 0066, 0084, 0088, 0098, 0103 |  |
-| 11 | Client surfaces (SDKs, CLI, MCP, skills, adapters, Integrations, Notifications) | 0011, 0024, 0027, 0049, 0055, 0056, 0065, 0069, 0070, 0071, 0073, 0077, 0078, 0079, 0080, 0081, 0082, 0083, 0085, 0086, 0087, 0088, 0089, 0090, 0091, 0092, 0093, 0094, 0095, 0097, 0098, 0099, 0100, 0101, 0102, 0103, 0104, 0105, 0106, 0107, 0109, 0110, 0111, 0112, 0113, 0114, 0115, 0116, 0117, 0118, 0119, 0120, 0121 |  |
+| 10 | Scheduling | 0036, 0041, 0055, 0066, 0084, 0088, 0098, 0103, 0139 |  |
+| 11 | Client surfaces (SDKs, CLI, MCP, skills, adapters, Integrations, Notifications) | 0011, 0024, 0027, 0049, 0055, 0056, 0065, 0069, 0070, 0071, 0073, 0077, 0078, 0079, 0080, 0081, 0082, 0083, 0085, 0086, 0087, 0088, 0089, 0090, 0091, 0092, 0093, 0094, 0095, 0097, 0098, 0099, 0100, 0101, 0102, 0103, 0104, 0105, 0106, 0107, 0109, 0110, 0111, 0112, 0113, 0114, 0115, 0116, 0117, 0118, 0119, 0120, 0121, 0132, 0147, 0149 |  |
 | 12 | Console | 0029, 0031, 0049, 0055–0057, 0066, 0068, 0071, 0073, 0084, 0087, 0088, 0092, 0094, 0096, 0098, 0099, 0102, 0106, 0113, 0122, 0130 |  |
-| 13 | Self-hosted deployment and operations | 0024, 0049, 0050, 0053, 0055, 0056, 0066, 0088, 0090, 0094, 0096, 0122 |  |
-| 14 | Cloud-readiness contracts | 0001, 0049, 0056, 0068, 0096 |  |
+| 13 | Self-hosted deployment and operations | 0024, 0049, 0050, 0053, 0055, 0056, 0066, 0088, 0090, 0094, 0096, 0122, 0149 |  |
+| 14 | Cloud-readiness contracts | 0001, 0049, 0056, 0068, 0096, 0150 |  |
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console, so what this says of the Console ends; the rest stands.
 

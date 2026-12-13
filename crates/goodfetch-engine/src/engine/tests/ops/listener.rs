@@ -22,11 +22,12 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_support::TestEnv;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use super::super::daemon::the_pick;
+use super::super::run::run_folder;
 use super::super::{dependencies, engine};
 use crate::daemon::DaemonOptions;
 use crate::ops::{Ops, OpsOptions, Scrape};
@@ -126,4 +127,64 @@ fn a_connection_past_the_ones_open_at_once_is_closed_as_it_is_accepted() {
     });
 
     assert_eq!((past, first), (Duration::ZERO, HEADER_READ_TIMEOUT));
+}
+
+async fn readyz_status(address: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!("GET /readyz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response.lines().next().unwrap_or_default().to_owned()
+}
+
+/// `/readyz` returns 200 while ready, reuses the cached writability result
+/// within its short TTL without creating a temporary file on every scrape, and
+/// switches to 503 once the TTL elapses after the data directory becomes
+/// unwritable.
+/// Covers: story:3-102
+#[test]
+fn readyz_caches_writability_for_short_ttl_then_returns_503_when_unwritable() {
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+    let (initial, within_ttl, after_ttl) = goodfetch_test_support::runtime().block_on(async {
+        let listener = transport::listen_ops("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = listener.local_address().unwrap();
+        let options = DaemonOptions {
+            ops: Ops {
+                listener: Some(OpsOptions {
+                    listener,
+                    token: "the-ops-token".to_owned(),
+                    scrape: Arc::new(NoMetrics),
+                }),
+                browsers: None,
+            },
+            ..the_pick()
+        };
+        let (network, _dialer) = transport::in_memory();
+        let (daemon_listener, _) = Network::InMemory(network)
+            .listen(std::path::Path::new("daemon.sock"))
+            .unwrap();
+        let engine = engine(Product::Collie);
+        let probe = async move {
+            let initial = readyz_status(address).await;
+            std::fs::remove_dir_all(&runs).unwrap();
+            std::fs::write(&runs, "not a folder").unwrap();
+            let within_ttl = readyz_status(address).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let after_ttl = readyz_status(address).await;
+            (initial, within_ttl, after_ttl)
+        };
+        let (_, statuses) = tokio::join!(
+            engine.run_daemon(daemon_listener, dependencies(&env), options),
+            probe
+        );
+        statuses
+    });
+
+    assert_eq!(initial, "HTTP/1.1 200 OK");
+    assert_eq!(within_ttl, "HTTP/1.1 200 OK");
+    assert_eq!(after_ttl, "HTTP/1.1 503 Service Unavailable");
 }

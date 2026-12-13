@@ -376,11 +376,12 @@ impl Shared {
         live_view: (LiveView, Option<SocketAddr>),
         http_listener_at: Option<SocketAddr>,
     ) -> Self {
-        let health = Health {
-            runs: serving.runs.clone(),
-            browsers: options.ops.browsers,
-            blocking: Arc::new(blocking.child()),
-        };
+        let health = Health::new(
+            serving.runs.clone(),
+            options.ops.browsers,
+            Arc::new(blocking.child()),
+            serving.engine.clone(),
+        );
         let setup = serving.setup.clone().map(|config| {
             DaemonSetup::open(
                 config,

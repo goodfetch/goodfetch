@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+autobenches = false
 
 # Links goodfetch-confinement and never goodfetch-engine (ADR 0033, issue 884).
 [dependencies]
@@ -19,8 +20,18 @@ libc.workspace = true
 
 [dev-dependencies]
 goodfetch-dev-workspace-hack.workspace = true
+gungraun.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
 
 [lints]
 workspace = true

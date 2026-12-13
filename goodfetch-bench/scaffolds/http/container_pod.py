@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 BENCH_POD_RUN_LABEL = "goodfetch.bench.run"
 BENCH_POD_RUN_ENV = "GOODFETCH_BENCH_RUN_LABEL"
@@ -674,6 +674,221 @@ class LocalForwardProxy:
 
     def close(self) -> None:
         """Stop the local forward proxy thread cleanly."""
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def detect_non_loopback_ipv4() -> str:
+    """Return a local non-loopback IPv4 interface address on this host.
+
+    Used by container scaffolds whose unmodified upstream SSRF guard rejects
+    `127.0.0.0/8` even when `WEBCLAW_ALLOW_CIDRS` is set (`webclaw-server`).
+    """
+    udp_err: OSError | None = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            candidate = str(sock.getsockname()[0])
+            if candidate and not candidate.startswith("127."):
+                return candidate
+    except OSError as exc:
+        udp_err = exc
+    proc = subprocess.run(
+        ["hostname", "-I"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for token in proc.stdout.split():
+        if "." in token and not token.startswith("127."):
+            return token
+    raise RuntimeError(
+        f"unable to determine a non-loopback host IPv4 address (udp probe: {udp_err})"
+    )
+
+
+class LocalReverseProxy:
+    """Host-local reverse proxy translating `/__gf_host/<netloc>/...` to Proving ground.
+
+    Restricts client connections strictly to the host itself (`bind_ip` or
+    `127.0.0.1`) so unmodified upstream containers with strict loopback SSRF
+    guards (`webclaw-server`) can reach the local Proving ground without
+    exposing any external listener.
+    """
+
+    HOST_PREFIX = "/__gf_host/"
+
+    def __init__(
+        self,
+        pg_host: str,
+        pg_port: int,
+        bind_ip: str | None = None,
+        default_host: str | None = None,
+    ) -> None:
+        """Start the host-local reverse proxy targeting `(pg_host, pg_port)`."""
+        self._target_lock = threading.Lock()
+        self._pg_host = pg_host
+        self._pg_port = pg_port
+        self._default_host = default_host
+        self.bind_ip = bind_ip or detect_non_loopback_ipv4()
+        self._allowed_clients = {self.bind_ip, "127.0.0.1"}
+        self._server = ThreadingHTTPServer((self.bind_ip, 0), self._make_handler())
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def set_target(
+        self,
+        pg_host: str,
+        pg_port: int,
+        *,
+        default_host: str | None = None,
+    ) -> None:
+        """Update the Proving ground target address dynamically (for warm sessions)."""
+        with self._target_lock:
+            self._pg_host = pg_host
+            self._pg_port = pg_port
+            self._default_host = default_host
+
+    def _get_target(self) -> tuple[str, int, str | None]:
+        with self._target_lock:
+            return (self._pg_host, self._pg_port, self._default_host)
+
+    @property
+    def origin(self) -> str:
+        """Reverse proxy origin (`http://<bind_ip>:<port>`)."""
+        return f"http://{self.bind_ip}:{self.port}"
+
+    def wrap_direct_url(self, target_url: str) -> str:
+        """Rewrite scheme/netloc to the reverse proxy, keeping root-relative paths."""
+        parsed = urlsplit(target_url)
+        return urlunsplit(
+            (
+                "http",
+                f"{self.bind_ip}:{self.port}",
+                parsed.path or "/",
+                parsed.query,
+                "",
+            )
+        )
+
+    def wrap_url(self, target_url: str) -> str:
+        """Encode `target_url` into a reverse-proxy URL preserving its `Host` header."""
+        parsed = urlsplit(target_url)
+        path = parsed.path or "/"
+        proxied_path = f"{self.HOST_PREFIX}{parsed.netloc}{path}"
+        return urlunsplit(
+            ("http", f"{self.bind_ip}:{self.port}", proxied_path, parsed.query, "")
+        )
+
+    def unwrap_url(
+        self, proxied_url: str, *, fallback_scheme: str, fallback_netloc: str
+    ) -> str:
+        """Restore a canonical Proving ground URL from a reverse-proxy URL."""
+        parsed = urlsplit(proxied_url)
+        if parsed.netloc == f"{self.bind_ip}:{self.port}" and parsed.path.startswith(
+            self.HOST_PREFIX
+        ):
+            rest = parsed.path[len(self.HOST_PREFIX) :]
+            if "/" in rest:
+                host_part, real_path = rest.split("/", 1)
+                real_path = "/" + real_path
+            else:
+                host_part, real_path = rest, "/"
+            netloc = unquote(host_part) or fallback_netloc
+            return urlunsplit((fallback_scheme, netloc, real_path, parsed.query, ""))
+        if parsed.netloc == f"{self.bind_ip}:{self.port}":
+            return urlunsplit(
+                (fallback_scheme, fallback_netloc, parsed.path or "/", parsed.query, "")
+            )
+        return proxied_url
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        proxy_self = self
+
+        class _ReverseHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            def _forward(self) -> None:
+                if self.client_address[0] not in proxy_self._allowed_clients:
+                    self.send_response(403, "Forbidden")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                pg_host, pg_port, default_host = proxy_self._get_target()
+                parsed = urlsplit(self.path)
+                req_path = parsed.path or "/"
+                host_header = default_host or f"{pg_host}:{pg_port}"
+                if req_path.startswith(proxy_self.HOST_PREFIX):
+                    rest = req_path[len(proxy_self.HOST_PREFIX) :]
+                    if "/" in rest:
+                        host_part, real_path = rest.split("/", 1)
+                        req_path = "/" + real_path
+                    else:
+                        host_part, req_path = rest, "/"
+                    decoded_host = unquote(host_part)
+                    if decoded_host:
+                        host_header = decoded_host
+                target_path = (
+                    req_path if not parsed.query else f"{req_path}?{parsed.query}"
+                )
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else None
+
+                out_headers: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    low = k.lower()
+                    if low in ("connection", "keep-alive", "host", "accept-encoding"):
+                        continue
+                    out_headers[k] = v
+                out_headers["Host"] = host_header
+                out_headers["Connection"] = "close"
+
+                conn = http.client.HTTPConnection(pg_host, pg_port, timeout=30.0)
+                try:
+                    conn.request(
+                        self.command, target_path, body=body, headers=out_headers
+                    )
+                    resp = conn.getresponse()
+                    payload = resp.read()
+                    self.send_response(resp.status, resp.reason)
+                    for k, v in resp.getheaders():
+                        low = k.lower()
+                        if low in ("transfer-encoding", "connection", "content-length"):
+                            continue
+                        if low == "location":
+                            loc = urlsplit(v)
+                            if loc.scheme in ("http", "https") and loc.netloc:
+                                v = proxy_self.wrap_url(v)
+                            elif v.startswith("/"):
+                                v = f"{proxy_self.HOST_PREFIX}{host_header}{v}"
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                finally:
+                    conn.close()
+
+            def do_GET(self) -> None:
+                self._forward()
+
+            def do_HEAD(self) -> None:
+                self._forward()
+
+            def do_POST(self) -> None:
+                self._forward()
+
+        return _ReverseHandler
+
+    def close(self) -> None:
+        """Stop the host-local reverse proxy thread cleanly."""
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=2.0)

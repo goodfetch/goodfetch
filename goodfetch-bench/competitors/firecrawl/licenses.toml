@@ -1,0 +1,17 @@
+# License manifest for the container-only full self-hosted Firecrawl comparator scaffold
+# (`firecrawl/firecrawl` multi-service `apps/api` stack + Redis + nuq-postgres +
+# playwright-service + RabbitMQ; explicitly distinct from standalone zero-DB Rust
+# `firecrawl-local` in #4672; license: AGPL-3.0; spec #4667, ticket #4744, ADR 0018).
+#
+# Strict container-only isolation (ADR 0018, owner decision D4):
+# - Executed strictly inside an isolated multi-container rootless OCI pod using unmodified
+#   pinned upstream images:
+#   - `ghcr.io/firecrawl/firecrawl@sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68` (AGPL-3.0)
+#   - `docker.io/library/redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2`
+#   - `ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5`
+#   - `ghcr.io/firecrawl/playwright-service@sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d`
+#   - `docker.io/library/rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69`
+# - Driven strictly over loopback HTTP (`POST /v2/scrape`) using Python stdlib only (`lockfile = "stdlib"`).
+# - Zero Firecrawl crates or packages enter Cargo.lock, pnpm-lock.yaml, or uv.lock.
+
+package = []

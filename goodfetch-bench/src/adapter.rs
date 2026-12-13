@@ -528,6 +528,7 @@ pub struct WarmAdapterSession {
     root_pid: u32,
     pinned_cores: Vec<u32>,
     containment: WarmContainment,
+    is_container_scaffold: bool,
     closed: bool,
 }
 
@@ -619,6 +620,7 @@ impl WarmAdapterSession {
             root_pid,
             pinned_cores: pinned_cores.to_vec(),
             containment,
+            is_container_scaffold: competitor.manifest.container.is_some(),
             closed: false,
         };
 
@@ -770,7 +772,12 @@ impl WarmAdapterSession {
         let _ = self.send_message(&WarmMessageIn::Quit);
         self.stdin.take();
 
-        let grace_deadline = Instant::now() + Duration::from_secs(2);
+        let grace = if self.is_container_scaffold {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        };
+        let grace_deadline = Instant::now() + grace;
         while Instant::now() < grace_deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.closed = true;

@@ -3,6 +3,11 @@
 //!   `lightpanda` (`docker.io/lightpanda/browser`), reusable multi-container pod
 //!   and cgroup `sum(PSS)` + monotonic CPU accounting, omitted-child checks,
 //!   workspace lockfile hygiene, and live `validate` verification.
+//! - `#4744`: `webclaw` (`ghcr.io/0xmassi/webclaw:v0.7.7`) and full self-hosted
+//!   multi-service `firecrawl` (`firecrawl` + `redis` + `nuq-postgres` +
+//!   `playwright-service` + `rabbitmq`, distinct from `firecrawl-local`),
+//!   `bench/review-windows.toml` entries, hosted-only feature & missing-service
+//!   disclosures, and live `validate` + pod accounting verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +20,12 @@ use goodfetch_bench::competitor::{
     load_competitor_dir,
 };
 use goodfetch_bench::container_pod::{
-    BENCH_POD_RUN_LABEL, ContainerPodError, ContainerRuntime, PodTelemetryTracker,
-    count_surviving_containers_by_label, detect_container_runtime, inspect_pod_containers,
-    teardown_pod, verify_pod_completeness,
+    BENCH_POD_RUN_LABEL, ContainerPodError, ContainerRuntime, PodContainerInfo,
+    PodTelemetryTracker, count_surviving_containers_by_label, detect_container_runtime,
+    inspect_pod_containers, teardown_pod, verify_pod_completeness,
+};
+use goodfetch_bench::publish::{
+    HoldStatus, IsoDate, ReviewWindowsRegistry, compute_competitor_config_digest,
 };
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
@@ -383,6 +391,318 @@ fn agpl_4672_container_scaffold_passes_live_validate_against_proving_ground(
         req.guarantee_axis = guarantee_axis;
         req.build_timeout = Duration::from_secs(600);
         req.trial_timeout = Duration::from_secs(90);
+
+        let report = validate_competitor(&req).unwrap_or_else(|err| {
+            panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
+        });
+        assert!(
+            report.manifest_ok,
+            "scaffold `{competitor}` manifest check failed: {:?}",
+            report.violations
+        );
+        assert!(
+            report.build_ok,
+            "scaffold `{competitor}` build failed: {:?}",
+            report.violations
+        );
+        assert!(
+            report.passed,
+            "scaffold `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
+            report.violations, report.scenarios
+        );
+        assert_eq!(
+            report.scenarios.len(),
+            expected_checks,
+            "expected {expected_checks} checks for `{competitor}`"
+        );
+        for sc in &report.scenarios {
+            assert!(
+                sc.same_work_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert!(
+                sc.oracle_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert!(
+                sc.guarantees_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert_eq!(
+                sc.surviving_children, 0,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
+                sc.scenario, sc.lifecycle
+            );
+        }
+    }
+}
+
+fn assert_webclaw_manifest(webclaw: &goodfetch_bench::competitor::LoadedCompetitor) {
+    assert_eq!(webclaw.manifest.tier, CompetitorTier::Full);
+    assert_eq!(webclaw.manifest.ecosystem, Ecosystem::Http);
+    assert_eq!(webclaw.manifest.lockfile, "stdlib");
+    assert!(webclaw.manifest.license.contains("AGPL-3.0"));
+    assert!(
+        webclaw.manifest.lifecycles.contains(&LifecycleKind::Cold)
+            && webclaw.manifest.lifecycles.contains(&LifecycleKind::Warm)
+    );
+    let wc_container = webclaw
+        .manifest
+        .container
+        .as_ref()
+        .expect("webclaw must declare [container]");
+    assert_eq!(
+        wc_container.deployment_shape,
+        "single-container-http-server"
+    );
+    assert!(wc_container.image_digest.starts_with("sha256:"));
+    assert!(
+        !wc_container.unavailable_hosted_features.is_empty(),
+        "webclaw must mark hosted-only features unavailable to local comparison"
+    );
+    for scenario in ["raw", "polite", "extraction"] {
+        assert!(
+            webclaw
+                .manifest
+                .scenarios
+                .get(scenario)
+                .is_some_and(|s| s.supported),
+            "webclaw must support `{scenario}`"
+        );
+    }
+    let wc_rendered = webclaw
+        .manifest
+        .scenarios
+        .get("rendered")
+        .expect("webclaw must explicitly declare rendered capability");
+    assert!(
+        !wc_rendered.supported,
+        "unmodified upstream webclaw v0.7.7 image has no browser feature; rendered must be marked unavailable"
+    );
+    assert!(
+        wc_rendered
+            .not_supported_reason
+            .as_deref()
+            .is_some_and(|r| !r.is_empty()),
+        "webclaw rendered must disclose why it is unavailable locally"
+    );
+}
+
+fn assert_firecrawl_manifest_and_missing_service(
+    firecrawl: &goodfetch_bench::competitor::LoadedCompetitor,
+) {
+    assert_eq!(firecrawl.manifest.tier, CompetitorTier::Full);
+    assert_eq!(firecrawl.manifest.ecosystem, Ecosystem::Http);
+    assert_eq!(firecrawl.manifest.lockfile, "stdlib");
+    assert!(firecrawl.manifest.license.contains("AGPL-3.0"));
+    assert!(
+        firecrawl.manifest.lifecycles.contains(&LifecycleKind::Cold)
+            && firecrawl.manifest.lifecycles.contains(&LifecycleKind::Warm)
+    );
+    let fc_container = firecrawl
+        .manifest
+        .container
+        .as_ref()
+        .expect("firecrawl must declare [container]");
+    assert_eq!(
+        fc_container.deployment_shape,
+        "self-hosted-multi-service-pod"
+    );
+    assert!(
+        fc_container
+            .distinct_from
+            .iter()
+            .any(|s| s == "firecrawl-local"),
+        "full self-hosted firecrawl must declare distinct_from = [\"firecrawl-local\"]"
+    );
+    assert!(
+        !fc_container.unavailable_hosted_features.is_empty(),
+        "full self-hosted firecrawl must mark hosted-only features unavailable"
+    );
+    let svc_names: BTreeSet<&str> = fc_container
+        .services
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    for expected_svc in [
+        "firecrawl",
+        "redis",
+        "nuq-postgres",
+        "playwright-service",
+        "rabbitmq",
+    ] {
+        assert!(
+            svc_names.contains(expected_svc),
+            "full self-hosted firecrawl must declare required service `{expected_svc}`, got {svc_names:?}"
+        );
+    }
+    for svc in &fc_container.services {
+        assert!(
+            svc.image_digest.starts_with("sha256:"),
+            "service `{}` must pin a sha256 digest",
+            svc.name
+        );
+    }
+    for scenario in ["raw", "polite", "extraction", "rendered"] {
+        assert!(
+            firecrawl
+                .manifest
+                .scenarios
+                .get(scenario)
+                .is_some_and(|s| s.supported),
+            "full self-hosted firecrawl must support `{scenario}`"
+        );
+    }
+
+    // Disclosing a missing required service fails closed on full self-hosted firecrawl.
+    let partial_observed: Vec<PodContainerInfo> = fc_container
+        .services
+        .iter()
+        .filter(|s| s.name != "nuq-postgres")
+        .enumerate()
+        .map(|(idx, s)| PodContainerInfo {
+            id: format!("cid-{idx}"),
+            name: format!("pod-{}", s.name),
+            state: "running".to_owned(),
+            pid: 1000 + u32::try_from(idx).expect("service index fits in u32"),
+            cgroup_path: None,
+            is_infra: false,
+            image_digest: Some(s.image_digest.clone()),
+        })
+        .collect();
+    let accounted: BTreeSet<String> = partial_observed.iter().map(|c| c.name.clone()).collect();
+    let missing_err =
+        verify_pod_completeness(&fc_container.services, &partial_observed, &accounted)
+            .expect_err("missing required nuq-postgres sidecar must fail completeness check");
+    assert!(
+        matches!(
+            missing_err,
+            ContainerPodError::MissingRequiredService { ref missing }
+                if missing.iter().any(|s| s == "nuq-postgres")
+        ),
+        "expected MissingRequiredService naming nuq-postgres, got {missing_err:?}"
+    );
+}
+
+#[test]
+fn agpl_4744_webclaw_and_firecrawl_scaffolds_discover_distinct_manifests_and_review_windows() {
+    let root = workspace_root();
+    let competitors_dir = root.join("goodfetch-bench/competitors");
+    let discovered = discover_competitors(&competitors_dir, &root).expect("discover competitors");
+    let registry = ReviewWindowsRegistry::load(&root).expect("load bench/review-windows.toml");
+    let check_date = IsoDate::parse("2026-12-13").expect("valid ISO date");
+
+    let webclaw = discovered
+        .iter()
+        .find(|c| c.manifest.name == "webclaw")
+        .expect("container scaffold `webclaw` must be discovered");
+    assert_webclaw_manifest(webclaw);
+
+    let firecrawl = discovered
+        .iter()
+        .find(|c| c.manifest.name == "firecrawl")
+        .expect("container scaffold `firecrawl` must be discovered");
+    assert_firecrawl_manifest_and_missing_service(firecrawl);
+
+    // Keep firecrawl-local independent from full self-hosted firecrawl.
+    let fc_local = discovered
+        .iter()
+        .find(|c| c.manifest.name == "firecrawl-local")
+        .expect("firecrawl-local must stay discovered and independent");
+    assert_eq!(
+        fc_local
+            .manifest
+            .container
+            .as_ref()
+            .expect("firecrawl-local container")
+            .deployment_shape,
+        "standalone-zero-db-local"
+    );
+
+    // Complete licenses.toml and bench/review-windows.toml registration for both scaffolds.
+    for comp in [webclaw, firecrawl] {
+        let licenses_path = comp.dir.join(COMPETITOR_LICENSES_FILE);
+        assert!(
+            licenses_path.is_file(),
+            "`{}` must ship `{COMPETITOR_LICENSES_FILE}`",
+            comp.manifest.name
+        );
+        let licenses_raw =
+            std::fs::read_to_string(&licenses_path).expect("read scaffold licenses.toml");
+        let parsed: toml::Value =
+            toml::from_str(&licenses_raw).expect("parse scaffold licenses.toml as TOML");
+        assert!(parsed.is_table());
+
+        let expected_digest =
+            compute_competitor_config_digest(&comp.dir).expect("compute config digest");
+        let entry = registry
+            .competitors
+            .iter()
+            .find(|e| e.name == comp.manifest.name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "bench/review-windows.toml must register an entry for `{}`",
+                    comp.manifest.name
+                )
+            });
+        assert_eq!(
+            entry.config_digest, expected_digest,
+            "bench/review-windows.toml config_digest for `{}` must match canonical digest",
+            comp.manifest.name
+        );
+        assert_eq!(
+            registry.evaluate(&comp.manifest.name, &expected_digest, check_date),
+            HoldStatus::HeldNotAnnounced,
+            "`{}` must remain HeldNotAnnounced until human checkpoint #4676 announces it",
+            comp.manifest.name
+        );
+    }
+}
+
+#[rstest]
+#[case::webclaw("webclaw")]
+#[case::firecrawl("firecrawl")]
+fn agpl_4744_container_scaffold_passes_live_validate_against_proving_ground(
+    #[case] competitor: &str,
+) {
+    let Some(runtime) = detect_container_runtime() else {
+        crate::skip_or_fail_missing_tool(
+            &format!("container scaffold `{competitor}` validation"),
+            "podman/docker not found on PATH",
+        );
+        return;
+    };
+    if runtime != ContainerRuntime::Podman {
+        crate::skip_or_fail_missing_tool(
+            &format!("container scaffold `{competitor}` validation"),
+            "rootless podman required for container scaffold validation",
+        );
+        return;
+    }
+
+    let root = workspace_root();
+    let dir = root.join("goodfetch-bench/competitors").join(competitor);
+    let loaded = load_competitor_dir(&dir, &root)
+        .unwrap_or_else(|err| panic!("container scaffold `{competitor}` manifest invalid: {err}"));
+    let supported_scenarios = loaded
+        .manifest
+        .scenarios
+        .values()
+        .filter(|cap| cap.supported)
+        .count();
+    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
+
+    for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
+        let mut req = ValidateRequest::for_target(competitor);
+        req.explicit_dir = Some(dir.clone());
+        req.workspace_root = Some(root.clone());
+        req.smoke_pages = 5;
+        req.guarantee_axis = guarantee_axis;
+        req.build_timeout = Duration::from_secs(600);
+        req.trial_timeout = Duration::from_secs(120);
 
         let report = validate_competitor(&req).unwrap_or_else(|err| {
             panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")

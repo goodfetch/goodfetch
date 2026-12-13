@@ -27,6 +27,10 @@ The Connection reaches a Daemon or finds Foxhound's executable, reading
 reads, starts, patches and logs nothing (ADR 0078).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from goodfetch_collie_client.generated.closed_values import AriaRoleName
 from goodfetch_collie_client.generated.handles import (
     AsyncLocator,
@@ -34,7 +38,6 @@ from goodfetch_collie_client.generated.handles import (
     Locator,
     Page,
 )
-from goodfetch_collie_client.generated.models import AriaRole
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
 from goodfetch_collie_client.secrets import SecretPlaceholder, secret
@@ -69,18 +72,6 @@ from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.export import AsyncExport, Export
 from goodfetch_foxhound.foxhound import AsyncFoxhound, Connecting, Foxhound
-from goodfetch_foxhound.generated.models import (
-    AttemptError,
-    CrawlDeclaration,
-    CrawlExtraction,
-    CrawlRequestOutcome,
-    ExportCompression,
-    ExportFormat,
-    ExportId,
-    ExportSaved,
-    NothingCommitted,
-    OutcomeRequest,
-)
 from goodfetch_foxhound.generated.open_values import (
     CrawlHookStage,
     FetchTier,
@@ -97,6 +88,59 @@ from goodfetch_foxhound.handlers import (
     SinkDelivery,
     SinkHandler,
 )
+
+if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.models import AriaRole
+
+    from goodfetch_foxhound.generated.models import (
+        AttemptError,
+        CrawlDeclaration,
+        CrawlExtraction,
+        CrawlRequestOutcome,
+        ExportCompression,
+        ExportFormat,
+        ExportId,
+        ExportSaved,
+        NothingCommitted,
+        OutcomeRequest,
+    )
+
+_LAZY_COLLIE_MODELS = frozenset({"AriaRole"})
+_LAZY_FOXHOUND_MODELS = frozenset(
+    {
+        "AttemptError",
+        "CrawlDeclaration",
+        "CrawlExtraction",
+        "CrawlRequestOutcome",
+        "ExportCompression",
+        "ExportFormat",
+        "ExportId",
+        "ExportSaved",
+        "NothingCommitted",
+        "OutcomeRequest",
+    }
+)
+
+
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> object:
+        """Lazily resolves re-exported generated models on attribute access."""
+        if name in _LAZY_COLLIE_MODELS:
+            from goodfetch_collie_client.generated import models as collie_models
+
+            value: object = getattr(collie_models, name)
+            globals()[name] = value
+            return value
+        if name in _LAZY_FOXHOUND_MODELS:
+            from goodfetch_foxhound.generated import models as foxhound_models
+
+            value = getattr(foxhound_models, name)
+            globals()[name] = value
+            return value
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
+
 
 __all__ = [
     "AfterResponseContext",

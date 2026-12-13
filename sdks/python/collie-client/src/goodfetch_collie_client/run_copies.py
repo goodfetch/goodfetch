@@ -17,17 +17,6 @@ from typing import TYPE_CHECKING, cast, final
 
 from goodfetch_collie_client._file_saving import save_file
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.generated.models import (
-    Checkpoint as WireCheckpoint,
-)
-from goodfetch_collie_client.generated.models import (
-    CheckpointSaved,
-    RunId,
-    TraceSaved,
-)
-from goodfetch_collie_client.generated.models import (
-    RunTrace as WireRunTrace,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -43,6 +32,17 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.errors import ClosedError
+    from goodfetch_collie_client.generated.models import (
+        Checkpoint as WireCheckpoint,
+    )
+    from goodfetch_collie_client.generated.models import (
+        CheckpointSaved,
+        RunId,
+        TraceSaved,
+    )
+    from goodfetch_collie_client.generated.models import (
+        RunTrace as WireRunTrace,
+    )
     from goodfetch_collie_client.portal import PrivateLoop
 
 __all__ = ["AsyncCheckpoint", "AsyncRunTrace", "Checkpoint", "RunTrace"]
@@ -160,6 +160,8 @@ class AsyncCheckpoint:
             path,
             call="save_as",
         )
+        from goodfetch_collie_client.generated.models import CheckpointSaved
+
         return result_of(CheckpointSaved, raw)
 
     def stream(self) -> AsyncSequence[bytes]:
@@ -337,6 +339,8 @@ class AsyncRunTrace:
             path,
             call="save_as",
         )
+        from goodfetch_collie_client.generated.models import TraceSaved
+
         return result_of(TraceSaved, raw)
 
     def stream(self) -> AsyncSequence[bytes]:

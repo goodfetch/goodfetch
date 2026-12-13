@@ -213,7 +213,7 @@ async fn reopened(
 /// driver starts, which then builds it from the run file.
 async fn readmit(run: &RunIdentity, state: &RunState, blocked: bool) -> Result<u64, CallError> {
     let readmitted = state
-        .write(move |connection| {
+        .write_one_off(move |connection| {
             // Its Run state, built after this write, counts its requests
             // on from what the run file then holds.
             work_items::readmit(connection, blocked, &mut Changed::default())

@@ -231,7 +231,7 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
         matched.settings_json["politeness"]["domain"]["concurrency"],
         6
     );
-    assert_eq!(matched.settings_json["dataset"]["records"], false);
+    assert_eq!(matched.settings_json["dataset"]["records"], true);
     assert_eq!(
         matched.settings_json["filter_lists"],
         serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
@@ -503,6 +503,7 @@ fn provenance_unguarded_audit_and_same_work_check_enforce_guard_off_marks() {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "synthetic trial helper constructs explicit per-arm measurements for report assertions"
 )]
 fn synthetic_collie_trial_with_axes(
@@ -521,28 +522,86 @@ fn synthetic_collie_trial_with_axes(
 ) -> Layer3TrialRecord {
     let mut results = Vec::new();
     for &task in verified_tasks {
+        let is_refusal = matches!(
+            goodfetch_bench::collie_actions::canonical_actionability_expectation(task),
+            Some(
+                goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedRefusal
+                    | goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
+            )
+        );
         results.push(ActionabilityPageResult {
             task: task.to_owned(),
-            tool_succeeded: true,
+            tool_succeeded: !is_refusal,
             oracle_outcome: "verified".to_owned(),
             verified: true,
             actions_attempted: 10,
-            actions_succeeded: 10,
+            actions_succeeded: if is_refusal { 0 } else { 10 },
+            tool_error_code: is_refusal.then(|| "target_not_unique".to_owned()),
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 0,
+            oracle_extra_effects: 0,
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
         });
     }
     for &task in missed_tasks {
         results.push(ActionabilityPageResult {
             task: task.to_owned(),
             tool_succeeded: true,
-            oracle_outcome: "failed".to_owned(),
+            oracle_outcome: "false_success".to_owned(),
             verified: false,
             actions_attempted: 10,
             actions_succeeded: 10,
+            tool_error_code: None,
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 1,
+            oracle_extra_effects: 0,
+            oracle_findings: 0,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: Some(true),
         });
     }
     let pages_ran = (verified_tasks.len() + missed_tasks.len()) as u64;
     let pages_right = verified_tasks.len() as u64;
     let actions = pages_ran * 10;
+
+    let summary = CollieActionSummary {
+        guard_mode,
+        force: guard_mode.force(),
+        actions_attempted: actions,
+        actions_succeeded: actions,
+        actionability_pages_ran: pages_ran,
+        actionability_pages_right: pages_right,
+        actionability_results: results,
+        provenance_unguarded_actions: provenance_unguarded,
+        provenance_forced_missing_unguarded: 0,
+        cdp_commands,
+    };
+    let planned_tasks: Vec<goodfetch_bench::collie_actions::PlannedActionTask> = verified_tasks
+        .iter()
+        .chain(missed_tasks.iter())
+        .map(|&task| goodfetch_bench::collie_actions::PlannedActionTask {
+            task: task.to_owned(),
+            expectation: goodfetch_bench::collie_actions::canonical_actionability_expectation(task)
+                .unwrap_or(goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedSuccess),
+            requires_navigation_commitment: false,
+        })
+        .collect();
+    let action_witness = goodfetch_bench::witness::action::evaluate_action_trial(
+        &goodfetch_bench::witness::action::ActionTrialInput {
+            arm: arm.to_owned(),
+            expected_mode: guard_mode,
+            planned_tasks,
+            adapter_ok: true,
+            summary: Some(summary.clone()),
+            enforce_collie_provenance: matches!(arm, COLLIE_GUARD_ON_ARM | COLLIE_GUARD_OFF_ARM),
+        },
+    );
 
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
@@ -553,6 +612,9 @@ fn synthetic_collie_trial_with_axes(
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
             workload_digest: "collie-2440-workload".to_owned(),
+            workload_size: None,
+            allocator: None,
+            settings_profile: None,
             compile_axis,
             guarantee_axis,
             concurrency: 1,
@@ -589,6 +651,8 @@ fn synthetic_collie_trial_with_axes(
             processes_observed: 1,
             wall_seconds: wall_ms / 1_000.0,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,
@@ -600,18 +664,12 @@ fn synthetic_collie_trial_with_axes(
         redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
-        collie_actions: Some(CollieActionSummary {
-            guard_mode,
-            force: guard_mode.force(),
-            actions_attempted: actions,
-            actions_succeeded: actions,
-            actionability_pages_ran: pages_ran,
-            actionability_pages_right: pages_right,
-            actionability_results: results,
-            provenance_unguarded_actions: provenance_unguarded,
-            provenance_forced_missing_unguarded: 0,
-            cdp_commands,
-        }),
+        collie_actions: Some(summary),
+        delivery_timing: None,
+        witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
+        action_witness: Some(action_witness),
+        provenance: None,
     }
 }
 
@@ -1550,6 +1608,10 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     status: 200,
                     title: Some(title),
                     main_text: Some(main_text),
+                    format: Some("text".to_owned()),
+                    fields: None,
+                    script_marker: None,
+                    rendered_page: None,
                     bytes,
                 });
             }
@@ -1563,6 +1625,10 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             browser_launched: spec.render_js,
             elapsed_ms: 10.0,
             collie_actions: None,
+            delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
+            rendered_lifetime: None,
         };
         std::fs::write(
             out_path,
@@ -1908,7 +1974,21 @@ def run_trial(spec, mode):
         resp = conn.getresponse()
         body = resp.read()
         conn.close()
-        items.append({{"url": f"http://{{req_host}}:{{port}}{{path}}", "status": resp.status, "title": None, "main_text": None, "bytes": len(body)}})
+        items.append({{
+            "url": f"http://{{req_host}}:{{port}}{{path}}",
+            "status": resp.status,
+            "title": None,
+            "main_text": None,
+            "script_marker": f"rendered:{{n}}:{{idx}}:S-{{idx:07d}}",
+            "rendered_page": {{
+                "account": "public",
+                "viewport": {{"width": 1280, "height": 720}},
+                "sandbox": {{"state": "full"}},
+                "session_id": "echo-session-1",
+                "script_marker": f"rendered:{{n}}:{{idx}}:S-{{idx:07d}}",
+            }},
+            "bytes": len(body),
+        }})
     return {{"ok": True, "error": None, "pages_fetched": len(items), "items": items, "browser_launched": True, "elapsed_ms": 1.0}}
 if "--warm" in sys.argv:
     print(json.dumps({{"type": "ready", "protocol": 1}}), flush=True)
@@ -2132,6 +2212,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == "--build-info-json":
 if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
     with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write("attached-engine\n")
     fetched = 0
+    outcomes = []
     for line in sys.stdin:
         line = line.strip()
         if not line: continue
@@ -2150,10 +2231,23 @@ if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
             n = int(parts[1]) if len(parts) >= 2 and parts[0] == "sites" else 1
             for idx in range(1, n + 1):
                 conn = http.client.HTTPConnection(ip, port, timeout=10)
-                conn.request("GET", f"/sites/{{n}}/{{idx}}", headers={{"Host": f"{{host}}:{{port}}"}})
-                resp = conn.getresponse(); resp.read(); conn.close()
-                if resp.status == 200: fetched += 1
+                path = f"/sites/{{n}}/{{idx}}"
+                conn.request("GET", path, headers={{"Host": f"{{host}}:{{port}}"}})
+                resp = conn.getresponse(); body = resp.read(); conn.close()
+                if resp.status == 200:
+                    fetched += 1
+                    outcomes.append({{
+                        "position": idx,
+                        "request": {{"id": f"r{{idx}}", "url": f"http://{{host}}:{{port}}{{path}}", "label": "page", "depth": 1}},
+                        "attempts": 1,
+                        "errors": [],
+                        "ended_at": "2026-12-13T00:00:00Z",
+                        "kind": "succeeded",
+                        "records": [],
+                    }})
             result = {{"run_id": params.get("run_id", "compare-layer3")}}
+        elif method == "run.outcomes":
+            result = {{"outcomes": outcomes, "next": len(outcomes), "ended": True}}
         elif method == "run.finish":
             result = {{"lifecycle": "finished", "requests": {{"succeeded": fetched}}, "usage": {{"browser_time": 0}}}}
         else:

@@ -25,12 +25,13 @@ use std::time::Duration;
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::backend::HostBackend;
 use crate::bricks::resolve_target;
 use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
-    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL,
+    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, MarginConvention, ROPE_DELTA_CHROMIUM_CONTROL,
     ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
     confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
     save_calibration_to_path,
@@ -41,7 +42,9 @@ use crate::schema::MicroError;
 use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
-use crate::stats::{CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks};
+use crate::stats::{
+    CorrectionMode, PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
+};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
 };
@@ -59,7 +62,140 @@ pub const DEFAULT_AA_BLOCKS: u32 = 15;
 
 /// Number of sign-flip A/A replicates evaluated through the production
 /// `Standing` evaluator (`0/299` calibration target, `#4455`).
-pub const AA_CALIBRATION_REPLICATES: usize = 299;
+pub use crate::calibration::AA_CALIBRATION_REPLICATES;
+
+/// Minimum confirmatory paired-block floor enforced for `#4178` / `#4179` plans (`B >= 12`).
+pub use crate::calibration::MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
+
+/// Fail-closed plan verification errors for `#4178` strict A/A calibration (`#4791`).
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalibrationPlanError {
+    /// Fewer than `299` A/A evaluations were executed.
+    #[error("strict calibration requires >= {required} A/A evaluations (got {tested})")]
+    InsufficientReplicates {
+        /// Number of A/A replicates actually evaluated.
+        tested: usize,
+        /// Minimum required replicates (`299`).
+        required: usize,
+    },
+    /// One or more false positives occurred in the A/A calibration evaluations.
+    #[error(
+        "strict calibration requires 0/{tested} false positives (got {false_positives}/{tested})"
+    )]
+    NonZeroFalsePositives {
+        /// Observed false positives.
+        false_positives: usize,
+        /// Total A/A replicates evaluated.
+        tested: usize,
+    },
+    /// Observed unflipped A/A Standing was a directional false positive (`Ahead` or `Behind`).
+    #[error("observed A/A Standing was directional false positive `{standing:?}`")]
+    ObservedStandingFalsePositive {
+        /// Observed directional Standing verdict.
+        standing: StandingVerdict,
+    },
+    /// Strict-exclusive A/A data contained `invalidated_host` blocks.
+    #[error("strict calibration recorded {count} invalidated_host block(s) (must be 0)")]
+    InvalidatedHostBlocks {
+        /// Count of host-invalidated blocks.
+        count: usize,
+    },
+    /// Planned paired block count `B` falls short of `max(12, confirmatory_block_floor(m, alpha), variance_blocks)`.
+    #[error(
+        "planned paired blocks B={planned} < required {required} (min=12, claims_floor={claims_floor}, variance_blocks={variance_blocks})"
+    )]
+    InsufficientPairedBlocks {
+        /// Configured paired block count.
+        planned: u32,
+        /// Required effective block floor.
+        required: u32,
+        /// Floor from `ceil(log2(2m / alpha))` for the planned claims.
+        claims_floor: u32,
+        /// Variance-sized paired block requirement.
+        variance_blocks: u32,
+    },
+    /// Underlying [`CalibrationConfig`] validation failed.
+    #[error("invalid calibration config: {detail}")]
+    InvalidConfig {
+        /// Validation failure detail.
+        detail: String,
+    },
+}
+
+/// Verifies strict `#4178` A/A calibration and paired-block plan requirements (`#4791`):
+/// - zero false positives across at least `299` evaluations (`0/299`)
+/// - zero observed directional false positives and zero `invalidated_host` blocks
+/// - paired block count `B >= max(12, ceil(log2(2m / alpha)), derived_params.blocks)`
+///
+/// Returns the required effective paired-block floor on success.
+///
+/// # Errors
+///
+/// Returns [`CalibrationPlanError`] if any strict calibration or block-floor invariant fails.
+pub fn verify_strict_calibration_plan(
+    aa: &IntraBinaryAaResult,
+    derived_params: &DerivedCalibrationParams,
+    config: &CalibrationConfig,
+    planned_claims: usize,
+) -> Result<u32, CalibrationPlanError> {
+    verify_aa_zero_of_299(aa)?;
+    config
+        .validate()
+        .map_err(|err| CalibrationPlanError::InvalidConfig {
+            detail: err.to_string(),
+        })?;
+    let claims_floor =
+        u32::try_from(confirmatory_block_floor(planned_claims, config.alpha)).unwrap_or(u32::MAX);
+    let variance_blocks = derived_params.blocks;
+    let required = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        .max(claims_floor)
+        .max(variance_blocks);
+    if config.blocks < required {
+        return Err(CalibrationPlanError::InsufficientPairedBlocks {
+            planned: config.blocks,
+            required,
+            claims_floor,
+            variance_blocks,
+        });
+    }
+    Ok(required)
+}
+
+/// Validates the strict `0/299` A/A evaluation requirement shared by `#4178` and `#4179`.
+///
+/// # Errors
+///
+/// Returns [`CalibrationPlanError`] if fewer than `299` evaluations ran, any false positive
+/// occurred, or any host-invalidated block was retained.
+pub fn verify_aa_zero_of_299(aa: &IntraBinaryAaResult) -> Result<(), CalibrationPlanError> {
+    if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
+        return Err(CalibrationPlanError::InsufficientReplicates {
+            tested: aa.replicates_tested,
+            required: AA_CALIBRATION_REPLICATES,
+        });
+    }
+    if matches!(
+        aa.observed_standing,
+        StandingVerdict::Ahead | StandingVerdict::Behind
+    ) {
+        return Err(CalibrationPlanError::ObservedStandingFalsePositive {
+            standing: aa.observed_standing,
+        });
+    }
+    if aa.false_positives > 0 || !aa.zero_false_positives_target_met {
+        return Err(CalibrationPlanError::NonZeroFalsePositives {
+            false_positives: aa.false_positives,
+            tested: aa.replicates_tested,
+        });
+    }
+    if aa.invalidated_host_blocks > 0 {
+        return Err(CalibrationPlanError::InvalidatedHostBlocks {
+            count: aa.invalidated_host_blocks,
+        });
+    }
+    Ok(())
+}
 
 /// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
 pub const DEFAULT_AA_PROBE_BRICK: &str = "parse-extract/dom-query-tree";
@@ -109,8 +245,11 @@ pub struct IntraBinaryAaResult {
     pub blocks: u32,
     /// Target two-sided significance threshold `alpha`.
     pub alpha: f64,
-    /// Fixed `D1` `ROPE` half-width used by the `Standing` evaluator.
+    /// Fixed `D1` literal relative margin used by the `Standing` evaluator.
     pub rope_delta: f64,
+    /// Margin convention applied (`literal_reference_relative` for current runs).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Paired intra-block log-ratios `ln(arm_b / arm_a)`.
     pub pair_log_ratios: Vec<f64>,
     /// Production `Standing` verdict on the unflipped observed A/A pairs.
@@ -439,6 +578,10 @@ pub fn run_calibrate_aa_with_backend(
         counted_work_rope_delta: ROPE_DELTA_COUNTED_WORK,
         alpha: req.alpha,
         adblock_callgrind_tolerance_pct: adblock_tol,
+        aa_replicates_tested: Some(intra_binary_aa.replicates_tested),
+        aa_false_positives: Some(intra_binary_aa.false_positives),
+        aa_zero_false_positives_met: Some(intra_binary_aa.zero_false_positives_target_met),
+        variance_blocks: Some(derived_params.blocks),
     };
 
     let self_check = run_calibration_self_checks(
@@ -577,16 +720,38 @@ pub fn decompose_variance(
 }
 
 /// Evaluates intra-binary A/A paired log-ratios through the production exact
-/// sign-flip `Standing` evaluator (including Holm-Bonferroni and `TOST`/`ROPE`)
-/// over [`AA_CALIBRATION_REPLICATES`] (`299`) deterministic sign-flip
-/// replicates plus the unflipped observed A/A series (`#4455`).
+/// sign-flip `Standing` evaluator (including Holm-Bonferroni and literal
+/// reference-relative `TOST`/`ROPE`) over [`AA_CALIBRATION_REPLICATES`] (`299`)
+/// deterministic sign-flip replicates plus the unflipped observed A/A series (`#4455`, `#4788`).
+#[must_use]
+pub fn evaluate_intra_binary_aa(
+    pair_log_ratios: &[f64],
+    rope_delta: f64,
+    alpha: f64,
+    seed: u64,
+    invalidated_host_blocks: usize,
+) -> IntraBinaryAaResult {
+    evaluate_intra_binary_aa_with_metric(
+        pair_log_ratios,
+        PrimaryMetric::ThroughputVerifiedPerSec,
+        rope_delta,
+        alpha,
+        seed,
+        invalidated_host_blocks,
+    )
+}
+
+/// Evaluates intra-binary A/A paired favorable log-ratios for a specific [`PrimaryMetric`]
+/// (supporting both higher-is-better and lower-is-better literal margin directions)
+/// through the exact production [`compare_paired_blocks`] evaluator (`#4788`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "replicate counts and block counts fit exactly in f64"
 )]
-pub fn evaluate_intra_binary_aa(
+pub fn evaluate_intra_binary_aa_with_metric(
     pair_log_ratios: &[f64],
+    metric: PrimaryMetric,
     rope_delta: f64,
     alpha: f64,
     seed: u64,
@@ -602,9 +767,16 @@ pub fn evaluate_intra_binary_aa(
     let mut stats_cfg = PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(rope_delta);
     stats_cfg.alpha = alpha;
     stats_cfg.correction = CorrectionMode::HolmBonferroni;
+    stats_cfg
+        .primary_metrics
+        .insert("calibrate-aa".to_owned(), metric);
 
-    let observed_standing =
-        evaluate_aa_standing_series("calibrate-aa-observed", pair_log_ratios, &stats_cfg);
+    let observed_standing = evaluate_aa_standing_series_with_metric(
+        "calibrate-aa-observed",
+        pair_log_ratios,
+        metric,
+        &stats_cfg,
+    );
 
     let mut false_positives = 0usize;
     let mut equivalent_replicates = 0usize;
@@ -615,8 +787,12 @@ pub fn evaluate_intra_binary_aa(
             .iter()
             .map(|&d| if rng.next_u64() & 1 == 0 { d } else { -d })
             .collect();
-        let verdict =
-            evaluate_aa_standing_series(&format!("calibrate-aa-rep-{rep}"), &flipped, &stats_cfg);
+        let verdict = evaluate_aa_standing_series_with_metric(
+            &format!("calibrate-aa-rep-{rep}"),
+            &flipped,
+            metric,
+            &stats_cfg,
+        );
         match verdict {
             StandingVerdict::Ahead | StandingVerdict::Behind => false_positives += 1,
             StandingVerdict::Equivalent => equivalent_replicates += 1,
@@ -637,6 +813,7 @@ pub fn evaluate_intra_binary_aa(
         blocks: u32::try_from(pair_log_ratios.len()).unwrap_or(u32::MAX),
         alpha,
         rope_delta,
+        margin_convention: MarginConvention::current(),
         pair_log_ratios: pair_log_ratios.to_vec(),
         observed_standing,
         replicates_tested: replicates,
@@ -655,11 +832,12 @@ pub fn evaluate_intra_binary_aa(
     }
 }
 
-/// Evaluates one paired A/A log-ratio series through the production
-/// [`compare_paired_blocks`] `Standing` evaluator.
-fn evaluate_aa_standing_series(
+/// Evaluates one paired A/A favorable log-ratio series for `metric` through
+/// the production [`compare_paired_blocks`] `Standing` evaluator.
+fn evaluate_aa_standing_series_with_metric(
     campaign: &str,
     pair_log_ratios: &[f64],
+    metric: PrimaryMetric,
     stats_cfg: &PairedStatsConfig,
 ) -> StandingVerdict {
     if pair_log_ratios.is_empty() {
@@ -668,23 +846,29 @@ fn evaluate_aa_standing_series(
     let mut records = Vec::with_capacity(pair_log_ratios.len() * 2);
     for (idx, &lr) in pair_log_ratios.iter().enumerate() {
         let block = u32::try_from(idx).unwrap_or(u32::MAX);
-        // Under ThroughputVerifiedPerSec (verified_results = 100):
-        // arm_a throughput = 100 / 0.1 = 1000/s;
-        // arm_b window_ms = 100 * exp(-lr) => throughput = 1000 * exp(lr) => ln(b/a) == lr.
+        // `lr` is the favorable log-ratio:
+        // - For higher-is-better (Throughput): `lr = ln(arm_b / arm_a) => window_b = window_a * exp(-lr)`.
+        // - For lower-is-better (WallMs/Cost/PSS): `lr = ln(arm_a / arm_b) => metric_b = metric_a * exp(-lr)`.
+        // In both cases scaling arm_b's time/CPU/RAM/memory by `exp(-lr)` yields exact favorable log-ratio `lr`.
+        let scale = (-lr.clamp(-10.0, 10.0)).exp();
         let baseline_window_ms = 100.0;
-        let candidate_window_ms = (100.0 * (-lr.clamp(-10.0, 10.0)).exp()).max(1e-6);
-        records.push(aa_trial_record(
-            campaign,
-            block,
-            "aa-arm-a",
-            baseline_window_ms,
-        ));
-        records.push(aa_trial_record(
-            campaign,
-            block,
-            "aa-arm-b",
-            candidate_window_ms,
-        ));
+        let candidate_window_ms = (100.0 * scale).max(1e-6);
+        let mut arm_a = aa_trial_record(campaign, block, "aa-arm-a", baseline_window_ms);
+        let mut arm_b = aa_trial_record(campaign, block, "aa-arm-b", candidate_window_ms);
+        if matches!(metric, PrimaryMetric::PeakMemoryBytes) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "synthetic peak memory scales around 100 MiB well within u64"
+            )]
+            let cand_peak = ((100_000_000.0_f64 * scale).round().max(1.0)) as u64;
+            arm_a.usage.peak_memory_bytes = Metric::Measured(100_000_000);
+            arm_b.usage.peak_memory_bytes = Metric::Measured(cand_peak);
+            arm_a.usage.memory_sample.sum_pss_bytes = Metric::Measured(100_000_000);
+            arm_b.usage.memory_sample.sum_pss_bytes = Metric::Measured(cand_peak);
+        }
+        records.push(arm_a);
+        records.push(arm_b);
     }
     compare_paired_blocks(&records, stats_cfg)
         .into_iter()
@@ -703,6 +887,9 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
             run_id: campaign.to_owned(),
             host_id: "calibrate-aa-host".to_owned(),
             workload_digest: "calibrate-aa-workload".to_owned(),
+            workload_size: Some(100),
+            allocator: None,
+            settings_profile: None,
             compile_axis: CompileAxis::Base,
             guarantee_axis: GuaranteeAxis::Default,
             concurrency: 1,
@@ -735,6 +922,8 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
             processes_observed: 1,
             wall_seconds,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,
@@ -747,11 +936,20 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
+        delivery_timing: None,
+        witness_eligibility: crate::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
+        action_witness: None,
+        provenance: None,
     }
 }
 
 /// Evaluates automated calibration artifact self-checks.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "calibration self-check keeps A/A false-positive, host invalidation, block floor, variance, and core-isolation checks cohesive"
+)]
 pub fn run_calibration_self_checks(
     precheck: &PlatformPreCheckRecord,
     aa: &IntraBinaryAaResult,
@@ -762,9 +960,22 @@ pub fn run_calibration_self_checks(
 ) -> CalibrationSelfCheck {
     let mut failures = Vec::new();
 
-    let false_positive_rate_ok =
-        aa.false_positive_rate_within_alpha && aa.zero_false_positives_target_met;
+    let false_positive_rate_ok = aa.replicates_tested >= AA_CALIBRATION_REPLICATES
+        && aa.false_positives == 0
+        && !matches!(
+            aa.observed_standing,
+            StandingVerdict::Ahead | StandingVerdict::Behind
+        )
+        && aa.false_positive_rate_within_alpha
+        && aa.zero_false_positives_target_met;
     if !false_positive_rate_ok {
+        let before_len = failures.len();
+        if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
+            failures.push(format!(
+                "Standing A/A calibration evaluated {} replicate(s) (< {} minimum for 0/299 target)",
+                aa.replicates_tested, AA_CALIBRATION_REPLICATES
+            ));
+        }
         if matches!(
             aa.observed_standing,
             StandingVerdict::Ahead | StandingVerdict::Behind
@@ -784,6 +995,21 @@ pub fn run_calibration_self_checks(
                 aa.replicates_tested
             ));
         }
+        if !aa.false_positive_rate_within_alpha {
+            failures.push(format!(
+                "Standing A/A false-positive rate check did not pass within alpha {:.4} (observed rate {:.4}, blocks={})",
+                aa.alpha, aa.empirical_false_positive_rate, aa.blocks
+            ));
+        }
+        if !aa.zero_false_positives_target_met {
+            failures.push(format!(
+                "Standing A/A calibration did not satisfy strict 0/{AA_CALIBRATION_REPLICATES} target (tested={}, fp={}, blocks={})",
+                aa.replicates_tested, aa.false_positives, aa.blocks
+            ));
+        }
+        if failures.len() == before_len {
+            failures.push("Standing A/A false-positive calibration check failed".to_owned());
+        }
     }
 
     let zero_strict_invalidated_host =
@@ -795,8 +1021,9 @@ pub fn run_calibration_self_checks(
         ));
     }
 
-    let required_floor = derived_params
-        .confirmatory_block_floor
+    let required_floor = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        .max(derived_params.confirmatory_block_floor)
+        .max(derived_params.blocks)
         .max(MIN_CALIBRATED_BLOCKS);
     let derived_blocks_ge_floor = derived.blocks >= required_floor;
     if !derived_blocks_ge_floor {
@@ -838,7 +1065,11 @@ pub fn run_calibration_self_checks(
     }
 
     CalibrationSelfCheck {
-        passed: failures.is_empty(),
+        passed: failures.is_empty()
+            && false_positive_rate_ok
+            && zero_strict_invalidated_host
+            && derived_blocks_ge_floor
+            && variance_components_finite,
         false_positive_rate_ok,
         zero_strict_invalidated_host,
         derived_blocks_ge_floor,
@@ -1084,11 +1315,6 @@ mod tests {
         );
         assert!((derived.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
 
-        let mut stats_cfg =
-            PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(derived.rope_delta);
-        stats_cfg.alpha = 0.05;
-        stats_cfg.correction = CorrectionMode::HolmBonferroni;
-
         // True 6% regression (`ln(0.94) ~= -0.06188`) with elevated symmetric per-block noise.
         let base_shift = 0.94_f64.ln();
         let noisy_regression: Vec<f64> = [
@@ -1099,7 +1325,8 @@ mod tests {
         .map(|&noise| base_shift + noise)
         .collect();
         let verdict_noisy =
-            evaluate_aa_standing_series("high-var-6pct-reg", &noisy_regression, &stats_cfg);
+            evaluate_intra_binary_aa(&noisy_regression, derived.rope_delta, 0.05, 4178, 0)
+                .observed_standing;
         assert!(
             matches!(
                 verdict_noisy,
@@ -1117,7 +1344,8 @@ mod tests {
         .map(|&noise| base_shift + noise)
         .collect();
         let verdict_moderate =
-            evaluate_aa_standing_series("mod-var-6pct-reg", &moderate_regression, &stats_cfg);
+            evaluate_intra_binary_aa(&moderate_regression, derived.rope_delta, 0.05, 4178, 0)
+                .observed_standing;
         assert_eq!(
             verdict_moderate,
             StandingVerdict::Behind,

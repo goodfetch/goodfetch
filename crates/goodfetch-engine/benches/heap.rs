@@ -83,6 +83,36 @@ fn dispatch(input: (Vec<u8>, tempfile::TempDir)) -> (usize, tempfile::TempDir) {
     setup = messages::input,
     teardown = messages::done
 )]
+#[bench::no_messages_http_rpc(
+    args = (messages::NO_MESSAGES, messages::Logs::Off, messages::Carriage::HttpRpc),
+    setup = messages::input,
+    teardown = messages::done
+)]
+#[bench::small_params_http_rpc(
+    args = (messages::SMALL_PARAMS, messages::Logs::Off, messages::Carriage::HttpRpc),
+    setup = messages::input,
+    teardown = messages::done
+)]
+#[bench::large_params_http_rpc(
+    args = (messages::LARGE_PARAMS, messages::Logs::Off, messages::Carriage::HttpRpc),
+    setup = messages::input,
+    teardown = messages::done
+)]
+#[bench::no_messages_uds(
+    args = (messages::NO_MESSAGES, messages::Logs::On, messages::Carriage::UnixSocket),
+    setup = messages::input,
+    teardown = messages::done
+)]
+#[bench::small_params_uds(
+    args = (messages::SMALL_PARAMS, messages::Logs::On, messages::Carriage::UnixSocket),
+    setup = messages::input,
+    teardown = messages::done
+)]
+#[bench::large_params_uds(
+    args = (messages::LARGE_PARAMS, messages::Logs::On, messages::Carriage::UnixSocket),
+    setup = messages::input,
+    teardown = messages::done
+)]
 fn dispatch_messages(input: messages::Input) -> (usize, messages::Input) {
     let outgoing = black_box(messages::dispatched(black_box(&input)));
     (outgoing, input)

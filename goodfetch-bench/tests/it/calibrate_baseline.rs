@@ -720,6 +720,7 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
         brief_out: Some(brief_path.clone()),
         json_out: Some(json_path.clone()),
         reproduction_command: "just bench baseline-0 --dry-run".to_owned(),
+        ..Baseline0Request::default()
     };
 
     let report = run_baseline_0_with_backend(&req, &backend).expect("baseline-0 dry-run");
@@ -1412,4 +1413,398 @@ fn checkpoint_metric_extraction_scopes_all_coordinates_and_rejects_duplicates() 
     let err_empty_host = extract_checkpoint_metrics(&[empty_host])
         .expect_err("empty host_hard_hash must fail closed");
     assert!(err_empty_host.to_string().contains("host_hard_hash"));
+}
+
+mod strict_plan_verification {
+    use super::*;
+    use goodfetch_bench::baseline::{
+        Baseline0PlanError, plan_baseline_0_campaign, verify_baseline_0_campaign_plan,
+    };
+    use goodfetch_bench::calibrate::{
+        CalibrationPlanError, IntraBinaryAaResult, MIN_CONFIRMATORY_CALIBRATION_BLOCKS,
+        evaluate_intra_binary_aa, run_calibration_self_checks, verify_strict_calibration_plan,
+    };
+    use goodfetch_bench::calibration::{
+        CalibrationConfig, RopeMarginClass, derive_calibration_params, save_calibration_to_path,
+    };
+
+    fn quiet_aa_result() -> IntraBinaryAaResult {
+        let clean_pairs = vec![
+            0.004, -0.003, 0.002, -0.004, 0.001, -0.002, 0.003, -0.001, 0.002, -0.003, 0.001,
+            -0.002, 0.004, -0.001, 0.000,
+        ];
+        evaluate_intra_binary_aa(&clean_pairs, 0.05, 0.05, 4791, 0)
+    }
+
+    fn low_noise_derived() -> goodfetch_bench::calibration::DerivedCalibrationParams {
+        derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        )
+    }
+
+    fn calibrated_cfg(blocks: u32) -> CalibrationConfig {
+        crate::common::calibrated_config(blocks)
+    }
+
+    #[test]
+    fn strict_calibration_plan_accepts_zero_of_299_and_twelve_block_floor() {
+        let aa = quiet_aa_result();
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        let floor = verify_strict_calibration_plan(&aa, &derived, &cfg, 100)
+            .expect("valid 0/299 + B=12 plan must pass");
+        assert_eq!(aa.replicates_tested, 299);
+        assert_eq!(aa.false_positives, 0);
+        assert!(aa.zero_false_positives_target_met);
+        assert_eq!(floor, MIN_CONFIRMATORY_CALIBRATION_BLOCKS);
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_fewer_than_299_replicates() {
+        let mut short_aa = quiet_aa_result();
+        short_aa.replicates_tested = 298;
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&short_aa, &derived, &cfg, 100),
+            Err(CalibrationPlanError::InsufficientReplicates {
+                tested: 298,
+                required: 299
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_nonzero_false_positives() {
+        let mut fp_aa = quiet_aa_result();
+        fp_aa.false_positives = 1;
+        fp_aa.zero_false_positives_target_met = false;
+        let derived = low_noise_derived();
+        let cfg = calibrated_cfg(12);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&fp_aa, &derived, &cfg, 100),
+            Err(CalibrationPlanError::NonZeroFalsePositives {
+                false_positives: 1,
+                tested: 299
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_rejects_blocks_below_twelve_even_for_single_claim() {
+        let aa = quiet_aa_result();
+        let derived_m1 = derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            1,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let cfg_11 = calibrated_cfg(11);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_m1, &cfg_11, 1),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn strict_calibration_plan_raises_block_floor_for_planned_claims() {
+        let aa = quiet_aa_result();
+        let derived = low_noise_derived();
+        let cfg_12 = calibrated_cfg(12);
+        let cfg_14 = calibrated_cfg(14);
+
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived, &cfg_12, 256),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 12,
+                required: 14,
+                claims_floor: 14,
+                ..
+            })
+        ));
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived, &cfg_14, 256)
+                .expect("B=14 meets m=256 floor"),
+            14
+        );
+    }
+
+    #[test]
+    fn strict_calibration_plan_raises_block_floor_for_variance_requirement() {
+        let aa = quiet_aa_result();
+        let derived_high_var = derive_calibration_params(
+            0.06,
+            Some(0.025),
+            0.015,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert!(derived_high_var.blocks > 14);
+
+        let cfg_14 = calibrated_cfg(14);
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg_14, 100),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 14,
+                required,
+                variance_blocks,
+                ..
+            }) if required == derived_high_var.blocks && variance_blocks == derived_high_var.blocks
+        ));
+
+        let cfg_ok = calibrated_cfg(derived_high_var.blocks);
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg_ok, 100)
+                .expect("B meeting variance requirement passes"),
+            derived_high_var.blocks
+        );
+    }
+
+    #[test]
+    fn calibration_self_check_flags_short_aa_replicates_and_sub_floor_blocks() {
+        let mut short_aa = quiet_aa_result();
+        short_aa.replicates_tested = 298;
+        let derived = low_noise_derived();
+        let cfg_11 = calibrated_cfg(11);
+
+        let backend = MockHostBackend::quiet_linux(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dry_report = run_calibrate_aa_with_backend(
+            &CalibrateAaRequest {
+                dry_run: true,
+                lock_path: Some(dir.path().join("cal.lock")),
+                ..CalibrateAaRequest::default()
+            },
+            &backend,
+        )
+        .expect("dry calibrate-aa");
+
+        let self_check = run_calibration_self_checks(
+            &dry_report.precheck,
+            &short_aa,
+            &dry_report.variance,
+            &derived,
+            &cfg_11,
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!self_check.passed);
+        assert!(!self_check.false_positive_rate_ok);
+        assert!(!self_check.derived_blocks_ge_floor);
+    }
+
+    #[test]
+    fn baseline_plan_verifier_enforces_calibration_zero_of_299_and_block_floors() {
+        let aa = quiet_aa_result();
+        let derived_high_var = derive_calibration_params(
+            0.06,
+            Some(0.025),
+            0.015,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let cfg = calibrated_cfg(derived_high_var.blocks);
+        let req = Baseline0Request::default();
+        let plan_ok = plan_baseline_0_campaign(&cfg, &req);
+
+        assert_eq!(
+            verify_baseline_0_campaign_plan(
+                &plan_ok,
+                &cfg,
+                Some(&aa),
+                100,
+                derived_high_var.blocks
+            )
+            .expect("calibrated plan meeting variance blocks passes"),
+            derived_high_var.blocks
+        );
+
+        let uncal_cfg = load_builtin_calibration();
+        let uncal_plan = plan_baseline_0_campaign(&uncal_cfg, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&uncal_plan, &uncal_cfg, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::UncalibratedOrInvalidConfig { .. })
+        ));
+
+        let cfg_11 = calibrated_cfg(11);
+        let plan_short = plan_baseline_0_campaign(&cfg_11, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_short, &cfg_11, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::InsufficientPlanBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+
+        let mut fp_aa = aa;
+        fp_aa.false_positives = 1;
+        fp_aa.zero_false_positives_target_met = false;
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_ok, &cfg, Some(&fp_aa), 100, 12),
+            Err(Baseline0PlanError::CalibrationPlan(
+                CalibrationPlanError::NonZeroFalsePositives { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn baseline_0_strict_run_rejects_missing_persisted_zero_of_299_or_insufficient_variance_blocks()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = MockHostBackend::quiet_linux(true);
+
+        // Missing persisted 0/299 A/A evidence fails closed when Baseline0Request::aa_evidence is None.
+        let mut missing_aa_cfg = calibrated_cfg(12);
+        missing_aa_cfg.aa_replicates_tested = None;
+        missing_aa_cfg.aa_false_positives = None;
+        missing_aa_cfg.aa_zero_false_positives_met = None;
+        let missing_aa_path = dir.path().join("missing-aa.toml");
+        save_calibration_to_path(&missing_aa_path, &missing_aa_cfg).expect("save missing-aa");
+
+        let err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                calibration_config: Some(missing_aa_path),
+                dry_run: false,
+                allow_dev_slot: false,
+                lock_path: Some(dir.path().join("b0-1.lock")),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("live strict baseline-0 without 0/299 evidence must fail closed");
+        assert!(
+            err.to_string().contains("299"),
+            "expected 0/299 replicate requirement error, got: {err}"
+        );
+
+        // Variance block requirement greater than calibrated blocks also fails closed.
+        let mut short_var_cfg = calibrated_cfg(12);
+        short_var_cfg.variance_blocks = Some(18);
+        let short_var_path = dir.path().join("short-var.toml");
+        save_calibration_to_path(&short_var_path, &short_var_cfg).expect("save short-var");
+
+        let var_err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                calibration_config: Some(short_var_path),
+                dry_run: false,
+                allow_dev_slot: false,
+                lock_path: Some(dir.path().join("b0-2.lock")),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("live strict baseline-0 below variance_blocks must fail closed");
+        assert!(
+            var_err.to_string().contains("18"),
+            "expected variance_blocks=18 floor error, got: {var_err}"
+        );
+    }
+}
+
+#[test]
+fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycles() {
+    let backend = MockHostBackend::quiet_linux(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive_dir = dir.path().join("archive");
+    let _report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0-r2.lock")),
+            archive_dir: Some(archive_dir.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("dry-run produces template trials");
+    let trials = parse_ndjson(
+        &std::fs::read_to_string(archive_dir.join("trials.ndjson")).expect("read trials.ndjson"),
+    )
+    .expect("parse trials");
+    let template = build_views(&trials, &ComputeRateCard::default_public())
+        .expect("build views")
+        .into_iter()
+        .next()
+        .expect("at least one view");
+
+    let make_spider_view = |allocator: &str, throughput: f64| {
+        let mut v = template.clone();
+        "foxhound".clone_into(&mut v.product);
+        "raw".clone_into(&mut v.family);
+        "spider".clone_into(&mut v.arm);
+        v.compile_axis = CompileAxis::Peak;
+        v.guarantee_axis = GuaranteeAxis::Default;
+        v.allocator = Some(allocator.to_owned());
+        v.view1_raw.throughput_verified_per_sec = throughput;
+        v
+    };
+    let mut cold_collie = template.clone();
+    "collie".clone_into(&mut cold_collie.product);
+    "browser".clone_into(&mut cold_collie.family);
+    "collie".clone_into(&mut cold_collie.arm);
+    cold_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Cold;
+    cold_collie.view1_raw.throughput_verified_per_sec = 12.5;
+    let mut warm_collie = cold_collie.clone();
+    warm_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Warm;
+    warm_collie.view1_raw.throughput_verified_per_sec = 42.5;
+
+    let mut alt_profile = warm_collie.clone();
+    alt_profile.settings_profile = Some("custom-profile".to_owned());
+    alt_profile.view1_raw.throughput_verified_per_sec = 77.0;
+
+    let mut alt_size = warm_collie.clone();
+    alt_size.workload_size = Some(100);
+    alt_size.view1_raw.throughput_verified_per_sec = 88.0;
+
+    let views = vec![
+        make_spider_view("system", 210.0),
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("mimalloc", 260.0),
+        cold_collie,
+        warm_collie,
+        alt_profile,
+        alt_size,
+    ];
+    let metrics = extract_checkpoint_metrics(&views)
+        .expect("multi-allocator Spider and Cold/Warm lifecycle views must not collide");
+    assert_eq!(metrics.len(), views.len());
+    for expected_fragment in [
+        ".system.",
+        ".jemalloc.",
+        ".mimalloc.",
+        ".cold.",
+        ".warm.",
+        ".custom-profile.",
+        ".n100.",
+    ] {
+        assert!(
+            metrics.keys().any(|k| k.contains(expected_fragment)),
+            "expected checkpoint metric key fragment `{expected_fragment}` in {:?}",
+            metrics.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Identical duplicate views (including same allocator and lifecycle) must still fail closed.
+    let dup_err = extract_checkpoint_metrics(&[
+        make_spider_view("jemalloc", 240.0),
+        make_spider_view("jemalloc", 241.0),
+    ])
+    .expect_err("identical duplicate Spider allocator view must still fail closed");
+    assert!(dup_err.to_string().contains("duplicate checkpoint metric"));
 }

@@ -362,7 +362,10 @@ impl ProvingGroundHandle {
     ) -> Result<Self, MicroError> {
         let shaper = VethIfbShaper::create(spec, privilege)?;
         let bind_addr = shaper.topology().server_bind_addr();
+        let host_ip = IpAddr::V4(shaper.topology().host_ip);
         let mut args = build_veth_serve_command_args(seed, &bind_addr);
+        args.push("--allow-reset-peer".to_owned());
+        args.push(host_ip.to_string());
         append_launch_option_args(&mut args, options);
         let (mut child, serve_line) =
             spawn_and_read_serve_line(program, &args, Some(&shaper), &options.pinned_cores)?;
@@ -1055,5 +1058,15 @@ mod tests {
             Some("4")
         );
         assert!(bench_args.iter().any(|a| a == "--benchmark-observations"));
+        assert!(!bench_args.iter().any(|a| a == "--allow-reset-peer"));
+    }
+
+    #[test]
+    fn veth_serve_args_omit_loopback_shaping_and_allow_reset_peer_by_default() {
+        let args = build_veth_serve_command_args(4741, "10.201.1.2:0");
+        assert!(args.windows(2).any(|w| w == ["--address", "10.201.1.2:0"]));
+        assert!(args.windows(2).any(|w| w == ["--network-profile", "none"]));
+        assert!(!args.iter().any(|a| a == "--shaper"));
+        assert!(!args.iter().any(|a| a == "--allow-reset-peer"));
     }
 }

@@ -8,7 +8,7 @@
       // `POST /botid/verify` for its server-side check. Its package is
       // written for a bundler that replaces `process.env.NODE_ENV`; this
       // page has none, so it sets the production value itself.
-      import { initBotId } from "https://cdn.jsdelivr.net/npm/botid@1.5.13/dist/client/core/index.mjs";
+      import { initBotId } from "https://cdn.jsdelivr.net/npm/botid@1.5.14/dist/client/core/index.mjs";
 
       globalThis.process ??= { env: { NODE_ENV: "production" } };
       initBotId({ protect: [{ path: "/botid/verify", method: "POST" }] });

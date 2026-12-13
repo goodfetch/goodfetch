@@ -5,7 +5,9 @@
 //! Proving ground on port 0 (ADRs 0062 and 0063).
 //! Covers: story:2-80
 
+use goodfetch_test_support::TestEnv;
 use regex::Regex;
+use rstest::rstest;
 use serde_json::Value;
 
 use crate::proving_ground::ProvingGround;
@@ -181,5 +183,105 @@ fn serve_rejects_zero_workers() {
         "expected --workers 0 to fail, stdout={:?}, stderr={:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn serve_refuses_allow_reset_peer_on_online_copy() {
+    let env = TestEnv::new();
+    let config_path = env.folder().join("online.toml");
+    std::fs::write(&config_path, "[klaro]\n").expect("write minimal online config");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+        .args([
+            "serve",
+            "--seed",
+            "4741",
+            "--copy",
+            "online",
+            "--online-config",
+            &config_path.display().to_string(),
+            "--address",
+            goodfetch_test_support::LOOPBACK_PORT_0,
+            "--network-profile",
+            goodfetch_test_support::UNSHAPED,
+            "--allow-reset-peer",
+            "10.201.1.1",
+        ])
+        .env_clear()
+        .output()
+        .expect("the Proving ground starts");
+
+    assert!(
+        !output.status.success(),
+        "expected --copy online --allow-reset-peer to fail, stdout={:?}, stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the online copy takes no --allow-reset-peer"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[rstest]
+#[case::ipv4_unspecified("0.0.0.0")]
+#[case::ipv6_unspecified("::")]
+#[case::ipv4_multicast("224.0.0.1")]
+#[case::ipv4_broadcast("255.255.255.255")]
+#[case::ipv4_mapped_unspecified("::ffff:0.0.0.0")]
+#[case::ipv4_mapped_multicast("::ffff:224.0.0.1")]
+#[case::ipv4_mapped_broadcast("::ffff:255.255.255.255")]
+fn serve_refuses_invalid_allow_reset_peer_addresses(#[case] bad_ip: &str) {
+    let mut args = goodfetch_test_support::serve_arguments(
+        4741,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--allow-reset-peer".to_owned(), bad_ip.to_owned()]);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+        .args(&args)
+        .env_clear()
+        .output()
+        .expect("the Proving ground starts");
+
+    assert!(
+        !output.status.success(),
+        "expected --allow-reset-peer {bad_ip} to fail, stdout={:?}, stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn serve_accepts_allow_reset_peer_on_local_copy_and_keeps_loopback_reset() {
+    let mut args = goodfetch_test_support::serve_arguments(
+        4741,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--allow-reset-peer".to_owned(), "10.201.1.1".to_owned()]);
+
+    let proving_ground = ProvingGround::start_with(&args);
+    let answer = proving_ground.get(&proving_ground.url("catalog.test", "/catalog/1"));
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        proving_ground.observations()["requests"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let reset = proving_ground.reset_observations();
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    assert_eq!(
+        proving_ground.observations()["requests"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
     );
 }

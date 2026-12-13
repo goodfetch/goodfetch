@@ -1565,9 +1565,19 @@ enum DrainCause {
 /// start or report box it: each is sent once per Run. A command that ends
 /// a Run, or waits for its end, carries the raw mark of the raw call that
 /// sent it (ADR 0099), none for a generated call's.
+/// Payload carried by [`Command::Start`] from [`Runs::start_reported`] to
+/// [`Registry::start`].
+struct StartRequest {
+    start: Start,
+    clean_up_published_at: Option<SystemTime>,
+    extra_limit_scopes: Vec<LimitScope>,
+    secrets: RunSecrets,
+    link: Link,
+}
+
 enum Command {
     Start(
-        Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
+        Box<StartRequest>,
         (Option<ConnectionId>, bool),
         oneshot::Sender<Result<Started, StartError>>,
     ),
@@ -1775,7 +1785,7 @@ impl Command {
     /// on a Run changes behind none.
     fn reach(&self) -> Reach {
         match self {
-            Self::Start(start, ..) => match &start.0.run_id {
+            Self::Start(request, ..) => match &request.start.run_id {
                 Some(run_id) => Reach::Run(run_id.clone()),
                 None => Reach::InOrder,
             },
@@ -2717,6 +2727,7 @@ impl Runs {
                 .map_err(|unavailable| StartError::Refused(Box::new(unavailable.into())))?;
         }
         let mut fallback = None;
+        let mut clean_up_published_at = None;
         if start.clean_up_digest.is_none()
             && let Some(rules) = &self.clean_up
         {
@@ -2726,10 +2737,13 @@ impl Runs {
                 .await
                 .map_err(|refused| StartError::Refused(Box::new(refused)))?;
             start.clean_up_digest = Some(chosen.digest);
+            clean_up_published_at = chosen.published_at;
             fallback = chosen.fallback;
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
-        let started = self.start_chosen(start, extra_limit_scopes).await;
+        let started = self
+            .start_chosen(start, clean_up_published_at, extra_limit_scopes)
+            .await;
         if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
             crate::notification::warn_attached_cookie_expiries(&self.engine).await;
         }
@@ -2808,6 +2822,7 @@ impl Runs {
     async fn start_chosen(
         &self,
         mut start: Start,
+        clean_up_published_at: Option<SystemTime>,
         extra_limit_scopes: Vec<LimitScope>,
     ) -> Result<Started, StartError> {
         let switched = start
@@ -2832,7 +2847,9 @@ impl Runs {
         let audit = self.engine.audit().clone();
         let chosen = start.run_id.clone().filter(|_| switched.unchains());
         let newly_unchained = chosen.clone().is_some_and(|run_id| audit.unchain(run_id));
-        let started = self.start_reported(start, extra_limit_scopes).await;
+        let started = self
+            .start_reported(start, clean_up_published_at, extra_limit_scopes)
+            .await;
         match &started {
             Ok(Started::New(run)) => {
                 let run_id = run.identity.id().clone();
@@ -2862,6 +2879,7 @@ impl Runs {
     async fn start_reported(
         &self,
         start: Start,
+        clean_up_published_at: Option<SystemTime>,
         extra_limit_scopes: Vec<LimitScope>,
     ) -> Result<Started, StartError> {
         let secrets = run_secrets(&self.secrets, start.settings.as_ref());
@@ -2894,7 +2912,13 @@ impl Runs {
         let (answer, answered) = oneshot::channel();
         self.commands
             .send(Command::Start(
-                Box::new((start, extra_limit_scopes, secrets, Link::to_current())),
+                Box::new(StartRequest {
+                    start,
+                    clean_up_published_at,
+                    extra_limit_scopes,
+                    secrets,
+                    link: Link::to_current(),
+                }),
                 (
                     self.connection,
                     self.behind_gateway.load(crate::sync::Ordering::Acquire),
@@ -2903,7 +2927,15 @@ impl Runs {
             ))
             .await
             .map_err(|_| StartError::Stopped)?;
-        let started = answered.await.map_err(|_| StartError::Stopped)??;
+        let started = match answered.await.map_err(|_| StartError::Stopped)? {
+            Ok(started) => started,
+            Err(error) => {
+                if matches!(error, StartError::Unavailable { .. }) {
+                    self.engine.invalidate_run_state_writability();
+                }
+                return Err(error);
+            }
+        };
         if let (Started::New(run), Some(client)) = (&started, &self.caller) {
             run.keys
                 .secrets()
@@ -3063,7 +3095,11 @@ impl Runs {
             .send(Command::Checkpoint(run_id, location, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Stops the live Run `run_id` at its next safe point for `reason`, a
@@ -3166,6 +3202,7 @@ impl Runs {
     ///
     /// Dropping the future stops waiting; once queued, the Run still stops.
     pub async fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+        self.engine.invalidate_run_state_writability();
         let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
@@ -3316,6 +3353,9 @@ impl Runs {
         let result = self.resume_staged(resume, secrets).await;
         if let Some(staged) = staged_checkpoint {
             staged.remove(&self.engine.blocking_threads()).await;
+        }
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
         }
         result
     }
@@ -3922,7 +3962,11 @@ impl Runs {
             .send(Command::Discard(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Runs `work`, a person's change, in one transaction of the state of
@@ -3943,18 +3987,32 @@ impl Runs {
     ///
     /// Dropping the future may leave `work` committed and the Exports
     /// still kept.
-    pub async fn edit<T, F>(&self, run_id: RunId, work: F) -> Result<T, RunError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
-    {
+    fn invalidate_if_unavailable<T>(&self, result: &Result<T, RunError>) {
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+    }
+
+    async fn begin_edit(&self, run_id: RunId) -> Result<edit::Editing, RunError> {
         let (answer, answered) = oneshot::channel();
         self.commands
             .send(Command::Edit(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing.edit(work).await
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        self.invalidate_if_unavailable(&result);
+        result
+    }
+
+    pub async fn edit<T, F>(&self, run_id: RunId, work: F) -> Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.edit(work).await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// Runs `work` on the state of the Run `run_id`, `checkpoint_work` on its
@@ -3983,15 +4041,12 @@ impl Runs {
         C: FnOnce(&rusqlite::Connection, &mut T) -> rusqlite::Result<u64> + Send + 'static,
         D: FnOnce(&std::path::Path, &mut T) -> std::io::Result<()> + Send + 'static,
     {
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::Edit(run_id, answer))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing
             .edit_with_checkpoint(work, checkpoint_work, folder_work)
-            .await
+            .await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// Runs `work` in one transaction of the ended Run `run_id`'s state,
@@ -4011,13 +4066,10 @@ impl Runs {
         T: Send + 'static,
         F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::Edit(run_id, answer))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing.update(work).await
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.update(work).await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// The same Runs, each Run started through them belonging to the
@@ -5105,10 +5157,9 @@ impl Registry {
     /// Handles `command`, one of a Run the engine is not discarding.
     async fn answer(&mut self, command: Command) {
         match command {
-            Command::Start(start, _, answer) if self.draining => {
-                let (start, _, _, _) = *start;
+            Command::Start(request, _, answer) if self.draining => {
                 let _ = answer.send(Err(StartError::Draining {
-                    run_id: start.run_id,
+                    run_id: request.start.run_id,
                 }));
             }
             Command::Resume(resume, _, answer) if self.draining => {
@@ -6021,7 +6072,7 @@ impl Registry {
     /// discarded, which it then answers as refused with `Discarding`.
     fn unless_discarding(&self, command: Command) -> Option<Command> {
         let run_id = match &command {
-            Command::Start(start, _, _) => start.0.run_id.as_ref(),
+            Command::Start(request, _, _) => request.start.run_id.as_ref(),
             Command::Resume(resume, _, _) => Some(&resume.0.run_id),
             Command::Finish(run_id, ..)
             | Command::Abort(run_id, ..)
@@ -6140,6 +6191,7 @@ impl Registry {
         &self,
         run_id: &RunId,
         start: &Start,
+        clean_up_published_at: Option<SystemTime>,
         inputs: String,
         started_at: SystemTime,
     ) -> RunRow {
@@ -6156,6 +6208,7 @@ impl Registry {
                 serde_json::to_string(binding).expect("invariant: a binding encodes")
             }),
             clean_up_digest: start.clean_up_digest.clone(),
+            clean_up_published_at,
             fixed_settings: FixedSettings::of(start.settings.as_ref(), &self.setup.masks).kept(),
             setting_digests: ChangeableSettings::of(start.settings.as_ref()).kept(),
         }
@@ -7296,11 +7349,17 @@ impl Registry {
     /// or was refused.
     fn start(
         &mut self,
-        start: Box<(Start, Vec<LimitScope>, RunSecrets, Link)>,
+        request: Box<StartRequest>,
         connection: (Option<ConnectionId>, bool),
         answer: oneshot::Sender<Result<Started, StartError>>,
     ) {
-        let (mut start, extra_limit_scopes, secrets, link) = *start;
+        let StartRequest {
+            mut start,
+            clean_up_published_at,
+            extra_limit_scopes,
+            secrets,
+            link,
+        } = *request;
         let run_id = match &start.run_id {
             Some(run_id) => run_id.clone(),
             None => self.generated_id(),
@@ -7338,7 +7397,7 @@ impl Registry {
             let _ = answer.send(refused);
             return;
         }
-        let row = self.run_row(&run_id, &start, inputs, self.now());
+        let row = self.run_row(&run_id, &start, clean_up_published_at, inputs, self.now());
         let syncing = self.start_syncing(start.kind);
         let essential = self.engine_folders().essential();
         let opening = self.opening(&run_id, connection, essential, start.settings.as_ref());
@@ -8393,8 +8452,13 @@ impl Taking {
                         }
                     },
                 };
-                checkpoint::write(&folder.join(RUN_FILE), vfs.as_deref(), &destination, nonce)
-                    .map(Some)
+                let run_file = folder.join(RUN_FILE);
+                let written = if live_epoch.is_some() {
+                    checkpoint::write_live(&run_file, vfs.as_deref(), &destination, nonce)
+                } else {
+                    checkpoint::write(&run_file, vfs.as_deref(), &destination, nonce)
+                };
+                written.map(Some)
             })
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;

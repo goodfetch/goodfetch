@@ -72,7 +72,7 @@ pub(crate) fn airbyte_catalog(
 #[must_use]
 pub(crate) fn encode_airbyte_batch(batch: &Batch) -> String {
     let mut out = String::new();
-    for record in &batch.records {
+    for record in batch.records.iter() {
         let emitted_at = millis_from_rfc3339(&record.committed_at);
         let data = enrich_record(
             &record.value,
@@ -136,7 +136,7 @@ pub(crate) fn encode_singer_batch(batch: &Batch, key_fields: Option<&[String]>) 
     out.push_str(&schema.to_string());
     out.push('\n');
 
-    for record in &batch.records {
+    for record in batch.records.iter() {
         let data = enrich_record(
             &record.value,
             record.delivery_id.as_str(),

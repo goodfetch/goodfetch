@@ -7,11 +7,16 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Final, TypeAlias, TypedDict, cast
 
 from pydantic import BaseModel
 
-from .models import SampleStorePutParams, SampleStorePutResult
+
+def _load_model(module_name: str, attr_name: str) -> type[BaseModel]:
+    import importlib
+
+    module = importlib.import_module(module_name)
+    return cast("type[BaseModel]", getattr(module, attr_name))
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,23 +27,69 @@ class SdkHandlerSpec:
     kind: str
     method: str
     wire_method: str
-    params_type: type[BaseModel]
-    result_type: type[BaseModel]
+    params_type_name: str
+    result_type_name: str
     handler_failed_code: str
     unavailable_code: str
     none_means_delivered: bool = False
+    params_module: str = "goodfetch_collie_client.generated.models"
+    result_module: str = "goodfetch_collie_client.generated.models"
 
-AsyncSampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], Awaitable[SampleStorePutResult]]
-"""Keeps values by key for the sample operations.
+    @property
+    def params_type(self) -> type[BaseModel]:
+        """The generated Pydantic model for this handler's request params."""
+        return _load_model(self.params_module, self.params_type_name)
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    @property
+    def result_type(self) -> type[BaseModel]:
+        """The generated Pydantic model for this handler's result."""
+        return _load_model(self.result_module, self.result_type_name)
 
-SampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], SampleStorePutResult]
-"""Keeps values by key for the sample operations.
+if TYPE_CHECKING:
+    from .models import SampleStorePutParams, SampleStorePutResult
 
-Experimental: outside semver until it is promoted (ADR 0030).
-"""
+    AsyncSampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], Awaitable[SampleStorePutResult]]
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    SampleStoreHandler: TypeAlias = Callable[[SampleStorePutParams], SampleStorePutResult]
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+_HANDLER_ALIAS_SPECS: Final[Mapping[str, tuple[str, str, str, str, bool, bool]]] = {
+    "AsyncSampleStoreHandler": ("goodfetch_collie_client.generated.models", "SampleStorePutParams", "goodfetch_collie_client.generated.models", "SampleStorePutResult", True, False),
+    "SampleStoreHandler": ("goodfetch_collie_client.generated.models", "SampleStorePutParams", "goodfetch_collie_client.generated.models", "SampleStorePutResult", False, False),
+}
+
+
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> object:
+        """Lazily resolves handler `TypeAlias` objects without eager `models` import."""
+        spec = _HANDLER_ALIAS_SPECS.get(name)
+        if spec is None:
+            message = f"module {__name__!r} has no attribute {name!r}"
+            raise AttributeError(message)
+        params_mod, params_name, result_mod, result_name, is_async, optional_none = spec
+        import collections.abc
+        import importlib
+
+        params_type = getattr(importlib.import_module(params_mod), params_name)
+        result_type = getattr(importlib.import_module(result_mod), result_name)
+        return_type = result_type | None if optional_none else result_type
+        callable_cls = collections.abc.__dict__["Callable"]
+        awaitable_cls = collections.abc.__dict__["Awaitable"]
+        alias: object = (
+            callable_cls[[params_type], awaitable_cls[return_type]]
+            if is_async
+            else callable_cls[[params_type], return_type]
+        )
+        globals()[name] = alias
+        return alias
 
 
 class AsyncSdkHandlerOptions(TypedDict, total=False):
@@ -59,10 +110,12 @@ SDK_HANDLER_SPECS: Final[tuple[SdkHandlerSpec, ...]] = (
         kind="sample_store",
         method="put",
         wire_method="sample_store.put",
-        params_type=SampleStorePutParams,
-        result_type=SampleStorePutResult,
+        params_type_name="SampleStorePutParams",
+        result_type_name="SampleStorePutResult",
         handler_failed_code="sample_store_handler_failed",
         unavailable_code="sample_store_unavailable",
         none_means_delivered=False,
+        params_module="goodfetch_collie_client.generated.models",
+        result_module="goodfetch_collie_client.generated.models",
     ),
 )

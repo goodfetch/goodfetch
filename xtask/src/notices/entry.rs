@@ -27,6 +27,9 @@ pub(crate) enum Ecosystem {
     /// Human-like input's third-party sources: Cursory's downloaded
     /// recordings and the ghost-cursor port (ADR 0035).
     HumanInput,
+    /// Client-side JavaScript detectors embedded in the Proving ground
+    /// (ADRs 0018, 0032, and 0074).
+    ProvingGroundDetectors,
 }
 
 impl fmt::Display for Ecosystem {
@@ -40,6 +43,7 @@ impl fmt::Display for Ecosystem {
             Self::BlockDetectionRules => "block-detection-rules",
             Self::IdentityPopulation => "identity-population",
             Self::HumanInput => "human-input",
+            Self::ProvingGroundDetectors => "proving-ground-detectors",
         })
     }
 }

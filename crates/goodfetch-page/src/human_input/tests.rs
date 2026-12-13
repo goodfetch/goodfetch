@@ -116,6 +116,8 @@ fn point() -> impl Strategy<Value = Point> {
 }
 
 proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
     /// For every seed, a path from wherever the pointer is ends exactly on
     /// its target, stays in the viewport, sends at most the gesture's
     /// bound of moves and fits the time the guard gives it, whatever the
@@ -691,6 +693,68 @@ fn press_and_hold_tremor_is_ou_correlated_and_updates_tracked_pointer() {
         corr > 0.25,
         "expected positive lag-1 OU autocorrelation, got {corr:.3}"
     );
+}
+
+/// Press-and-hold tremors near the right and bottom 1 px viewport edges stay
+/// inside both `[0, width) × [0, height)` and `TREMOR_RADIUS` around `target`,
+/// even where `Viewport::clamp` pulls points inward along a clamped axis.
+///
+/// Covers: story:8-42
+#[rstest]
+#[case::right_edge(
+    4_170_671_347_749_085_156,
+    false,
+    Point { x: 1_279.887_050_048_112_8, y: 449.266_465_836_817_7 },
+    1_482,
+    1_482,
+)]
+#[case::bottom_edge(
+    16_365_001_523_895_217_591,
+    true,
+    Point { x: 0.0, y: 719.585_918_575_652_5 },
+    1_214,
+    1_214,
+)]
+#[case::bottom_right_corner(
+    7,
+    false,
+    Point { x: 1279.99, y: 719.99 },
+    2_000,
+    3_000,
+)]
+fn press_and_hold_near_viewport_edge_stays_within_tremor_radius(
+    #[case] seed: u64,
+    #[case] recorded: bool,
+    #[case] target: Point,
+    #[case] hold_ms: u64,
+    #[case] budget_ms: u64,
+) {
+    let hold = Duration::from_millis(hold_ms);
+    let budget = Duration::from_millis(budget_ms);
+    for offset in 0_u64..16 {
+        let current_seed = seed.wrapping_add(offset);
+        let mut input = default_input(current_seed, recorded);
+        let plan = input.press_and_hold(target, hold, VIEWPORT, budget);
+        assert!(
+            !plan.hold_moves.is_empty(),
+            "seed {current_seed} target {target:?}: expected tremor moves"
+        );
+        for step in &plan.hold_moves {
+            assert!(
+                (0.0..VIEWPORT.width).contains(&step.to.x)
+                    && (0.0..VIEWPORT.height).contains(&step.to.y),
+                "seed {current_seed} target {target:?}: step {:?} outside viewport",
+                step.to
+            );
+            let dist = step.to.distance(target);
+            assert!(
+                dist <= TREMOR_RADIUS + 1e-9,
+                "seed {current_seed} target {target:?}: step {:?} distance {dist} > {TREMOR_RADIUS}",
+                step.to
+            );
+        }
+        assert_eq!(input.at(), plan.hold_moves.last().map(|step| step.to));
+    }
 }
 
 /// Human-like scrolling anchors near the tracked pointer coordinate rather

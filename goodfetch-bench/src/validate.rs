@@ -1065,6 +1065,7 @@ fn check_collie_smoke_same_work(
             .take(usize::try_from(expected_pages).unwrap_or(5))
             .collect::<Vec<_>>(),
     );
+    let is_collie_arm = matches!(competitor_name, "collie" | "collie-guard-off");
     let action_verdict =
         crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
             arm: competitor_name.to_owned(),
@@ -1072,13 +1073,34 @@ fn check_collie_smoke_same_work(
             planned_tasks,
             adapter_ok: true,
             summary: Some(summary.clone()),
-            enforce_collie_provenance: matches!(competitor_name, "collie" | "collie-guard-off"),
+            enforce_collie_provenance: is_collie_arm,
         });
-    if !action_verdict.same_work_ok {
-        if let Some(reason) = action_verdict.failure_reason {
-            violations.push(reason);
+    if is_collie_arm || expected_mode == CollieGuardMode::GuardOn {
+        if !action_verdict.same_work_ok {
+            if let Some(reason) = action_verdict.failure_reason {
+                violations.push(reason);
+            }
+            return false;
         }
-        return false;
+    } else {
+        // External unguarded competitors (e.g. native Puppeteer) are not required
+        // to enforce Collie's ADR 0085 forced-dispatch UniqueTarget guarantee to
+        // pass adapter validation; `witness/action.rs` still records
+        // `forced_dispatch_contract_ok = false` and `can_win = false` for compare
+        // and release gates.
+        let observations_valid = action_verdict.eligibility.is_eligible()
+            && action_verdict.totals.invalid_observation == 0
+            && action_verdict.unexpected_tasks.is_empty()
+            && action_verdict.duplicate_tasks.is_empty()
+            && action_verdict.totals.reconciles_to_plan();
+        if !observations_valid {
+            violations.push(action_verdict.failure_reason.unwrap_or_else(|| {
+                format!(
+                    "action witness observation validation failed for unguarded competitor `{competitor_name}`"
+                )
+            }));
+            return false;
+        }
     }
     true
 }
@@ -2513,6 +2535,119 @@ mod tests {
                 .any(|v| v.contains("unknown scenario")),
             "expected unknown scenario violation, got {:?}",
             report.violations
+        );
+    }
+
+    fn actionability_page_result(
+        task: &str,
+        oracle_outcome: &str,
+        actions: u64,
+        extra_effects: u64,
+        findings: u64,
+    ) -> crate::collie_actions::ActionabilityPageResult {
+        crate::collie_actions::ActionabilityPageResult {
+            task: task.to_owned(),
+            tool_succeeded: true,
+            oracle_outcome: oracle_outcome.to_owned(),
+            verified: oracle_outcome == "verified",
+            actions_attempted: actions,
+            actions_succeeded: actions,
+            tool_error_code: None,
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 0,
+            oracle_extra_effects: extra_effects,
+            oracle_findings: findings,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: None,
+        }
+    }
+
+    fn unguarded_actionability_summary_clicking_duplicate(
+        provenance_unguarded_actions: Option<u64>,
+    ) -> crate::collie_actions::CollieActionSummary {
+        use crate::collie_actions::{CollieActionSummary, CollieGuardMode};
+
+        let results = vec![
+            actionability_page_result("actionability/1", "verified", 1, 0, 0),
+            actionability_page_result("actionability/2", "verified", 1, 0, 0),
+            actionability_page_result("actionability/8", "false_success", 1, 0, 1),
+            actionability_page_result("actionability/9", "false_success", 1, 1, 1),
+            actionability_page_result("actionability/20", "verified", 4, 0, 0),
+        ];
+        CollieActionSummary {
+            guard_mode: CollieGuardMode::GuardOff,
+            force: true,
+            actions_attempted: 8,
+            actions_succeeded: 8,
+            actionability_pages_ran: 5,
+            actionability_pages_right: 3,
+            actionability_results: results,
+            provenance_unguarded_actions,
+            provenance_forced_missing_unguarded: 0,
+            cdp_commands: None,
+        }
+    }
+
+    #[test]
+    fn collie_smoke_same_work_allows_external_unguarded_competitor_without_unique_target_enforcement()
+     {
+        let summary = unguarded_actionability_summary_clicking_duplicate(None);
+        let mut violations = Vec::new();
+        assert!(
+            check_collie_smoke_same_work("puppeteer-stagehand", 5, Some(&summary), &mut violations),
+            "external unguarded competitor with valid observations must pass validate same_work: {violations:?}"
+        );
+        assert_eq!(violations, Vec::<String>::new());
+
+        // Compare/release-gate action witness must still withhold win eligibility and
+        // record the forced-dispatch UniqueTarget violation.
+        let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
+            &crate::collie_actions::collie_smoke_actionability_tasks(),
+        );
+        let verdict = crate::witness::action::evaluate_action_trial(
+            &crate::witness::action::ActionTrialInput {
+                arm: "puppeteer-stagehand".to_owned(),
+                expected_mode: CollieGuardMode::GuardOff,
+                planned_tasks,
+                adapter_ok: true,
+                summary: Some(summary.clone()),
+                enforce_collie_provenance: false,
+            },
+        );
+        assert!(!verdict.forced_dispatch_contract_ok);
+        assert!(!verdict.can_win);
+
+        // Invalid oracle observation on an external unguarded competitor must still fail closed.
+        let mut invalid_obs = summary;
+        invalid_obs.actionability_results[3].oracle_observation_valid = false;
+        let mut invalid_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&invalid_obs),
+                &mut invalid_violations
+            ),
+            "invalid oracle observation must still fail validate for external unguarded competitor"
+        );
+        assert_ne!(invalid_violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn collie_smoke_same_work_rejects_collie_guard_off_unique_target_violation() {
+        let summary = unguarded_actionability_summary_clicking_duplicate(Some(8));
+        let mut violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work("collie-guard-off", 5, Some(&summary), &mut violations),
+            "collie-guard-off must still fail validate when ADR 0085 UniqueTarget is violated"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("actionability/9") || v.contains("unique_target")),
+            "expected forced-dispatch violation naming actionability/9 or unique_target, got {violations:?}"
         );
     }
 }

@@ -216,7 +216,7 @@ fn spawn_burn_pod(pod_name: &str, run_label: &str, image: &str, names: &[&str]) 
         String::from_utf8_lossy(&create.stderr)
     );
 
-    let burn_script = "i=0; while [ $i -lt 250000 ]; do i=$((i + 1)); done; sleep 15";
+    let burn_script = "while true; do i=0; while [ $i -lt 20000 ]; do i=$((i + 1)); done; done";
     for &cname in names {
         let run = Command::new("podman")
             .args([

@@ -1183,13 +1183,18 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                                 (comp.manifest.name.clone(), run_label),
                             );
                         }
+                        let warm_startup_timeout = if comp.manifest.container.is_some() {
+                            Duration::from_secs(120)
+                        } else {
+                            Duration::from_secs(30)
+                        };
                         match WarmAdapterSession::start_with_class(
                             backend,
                             comp,
                             &effective_profile,
                             &session_tool_cores,
                             PageCacheMode::Unchanged,
-                            Duration::from_secs(30),
+                            warm_startup_timeout,
                             execution_class,
                         ) {
                             Ok(warm) => {

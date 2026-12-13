@@ -18,8 +18,8 @@
     reason = "goodfetch-bench spawns adapter processes, manages bounded pipe threads, and reads OS process metrics synchronously (STYLE.md)"
 )]
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write as _};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -44,6 +44,9 @@ use crate::types::{
 
 /// Wire protocol version for symmetric `warm` NDJSON sessions.
 pub const WARM_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum bytes retained from a warm adapter's stderr stream for failure diagnostics.
+const WARM_STDERR_TAIL_LIMIT_BYTES: usize = 16 * 1024;
 
 /// Trial input specification passed identically to `cold` (`--spec <json>`) and
 /// `warm` (`{"type":"run","id":...,"spec":...}`) adapters.
@@ -519,6 +522,8 @@ pub struct WarmAdapterSession {
     stdin: Option<ChildStdin>,
     lines_rx: Receiver<Result<String, String>>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    stderr_tail: String,
     root_pid: u32,
     pinned_cores: Vec<u32>,
     containment: WarmContainment,
@@ -595,12 +600,20 @@ impl WarmAdapterSession {
         let root_pid = child.id();
 
         let stdin = child.stdin.take();
+        let stderr_thread =
+            spawn_stderr_tail_drainer(&competitor.manifest.name, child.stderr.take());
         let Some(stdout) = child.stdout.take() else {
             let mut containment = containment;
             containment.terminate_all(root_pid, &mut child);
+            let captured = stderr_thread
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
             return Err(AdapterError::Protocol {
                 competitor: competitor.manifest.name.clone(),
-                detail: "warm adapter stdout pipe unavailable".to_owned(),
+                detail: append_stderr_tail_to_detail(
+                    "warm adapter stdout pipe unavailable".to_owned(),
+                    &captured,
+                ),
             });
         };
         let (rx, reader_thread) = spawn_stdout_reader(&competitor.manifest.name, stdout)?;
@@ -611,6 +624,8 @@ impl WarmAdapterSession {
             stdin,
             lines_rx: rx,
             reader_thread: Some(reader_thread),
+            stderr_thread,
+            stderr_tail: String::new(),
             root_pid,
             pinned_cores: pinned_cores.to_vec(),
             containment,
@@ -633,9 +648,16 @@ impl WarmAdapterSession {
                 let _ = session.force_kill();
                 Err(AdapterError::Protocol {
                     competitor: competitor.manifest.name.clone(),
-                    detail: format!(
+                    detail: session.append_stderr_tail(format!(
                         "expected `ready` handshake (protocol={WARM_PROTOCOL_VERSION}), got {other:?}"
-                    ),
+                    )),
+                })
+            }
+            Err(AdapterError::Protocol { competitor, detail }) => {
+                let _ = session.force_kill();
+                Err(AdapterError::Protocol {
+                    competitor,
+                    detail: session.append_stderr_tail(detail),
                 })
             }
             Err(err) => {
@@ -727,7 +749,7 @@ impl WarmAdapterSession {
                         warm_pipe_failure(
                             usage,
                             survivors,
-                            format!("warm stdout read error: {io_err}"),
+                            self.append_stderr_tail(format!("warm stdout read error: {io_err}")),
                         ),
                         None,
                     ));
@@ -753,7 +775,9 @@ impl WarmAdapterSession {
                         warm_pipe_failure(
                             usage,
                             survivors,
-                            "warm adapter closed stdout before replying with `done`".to_owned(),
+                            self.append_stderr_tail(
+                                "warm adapter closed stdout before replying with `done`".to_owned(),
+                            ),
                         ),
                         None,
                     ));
@@ -819,6 +843,15 @@ impl WarmAdapterSession {
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.stderr_thread.take()
+            && let Ok(tail) = handle.join()
+        {
+            self.stderr_tail = tail;
+        }
+    }
+
+    fn append_stderr_tail(&self, detail: String) -> String {
+        append_stderr_tail_to_detail(detail, &self.stderr_tail)
     }
 
     fn send_message(&mut self, msg: &WarmMessageIn) -> Result<(), AdapterError> {
@@ -964,6 +997,59 @@ fn prepare_warm_command(
         cwd,
         env,
     })
+}
+
+fn push_bounded_tail(ring: &mut VecDeque<u8>, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= WARM_STDERR_TAIL_LIMIT_BYTES {
+        ring.clear();
+        let start = chunk.len() - WARM_STDERR_TAIL_LIMIT_BYTES;
+        ring.extend(&chunk[start..]);
+        return;
+    }
+    let excess = (ring.len() + chunk.len()).saturating_sub(WARM_STDERR_TAIL_LIMIT_BYTES);
+    if excess > 0 {
+        ring.drain(..excess);
+    }
+    ring.extend(chunk);
+}
+
+fn append_stderr_tail_to_detail(detail: String, captured: &str) -> String {
+    if captured.is_empty() {
+        detail
+    } else {
+        format!("{detail}; stderr tail: {captured}")
+    }
+}
+
+fn spawn_stderr_tail_drainer(
+    competitor_name: &str,
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<String>> {
+    let mut pipe = stderr?;
+    std::thread::Builder::new()
+        .name(format!("bench-warm-stderr-{competitor_name}"))
+        .spawn(move || {
+            let mut ring = VecDeque::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => push_bounded_tail(&mut ring, &buf[..n]),
+                }
+            }
+            if ring.is_empty() {
+                return String::new();
+            }
+            let (head, tail) = ring.as_slices();
+            let mut out = Vec::with_capacity(head.len() + tail.len());
+            out.extend_from_slice(head);
+            out.extend_from_slice(tail);
+            String::from_utf8_lossy(&out).trim().to_owned()
+        })
+        .ok()
 }
 
 type StdoutReader = (
@@ -1424,7 +1510,7 @@ mod os_warm {
             .envs(&resolved.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         cmd.spawn()
     }
 
@@ -1442,7 +1528,7 @@ mod os_warm {
             .envs(&resolved.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[expect(
             unsafe_code,
             reason = "places dev-isolated fallback warm child into its own process group before exec"
@@ -1897,7 +1983,7 @@ mod os_warm {
             .envs(&resolved.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[expect(
             unsafe_code,
             reason = "places macOS warm adapter into a dedicated process group before exec"
@@ -2095,7 +2181,7 @@ mod os_warm {
             .envs(&resolved.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(source) => {
@@ -2258,5 +2344,144 @@ mod tests {
         let pod = pod_evidence.expect("typed container_pod must be populated");
         assert_eq!(pod.pod_name, "gf-bench-pod-1");
         assert_eq!(pod.total_peak_sum_pss_bytes, 1024);
+    }
+
+    fn load_python_warm_script_competitor(
+        dir: &std::path::Path,
+        script_body: &str,
+    ) -> (LoadedCompetitor, ProfileMapping) {
+        let comp_dir = dir.join("warm-stderr-fixture");
+        std::fs::create_dir_all(&comp_dir).expect("create fixture dir");
+        let script_path = comp_dir.join("adapter.py");
+        std::fs::write(&script_path, script_body).expect("write python fixture");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let script_json =
+            serde_json::to_string(&script_path.to_string_lossy().into_owned()).expect("json path");
+        let manifest = format!(
+            r#"name = "warm-stderr-fixture"
+display_name = "Warm Stderr Fixture"
+ecosystem = "python"
+tier = "core"
+version = "0.0.0"
+lockfile = "competitor.toml"
+license = "MIT"
+homepage = "https://example.test"
+lifecycles = ["warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["{python}", {script_json}]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+"#
+        );
+        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
+        let loaded = crate::competitor::load_competitor_dir(&comp_dir, dir)
+            .expect("load python fixture competitor");
+        let profile = loaded
+            .manifest
+            .profiles
+            .get(CompileAxis::Base, GuaranteeAxis::Matched)
+            .expect("base_matched profile")
+            .clone();
+        (loaded, profile)
+    }
+
+    #[test]
+    fn warm_session_startup_failure_includes_stderr_tail() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (comp, profile) = load_python_warm_script_competitor(
+            tmp.path(),
+            "import sys\nsys.stderr.write('x' * 20000 + '\\nboom-startup-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
+        );
+        let backend = crate::session::native_backend();
+        let err = WarmAdapterSession::start(
+            backend.as_ref(),
+            &comp,
+            &profile,
+            &[],
+            PageCacheMode::Unchanged,
+            Duration::from_secs(10),
+        )
+        .err()
+        .expect("crashing warm adapter must fail startup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("boom-startup-diagnostic"),
+            "startup AdapterError::Protocol must include stderr tail, got: {msg}"
+        );
+        assert!(
+            msg.len() <= 20_000,
+            "stderr tail must stay bounded (<= 16 KiB payload), got {} bytes",
+            msg.len()
+        );
+    }
+
+    #[test]
+    fn warm_session_mid_trial_crash_includes_stderr_tail() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (comp, profile) = load_python_warm_script_competitor(
+            tmp.path(),
+            "import json, sys\nprint(json.dumps({'type':'ready','protocol':1}), flush=True)\n_ = sys.stdin.readline()\nsys.stderr.write('boom-mid-trial-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
+        );
+        let backend = crate::session::native_backend();
+        let mut session = WarmAdapterSession::start(
+            backend.as_ref(),
+            &comp,
+            &profile,
+            &[],
+            PageCacheMode::Unchanged,
+            Duration::from_secs(10),
+        )
+        .expect("warm adapter starts cleanly");
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://127.0.0.1:8080/".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 1,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "base-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let exec = session
+            .run_trial(backend.as_ref(), "stderr-crash-1", &spec)
+            .expect("run_trial returns pipe failure execution");
+        assert!(exec.output.is_none());
+        let diag = exec
+            .diagnostic
+            .as_deref()
+            .expect("diagnostic must be populated on warm pipe failure");
+        assert!(
+            diag.contains("boom-mid-trial-diagnostic"),
+            "warm_pipe_failure diagnostic must include stderr tail, got: {diag}"
+        );
     }
 }

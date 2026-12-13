@@ -62,8 +62,9 @@ pub const DEFAULT_HEADROOM_DURATION_SECS: u64 = 5;
 pub const DEFAULT_HEADROOM_CONCURRENCY: usize = 32;
 
 /// Percentage pacing margin added above `ceil(min_headroom_ratio × target_rps)`
-/// when setting `oha -q` so loopback certification proves `>= min_headroom_ratio × target_rps`
-/// without saturating Proving ground CPU at unthrottled loopback throughput (#4742).
+/// when setting `oha -q` so `certify-headroom` load windows (loopback and
+/// `--netem`) prove `>= min_headroom_ratio × target_rps` without saturating
+/// Proving ground CPU at unthrottled throughput (#4742).
 pub const HEADROOM_RATE_CAP_MARGIN_PERCENT: u64 = 10;
 
 /// Upper bound on `ceil(min_headroom_ratio × target_rps)` accepted by
@@ -662,8 +663,9 @@ pub fn resolve_oha_binary(oha_bin: Option<&Path>) -> Result<(PathBuf, String), M
 /// certification (`ceil(min_headroom_ratio × target_rps)` plus
 /// [`HEADROOM_RATE_CAP_MARGIN_PERCENT`]% pacing margin, at least `+1` QPS).
 ///
-/// `oha -q` enforces a global rate limit across all concurrent `-c` connections,
-/// preventing unthrottled loopback load from saturating Proving ground CPU while
+/// `oha -q` enforces a global rate limit across all concurrent `-c` connections
+/// for every `certify-headroom` load window (both loopback and `--netem`),
+/// preventing unthrottled load from saturating Proving ground CPU while
 /// preserving enough pacing headroom to prove `>= min_headroom_ratio × target_rps`.
 ///
 /// # Errors
@@ -854,13 +856,7 @@ pub fn certify_headroom_with_backend(
     certify_headroom_with_backend_and_telemetry(req, backend, &NativeHeadroomTelemetry)
 }
 
-fn validate_headroom_request(req: &HeadroomRequest) -> Result<NonZeroU64, MicroError> {
-    if !req.target_rps.is_finite() || req.target_rps <= 0.0 {
-        return Err(MicroError::InvalidArgument(format!(
-            "target_rps must be finite and > 0 (got {})",
-            req.target_rps
-        )));
-    }
+fn validate_request_and_rate_cap(req: &HeadroomRequest) -> Result<NonZeroU64, MicroError> {
     if req.duration_secs == 0 {
         return Err(MicroError::InvalidArgument(
             "duration_secs must be >= 1".to_owned(),
@@ -1046,7 +1042,7 @@ pub fn certify_headroom_with_backend_and_telemetry(
     backend: &dyn HostBackend,
     telemetry: &dyn HeadroomTelemetrySource,
 ) -> Result<HeadroomReport, MicroError> {
-    let rate_cap_qps = validate_headroom_request(req)?;
+    let rate_cap_qps = validate_request_and_rate_cap(req)?;
     let (oha_binary, oha_version) = resolve_oha_binary(req.oha_bin.as_deref())?;
     let execution_class = if req.allow_dev_slot {
         ExecutionClass::DevIsolated
@@ -1151,6 +1147,8 @@ pub fn certify_headroom_with_backend_and_telemetry(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     fn sample_oha(rps: f64, success_rate: f64) -> OhaSummary {
@@ -1290,54 +1288,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn computes_oha_rate_cap_with_headroom_margin_and_rejects_invalid_inputs() {
-        // Default 3x headroom on 1,000 req/s -> 3,000 base + 10% margin = 3,300 QPS.
-        assert_eq!(
-            compute_oha_rate_cap_qps(1_000.0, 3.0)
-                .expect("1000 * 3.0")
-                .get(),
-            3_300
-        );
-        // Exact multiple avoids IEEE-754 300.0 * 1.10 = 330.00000000000006 -> 331 drift.
-        assert_eq!(
-            compute_oha_rate_cap_qps(100.0, 3.0)
-                .expect("100 * 3.0")
-                .get(),
-            330
-        );
-        // Fractional required RPS rounds up before adding the 10% pacing margin.
-        assert_eq!(
-            compute_oha_rate_cap_qps(333.33, 3.0)
-                .expect("333.33 * 3.0")
-                .get(),
-            1_100
-        );
-        // Small rates always get at least +1 QPS margin above ceil(ratio * target).
-        assert_eq!(
-            compute_oha_rate_cap_qps(1.0, 3.0).expect("1 * 3.0").get(),
-            4
-        );
-        assert_eq!(
-            compute_oha_rate_cap_qps(0.1, 3.0).expect("0.1 * 3.0").get(),
-            2
-        );
-        // Custom headroom ratio (5x on 200 req/s -> 1,000 base + 100 margin = 1,100).
-        assert_eq!(
-            compute_oha_rate_cap_qps(200.0, 5.0)
-                .expect("200 * 5.0")
-                .get(),
-            1_100
-        );
+    #[rstest]
+    #[case::default_3x_1000_rps(1_000.0, 3.0, 3_300)]
+    #[case::exact_3x_100_rps_avoids_float_drift(100.0, 3.0, 330)]
+    #[case::fractional_required_rps_rounds_up(333.33, 3.0, 1_100)]
+    #[case::small_rate_gets_min_plus_one_margin(1.0, 3.0, 4)]
+    #[case::sub_one_target_gets_min_rate_cap(0.1, 3.0, 2)]
+    #[case::custom_5x_ratio(200.0, 5.0, 1_100)]
+    #[case::max_supported_rate_boundary(1_000_000_000_000.0, 1.0, 1_100_000_000_000)]
+    fn computes_oha_rate_cap_with_headroom_margin(
+        #[case] target_rps: f64,
+        #[case] min_headroom_ratio: f64,
+        #[case] expected_qps: u64,
+    ) {
+        let cap = compute_oha_rate_cap_qps(target_rps, min_headroom_ratio)
+            .expect("valid target_rps and min_headroom_ratio must produce a rate cap");
+        assert_eq!(cap.get(), expected_qps);
+    }
 
-        // Fail closed on non-positive, non-finite, or overflowing rates.
-        assert!(compute_oha_rate_cap_qps(0.0, 3.0).is_err());
-        assert!(compute_oha_rate_cap_qps(-10.0, 3.0).is_err());
-        assert!(compute_oha_rate_cap_qps(f64::NAN, 3.0).is_err());
-        assert!(compute_oha_rate_cap_qps(f64::INFINITY, 3.0).is_err());
-        assert!(compute_oha_rate_cap_qps(1_000.0, 0.0).is_err());
-        assert!(compute_oha_rate_cap_qps(1e308, 3.0).is_err());
-        assert!(compute_oha_rate_cap_qps(1e20, 3.0).is_err());
+    #[rstest]
+    #[case::zero_target_rps(0.0, 3.0)]
+    #[case::negative_target_rps(-10.0, 3.0)]
+    #[case::nan_target_rps(f64::NAN, 3.0)]
+    #[case::infinite_target_rps(f64::INFINITY, 3.0)]
+    #[case::zero_min_headroom_ratio(1_000.0, 0.0)]
+    #[case::negative_min_headroom_ratio(1_000.0, -3.0)]
+    #[case::nan_min_headroom_ratio(1_000.0, f64::NAN)]
+    #[case::product_underflows_to_zero(1e-320, 1e-320)]
+    #[case::product_overflows_f64(1e308, 3.0)]
+    #[case::product_exceeds_max_qps_bound(1e20, 3.0)]
+    fn rejects_invalid_oha_rate_cap_inputs(
+        #[case] target_rps: f64,
+        #[case] min_headroom_ratio: f64,
+    ) {
+        let err = compute_oha_rate_cap_qps(target_rps, min_headroom_ratio)
+            .expect_err("invalid rate cap inputs must fail closed");
+        assert!(
+            matches!(err, MicroError::InvalidArgument(_)),
+            "expected MicroError::InvalidArgument, got: {err}"
+        );
     }
 
     #[test]

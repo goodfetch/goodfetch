@@ -834,6 +834,35 @@ impl UnwrittenVisits {
         self.lock().held.budget.clone()
     }
 
+    /// Evicts every entry the run file already holds (committed `Resident`
+    /// entries), leaving uncommitted `Written` and `Pending` entries intact,
+    /// and compacts containers (ADR 0142, #4780).
+    pub fn evict_committed(&self) {
+        let committed = (self.committed)();
+        let mut guard = self.held.lock();
+        let held = &mut *guard;
+        held.prune(committed);
+        let mut evicted_any = false;
+        while let Some(space) = held.entries.evict() {
+            evicted_any = true;
+            match space {
+                Space::Visited => held.every_visit.spilled = true,
+                Space::Learned => held.every_learned.spilled = true,
+                Space::Seed => held.every_seed.spilled = true,
+            }
+        }
+        if evicted_any {
+            held.journal.shrink_entries(&mut held.entries, true);
+        }
+        held.report();
+    }
+
+    /// Prunes entries from already-acknowledged batches and evicts committed
+    /// entries down to the current memory budget room (ADR 0142).
+    pub fn prune_to_budget(&self) {
+        drop(self.lock());
+    }
+
     /// The watch the run-state writer tells as each of its jobs begins
     /// and when one fails ([`WriteWatch`]).
     #[must_use]

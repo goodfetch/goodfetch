@@ -1282,6 +1282,13 @@ async fn deliver(
         websub_registry,
     )
     .await;
+    let mut pressure = run.governor().share().sample_pressure();
+    {
+        let (level, source) = *pressure.borrow_and_update();
+        if is_memory_pressure(level, source) {
+            apply_memory_pressure(run, &mut state, true).await;
+        }
+    }
     loop {
         refresh_tightened_caps(
             settings,
@@ -1427,12 +1434,18 @@ async fn deliver(
             }
             Some(ask) = arrivals.asked.next() => {
                 answered(run, (&mut admission, &mut state, &mut handoffs), in_flight, ask).await;
+                enforce_memory_budget(run, &mut state).await;
             }
             () = admission.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 let on = (&mut admission, servers.as_mut_slice());
                 completed(run, on, (&mut state, fetching, websub.as_deref_mut()), written).await;
+                enforce_memory_budget(run, &mut state).await;
                 handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
+            }
+            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+                let (level, source) = *pressure.borrow_and_update();
+                apply_memory_pressure(run, &mut state, is_memory_pressure(level, source)).await;
             }
             moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
             ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
@@ -1461,6 +1474,38 @@ async fn deliver(
             () = run.governor().share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
             key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
         }
+    }
+}
+
+fn is_memory_pressure(
+    level: goodfetch_protocol::governor::GovernorLevel,
+    source: Option<goodfetch_protocol::governor::PressureSource>,
+) -> bool {
+    use goodfetch_protocol::governor::{GovernorLevel, PressureSource};
+    matches!(level, GovernorLevel::Pressure | GovernorLevel::Critical)
+        && matches!(
+            source,
+            Some(PressureSource::Memory | PressureSource::HostMemory) | None
+        )
+}
+
+async fn apply_memory_pressure(run: &CrawlRun, state: &mut RunState, under_pressure: bool) {
+    if let Err(error) = state.handle_memory_pressure(under_pressure).await {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "memory-pressure handling on Run state failed"
+        );
+    }
+}
+
+async fn enforce_memory_budget(run: &CrawlRun, state: &mut RunState) {
+    if let Err(error) = state.enforce_memory_budget().await {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "memory-budget enforcement on Run state failed"
+        );
     }
 }
 
@@ -2784,6 +2829,7 @@ async fn waited(
     (until_finish, wake_at): (bool, Option<Instant>),
 ) -> Waited {
     let has_websub = websub.is_some();
+    let mut pressure = run.governor().share().sample_pressure();
     loop {
         tokio::select! {
             biased;
@@ -2794,6 +2840,10 @@ async fn waited(
             }
             reason = run.identity().stopping() => return Waited::Stop(reason),
             reason = run.sink_failed() => return Waited::SinkFailed(reason),
+            Ok(()) = pressure.changed(), if !state.per_attempt() => {
+                let (level, source) = *pressure.borrow_and_update();
+                apply_memory_pressure(run, state, is_memory_pressure(level, source)).await;
+            }
             Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
                 handle_websub_event(run, state, websub.as_deref_mut(), event).await;
                 return Waited::Again;

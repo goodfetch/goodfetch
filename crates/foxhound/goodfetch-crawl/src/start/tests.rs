@@ -18,6 +18,7 @@
 mod admission;
 mod analysis_budget;
 mod blocking_client;
+mod byte_batch;
 mod continuous;
 mod detached;
 mod effect_wait;

@@ -334,3 +334,96 @@ fn a_run_file_a_crash_left_at_off_is_discarded_and_the_run_starts_again() {
         "{started}"
     );
 }
+
+/// Rejects zero for each batch threshold and rejects zero memory budget with
+/// all thresholds `none` on the batched path (`!per_attempt`), while accepting
+/// zero budget with all thresholds `none` when `per_attempt` is true and
+/// accepting positive budget with all thresholds `none` on the batched path
+/// (spec #4746, #4780).
+///
+/// Covers: setting:run_state.batch.pages, setting:run_state.batch.interval,
+/// setting:run_state.batch.bytes, setting:run_state.batch.per_attempt,
+/// setting:run_state.memory.budget
+#[test]
+fn batch_threshold_and_memory_budget_rules_enforce_batched_path_and_allow_per_attempt() {
+    let env = TestEnv::new();
+
+    attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            for (idx, field) in ["pages", "interval", "bytes"].into_iter().enumerate() {
+                let id = i64::try_from(idx + 1).unwrap();
+                let resp = call(
+                    &mut client,
+                    id,
+                    "run.start",
+                    json!({
+                        "run_id": format!("zero-{field}"),
+                        "settings": { "run_state": { "batch": { field: 0 } } },
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    resp["error"]["data"]["code"],
+                    json!("setting_invalid"),
+                    "{resp}"
+                );
+            }
+
+            let all_none = json!({ "pages": "none", "interval": "none", "bytes": "none" });
+            let batched_zero = call(
+                &mut client,
+                10,
+                "run.start",
+                json!({
+                    "run_id": "batched-zero-none",
+                    "settings": {
+                        "run_state": {
+                            "memory": { "budget": 0 },
+                            "batch": { "per_attempt": false, "pages": "none", "interval": "none", "bytes": "none" },
+                        }
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(
+                batched_zero["error"]["data"]["code"],
+                json!("setting_invalid"),
+                "{batched_zero}"
+            );
+
+            for (id, run_id, run_state) in [
+                (
+                    11_i64,
+                    "per-attempt-zero-none",
+                    json!({ "durability": "full", "memory": { "budget": 0 }, "batch": all_none }),
+                ),
+                (
+                    13_i64,
+                    "batched-pos-none",
+                    json!({ "memory": { "budget": 4096 }, "batch": all_none }),
+                ),
+            ] {
+                let started = call(
+                    &mut client,
+                    id,
+                    "run.start",
+                    json!({ "run_id": run_id, "settings": { "run_state": run_state } }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{run_id}: {started}");
+                let _ = call(
+                    &mut client,
+                    id + 1,
+                    "run.finish",
+                    json!({ "run_id": run_id }),
+                )
+                .await;
+            }
+        },
+    );
+}

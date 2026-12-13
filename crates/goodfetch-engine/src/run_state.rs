@@ -663,8 +663,9 @@ impl RunStateError {
 
 /// What running one queued write inside the open transaction did.
 pub(super) enum WriteOutcome {
-    /// Its savepoint succeeded and released into the transaction.
-    Applied,
+    /// Its savepoint succeeded and released into the transaction,
+    /// contributing `bytes` of accepted row data toward `run_state.batch.bytes`.
+    Applied { bytes: u64 },
     /// It failed recoverably and its savepoint rolled back alone.
     RolledBack,
     /// It met a storage error or ended the transaction: the whole group
@@ -741,7 +742,7 @@ impl Queued {
     /// A tick of the idle writer's timer.
     fn tick() -> Self {
         Self {
-            write: Box::new(|_| (Box::new(|_| {}), WriteOutcome::Applied)),
+            write: Box::new(|_| (Box::new(|_| {}), WriteOutcome::Applied { bytes: 0 })),
             job: Job::Tick,
             syncing: Syncing::Deferred { charged: 0 },
         }
@@ -756,7 +757,7 @@ fn preparation() -> (QueuedWrite, oneshot::Receiver<Result<(), RunStateError>>) 
         let completion: Completion = Box::new(move |prepared: Result<(), RunStateError>| {
             let _ = answer.send(prepared);
         });
-        (completion, WriteOutcome::Applied)
+        (completion, WriteOutcome::Applied { bytes: 0 })
     });
     (job, answered)
 }
@@ -782,9 +783,27 @@ where
     F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     H: Send + 'static,
 {
+    queued_counting(
+        move |connection| work(connection).map(|answer| (answer, 0)),
+        held,
+    )
+}
+
+/// As [`queued_holding`], with `work` also reporting the bytes of accepted row
+/// data it wrote inside its savepoint; rolled-back and aborted writes
+/// contribute zero bytes (ADR 0142).
+fn queued_counting<T, F, H>(
+    work: F,
+    held: H,
+) -> (QueuedWrite, oneshot::Receiver<Result<T, RunStateError>>)
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    H: Send + 'static,
+{
     let (answer, answered) = oneshot::channel();
     let job: QueuedWrite = Box::new(move |transaction: Option<Running<'_>>| {
-        let mut outcome = WriteOutcome::Applied;
+        let mut outcome = WriteOutcome::Applied { bytes: 0 };
         let done = match transaction {
             Some(Running {
                 connection,
@@ -794,17 +813,23 @@ where
                 if let Some(watch) = watch {
                     watch.began();
                 }
-                run_in_savepoint(connection, work).map_err(|Failed { error, ended }| {
-                    if let Some(watch) = watch {
-                        watch.failed();
+                match run_in_savepoint(connection, work) {
+                    Ok((value, bytes)) => {
+                        outcome = WriteOutcome::Applied { bytes };
+                        Ok(value)
                     }
-                    outcome = if ended {
-                        WriteOutcome::EndedGroup(commit_error(path, &error))
-                    } else {
-                        WriteOutcome::RolledBack
-                    };
-                    sqlite_error(path, &error)
-                })
+                    Err(Failed { error, ended }) => {
+                        if let Some(watch) = watch {
+                            watch.failed();
+                        }
+                        outcome = if ended {
+                            WriteOutcome::EndedGroup(commit_error(path, &error))
+                        } else {
+                            WriteOutcome::RolledBack
+                        };
+                        Err(sqlite_error(path, &error))
+                    }
+                }
             }
             None => Err(RunStateError::Closed),
         };
@@ -864,6 +889,27 @@ impl ReservedWrite {
         });
         async move { await_answer(&mailbox, answered).await }
     }
+
+    /// As [`ReservedWrite::write_with`], with `work` returning the bytes of
+    /// accepted row data it wrote inside its savepoint for
+    /// `run_state.batch.bytes`; a rolled-back savepoint contributes zero bytes.
+    pub fn write_counting<T, F>(
+        self,
+        syncing: Syncing,
+        work: F,
+    ) -> impl Future<Output = Result<T, RunStateError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    {
+        let (write, answered) = queued_counting(work, ());
+        let mailbox = self.0.send(Queued {
+            write,
+            job: Job::Write,
+            syncing,
+        });
+        async move { await_answer(&mailbox, answered).await }
+    }
 }
 
 /// Awaits a writer reply, racing the mailbox closing so a message sent between
@@ -882,6 +928,40 @@ async fn await_answer<T>(
     }
 }
 
+/// Shared live snapshot of the writer's open batch, updated on the writer
+/// thread when a batch opens, accumulates accepted row bytes, commits, or
+/// aborts, so the crawl's Run state can inspect pending batch occupancy
+/// without adding a round trip or lock.
+#[derive(Debug, Default)]
+pub(super) struct OpenBatchTelemetry {
+    open: crate::sync::AtomicBool,
+    bytes: crate::sync::AtomicU64,
+}
+
+impl OpenBatchTelemetry {
+    pub(super) fn opened(&self) {
+        self.bytes.store(0, crate::sync::Ordering::Release);
+        self.open.store(true, crate::sync::Ordering::Release);
+    }
+
+    pub(super) fn set_bytes(&self, bytes: u64) {
+        self.bytes.store(bytes, crate::sync::Ordering::Release);
+    }
+
+    pub(super) fn closed(&self) {
+        self.open.store(false, crate::sync::Ordering::Release);
+        self.bytes.store(0, crate::sync::Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(crate::sync::Ordering::Acquire)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(crate::sync::Ordering::Acquire)
+    }
+}
+
 /// The writer of one run file: a handle to its actor, which any task may
 /// clone and send writes to.
 #[derive(Clone, Debug)]
@@ -893,6 +973,8 @@ pub struct RunState {
     readers: std::sync::Arc<RunStateReaders>,
     batches: std::sync::Arc<batch::Batches>,
     per_attempt: bool,
+    has_batch_threshold: bool,
+    open_batch: std::sync::Arc<OpenBatchTelemetry>,
     memory_budget: u64,
     watching: Watching,
     ending: batch_end::Ending,
@@ -956,6 +1038,20 @@ impl RunState {
             state_owner.clone(),
             options.switch_timeout,
         ));
+        let open_batch = std::sync::Arc::new(OpenBatchTelemetry::default());
+        let has_batch_threshold = !options.durability.per_attempt
+            && !matches!(
+                (
+                    options.durability.pages,
+                    options.durability.interval,
+                    options.durability.bytes,
+                ),
+                (
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                    BatchThreshold::Never,
+                )
+            );
         let mut writer = Writer {
             connection: WriterConnection {
                 connection,
@@ -983,7 +1079,12 @@ impl RunState {
                 watching: std::sync::Arc::clone(&watching),
                 ending: std::sync::Arc::clone(&ending),
             },
-            batching: open_batch::Batching::of(options, owner, &mailbox),
+            batching: open_batch::Batching::of(
+                options,
+                owner,
+                &mailbox,
+                std::sync::Arc::clone(&open_batch),
+            ),
             // The idle writer's timer at `periodic`, which ends with the
             // writer.
             _idle_timer: idle_timer(owner, options, &mailbox),
@@ -1005,6 +1106,8 @@ impl RunState {
             readers,
             batches: std::sync::Arc::new(batch::Batches::new()),
             per_attempt: options.durability.per_attempt,
+            has_batch_threshold,
+            open_batch,
             memory_budget: options.memory_budget,
             watching,
             ending,
@@ -1024,6 +1127,26 @@ impl RunState {
     /// is in the file before its fetch.
     pub fn per_attempt(&self) -> bool {
         self.per_attempt
+    }
+
+    /// Whether at least one batch threshold (`pages`, `interval`, or `bytes`)
+    /// is active on the batched path (`!per_attempt`). When `false` on the
+    /// batched path, memory pressure and budget exhaustion must write pending
+    /// changes before evicting retained state (ADR 0142, #4780).
+    pub fn has_batch_threshold(&self) -> bool {
+        self.has_batch_threshold
+    }
+
+    /// Whether the writer currently holds an open uncommitted batch
+    /// transaction.
+    pub fn has_open_batch(&self) -> bool {
+        self.open_batch.is_open()
+    }
+
+    /// Accepted row bytes accumulated in the currently open uncommitted batch
+    /// transaction, or 0 when no batch is open.
+    pub fn open_batch_bytes(&self) -> u64 {
+        self.open_batch.bytes()
     }
 
     /// The most bytes of what its writes wrote that the Run keeps in
@@ -1140,6 +1263,34 @@ impl RunState {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         self.queue(work, Job::Write, syncing).await
+    }
+
+    /// As [`RunState::write_with`], with `work` returning the bytes of
+    /// accepted row data it wrote inside its savepoint for
+    /// `run_state.batch.bytes`; a rolled-back savepoint contributes zero bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::write`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`RunState::write`]'s.
+    pub async fn write_counting<T, F>(&self, syncing: Syncing, work: F) -> Result<T, RunStateError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<(T, u64)> + Send + 'static,
+    {
+        let (write, answered) = queued_counting(work, ());
+        self.mailbox
+            .send(Queued {
+                write,
+                job: Job::Write,
+                syncing,
+            })
+            .await
+            .map_err(|_| RunStateError::Closed)?;
+        await_answer(&self.mailbox, answered).await
     }
 
     /// Runs `work` as [`RunState::write_with`] does, its commit deferred

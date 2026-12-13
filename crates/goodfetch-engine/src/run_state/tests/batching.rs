@@ -557,3 +557,93 @@ fn a_recoverable_single_write_error_rolls_back_alone_against_a_successful_group(
     );
     assert_eq!(visible_after_recoverable, vec![10, 11, 12, 20, 22]);
 }
+
+/// Dynamic row bytes reported by [`RunState::write_counting`] accumulate toward
+/// `run_state.batch.bytes`, exclude rolled-back savepoints and zero-byte writes,
+/// and allow a concurrent group to overshoot the threshold and seal once
+/// (spec #4746, #4780).
+///
+/// Covers: setting:run_state.batch.bytes, story:3-25
+#[test]
+fn counted_writes_seal_at_byte_threshold_exclude_rollback_and_allow_concurrent_group_overshoot() {
+    let env = TestEnv::new();
+    let durability = batching(BatchThreshold::Never, BatchThreshold::Never, at(100));
+    let options = options(durability);
+    let work = options.work.clone();
+
+    let (
+        after_zero,
+        after_rollback,
+        after_first_partial,
+        visible_after_overshoot,
+        overshoot_txs,
+        open_after_seal,
+    ) = with_writer_options(&env, &options, async |state| {
+        let attempt = Syncing::Attempt { ended: 1, bytes: 0 };
+
+        // 1. Zero-byte write does not trigger the byte threshold.
+        state
+            .write_counting(attempt, |conn| insert(1)(conn).map(|()| ((), 0)))
+            .await
+            .unwrap();
+        let after_zero = state.read(items).await.unwrap();
+
+        // 2. Recoverable savepoint rollback contributes 0 bytes even if a large
+        //    write fails inside its savepoint.
+        let rolled_back = state
+            .write_counting(attempt, |conn| {
+                insert(2)(conn)?;
+                Err::<((), u64), _>(rusqlite::Error::InvalidQuery)
+            })
+            .await;
+        assert!(matches!(rolled_back, Err(RunStateError::Sqlite { .. })));
+        let after_rollback = state.read(items).await.unwrap();
+
+        // 3. Partial write (40 bytes < 100) stays open and records telemetry.
+        state
+            .write_counting(attempt, |conn| insert(3)(conn).map(|()| ((), 40)))
+            .await
+            .unwrap();
+        assert!(state.has_open_batch());
+        assert_eq!(state.open_batch_bytes(), 40);
+        let after_first_partial = state.read(items).await.unwrap();
+
+        // 4. Concurrent group overshoot: two writes of 45 bytes each (total
+        //    40 + 45 + 45 = 130 > 100) execute atomically and seal once in 1 tx.
+        let before_commits = *state.commits().borrow();
+        let before_txs = work.read(Row::RunTransactions);
+        let w1 = state
+            .reserve()
+            .await
+            .unwrap()
+            .write_counting(attempt, |conn| insert(4)(conn).map(|()| ((), 45)));
+        let w2 = state
+            .reserve()
+            .await
+            .unwrap()
+            .write_counting(attempt, |conn| insert(5)(conn).map(|()| ((), 45)));
+        let (r1, r2) = tokio::join!(w1, w2);
+        r1.unwrap();
+        r2.unwrap();
+        committed_after(state, before_commits).await;
+        let overshoot_txs = work.read(Row::RunTransactions) - before_txs;
+        let visible_after_overshoot = state.read(items).await.unwrap();
+        let open_after_seal = (state.has_open_batch(), state.open_batch_bytes());
+
+        (
+            after_zero,
+            after_rollback,
+            after_first_partial,
+            visible_after_overshoot,
+            overshoot_txs,
+            open_after_seal,
+        )
+    });
+
+    assert_eq!(after_zero, Vec::<i64>::new());
+    assert_eq!(after_rollback, Vec::<i64>::new());
+    assert_eq!(after_first_partial, Vec::<i64>::new());
+    assert_eq!(visible_after_overshoot, vec![1, 3, 4, 5]);
+    assert_eq!(overshoot_txs, 1);
+    assert_eq!(open_after_seal, (false, 0));
+}

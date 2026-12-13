@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
-    BatchSync, Completion, Job, Marks, Queued, RunStateError, RunStateOptions, SentSync, Syncing,
-    WriteOutcome, Writer, begin, finish, roll_back,
+    BatchSync, Completion, Job, Marks, OpenBatchTelemetry, Queued, RunStateError, RunStateOptions,
+    SentSync, Syncing, WriteOutcome, Writer, begin, finish, roll_back,
 };
 use crate::clock::Clock;
 use crate::metrics::Metrics;
@@ -40,6 +40,7 @@ pub(super) struct Batching {
     /// When the open batch began, which its timer watches.
     opened: watch::Sender<Option<Instant>>,
     open: Option<OpenBatch>,
+    telemetry: std::sync::Arc<OpenBatchTelemetry>,
     /// `goodfetch.run_state.batch_rows`.
     rows: Histogram<u64>,
 }
@@ -74,6 +75,7 @@ impl Batching {
         options: &RunStateOptions,
         owner: &TaskOwner,
         mailbox: &mpsc::Sender<Queued>,
+        telemetry: std::sync::Arc<OpenBatchTelemetry>,
     ) -> Option<Self> {
         let durability = options.durability;
         if durability.per_attempt {
@@ -101,6 +103,7 @@ impl Batching {
             clock: options.clock,
             opened,
             open: None,
+            telemetry,
             rows,
         })
     }
@@ -142,6 +145,7 @@ impl Batching {
             declare: false,
         });
         self.opened.send_replace(Some(began));
+        self.telemetry.opened();
     }
 
     /// Runs `group`'s writes against the open batch, buffering riding
@@ -184,7 +188,7 @@ impl Batching {
                     Answered::Riding { .. } => riding.push(completion),
                     Answered::Barrier { .. } => barriers.push(completion),
                 },
-                WriteOutcome::Applied => {
+                WriteOutcome::Applied { bytes: measured } => {
                     rows = rows.saturating_add(1);
                     match answered {
                         Answered::Riding {
@@ -192,7 +196,7 @@ impl Batching {
                             bytes: written,
                         } => {
                             pages = pages.saturating_add(ended);
-                            bytes = bytes.saturating_add(written);
+                            bytes = bytes.saturating_add(written).saturating_add(measured);
                             riding_applied = riding_applied.saturating_add(1);
                             riding.push(completion);
                         }
@@ -207,8 +211,10 @@ impl Batching {
         open.rows = open.rows.saturating_add(rows);
         open.pages = open.pages.saturating_add(pages);
         open.bytes = open.bytes.saturating_add(bytes);
+        let total_bytes = open.bytes;
         open.declare |= declare;
         open.owed.extend(barriers);
+        self.telemetry.set_bytes(total_bytes);
         Some(Ok(GroupRiding {
             completions: riding,
             applied: riding_applied,
@@ -260,6 +266,7 @@ impl Batching {
     ) -> Option<BatchOutcome> {
         let open = self.open.take()?;
         self.opened.send_replace(None);
+        self.telemetry.closed();
         let outcome = match commit(open.synced, open.declare) {
             Ok(declared) => {
                 self.rows.record(open.rows, &[]);
@@ -291,6 +298,7 @@ impl Batching {
             return;
         };
         self.opened.send_replace(None);
+        self.telemetry.closed();
         let attempts = rolled_back_attempts(open.owed.len(), last);
         on_rollback(open.synced, attempts, open.riding);
         for completion in open.owed {

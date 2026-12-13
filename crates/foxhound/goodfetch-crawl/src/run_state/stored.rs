@@ -100,8 +100,9 @@ pub(crate) type Opening = (Tally, Option<Whole>, OpenedRevisits);
 /// An outcome's job, queued, which answers once it is written.
 pub(crate) type QueuedEnd = Pin<Box<dyn Future<Output = EndWritten> + Send>>;
 
-/// How an attempt's outcome is written: it ends one attempt. The bytes of
-/// its rows are not counted before its job runs.
+/// How an attempt's outcome is written: it ends one attempt. Accepted row bytes
+/// written by its job are reported dynamically from its savepoint via
+/// [`goodfetch_engine::run_state::ReservedWrite::write_counting`].
 const ATTEMPT_ENDED: Syncing = Syncing::Attempt { ended: 1, bytes: 0 };
 
 /// How a handler's call staged with its attempt is written: as part of the
@@ -733,6 +734,62 @@ impl Stored {
             .map_or(0, goodfetch_frontier::UnwrittenVisits::bytes)
     }
 
+    /// Whether each attempt commits in a batch of its own (`per_attempt`).
+    pub(super) fn per_attempt(&self) -> bool {
+        self.writer.per_attempt()
+    }
+
+    /// Whether at least one batch threshold (`pages`, `interval`, `bytes`) is
+    /// active on the batched path.
+    pub(super) fn has_batch_threshold(&self) -> bool {
+        self.writer.has_batch_threshold()
+    }
+
+    /// The Run's configured `run_state.memory.budget`.
+    pub(super) fn memory_budget(&self) -> u64 {
+        self.writer.memory_budget()
+    }
+
+    /// Whether the writer holds an uncommitted open batch transaction.
+    pub(super) fn has_open_batch(&self) -> bool {
+        self.writer.has_open_batch()
+    }
+
+    /// Accepted row bytes accumulated in the currently open uncommitted batch.
+    pub(super) fn open_batch_bytes(&self) -> u64 {
+        self.writer.open_batch_bytes()
+    }
+
+    /// Sets whether the governor currently reports memory pressure on the
+    /// Frontier's shared budget.
+    pub(super) fn set_memory_pressure(&self, under_pressure: bool) {
+        if let Some(budget) = self.shared_budget() {
+            budget.set_pressure(under_pressure);
+        }
+    }
+
+    /// Whether memory pressure is currently active on the shared budget.
+    pub(super) fn under_memory_pressure(&self) -> bool {
+        self.shared_budget()
+            .is_some_and(|budget| budget.under_pressure())
+    }
+
+    /// Evicts committed Frontier entries while keeping uncommitted pending
+    /// entries intact.
+    pub(super) fn evict_committed(&self) {
+        if let Some(unwritten) = self.invariants.frontier().unwritten() {
+            unwritten.evict_committed();
+        }
+    }
+
+    /// Prunes newly committed Frontier entries and evicts committed entries
+    /// down to the configured memory budget.
+    pub(super) fn prune_frontier(&self) {
+        if let Some(unwritten) = self.invariants.frontier().unwritten() {
+            unwritten.prune_to_budget();
+        }
+    }
+
     /// The first `at_once` work items not keyed yet, in order: each one's
     /// URL, and how it waits once keyed, its key still empty.
     ///
@@ -1019,15 +1076,22 @@ impl Stored {
         let recorder = self.recorder.clone();
         match self.writer.reserve().await {
             Ok(place) => {
-                let written = place.write_with(
-                    ATTEMPT_ENDED,
-                    self.ran(move |connection| {
-                        if let Some(recorder) = recorder.as_ref() {
-                            recorder.flush_staged(connection)?;
-                        }
-                        outcome.write(connection)
-                    }),
-                );
+                let commits = self.writer.commits();
+                let written = place.write_counting(ATTEMPT_ENDED, move |connection| {
+                    let commits = *commits.borrow();
+                    if let Some(recorder) = recorder.as_ref() {
+                        recorder.flush_staged(connection)?;
+                    }
+                    let written = outcome.write(connection)?;
+                    let bytes = written.bytes;
+                    Ok((
+                        Ran {
+                            answer: written,
+                            commits,
+                        },
+                        bytes,
+                    ))
+                });
                 Box::pin(async move { written.await.map_err(StateError::from) })
             }
             Err(error) => Box::pin(std::future::ready(Err(error.into()))),

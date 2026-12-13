@@ -2804,6 +2804,14 @@ if ! $interrupted && [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO
     triage_args=(triage-from-junit --junit "$t3_junit_dir" --records "$records")
     if [[ ${GOODFETCH_T3_AUTO_TRIAGE_BISECT:-0} != 1 ]]; then
       triage_args+=(--no-bisect)
+    else
+      triage_args+=(--bisect-mode "${GOODFETCH_T3_AUTO_TRIAGE_BISECT_MODE:-facf}")
+    fi
+    if [[ -n ${GOODFETCH_T3_PROFILES_DIR:-} ]]; then
+      triage_args+=(--profile-dir "$GOODFETCH_T3_PROFILES_DIR")
+    fi
+    if [[ -n ${GOODFETCH_SAMPLY_BIN:-} ]]; then
+      triage_args+=(--samply-bin "$GOODFETCH_SAMPLY_BIN")
     fi
     triage_rc=0
     t3_run_cmd "${GOODFETCH_T3_TRIAGE_TIMEOUT_S:-900}" \

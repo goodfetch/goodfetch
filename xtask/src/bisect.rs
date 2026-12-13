@@ -105,6 +105,32 @@ pub(crate) struct T3TriageArguments {
     /// Skip `git bisect --first-parent` even when all targeted replays fail (`N-16a`).
     #[arg(long)]
     no_bisect: bool,
+    /// Bisection algorithm (`deterministic` first-parent `git bisect`, or `facf`
+    /// Bayesian noisy bisection; Spec `#4666` / `#4724`).
+    #[arg(long, value_enum, default_value_t = BisectMode::Deterministic)]
+    bisect_mode: BisectMode,
+    /// Per-probe noise error rate for FACF noisy bisection in `(0.0, 0.45]`.
+    #[arg(long, default_value_t = DEFAULT_FACF_ERROR_RATE)]
+    facf_error_rate: f64,
+    /// Posterior probability threshold in `(0.5, 1.0)` required for FACF to isolate a culprit.
+    #[arg(long, default_value_t = DEFAULT_FACF_CONFIDENCE)]
+    facf_confidence: f64,
+    /// Posterior probability threshold in `(0.5, 1.0)` for FACF to stop early as noise-dominated.
+    #[arg(long, default_value_t = DEFAULT_FACF_NULL_CONFIDENCE)]
+    facf_null_confidence: f64,
+    /// Maximum probes allowed during FACF noisy bisection.
+    #[arg(long, default_value_t = DEFAULT_FACF_MAX_PROBES)]
+    facf_max_probes: usize,
+    /// Directory where save-only `samply` profile artifacts and sidecar culprit
+    /// reports are archived when a culprit commit is isolated.
+    #[arg(long)]
+    profile_dir: Option<PathBuf>,
+    /// Explicit path to the `samply` executable (overrides `GOODFETCH_SAMPLY_BIN` and `PATH`).
+    #[arg(long)]
+    samply_bin: Option<PathBuf>,
+    /// Skip save-only `samply` profile capture when a culprit commit is isolated.
+    #[arg(long)]
+    no_samply: bool,
     /// Require fresh JUnit positive proof even when `--test-command` is used (`F-12`).
     #[arg(long, hide = true)]
     require_replay_junit: bool,
@@ -123,6 +149,10 @@ pub(crate) struct T3TriageArguments {
 
 /// CLI arguments for `xtask triage-from-junit` (wired at the end of a red `T3`).
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct with independent boolean flags"
+)]
 pub(crate) struct TriageFromJunitArguments {
     /// JUnit XML file(s) produced by the failed `T3` run.
     #[arg(long = "junit", required = true)]
@@ -136,6 +166,18 @@ pub(crate) struct TriageFromJunitArguments {
     /// Skip `git bisect --first-parent` during automated triage (`N-16a`).
     #[arg(long)]
     no_bisect: bool,
+    /// Bisection algorithm (`deterministic` or `facf`) when bisect is enabled.
+    #[arg(long, value_enum, default_value_t = BisectMode::Deterministic)]
+    bisect_mode: BisectMode,
+    /// Directory where save-only `samply` profile artifacts are archived.
+    #[arg(long)]
+    profile_dir: Option<PathBuf>,
+    /// Explicit path to the `samply` executable (overrides `GOODFETCH_SAMPLY_BIN` and `PATH`).
+    #[arg(long)]
+    samply_bin: Option<PathBuf>,
+    /// Skip save-only `samply` profile capture when a culprit commit is isolated.
+    #[arg(long)]
+    no_samply: bool,
     /// Skip filing GitHub issues when offline.
     #[arg(long)]
     local_only: bool,
@@ -198,8 +240,165 @@ impl MandatoryAction {
     }
 }
 
-/// Structured culprit or flake report emitted by `just t3-triage`.
+/// Bisection strategy used to locate the offending first-parent commit.
+#[derive(clap::ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BisectMode {
+    /// Deterministic first-parent `git bisect` after the 5x flake filter.
+    #[default]
+    Deterministic,
+    /// Flake-Aware Culprit Finding (FACF; Henderson et al., ICST 2023)
+    /// Bayesian noisy binary search over the first-parent commit chain.
+    Facf,
+}
+
+/// Default symmetric per-probe error rate assumed by FACF noisy bisection.
+const DEFAULT_FACF_ERROR_RATE: f64 = 0.15;
+/// Default culprit posterior confidence threshold for FACF.
+const DEFAULT_FACF_CONFIDENCE: f64 = 0.95;
+/// Default stationary-noise null posterior threshold for early inconclusive stop.
+const DEFAULT_FACF_NULL_CONFIDENCE: f64 = 0.90;
+/// Default probe budget for FACF noisy bisection.
+const DEFAULT_FACF_MAX_PROBES: usize = 96;
+/// Minimum confirming probes required on each side of the culprit boundary so a
+/// single noisy probe never causes a false early stop.
+const DEFAULT_FACF_MIN_BOUNDARY_PROBES: usize = 2;
+/// Minimum total probes before FACF may stop early on stationary noise.
+const DEFAULT_FACF_MIN_NULL_PROBES: usize = 6;
+/// Prior mass reserved for stationary-noise (no-step) null hypotheses.
+const FACF_NULL_PRIOR: f64 = 0.15;
+/// Stationary failure-rate grid spanning all-good, flaky, and all-bad null hypotheses.
+const FACF_NULL_RATES: [f64; 5] = [0.05, 0.25, 0.50, 0.75, 0.95];
+
+/// Parameters governing one FACF Bayesian noisy bisection run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FacfConfig {
+    pub(crate) error_rate: f64,
+    pub(crate) confidence_threshold: f64,
+    pub(crate) null_confidence_threshold: f64,
+    pub(crate) min_boundary_probes: usize,
+    pub(crate) min_null_probes: usize,
+    pub(crate) max_probes: usize,
+}
+
+impl Default for FacfConfig {
+    fn default() -> Self {
+        Self {
+            error_rate: DEFAULT_FACF_ERROR_RATE,
+            confidence_threshold: DEFAULT_FACF_CONFIDENCE,
+            null_confidence_threshold: DEFAULT_FACF_NULL_CONFIDENCE,
+            min_boundary_probes: DEFAULT_FACF_MIN_BOUNDARY_PROBES,
+            min_null_probes: DEFAULT_FACF_MIN_NULL_PROBES,
+            max_probes: DEFAULT_FACF_MAX_PROBES,
+        }
+    }
+}
+
+impl FacfConfig {
+    fn validate(self) -> Result<Self> {
+        if !self.error_rate.is_finite() || self.error_rate <= 0.0 || self.error_rate > 0.45 {
+            bail!(
+                "invalid --facf-error-rate `{}`: expected finite value in (0.0, 0.45]",
+                self.error_rate
+            );
+        }
+        if !self.confidence_threshold.is_finite()
+            || self.confidence_threshold <= 0.5
+            || self.confidence_threshold >= 1.0
+        {
+            bail!(
+                "invalid --facf-confidence `{}`: expected finite value in (0.5, 1.0)",
+                self.confidence_threshold
+            );
+        }
+        if !self.null_confidence_threshold.is_finite()
+            || self.null_confidence_threshold <= 0.5
+            || self.null_confidence_threshold >= 1.0
+        {
+            bail!(
+                "invalid --facf-null-confidence `{}`: expected finite value in (0.5, 1.0)",
+                self.null_confidence_threshold
+            );
+        }
+        if self.max_probes == 0 {
+            bail!("invalid --facf-max-probes `0`: must be at least 1");
+        }
+        Ok(self)
+    }
+}
+
+/// Outcome of one commit probe during FACF noisy bisection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FacfObservation {
+    Good,
+    Bad,
+    Skip,
+}
+
+/// Why a FACF noisy bisection stopped without isolating a single culprit.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum FacfInconclusiveReason {
+    NoiseDominated,
+    ProbeBudgetExhausted,
+    EmptyCommitRange,
+    AllCommitsSkipped,
+}
+
+/// Terminal decision produced by [`run_facf_bisect`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FacfDecision {
+    Culprit {
+        commit_index: usize,
+        commit_sha: String,
+        posterior: f64,
+        null_posterior: f64,
+        probes: usize,
+        commit_count: usize,
+    },
+    Inconclusive {
+        reason: FacfInconclusiveReason,
+        top_commit: Option<String>,
+        top_posterior: f64,
+        null_posterior: f64,
+        probes: usize,
+        commit_count: usize,
+    },
+}
+
+/// Structured FACF posterior summary attached to [`TriageReport`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct FacfSummary {
+    pub(crate) commit_count: usize,
+    pub(crate) probes: usize,
+    pub(crate) posterior: f64,
+    pub(crate) null_posterior: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inconclusive_reason: Option<FacfInconclusiveReason>,
+}
+
+/// Result of attempting save-only `samply` profile capture on an isolated
+/// culprit commit during `T3` triage (`#4724`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum SamplyProfileCapture {
+    Captured {
+        path: String,
+        report_path: String,
+        command: Vec<String>,
+        bytes: u64,
+    },
+    Skipped {
+        reason: String,
+    },
+    Unavailable {
+        command: Vec<String>,
+        reason: String,
+    },
+}
+
+/// Structured culprit or flake report emitted by `just t3-triage`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct TriageReport {
     pub(crate) runner: String,
     pub(crate) test_id: String,
@@ -210,6 +409,8 @@ pub(crate) struct TriageReport {
     #[serde(default)]
     pub(crate) inconclusive: u32,
     pub(crate) bisect_skipped: bool,
+    #[serde(default)]
+    pub(crate) bisect_mode: BisectMode,
     pub(crate) flaky_issue_action: Option<String>,
     pub(crate) quarantine_command: Option<String>,
     pub(crate) good_commit: Option<String>,
@@ -219,6 +420,10 @@ pub(crate) struct TriageReport {
     pub(crate) introducing_pr: Option<u64>,
     pub(crate) mandatory_action: Option<MandatoryAction>,
     pub(crate) bisect_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) facf: Option<FacfSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) samply_profile: Option<SamplyProfileCapture>,
     pub(crate) note: Option<String>,
 }
 
@@ -787,6 +992,7 @@ fn fuzz_failure_report(failure: &FuzzPhaseFailure) -> TriageReport {
         failed: 0,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: BisectMode::Deterministic,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: None,
@@ -796,6 +1002,8 @@ fn fuzz_failure_report(failure: &FuzzPhaseFailure) -> TriageReport {
         introducing_pr: None,
         mandatory_action: None,
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(note),
     }
 }
@@ -841,6 +1049,14 @@ pub(crate) fn run_from_junit(
             test_seed: failure.test_seed,
             swarm_t3: failure.swarm_t3,
             no_bisect: arguments.no_bisect,
+            bisect_mode: arguments.bisect_mode,
+            facf_error_rate: DEFAULT_FACF_ERROR_RATE,
+            facf_confidence: DEFAULT_FACF_CONFIDENCE,
+            facf_null_confidence: DEFAULT_FACF_NULL_CONFIDENCE,
+            facf_max_probes: DEFAULT_FACF_MAX_PROBES,
+            profile_dir: arguments.profile_dir.clone(),
+            samply_bin: arguments.samply_bin.clone(),
+            no_samply: arguments.no_samply,
             require_replay_junit: arguments.require_replay_junit,
             severity: FailureSeverity::Normal,
             local_only: arguments.local_only,
@@ -866,6 +1082,7 @@ fn non_replayable_report(runner: Runner, test_id: &str, reason: &str) -> TriageR
         failed: 0,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: BisectMode::Deterministic,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: None,
@@ -875,6 +1092,8 @@ fn non_replayable_report(runner: Runner, test_id: &str, reason: &str) -> TriageR
         introducing_pr: None,
         mandatory_action: None,
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(reason.to_owned()),
     }
 }
@@ -901,6 +1120,7 @@ fn inconclusive_report(
         failed,
         inconclusive,
         bisect_skipped: true,
+        bisect_mode: BisectMode::Deterministic,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: None,
@@ -910,6 +1130,8 @@ fn inconclusive_report(
         introducing_pr: None,
         mandatory_action: None,
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(format!(
             "inconclusive replay ({inconclusive}/{count} iteration(s) lacked fresh JUnit positive proof; never classified as passed or flaky): {detail}"
         )),
@@ -932,6 +1154,7 @@ fn no_bisect_report(
         failed,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: arguments.bisect_mode,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: None,
@@ -941,6 +1164,8 @@ fn no_bisect_report(
         introducing_pr: None,
         mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(format!(
             "deterministic failure reproduced ({failed}/{count} failed); bisect skipped (--no-bisect) — run `just t3-triage {} {:?}` to bisect",
             arguments.runner.name(),
@@ -967,6 +1192,7 @@ fn bisect_unavailable_report(
         failed,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: arguments.bisect_mode,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: None,
@@ -976,6 +1202,8 @@ fn bisect_unavailable_report(
         introducing_pr: None,
         mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(format!(
             "BisectUnavailable: `last_green_commit` is null in {}; pass `--good <sha>` (for example `just t3-triage {} {:?} --good <sha>`) to run `git bisect --first-parent`, or complete a canonical green `quiet-window` `just t3-run` to anchor `last_green_commit`",
             state_path.display(),
@@ -1022,6 +1250,7 @@ fn not_reproduced_report(
         failed,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: BisectMode::Deterministic,
         flaky_issue_action: None,
         quarantine_command: Some(quarantine_cmd),
         good_commit: None,
@@ -1031,6 +1260,8 @@ fn not_reproduced_report(
         introducing_pr: None,
         mandatory_action,
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some(note),
     }
 }
@@ -1085,6 +1316,7 @@ fn flaky_report(
         failed,
         inconclusive: 0,
         bisect_skipped: true,
+        bisect_mode: arguments.bisect_mode,
         flaky_issue_action,
         quarantine_command: Some(quarantine_cmd),
         good_commit: None,
@@ -1094,6 +1326,8 @@ fn flaky_report(
         introducing_pr: None,
         mandatory_action: None,
         bisect_steps: 0,
+        facf: None,
+        samply_profile: None,
         note: Some("classified as flaky on 5x targeted replay; bisect skipped".to_owned()),
     })
 }
@@ -1121,49 +1355,61 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         None => None,
     };
 
-    let summary = run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
-    if summary.inconclusive > 0 {
-        return Ok(inconclusive_report(
-            arguments.runner,
-            &test,
-            count,
-            summary.passed,
-            summary.failed,
-            summary.inconclusive,
-            summary.inconclusive_reason,
-        ));
-    }
-    if summary.passed == count {
-        let has_flake_history =
-            has_same_tree_flake_history(root, arguments.runner, &test, environment);
-        return Ok(not_reproduced_report(
-            arguments.runner,
-            &test,
-            count,
-            summary.passed,
-            summary.failed,
-            has_flake_history,
-        ));
-    }
-    if summary.passed > 0 {
-        return flaky_report(
-            arguments,
-            &test,
-            count,
-            summary.passed,
-            summary.failed,
-            environment,
-        );
-    }
-    if arguments.no_bisect {
-        return Ok(no_bisect_report(
-            arguments,
-            &test,
-            count,
-            summary.passed,
-            summary.failed,
-        ));
-    }
+    let summary = if arguments.bisect_mode == BisectMode::Facf && !arguments.no_bisect {
+        // In FACF mode, the Bayesian noisy bisector itself evaluates noise
+        // across `good..=bad` rather than short-circuiting on a 5x HEAD filter.
+        FlakeFilterSummary {
+            passed: 0,
+            failed: 0,
+            inconclusive: 0,
+            inconclusive_reason: None,
+        }
+    } else {
+        let summary = run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
+        if summary.inconclusive > 0 {
+            return Ok(inconclusive_report(
+                arguments.runner,
+                &test,
+                count,
+                summary.passed,
+                summary.failed,
+                summary.inconclusive,
+                summary.inconclusive_reason,
+            ));
+        }
+        if summary.passed == count {
+            let has_flake_history =
+                has_same_tree_flake_history(root, arguments.runner, &test, environment);
+            return Ok(not_reproduced_report(
+                arguments.runner,
+                &test,
+                count,
+                summary.passed,
+                summary.failed,
+                has_flake_history,
+            ));
+        }
+        if summary.passed > 0 {
+            return flaky_report(
+                arguments,
+                &test,
+                count,
+                summary.passed,
+                summary.failed,
+                environment,
+            );
+        }
+        if arguments.no_bisect {
+            return Ok(no_bisect_report(
+                arguments,
+                &test,
+                count,
+                summary.passed,
+                summary.failed,
+            ));
+        }
+        summary
+    };
 
     let bad_commit = git::commit(root, &arguments.bad)?;
     let state_path = resolve_t3_state_path(root, arguments, environment);
@@ -1184,6 +1430,7 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         root,
         &good_commit,
         &bad_commit,
+        &state_path,
         arguments,
         &test,
         count,
@@ -1195,10 +1442,74 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "bisect report builder takes distinct resolved triage inputs"
+    reason = "inconclusive FACF report builder takes distinct resolved triage inputs"
 )]
-fn bisect_and_build_report(
+fn facf_inconclusive_report(
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    summary: &FlakeFilterSummary,
+    good_commit: &str,
+    bad_commit: &str,
+    reason: FacfInconclusiveReason,
+    top_commit: Option<&str>,
+    top_posterior: f64,
+    null_posterior: f64,
+    probes: usize,
+    commit_count: usize,
+) -> TriageReport {
+    let top_note = top_commit
+        .map(|sha| format!("; top candidate {sha} posterior={top_posterior:.3}"))
+        .unwrap_or_default();
+    TriageReport {
+        runner: arguments.runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::Inconclusive,
+        count,
+        passed: summary.passed,
+        failed: summary.failed,
+        inconclusive: 0,
+        bisect_skipped: false,
+        bisect_mode: BisectMode::Facf,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: Some(good_commit.to_owned()),
+        bad_commit: Some(bad_commit.to_owned()),
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: probes,
+        facf: Some(FacfSummary {
+            commit_count,
+            probes,
+            posterior: top_posterior,
+            null_posterior,
+            inconclusive_reason: Some(reason),
+        }),
+        samply_profile: None,
+        note: Some(format!(
+            "FACF noisy bisection inconclusive ({reason:?} after {probes} probes over {commit_count} commits; null_posterior={null_posterior:.3}{top_note})"
+        )),
+    }
+}
+
+enum BisectExecution {
+    Isolated {
+        culprit_commit: String,
+        bisect_steps: usize,
+        facf_summary: Option<FacfSummary>,
+    },
+    Inconclusive(Box<TriageReport>),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bisect dispatcher takes distinct resolved triage inputs"
+)]
+fn run_selected_bisect(
     root: &Path,
+    worktree_path: &Path,
     good_commit: &str,
     bad_commit: &str,
     arguments: &T3TriageArguments,
@@ -1207,16 +1518,134 @@ fn bisect_and_build_report(
     summary: &FlakeFilterSummary,
     environment: &Environment,
     phase_env: Option<&PhaseEnv>,
+    deps: &mut WorktreeDeps,
+) -> Result<BisectExecution> {
+    match arguments.bisect_mode {
+        BisectMode::Deterministic => {
+            let (culprit_commit, bisect_steps) = bisect_first_parent(
+                worktree_path,
+                good_commit,
+                bad_commit,
+                arguments,
+                test,
+                environment,
+                phase_env,
+                deps,
+            )?;
+            Ok(BisectExecution::Isolated {
+                culprit_commit,
+                bisect_steps,
+                facf_summary: None,
+            })
+        }
+        BisectMode::Facf => {
+            let config = FacfConfig {
+                error_rate: arguments.facf_error_rate,
+                confidence_threshold: arguments.facf_confidence,
+                null_confidence_threshold: arguments.facf_null_confidence,
+                min_boundary_probes: DEFAULT_FACF_MIN_BOUNDARY_PROBES,
+                min_null_probes: DEFAULT_FACF_MIN_NULL_PROBES,
+                max_probes: arguments.facf_max_probes,
+            }
+            .validate()?;
+            match bisect_facf_first_parent(
+                root,
+                worktree_path,
+                good_commit,
+                bad_commit,
+                config,
+                arguments,
+                test,
+                environment,
+                phase_env,
+                deps,
+            )? {
+                FacfDecision::Culprit {
+                    commit_sha,
+                    posterior,
+                    null_posterior,
+                    probes,
+                    commit_count,
+                    ..
+                } => Ok(BisectExecution::Isolated {
+                    culprit_commit: commit_sha,
+                    bisect_steps: probes,
+                    facf_summary: Some(FacfSummary {
+                        commit_count,
+                        probes,
+                        posterior,
+                        null_posterior,
+                        inconclusive_reason: None,
+                    }),
+                }),
+                FacfDecision::Inconclusive {
+                    reason,
+                    top_commit,
+                    top_posterior,
+                    null_posterior,
+                    probes,
+                    commit_count,
+                } => Ok(BisectExecution::Inconclusive(Box::new(
+                    facf_inconclusive_report(
+                        arguments,
+                        test,
+                        count,
+                        summary,
+                        good_commit,
+                        bad_commit,
+                        reason,
+                        top_commit.as_deref(),
+                        top_posterior,
+                        null_posterior,
+                        probes,
+                        commit_count,
+                    ),
+                ))),
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bisect report builder takes distinct resolved triage inputs"
+)]
+fn bisect_and_build_report(
+    root: &Path,
+    good_commit: &str,
+    bad_commit: &str,
+    state_path: &Path,
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    summary: &FlakeFilterSummary,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
 ) -> Result<TriageReport> {
-    let (culprit_commit, bisect_steps) = bisect_first_parent(
+    let worktree = BisectWorktree::create(root, bad_commit)?;
+    let mut deps = WorktreeDeps::default();
+
+    let (culprit_commit, bisect_steps, facf_summary) = match run_selected_bisect(
         root,
+        &worktree.path,
         good_commit,
         bad_commit,
         arguments,
         test,
+        count,
+        summary,
         environment,
         phase_env,
-    )?;
+        &mut deps,
+    )? {
+        BisectExecution::Isolated {
+            culprit_commit,
+            bisect_steps,
+            facf_summary,
+        } => (culprit_commit, bisect_steps, facf_summary),
+        BisectExecution::Inconclusive(report) => return Ok(*report),
+    };
+
     let subject = git::line(root, &["show", "-s", "--format=%s", &culprit_commit])
         .unwrap_or_else(|_| String::new());
     let body = git::text(root, &["show", "-s", "--format=%B", &culprit_commit])
@@ -1224,7 +1653,18 @@ fn bisect_and_build_report(
     let introducing_pr = extract_pr_number(&subject).or_else(|| extract_pr_number(&body));
     let action = classify_action(arguments.severity, test.as_str(), &subject);
 
-    Ok(TriageReport {
+    let samply_profile = capture_samply_profile(
+        &worktree.path,
+        &culprit_commit,
+        state_path,
+        arguments,
+        test,
+        environment,
+        phase_env,
+        &mut deps,
+    )?;
+
+    let report = TriageReport {
         runner: arguments.runner.name().to_owned(),
         test_id: test.to_string(),
         outcome: TriageOutcome::DeterministicRegression,
@@ -1233,6 +1673,7 @@ fn bisect_and_build_report(
         failed: summary.failed,
         inconclusive: 0,
         bisect_skipped: false,
+        bisect_mode: arguments.bisect_mode,
         flaky_issue_action: None,
         quarantine_command: None,
         good_commit: Some(good_commit.to_owned()),
@@ -1242,8 +1683,18 @@ fn bisect_and_build_report(
         introducing_pr,
         mandatory_action: Some(action),
         bisect_steps,
+        facf: facf_summary,
+        samply_profile,
         note: None,
-    })
+    };
+
+    if let Some(SamplyProfileCapture::Captured { report_path, .. }) = &report.samply_profile {
+        let json = serde_json::to_string_pretty(&report)?;
+        std::fs::write(report_path, json)
+            .with_context(|| format!("archiving triage report at `{report_path}`"))?;
+    }
+
+    Ok(report)
 }
 
 fn run_flake_filter(
@@ -1579,18 +2030,22 @@ fn bisect_verdict(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bisect loop operates on distinct resolved triage inputs and shared worktree state"
+)]
 fn bisect_first_parent(
-    repo_root: &Path,
+    worktree_path: &Path,
     good_commit: &str,
     bad_commit: &str,
     arguments: &T3TriageArguments,
     test: &TestId,
     environment: &Environment,
     phase_env: Option<&PhaseEnv>,
+    deps: &mut WorktreeDeps,
 ) -> Result<(String, usize)> {
-    let worktree = BisectWorktree::create(repo_root, bad_commit)?;
     let start = Command::new("git")
-        .current_dir(&worktree.path)
+        .current_dir(worktree_path)
         .args(["bisect", "start", "--first-parent", bad_commit, good_commit])
         .output()
         .context("running `git bisect start --first-parent`")?;
@@ -1605,7 +2060,6 @@ fn bisect_first_parent(
         return Ok((culprit, 0));
     }
 
-    let mut deps = WorktreeDeps::default();
     let mut steps = 0_usize;
     loop {
         steps += 1;
@@ -1618,7 +2072,7 @@ fn bisect_first_parent(
             let outcome = execute_single_test(
                 arguments,
                 test,
-                &worktree.path,
+                worktree_path,
                 environment,
                 bisect_order_seed,
                 bisect_entropy_seed,
@@ -1630,16 +2084,16 @@ fn bisect_first_parent(
         } else {
             match prepare_bisect_worktree(
                 arguments.runner,
-                &worktree.path,
+                worktree_path,
                 environment,
                 arguments.cargo_profile.as_deref(),
-                &mut deps,
+                deps,
             ) {
                 Ok(test_tools) => {
                     let outcome = execute_single_test(
                         arguments,
                         test,
-                        &worktree.path,
+                        worktree_path,
                         environment,
                         bisect_order_seed,
                         bisect_entropy_seed,
@@ -1653,7 +2107,7 @@ fn bisect_first_parent(
             }
         };
         let step_out = Command::new("git")
-            .current_dir(&worktree.path)
+            .current_dir(worktree_path)
             .args(["bisect", verdict])
             .output()
             .with_context(|| format!("running `git bisect {verdict}`"))?;
@@ -1671,6 +2125,716 @@ fn bisect_first_parent(
             bail!("git bisect exceeded 64 iterations without converging");
         }
     }
+}
+
+/// Lists the first-parent commit chain `[good_commit, c_1, ..., bad_commit]`.
+fn first_parent_commit_chain(
+    repo_root: &Path,
+    good_commit: &str,
+    bad_commit: &str,
+) -> Result<Vec<String>> {
+    let range = format!("{good_commit}..{bad_commit}");
+    let text = git::text(
+        repo_root,
+        &["rev-list", "--first-parent", "--reverse", &range],
+    )?;
+    let mut commits = Vec::new();
+    commits.push(good_commit.to_owned());
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        commits.push(line.to_owned());
+    }
+    Ok(commits)
+}
+
+fn log_sum_exp(values: &[f64]) -> f64 {
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let sum: f64 = values.iter().map(|&v| (v - max).exp()).sum();
+    max + sum.ln()
+}
+
+fn shannon_entropy(probs: &[f64]) -> f64 {
+    probs
+        .iter()
+        .copied()
+        .filter(|&p| p > 0.0)
+        .map(|p| -p * p.ln())
+        .sum()
+}
+
+fn facf_posteriors(
+    step_log: &[f64],
+    null_log: &[f64; FACF_NULL_RATES.len()],
+) -> (Vec<f64>, [f64; FACF_NULL_RATES.len()], f64) {
+    let step_lse = log_sum_exp(step_log);
+    let null_lse = log_sum_exp(null_log);
+    let total_lse = log_sum_exp(&[step_lse, null_lse]);
+    let step_probs: Vec<f64> = step_log.iter().map(|&v| (v - total_lse).exp()).collect();
+    let mut null_probs = [0.0_f64; FACF_NULL_RATES.len()];
+    let mut null_total = 0.0_f64;
+    for (slot, &v) in null_probs.iter_mut().zip(null_log.iter()) {
+        let p = (v - total_lse).exp();
+        *slot = p;
+        null_total += p;
+    }
+    (step_probs, null_probs, null_total)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "FACF commit selector operates on explicit posterior and probe arrays"
+)]
+fn select_next_facf_commit(
+    commit_count: usize,
+    step_probs: &[f64],
+    null_probs: &[f64; FACF_NULL_RATES.len()],
+    null_total: f64,
+    skipped: &[bool],
+    probes_at: &[usize],
+    p0: f64,
+    p1: f64,
+) -> Option<usize> {
+    let step_count = step_probs.len();
+    let mut decision_probs = Vec::with_capacity(step_count + 1);
+    decision_probs.push(null_total);
+    decision_probs.extend_from_slice(step_probs);
+    let current_entropy = shannon_entropy(&decision_probs);
+    let null_bad_rate = if null_total > 0.0 {
+        null_probs
+            .iter()
+            .zip(FACF_NULL_RATES.iter())
+            .map(|(&p, &r)| p * r)
+            .sum::<f64>()
+            / null_total
+    } else {
+        0.5
+    };
+
+    let midpoint = commit_count / 2;
+    let mut best_choice: Option<(usize, f64)> = None;
+    let mut post_bad = vec![0.0_f64; step_count + 1];
+    let mut post_good = vec![0.0_f64; step_count + 1];
+
+    for j in 0..commit_count {
+        if skipped[j] {
+            continue;
+        }
+        let p_bad_null = null_total * null_bad_rate;
+        let p_good_null = null_total * (1.0 - null_bad_rate);
+        post_bad[0] = p_bad_null;
+        post_good[0] = p_good_null;
+        let mut p_bad = p_bad_null;
+        let mut p_good = p_good_null;
+        for (step_idx, &sp) in step_probs.iter().enumerate() {
+            let culprit_idx = step_idx + 1;
+            let fail_prob = if j >= culprit_idx { p1 } else { p0 };
+            let b = sp * fail_prob;
+            let g = sp * (1.0 - fail_prob);
+            post_bad[step_idx + 1] = b;
+            post_good[step_idx + 1] = g;
+            p_bad += b;
+            p_good += g;
+        }
+        if p_bad > 0.0 {
+            for slot in &mut post_bad {
+                *slot /= p_bad;
+            }
+        }
+        if p_good > 0.0 {
+            for slot in &mut post_good {
+                *slot /= p_good;
+            }
+        }
+        let expected_entropy =
+            p_bad * shannon_entropy(&post_bad) + p_good * shannon_entropy(&post_good);
+        let info_gain = (current_entropy - expected_entropy).max(0.0);
+
+        let better = match best_choice {
+            None => true,
+            Some((prev_j, prev_gain)) => {
+                if (info_gain - prev_gain).abs() > 1e-12 {
+                    info_gain > prev_gain
+                } else if probes_at[j] != probes_at[prev_j] {
+                    probes_at[j] < probes_at[prev_j]
+                } else {
+                    j.abs_diff(midpoint) < prev_j.abs_diff(midpoint)
+                }
+            }
+        };
+        if better {
+            best_choice = Some((j, info_gain));
+        }
+    }
+    best_choice.map(|(chosen, _)| chosen)
+}
+
+fn update_facf_log_weights(
+    step_log_w: &mut [f64],
+    null_log_w: &mut [f64; FACF_NULL_RATES.len()],
+    commit_idx: usize,
+    observed_bad: bool,
+    p0: f64,
+    p1: f64,
+) {
+    let (ln_good_commit, ln_bad_commit) = if observed_bad {
+        (p0.ln(), p1.ln())
+    } else {
+        ((1.0 - p0).ln(), (1.0 - p1).ln())
+    };
+    for (step_idx, log_w) in step_log_w.iter_mut().enumerate() {
+        let culprit_idx = step_idx + 1;
+        *log_w += if commit_idx >= culprit_idx {
+            ln_bad_commit
+        } else {
+            ln_good_commit
+        };
+    }
+    for (log_w, &r) in null_log_w.iter_mut().zip(FACF_NULL_RATES.iter()) {
+        *log_w += if observed_bad { r.ln() } else { (1.0 - r).ln() };
+    }
+}
+
+enum FacfStepAction {
+    Done(FacfDecision),
+    Probe(usize),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "FACF step evaluator inspects posterior, skip/probe state, and stopping config"
+)]
+fn next_facf_step(
+    commits: &[String],
+    config: FacfConfig,
+    step_probs: &[f64],
+    null_probs: &[f64; FACF_NULL_RATES.len()],
+    null_total: f64,
+    skipped: &[bool],
+    probes_at: &[usize],
+    total_probes: usize,
+) -> FacfStepAction {
+    let commit_count = commits.len();
+    let (best_step_idx, best_step_prob) =
+        step_probs
+            .iter()
+            .copied()
+            .enumerate()
+            .fold(
+                (0_usize, -1.0_f64),
+                |(bi, bp), (i, p)| {
+                    if p > bp { (i, p) } else { (bi, bp) }
+                },
+            );
+    let best_commit_idx = best_step_idx + 1;
+    let left_boundary_idx = (0..best_commit_idx).rev().find(|&idx| !skipped[idx]);
+
+    if best_step_prob >= config.confidence_threshold
+        && !skipped[best_commit_idx]
+        && probes_at[best_commit_idx] >= config.min_boundary_probes
+        && left_boundary_idx.is_some_and(|left| probes_at[left] >= config.min_boundary_probes)
+    {
+        return FacfStepAction::Done(FacfDecision::Culprit {
+            commit_index: best_commit_idx,
+            commit_sha: commits[best_commit_idx].clone(),
+            posterior: best_step_prob,
+            null_posterior: null_total,
+            probes: total_probes,
+            commit_count,
+        });
+    }
+
+    if total_probes >= config.min_null_probes && null_total >= config.null_confidence_threshold {
+        return FacfStepAction::Done(FacfDecision::Inconclusive {
+            reason: FacfInconclusiveReason::NoiseDominated,
+            top_commit: Some(commits[best_commit_idx].clone()),
+            top_posterior: best_step_prob,
+            null_posterior: null_total,
+            probes: total_probes,
+            commit_count,
+        });
+    }
+
+    if total_probes >= config.max_probes {
+        return FacfStepAction::Done(FacfDecision::Inconclusive {
+            reason: FacfInconclusiveReason::ProbeBudgetExhausted,
+            top_commit: Some(commits[best_commit_idx].clone()),
+            top_posterior: best_step_prob,
+            null_posterior: null_total,
+            probes: total_probes,
+            commit_count,
+        });
+    }
+
+    if best_step_prob >= config.confidence_threshold && !skipped[best_commit_idx] {
+        if probes_at[best_commit_idx] < config.min_boundary_probes {
+            return FacfStepAction::Probe(best_commit_idx);
+        }
+        if let Some(left) =
+            left_boundary_idx.filter(|&left| probes_at[left] < config.min_boundary_probes)
+        {
+            return FacfStepAction::Probe(left);
+        }
+    }
+
+    if let Some(chosen) = select_next_facf_commit(
+        commit_count,
+        step_probs,
+        null_probs,
+        null_total,
+        skipped,
+        probes_at,
+        config.error_rate,
+        1.0 - config.error_rate,
+    ) {
+        FacfStepAction::Probe(chosen)
+    } else {
+        FacfStepAction::Done(FacfDecision::Inconclusive {
+            reason: FacfInconclusiveReason::AllCommitsSkipped,
+            top_commit: Some(commits[best_commit_idx].clone()),
+            top_posterior: best_step_prob,
+            null_posterior: null_total,
+            probes: total_probes,
+            commit_count,
+        })
+    }
+}
+
+/// Runs Flake-Aware Culprit Finding (FACF; Henderson et al., ICST 2023)
+/// Bayesian noisy binary search over `commits = [good, c_1, ..., bad]`.
+pub(crate) fn run_facf_bisect<F>(
+    commits: &[String],
+    config: FacfConfig,
+    mut probe: F,
+) -> Result<FacfDecision>
+where
+    F: FnMut(usize, &str, u32) -> Result<FacfObservation>,
+{
+    let config = config.validate()?;
+    let commit_count = commits.len();
+    if commit_count < 2 {
+        return Ok(FacfDecision::Inconclusive {
+            reason: FacfInconclusiveReason::EmptyCommitRange,
+            top_commit: None,
+            top_posterior: 0.0,
+            null_posterior: 1.0,
+            probes: 0,
+            commit_count,
+        });
+    }
+
+    let step_count = commit_count - 1;
+    let step_count_f64 = f64::from(u32::try_from(step_count).unwrap_or(u32::MAX));
+    let null_count_f64 = f64::from(u32::try_from(FACF_NULL_RATES.len()).unwrap_or(1));
+    let p0 = config.error_rate;
+    let p1 = 1.0 - config.error_rate;
+
+    let mut step_log_w = vec![((1.0 - FACF_NULL_PRIOR) / step_count_f64).ln(); step_count];
+    let mut null_log_w = [(FACF_NULL_PRIOR / null_count_f64).ln(); FACF_NULL_RATES.len()];
+    let mut skipped = vec![false; commit_count];
+    let mut probes_at = vec![0_usize; commit_count];
+    let mut total_probes = 0_usize;
+
+    loop {
+        let (step_probs, null_probs, null_total) = facf_posteriors(&step_log_w, &null_log_w);
+        let next_commit = match next_facf_step(
+            commits,
+            config,
+            &step_probs,
+            &null_probs,
+            null_total,
+            &skipped,
+            &probes_at,
+            total_probes,
+        ) {
+            FacfStepAction::Done(decision) => return Ok(decision),
+            FacfStepAction::Probe(idx) => idx,
+        };
+
+        total_probes += 1;
+        let probe_num = u32::try_from(total_probes).unwrap_or(u32::MAX);
+        match probe(next_commit, &commits[next_commit], probe_num)? {
+            FacfObservation::Skip => skipped[next_commit] = true,
+            FacfObservation::Good => {
+                probes_at[next_commit] += 1;
+                update_facf_log_weights(
+                    &mut step_log_w,
+                    &mut null_log_w,
+                    next_commit,
+                    false,
+                    p0,
+                    p1,
+                );
+            }
+            FacfObservation::Bad => {
+                probes_at[next_commit] += 1;
+                update_facf_log_weights(
+                    &mut step_log_w,
+                    &mut null_log_w,
+                    next_commit,
+                    true,
+                    p0,
+                    p1,
+                );
+            }
+        }
+    }
+}
+
+fn checkout_detached(worktree_path: &Path, commit: &str) -> Result<()> {
+    let out = Command::new("git")
+        .current_dir(worktree_path)
+        .args(["checkout", "--quiet", "--detach", commit])
+        .output()
+        .with_context(|| format!("checking out `{commit}` in bisect worktree"))?;
+    if !out.status.success() {
+        bail!(
+            "`git checkout --detach {commit}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "FACF bisect runner wires resolved Git history, config, and test runner inputs"
+)]
+fn bisect_facf_first_parent(
+    repo_root: &Path,
+    worktree_path: &Path,
+    good_commit: &str,
+    bad_commit: &str,
+    config: FacfConfig,
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
+    deps: &mut WorktreeDeps,
+) -> Result<FacfDecision> {
+    let commits = first_parent_commit_chain(repo_root, good_commit, bad_commit)?;
+    let base_seed = phase_env.and_then(|env| env.order_seed).unwrap_or(1);
+    let mut current_checkout: Option<String> = None;
+
+    run_facf_bisect(&commits, config, |_idx, sha, probe_num| {
+        if current_checkout.as_deref() != Some(sha) {
+            checkout_detached(worktree_path, sha)?;
+            current_checkout = Some(sha.to_owned());
+        }
+        let flake_check::IterationSeeds {
+            order_seed,
+            entropy_seed,
+        } = flake_check::iteration_seeds_with_captured_test_seed(
+            base_seed,
+            probe_num,
+            arguments.test_seed,
+        );
+        let entropy_seed = arguments.simulation_seed.unwrap_or(entropy_seed);
+        let verdict = if arguments.test_command.is_some() {
+            let outcome = execute_single_test(
+                arguments,
+                test,
+                worktree_path,
+                environment,
+                order_seed,
+                entropy_seed,
+                probe_num,
+                None,
+                phase_env,
+            )?;
+            bisect_verdict(&outcome, arguments.runner, true)
+        } else {
+            match prepare_bisect_worktree(
+                arguments.runner,
+                worktree_path,
+                environment,
+                arguments.cargo_profile.as_deref(),
+                deps,
+            ) {
+                Ok(test_tools) => {
+                    let outcome = execute_single_test(
+                        arguments,
+                        test,
+                        worktree_path,
+                        environment,
+                        order_seed,
+                        entropy_seed,
+                        probe_num,
+                        test_tools.as_deref(),
+                        phase_env,
+                    )?;
+                    bisect_verdict(&outcome, arguments.runner, false)
+                }
+                Err(_) => "skip",
+            }
+        };
+        Ok(match verdict {
+            "good" => FacfObservation::Good,
+            "bad" => FacfObservation::Bad,
+            _ => FacfObservation::Skip,
+        })
+    })
+}
+
+fn resolve_samply_bin(arguments: &T3TriageArguments, environment: &Environment) -> PathBuf {
+    if let Some(explicit) = &arguments.samply_bin {
+        return environment.path(explicit);
+    }
+    if let Ok(env_bin) = std::env::var("GOODFETCH_SAMPLY_BIN")
+        && !env_bin.trim().is_empty()
+    {
+        return PathBuf::from(env_bin);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cargo_samply = PathBuf::from(home).join(".cargo/bin/samply");
+        if cargo_samply.is_file() {
+            return cargo_samply;
+        }
+    }
+    PathBuf::from("samply")
+}
+
+fn resolve_profile_dir(
+    arguments: &T3TriageArguments,
+    state_path: &Path,
+    environment: &Environment,
+) -> PathBuf {
+    if let Some(dir) = &arguments.profile_dir {
+        return environment.path(dir);
+    }
+    if let Ok(env_dir) = std::env::var("GOODFETCH_T3_PROFILES_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    state_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+}
+
+fn sanitize_profile_slug(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len().min(64));
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "t3-test".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn wrap_command_with_samply(
+    samply_bin: &Path,
+    output_path: &Path,
+    profile_name: &str,
+    target: &Command,
+) -> (Command, Vec<String>) {
+    let mut cmd = Command::new(samply_bin);
+    cmd.args(["record", "--save-only", "--output"])
+        .arg(output_path)
+        .args(["--profile-name", profile_name, "--"])
+        .arg(target.get_program());
+    for arg in target.get_args() {
+        cmd.arg(arg);
+    }
+    if let Some(dir) = target.get_current_dir() {
+        cmd.current_dir(dir);
+    }
+    for (key, value) in target.get_envs() {
+        if let Some(val) = value {
+            cmd.env(key, val);
+        } else {
+            cmd.env_remove(key);
+        }
+    }
+    let mut rendered = vec![
+        samply_bin.display().to_string(),
+        "record".to_owned(),
+        "--save-only".to_owned(),
+        "--output".to_owned(),
+        output_path.display().to_string(),
+        "--profile-name".to_owned(),
+        profile_name.to_owned(),
+        "--".to_owned(),
+        target.get_program().to_string_lossy().into_owned(),
+    ];
+    for arg in target.get_args() {
+        rendered.push(arg.to_string_lossy().into_owned());
+    }
+    (cmd, rendered)
+}
+
+fn build_samply_target_command(
+    worktree_path: &Path,
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
+    deps: &mut WorktreeDeps,
+) -> std::result::Result<Command, String> {
+    let order_seed = phase_env.and_then(|env| env.order_seed).unwrap_or(1);
+    let entropy_seed = arguments
+        .simulation_seed
+        .or(arguments.test_seed)
+        .unwrap_or(1);
+    if let Some(cmd_text) = &arguments.test_command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", cmd_text])
+            .current_dir(worktree_path)
+            .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
+            .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
+            .env("GOODFETCH_FLAKE_CHECK_ITERATION", "1")
+            .env("GOODFETCH_TRIAGE_RUNNER", arguments.runner.name())
+            .env("GOODFETCH_TRIAGE_TEST_ID", test.as_str());
+        if arguments.swarm_t3 {
+            cmd.env("GOODFETCH_SWARM_T3", "1");
+        }
+        return Ok(phase_env::wrap_command_for_phase_env(
+            cmd,
+            phase_env,
+            phase_env::probe_systemd_scope_for_phase_env(phase_env),
+        ));
+    }
+    let test_tools = prepare_bisect_worktree(
+        arguments.runner,
+        worktree_path,
+        environment,
+        arguments.cargo_profile.as_deref(),
+        deps,
+    )
+    .map_err(|err| format!("culprit worktree preparation failed before profiling: {err:#}"))?;
+    Ok(flake_check::build_replay_command(
+        arguments.runner,
+        test,
+        worktree_path,
+        &environment.cargo,
+        arguments.cargo_profile.as_deref(),
+        order_seed,
+        entropy_seed,
+        1,
+        test_tools.as_deref(),
+        phase_env,
+        arguments.swarm_t3,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "samply profile capture needs culprit commit, worktree, archive path, and runner inputs"
+)]
+fn capture_samply_profile(
+    worktree_path: &Path,
+    culprit_commit: &str,
+    state_path: &Path,
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
+    deps: &mut WorktreeDeps,
+) -> Result<Option<SamplyProfileCapture>> {
+    if arguments.no_samply {
+        return Ok(Some(SamplyProfileCapture::Skipped {
+            reason: "--no-samply requested".to_owned(),
+        }));
+    }
+
+    let _ = Command::new("git")
+        .current_dir(worktree_path)
+        .args(["bisect", "reset"])
+        .output();
+    checkout_detached(worktree_path, culprit_commit)?;
+
+    let archive_dir = resolve_profile_dir(arguments, state_path, environment);
+    std::fs::create_dir_all(&archive_dir).with_context(|| {
+        format!(
+            "creating samply profile directory `{}`",
+            archive_dir.display()
+        )
+    })?;
+
+    let short_sha: String = culprit_commit.chars().take(12).collect();
+    let slug = sanitize_profile_slug(test.as_str());
+    let base_name = format!("t3-culprit-{short_sha}-{slug}");
+    let profile_path = archive_dir.join(format!("{base_name}.profile.json.gz"));
+    let report_path = archive_dir.join(format!("{base_name}.report.json"));
+    let _ = std::fs::remove_file(&profile_path);
+
+    let target_cmd = match build_samply_target_command(
+        worktree_path,
+        arguments,
+        test,
+        environment,
+        phase_env,
+        deps,
+    ) {
+        Ok(cmd) => cmd,
+        Err(reason) => {
+            return Ok(Some(SamplyProfileCapture::Unavailable {
+                command: Vec::new(),
+                reason,
+            }));
+        }
+    };
+
+    let samply_bin = resolve_samply_bin(arguments, environment);
+    let (mut samply_cmd, rendered_cmd) =
+        wrap_command_with_samply(&samply_bin, &profile_path, &base_name, &target_cmd);
+
+    let output = match samply_cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            return Ok(Some(SamplyProfileCapture::Unavailable {
+                command: rendered_cmd,
+                reason: format!("failed to launch `{}`: {err}", samply_bin.display()),
+            }));
+        }
+    };
+
+    if let Ok(meta) = std::fs::metadata(&profile_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(Some(SamplyProfileCapture::Captured {
+            path: profile_path.display().to_string(),
+            report_path: report_path.display().to_string(),
+            command: rendered_cmd,
+            bytes: meta.len(),
+        }));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!(
+            "samply exited with {} without writing `{}`",
+            output.status,
+            profile_path.display()
+        )
+    };
+    Ok(Some(SamplyProfileCapture::Unavailable {
+        command: rendered_cmd,
+        reason: detail,
+    }))
 }
 
 fn parse_first_bad_commit(stdout: &str) -> Option<String> {
@@ -1782,6 +2946,34 @@ fn render_report(report: &TriageReport) -> String {
     }
     if let Some(action) = report.mandatory_action {
         let _ = writeln!(out, "  mandatory_action: {}", action.description());
+    }
+    if let Some(facf) = &report.facf {
+        let _ = writeln!(
+            out,
+            "  facf: probes={} commits={} posterior={:.3} null_posterior={:.3}",
+            facf.probes, facf.commit_count, facf.posterior, facf.null_posterior
+        );
+    }
+    if let Some(profile) = &report.samply_profile {
+        match profile {
+            SamplyProfileCapture::Captured {
+                path,
+                report_path,
+                bytes,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "  samply_profile: {path} ({bytes} bytes; report={report_path})"
+                );
+            }
+            SamplyProfileCapture::Skipped { reason } => {
+                let _ = writeln!(out, "  samply_profile: skipped ({reason})");
+            }
+            SamplyProfileCapture::Unavailable { reason, .. } => {
+                let _ = writeln!(out, "  samply_profile: unavailable ({reason})");
+            }
+        }
     }
     if let Some(note) = &report.note {
         let _ = writeln!(out, "  note: {note}");
@@ -2082,6 +3274,10 @@ mod tests {
             records: Some(dir.path().join("records")),
             max_failures: 5,
             no_bisect: true,
+            bisect_mode: super::BisectMode::Deterministic,
+            profile_dir: None,
+            samply_bin: None,
+            no_samply: true,
             local_only: true,
             test_command: None,
             require_replay_junit: false,
@@ -2130,6 +3326,10 @@ mod tests {
             records: Some(dir.path().join("records")),
             max_failures: 5,
             no_bisect: true,
+            bisect_mode: super::BisectMode::Deterministic,
+            profile_dir: None,
+            samply_bin: None,
+            no_samply: true,
             local_only: true,
             test_command: None,
             require_replay_junit: false,
@@ -2147,5 +3347,169 @@ mod tests {
             failures.is_empty(),
             "clean passing fuzz receipt with matching counts must emit 0 failures"
         );
+    }
+
+    fn synthetic_commits(count: usize) -> Vec<String> {
+        (0..=count).map(|idx| format!("{idx:040x}")).collect()
+    }
+
+    /// Deterministic splitmix64 PRNG for reproducible synthetic noise tests.
+    fn next_unit_f64(state: &mut u64) -> f64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let hi = u32::try_from(z >> 32).expect("invariant: top 32 bits fit u32");
+        f64::from(hi) / (f64::from(u32::MAX) + 1.0)
+    }
+
+    #[rstest]
+    #[case::early_culprit(16, 1, 0.15, 0x1111_2222_3333_4444)]
+    #[case::middle_culprit(16, 9, 0.18, 0x5555_6666_7777_8888)]
+    #[case::late_culprit(16, 16, 0.15, 0x9999_aaaa_bbbb_cccc)]
+    #[case::longer_history(32, 23, 0.15, 0xdead_beef_cafe_babe)]
+    fn facf_isolates_planted_noisy_step_regression_without_false_early_stop(
+        #[case] commit_count: usize,
+        #[case] planted_culprit: usize,
+        #[case] true_noise_rate: f64,
+        #[case] seed: u64,
+    ) {
+        let commits = synthetic_commits(commit_count);
+        let config = super::FacfConfig::default();
+        let mut rng = seed;
+        let decision = super::run_facf_bisect(&commits, config, |idx, _sha, _probe| {
+            let truly_bad = idx >= planted_culprit;
+            let flipped = next_unit_f64(&mut rng) < true_noise_rate;
+            let observed_bad = truly_bad ^ flipped;
+            Ok(if observed_bad {
+                super::FacfObservation::Bad
+            } else {
+                super::FacfObservation::Good
+            })
+        })
+        .expect("run_facf_bisect");
+
+        match decision {
+            super::FacfDecision::Culprit {
+                commit_index,
+                commit_sha,
+                posterior,
+                probes,
+                ..
+            } => {
+                assert_eq!(commit_index, planted_culprit);
+                assert_eq!(commit_sha, commits[planted_culprit]);
+                assert!(posterior >= config.confidence_threshold);
+                assert!(
+                    probes >= 4,
+                    "must confirm boundary rather than stopping early"
+                );
+            }
+            other @ super::FacfDecision::Inconclusive { .. } => {
+                panic!("expected FACF to isolate planted culprit {planted_culprit}, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn facf_recovers_from_deliberate_early_midpoint_noise_flip() {
+        let commits = synthetic_commits(16);
+        let planted_culprit = 11;
+        let config = super::FacfConfig::default();
+        let decision = super::run_facf_bisect(&commits, config, |idx, _sha, probe| {
+            let truly_bad = idx >= planted_culprit;
+            // Deliberately invert the first two probes so naive git bisect would
+            // permanently discard the true culprit half.
+            let observed_bad = if probe <= 2 { !truly_bad } else { truly_bad };
+            Ok(if observed_bad {
+                super::FacfObservation::Bad
+            } else {
+                super::FacfObservation::Good
+            })
+        })
+        .expect("run_facf_bisect");
+
+        match decision {
+            super::FacfDecision::Culprit {
+                commit_index,
+                commit_sha,
+                posterior,
+                ..
+            } => {
+                assert_eq!(commit_index, planted_culprit);
+                assert_eq!(commit_sha, commits[planted_culprit]);
+                assert!(posterior >= config.confidence_threshold);
+            }
+            other @ super::FacfDecision::Inconclusive { .. } => {
+                panic!("expected recovery from early noise flips, got {other:?}")
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::stationary_half_noise(0.50, 0x1234_5678_9abc_def0)]
+    #[case::stationary_all_bad(0.95, 0x2222_3333_4444_5555)]
+    #[case::stationary_all_good(0.05, 0x6666_7777_8888_9999)]
+    fn facf_returns_inconclusive_when_stationary_noise_dominates(
+        #[case] stationary_fail_rate: f64,
+        #[case] seed: u64,
+    ) {
+        let commits = synthetic_commits(16);
+        let config = super::FacfConfig::default();
+        let mut rng = seed;
+        let decision = super::run_facf_bisect(&commits, config, |_idx, _sha, _probe| {
+            let observed_bad = next_unit_f64(&mut rng) < stationary_fail_rate;
+            Ok(if observed_bad {
+                super::FacfObservation::Bad
+            } else {
+                super::FacfObservation::Good
+            })
+        })
+        .expect("run_facf_bisect");
+
+        assert!(
+            matches!(
+                decision,
+                super::FacfDecision::Inconclusive {
+                    reason: super::FacfInconclusiveReason::NoiseDominated
+                        | super::FacfInconclusiveReason::ProbeBudgetExhausted,
+                    ..
+                }
+            ),
+            "expected inconclusive when noise dominates (rate={stationary_fail_rate}), got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn facf_skips_unbuildable_commits_and_isolates_planted_culprit() {
+        let commits = synthetic_commits(12);
+        let planted_culprit = 8;
+        let config = super::FacfConfig::default();
+        let decision = super::run_facf_bisect(&commits, config, |idx, _sha, _probe| {
+            if idx == 5 || idx == 6 {
+                return Ok(super::FacfObservation::Skip);
+            }
+            Ok(if idx >= planted_culprit {
+                super::FacfObservation::Bad
+            } else {
+                super::FacfObservation::Good
+            })
+        })
+        .expect("run_facf_bisect");
+
+        match decision {
+            super::FacfDecision::Culprit {
+                commit_index,
+                commit_sha,
+                ..
+            } => {
+                assert_eq!(commit_index, planted_culprit);
+                assert_eq!(commit_sha, commits[planted_culprit]);
+            }
+            other @ super::FacfDecision::Inconclusive { .. } => {
+                panic!("expected culprit 8 after skipping 5..=6, got {other:?}")
+            }
+        }
     }
 }

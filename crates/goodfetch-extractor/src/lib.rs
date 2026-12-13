@@ -22,6 +22,7 @@ mod markdown;
 mod metamorphic;
 mod plan;
 mod references;
+pub mod selectors;
 mod shadow;
 mod signature;
 mod social;

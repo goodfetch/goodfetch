@@ -1368,3 +1368,685 @@ fn run_stop_with_explicit_short_timeout_fails_with_deadline_exceeded_while_effec
         "stopped={stopped} closed={closed} finished={finished}"
     );
 }
+
+/// Observed external destination for `#4885`: records every covered command
+/// that actually crossed the send window, together with whether an independent
+/// read-only SQLite reader already saw the committed `sent` mark before
+/// dispatch.
+#[derive(Clone)]
+struct Destination {
+    dispatched: Arc<crate::sync::Mutex<Vec<DispatchedCommand>>>,
+}
+
+impl Default for Destination {
+    fn default() -> Self {
+        Self {
+            dispatched: Arc::new(crate::sync::Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DispatchedCommand {
+    command: String,
+    idempotency_key: String,
+    mark_committed_before_dispatch: bool,
+}
+
+impl Destination {
+    fn snapshot(&self) -> Vec<DispatchedCommand> {
+        self.dispatched.lock().clone()
+    }
+}
+
+/// Calls `send_window.sending(...)` and dispatches to `Destination` only if the
+/// sent-mark barrier succeeded, checking an independent read-only reader on the
+/// run file right before recording the dispatched command.
+const DISPATCH: Operation = Operation {
+    name: "test.effect_dispatch",
+    description: "Marks sent, verifies independent reader, and dispatches to observed destination.",
+    ..SEND
+};
+
+/// Installs a SQLite authorizer on the live Run's writer connections that
+/// denies `PRAGMA synchronous = FULL`, failing the transition into required
+/// sync mode.
+const DENY_SYNC_FULL: Operation = Operation {
+    name: "test.deny_sync_full",
+    description: "Denies PRAGMA synchronous = FULL on the live Run's writer.",
+    ..SEND
+};
+
+/// Runs an ordinary Run-state write on the live Run and reports its active
+/// `synchronous` pragma value.
+const ORDINARY_WRITE: Operation = Operation {
+    name: "test.ordinary_write",
+    description: "Performs an ordinary Run-state write and returns its synchronous pragma.",
+    ..SEND
+};
+
+fn deny_synchronous_full_authorizer(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+        if matches!(
+            ctx.action,
+            rusqlite::hooks::AuthAction::Pragma {
+                pragma_name: "synchronous",
+                pragma_value: Some("FULL"),
+            }
+        ) {
+            rusqlite::hooks::Authorization::Deny
+        } else {
+            rusqlite::hooks::Authorization::Allow
+        }
+    }))?;
+    Ok(())
+}
+
+/// Reads `(state, first_command)` for `key` from `run_file` through an
+/// independent read-only SQLite connection (never through the Run's writer).
+fn independent_journal_row(
+    run_file: &std::path::Path,
+    vfs: Option<&str>,
+    key: &str,
+) -> Option<(String, Option<String>)> {
+    let reader = crate::run_state::open_reader(run_file, vfs).ok()?;
+    let mut statement = reader
+        .prepare_cached("SELECT state, first_command FROM effect_journal WHERE key = ?1")
+        .ok()?;
+    statement
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .ok()
+}
+
+/// Writes `run_state.*` settings into `env`'s user configuration.
+fn configure_durability(env: &TestEnv, settings: &str) {
+    let folder = env.home().join("1");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates its isolated Goodfetch home configuration"
+    )]
+    std::fs::create_dir_all(&folder).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture writes its isolated Goodfetch home configuration"
+    )]
+    std::fs::write(
+        folder.join("configuration.toml"),
+        format!("version = \"0.1\"\n\n[settings]\n{settings}"),
+    )
+    .unwrap();
+}
+
+/// A Collie engine sharing `effects` with observed destination `destination`
+/// and optional `vfs_name` for independent journal reads before dispatch.
+fn collie_observed(destination: Destination, vfs_name: Option<String>) -> Engine {
+    let effects = Effects::default();
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: version(),
+        channel: Channel::CratesIo,
+    };
+    let dispatch_dest = destination;
+    let dispatch_vfs = vfs_name;
+    let observed = Contribution::new("test-effect-observed")
+        .with_handler(Handler::new(
+            &DISPATCH,
+            move |params: Value, context: CallContext| {
+                let destination = dispatch_dest.clone();
+                let vfs_name = dispatch_vfs.clone();
+                async move {
+                    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                    let run = context.runs().live(run_id).await.map_err(failed)?;
+                    let command = params["command"].as_str().unwrap().to_owned();
+                    let key = params["key"].as_str().unwrap().to_owned();
+                    let idempotency_key = params["idempotency_key"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    run.send_window.sending(None, &command).await?;
+                    // Observe the independent journal reader BEFORE dispatching
+                    // the covered command to the destination.
+                    let row = independent_journal_row(run.state.path(), vfs_name.as_deref(), &key);
+                    let committed = matches!(
+                        row,
+                        Some((ref state, Some(ref cmd))) if state == "sent" && cmd == &command
+                    );
+                    destination.dispatched.lock().push(DispatchedCommand {
+                        command,
+                        idempotency_key,
+                        mark_committed_before_dispatch: committed,
+                    });
+                    Ok::<Value, CallError>(json!({ "dispatched": true }))
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &DENY_SYNC_FULL,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let run = context.runs().live(run_id).await.map_err(failed)?;
+                run.state
+                    .warm_writers(deny_synchronous_full_authorizer)
+                    .await
+                    .map_err(failed)?;
+                Ok::<Value, CallError>(json!({ "armed": true }))
+            },
+        ))
+        .with_handler(Handler::new(
+            &ORDINARY_WRITE,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let run = context.runs().live(run_id).await.map_err(failed)?;
+                let synchronous: i64 = run
+                    .state
+                    .write(|connection| {
+                        connection.pragma_query_value(None, "synchronous", |row| row.get(0))
+                    })
+                    .await
+                    .map_err(failed)?;
+                Ok::<Value, CallError>(json!({ "synchronous": synchronous }))
+            },
+        ));
+    let composition = Composition::default()
+        .with(crate::info::contribution_sharing(&effects))
+        .with(window(&effects))
+        .with(observed);
+    Engine::new(identity, &composition).unwrap()
+}
+
+/// Runs `talk` on a Collie engine with `destination` and `vfs`, optionally
+/// crashing `vfs` and killing the engine afterwards.
+fn killed_observed<F, Fut, T>(
+    env: &TestEnv,
+    vfs: &CrashVfs,
+    destination: &Destination,
+    run_id: &str,
+    crash: Option<CrashKind>,
+    talk: F,
+) -> T
+where
+    F: FnOnce(Calls) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let runtime = goodfetch_test_support::runtime();
+    let talked = runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let engine = collie_observed(destination.clone(), Some(vfs.name().to_owned()));
+        let serving = engine.run_attached(Network::InMemory(network), on(env, Some(vfs)));
+        let talking = async {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            talk(begun(client, "run.start", run_id, json!({})).await).await
+        };
+        tokio::select! {
+            served = serving => panic!("the engine ended: {served:?}"),
+            talked = talking => talked,
+        }
+    });
+    if let Some(kind) = crash {
+        vfs.crash(kind);
+    }
+    drop(runtime);
+    talked
+}
+
+/// Resumes `run_id` in a fresh engine on `vfs` and runs `talk`.
+fn resumed_observed<F, Fut, T>(
+    env: &TestEnv,
+    vfs: &CrashVfs,
+    destination: &Destination,
+    run_id: &str,
+    talk: F,
+) -> T
+where
+    F: FnOnce(Calls) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let run_id = run_id.to_owned();
+    let engine = collie_observed(destination.clone(), Some(vfs.name().to_owned()));
+    attached_with(
+        &engine,
+        || on(env, Some(vfs)),
+        |client| async move { talk(begun(client, "run.resume", &run_id, json!({})).await).await },
+    )
+}
+
+/// Runs one probe of `test.effect_dispatch` under `settings` with an
+/// `IoFault::Error` injected at `offset` operations after `effect.open`.
+fn probe_effect_dispatch_fault(settings: &str, label: &str, offset: u64) -> (Value, u64) {
+    let probe_env = TestEnv::new();
+    configure_durability(&probe_env, settings);
+    let probe_vfs = CrashVfs::register(
+        &probe_env.unique_name(&format!("fx-sync-{label}-{offset}")),
+        probe_env.seed(),
+    )
+    .unwrap();
+    let probe_dest = Destination::default();
+    let faulted = probe_vfs.clone();
+    killed_observed(
+        &probe_env,
+        &probe_vfs,
+        &probe_dest,
+        "probe",
+        None,
+        |mut calls| async move {
+            let opened = calls.open("probe", "pay").await;
+            let idem = opened["result"]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let before_syncs = faulted.syncs();
+            faulted.fail_at(faulted.operations() + offset, IoFault::Error);
+            let reply = calls
+                .call(
+                    "test.effect_dispatch",
+                    json!({
+                        "run_id": "probe",
+                        "key": "pay",
+                        "command": "locator.click",
+                        "idempotency_key": idem,
+                    }),
+                )
+                .await;
+            (reply, faulted.syncs() - before_syncs)
+        },
+    )
+}
+
+/// Finds the exact `CrashVfs` operation offset of the `xSync` performed by
+/// `test.effect_dispatch` at `settings` so required-sync failure can be
+/// injected separately from commit-write failure.
+fn find_effect_dispatch_sync_offset(settings: &str) -> u64 {
+    let env = TestEnv::new();
+    configure_durability(&env, settings);
+    let vfs = CrashVfs::register(&env.unique_name("fx-sync-probe"), env.seed()).unwrap();
+    let dest = Destination::default();
+    let probed = vfs.clone();
+    let (before_ops, after_ops, syncs_added) =
+        killed_observed(&env, &vfs, &dest, "probe", None, |mut calls| async move {
+            let opened = calls.open("probe", "pay").await;
+            let idem = opened["result"]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let before_ops = probed.operations();
+            let before_syncs = probed.syncs();
+            let reply = calls
+                .call(
+                    "test.effect_dispatch",
+                    json!({
+                        "run_id": "probe",
+                        "key": "pay",
+                        "command": "locator.click",
+                        "idempotency_key": idem,
+                    }),
+                )
+                .await;
+            assert!(reply.get("result").is_some(), "{reply}");
+            (
+                before_ops,
+                probed.operations(),
+                probed.syncs() - before_syncs,
+            )
+        });
+    assert!(
+        syncs_added >= 1,
+        "expected sync for Syncing::Sent under {settings}, got {syncs_added}"
+    );
+
+    for offset in 0..(after_ops - before_ops) {
+        let (reply, syncs_delta) = probe_effect_dispatch_fault(settings, "op", offset);
+        if code(&reply) == &json!("run_state_unavailable") && syncs_delta == 0 {
+            let next_offset = offset + 1;
+            if next_offset == after_ops - before_ops {
+                return offset;
+            }
+            let (_, next_syncs) = probe_effect_dispatch_fault(settings, "next", next_offset);
+            if next_syncs >= 1 {
+                return offset;
+            }
+        }
+    }
+    panic!("could not find xSync offset for {settings}");
+}
+
+/// Before dispatching the first covered command, an Effect's sent mark must
+/// commit (observable through an independent journal reader at `fast`,
+/// `periodic`, and `off`) and synchronize at `fast` (effective sync `never`)
+/// and `periodic` (effective sync `interval`), while only `off` omits
+/// synchronization and ordinary writes keep their chosen sync policy (#4885).
+///
+/// Covers: story:3-34, setting:run_state.durability, setting:run_state.batch.sync
+#[rstest]
+#[case::fast("run_state.durability = \"fast\"\n", true, true)]
+#[case::periodic(
+    "run_state.durability = \"periodic\"\nrun_state.commit_interval = 3600000\n",
+    true,
+    true
+)]
+#[case::off("run_state.durability = \"off\"\n", false, false)]
+fn an_effects_sent_mark_commits_before_dispatch_and_syncs_except_at_off(
+    #[case] settings: &str,
+    #[case] expects_sync: bool,
+    #[case] survives_power_cut: bool,
+) {
+    let env = TestEnv::new();
+    configure_durability(&env, settings);
+    let vfs = CrashVfs::register(&env.unique_name("fx-commit-sync"), env.seed()).unwrap();
+    let destination = Destination::default();
+    let reader_path = run_folder(&env, "mark-ok").join("run.sqlite");
+    let vfs_name = vfs.name().to_owned();
+    let observed_vfs = vfs.clone();
+
+    let (before_dispatch, sent_syncs, ordinary_syncs, dispatched) = killed_observed(
+        &env,
+        &vfs,
+        &destination,
+        "mark-ok",
+        survives_power_cut.then_some(CrashKind::PowerCut),
+        |mut calls| async move {
+            let opened = calls.open("mark-ok", "ship").await;
+            let idem = opened["result"]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let before_dispatch = independent_journal_row(&reader_path, Some(&vfs_name), "ship");
+            let syncs_before_sent = observed_vfs.syncs();
+            let reply = calls
+                .call(
+                    "test.effect_dispatch",
+                    json!({
+                        "run_id": "mark-ok",
+                        "key": "ship",
+                        "command": "locator.click",
+                        "idempotency_key": idem,
+                    }),
+                )
+                .await;
+            assert!(reply.get("result").is_some(), "{reply}");
+            let sent_syncs = observed_vfs.syncs() - syncs_before_sent;
+
+            // Ordinary writes after the sent mark keep their chosen unsynced policy.
+            let syncs_before_ordinary = observed_vfs.syncs();
+            let ordinary = calls
+                .call("test.ordinary_write", json!({ "run_id": "mark-ok" }))
+                .await;
+            assert!(ordinary.get("result").is_some(), "{ordinary}");
+            let ordinary_syncs = observed_vfs.syncs() - syncs_before_ordinary;
+            (before_dispatch, sent_syncs, ordinary_syncs, reply)
+        },
+    );
+
+    let sent = destination.snapshot();
+    assert!(
+        !matches!(before_dispatch, Some((ref state, _)) if state == "sent"),
+        "mark must not be sent before dispatch: {before_dispatch:?}"
+    );
+    assert_eq!(dispatched["result"], json!({ "dispatched": true }));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].mark_committed_before_dispatch,
+        "independent journal reader must see committed sent mark before dispatch"
+    );
+    assert_eq!(sent_syncs > 0, expects_sync, "sent_syncs={sent_syncs}");
+    assert_eq!(
+        ordinary_syncs, 0,
+        "ordinary writes must retain their chosen unsynced policy"
+    );
+
+    if survives_power_cut {
+        let again = resumed_observed(
+            &env,
+            &vfs,
+            &destination,
+            "mark-ok",
+            |mut calls| async move { calls.open("mark-ok", "ship").await },
+        );
+        assert_eq!(
+            code(&again),
+            &json!("effect_uncertain"),
+            "synchronized sent mark must survive power cut: {again}"
+        );
+    }
+}
+
+/// Failing the transition into `synchronous=FULL`, the commit write, or the
+/// required sync separately withholds the first covered command (zero commands
+/// at the destination, no committed sent mark in an independent reader) and
+/// reopens as a failed local write (`perform`), not an uncertain external
+/// result (`effect_uncertain`), while keeping ordinary writes on their chosen
+/// policy (#4885).
+///
+/// Covers: story:3-34, error:run_state_unavailable, operation:effect.open
+#[rstest]
+#[case::transition_at_fast("run_state.durability = \"fast\"\n", "transition", false)]
+#[case::commit_at_fast("run_state.durability = \"fast\"\n", "commit", false)]
+#[case::commit_at_off("run_state.durability = \"off\"\n", "commit", true)]
+#[case::sync_at_fast("run_state.durability = \"fast\"\n", "sync", false)]
+#[case::sync_at_periodic(
+    "run_state.durability = \"periodic\"\nrun_state.commit_interval = 3600000\n",
+    "sync",
+    false
+)]
+fn failing_transition_commit_or_sync_withholds_command_and_reopens_as_local_failure(
+    #[case] settings: &str,
+    #[case] failure: &str,
+    #[case] clean_stop_for_off: bool,
+) {
+    let sync_offset = (failure == "sync").then(|| find_effect_dispatch_sync_offset(settings));
+    let env = TestEnv::new();
+    configure_durability(&env, settings);
+    let vfs =
+        CrashVfs::register(&env.unique_name(&format!("fx-fail-{failure}")), env.seed()).unwrap();
+    let destination = Destination::default();
+    let reader_path = run_folder(&env, "withheld").join("run.sqlite");
+    let vfs_name = vfs.name().to_owned();
+    let faulted = vfs.clone();
+    let mode = failure.to_owned();
+
+    let (dispatch_reply, sent_syncs, live_journal, ordinary_after) = killed_observed(
+        &env,
+        &vfs,
+        &destination,
+        "withheld",
+        None,
+        |mut calls| async move {
+            let opened = calls.open("withheld", "charge").await;
+            let idem = opened["result"]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let before_syncs = faulted.syncs();
+            match mode.as_str() {
+                "transition" => {
+                    let armed = calls
+                        .call("test.deny_sync_full", json!({ "run_id": "withheld" }))
+                        .await;
+                    assert_eq!(armed["result"], json!({ "armed": true }), "{armed}");
+                }
+                "commit" => {
+                    faulted.fail_at(faulted.operations(), IoFault::Full);
+                }
+                "sync" => {
+                    faulted.fail_at(faulted.operations() + sync_offset.unwrap(), IoFault::Error);
+                }
+                other => unreachable!("unexpected mode {other}"),
+            }
+            let dispatch_reply = calls
+                .call(
+                    "test.effect_dispatch",
+                    json!({
+                        "run_id": "withheld",
+                        "key": "charge",
+                        "command": "locator.click",
+                        "idempotency_key": idem,
+                    }),
+                )
+                .await;
+            let sent_syncs = faulted.syncs() - before_syncs;
+            let live_journal = independent_journal_row(&reader_path, Some(&vfs_name), "charge");
+
+            let ordinary_after = if mode == "transition" {
+                let before_ord = faulted.syncs();
+                let ord = calls
+                    .call("test.ordinary_write", json!({ "run_id": "withheld" }))
+                    .await;
+                Some((
+                    ord["result"]["synchronous"].clone(),
+                    faulted.syncs() - before_ord,
+                ))
+            } else {
+                None
+            };
+
+            if clean_stop_for_off {
+                faulted.free_space();
+                let _ = calls
+                    .call("run.finish", json!({ "run_id": "withheld" }))
+                    .await;
+            }
+            (dispatch_reply, sent_syncs, live_journal, ordinary_after)
+        },
+    );
+    vfs.free_space();
+
+    let sent = destination.snapshot();
+    assert_eq!(
+        code(&dispatch_reply),
+        &json!("run_state_unavailable"),
+        "{dispatch_reply}"
+    );
+    assert!(
+        sent.is_empty(),
+        "zero covered commands may be dispatched on {failure} failure: {sent:?}"
+    );
+    assert_eq!(sent_syncs, 0, "no sync completes on {failure} failure");
+    assert!(
+        !matches!(live_journal, Some((ref state, _)) if state == "sent"),
+        "independent reader must not observe a sent mark after {failure} failure: {live_journal:?}"
+    );
+    if let Some((sync_mode, ord_syncs)) = ordinary_after {
+        assert_eq!(sync_mode, json!(1));
+        assert_eq!(ord_syncs, 0);
+    }
+
+    // Reopen in a fresh engine: failed local write must reopen as `perform`,
+    // never `effect_uncertain`.
+    let reopened = resumed_observed(
+        &env,
+        &vfs,
+        &destination,
+        "withheld",
+        |mut calls| async move { calls.open("withheld", "charge").await },
+    );
+    assert_eq!(
+        (&reopened["result"]["answer"], code(&reopened)),
+        (&json!("perform"), &Value::Null),
+        "failed local write ({failure}) must reopen as perform, not uncertain: {reopened}"
+    );
+}
+
+/// On a lost reply after dispatch, reopening under `fast` or `periodic`
+/// observes the surviving sent mark and destination acknowledgement, refuses
+/// automatic repeat with `effect_uncertain`, and reconciles cleanly without
+/// dispatching a second command (#4885).
+///
+/// Covers: story:3-34, error:effect_uncertain, operation:effect.open
+#[rstest]
+#[case::fast("run_state.durability = \"fast\"\n")]
+#[case::periodic("run_state.durability = \"periodic\"\nrun_state.commit_interval = 3600000\n")]
+fn a_lost_reply_after_dispatch_reconciles_without_automatic_repeat(#[case] settings: &str) {
+    let env = TestEnv::new();
+    configure_durability(&env, settings);
+    let vfs = CrashVfs::register(&env.unique_name("fx-lost-reply"), env.seed()).unwrap();
+    let destination = Destination::default();
+
+    let (entry, idempotency_key) = killed_observed(
+        &env,
+        &vfs,
+        &destination,
+        "lost-reply",
+        Some(CrashKind::PowerCut),
+        |mut calls| async move {
+            let opened = calls.open("lost-reply", "capture-payment").await;
+            let entry = opened["result"]["entry"].as_str().unwrap().to_owned();
+            let idem = opened["result"]["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let reply = calls
+                .call(
+                    "test.effect_dispatch",
+                    json!({
+                        "run_id": "lost-reply",
+                        "key": "capture-payment",
+                        "command": "locator.click",
+                        "idempotency_key": idem,
+                    }),
+                )
+                .await;
+            assert_eq!(reply["result"], json!({ "dispatched": true }), "{reply}");
+            // Reply lost: power cut before `effect.close`.
+            (entry, idem)
+        },
+    );
+
+    let after_dispatch = destination.snapshot();
+    assert_eq!(after_dispatch.len(), 1);
+    assert_eq!(after_dispatch[0].idempotency_key, idempotency_key);
+    assert!(after_dispatch[0].mark_committed_before_dispatch);
+
+    // Reopen in a fresh engine: existing sent mark is distinguished as
+    // `effect_uncertain` (uncertain external result, no automatic repeat) and
+    // reconciled against the destination acknowledgement.
+    let (uncertain, reconciled, after_reconcile, report) = resumed_observed(
+        &env,
+        &vfs,
+        &destination,
+        "lost-reply",
+        |mut calls| async move {
+            let uncertain = calls.open("lost-reply", "capture-payment").await;
+            let reconciled = calls
+                .call(
+                    "test.effect_reconcile",
+                    json!({
+                        "run_id": "lost-reply",
+                        "entry": entry,
+                        "answer": "happened",
+                    }),
+                )
+                .await;
+            let after_reconcile = calls.open("lost-reply", "capture-payment").await;
+            let report = calls
+                .call("run.finish", json!({ "run_id": "lost-reply" }))
+                .await;
+            (uncertain, reconciled, after_reconcile, report)
+        },
+    );
+
+    let final_dispatched = destination.snapshot();
+    assert_eq!(
+        (
+            code(&uncertain),
+            &uncertain["error"]["data"]["key"],
+            &reconciled["result"]["answered"]["key"],
+            &after_reconcile["result"]["answer"],
+            &report["result"]["verdict"],
+            &report["result"]["uncertain_effects"],
+            final_dispatched.len(),
+        ),
+        (
+            &json!("effect_uncertain"),
+            &json!("capture-payment"),
+            &json!("capture-payment"),
+            &json!("reconciled"),
+            &json!("verified"),
+            &Value::Null,
+            1,
+        ),
+        "uncertain={uncertain} reconciled={reconciled} after={after_reconcile} report={report}"
+    );
+}

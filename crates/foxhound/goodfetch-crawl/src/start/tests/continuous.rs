@@ -1240,9 +1240,11 @@ impl goodfetch_engine::runs::CleanUpVersions for SwitchableRules {
         Result<goodfetch_engine::runs::Chosen, goodfetch_engine::CallError>,
     > {
         let digest = self.v1_digest.clone();
+        let published_at = Some(self.v1_published);
         Box::pin(async move {
             Ok(goodfetch_engine::runs::Chosen {
                 digest,
+                published_at,
                 fallback: None,
             })
         })
@@ -1251,22 +1253,24 @@ impl goodfetch_engine::runs::CleanUpVersions for SwitchableRules {
     fn held<'a>(
         &'a self,
         run: &'a goodfetch_engine::runs::RunParts,
-        _holding: goodfetch_engine::runs::Holding,
+        holding: goodfetch_engine::runs::Holding,
         _context: goodfetch_engine::runs::RulesContext<'a>,
     ) -> goodfetch_engine::runs::Answering<'a, ()> {
         let digest = self.v1_digest.clone();
         let published_at = self.v1_published;
         Box::pin(async move {
-            run.state
-                .write(move |connection| {
-                    goodfetch_engine::run_state::run_row::set_clean_up_version(
-                        connection,
-                        &digest,
-                        published_at,
-                    )
-                })
-                .await
-                .unwrap();
+            if holding == goodfetch_engine::runs::Holding::Resumed {
+                run.state
+                    .write_deferred(move |connection| {
+                        goodfetch_engine::run_state::run_row::set_clean_up_version(
+                            connection,
+                            &digest,
+                            published_at,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
         })
     }
 

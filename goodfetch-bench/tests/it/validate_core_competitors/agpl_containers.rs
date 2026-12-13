@@ -902,16 +902,15 @@ fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
 
 #[cfg(unix)]
 #[test]
-fn python_container_pod_sigterm_closes_active_pods_and_firecrawl_ports_are_bounded() {
+fn python_container_pod_sigterm_closes_active_pods() {
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
 
     let root = workspace_root();
     let helper = root.join("goodfetch-bench/scaffolds/http/container_pod.py");
-    let firecrawl_adapter = root.join("goodfetch-bench/competitors/firecrawl/adapter.py");
 
-    let tmp = tempfile::tempdir().expect("tempdir for sigterm/port test");
+    let tmp = tempfile::tempdir().expect("tempdir for sigterm test");
     let log_path = tmp.path().join("sigterm-podman.log");
     let fake_podman = tmp.path().join("podman");
     let fake_script = format!(
@@ -987,6 +986,12 @@ time.sleep(30)
             .any(|line| line == "pod rm -f -t 0 gf-sigterm-pod"),
         "SIGTERM handler must remove active pod on SIGTERM; calls={calls:?}"
     );
+}
+
+#[test]
+fn python_container_pod_firecrawl_ports_are_bounded() {
+    let root = workspace_root();
+    let firecrawl_adapter = root.join("goodfetch-bench/competitors/firecrawl/adapter.py");
 
     // Firecrawl port hygiene: _pick_distinct_ports bounds attempts and __init__ reserves proxy + pg ports.
     let port_check = r#"

@@ -578,6 +578,27 @@ fn extract_finding_names(answer: &Value) -> Vec<String> {
     names.into_iter().collect()
 }
 
+fn build_task_outcome(
+    task: &W8TaskPlan,
+    outcome: W8VerificationOutcome,
+    oracle_outcome: Option<String>,
+    vendor_verdict_outcome: Option<String>,
+    reason: Option<String>,
+    findings: Vec<String>,
+) -> W8TaskOutcome {
+    W8TaskOutcome {
+        task_id: task.task_id.clone(),
+        rung: task.rung,
+        vendor: task.vendor.clone(),
+        detector: task.detector.clone(),
+        outcome,
+        oracle_outcome,
+        vendor_verdict_outcome,
+        reason,
+        findings,
+    }
+}
+
 fn classify_from_oracle_answer(
     task: &W8TaskPlan,
     answer: &Value,
@@ -623,86 +644,71 @@ fn classify_from_oracle_answer(
     if is_inconclusive_vendor {
         let reason = vendor_reason.unwrap_or_else(|| "inconclusive".to_owned());
         return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Inconclusive,
+            build_task_outcome(
+                task,
+                W8VerificationOutcome::Inconclusive,
                 oracle_outcome,
-                vendor_verdict_outcome: vendor_verdict_outcome
-                    .or_else(|| Some("inconclusive".to_owned())),
-                reason: Some(reason),
+                vendor_verdict_outcome.or_else(|| Some("inconclusive".to_owned())),
+                Some(reason),
                 findings,
-            },
+            ),
             false,
         );
     }
 
-    // Refuted false-success answers (including unvisited/unsubmitted Rung 2
-    // `vendor_verdict:no_verdict` with `verdict: null`, failed vendor verdicts,
-    // and mixed non-`vendor_verdict` findings) MUST be classified as Refuted.
-    if oracle_outcome.as_deref() == Some("false_success") {
-        let reason = vendor_reason.or_else(|| {
+    let fallback_reason = || {
+        vendor_reason.clone().or_else(|| {
             if findings.is_empty() {
                 oracle_outcome.clone()
             } else {
                 Some(findings.join(","))
             }
-        });
+        })
+    };
+
+    // Refuted false-success answers (including unvisited/unsubmitted Rung 2
+    // `vendor_verdict:no_verdict` with `verdict: null`, failed vendor verdicts,
+    // and mixed non-`vendor_verdict` findings) MUST be classified as Refuted.
+    if oracle_outcome.as_deref() == Some("false_success") {
+        let reason = fallback_reason();
         return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Refuted,
+            build_task_outcome(
+                task,
+                W8VerificationOutcome::Refuted,
                 oracle_outcome,
                 vendor_verdict_outcome,
                 reason,
                 findings,
-            },
+            ),
             true,
         );
     }
 
     if oracle_outcome.as_deref() == Some("verified") && findings.is_empty() {
         return (
-            W8TaskOutcome {
-                task_id: task.task_id.clone(),
-                rung: task.rung,
-                vendor: task.vendor.clone(),
-                detector: task.detector.clone(),
-                outcome: W8VerificationOutcome::Verified,
+            build_task_outcome(
+                task,
+                W8VerificationOutcome::Verified,
                 oracle_outcome,
                 vendor_verdict_outcome,
-                reason: None,
+                None,
                 findings,
-            },
+            ),
             false,
         );
     }
 
     let is_false_success = oracle_outcome.as_deref() == Some("false_success") || item_claimed_ok;
-    let reason = vendor_reason.or_else(|| {
-        if findings.is_empty() {
-            oracle_outcome.clone()
-        } else {
-            Some(findings.join(","))
-        }
-    });
+    let reason = fallback_reason();
     (
-        W8TaskOutcome {
-            task_id: task.task_id.clone(),
-            rung: task.rung,
-            vendor: task.vendor.clone(),
-            detector: task.detector.clone(),
-            outcome: W8VerificationOutcome::Refuted,
+        build_task_outcome(
+            task,
+            W8VerificationOutcome::Refuted,
             oracle_outcome,
             vendor_verdict_outcome,
             reason,
             findings,
-        },
+        ),
         is_false_success,
     )
 }

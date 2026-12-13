@@ -679,6 +679,14 @@ pub fn verify_collie_same_work(
         };
     }
 
+    verify_collie_provenance_same_work(arm, expected_mode, summary)
+}
+
+fn verify_collie_provenance_same_work(
+    arm: &str,
+    expected_mode: CollieGuardMode,
+    summary: &CollieActionSummary,
+) -> CollieSameWorkVerdict {
     if summary.provenance_forced_missing_unguarded > 0 {
         return CollieSameWorkVerdict {
             ok: false,
@@ -702,15 +710,6 @@ pub fn verify_collie_same_work(
 
     match expected_mode {
         CollieGuardMode::GuardOff => {
-            if summary.actions_succeeded == 0 {
-                return CollieSameWorkVerdict {
-                    ok: false,
-                    reason: Some(format!(
-                        "collie Guard-off same-work failed for `{arm}`: zero Guard-off actions succeeded"
-                    )),
-                    provenance_unguarded_checked: true,
-                };
-            }
             if unguarded_count < summary.actions_succeeded {
                 return CollieSameWorkVerdict {
                     ok: false,

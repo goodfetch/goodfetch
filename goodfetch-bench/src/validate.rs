@@ -1084,77 +1084,84 @@ fn check_collie_smoke_same_work(
             }
             return false;
         }
+        true
     } else {
-        // External unguarded competitors (e.g. native Puppeteer) are exempt ONLY
-        // from ADR 0085 `ForcedDispatchGuarantee::UniqueTarget` violations on
-        // persistent-duplicate tasks (`actionability/9`); `witness/action.rs`
-        // still records `forced_dispatch_contract_ok = false` and `can_win = false`
-        // for compare and release gates. We STILL enforce valid observations,
-        // `InitiatedNavigationCommitted` (and all other forced-dispatch
-        // guarantees), zero `tool_failed`, verified expected-success tasks, and
-        // zero `false_success` on the baseline normal click task (`actionability/1`;
-        // native Puppeteer's `directFillInput` dispatches untrusted `input` events
-        // on `actionability/20`).
-        let persistent_dup_tasks: BTreeSet<&str> = action_verdict
-            .task_outcomes
-            .iter()
-            .filter(|o| {
-                o.expectation
-                    == crate::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
-            })
-            .map(|o| o.task.as_str())
-            .collect();
-        let disallowed_forced: Vec<&crate::collie_actions::ForcedDispatchViolation> =
-            action_verdict
-                .forced_violations
-                .iter()
-                .filter(|v| {
-                    !(v.guarantee == crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
-                        && v.task
-                            .as_deref()
-                            .is_some_and(|t| persistent_dup_tasks.contains(t)))
-                })
-                .collect();
-        let core_expected_success_failed: Vec<&str> = action_verdict
-            .task_outcomes
-            .iter()
-            .filter(|o| {
-                o.task == "actionability/1"
-                    && o.kind
-                        != crate::collie_actions::ActionTaskOutcomeKind::ExpectedSuccessVerified
-            })
-            .map(|o| o.task.as_str())
-            .collect();
-        let observations_valid = action_verdict.eligibility.is_eligible()
-            && action_verdict.totals.invalid_observation == 0
-            && action_verdict.unexpected_tasks.is_empty()
-            && action_verdict.duplicate_tasks.is_empty()
-            && action_verdict.totals.reconciles_to_plan();
-        if !observations_valid {
-            violations.push(action_verdict.failure_reason.unwrap_or_else(|| {
-                format!(
-                    "action witness observation validation failed for unguarded competitor `{competitor_name}`"
-                )
-            }));
-            return false;
+        check_unguarded_external_collie_smoke_same_work(competitor_name, action_verdict, violations)
+    }
+}
+
+fn check_unguarded_external_collie_smoke_same_work(
+    competitor_name: &str,
+    action_verdict: crate::collie_actions::ActionTrialVerdict,
+    violations: &mut Vec<String>,
+) -> bool {
+    // External unguarded competitors (e.g. native Puppeteer) are exempt ONLY
+    // from ADR 0085 `ForcedDispatchGuarantee::UniqueTarget` violations on
+    // persistent-duplicate tasks (`actionability/9`); `witness/action.rs`
+    // still records `forced_dispatch_contract_ok = false` and `can_win = false`
+    // for compare and release gates. We STILL enforce valid observations,
+    // `InitiatedNavigationCommitted` (and all other forced-dispatch
+    // guarantees), zero `tool_failed`, verified expected-success tasks, and
+    // zero `false_success` on the baseline normal click task (`actionability/1`;
+    // native Puppeteer's `directFillInput` dispatches untrusted `input` events
+    // on `actionability/20`).
+    let persistent_dup_tasks: BTreeSet<&str> = action_verdict
+        .task_outcomes
+        .iter()
+        .filter(|o| {
+            o.expectation
+                == crate::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
+        })
+        .map(|o| o.task.as_str())
+        .collect();
+    let disallowed_forced: Vec<&crate::collie_actions::ForcedDispatchViolation> = action_verdict
+        .forced_violations
+        .iter()
+        .filter(|v| {
+            !(v.guarantee == crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
+                && v.task
+                    .as_deref()
+                    .is_some_and(|t| persistent_dup_tasks.contains(t)))
+        })
+        .collect();
+    let core_expected_success_failed: Vec<&str> = action_verdict
+        .task_outcomes
+        .iter()
+        .filter(|o| {
+            o.task == "actionability/1"
+                && o.kind != crate::collie_actions::ActionTaskOutcomeKind::ExpectedSuccessVerified
+        })
+        .map(|o| o.task.as_str())
+        .collect();
+    let observations_valid = action_verdict.eligibility.is_eligible()
+        && action_verdict.totals.invalid_observation == 0
+        && action_verdict.unexpected_tasks.is_empty()
+        && action_verdict.duplicate_tasks.is_empty()
+        && action_verdict.totals.reconciles_to_plan();
+    if !observations_valid {
+        violations.push(action_verdict.failure_reason.unwrap_or_else(|| {
+            format!(
+                "action witness observation validation failed for unguarded competitor `{competitor_name}`"
+            )
+        }));
+        return false;
+    }
+    if !disallowed_forced.is_empty() {
+        for v in disallowed_forced {
+            violations.push(v.detail.clone());
         }
-        if !disallowed_forced.is_empty() {
-            for v in disallowed_forced {
-                violations.push(v.detail.clone());
-            }
-            return false;
-        }
-        if action_verdict.totals.tool_failed > 0
-            || action_verdict.totals.expected_success_verified == 0
-            || !core_expected_success_failed.is_empty()
-        {
-            violations.push(format!(
-                "unguarded competitor `{competitor_name}` failed expected-success smoke verification (expected_success_verified={}, tool_failed={}, failed_core_tasks={core_expected_success_failed:?})",
-                action_verdict.totals.expected_success_verified,
-                action_verdict.totals.tool_failed
-            ));
-            return false;
-        }
+        return false;
+    }
+    if action_verdict.totals.tool_failed > 0
+        || action_verdict.totals.expected_success_verified == 0
+        || !core_expected_success_failed.is_empty()
+    {
+        violations.push(format!(
+            "unguarded competitor `{competitor_name}` failed expected-success smoke verification (expected_success_verified={}, tool_failed={}, failed_core_tasks={core_expected_success_failed:?})",
+            action_verdict.totals.expected_success_verified,
+            action_verdict.totals.tool_failed
+        ));
+        return false;
     }
     true
 }
@@ -2754,7 +2761,7 @@ mod tests {
             ),
             "0/5 failing external unguarded adapter must fail check_collie_smoke_same_work"
         );
-        assert!(!fail_violations.is_empty());
+        assert_ne!(fail_violations, Vec::<String>::new());
 
         // 2. External unguarded adapter violating InitiatedNavigationCommitted MUST fail
         //    even when expected-success tasks otherwise passed.
@@ -2794,11 +2801,15 @@ mod tests {
             ),
             "false_success on normal expected-success task must fail external unguarded validate"
         );
-        assert!(!fs_violations.is_empty());
+        assert_ne!(fs_violations, Vec::<String>::new());
     }
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test writes a fake podman binary and reads its invocation log"
+    )]
     fn verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation() {
         use std::os::unix::fs::PermissionsExt as _;
 

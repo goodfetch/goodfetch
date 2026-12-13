@@ -1756,13 +1756,13 @@ mod tests {
         }
 
         // Blank-line paragraph break and headings still separate clauses cleanly.
-        assert!(
-            validate_adr0150_wording("Status passed.\n\nCloudflare Turnstile metadata.", "para")
-                .is_empty()
+        assert_eq!(
+            validate_adr0150_wording("Status passed.\n\nCloudflare Turnstile metadata.", "para"),
+            Vec::new()
         );
-        assert!(
-            validate_adr0150_wording("### Passed\nCloudflare Turnstile metadata.", "heading")
-                .is_empty()
+        assert_eq!(
+            validate_adr0150_wording("### Passed\nCloudflare Turnstile metadata.", "heading"),
+            Vec::new()
         );
 
         // Banned wording inside task.task_id must be caught by validate_w8_trial_wording.

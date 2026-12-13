@@ -67,7 +67,15 @@ export function phaseExceeded(
  * to write, newline-delimited JSON-RPC each way. An Attached engine's stdio
  * gives one, and so does the Scripted engine's in-process player.
  */
-export type Transport = ReadableWritablePair<Uint8Array, Uint8Array>;
+export type Transport = ReadableWritablePair<Uint8Array, Uint8Array> & {
+  /**
+   * Bytes already handed to the underlying transport that have not yet drained
+   * to the peer (such as `WebSocket.bufferedAmount`). `Channel` counts these
+   * alongside bytes still pending in `writable` when enforcing
+   * `maxQueuedWriteBytes`.
+   */
+  readonly bufferedBytes?: (() => number) | undefined;
+};
 
 /** How the engine's side of a transport ended. */
 export type TransportEnd =
@@ -147,8 +155,15 @@ export interface ChannelBounds {
   /** How many calls may wait for their answer at once; 10,000 when left out. */
   readonly maxPendingCalls?: number | undefined;
   /**
-   * How many bytes may wait to be written to the engine; 64 MiB when left
-   * out. One message larger than this is still taken while nothing waits.
+   * How many bytes may wait to be written to the engine (including transport-
+   * buffered outbound bytes such as `WebSocket.bufferedAmount`); 64 MiB when
+   * left out.
+   *
+   * Single-message-when-queue-empty contract: when zero bytes are currently
+   * waiting or buffered, a single message larger than this bound is still
+   * accepted so a small configured bound cannot deadlock the Connection; any
+   * subsequent call while those bytes remain unwritten or buffered is refused
+   * with `connection_overloaded`.
    */
   readonly maxQueuedWriteBytes?: number | undefined;
 }
@@ -352,6 +367,8 @@ export interface ChannelOpenOptions extends ChannelCallOptions {
 interface Link {
   readonly writer: WritableStreamDefaultWriter<Uint8Array>;
   readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  /** Unsent bytes held inside the underlying transport (e.g., `WebSocket.bufferedAmount`). */
+  readonly bufferedBytes: (() => number) | undefined;
   /** The first write the engine's side rejected, which ends the link. */
   writeFailure: { readonly cause: unknown } | undefined;
   /** How stopping the engine's bytes went, once it was asked for. */
@@ -362,6 +379,7 @@ function linkOf(transport: Transport): Link {
   return {
     writer: transport.writable.getWriter(),
     reader: transport.readable.getReader(),
+    bufferedBytes: transport.bufferedBytes,
     writeFailure: undefined,
     readingStopped: undefined,
   };
@@ -791,6 +809,12 @@ export class Channel {
    * The error a new call of `length` bytes is refused with, when a bound is
    * reached. Notifications are never refused: each belongs to a call
    * already counted, and a `$/cancel` is what frees one.
+   *
+   * Counts both bytes pending in `writable`/queue and unsent bytes buffered by
+   * the active transport (`bufferedBytes`, such as `WebSocket.bufferedAmount`).
+   * Single-message-when-queue-empty contract: `queued > 0` lets a single
+   * message larger than `maxQueuedWriteBytes` proceed when nothing is waiting
+   * or buffered, preventing deadlock under a small configured bound.
    */
   #overloadedBy(length: number): ConnectionOverloadedError | undefined {
     const { maxPendingCalls, maxQueuedWriteBytes } = this.#bounds;
@@ -803,7 +827,8 @@ export class Channel {
         },
       );
     }
-    const queued = this.#queuedWriteBytes;
+    const buffered = this.#held ? 0 : (this.#link.bufferedBytes?.() ?? 0);
+    const queued = this.#queuedWriteBytes + buffered;
     if (queued > 0 && queued + length > maxQueuedWriteBytes) {
       return new ConnectionOverloadedError(
         `the Connection already holds ${queued} bytes waiting to be written to the engine, and this call's ${length} would pass its bound of ${maxQueuedWriteBytes}, so it was not sent`,
@@ -848,14 +873,24 @@ export class Channel {
 
   #write(bytes: Uint8Array): void {
     const link = this.#link;
+    const before = link.bufferedBytes?.() ?? 0;
     this.#queuedWriteBytes += bytes.length;
-    void link.writer.write(bytes).then(
+    const writing = link.writer.write(bytes);
+    // If the sink synchronously handed bytes to the underlying transport
+    // (such as `WebSocket.send` increasing `socket.bufferedAmount`), those
+    // bytes are already accounted for by `bufferedBytes()` until `writing`
+    // settles, so deduct them here to avoid double-counting.
+    const after = link.bufferedBytes?.() ?? 0;
+    const handed = Math.min(bytes.length, Math.max(0, after - before));
+    this.#queuedWriteBytes -= handed;
+    const pending = bytes.length - handed;
+    void writing.then(
       () => {
-        this.#queuedWriteBytes -= bytes.length;
+        this.#queuedWriteBytes -= pending;
         return undefined;
       },
       (cause: unknown) => {
-        this.#queuedWriteBytes -= bytes.length;
+        this.#queuedWriteBytes -= pending;
         // The engine's bytes to read may stay open for ever after a rejected
         // write, so the write ends the link itself: reading stops, and its
         // end reports the first rejection's cause.

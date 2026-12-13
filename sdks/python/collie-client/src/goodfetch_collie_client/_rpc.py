@@ -140,7 +140,11 @@ class ChannelBounds:
     max_queued_write_bytes: int = _QUEUED_WRITE_BYTES.fallback
     """How many bytes may wait to be written to the engine.
 
-    One message larger than this is still taken while nothing waits.
+    Single-message-when-queue-empty contract: when zero bytes are currently
+    waiting to be written, a single message larger than this bound is still
+    accepted so a small configured bound cannot deadlock the Connection; any
+    subsequent call while those bytes remain unwritten is refused with
+    `connection_overloaded`.
     """
 
 
@@ -678,6 +682,10 @@ class Channel:
 
         Notifications are never refused: each belongs to a call already
         counted, and a `$/cancel` is what frees one.
+
+        Single-message-when-queue-empty contract: `unwritten > 0` allows a
+        single message larger than `max_queued_write_bytes` when nothing is
+        queued yet, preventing deadlock under a small configured bound.
         """
         max_pending_calls = self._bounds.max_pending_calls
         if len(self._waiting) >= max_pending_calls:

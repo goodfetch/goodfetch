@@ -92,7 +92,9 @@ function frameIncomingMessage(encoder: TextEncoder, data: unknown): Uint8Array |
 /**
  * `socket`, open, as a Connection's transport: each message it receives is
  * one line to read, and each line written is one text message. Its close
- * ends the bytes to read; a write once it is closing fails.
+ * ends the bytes to read; a write once it is closing fails. Reports
+ * `socket.bufferedAmount` via `bufferedBytes` so `Channel`'s outbound
+ * `maxQueuedWriteBytes` bound holds against slow peers after `socket.send()`.
  */
 export function transportOfWebSocket(socket: WebSocket): Transport {
   const encoder = new TextEncoder();
@@ -146,5 +148,9 @@ export function transportOfWebSocket(socket: WebSocket): Transport {
       socket.close();
     },
   });
-  return { readable, writable };
+  return {
+    readable,
+    writable,
+    bufferedBytes: () => (socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : 0),
+  };
 }

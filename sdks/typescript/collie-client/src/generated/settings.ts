@@ -269,7 +269,7 @@ const SPELLING: Spelling = {
     kind: "kind",
     password: "password",
     provider: "provider",
-    providers: "providers",
+    providers: { setting: "providers", value: { values: { fields: { "sticky_ip_lock": "stickyIpLock" } } } },
     server: "server",
     stickyLifetime: "sticky_lifetime",
     username: "username",

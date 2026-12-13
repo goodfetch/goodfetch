@@ -18,7 +18,7 @@
 //! more than the bit. The generic rules a class or ID keys stay per page,
 //! as they depend on the classes and IDs it holds.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use adblock::cosmetic_filter_cache::UrlSpecificResources;
@@ -126,11 +126,11 @@ pub(super) struct Host {
     index: Index,
     /// The lists among `generic` that take each generic selector back, by
     /// its position in the live generic set.
-    excepted: HashMap<usize, ListSet>,
+    excepted: Excepted,
     /// The lists among `removal_generic` that take each removal-only
     /// generic selector back, by its position in the removal-only generic
     /// set.
-    removal_excepted: HashMap<usize, ListSet>,
+    removal_excepted: Excepted,
     /// The merged exceptions of each list whose class and ID rules apply,
     /// paired with whether live and removal-only class/ID rules apply.
     exceptions: Vec<(List, bool, bool, HashSet<String>)>,
@@ -150,6 +150,34 @@ struct HostRule {
     /// Its compiled form: none for a rule that hides by other declarations,
     /// which removal leaves out, or one that does not compile.
     matcher: Option<Matcher>,
+}
+
+/// The lists taking back generic selectors on one host, sorted by generic
+/// selector position.
+///
+/// Stored as a sorted boxed slice rather than a `HashMap` so hosts without
+/// generic exceptions pay 16 bytes instead of 48 bytes per table and lookups
+/// skip hashing.
+struct Excepted(Box<[(usize, ListSet)]>);
+
+impl Excepted {
+    /// Compacts `map`, already ordered by generic selector position, into an
+    /// immutable sorted slice.
+    fn from_map(map: BTreeMap<usize, ListSet>) -> Self {
+        Self(map.into_iter().collect())
+    }
+
+    /// The lists that take back the generic selector at `at`.
+    fn get(&self, at: usize) -> ListSet {
+        self.0
+            .binary_search_by_key(&at, |(position, _)| *position)
+            .map_or_else(|_| ListSet::default(), |index| self.0[index].1)
+    }
+
+    /// Heap bytes held by the slice beyond `size_of::<Self>()`.
+    fn heap_bytes(&self) -> usize {
+        self.0.len() * size_of::<(usize, ListSet)>()
+    }
 }
 
 impl HostCache {
@@ -214,8 +242,8 @@ impl Host {
         let generic_lists = key.generic();
         let removal_generic_lists = key.removal_generic();
         let mut collected = Collected::default();
-        let mut excepted: HashMap<usize, ListSet> = HashMap::new();
-        let mut removal_excepted: HashMap<usize, ListSet> = HashMap::new();
+        let mut excepted: BTreeMap<usize, ListSet> = BTreeMap::new();
+        let mut removal_excepted: BTreeMap<usize, ListSet> = BTreeMap::new();
         let mut exceptions = Vec::new();
         for (list, engine) in lists.on(key.on) {
             let resources = engine.url_cosmetic_resources(url);
@@ -288,8 +316,8 @@ impl Host {
             removal_generic: removal_generic_lists,
             rules,
             index,
-            excepted,
-            removal_excepted,
+            excepted: Excepted::from_map(excepted),
+            removal_excepted: Excepted::from_map(removal_excepted),
             exceptions,
             procedural: collected.procedurals,
             bytes: 0,
@@ -423,7 +451,7 @@ impl Host {
     fn generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
         lists
             .and(self.generic)
-            .without(self.excepted.get(&at).copied().unwrap_or_default())
+            .without(self.excepted.get(at))
             .first()
     }
 
@@ -432,7 +460,7 @@ impl Host {
     fn removal_generic_list(&self, at: usize, lists: ListSet) -> Option<List> {
         lists
             .and(self.removal_generic)
-            .without(self.removal_excepted.get(&at).copied().unwrap_or_default())
+            .without(self.removal_excepted.get(at))
             .first()
     }
 
@@ -443,8 +471,7 @@ impl Host {
             .iter()
             .map(|rule| size_of::<HostRule>() + rule.selector.capacity())
             .sum();
-        let excepted = (self.excepted.capacity() + self.removal_excepted.capacity())
-            * size_of::<(usize, ListSet)>();
+        let excepted = self.excepted.heap_bytes() + self.removal_excepted.heap_bytes();
         let exceptions: usize = self
             .exceptions
             .iter()
@@ -512,11 +539,11 @@ fn record_excepted(
     exceptions: &HashSet<String>,
     generic: &Generic,
     list: List,
-    excepted: &mut HashMap<usize, ListSet>,
+    excepted: &mut BTreeMap<usize, ListSet>,
 ) {
     #[expect(
         clippy::iter_over_hash_type,
-        reason = "each exception goes into a map by position, so the order read is not the order kept"
+        reason = "each exception goes into an ordered map by position, so the order read is not the order kept"
     )]
     for exception in exceptions {
         if let Some(at) = generic.position(exception)

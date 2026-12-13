@@ -2,9 +2,12 @@
 //! families (#4164), parameterized with `rstest` named cases.
 //!
 //! Also hosts the live Linux `sudo -n` symmetric `veth` + `IFB` `tc netem`
-//! integration test (#4691) because `.config/nextest.toml` routes `http_parse::`
-//! into `[profile.heavy]`, keeping privileged kernel-netns execution out of
-//! `hermetic` and `t2`.
+//! integration tests (#4691, #4741) because `.config/nextest.toml` routes
+//! `http_parse::` into `[profile.heavy]`, keeping privileged kernel-netns
+//! execution out of `hermetic` and `t2`.
+
+#[cfg(target_os = "linux")]
+mod proving_ground_veth;
 
 use goodfetch_bench::schema::{CallgrindAggregation, TrialMode};
 use goodfetch_bench::types::ExecutionClass;

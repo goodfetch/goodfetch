@@ -3,6 +3,8 @@
 //! (zero AGPL/GPL linked into Foxhound/Collie), and live Proving ground
 //! validation.
 
+mod late_2026;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

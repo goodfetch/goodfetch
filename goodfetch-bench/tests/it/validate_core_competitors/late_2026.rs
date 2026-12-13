@@ -1,0 +1,209 @@
+//! Integration tests for Spec `#4667` late-2026 competitor cohort:
+//! - `#4670`: crawl & extraction adapters (`scrapling`, `crawl4ai`, `colly`).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use goodfetch_bench::competitor::{
+    COMPETITOR_LICENSES_FILE, CompetitorTier, DeclaredGuarantee, GuaranteeAxis, LifecycleKind,
+    discover_competitors, load_competitor_dir, resolve_executable_on_path,
+};
+use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+use rstest::rstest;
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("goodfetch-bench lives under workspace root")
+        .to_path_buf()
+}
+
+#[test]
+fn late_2026_crawl_competitors_discover_and_validate_manifests() {
+    let root = workspace_root();
+    let competitors_dir = root.join("goodfetch-bench/competitors");
+    let discovered = discover_competitors(&competitors_dir, &root).expect("discover competitors");
+
+    for (name, expected_ecosystem, expected_lockfile) in [
+        ("scrapling", "python", "uv.lock"),
+        ("crawl4ai", "python", "uv.lock"),
+        ("colly", "go", "go.sum"),
+    ] {
+        let comp = discovered
+            .iter()
+            .find(|c| c.manifest.name == name)
+            .unwrap_or_else(|| panic!("competitor `{name}` must be discovered in registry"));
+        assert_eq!(
+            comp.manifest.tier,
+            CompetitorTier::Full,
+            "`{name}` must live in tier = full so tier = core remains the exact 8 core arms"
+        );
+        assert_eq!(comp.manifest.ecosystem.label(), expected_ecosystem);
+        assert_eq!(comp.manifest.lockfile, expected_lockfile);
+        assert!(
+            comp.dir.join(&comp.manifest.lockfile).is_file(),
+            "`{name}` lockfile `{expected_lockfile}` must exist on disk"
+        );
+        let licenses_path = comp.dir.join(COMPETITOR_LICENSES_FILE);
+        assert!(
+            licenses_path.is_file(),
+            "`{name}` must ship `{COMPETITOR_LICENSES_FILE}`"
+        );
+        let licenses_raw =
+            std::fs::read_to_string(&licenses_path).expect("read competitor licenses.toml");
+        let parsed_licenses: toml::Value =
+            toml::from_str(&licenses_raw).expect("parse competitor licenses.toml as TOML");
+        assert!(
+            parsed_licenses.is_table(),
+            "`{name}` licenses.toml must be a valid TOML table"
+        );
+        assert!(
+            comp.manifest.lifecycles.contains(&LifecycleKind::Cold)
+                && comp.manifest.lifecycles.contains(&LifecycleKind::Warm),
+            "`{name}` must support both cold and warm lifecycles"
+        );
+        assert!(
+            comp.manifest.profiles.base_default.is_some()
+                && comp.manifest.profiles.peak_default.is_some(),
+            "`{name}` must declare Default axis profiles alongside Matched profiles"
+        );
+        for scenario in ["raw", "polite", "realistic", "handled", "extraction"] {
+            let cap = comp
+                .manifest
+                .scenarios
+                .get(scenario)
+                .unwrap_or_else(|| panic!("`{name}` missing scenario `{scenario}`"));
+            assert!(cap.supported, "`{name}` must support scenario `{scenario}`");
+            assert!(
+                cap.guarantees.contains(&DeclaredGuarantee::NoBrowserOnHttp),
+                "`{name}` scenario `{scenario}` must declare no-browser-on-http"
+            );
+        }
+        assert!(
+            comp.manifest.scenarios["polite"]
+                .guarantees
+                .contains(&DeclaredGuarantee::RespectsRobotsTxt),
+            "`{name}` polite scenario must declare respects-robots-txt"
+        );
+        assert!(
+            comp.manifest.scenarios["extraction"]
+                .guarantees
+                .contains(&DeclaredGuarantee::ExtractsMainContent),
+            "`{name}` extraction scenario must declare extracts-main-content"
+        );
+    }
+}
+
+#[test]
+fn workspace_lockfiles_contain_no_late_2026_competitor_packages() {
+    let root = workspace_root();
+    let uv_lock = std::fs::read_to_string(root.join("uv.lock")).expect("read workspace uv.lock");
+    for forbidden in ["name = \"scrapling\"", "name = \"crawl4ai\""] {
+        assert!(
+            !uv_lock.contains(forbidden),
+            "workspace uv.lock must not contain competitor package `{forbidden}`"
+        );
+    }
+    let cargo_lock =
+        std::fs::read_to_string(root.join("Cargo.lock")).expect("read workspace Cargo.lock");
+    for forbidden in [
+        "name = \"lightpanda\"",
+        "name = \"firecrawl\"",
+        "name = \"webclaw\"",
+    ] {
+        assert!(
+            !cargo_lock.contains(forbidden),
+            "workspace Cargo.lock must not contain competitor package `{forbidden}`"
+        );
+    }
+}
+
+#[rstest]
+#[case::scrapling("scrapling", &["uv"])]
+#[case::crawl4ai("crawl4ai", &["uv"])]
+#[case::colly("colly", &["go"])]
+fn late_2026_crawl_competitor_passes_live_validate_against_proving_ground(
+    #[case] competitor: &str,
+    #[case] required_bins: &[&str],
+) {
+    let missing_bins: Vec<&str> = required_bins
+        .iter()
+        .copied()
+        .filter(|bin| resolve_executable_on_path(bin).is_none())
+        .collect();
+    if !missing_bins.is_empty() {
+        crate::skip_or_fail_missing_tool(
+            &format!("late-2026 competitor `{competitor}` validation"),
+            &format!("missing required executables {missing_bins:?} on PATH"),
+        );
+        return;
+    }
+
+    let root = workspace_root();
+    let dir = root.join("goodfetch-bench/competitors").join(competitor);
+    let loaded = load_competitor_dir(&dir, &root)
+        .unwrap_or_else(|err| panic!("competitor `{competitor}` manifest invalid: {err}"));
+    let supported_scenarios = loaded
+        .manifest
+        .scenarios
+        .values()
+        .filter(|cap| cap.supported)
+        .count();
+    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
+
+    for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
+        let mut req = ValidateRequest::for_target(competitor);
+        req.explicit_dir = Some(dir.clone());
+        req.workspace_root = Some(root.clone());
+        req.smoke_pages = 5;
+        req.guarantee_axis = guarantee_axis;
+        req.build_timeout = Duration::from_secs(600);
+        req.trial_timeout = Duration::from_secs(60);
+
+        let report = validate_competitor(&req).unwrap_or_else(|err| {
+            panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
+        });
+        assert!(
+            report.manifest_ok,
+            "competitor `{competitor}` manifest check failed: {:?}",
+            report.violations
+        );
+        assert!(
+            report.build_ok,
+            "competitor `{competitor}` build failed: {:?}",
+            report.violations
+        );
+        assert!(
+            report.passed,
+            "competitor `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
+            report.violations, report.scenarios
+        );
+        assert_eq!(
+            report.scenarios.len(),
+            expected_checks,
+            "expected {expected_checks} (supported scenarios x lifecycles) checks for `{competitor}`"
+        );
+        for sc in &report.scenarios {
+            assert!(
+                sc.same_work_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert!(
+                sc.oracle_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert!(
+                sc.guarantees_ok,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
+                sc.scenario, sc.lifecycle, sc.violations
+            );
+            assert_eq!(
+                sc.surviving_children, 0,
+                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
+                sc.scenario, sc.lifecycle
+            );
+        }
+    }
+}

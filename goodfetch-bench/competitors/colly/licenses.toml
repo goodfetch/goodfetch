@@ -1,0 +1,6 @@
+# License exceptions for the isolated Colly Go competitor side
+# (`github.com/gocolly/colly/v2@v2.3.0`, Apache-2.0; spec #4667, ticket #4670).
+# Colly and its Go module dependencies are permissive (Apache-2.0 / BSD / MIT)
+# and run strictly in an isolated Go binary outside the Goodfetch Rust workspace.
+
+package = []

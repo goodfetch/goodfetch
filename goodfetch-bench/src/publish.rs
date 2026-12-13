@@ -3317,6 +3317,7 @@ fn competitor_lock_packages<'a>(arm: &'a str, resolved_dir: &'a str) -> Vec<&'a 
             "puppeteer-stagehand" => {
                 vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"]
             }
+            "colly" => vec!["github.com/gocolly/colly/v2"],
             other => vec![other],
         },
     }
@@ -3332,11 +3333,29 @@ fn lockfile_pins_packages(
     match basename {
         "Cargo.lock" | "uv.lock" => toml_lock_pins_package(packages, lockfile_contents, version),
         "pnpm-lock.yaml" => pnpm_lock_pins_package(packages, lockfile_contents, version),
+        "go.sum" | "go.mod" => go_lock_pins_package(packages, lockfile_contents, version),
         _ => {
             toml_lock_pins_package(packages, lockfile_contents, version)
                 || pnpm_lock_pins_package(packages, lockfile_contents, version)
+                || go_lock_pins_package(packages, lockfile_contents, version)
         }
     }
+}
+
+fn go_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {
+    let v_prefixed = if version.starts_with('v') {
+        version.to_owned()
+    } else {
+        format!("v{version}")
+    };
+    lockfile_contents.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(module), Some(ver)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let clean_ver = ver.strip_suffix("/go.mod").unwrap_or(ver);
+        packages.contains(&module) && (clean_ver == version || clean_ver == v_prefixed)
+    })
 }
 
 fn toml_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &str) -> bool {

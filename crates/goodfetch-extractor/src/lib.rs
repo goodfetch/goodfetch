@@ -28,7 +28,7 @@ mod social;
 mod stream;
 mod structured_data;
 mod sync;
-mod tables;
+pub mod tables;
 mod whitespace;
 
 pub use canonical::{canonical_url, is_canonical_link};
@@ -36,6 +36,7 @@ pub use extractor::{Attempts, BuiltIn, Chosen, Extractor, Found};
 pub use formats::{
     CleanUp, Context, Document, Measured, Serialization, formats, fuzz_formats,
     main_content_length, main_content_length_of, measured_formats, measured_formats_of,
+    resolved_tables, resolved_tables_of,
 };
 pub use main_content::compile_selectors;
 pub use plan::{Demand, Plan, Product, Reader};

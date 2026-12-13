@@ -15,7 +15,7 @@ use crate::plan::{Demand, Plan, Reader};
 use crate::references::{Head, References, assets, references};
 use crate::shadow::compose_in_place;
 use crate::structured_data::{json_ld, microdata};
-use crate::tables::tables;
+use crate::tables::{ResolvedTable, TableGridOptions, read_tables, tables};
 use dom_query::NodeRef;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use goodfetch_protocol::page::{
@@ -483,6 +483,57 @@ fn main_length(
         merge_texts(&tree);
     }
     main_text_length(tree, document.url, extractor, work)
+}
+
+/// Reads the tables of `document` on the cleaned, composed tree (before
+/// Main content selection, ADR 0007 / Spec #4756), preserving ordinary
+/// [`Table`] rows and expanding grids only when `options.expand_grid` is
+/// `true`. Runs zero readability passes and is independent of Main content.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR 0138: the table read's one tree, for a caller that kept none of the page's"
+)]
+#[must_use]
+pub fn resolved_tables(
+    document: &Document<'_>,
+    options: &TableGridOptions,
+    context: &Context<'_>,
+) -> Vec<ResolvedTable> {
+    resolved_tables_from(document, options, context, || {
+        context.work.parse_html(Row::PageParses, document.html)
+    })
+}
+
+/// [`resolved_tables`] of `document` whose untouched tree, `kept`, a caller
+/// keeps for other reads: reads a copy of `kept` on `F1.tree_copies`, never
+/// a second HTML parse, and leaves `kept` unchanged.
+#[must_use]
+pub fn resolved_tables_of(
+    document: &Document<'_>,
+    kept: &ParsedHtml,
+    options: &TableGridOptions,
+    context: &Context<'_>,
+) -> Vec<ResolvedTable> {
+    resolved_tables_from(document, options, context, || {
+        context.work.copy_tree(Row::PageTreeCopies, kept)
+    })
+}
+
+fn resolved_tables_from(
+    document: &Document<'_>,
+    options: &TableGridOptions,
+    context: &Context<'_>,
+    tree_of: impl FnOnce() -> ParsedHtml,
+) -> Vec<ResolvedTable> {
+    let work = &context.work;
+    let tree = tree_of();
+    let removed = context
+        .clean_up
+        .is_some_and(|clean_up| clean_up.remove(&tree, document.url));
+    if compose_in_place(&tree, work) || removed {
+        merge_texts(&tree);
+    }
+    read_tables(&tree, options, work)
 }
 
 /// The fuzz target of the HTML entry point (ADR 0067): reads `data` as a

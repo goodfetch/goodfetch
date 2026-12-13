@@ -100,32 +100,6 @@
         "hostClass": "local-controlled"
       }
     },
-    "browser-actionability-guarded-2026-10-08T08-17-11-516Z-b3378c": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "browser-primitives-2026-10-07T20-49-14-368Z-51f1c1": {
       "role": "superseded",
       "reason": "browser primitives without provenance",
@@ -255,58 +229,6 @@
         "required": true,
         "priority": "P1",
         "hostClass": "reference"
-      }
-    },
-    "http-smoke-2026-10-08T07-48-27-175Z-975485": {
-      "role": "diagnostic",
-      "reason": "first end-to-end v2 run; resource probes stopped after the adapter finished, bug fixed before 471f40",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "40 verified attempts"
-        },
-        {
-          "scope": "resources",
-          "class": "none",
-          "note": "resource metrics zero due to a bug"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "http-smoke-2026-10-08T07-49-04-577Z-471f40": {
-      "role": "diagnostic",
-      "reason": "end-to-end check of the v2 engine after the probe fix; local-dev, uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "40 verified attempts"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
       }
     },
     "http-stress-2026-10-07T20-46-30-909Z-244931": {
@@ -513,33 +435,6 @@
         "hostClass": "reference"
       }
     },
-    "runtime-http-backends-2026-10-08T08-21-34-528Z-4c7aa1": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport",
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "runtime-native-qualified-2026-10-08T00-11-54-841Z-789d5e": {
       "role": "selected",
       "reason": "native Node versus Rust workflow, configuration shared via Arc",
@@ -564,53 +459,6 @@
         "required": true,
         "priority": "P0",
         "hostClass": "reference"
-      }
-    },
-    "runtime-native-qualified-2026-10-08T08-08-21-301Z-20a589": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "runtime-native-sustained-2026-10-07T23-16-32-399Z-86e997": {
-      "role": "diagnostic",
-      "reason": "native series started within the interrupted suite",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "interrupted suite"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
       }
     },
     "runtime-native-sustained-2026-10-07T23-21-59-298Z-bf6ecb": {
@@ -677,90 +525,6 @@
         "hostClass": "reference"
       }
     },
-    "runtime-recovery-qualified-2026-10-08T08-16-05-686Z-2b7b94": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "smoke-2026-10-07T20-20-24-226Z-9ebb47": {
-      "role": "smoke",
-      "reason": "first bring-up of the adapters, before source hashes and a common viewport",
-      "supersededBy": null,
-      "decisionIds": [],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "initial build"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "smoke-2026-10-07T20-25-09-459Z-c13e18": {
-      "role": "smoke",
-      "reason": "bring-up of the Stagehand backends, initial build",
-      "supersededBy": null,
-      "decisionIds": [],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "initial build"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "smoke-2026-10-07T20-39-24-868Z-382250": {
-      "role": "smoke",
-      "reason": "full bring-up of the backends, initial build",
-      "supersededBy": null,
-      "decisionIds": [],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "initial build"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "spider-http-transport-supported-2026-10-08T00-26-16-511Z-7ce401": {
       "role": "selected",
       "reason": "Spider on the supported HTTP variants",
@@ -773,32 +537,6 @@
           "scope": "contracts",
           "class": "A",
           "note": "60 verified rows"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "spider-http-transport-supported-2026-10-08T08-21-33-006Z-dc7f37": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
         }
       ],
       "noisyHost": false,
@@ -846,32 +584,6 @@
           "scope": "throughput",
           "class": "C",
           "note": "uncontrolled shared Mac; absolute figures not publishable"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "sqlite-readers-2026-10-08T08-20-58-320Z-de04ab": {
-      "role": "diagnostic",
-      "reason": "P3 parity suite: v2 campaign as data, same verified counts as the October 8 qualification",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-storage"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "count parity, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, loaded host"
         }
       ],
       "noisyHost": false,
@@ -1089,27 +801,6 @@
         "hostClass": null
       }
     },
-    "storage-smoke-2026-10-08T07-56-10-911Z-a8d1b9": {
-      "role": "diagnostic",
-      "reason": "non-regression check of the storage cell executor extracted in P3: same counts as the historical smoke",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-storage"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "44 verified, 4 unsupported, like 3b617d"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "workflow-pool-wakeup-2026-10-07T22-30-10-185Z-15ae16": {
       "role": "diagnostic",
       "reason": "notify called before initialization, campaign interrupted and excluded",
@@ -1204,100 +895,6 @@
         "required": true,
         "priority": "P1",
         "hostClass": "reference"
-      }
-    },
-    "browser-actionability-guarded-2026-10-08T11-07-42-702Z-2ee15e": {
-      "role": "diagnostic",
-      "reason": "historical guarded matrix replayed after the rework of the shared page scripts",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "guarded-conformance",
-          "class": "A",
-          "note": "162 verified cells like b21a28, uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-smoke-2026-10-08T10-56-57-786Z-5a5a6c": {
-      "role": "diagnostic",
-      "reason": "smoke of the driver-browser link at 20 ms, four drivers on the harness browser; calibration out of tolerance before the proxy fix",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "60 verified attempts, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "none",
-          "note": "timing metrics unavailable due to calibration"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-smoke-2026-10-08T11-00-10-023Z-b248a5": {
-      "role": "diagnostic",
-      "reason": "smoke of the driver-browser link at 20 ms, four drivers on the harness browser",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "60 verified attempts, uncommitted sources"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, one block, loaded host"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-actionability-extended-2026-10-08T11-32-42-565Z-3212a3": {
-      "role": "diagnostic",
-      "reason": "extended matrix, guard v1; sources modified during the run",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "invalid provenance"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
       }
     },
     "browser-actionability-extended-2026-10-08T11-48-53-712Z-6d3e14": {
@@ -1401,27 +998,6 @@
           "scope": "primitives-conformance",
           "class": "A",
           "note": "guarded drivers and native Playwright 30/30; natives without interception fail moved and retarget"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "runtime-native-qualified-2026-10-08T12-18-18-121Z-34efb7": {
-      "role": "diagnostic",
-      "reason": "qualification suite deliberately interrupted to free the machine",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "interrupted suite"
         }
       ],
       "noisyHost": false,
@@ -1586,162 +1162,6 @@
         "hostClass": "reference"
       }
     },
-    "browser-actionability-guarded-2026-10-08T15-54-48-293Z-238299": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "runtime-http-backends-2026-10-08T15-59-18-771Z-0e28ae": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "runtime-native-qualified-2026-10-08T15-45-51-341Z-b0577e": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "runtime-recovery-qualified-2026-10-08T15-53-42-532Z-e2e992": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-core-language"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "spider-http-transport-supported-2026-10-08T15-59-17-154Z-3ca944": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "sqlite-readers-2026-10-08T15-58-38-640Z-eb0d28": {
-      "role": "diagnostic",
-      "reason": "qualification suite replayed on committed sources: published counts reproduced",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-storage"
-      ],
-      "validity": [
-        {
-          "scope": "contracts",
-          "class": "A",
-          "note": "counts identical to the published runs"
-        },
-        {
-          "scope": "timings",
-          "class": "C",
-          "note": "local-dev, machine in use"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "browser-navigation-frames-files-2026-10-08T16-26-23-841Z-410d88": {
       "role": "diagnostic",
       "reason": "first navigation matrix: clicks lost toward the out-of-process iframe, drivers lacking the capability counted as failures",
@@ -1847,27 +1267,6 @@
         "hostClass": null
       }
     },
-    "http-incidents-2026-10-08T17-05-19-221Z-4848df": {
-      "role": "diagnostic",
-      "reason": "same matrix on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "http-incidents-2026-10-08T17-07-35-305Z-73011e": {
       "role": "superseded",
       "reason": "HTTP incidents: 429, 503, truncated or cut-off response, redirect loop, slow server",
@@ -1880,48 +1279,6 @@
           "scope": "incident-contract",
           "class": "A",
           "note": "Spider HTTP the only one producing false successes; no retry configured in the adapters"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "access-policy-2026-10-08T17-12-08-988Z-a84605": {
-      "role": "diagnostic",
-      "reason": "access matrix before the challenge fixture fix or on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "incomplete fixture or uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "access-policy-2026-10-08T17-13-44-790Z-ab211d": {
-      "role": "diagnostic",
-      "reason": "access matrix before the challenge fixture fix or on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "incomplete fixture or uncommitted sources"
         }
       ],
       "noisyHost": false,
@@ -1996,90 +1353,6 @@
         "hostClass": null
       }
     },
-    "access-policy-2026-10-08T17-23-02-739Z-3c0b7b": {
-      "role": "diagnostic",
-      "reason": "same matrix on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "http-incidents-2026-10-08T17-20-57-511Z-c21c56": {
-      "role": "diagnostic",
-      "reason": "same matrix on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-http-transport"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "tls-fingerprint-2026-10-08T17-35-35-196Z-050e48": {
-      "role": "diagnostic",
-      "reason": "TLS fixture development or uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "fixture still under development"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "tls-fingerprint-2026-10-08T17-40-56-581Z-c17f5a": {
-      "role": "diagnostic",
-      "reason": "TLS fixture development or uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "fixture still under development"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "tls-fingerprint-2026-10-08T17-42-02-124Z-1dec60": {
       "role": "superseded",
       "reason": "TLS (JA4) and HTTP/2 fingerprints of eight clients, session consistency; JA4 counted the GREASE of the signature algorithms",
@@ -2102,27 +1375,6 @@
         "hostClass": null
       }
     },
-    "runtime-faults-extended-2026-10-08T17-47-19-287Z-f1fb41": {
-      "role": "diagnostic",
-      "reason": "same matrix on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "runtime-faults-extended-2026-10-08T17-49-02-487Z-54a5e6": {
       "role": "selected",
       "reason": "write error, held lock and starved lock in the Node and Rust runtimes",
@@ -2135,27 +1387,6 @@
           "scope": "recovery",
           "class": "A",
           "note": "exact recovery on all three faults, in both runtimes"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-quality-dev-2026-10-08T17-55-15-573Z-caa1d9": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
         }
       ],
       "noisyHost": false,
@@ -2217,27 +1448,6 @@
         "hostClass": null
       }
     },
-    "light-engine-actionability-2026-10-08T18-05-49-043Z-f0bb5d": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "light-engine-actionability-2026-10-08T18-17-53-360Z-1d5ca3": {
       "role": "selected",
       "reason": "compatibility of Lightpanda 1.0.0 with the lab's drivers, scenarios and oracles",
@@ -2250,27 +1460,6 @@
           "scope": "engine-compatibility",
           "class": "A",
           "note": "false successes under guard on overlay and ambiguous target; iframes, popups, download missing"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "light-engine-compat-guarded-2026-10-08T18-04-38-930Z-569382": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
         }
       ],
       "noisyHost": false,
@@ -2301,27 +1490,6 @@
         "hostClass": null
       }
     },
-    "light-engine-compat-native-2026-10-08T18-04-04-641Z-9c880a": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "light-engine-compat-native-2026-10-08T18-16-40-008Z-f659d1": {
       "role": "selected",
       "reason": "compatibility of Lightpanda 1.0.0 with the lab's drivers, scenarios and oracles",
@@ -2334,27 +1502,6 @@
           "scope": "engine-compatibility",
           "class": "A",
           "note": "false successes under guard on overlay and ambiguous target; iframes, popups, download missing"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "light-engine-navigation-2026-10-08T18-09-44-266Z-9355b8": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
         }
       ],
       "noisyHost": false,
@@ -2385,27 +1532,6 @@
         "hostClass": null
       }
     },
-    "light-engine-primitives-2026-10-08T18-07-32-791Z-e50594": {
-      "role": "diagnostic",
-      "reason": "same campaign on uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "light-engine-primitives-2026-10-08T18-19-11-980Z-d7f0e3": {
       "role": "selected",
       "reason": "compatibility of Lightpanda 1.0.0 with the lab's drivers, scenarios and oracles",
@@ -2418,69 +1544,6 @@
           "scope": "engine-compatibility",
           "class": "A",
           "note": "false successes under guard on overlay and ambiguous target; iframes, popups, download missing"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "ai-replay-repair-2026-10-08T18-32-22-360Z-37ef9d": {
-      "role": "diagnostic",
-      "reason": "previous version of the replay or uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-ai-layer"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "replay validated step by step or uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "ai-replay-repair-2026-10-08T18-33-18-796Z-20040a": {
-      "role": "diagnostic",
-      "reason": "previous version of the replay or uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-ai-layer"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "replay validated step by step or uncommitted sources"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "ai-replay-repair-2026-10-08T18-34-35-116Z-9d2545": {
-      "role": "diagnostic",
-      "reason": "previous version of the replay or uncommitted sources",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-ai-layer"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "replay validated step by step or uncommitted sources"
         }
       ],
       "noisyHost": false,
@@ -2575,48 +1638,6 @@
           "scope": "isolation-contract",
           "class": "A",
           "note": "per-session markers"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "identity-coherence-2026-10-08T19-01-12-225Z-2b3452": {
-      "role": "diagnostic",
-      "reason": "oracle from before the favicon-load fix, or interrupted run",
-      "supersededBy": "identity-coherence-2026-10-08T19-08-09-611Z-deb797",
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "oracle fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "policy-fixtures-2026-10-08T19-06-24-241Z-00a1ff": {
-      "role": "diagnostic",
-      "reason": "oracle from before the favicon-load fix, or interrupted run",
-      "supersededBy": "policy-fixtures-2026-10-08T19-11-08-127Z-31838d",
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "oracle fixed afterwards"
         }
       ],
       "noisyHost": false,
@@ -2845,48 +1866,6 @@
         "hostClass": null
       }
     },
-    "durable-admission-recovery-2026-10-08T19-44-42-896Z-88a50f": {
-      "role": "diagnostic",
-      "reason": "timer-triggered crash: no in-flight submission, idempotent path not exercised",
-      "supersededBy": "durable-admission-recovery-2026-10-08T19-50-26-865Z-f4c814",
-      "decisionIds": [
-        "D-durable-runtime"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "harness fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-admission-recovery-2026-10-08T19-49-28-380Z-2249bb": {
-      "role": "diagnostic",
-      "reason": "fault carried by a rejected submission: one block without a crash",
-      "supersededBy": "durable-admission-recovery-2026-10-08T19-50-26-865Z-f4c814",
-      "decisionIds": [
-        "D-durable-runtime"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "harness fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "extraction-rendered-test-2026-10-08T20-14-39-618Z-9f5f67": {
       "role": "selected",
       "reason": "frozen real pages (WCXB test) rendered by Chrome and Lightpanda through the archive proxy, rs-trafilatura extraction",
@@ -2912,72 +1891,6 @@
         "required": true,
         "priority": "P2",
         "hostClass": "local-controlled"
-      }
-    },
-    "extraction-rendered-test-2026-10-08T19-58-30-657Z-5e2d46": {
-      "role": "diagnostic",
-      "reason": "a page without a URL made the article cell fail",
-      "supersededBy": "extraction-rendered-test-2026-10-08T20-14-39-618Z-9f5f67",
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "harness fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-rendered-test-2026-10-08T20-01-54-598Z-94e927": {
-      "role": "diagnostic",
-      "reason": "HSTS-preloaded hosts refused: 47 pages not rendered by Chrome",
-      "supersededBy": "extraction-rendered-test-2026-10-08T20-14-39-618Z-9f5f67",
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "harness fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-rendered-test-2026-10-08T20-09-03-136Z-e2e504": {
-      "role": "diagnostic",
-      "reason": "prediction files overwritten from one engine to the next",
-      "supersededBy": "extraction-rendered-test-2026-10-08T20-14-39-618Z-9f5f67",
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "harness fixed afterwards"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
       }
     },
     "ai-real-models-2026-10-08T22-15-04-120Z-d70ce2": {
@@ -3023,27 +1936,6 @@
           "scope": "cost",
           "class": "A",
           "note": "gateway cost per call"
-        }
-      ],
-      "noisyHost": false,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "interface-arena-2026-10-08T22-31-38-074Z-164ce5": {
-      "role": "diagnostic",
-      "reason": "surface without status messages, booking judged before confirmation, code mode without a trace",
-      "supersededBy": "interface-arena-2026-10-08T23-05-03-060Z-3c8d7c",
-      "decisionIds": [
-        "D-agent-interface"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "surface and harness fixed afterwards"
         }
       ],
       "noisyHost": false,
@@ -3211,377 +2103,6 @@
         "hostClass": null
       }
     },
-    "browser-actionability-2026-10-09T01-35-38-133Z-4f26ee": {
-      "role": "diagnostic",
-      "reason": "quiet-Mac attempt on the night of October 9: the load from the previous run was still weighing on the host check",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-admission-2026-10-09T01-43-15-214Z-b33154": {
-      "role": "diagnostic",
-      "reason": "quiet-Mac attempt on the night of October 9: the load from the previous run was still weighing on the host check",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-scheduling"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-scheduler-2026-10-09T01-43-56-857Z-9bc434": {
-      "role": "diagnostic",
-      "reason": "quiet-Mac attempt on the night of October 9: the load from the previous run was still weighing on the host check",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-scheduling"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-rtt-300-2026-10-09T01-44-43-239Z-227942": {
-      "role": "diagnostic",
-      "reason": "quiet-Mac attempt on the night of October 9: the load from the previous run was still weighing on the host check",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "identity-coherence-2026-10-09T03-25-12-726Z-1d0f33": {
-      "role": "diagnostic",
-      "reason": "overnight attempt: stuck for four hours on one cell after sleep, stopped",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-rendered-test-2026-10-09T07-09-49-148Z-47c43d": {
-      "role": "diagnostic",
-      "reason": "quiet-Mac attempt on the night of October 9: the load from the previous run was still weighing on the host check",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-actionability-2026-10-09T07-33-25-223Z-7b774b": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-admission-2026-10-09T07-46-17-059Z-d1cc6d": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-scheduling"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-scheduler-2026-10-09T07-48-29-046Z-096d7c": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-scheduling"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-rtt-300-2026-10-09T07-50-45-589Z-aee2ed": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "identity-coherence-2026-10-09T09-33-41-302Z-dd8aea": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-rendered-test-2026-10-09T09-48-01-813Z-3956bc": {
-      "role": "diagnostic",
-      "reason": "attempt on the morning of October 9: Mac above the thresholds (photo analysis, Docker VM, display)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts, explicit failures only"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "local-dev class, not local-controlled"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-actionability-2026-10-09T10-30-44-869Z-4b981d": {
-      "role": "diagnostic",
-      "reason": "launched at the project owner's request on the afternoon of October 9, Mac in use (photo analysis, display, video)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts"
-        },
-        {
-          "scope": "timing",
-          "class": "B",
-          "note": "local-dev; indicative only"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "durable-admission-2026-10-09T10-45-50-403Z-73bb4f": {
-      "role": "diagnostic",
-      "reason": "launched at the project owner's request on the afternoon of October 9, Mac in use (photo analysis, display, video)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-durable-runtime",
-        "D-scheduling"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts"
-        },
-        {
-          "scope": "timing",
-          "class": "B",
-          "note": "local-dev; indicative only"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
     "durable-scheduler-2026-10-09T10-48-01-989Z-994cf4": {
       "role": "diagnostic",
       "reason": "launched at the project owner's request on the afternoon of October 9, Mac in use (photo analysis, display, video)",
@@ -3615,59 +2136,6 @@
       "supersededBy": null,
       "decisionIds": [
         "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts"
-        },
-        {
-          "scope": "timing",
-          "class": "B",
-          "note": "local-dev; indicative only"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "identity-coherence-2026-10-09T12-32-42-162Z-b13f9b": {
-      "role": "diagnostic",
-      "reason": "launched at the project owner's request on the afternoon of October 9, Mac in use (photo analysis, display, video)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-identity"
-      ],
-      "validity": [
-        {
-          "scope": "contract",
-          "class": "A",
-          "note": "exact counts"
-        },
-        {
-          "scope": "timing",
-          "class": "B",
-          "note": "local-dev; indicative only"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "extraction-rendered-test-2026-10-09T12-36-28-804Z-4a6e50": {
-      "role": "diagnostic",
-      "reason": "launched at the project owner's request on the afternoon of October 9, Mac in use (photo analysis, display, video)",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-light-engine",
-        "D-extraction"
       ],
       "validity": [
         {
@@ -4394,79 +2862,6 @@
         "hostClass": "reference"
       }
     },
-    "browser-driver-rtt-0-2026-10-09T22-38-04-681Z-80ec2d": {
-      "role": "diagnostic",
-      "reason": "1 clean block out of 8: the block check counted the load of the campaign itself; intermittent unrelated Swift compilation",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "browser-driver-contract",
-          "class": "A",
-          "note": "fixture oracle"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "noisy blocks"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": true,
-        "priority": "P0",
-        "hostClass": "local-controlled"
-      }
-    },
-    "browser-driver-rtt-20-2026-10-09T22-44-56-910Z-d2290c": {
-      "role": "diagnostic",
-      "reason": "host downgraded to local-dev at start: unrelated Swift compilation, per-CPU load up to 10.7",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "browser-driver-contract",
-          "class": "A",
-          "note": "fixture oracle"
-        },
-        {
-          "scope": "timing",
-          "class": "none",
-          "note": "noisy blocks"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": true,
-        "priority": "P0",
-        "hostClass": "local-controlled"
-      }
-    },
-    "browser-driver-rtt-100-2026-10-09T23-11-43-928Z-24e4bc": {
-      "role": "diagnostic",
-      "reason": "deliberately interrupted: noisy host, block check being fixed",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "incomplete run"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": true,
-        "priority": "P0",
-        "hostClass": "local-controlled"
-      }
-    },
     "browser-driver-rtt-0-2026-10-09T23-21-22-913Z-2bbed1": {
       "role": "selected",
       "reason": "drivers at 0 ms, quiet Mac, 8 clean blocks out of 8",
@@ -4701,90 +3096,6 @@
         "required": true,
         "priority": "P2",
         "hostClass": "reference"
-      }
-    },
-    "browser-driver-rtt-300-2026-10-10T01-04-50-782Z-3343c8": {
-      "role": "diagnostic",
-      "reason": "downgraded to local-dev at start (project owner's Chrome at the threshold); redone",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "downgraded to local-dev at start (project owner's Chrome at the threshold); redone"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-rtt-20-2026-10-09T23-28-21-184Z-83a4db": {
-      "role": "diagnostic",
-      "reason": "downgraded to local-dev: started right after the previous run, load average still high; redone",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "downgraded to local-dev: started right after the previous run, load average still high; redone"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-rtt-100-2026-10-09T23-52-12-693Z-6ed03d": {
-      "role": "diagnostic",
-      "reason": "interrupted to restart the series with a wait before each campaign",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "interrupted to restart the series with a wait before each campaign"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
-      }
-    },
-    "browser-driver-rtt-0-2026-10-09T23-15-18-219Z-87ac7c": {
-      "role": "diagnostic",
-      "reason": "interrupted before the series was resumed",
-      "supersededBy": null,
-      "decisionIds": [
-        "D-browser-driver"
-      ],
-      "validity": [
-        {
-          "scope": "all",
-          "class": "none",
-          "note": "interrupted before the series was resumed"
-        }
-      ],
-      "noisyHost": true,
-      "rerun": {
-        "required": false,
-        "priority": null,
-        "hostClass": null
       }
     },
     "extraction-rerun-wcxb-test-2026-10-10T15-13-38-928Z-b8a0cb": {

@@ -20,7 +20,6 @@ mod allure;
 mod api_baseline;
 mod api_check;
 mod artifacts;
-mod base_console;
 mod bisect;
 mod browser_releases;
 mod budgets;

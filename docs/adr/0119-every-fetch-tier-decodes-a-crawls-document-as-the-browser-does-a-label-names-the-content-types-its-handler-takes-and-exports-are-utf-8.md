@@ -151,3 +151,11 @@ Decided in [Decoding a response the same way on every tier](https://github.com/g
   - a snippet with a Label that takes PDFs and one that forces Shift_JIS.
 
   The pitfall rows H16, H17, H25 and D04 are now Handled.
+
+## Type admission, file reads and row identity (2026-12-12)
+
+[#4755](https://github.com/goodfetch/goodfetch/issues/4755) qualifies the November file and row decisions. Reject an unlisted declared type at the response head on eligible crawl paths, including browser-fetch. A declared `application/octet-stream` remains declared even on a PDF path. Without a usable type, use at most the first 1,024 decoded bytes for classification and refuse as soon as possible. The transport may have read more. Keep character decoding separate. An unresolved offline encoding requires explicit input or an error. Conversion never launches a browser to guess.
+
+- Share one analysis across every requested view of a selected file, including optional OCR. Count each container traversal once and each independently selected member once. Internal Office parts belong to their file's parse. Apply cumulative expansion and allocation limits through nesting. Initialize no unselected reader, model or Plugin. Preserve the F1 ceilings.
+- Supported files can supply text and Markdown through `formats` without a DOM. Reject incompatible representations together, including PDF Markdown combined with raw HTML. DOM calls remain unavailable. A file that cannot be opened fails explicitly. A recoverable partial read retains readable pages, original positions and omission reasons. Missing text cannot silently enable OCR or shift later citations.
+- Supplied CSV or XML conversion returns values without storage. Only an explicit crawl declaration stages one Record per logical row or selected node, in source order. Retain the parent observation and occurrence even for identical rows. Failed attempts commit no independent rows. The ordinary pages Dataset remains URL-keyed.

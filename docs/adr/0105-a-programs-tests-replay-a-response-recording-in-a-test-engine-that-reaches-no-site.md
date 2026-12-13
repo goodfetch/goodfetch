@@ -139,3 +139,7 @@ ADR 0085 handed `page.clock`, `routeFromHAR` and `routeWebSocket` to this decisi
 - **Area 6 (Collection)** builds recording and replaying in the engine beside the Response cache and the WARC output: matching, misses, the `warcinfo` record, credential removal, replayed pages' time and randomness, Politeness and robots.txt under replay, Provenance and Usage. **Area 11 (Client surfaces)** builds the start option and its reading and writing on the program's machine, the testing kits' values, `runHandler`, `runHook`, the Scripted model's codes, `fakeError` and Rust's `fake` constructors. Each lists this ADR.
 - **TESTING.md** gains testing kit conformance cases.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `recording` and `testing` files for each language, and golden scenario 10's tests in its `testing` snippets.
+
+## Scope of the Testing kit (2026-12-12)
+
+The exclusions in the November note stand. The program chooses its runner and any additional tools for reporting, suite distribution, watch and UI modes, development server startup, component testing and test-writing agents. A runner need not provide each facility itself. Goodfetch’s conformance tools remain internal.

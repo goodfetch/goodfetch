@@ -261,3 +261,7 @@ Under ADR 0079's rule, the call raises when it cannot keep its promise, and AI w
   - [API sketch: type-checked stubs and golden scenarios](https://github.com/goodfetch/goodfetch/issues/483) writes golden scenario 11's programs.
   - The map's fog item "A call scope for Limits" gets nothing from scenario 11, whose whole program is one task in its own Run; scenario 08's model cap is [Capping a crawl's model use without stopping its Run](https://github.com/goodfetch/goodfetch/issues/513)'s (ADR 0107).
 - **The `prototype/sdk-api` sketch** holds these signatures in its `agent` files for each language. The pain coverage matrix closes P04's Agent part as API.
+
+## What would justify a different default (2026-12-12)
+
+The November proposal for `agent.loop` keeps `steps` first and reserves `program` for work after Code mode, under the same bounds and Effect journal. Only a separate owner decision after the complete, independently graded Evaluation above can change the default. The alternative must verify more tasks with zero false successes and no safety violations. This decision starts no Evaluation.

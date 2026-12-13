@@ -65,7 +65,7 @@ use serde_json::{Map, Value, json};
 
 use self::forwarder::{
     DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
-    spawn_forwarder,
+    prepare_forwarder,
 };
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
@@ -1800,17 +1800,15 @@ impl State {
         register: bool,
     ) -> Arc<dyn PartitionRouter> {
         let run_id = target.local_run_id.clone();
-        if let Some(previous) = self.active_forwarders.lock().remove(&run_id) {
-            previous.cancel();
-        }
-        let (router, handle) = spawn_forwarder(
+        let prepared = prepare_forwarder(
             target,
             Some(Arc::clone(self)),
             self.runtime.clone(),
             peer,
             context,
         );
-        let replaced = {
+        let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
+        let previous = {
             let mut forwarders = self.active_forwarders.lock();
             if !forwarders.contains_key(&run_id) && forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
                 forwarders.retain(|_, existing| {
@@ -1828,12 +1826,10 @@ impl State {
                     forwarders.remove(&victim);
                 }
             }
-            forwarders.insert(run_id.clone(), handle)
+            forwarders.insert(run_id.clone(), Arc::clone(prepared.handle()))
         };
-        if let Some(previous) = replaced {
-            previous.cancel();
-        }
-        let router: Arc<dyn PartitionRouter> = router;
+        let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
+        prepared.spawn(previous_exit);
         if register {
             self.runtime.register_router(run_id, Arc::clone(&router));
         }
@@ -6115,8 +6111,9 @@ mod tests {
                 .contains_key(&prep_rec.map.slots[0].run_id),
             "unexpired prepared entry must remain intact"
         );
-        assert!(
-            !*live_fwd_cancel_rx.borrow(),
+        assert_eq!(
+            *live_fwd_cancel_rx.borrow(),
+            forwarder::ForwarderStop::Running,
             "live forwarder must NEVER be cancelled on cache eviction"
         );
         assert!(
@@ -6174,8 +6171,9 @@ mod tests {
                 .is_some(),
             "all-protected registry must NOT force-evict oldest protected crawl"
         );
-        assert!(
-            !*oldest_fwd_cancel_rx.borrow(),
+        assert_eq!(
+            *oldest_fwd_cancel_rx.borrow(),
+            forwarder::ForwarderStop::Running,
             "all-protected registry must NOT cancel live forwarder"
         );
         drop(held_maps);
@@ -6870,5 +6868,306 @@ mod tests {
             );
             assert!(reg.pending_partition_starts.contains_key(&fresh_id));
         }
+    }
+
+    /// Regression for #4478 (Disprove R2 #3): replacing an active forwarder on
+    /// `run.resume` while links remain unacked in the outbox must hand off
+    /// cleanly via `ForwarderStop::Replaced` + exit-barrier without calling
+    /// `report_incomplete_outcome(..., "cancelled")` or poisoning Lead's
+    /// `incomplete_forwards`, while the replacement forwarder recovers and
+    /// delivers 100% of those links.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives real crawl.start -> run.pause -> run.resume with pending outbox links to verify clean forwarder replacement"
+    )]
+    async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_incomplete_forwards()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+        use crate::handoff::ReportIncompleteForwardRequest;
+
+        let env = TestEnv::new();
+        let site = MemorySite::new(|url: &goodfetch_frontier::Url| {
+            if url.as_str() == "https://stay.test/1" {
+                Page::html(
+                    "<html><body>\
+                     <a href=\"https://beta.test/1\">1</a>\
+                     <a href=\"https://beta.test/2\">2</a>\
+                     <a href=\"https://beta.test/3\">3</a>\
+                     </body></html>",
+                )
+            } else {
+                Page::html("<html><body>ok</body></html>")
+            }
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        register_resume_context_observer(&state);
+
+        let allow_delivery = Arc::new(Mutex::new(false));
+        let allow_delivery_peer = Arc::clone(&allow_delivery);
+        let failed_attempts = Arc::new(Mutex::new(0_usize));
+        let failed_attempts_peer = Arc::clone(&failed_attempts);
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let reported_incomplete =
+            Arc::new(Mutex::new(Vec::<ReportIncompleteForwardRequest>::new()));
+        let reported_incomplete_peer = Arc::clone(&reported_incomplete);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "lead",
+            move |method, payload| {
+                if method == PEER_FORWARD_LINKS {
+                    let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                    if !*allow_delivery_peer.lock() {
+                        *failed_attempts_peer.lock() += 1;
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "target transiently unavailable before resume",
+                        ));
+                    }
+                    delivered_peer
+                        .lock()
+                        .extend(req.links.iter().map(|l| l.url.clone()));
+                    return Ok(serde_json::to_value(ForwardLinksResponse {
+                        accepted: req.links.len(),
+                        rerouted: 0,
+                        credits_granted: u32::try_from(req.links.len()).unwrap(),
+                        current_map_epoch: req.partition_map_epoch,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            move |method, payload| {
+                if method == PEER_REPORT_INCOMPLETE_FORWARD {
+                    let req: ReportIncompleteForwardRequest =
+                        serde_json::from_value(payload.clone()).unwrap();
+                    reported_incomplete_peer.lock().push(req);
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (engine, dependencies) =
+            build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::system(), 73);
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            let crawl_id = RunId::parse("resume-replace").unwrap();
+            let p0 = RunId::parse("resume-replace-p0").unwrap();
+            let p1 = RunId::parse("resume-replace-p1").unwrap();
+            let mut map = PartitionMap::new(
+                1,
+                vec![
+                    PartitionSlot {
+                        partition: 0,
+                        member: "lead".to_owned(),
+                        run_id: p0.clone(),
+                        peer_address: "lead:9671".to_owned(),
+                    },
+                    PartitionSlot {
+                        partition: 1,
+                        member: "worker-1".to_owned(),
+                        run_id: p1,
+                        peer_address: "worker-1:9671".to_owned(),
+                    },
+                ],
+            );
+            map.domain_overrides.insert("stay.test".to_owned(), 0);
+            map.domain_overrides.insert("hold.test".to_owned(), 0);
+            map.domain_overrides.insert("beta.test".to_owned(), 1);
+            let record = PartitionedCrawlRecord {
+                crawl_id: crawl_id.clone(),
+                map: map.clone(),
+                created_at: 300,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(record);
+            state_driver
+                .insert_prepared(PreparedPartition {
+                    crawl_id: crawl_id.clone(),
+                    partition: 0,
+                    run_id: p0.clone(),
+                    map,
+                    initial_seeds: vec![
+                        serde_json::from_value(
+                            json!({ "url": "https://hold.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/2", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/3", "label": "page" }),
+                        )
+                        .unwrap(),
+                    ],
+                    initial_held_domains: vec!["hold.test".to_owned()],
+                })
+                .unwrap();
+
+            let start = send_rpc(
+                &mut writer,
+                &mut lines,
+                "1",
+                "crawl.start",
+                json!({
+                    "run_id": p0.as_str(),
+                    "detached": true,
+                    "seeds": [
+                        { "url": "https://stay.test/1", "label": "page" },
+                        { "url": "https://hold.test/1", "label": "page" }
+                    ],
+                    "extraction": { "formats": { "text": true }, "follow": "scope" },
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                        "frontier": { "learning": false },
+                        "crawl": { "scope": { "strategy": "all" } },
+                        "network": {
+                            "resolve": goodfetch_memory_site::resolve(["stay.test", "hold.test", "beta.test"])
+                        },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 2, "delay": 0 }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+            let first_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&p0)
+                .cloned()
+                .expect("initial forwarder must be attached");
+
+            // Wait until `stay.test/1` has discovered all 3 `beta.test` links
+            // and the first forwarder has persisted + attempted delivery.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while *failed_attempts.lock() == 0 || first_handle.pending_count() < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "first forwarder did not buffer+retry 3 links (failed_attempts={}, pending={}, terminal={:?})",
+                    *failed_attempts.lock(),
+                    first_handle.pending_count(),
+                    first_handle.terminal_error(),
+                );
+            });
+
+            let pause = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "run.pause",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+            assert!(pause.get("result").is_some(), "run.pause failed: {pause}");
+
+            let resume = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "run.resume",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+            assert!(
+                resume.get("result").is_some(),
+                "run.resume failed: {resume}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !first_handle.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("replaced forwarder must exit promptly");
+
+            *allow_delivery.lock() = true;
+
+            let second_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&p0)
+                .cloned()
+                .expect("replacement forwarder must be active");
+            assert!(!Arc::ptr_eq(&first_handle, &second_handle));
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while delivered.lock().len() < 3 || second_handle.pending_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("replacement forwarder must recover and deliver all 3 outbox links");
+
+            assert_eq!(delivered.lock().len(), 3);
+            assert!(
+                first_handle.terminal_error().is_none(),
+                "replaced forwarder must not record a cancelled terminal error: {:?}",
+                first_handle.terminal_error()
+            );
+            assert!(
+                second_handle.terminal_error().is_none(),
+                "replacement forwarder must not record a terminal error: {:?}",
+                second_handle.terminal_error()
+            );
+            assert!(
+                reported_incomplete.lock().is_empty(),
+                "forwarder replacement must NOT report incomplete_forward to Lead: {:?}",
+                *reported_incomplete.lock()
+            );
+            let stored = state_driver.get_known(&crawl_id).unwrap();
+            assert!(
+                stored.incomplete_forwards.is_empty(),
+                "Lead crawl record incomplete_forwards must NOT be poisoned: {:?}",
+                stored.incomplete_forwards
+            );
+
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                "4",
+                "run.abort",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
     }
 }

@@ -1883,7 +1883,7 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
                 clock: &clock,
                 starter: &starter,
                 handle: &handle,
-                cancel_rx: &mut cancel_rx,
+                stop_rx: &mut cancel_rx,
             };
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),

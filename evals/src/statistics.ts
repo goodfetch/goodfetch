@@ -2,15 +2,48 @@
 // pass^k, rule-of-three zero-claim upper bound, and seeded block-bootstrap
 // paired-difference regression in percentage points.
 
-/** Seeded mulberry32 PRNG in [0, 1). */
-export function random(seed: number): () => number {
-  let state = seed >>> 0;
+const MASK_64 = 0xffff_ffff_ffff_ffffn;
+const DOUBLE_UNIT = 9_007_199_254_740_992; // 2^53
+
+function rotl64(value: bigint, shift: bigint): bigint {
+  return ((value << shift) | (value >> (64n - shift))) & MASK_64;
+}
+
+function nextSplitMix64(state: { value: bigint }): bigint {
+  state.value = (state.value + 0x9e37_79b9_7f4a_7c15n) & MASK_64;
+  let z = state.value;
+  z = ((z ^ (z >> 30n)) * 0xbf58_476d_1ce4_e5b9n) & MASK_64;
+  z = ((z ^ (z >> 27n)) * 0x94d0_49bb_1331_11ebn) & MASK_64;
+  return (z ^ (z >> 31n)) & MASK_64;
+}
+
+function seedToUint64(seed: number | bigint): bigint {
+  if (typeof seed === "bigint") {
+    return BigInt.asUintN(64, seed);
+  }
+  if (!Number.isFinite(seed)) {
+    throw new Error("a PRNG seed must be a finite number or bigint");
+  }
+  return BigInt.asUintN(64, BigInt(Math.trunc(seed)));
+}
+
+/** Seeded deterministic 64-bit xoshiro256** PRNG (seeded via SplitMix64) in [0, 1). */
+export function random(seed: number | bigint): () => number {
+  const splitMix = { value: seedToUint64(seed) };
+  let s0 = nextSplitMix64(splitMix);
+  let s1 = nextSplitMix64(splitMix);
+  let s2 = nextSplitMix64(splitMix);
+  let s3 = nextSplitMix64(splitMix);
   return () => {
-    state += 0x6d_2b_79_f5;
-    let value = state;
-    value = Math.imul(value ^ (value >>> 15), value | 1);
-    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+    const result = (rotl64((s1 * 5n) & MASK_64, 7n) * 9n) & MASK_64;
+    const t = (s1 << 17n) & MASK_64;
+    s2 ^= s0;
+    s3 ^= s1;
+    s1 ^= s2;
+    s0 ^= s3;
+    s2 ^= t;
+    s3 = rotl64(s3, 45n);
+    return Number(result >> 11n) / DOUBLE_UNIT;
   };
 }
 
@@ -176,14 +209,23 @@ export interface Regression {
   readonly deltaPp: number;
 }
 
-const MINIMUM_TASKS = 5;
+/** Non-inferiority sample floor enforced by release Evaluation gates (spec #4665). */
+export const RELEASE_MINIMUM_TASKS = 59;
 
 /** Seeded block-bootstrap paired-difference regression in percentage points. */
 export function regression(
   tasks: readonly PairedTask[],
-  options: { readonly delta: number; readonly seed: number; readonly alpha?: number | undefined },
+  options: {
+    readonly delta: number;
+    readonly seed: number;
+    readonly alpha?: number | undefined;
+    readonly minimumTasks?: number | undefined;
+  },
 ): Regression {
-  const { delta, seed, alpha = 0.05 } = options;
+  const { delta, seed, alpha = 0.05, minimumTasks = RELEASE_MINIMUM_TASKS } = options;
+  if (!Number.isInteger(minimumTasks) || minimumTasks < 1) {
+    throw new Error(`minimumTasks must be a positive integer, not ${minimumTasks}`);
+  }
   const differences = tasks.map(
     (task) =>
       100 * (task.run.verified / task.run.trials - task.baseline.verified / task.baseline.trials),
@@ -193,7 +235,7 @@ export function regression(
   }
   const { estimate, ci } = blockBootstrap(differences, { seed, alpha });
   const outcome: RegressionOutcome =
-    differences.length < MINIMUM_TASKS
+    differences.length < minimumTasks
       ? "insufficient-n"
       : ci[1] < -delta
         ? "fails"

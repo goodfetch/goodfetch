@@ -33,6 +33,7 @@ import {
   type Submission,
   type ToolStatus,
 } from "./proving-ground.ts";
+import { RELEASE_MINIMUM_TASKS } from "./statistics.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -113,6 +114,9 @@ export interface RunSkillEvaluationsOptions {
   readonly agents: readonly SkillAgent[];
   readonly tierModels: Readonly<Record<SkillModelTier, string | null>>;
   readonly maxBudgetUsdPerTrial?: number | undefined;
+  readonly releaseGate?: boolean | undefined;
+  readonly taskCount?: number | undefined;
+  readonly minimumTasks?: number | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly caps?: LiveCapsTable | undefined;
   readonly provingGroundAddress?: string | undefined;
@@ -367,6 +371,22 @@ function partitionTiers(
 export async function runSkillEvaluations(
   options: RunSkillEvaluationsOptions,
 ): Promise<SkillEvaluationsOutcome> {
+  if (options.releaseGate === true) {
+    const minimumTasks = options.minimumTasks ?? RELEASE_MINIMUM_TASKS;
+    if (!Number.isInteger(minimumTasks) || minimumTasks < 1) {
+      throw new EvalError(
+        "invalid_document",
+        `minimumTasks must be a positive integer, not ${minimumTasks}`,
+      );
+    }
+    const taskCount = options.taskCount ?? 0;
+    if (taskCount < minimumTasks) {
+      throw new EvalError(
+        "insufficient_sample_floor",
+        `skills release gate requires at least ${minimumTasks} tasks (got ${taskCount}); release Evaluation gates fail closed below N = ${RELEASE_MINIMUM_TASKS}`,
+      );
+    }
+  }
   const caps = options.caps ?? loadCapsTable();
   const maxBudgetUsd = options.maxBudgetUsdPerTrial ?? 2;
   const { runnable, inconclusive } = partitionTiers(options.tierModels, caps);

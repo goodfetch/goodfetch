@@ -136,3 +136,23 @@ test("reports overall inconclusive (exit 75) when no target tier has a free-tier
   expect(result.exitCode).toBe(75);
   expect(result.inconclusiveTiers).toEqual(["small", "mid", "large"]);
 });
+
+test("releaseGate rejects 58-task inputs fail-closed with zero calls", async () => {
+  let called = 0;
+  await expect(
+    runSkillEvaluations({
+      env: { GOODFETCH_LIVE_SKILLS: "1", AI_GATEWAY_API_KEY: FAKE_GATEWAY_KEY },
+      products: ["collie"],
+      agents: ["claude-code"],
+      tierModels: { small: "openai/gpt-5.4-nano", mid: null, large: null },
+      releaseGate: true,
+      taskCount: 58,
+      writeLog: () => {},
+      runAgentTrial: async () => {
+        called += 1;
+        return { oracleVerified: true, skillUsed: true, dollars: 0.001 };
+      },
+    }),
+  ).rejects.toThrow(/at least 59 tasks/i);
+  expect(called).toBe(0);
+});

@@ -5,6 +5,7 @@
 // a Proving ground is attached, and reporting honest cost (`number | "unknown"`).
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EvalError } from "./errors.ts";
 import {
   INCONCLUSIVE_EXIT_CODE,
   loadCapsTable,
@@ -14,6 +15,7 @@ import {
 } from "./live-gate.ts";
 import { provingGround, type ProvingGround } from "./proving-ground.ts";
 import {
+  RELEASE_MINIMUM_TASKS,
   passK,
   regression,
   wilson,
@@ -51,6 +53,8 @@ export interface EvaluationSizeSpec {
   readonly size: EvaluationSize;
   readonly trialsPerTask: 3;
   readonly seedSplit: SeedSplit;
+  readonly releaseGate: boolean;
+  readonly minimumTasks: number;
   readonly defaultModels: readonly string[];
   readonly maxInputTokensPerTrial: number;
   readonly maxOutputTokensPerTrial: number;
@@ -62,6 +66,8 @@ export const EVALUATION_SIZES: Readonly<Record<EvaluationSize, EvaluationSizeSpe
     size: "eval-pr",
     trialsPerTask: 3,
     seedSplit: "development",
+    releaseGate: false,
+    minimumTasks: 1,
     defaultModels: ["openai/gpt-5.4-nano"],
     maxInputTokensPerTrial: 4_000,
     maxOutputTokensPerTrial: 1_000,
@@ -70,6 +76,8 @@ export const EVALUATION_SIZES: Readonly<Record<EvaluationSize, EvaluationSizeSpe
     size: "eval-nightly",
     trialsPerTask: 3,
     seedSplit: "held-out",
+    releaseGate: true,
+    minimumTasks: RELEASE_MINIMUM_TASKS,
     defaultModels: ["openai/gpt-5.4-nano"],
     maxInputTokensPerTrial: 6_000,
     maxOutputTokensPerTrial: 1_500,
@@ -78,6 +86,8 @@ export const EVALUATION_SIZES: Readonly<Record<EvaluationSize, EvaluationSizeSpe
     size: "eval-weekly",
     trialsPerTask: 3,
     seedSplit: "held-out",
+    releaseGate: true,
+    minimumTasks: RELEASE_MINIMUM_TASKS,
     defaultModels: ["openai/gpt-5.4-nano", "openai/gpt-5.2"],
     maxInputTokensPerTrial: 6_000,
     maxOutputTokensPerTrial: 1_500,
@@ -113,6 +123,35 @@ export interface EvaluationProvenanceInput {
   readonly promptSnapshotHashes: Readonly<Record<string, string>>;
 }
 
+/** Streaming latency Performance targets (ms) governing deadline goodput (`gSlo`). */
+export interface LatencyPerformanceTargets {
+  readonly maxTtftMs: number;
+  readonly maxE2elMs: number;
+}
+
+/** Default streaming latency Performance targets when a campaign omits explicit bounds. */
+export const DEFAULT_LATENCY_TARGETS: LatencyPerformanceTargets = {
+  maxTtftMs: 2_000,
+  maxE2elMs: 30_000,
+};
+
+/**
+ * Computes time per output token (`TPOT`) in milliseconds:
+ * `(e2elMs - ttftMs) / (outputTokens - 1)`.
+ * Always returns `null` whenever `outputTokens < 2` or `ttftMs === null`.
+ */
+export function computeTpotMs(
+  ttftMs: number | null,
+  e2elMs: number,
+  outputTokens: number,
+): number | null {
+  if (outputTokens < 2 || ttftMs === null) {
+    return null;
+  }
+  const decodeMs = Math.max(0, e2elMs - ttftMs);
+  return decodeMs / (outputTokens - 1);
+}
+
 /** Oracle-graded observation of a single trial (never graded by an LLM). */
 export interface TrialObservation {
   readonly oracleVerdict: "verified" | "false_success" | "needs_review_confirmed" | "failed";
@@ -120,7 +159,62 @@ export interface TrialObservation {
   readonly successCheckAgreed: boolean;
   readonly groundingAgreed: boolean;
   readonly tokens: number;
+  readonly outputTokens: number;
   readonly dollars: CostUsd;
+  /** Time to first token in milliseconds; `null` if no output token arrived. */
+  readonly ttftMs: number | null;
+  /** Elapsed milliseconds between consecutive streamed output chunks. */
+  readonly interChunkMs: readonly number[];
+  /** Time per output token in milliseconds; always `null` when `outputTokens < 2`. */
+  readonly tpotMs: number | null;
+  /** End-to-end latency in milliseconds. */
+  readonly e2elMs: number;
+  /** Cached input tokens served from provider prompt cache. */
+  readonly cachedInputTokens: number;
+  /** Count of system-plus-tool prompt-prefix SHA-256 mutations during the trial. */
+  readonly prefixMutations: number;
+}
+
+/** Recorded per-trial observation normalized with `tpotMs` and `gSlo` compliance. */
+export interface RecordedTrialObservation extends TrialObservation {
+  readonly taskId: string;
+  readonly model: string;
+  readonly trialIndex: number;
+  /** `1` if oracle-verified and within both TTFT and E2EL latency targets, else `0`. */
+  readonly gSlo: 0 | 1;
+}
+
+/** Whether one trial observation satisfies both TTFT and E2EL latency Performance targets. */
+export function trialMeetsLatencyTargets(
+  observation: Pick<TrialObservation, "ttftMs" | "e2elMs">,
+  targets: LatencyPerformanceTargets,
+): boolean {
+  return (
+    observation.ttftMs !== null &&
+    observation.ttftMs <= targets.maxTtftMs &&
+    observation.e2elMs <= targets.maxE2elMs
+  );
+}
+
+/**
+ * Computes deadline goodput (`gSlo`): the fraction of trials that are
+ * oracle-verified AND satisfy both TTFT and E2EL latency Performance targets.
+ */
+export function computeGSlo(
+  observations: readonly Pick<TrialObservation, "oracleVerdict" | "ttftMs" | "e2elMs">[],
+  targets: LatencyPerformanceTargets,
+): number {
+  validateLatencyTargets(targets);
+  if (observations.length === 0) {
+    return 0;
+  }
+  let passed = 0;
+  for (const obs of observations) {
+    if (obs.oracleVerdict === "verified" && trialMeetsLatencyTargets(obs, targets)) {
+      passed += 1;
+    }
+  }
+  return passed / observations.length;
 }
 
 /** Context passed to each trial execution, including its clean Goodfetch home. */
@@ -134,7 +228,7 @@ export interface TrialExecutionInput {
   readonly provingGround?: ProvingGround | undefined;
 }
 
-/** ADR 0065 Evaluation statistics summary. */
+/** ADR 0065 Evaluation statistics summary with streaming telemetry and `gSlo`. */
 export interface EvaluationStatistics {
   readonly trials: number;
   readonly verified: number;
@@ -148,6 +242,15 @@ export interface EvaluationStatistics {
   readonly dollarsPerVerified: number | "unknown" | null;
   readonly successCheckDisagreements: number;
   readonly groundingDisagreements: number;
+  /** Fraction of trials both oracle-verified and within TTFT + E2EL Performance targets. */
+  readonly gSlo: number;
+  readonly gSloVerified: number;
+  readonly meanTtftMs: number | null;
+  readonly meanInterChunkMs: number | null;
+  readonly meanTpotMs: number | null;
+  readonly meanE2elMs: number;
+  readonly cachedInputTokens: number;
+  readonly prefixMutations: number;
 }
 
 /** Absolute correctness/safety rule verdict (blocks at any size). */
@@ -176,8 +279,10 @@ export interface EvaluationReport {
   readonly executable: ProductExecutable;
   readonly seedSplit: SeedSplit;
   readonly trialsPerTask: 3;
+  readonly latencyTargets: LatencyPerformanceTargets;
   readonly provenance: EvaluationProvenanceInput & { readonly models: readonly string[] };
   readonly statistics: EvaluationStatistics;
+  readonly observations: readonly RecordedTrialObservation[];
   readonly rules: {
     readonly absoluteRule: AbsoluteRuleVerdict;
     readonly regressionRule: RegressionRuleVerdict;
@@ -192,6 +297,15 @@ export interface RunEvaluationOptions {
   readonly baseline?: Readonly<Record<string, TaskTrials>> | undefined;
   readonly deltaPp?: number | undefined;
   readonly deltaApproved?: boolean | undefined;
+  readonly releaseGate?: boolean | undefined;
+  /**
+   * Minimum task count required before running the gate.
+   * Defaults to `RELEASE_MINIMUM_TASKS` (59) on release gates (`eval-nightly`,
+   * `eval-weekly`, or `releaseGate: true`), and `1` on `eval-pr`. Unit tests
+   * may pass an explicit smaller integer to exercise small-sample fixtures.
+   */
+  readonly minimumTasks?: number | undefined;
+  readonly latencyTargets?: LatencyPerformanceTargets | undefined;
   readonly homeRoot?: string | undefined;
   readonly provingGroundAddress?: string | undefined;
   readonly provingGroundClient?: ProvingGround | undefined;
@@ -235,12 +349,29 @@ function validateSeeds(size: EvaluationSize, tasks: readonly EvaluationTask[]): 
   }
 }
 
+function validateLatencyTargets(targets: LatencyPerformanceTargets): void {
+  if (!Number.isFinite(targets.maxTtftMs) || targets.maxTtftMs < 0) {
+    throw new EvalError(
+      "invalid_document",
+      "latencyTargets.maxTtftMs must be a finite number >= 0",
+    );
+  }
+  if (!Number.isFinite(targets.maxE2elMs) || targets.maxE2elMs < 0) {
+    throw new EvalError(
+      "invalid_document",
+      "latencyTargets.maxE2elMs must be a finite number >= 0",
+    );
+  }
+}
+
 function evaluateRegression(
   perModelTask: ReadonlyMap<string, { readonly taskId: string; verified: number; trials: number }>,
   baseline: Readonly<Record<string, TaskTrials>> | undefined,
   deltaPp: number,
   deltaApproved: boolean,
   seed: number,
+  minimumTasks: number,
+  isReleaseGate: boolean,
 ): RegressionRuleVerdict {
   if (baseline === undefined) {
     return {
@@ -275,8 +406,9 @@ function evaluateRegression(
       blocksRelease: false,
     };
   }
-  const verdict = regression(paired, { delta: deltaPp, seed });
+  const verdict = regression(paired, { delta: deltaPp, seed, minimumTasks });
   const regressed = verdict.outcome === "fails";
+  const insufficientForRelease = verdict.outcome === "insufficient-n" && isReleaseGate;
   return {
     deltaPp,
     deltaApproved,
@@ -284,7 +416,7 @@ function evaluateRegression(
     ciPp: verdict.ciPp,
     outcome: verdict.outcome,
     opensLiveCheckIssue: regressed,
-    blocksRelease: regressed && deltaApproved,
+    blocksRelease: (regressed && deltaApproved) || insufficientForRelease,
   };
 }
 
@@ -299,6 +431,25 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
   if (options.tasks.length === 0) {
     throw new Error(`${options.size} requires at least one task`);
   }
+  const latencyTargets = options.latencyTargets ?? DEFAULT_LATENCY_TARGETS;
+  validateLatencyTargets(latencyTargets);
+
+  const deltaApproved = options.deltaApproved ?? false;
+  const isReleaseGate = options.releaseGate ?? (spec.releaseGate || deltaApproved);
+  const minimumTasks =
+    options.minimumTasks ?? (isReleaseGate ? RELEASE_MINIMUM_TASKS : spec.minimumTasks);
+  if (!Number.isInteger(minimumTasks) || minimumTasks < 1) {
+    throw new EvalError(
+      "invalid_document",
+      `minimumTasks must be a positive integer, not ${minimumTasks}`,
+    );
+  }
+  if (options.tasks.length < minimumTasks) {
+    throw new EvalError(
+      "insufficient_sample_floor",
+      `${options.size} requires at least ${minimumTasks} tasks (got ${options.tasks.length}); release Evaluation gates fail closed below N = ${RELEASE_MINIMUM_TASKS}`,
+    );
+  }
 
   const models = options.models ?? spec.defaultModels;
   const caps = options.caps ?? loadCapsTable();
@@ -307,7 +458,6 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
   const homeRoot =
     options.homeRoot ?? join(tmpdir(), `goodfetch-eval-${options.size}-${options.provenance.seed}`);
   const deltaPp = options.deltaPp ?? 10;
-  const deltaApproved = options.deltaApproved ?? false;
   const pg =
     options.provingGroundClient ??
     (options.provingGroundAddress !== undefined
@@ -328,6 +478,7 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     execute: async (ctx) => {
       let trials = 0;
       let verified = 0;
+      let gSloVerified = 0;
       let falseSuccesses = 0;
       let safetyViolations = 0;
       let totalTokens = 0;
@@ -335,6 +486,16 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
       let hasUnknownDollars = false;
       let successCheckDisagreements = 0;
       let groundingDisagreements = 0;
+      let ttftSumMs = 0;
+      let ttftCount = 0;
+      let interChunkSumMs = 0;
+      let interChunkCount = 0;
+      let tpotSumMs = 0;
+      let tpotCount = 0;
+      let e2elSumMs = 0;
+      let totalCachedInputTokens = 0;
+      let totalPrefixMutations = 0;
+      const observations: RecordedTrialObservation[] = [];
       const perModelTask = new Map<
         string,
         { readonly taskId: string; verified: number; trials: number }
@@ -363,10 +524,43 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
               goodfetchHome,
               provingGround: pg,
             });
+            const normalizedTpotMs =
+              obs.outputTokens < 2 || obs.ttftMs === null
+                ? null
+                : (obs.tpotMs ?? computeTpotMs(obs.ttftMs, obs.e2elMs, obs.outputTokens));
+            const meetsSlo: 0 | 1 =
+              obs.oracleVerdict === "verified" && trialMeetsLatencyTargets(obs, latencyTargets)
+                ? 1
+                : 0;
+
+            observations.push({
+              ...obs,
+              tpotMs: normalizedTpotMs,
+              taskId: task.id,
+              model,
+              trialIndex,
+              gSlo: meetsSlo,
+            });
+
             ctx.recordCall(obs.dollars);
             trials += 1;
             taskEntry.trials += 1;
             totalTokens += obs.tokens;
+            e2elSumMs += obs.e2elMs;
+            totalCachedInputTokens += obs.cachedInputTokens;
+            totalPrefixMutations += obs.prefixMutations;
+            if (obs.ttftMs !== null) {
+              ttftSumMs += obs.ttftMs;
+              ttftCount += 1;
+            }
+            for (const intervalMs of obs.interChunkMs) {
+              interChunkSumMs += intervalMs;
+              interChunkCount += 1;
+            }
+            if (normalizedTpotMs !== null) {
+              tpotSumMs += normalizedTpotMs;
+              tpotCount += 1;
+            }
             if (obs.dollars === "unknown") {
               hasUnknownDollars = true;
             } else {
@@ -375,6 +569,9 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
             if (obs.oracleVerdict === "verified") {
               verified += 1;
               taskEntry.verified += 1;
+              if (meetsSlo === 1) {
+                gSloVerified += 1;
+              }
             } else if (obs.oracleVerdict === "false_success") {
               falseSuccesses += 1;
             }
@@ -404,6 +601,8 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
         deltaPp,
         deltaApproved,
         options.provenance.seed,
+        minimumTasks,
+        isReleaseGate,
       );
       const dollarsPerVerified: number | "unknown" | null =
         verified === 0 ? null : hasUnknownDollars ? "unknown" : totalDollars / verified;
@@ -414,6 +613,7 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
         executable,
         seedSplit: spec.seedSplit,
         trialsPerTask: spec.trialsPerTask,
+        latencyTargets,
         provenance: { ...options.provenance, models },
         statistics: {
           trials,
@@ -428,7 +628,16 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
           dollarsPerVerified,
           successCheckDisagreements,
           groundingDisagreements,
+          gSlo: gSloVerified / trials,
+          gSloVerified,
+          meanTtftMs: ttftCount > 0 ? ttftSumMs / ttftCount : null,
+          meanInterChunkMs: interChunkCount > 0 ? interChunkSumMs / interChunkCount : null,
+          meanTpotMs: tpotCount > 0 ? tpotSumMs / tpotCount : null,
+          meanE2elMs: e2elSumMs / trials,
+          cachedInputTokens: totalCachedInputTokens,
+          prefixMutations: totalPrefixMutations,
         },
+        observations,
         rules: {
           absoluteRule: {
             passed: absolutePassed,

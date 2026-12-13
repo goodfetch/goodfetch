@@ -260,7 +260,14 @@ describe("evals oracle grading, per-attempt reset, cost accounting, and CLI erro
           successCheckAgreed: true,
           groundingAgreed: true,
           tokens: 1_500,
+          outputTokens: 500,
           dollars: computeCallCostUsd("unpriced/custom-model", 1_000, 500, capsWithoutUnpriced),
+          ttftMs: 120,
+          interChunkMs: [15, 20],
+          tpotMs: 1.5,
+          e2elMs: 870,
+          cachedInputTokens: 250,
+          prefixMutations: 0,
         };
       },
     });

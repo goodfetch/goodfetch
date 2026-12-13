@@ -37,6 +37,7 @@ enum Set {
     BlockDetectionRules,
     IdentityPopulation,
     HumanInput,
+    ProvingGroundDetectors,
 }
 
 impl From<Set> for Ecosystem {
@@ -47,6 +48,7 @@ impl From<Set> for Ecosystem {
             Set::BlockDetectionRules => Self::BlockDetectionRules,
             Set::IdentityPopulation => Self::IdentityPopulation,
             Set::HumanInput => Self::HumanInput,
+            Set::ProvingGroundDetectors => Self::ProvingGroundDetectors,
         }
     }
 }
@@ -62,6 +64,8 @@ struct Input {
     license: Option<String>,
     /// Where its source is; without it the check refuses it.
     source: Option<String>,
+    /// Optional SHA-256 hex digest pinning the vendored asset bytes.
+    sha256: Option<String>,
     #[serde(rename = "use")]
     usage: Usage,
 }
@@ -79,14 +83,27 @@ pub(super) fn entries(root: &Path, further: &[PathBuf]) -> Result<Vec<Entry>> {
             .with_context(|| format!("reading {}", path.display()))?;
         let file: File =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        entries.extend(file.input.into_iter().map(|input| Entry {
-            ecosystem: file.set.into(),
-            name: input.name,
-            version: input.version,
-            license: input.license,
-            source: input.source,
-            usage: input.usage,
-        }));
+        for input in file.input {
+            if let Some(digest) = &input.sha256 {
+                anyhow::ensure!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                    "{}: input `{}` has invalid sha256 `{digest}` (expected 64 lowercase hex digits)",
+                    path.display(),
+                    input.name
+                );
+            }
+            entries.push(Entry {
+                ecosystem: file.set.into(),
+                name: input.name,
+                version: input.version,
+                license: input.license,
+                source: input.source,
+                usage: input.usage,
+            });
+        }
     }
     Ok(entries)
 }

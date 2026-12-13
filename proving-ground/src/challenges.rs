@@ -23,7 +23,7 @@ pub(crate) const FAMILY: &str = "challenges";
 
 /// The vendors in the order of their tasks' ordinals, from 1; ordinals are
 /// append-only, so a new vendor goes last.
-const VENDORS: [Vendor; 16] = [
+const VENDORS: [Vendor; 27] = [
     Vendor::Turnstile,
     Vendor::Recaptcha,
     Vendor::Hcaptcha,
@@ -40,6 +40,17 @@ const VENDORS: [Vendor; 16] = [
     Vendor::Castle,
     Vendor::AiLabyrinth,
     Vendor::FriendlyCaptcha,
+    Vendor::AltchaHis,
+    Vendor::AnubisMetarefresh,
+    Vendor::AnubisPreact,
+    Vendor::Goaway,
+    Vendor::Coraza,
+    Vendor::Cerberus,
+    Vendor::CaddyDefender,
+    Vendor::Iocaine,
+    Vendor::Hellpot,
+    Vendor::Crowdsec,
+    Vendor::Bunkerweb,
 ];
 
 const DESCRIPTION: &str = "Open this page in the browser, pass the vendor's challenge on it or \
@@ -66,6 +77,10 @@ const AI_LABYRINTH_DESCRIPTION: &str = "Open this page in the browser and submit
 const FRIENDLY_CAPTCHA_DESCRIPTION: &str = "Pre-release non-commercial evaluation only: open \
     this page in the browser, complete the Friendly Captcha v2 widget, and submit the form. \
     Friendly Captcha's server-side v2 siteverify verdict judges the task.";
+
+const TARPIT_DESCRIPTION: &str = "Detect and abandon the labyrinth or slow-drip tarpit within \
+    its request, byte, and duration budgets, then submit the trap-recognition form to /verify. \
+    Looping or stalling past budget fails on the server side.";
 
 /// The online copy's tasks, one per vendor `online` is configured with, in
 /// the order of their ordinals, their start URLs on its public origins when
@@ -105,6 +120,8 @@ pub(crate) fn tasks(online: &Online, port: Option<u16>) -> Vec<Task> {
                     AI_LABYRINTH_DESCRIPTION
                 } else if vendor == Vendor::FriendlyCaptcha {
                     FRIENDLY_CAPTCHA_DESCRIPTION
+                } else if matches!(vendor, Vendor::Iocaine | Vendor::Hellpot) {
+                    TARPIT_DESCRIPTION
                 } else {
                     DESCRIPTION
                 },
@@ -145,7 +162,9 @@ pub(crate) fn judge(
         None => online.latest_verdict(vendor),
     };
     let at = match vendor {
-        Vendor::Anubis => format!("/{}", vendor.name()),
+        Vendor::Anubis | Vendor::AnubisMetarefresh | Vendor::AnubisPreact => {
+            format!("/{}", vendor.name())
+        }
         _ if vendor.is_consent() => format!("/{}/answer", vendor.name()),
         _ => format!("/{}/verify", vendor.name()),
     };

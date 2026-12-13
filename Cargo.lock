@@ -2060,7 +2060,7 @@ dependencies = [
  "bit-set 0.8.0",
  "cssparser 0.37.0",
  "foldhash 0.2.0",
- "html5ever 0.39.0",
+ "html5ever",
  "nom 8.0.0",
  "precomputed-hash",
  "selectors 0.38.0",
@@ -2913,8 +2913,11 @@ dependencies = [
  "bytes",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-runtime",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
+ "mimalloc",
  "rstest",
  "serde",
  "serde_json",
@@ -2936,6 +2939,8 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
+ "mimalloc",
  "moka",
  "proptest",
  "rstest",
@@ -3044,10 +3049,12 @@ dependencies = [
  "goodfetch-saved-file",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
  "hmac 0.12.1",
  "jsonschema",
  "libc",
  "loom",
+ "mimalloc",
  "proptest",
  "rstest",
  "rustls",
@@ -3079,8 +3086,10 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
+ "gungraun",
  "landlock",
  "libc",
+ "mimalloc",
  "rstest",
  "seccompiler",
  "serde",
@@ -3128,8 +3137,10 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
- "html5ever 0.39.0",
+ "gungraun",
+ "html5ever",
  "lol_html",
+ "mimalloc",
  "moka",
  "proptest",
  "regex",
@@ -3194,12 +3205,14 @@ dependencies = [
  "gungraun",
  "jiff 0.2.38",
  "jsonschema",
+ "mimalloc",
  "parquet",
  "rstest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3221,6 +3234,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "base64 0.23.1",
+ "base64ct",
  "bit-set 0.8.0",
  "bitflags 2.13.2",
  "bstr",
@@ -3310,6 +3324,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "p256",
+ "pbkdf2 0.12.2",
  "pbkdf2 0.13.0",
  "percent-encoding",
  "phf 0.13.1",
@@ -3353,7 +3368,6 @@ dependencies = [
  "socket2",
  "spki 0.8.1",
  "stable_deref_trait",
- "string_cache",
  "subtle",
  "syn 3.0.9",
  "tempfile",
@@ -3376,7 +3390,6 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
- "web_atoms",
  "winnow",
  "writeable",
  "yoke",
@@ -3397,7 +3410,9 @@ dependencies = [
  "encoding_rs",
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
- "html5ever 0.39.0",
+ "gungraun",
+ "html5ever",
+ "mimalloc",
  "rstest",
 ]
 
@@ -3510,16 +3525,13 @@ dependencies = [
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",
- "htmd",
- "html5ever 0.39.0",
+ "html5ever",
  "icu_calendar",
  "icu_datetime",
  "icu_decimal",
  "icu_locale_core",
  "jiff 0.2.38",
  "lol_html",
- "markup5ever 0.38.0",
- "markup5ever_rcdom",
  "mimalloc",
  "phonenumber",
  "proptest",
@@ -3559,7 +3571,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "gungraun",
  "h2",
- "html5ever 0.39.0",
+ "html5ever",
  "http",
  "http-body-util",
  "http2",
@@ -3567,6 +3579,7 @@ dependencies = [
  "hyper-util",
  "jiff 0.2.38",
  "loom",
+ "mimalloc",
  "proptest",
  "psl",
  "quick-xml 0.41.0",
@@ -3602,6 +3615,8 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
+ "gungraun",
+ "mimalloc",
  "serde_json",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -3702,11 +3717,13 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-page",
  "goodfetch-protocol",
+ "goodfetch-runtime",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",
  "hashbrown 0.17.1",
  "jsonschema",
+ "mimalloc",
  "moka",
  "opentelemetry",
  "opentelemetry-prometheus",
@@ -3736,6 +3753,8 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
+ "mimalloc",
  "proptest",
  "rstest",
  "serde",
@@ -3771,6 +3790,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "thiserror 2.0.21",
+ "tiktoken-rs",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -3837,11 +3857,13 @@ dependencies = [
  "goodfetch-runtime",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
  "httpmock",
  "hyper",
  "insta",
  "mail-builder",
  "mail-send",
+ "mimalloc",
  "proptest",
  "proptest-state-machine",
  "quick-xml 0.41.0",
@@ -3955,6 +3977,8 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-workspace-hack",
+ "gungraun",
+ "mimalloc",
  "mongodb",
  "rstest",
  "secrecy",
@@ -3973,8 +3997,10 @@ version = "0.0.0"
 dependencies = [
  "data-encoding",
  "goodfetch-test-support",
+ "gungraun",
  "jiff 0.2.38",
  "jsonschema",
+ "mimalloc",
  "proptest",
  "psl",
  "regex",
@@ -3991,6 +4017,7 @@ name = "goodfetch-proving-ground"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "brotli 9.0.0",
  "clap",
  "crc32fast",
@@ -4014,6 +4041,7 @@ dependencies = [
  "indexmap",
  "loona-hpack",
  "p256",
+ "pbkdf2 0.12.2",
  "proptest",
  "pulldown-cmark",
  "rcgen",
@@ -4071,6 +4099,7 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
+ "gungraun",
  "libc",
  "serde_json",
  "tempfile",
@@ -4082,7 +4111,9 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
+ "gungraun",
  "icu_normalizer",
+ "mimalloc",
  "windows-sys 0.61.2",
 ]
 
@@ -4096,7 +4127,9 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
  "jiff 0.2.38",
+ "mimalloc",
  "proptest",
  "proptest-state-machine",
  "rstest",
@@ -4138,9 +4171,11 @@ dependencies = [
  "goodfetch-runtime",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mimalloc",
  "quick-xml 0.41.0",
  "rcgen",
  "rstest",
@@ -4201,6 +4236,7 @@ dependencies = [
  "goodfetch-simulation",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "gungraun",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
@@ -4209,6 +4245,7 @@ dependencies = [
  "libc",
  "mail-builder",
  "mail-send",
+ "mimalloc",
  "mongodb",
  "mysql_async",
  "object_store",
@@ -4723,17 +4760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "htmd"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efd66117e0b1eac329399e316f30b9530afcb7cfbd0df59a007023b6673a6c37"
-dependencies = [
- "html5ever 0.38.0",
- "markup5ever_rcdom",
- "phf 0.13.1",
-]
-
-[[package]]
 name = "html-cleaning"
 version = "0.3.0+goodfetch.1"
 dependencies = [
@@ -4749,22 +4775,12 @@ checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
 
 [[package]]
 name = "html5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1054432bae2f14e0061e33d23402fbaa67a921d319d56adc6bcf887ddad1cbc2"
-dependencies = [
- "log",
- "markup5ever 0.38.0",
-]
-
-[[package]]
-name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46a1761807faccc9a19e86944bbf40610014066306f96edcdedc2fb714bcb7b8"
 dependencies = [
  "log",
- "markup5ever 0.39.0",
+ "markup5ever",
 ]
 
 [[package]]
@@ -6038,17 +6054,6 @@ dependencies = [
 
 [[package]]
 name = "markup5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8983d30f2915feeaaab2d6babdd6bc7e9ed1a00b66b5e6d74df19aa9c0e91862"
-dependencies = [
- "log",
- "tendril",
- "web_atoms",
-]
-
-[[package]]
-name = "markup5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7122d987ec5f704ee56f6e5b41a7d93722e9aae27ae07cafa4036c4d3f9757de"
@@ -6056,18 +6061,6 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
-]
-
-[[package]]
-name = "markup5ever_rcdom"
-version = "0.38.0+unofficial"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "333171ccdf66e915257740d44e38ea5b1b19ce7b45d33cc35cb6f118fbd981ff"
-dependencies = [
- "html5ever 0.38.0",
- "markup5ever 0.38.0",
- "tendril",
- "xml5ever",
 ]
 
 [[package]]
@@ -8586,7 +8579,7 @@ checksum = "bdd0be4d296f048bfb06dd01bbc80ef789ddd2e55583e8d2e6b804942abfabc2"
 dependencies = [
  "cssparser 0.37.0",
  "ego-tree",
- "html5ever 0.39.0",
+ "html5ever",
  "precomputed-hash",
  "selectors 0.38.0",
  "tendril",
@@ -9277,7 +9270,6 @@ dependencies = [
  "parking_lot",
  "phf_shared 0.13.1",
  "precomputed-hash",
- "serde",
 ]
 
 [[package]]
@@ -9495,7 +9487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9572,6 +9564,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tiktoken-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex",
+ "regex",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
@@ -11088,16 +11094,6 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix",
-]
-
-[[package]]
-name = "xml5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3dc9559429edf0cd3f327cc0afd9d6b36fa8cec6d93107b7fbe64f806b5f2d9"
-dependencies = [
- "log",
- "markup5ever 0.38.0",
 ]
 
 [[package]]

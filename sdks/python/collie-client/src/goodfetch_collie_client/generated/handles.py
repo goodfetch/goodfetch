@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import timedelta
-from typing import Any, Literal, Self, overload
+from typing import Any, Literal, Self, TYPE_CHECKING, overload
 
 from pydantic import BaseModel
 
@@ -21,9 +21,23 @@ from goodfetch_collie_client.secrets import SecretPlaceholder
 from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators
 from goodfetch_collie_client.settings import settings_on_wire
 
-from . import models
 from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS
 from .settings import DEPRECATED_SETTINGS, PageSettings, SessionSettings, SessionSourceCDPURL, SessionSourceCookieHeader, SessionSourceInstalledBrowser, SessionSourceProfileDirectory, SessionSourceRunningBrowser, SessionSourceSavedIdentity, SessionSourceStateFile
+
+if TYPE_CHECKING:
+    from . import models
+else:
+    class _LazyModels:
+        """Defers importing `.models` until an attribute is accessed at runtime."""
+
+        def __getattr__(self, name: str) -> Any:
+            from importlib import import_module
+
+            loaded = import_module(".models", __package__)
+            globals()["models"] = loaded
+            return getattr(loaded, name)
+
+    models = _LazyModels()
 
 
 class AsyncRun(AsyncHandle):
@@ -297,12 +311,12 @@ class AsyncSession(AsyncHandle):
         await self.close()
 
 
-_WEB_SOCKET_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
-    "close": ("web_socket.close", models.WebSocketClosed),
-    "framereceived": ("web_socket.frame_received", models.WebSocketFrame),
-    "framesent": ("web_socket.frame_sent", models.WebSocketFrame),
+_WEB_SOCKET_EVENTS: dict[str, tuple[str, str]] = {
+    "close": ("web_socket.close", "WebSocketClosed"),
+    "framereceived": ("web_socket.frame_received", "WebSocketFrame"),
+    "framesent": ("web_socket.frame_sent", "WebSocketFrame"),
 }
-"""Each event a `WebSocket` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model of what its listener gets."""
+"""Each event a `WebSocket` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model name of what its listener gets."""
 
 
 class AsyncWebSocket:
@@ -341,26 +355,27 @@ class AsyncWebSocket:
         - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
         - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
         """
-        listened, payload = _WEB_SOCKET_EVENTS[event]
+        listened, payload_name = _WEB_SOCKET_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
         warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
         return self._events.listen(listened, payload, listener)
 
 
-_PAGE_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
-    "console": ("console", models.ConsoleMessage),
-    "pageerror": ("page_error", models.WebError),
-    "request": ("request", models.PageRequest),
-    "requestfinished": ("request_finished", models.PageRequest),
-    "requestfailed": ("request_failed", models.PageRequest),
-    "response": ("response", models.PageExchange),
-    "websocket": ("web_socket", models.PageWebSocket),
-    "load": ("load", models.PageFired),
-    "domcontentloaded": ("dom_content_loaded", models.PageFired),
-    "crash": ("crash", models.PageFired),
-    "close": ("close", models.PageFired),
-    "popup": ("popup", models.PagePopup),
+_PAGE_EVENTS: dict[str, tuple[str, str]] = {
+    "console": ("console", "ConsoleMessage"),
+    "pageerror": ("page_error", "WebError"),
+    "request": ("request", "PageRequest"),
+    "requestfinished": ("request_finished", "PageRequest"),
+    "requestfailed": ("request_failed", "PageRequest"),
+    "response": ("response", "PageExchange"),
+    "websocket": ("web_socket", "PageWebSocket"),
+    "load": ("load", "PageFired"),
+    "domcontentloaded": ("dom_content_loaded", "PageFired"),
+    "crash": ("crash", "PageFired"),
+    "close": ("close", "PageFired"),
+    "popup": ("popup", "PagePopup"),
 }
-"""Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets."""
+"""Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model name of what its listener gets."""
 
 
 _ASYNC_PAGE_EVENTS_OPENS: dict[str, AsyncOpens[Any, Any]] = {
@@ -880,7 +895,8 @@ class AsyncPage(AsyncPageLocators):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.on")
-        listened, payload = _PAGE_EVENTS[event]
+        listened, payload_name = _PAGE_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
         warn_entry(f"page.{listened}", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
         return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener, _ASYNC_PAGE_EVENTS_OPENS.get(event))
 
@@ -1633,7 +1649,8 @@ class WebSocket:
         - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
         - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
         """
-        listened, payload = _WEB_SOCKET_EVENTS[event]
+        listened, payload_name = _WEB_SOCKET_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
         warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
         return self._events.listen(listened, payload, listener)
 
@@ -2155,7 +2172,8 @@ class Page(PageLocators):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.on")
-        listened, payload = _PAGE_EVENTS[event]
+        listened, payload_name = _PAGE_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
         warn_entry(f"page.{listened}", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
         return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener, _PAGE_EVENTS_OPENS.get(event))
 

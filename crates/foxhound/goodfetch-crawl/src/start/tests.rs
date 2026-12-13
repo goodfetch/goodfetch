@@ -18,6 +18,7 @@
 mod admission;
 mod analysis_budget;
 mod blocking_client;
+mod byte_batch;
 mod continuous;
 mod detached;
 mod effect_wait;
@@ -125,6 +126,9 @@ pub(crate) struct Client {
     /// What came while a handler's call from inside its attempt waited for
     /// its reply, read next.
     early: std::collections::VecDeque<Value>,
+    /// Replies to concurrent/async client requests whose `id` did not match
+    /// the synchronous `Client::call` currently waiting.
+    pub(crate) extra_replies: Vec<Value>,
     /// Sequence counter for `crawl_request.push` calls sent by the test helper.
     pushes: usize,
 }
@@ -145,6 +149,7 @@ impl Client {
             late: None,
             replies: Vec::new(),
             early: std::collections::VecDeque::new(),
+            extra_replies: Vec::new(),
             pushes: 0,
         }
     }
@@ -331,10 +336,13 @@ impl Client {
                 .next()
                 .await
                 .expect("the engine closed before replying");
-            if let Some(reply) = self.dispatch_engine_message(message, handler).await
-                && reply["id"] == json!(id)
-            {
-                return reply;
+            if let Some(reply) = self.dispatch_engine_message(message, handler).await {
+                if reply["id"] == json!(id) {
+                    return reply;
+                }
+                if reply.get("method").is_none() {
+                    self.extra_replies.push(reply);
+                }
             }
         }
     }
@@ -400,6 +408,80 @@ impl Client {
         };
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message, "data": data } }))
             .await;
+    }
+
+    /// Handles engine-initiated requests until `signal` resolves, without
+    /// sending extra RPC calls or sleeping on wall/virtual timers.
+    pub(crate) async fn drive_until<T>(
+        &mut self,
+        signal: impl std::future::Future<Output = T>,
+        handler: &mut impl FnMut(&Value) -> Reply,
+    ) -> T {
+        tokio::pin!(signal);
+        loop {
+            tokio::select! {
+                biased;
+                ready = &mut signal => return ready,
+                message = self.next() => {
+                    let message = message.expect("the engine closed before signal resolved");
+                    if let Some(unexpected) = self.dispatch_engine_message(message, handler).await {
+                        if unexpected.get("method").is_none() {
+                            self.extra_replies.push(unexpected);
+                        } else {
+                            self.early.push_back(unexpected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for a reply with string `id` sent earlier via [`Self::send`],
+    /// returning it immediately if already captured in [`Self::extra_replies`].
+    pub(crate) async fn wait_for_reply(
+        &mut self,
+        id: &str,
+        handler: &mut impl FnMut(&Value) -> Reply,
+    ) -> Value {
+        if let Some(pos) = self
+            .extra_replies
+            .iter()
+            .position(|reply| reply["id"] == json!(id))
+        {
+            return self.extra_replies.remove(pos);
+        }
+        loop {
+            let message = self
+                .next()
+                .await
+                .expect("the engine closed before expected reply arrived");
+            if let Some(reply) = self.dispatch_engine_message(message, handler).await {
+                if reply["id"] == json!(id) {
+                    return reply;
+                }
+                if reply.get("method").is_none() {
+                    self.extra_replies.push(reply);
+                }
+            }
+        }
+    }
+
+    /// Reads engine-initiated messages until `ready(&self.arrivals)` becomes
+    /// true, handling any interleaved requests without polling or sleeping.
+    pub(crate) async fn wait_for_arrivals(
+        &mut self,
+        mut ready: impl FnMut(&[(Value, Instant)]) -> bool,
+        handler: &mut impl FnMut(&Value) -> Reply,
+    ) {
+        while !ready(&self.arrivals) {
+            let message = self
+                .next()
+                .await
+                .expect("the engine closed before expected notifications arrived");
+            if let Some(unexpected) = self.dispatch_engine_message(message, handler).await {
+                self.early.push_back(unexpected);
+            }
+        }
     }
 
     pub(crate) async fn close(&mut self) {

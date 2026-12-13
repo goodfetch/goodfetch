@@ -34,7 +34,7 @@ use rusqlite::Connection;
 use tokio::runtime::Runtime;
 
 use super::{ITEMS, insert, insert_run, items};
-use crate::checkpoint::{install, open_checkpoint, write};
+use crate::checkpoint::{install, open_checkpoint, write_live};
 use crate::run_state::{self, Durability, RunState, RunStateOptions, Syncing};
 use crate::runs::lifecycle::{self, Next, RunEvent};
 use crate::tasks::{BlockingPolicy, TaskOwner};
@@ -412,7 +412,7 @@ impl StateMachineTest for Subject {
                 let nonce = u64::try_from(subject.checkpoints.len()).unwrap();
                 let state = subject.state().clone();
                 subject.runtime.block_on(state.seal()).unwrap();
-                let written = write(
+                let written = write_live(
                     subject.path.as_ref(),
                     Some(subject.vfs.name()),
                     &destination,

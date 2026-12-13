@@ -311,6 +311,8 @@ enum Spelling {
     Languages,
     /// A structured-field string.
     String,
+    /// A structured-field list of strings.
+    StringList,
     /// A structured-field boolean.
     Boolean,
     /// A structured-field list of brands, each `"brand";v="version"`, as
@@ -320,7 +322,7 @@ enum Spelling {
 
 /// The header that carries each surface a header carries, and how it
 /// spells it.
-const HEADERS: [(&str, &str, Spelling); 12] = [
+const HEADERS: [(&str, &str, Spelling); 13] = [
     ("user_agent", "user-agent", Spelling::Text),
     ("language", "accept-language", Spelling::FirstLanguage),
     ("languages", "accept-language", Spelling::Languages),
@@ -341,6 +343,11 @@ const HEADERS: [(&str, &str, Spelling); 12] = [
     ("ua_architecture", "sec-ch-ua-arch", Spelling::String),
     ("ua_bitness", "sec-ch-ua-bitness", Spelling::String),
     ("ua_model", "sec-ch-ua-model", Spelling::String),
+    (
+        "ua_form_factors",
+        "sec-ch-ua-form-factors",
+        Spelling::StringList,
+    ),
 ];
 
 /// The value of `surface` that `request`'s header sent, spelled as the
@@ -357,6 +364,7 @@ fn header_value(surface: &str, request: &ObservedRequest) -> Option<Value> {
         Spelling::String => {
             string(sent.trim()).and_then(|(text, rest)| rest.trim().is_empty().then(|| json!(text)))
         }
+        Spelling::StringList => string_list(sent).map(Value::from),
         Spelling::Boolean => match sent.trim() {
             "?0" => Some(json!(false)),
             "?1" => Some(json!(true)),
@@ -428,6 +436,26 @@ fn string(input: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+/// A structured-field list of strings; `None` when it is not one.
+fn string_list(list: &str) -> Option<Vec<String>> {
+    let mut items = Vec::new();
+    let mut rest = list.trim();
+    while !rest.is_empty() {
+        let (item, after) = string(rest)?;
+        items.push(item);
+        rest = after.trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+        } else if !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(items)
 }
 
 /// A brand list's brands as `brand/version`; `None` when it is not one.

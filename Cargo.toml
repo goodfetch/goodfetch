@@ -99,10 +99,8 @@ hkdf = { version = "0.12.4", default-features = false }
 # The CLI helper's pseudo-terminal runs on every OS, ConPTY on Windows
 # (goodfetch-test-support, ADR 0069).
 expectrl = { version = "0.9.0", default-features = false }
-# The main-content step and the Markdown converter of the page formats
-# (ADR 0007): dom-smoothie finds a document's main content and htmd writes
-# it as Markdown, from the html5ever tree markup5ever_rcdom holds, which
-# goodfetch-extractor's own htmd handlers read.
+# The main-content step of the page formats (ADR 0007): dom-smoothie finds
+# a document's main content (Markdown walks dom_query directly, ADR 0138).
 # Carried as Goodfetch's fork (the `[patch.crates-io]` below).
 dom_smoothie = { version = "0.18.2", default-features = false }
 # dom-smoothie's own tree, on which the main-content step reads what it found.
@@ -116,15 +114,10 @@ cssparser = { version = "0.37.0", default-features = false }
 # the Clean-up rules' removal holds (spec #2164): dom_query takes this type
 # and does not re-export it; the version dom_query links.
 selectors = { version = "0.38.0", default-features = false }
-htmd = { version = "0.5.6", default-features = false }
 # Chrome's `<meta>` prescan of a crawl page's document tokenizes it as
 # Blink's HTMLMetaCharsetParser does, with the HTML standard's tokenizer
 # (ADR 0119); the version dom_query already links.
 html5ever = { version = "0.39.0", default-features = false }
-markup5ever_rcdom = { version = "0.38.0", default-features = false }
-# The names of markup5ever_rcdom's tree, into which the Markdown converter
-# walks the page's own tree for htmd (ADR 0138); the version htmd links.
-markup5ever_htmd = { package = "markup5ever", version = "0.38.0", default-features = false }
 # The page formats' streaming pass over a document for its links, images and
 # media (spec #580; ADR 0007): no tree, one pass.
 lol_html = { version = "3.0.2", default-features = false }
@@ -470,6 +463,9 @@ serde_json = { version = "1.0.154", default-features = false, features = ["std"]
 serde_json_canonicalizer = { version = "0.3.2", default-features = false }
 sha1 = { version = "0.10.6", default-features = false }
 sha2 = { version = "0.10.9", default-features = false }
+# ALTCHA v3.8.0 Protocol v2 KDF verification in the Proving ground online copy (#4637).
+argon2 = { version = "0.6.0", default-features = false }
+pbkdf2 = { version = "0.12.2", default-features = false }
 # The Proving ground's stop test shrinks the buffers of the socket `serve`
 # writes its first line to, so the line's end waits until the test reads it.
 socket2 = { version = "0.6.5", default-features = false }
@@ -480,6 +476,8 @@ tempfile = { version = "3.27.0", default-features = false }
 # `.goodfetchignore` files leave out in gitignore's syntax (issue 1663).
 ignore = { version = "0.4.35", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+# Pinned o200k_base BPE tokenizer for deterministic MCP tools/list token caps (#4708).
+tiktoken-rs = { version = "0.12.1", default-features = false }
 # rcgen's dates; the Proving ground's leaf certificates are dated from its
 # clock, and a Daemon group's from the engine's.
 time = { version = "0.3.55", default-features = false, features = ["std"] }

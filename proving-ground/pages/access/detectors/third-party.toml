@@ -1,0 +1,65 @@
+set = "proving-ground-detectors"
+
+# Vendored MIT-licensed client-side JavaScript detectors embedded at compile
+# time into the Proving ground's Rung 1 `access` family (ADRs 0018, 0032, and
+# 0074; spec #4628, ticket #4635). Every asset under `vendor/` is shipped
+# unmodified from its pinned upstream release or commit, accompanied by its
+# upstream `LICENSE.*` file, and served locally with zero external network
+# fetches.
+
+# `vendor/fpscanner.es.js` and `vendor/LICENSE.fpscanner` from npm
+# `fpscanner@1.0.8` (upstream git tag `v1.0.8`, commit
+# `c701505f1d755d24e2be99ad269283c79e3a0ee7`, tarball sha256
+# `3a974c234805746f81791a2ec320db541829221c8035146706c44ec744c85e5d`).
+[[input]]
+name = "fpscanner"
+version = "1.0.8"
+license = "MIT"
+source = "https://registry.npmjs.org/fpscanner/-/fpscanner-1.0.8.tgz"
+sha256 = "75abba497a00625ed053ce7a0bc9353fa5d5c9859cc67438141fe83d8d0946b2"
+use = "unmodified"
+
+# `vendor/fingerprintjs.umd.min.js` and `vendor/LICENSE.fingerprintjs` from npm
+# `@fingerprintjs/fingerprintjs@5.3.0` (tarball sha256
+# `0f22da29dfa428166c0bc7c952ea2e3e5a32d8effd1bbedae61d68a0316339d2`).
+[[input]]
+name = "FingerprintJS"
+version = "5.3.0"
+license = "MIT"
+source = "https://registry.npmjs.org/@fingerprintjs/fingerprintjs/-/fingerprintjs-5.3.0.tgz"
+sha256 = "d0f995ec254a44b9e297155f082028024fc236bf8dd1d601388440cd8bef8538"
+use = "unmodified"
+
+# `vendor/creepjs.js` and `vendor/LICENSE.creepjs` from
+# `abrahamjuliot/creepjs` commit `10aa6724cd33a1015db1574211890518cd04f0cc`
+# (2026-06-11, archive sha256
+# `e6e177d2d8487169a7a0d03674f12c8657fff13ad5616cc092ce7e2d66e476ab`).
+[[input]]
+name = "CreepJS"
+version = "10aa6724cd33a1015db1574211890518cd04f0cc"
+license = "MIT"
+source = "https://github.com/abrahamjuliot/creepjs/tree/10aa6724cd33a1015db1574211890518cd04f0cc"
+sha256 = "80f43f364bd973bc03cb5b82de033ce28b2bbb145cb04237632a46ef040a92be"
+use = "unmodified"
+
+# `vendor/botd.esm.js` and `vendor/LICENSE.botd` from npm
+# `@fingerprintjs/botd@2.0.0` (tarball sha256
+# `0bd58c59ee27d9bd6e355a2803a76b81bcdb7683b031ac7b6200346ee4a84af7`).
+[[input]]
+name = "BotD"
+version = "2.0.0"
+license = "MIT"
+source = "https://registry.npmjs.org/@fingerprintjs/botd/-/botd-2.0.0.tgz"
+sha256 = "f438ed251dc7414ece9d4a2b6941441ad9ffae1a1905817f5f0c7366e701dd86"
+use = "unmodified"
+
+# `vendor/thumbmarkjs.esm.js` and `vendor/LICENSE.thumbmarkjs` from npm
+# `@thumbmarkjs/thumbmarkjs@1.13.0` (tarball sha256
+# `c31236c7c43292cba03066978c2fdc2da16270ed702f2524c0f36e9f89decd80`).
+[[input]]
+name = "ThumbmarkJS"
+version = "1.13.0"
+license = "MIT"
+source = "https://registry.npmjs.org/@thumbmarkjs/thumbmarkjs/-/thumbmarkjs-1.13.0.tgz"
+sha256 = "7f29e2e0b67003ee63456bc64ffa1b82f1f64a2e70a4fdcc2b1192a7143ef7f6"
+use = "unmodified"

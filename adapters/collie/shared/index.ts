@@ -79,18 +79,26 @@ export function toJsonValue(value: unknown): MutableJsonValue {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => toJsonValue(item));
+    const out: MutableJsonArray = [];
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(toJsonValue(value[i]));
+    }
+    return out;
   }
-  if (typeof value === "object") {
-    return toJsonObject(Object.fromEntries(Object.entries(value)));
+  if (isRecord(value)) {
+    return toJsonObject(value);
   }
   return typeof value === "bigint" ? value.toString() : "";
 }
 
-/** Converts a record into a {@link JsonObject}, dropping `undefined` entries. */
+/** Converts a record into a {@link JsonObject}, dropping `undefined` entries in one pass. */
 export function toJsonObject(record: Readonly<Record<string, unknown>>): JsonObject {
   const out: JsonObject = {};
-  for (const [key, entry] of Object.entries(record)) {
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) {
+      continue;
+    }
+    const entry = record[key];
     if (entry !== undefined) {
       out[key] = toJsonValue(entry);
     }

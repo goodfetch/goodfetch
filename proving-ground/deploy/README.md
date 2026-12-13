@@ -278,3 +278,58 @@ the owner later approves spend:
   [aws_waf]
   origin = "https://aws.challenges.goodfetch.dev"
   ```
+
+## Dual-architecture (`linux-amd64` and `linux-arm64`) deployment (`#4628` / `#4640`)
+
+Both `.github/workflows/proving-ground-online.yml` and `deploy.sh` parameterize
+the target architecture via `PROVING_GROUND_DEPLOY_ARCH` (`amd64` default, or
+`arm64` / `aarch64` for `$0` Oracle Cloud Always Free `VM.Standard.A1.Flex`
+hosts with 2 OCPUs / 12 GiB RAM):
+
+- Every downloaded release archive (`cloudflared`, `anubis`, `crowdsec`, and
+  arch-independent `owasp-crs`) is verified against explicit per-architecture
+  pinned SHA-256 digests in `deploy.sh`.
+- Compiled binaries (`goodfetch-proving-ground`, `go-away`, `xcaddy`, `iocaine`,
+  `hellpot`, and `arm64` `crowdsec` / `cscli`) build for the matching target
+  (`x86_64-unknown-linux-gnu` / `GOARCH=amd64` or `aarch64-unknown-linux-gnu` /
+  `GOARCH=arm64`).
+
+## Self-hosted Rung 2 services and RAM-gated isolated BunkerWeb (`AGPL-3.0`)
+
+All self-hosted Rung 2 services listen strictly on `127.0.0.1` loopback behind
+`cloudflared` and authenticate forwarded verdicts with `[edge]`
+(`x-proving-ground-edge`):
+
+- **GoAway v0.7.0** (`127.0.0.1:8925`, `DynamicUser=yes`): CEL challenge proxy
+  (`js-pow-sha256`, `meta-refresh`, `http-cookie`) for `/goaway`.
+- **Single `xcaddy` bundle** (`127.0.0.1:8926`, `DynamicUser=yes`): combines
+  `coraza-caddy@v2.6.2` + OWASP CRS `v4.31.0` (`/coraza`), `Cerberus@v0.5.0`
+  (`/cerberus`), `caddy-defender@v0.10.2` (`/caddy_defender`), and the
+  `caddy-crowdsec-bouncer@v0.15.1` AppSec bouncer (`/crowdsec`).
+- **Iocaine v3.6.0** (`127.0.0.1:8927`, `DynamicUser=yes`) and **HellPot
+  v0.5.4** (`127.0.0.1:8928`, `DynamicUser=yes`): Markov labyrinth and
+  slow-drip HTTP stream tarpit on `/iocaine/trap/*` and `/hellpot/trap/*`,
+  graded server-side for request/byte/duration budgets and trap recognition.
+- **CrowdSec v1.8.3** (`127.0.0.1:8080` LAPI, `127.0.0.1:7422` AppSec): runs
+  strictly locally with confined `/etc/crowdsec` and `/var/lib/crowdsec` paths
+  and zero external CAPI telemetry.
+- **Optional BunkerWeb v1.6.19 (`AGPL-3.0`, `127.0.0.1:8930`):**
+  - Strictly RAM-gated by `deploy.sh`: **>= 8 GiB RAM recommended**, **>= 4 GiB
+    RAM with swap configured** hard fail-closed floor. Hosts with 1–2 GiB RAM
+    (or under 8 GiB without swap) are refused before starting any container.
+  - Runs exclusively as an isolated, unmodified rootless Podman AIO container
+    (`bunkerity/bunkerweb-all-in-one:1.6.19`, UID 101,
+    `USE_MODSECURITY_GLOBAL_CRS=yes`, `SERVICE_UI=no`, `SERVICE_API=no`,
+    `USE_REDIS=no`). It never installs or modifies host `nginx` and never links
+    `AGPL-3.0` code into Goodfetch (ADR 0018).
+
+## Unconditional exclusions (ADR 0018 and patent boundaries)
+
+The following components are unconditionally excluded from the Proving ground
+stack and deployment configuration:
+
+- **SafeLine** — excluded.
+- **Private Captcha** (`PolyForm-Noncommercial-1.0.0`) — excluded under ADR 0018
+  (non-OSI source-available license).
+- **JA4+ algorithms beyond BSD-3 JA4** (`FoxIO License 1.1` / `EP 4 721 364 A1`)
+  — excluded; only BSD-3 JA4 is permitted.

@@ -1,7 +1,7 @@
-//! The Datasets' instruction counts, under gungraun's Callgrind (ADR
-//! 0071): a Dataset's commit and an Export's writing, held at +5 % by
-//! `xtask perf` (spec #582's performance budgets). The scenarios allocate
-//! through the system allocator.
+//! The Datasets' instruction counts, under gungraun's Callgrind with
+//! mimalloc as the global allocator, matching the production Foxhound
+//! executable (ADR 0071): a Dataset's commit and an Export's writing, held at
+//! +5 % by `xtask perf` (spec #582's performance budgets).
 
 mod scenarios;
 
@@ -11,6 +11,9 @@ use goodfetch_protocol::foxhound::export::ExportFormat;
 use gungraun::prelude::*;
 use rusqlite::Connection;
 use serde_json::Value;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[library_benchmark]
 #[bench::a_thousand_books(scenarios::records(1_000))]

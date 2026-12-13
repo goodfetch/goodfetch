@@ -67,3 +67,75 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # [friendly_captcha]
 # site_key = "FCM..."
 # secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
+#
+# --- Rung 2 $0 self-hosted stack activation templates (#4628 / #4637) ---
+#
+# ALTCHA v3.8.0 HIS v2 behavioral challenge (challenges/17):
+# [altcha_his]
+# secret_env = "PROVING_GROUND_ALTCHA_KEY"
+# # min_samples = 5
+# # min_duration_ms = 150
+# # max_score = 0.5
+#
+# Cap (@cap.js/widget@0.1.65 + capd@4.0.23 on Cloudflare Workers Free by default):
+# [cap]
+# site_key = "proving-ground-cap"
+# secret_env = "PROVING_GROUND_CAP_SECRET"
+# siteverify = "https://cap.goodfetch.dev/proving-ground-cap/siteverify"
+# api_endpoint = "https://cap.goodfetch.dev/proving-ground-cap/"
+# mode = "workers" # or "loopback" for self-hosted parity on 127.0.0.1:8924
+#
+# Anubis v1.29.0 challenge-mode routes (challenges/18 metarefresh, challenges/19 preact):
+# All enabled Anubis sections share one `algorithm` and `secret_env`. With
+# `algorithm = "ed25519"`, store the 64-hex-char Ed25519 private seed in the
+# deploy secret; `deploy.sh` writes `ED25519_PRIVATE_KEY_HEX` to `anubis.env`
+# and the derived 64-hex-char public key to `online.env` so the Proving ground
+# only ever holds the verifying key.
+# [anubis_metarefresh]
+# secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
+# # algorithm = "ed25519"
+#
+# [anubis_preact]
+# secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
+# # algorithm = "ed25519"
+#
+# --- Rung 2 $0 self-hosted edge proxies (#4628 / #4638; require [edge]) ---
+#
+# GoAway v0.7.0 CEL challenge proxy (challenges/20):
+# [goaway]
+#
+# Coraza WAF + OWASP CRS v4.31.0 via xcaddy (challenges/21):
+# [coraza]
+#
+# Cerberus v0.5.0 PoW proxy via xcaddy (challenges/22):
+# [cerberus]
+#
+# caddy-defender v0.10.2 responder via xcaddy (challenges/23):
+# [caddy_defender]
+#
+# --- Rung 2 $0 self-hosted tarpits & local CrowdSec AppSec (#4628 / #4639) ---
+#
+# Iocaine v3.6.0 Markov labyrinth (challenges/24; trap budget grading proxied
+# through goodfetch-proving-ground to loopback Iocaine so budgets are counted server-side):
+# [iocaine]
+# # trap_upstream = "http://127.0.0.1:8927"
+# # max_requests = 5
+# # max_bytes = 65536
+# # max_duration_ms = 5000
+#
+# HellPot v0.5.4 slow-drip HTTP tarpit (challenges/25; trap budget grading proxied
+# through goodfetch-proving-ground to loopback HellPot so budgets are counted server-side):
+# [hellpot]
+# # trap_upstream = "http://127.0.0.1:8928"
+# # max_requests = 3
+# # max_bytes = 32768
+# # max_duration_ms = 5000
+#
+# CrowdSec v1.8.3 local LAPI + local AppSec via xcaddy bouncer (challenges/26;
+# zero CAPI telemetry; requires [edge]):
+# [crowdsec]
+#
+# Optional RAM-gated isolated BunkerWeb v1.6.19 (AGPL-3.0) rootless Podman AIO
+# container (challenges/27; requires [edge], >= 8 GiB RAM recommended, hard
+# fail-closed floor >= 4 GiB RAM with swap):
+# [bunkerweb]

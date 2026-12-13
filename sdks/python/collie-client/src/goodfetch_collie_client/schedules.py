@@ -19,17 +19,6 @@ from goodfetch_collie_client.generated.handles import (
     AsyncSchedule as _AsyncScheduleMembers,
 )
 from goodfetch_collie_client.generated.handles import Schedule as _ScheduleMembers
-from goodfetch_collie_client.generated.models import (
-    ScheduleCreated,
-    ScheduleCreateParams,
-    ScheduleGetParams,
-    ScheduleId,
-    ScheduleInfo,
-    ScheduleList,
-    ScheduleListParams,
-    SchedulePreview,
-    SchedulePreviewParams,
-)
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.markers import warn_experimental
 from goodfetch_collie_client.portal import LoopStopped
@@ -41,7 +30,15 @@ if TYPE_CHECKING:
     from pydantic import BaseModel, JsonValue
 
     from goodfetch_collie_client.generated.models import (
+        ScheduleCreated,
+        ScheduleCreateParams,
         ScheduleDefinition,
+        ScheduleGetParams,
+        ScheduleId,
+        ScheduleInfo,
+        ScheduleListParams,
+        SchedulePreview,
+        SchedulePreviewParams,
         ScheduleTrigger,
         ScheduleWarning,
     )
@@ -327,6 +324,11 @@ async def _create(
     timeout: timedelta | NotGiven | None,
 ) -> ScheduleCreated:
     """Sends `schedule.create` for `definition`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import (
+        ScheduleCreated,
+        ScheduleCreateParams,
+    )
+
     params = ScheduleCreateParams.model_construct(definition=definition)
     return result_of(
         ScheduleCreated, await _sent(host, "schedule.create", params, timeout)
@@ -337,6 +339,11 @@ async def _list(
     host: SchedulesHost, timeout: timedelta | NotGiven | None
 ) -> list[ScheduleInfo]:
     """Sends `schedule.list`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import (
+        ScheduleList,
+        ScheduleListParams,
+    )
+
     params = ScheduleListParams.model_construct()
     listed = await _sent(host, "schedule.list", params, timeout)
     return result_of(ScheduleList, listed).schedules
@@ -350,6 +357,12 @@ async def _get(
     The ID is sent as given: the engine checks it, as it checks every
     params (STYLE.md).
     """
+    from goodfetch_collie_client.generated.models import (
+        ScheduleGetParams,
+        ScheduleId,
+        ScheduleInfo,
+    )
+
     params = ScheduleGetParams.model_construct(id=ScheduleId.model_construct(id))
     return result_of(ScheduleInfo, await _sent(host, "schedule.get", params, timeout))
 
@@ -363,6 +376,11 @@ async def _preview(
     timeout: timedelta | NotGiven | None,
 ) -> SchedulePreview:
     """Sends `schedule.preview`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import (
+        SchedulePreview,
+        SchedulePreviewParams,
+    )
+
     params = SchedulePreviewParams.model_construct(trigger=trigger)
     if time_zone is not None:
         params.time_zone = time_zone

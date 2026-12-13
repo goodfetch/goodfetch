@@ -125,7 +125,7 @@ impl Primitives for CasSink {
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         let run_epoch = batch.run.run_epoch;
-        for record in &batch.records {
+        for record in batch.records.iter() {
             self.log.borrow_mut().push(Record::new(
                 self.actor.clone(),
                 Operation::Write {
@@ -149,7 +149,7 @@ impl Primitives for CasSink {
                     store.fenced_epoch = run_epoch;
                     store.rows.retain(|row| row.run_epoch >= run_epoch);
                 }
-                for record in &batch.records {
+                for record in batch.records.iter() {
                     let key = record.delivery_id.as_str().to_owned();
                     if store.rows.iter().any(|row| row.key == key) {
                         continue;
@@ -164,7 +164,7 @@ impl Primitives for CasSink {
                 Ok(Written::Delivered)
             }
             GuaranteeClass::RecordFenced => {
-                for record in &batch.records {
+                for record in batch.records.iter() {
                     let key = record.delivery_id.as_str().to_owned();
                     if let Some(existing) = store.rows.iter_mut().find(|row| row.key == key) {
                         if existing.run_epoch > run_epoch {
@@ -189,7 +189,7 @@ impl Primitives for CasSink {
                 Ok(Written::Delivered)
             }
             GuaranteeClass::Keyed => {
-                for record in &batch.records {
+                for record in batch.records.iter() {
                     let key = record.delivery_id.as_str().to_owned();
                     let row = Row {
                         run_epoch,
@@ -206,7 +206,7 @@ impl Primitives for CasSink {
                 Ok(Written::Delivered)
             }
             GuaranteeClass::AtLeastOnce => {
-                for record in &batch.records {
+                for record in batch.records.iter() {
                     store.rows.push(Row {
                         run_epoch,
                         key: record.delivery_id.as_str().to_owned(),

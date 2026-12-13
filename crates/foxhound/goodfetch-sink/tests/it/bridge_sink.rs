@@ -159,25 +159,25 @@ async fn rootless_podman_runs_bridge_sink_across_multiple_batches_and_retry(
         run: run_copy.clone(),
         dataset: "products".to_owned(),
         declared_schema: None,
-        records: vec![Delivered {
+        records: std::sync::Arc::from([Delivered {
             delivery_id: DeliveryId::new("run_bridge_e2e_1", "bridge", "products", 1),
             number: 1,
             committed_at: "2026-11-29T00:00:00Z".to_owned(),
             value: json!({ "sku": "WIDGET-1", "price": 42 }),
             key: Some(json!(["WIDGET-1"])),
-        }],
+        }]),
     };
     let batch_2 = Batch {
         run: run_copy.clone(),
         dataset: "products".to_owned(),
         declared_schema: None,
-        records: vec![Delivered {
+        records: std::sync::Arc::from([Delivered {
             delivery_id: DeliveryId::new("run_bridge_e2e_1", "bridge", "products", 2),
             number: 2,
             committed_at: "2026-11-29T00:00:01Z".to_owned(),
             value: json!({ "sku": "WIDGET-2", "price": 99 }),
             key: Some(json!(["WIDGET-2"])),
-        }],
+        }]),
     };
 
     let config = BridgeSinkConfig {

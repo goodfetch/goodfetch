@@ -739,13 +739,16 @@ impl Versions {
             match obtained {
                 Ok((version, _)) => Chosen {
                     digest: version.digest,
+                    published_at: Some(version.manifest.published_at),
                     fallback: None,
                 },
                 Err(failure) => return Err(refusal((digest, *layer), &failure, &context)),
             }
         } else {
+            let embedded_version = Version::embedded();
             let embedded = Chosen {
-                digest: EMBEDDED_DIGEST.to_owned(),
+                digest: embedded_version.digest,
+                published_at: Some(embedded_version.manifest.published_at),
                 fallback: None,
             };
             match asked.update {
@@ -758,6 +761,7 @@ impl Versions {
                     match newest {
                         Ok(version) => Chosen {
                             digest: version.digest,
+                            published_at: Some(version.manifest.published_at),
                             fallback: None,
                         },
                         Err(failure) => Chosen {
@@ -845,17 +849,7 @@ impl Versions {
             .claim_extra(context.settings.map(RunSettings::resolved), &context, now)
             .await;
         self.hold(run, &version.digest, artifact, extra.clone());
-        let version_digest = version.digest.clone();
-        let published_at = version.manifest.published_at;
-        if let Err(error) = run
-            .state
-            .write(move |connection| {
-                run_row::set_clean_up_version(connection, &version_digest, published_at)
-            })
-            .await
-        {
-            tracing::warn!(%error, "the Run's Clean-up rules version date was not recorded");
-        }
+        backfill_version_if_needed(run, &recorded, &version, resumed).await;
         // A program's pages all match the lists; a crawl's may read none of
         // them, so its crawl asks for them once it knows (#2573).
         if context.kind == RunKind::Collie {
@@ -1408,6 +1402,38 @@ async fn known(
         .cached(digest, now)
         .await
         .map(|(version, held)| (version, Some(held)))
+}
+
+/// Backfills `clean_up_digest` and `clean_up_published_at` via a deferred write
+/// when a start fell back to a different digest or when resuming a run file
+/// that lacks `clean_up_published_at`. Normal starts already committed both
+/// columns atomically in `RunRow::insert` (ADR 0140).
+async fn backfill_version_if_needed(
+    run: &ListsRun,
+    recorded: &str,
+    version: &Version,
+    resumed: bool,
+) {
+    let needs_write = version.digest != recorded
+        || (resumed
+            && matches!(
+                run.state.read(run_row::clean_up_rules_report).await,
+                Ok(None)
+            ));
+    if !needs_write {
+        return;
+    }
+    let version_digest = version.digest.clone();
+    let published_at = version.manifest.published_at;
+    if let Err(error) = run
+        .state
+        .write_deferred(move |connection| {
+            run_row::set_clean_up_version(connection, &version_digest, published_at)
+        })
+        .await
+    {
+        tracing::warn!(%error, "the Run's Clean-up rules version date was not recorded");
+    }
 }
 
 /// The Clean-up rules digest `run`'s state records; none, and the failure

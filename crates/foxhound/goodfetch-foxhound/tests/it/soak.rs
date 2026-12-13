@@ -478,3 +478,186 @@ fn foxhound_disk_soak() {
         "foxhound_disk_soak failed:\n{report_json}"
     );
 }
+
+/// Default URL count for the on-demand `1M`-URL `run.resume` cold-restart
+/// timing benchmark (`#4679`).
+const DEFAULT_RESUME_BENCH_URLS: u64 = 1_000_000;
+
+/// Structured report emitted by the Frontier `run.resume` cold-restart timing
+/// benchmark (`#4679`).
+#[derive(Debug, serde::Serialize)]
+struct ResumeBenchmarkReport {
+    url_count: u64,
+    seed_elapsed_ms: f64,
+    resume_elapsed_ms: f64,
+    run_file_bytes: u64,
+    peak_pss_bytes: u64,
+}
+
+/// Streams `remaining` unique URLs through `run.add_seeds` under engine credits
+/// and verifies every seed is admitted.
+fn stream_benchmark_seeds(
+    engine: &mut goodfetch_test_client::Attached,
+    site: &crate::site::Site,
+    run_id: &str,
+    remaining: u64,
+) {
+    if remaining == 0 {
+        return;
+    }
+    let mut unanswered = |_: &Value| None;
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": crate::seeds::STREAM,
+        "method": "run.add_seeds",
+        "params": { "run_id": run_id },
+    }));
+    let mut credits = 0u64;
+    let mut next = 1u64;
+    let mut answered = 0u64;
+    while answered < remaining {
+        if credits > 0 && next <= remaining {
+            let batch: Vec<Value> = (next..(next + credits).min(remaining + 1))
+                .map(|n| crate::seeds::seed(&site.url("many.test", &format!("/{}/{n}", n % 64))))
+                .collect();
+            let batch_len = u64::try_from(batch.len()).unwrap();
+            next += batch_len;
+            credits -= batch_len;
+            crate::seeds::send_seeds(engine, &batch, next > remaining);
+            continue;
+        }
+        match crate::seeds::next_for_stream(engine, &mut unanswered) {
+            crate::seeds::Came::Credit(granted) => credits += granted,
+            crate::seeds::Came::Answers(answers) => {
+                answered += u64::try_from(answers.len()).unwrap();
+            }
+            crate::seeds::Came::Reply(reply) => {
+                panic!("run.add_seeds ended early after {answered}/{remaining}: {reply}");
+            }
+        }
+    }
+    let stream_reply = crate::seeds::next_for_stream(engine, &mut unanswered);
+    assert_eq!(
+        stream_reply,
+        crate::seeds::Came::Reply(json!({
+            "jsonrpc": "2.0",
+            "id": crate::seeds::STREAM,
+            "result": { "added": remaining, "not_added": 0 },
+        }))
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "on-demand resume benchmark times cold restart on the real clock and inspects run-file metadata outside async workers"
+)]
+fn run_resume_frontier_benchmark(url_count: u64) -> ResumeBenchmarkReport {
+    assert!(url_count >= 1, "url_count must be at least 1");
+    let env = TestEnv::new();
+    let site = crate::site::Site::start(&env);
+    let run_id = "resume-1m-bench";
+    let deadline = Duration::from_secs(600);
+
+    // Phase 1: stream `url_count` unique URLs into a real disk-backed Frontier
+    // and cleanly pause + exit the engine process so the resume is truly cold.
+    let seed_start = Instant::now();
+    {
+        let mut engine = crate::attached_with(&env, Some(deadline), |_| {})
+            .settings_by_default(&site.settings());
+        crate::seeds::start_keep_alive_with(
+            &mut engine,
+            run_id,
+            &site.url("many.test", "/0"),
+            &json!({ "memory": { "budget": 16 * 1024 * 1024 } }),
+        );
+        stream_benchmark_seeds(&mut engine, &site, run_id, url_count - 1);
+        let paused = engine.call(
+            "pause-cold",
+            "run.pause",
+            &json!({ "run_id": run_id }),
+            &mut |_| None,
+        );
+        assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+        assert!(engine.finished());
+    }
+    let seed_elapsed_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
+
+    let run_file_path = goodfetch_test_client::HomeLayout::of(env.home()).run_file(run_id);
+    let run_file_bytes = std::fs::metadata(&run_file_path).unwrap().len();
+
+    // Phase 2: start a fresh Foxhound process and time cold `run.resume`.
+    let mut engine =
+        crate::attached_with(&env, Some(deadline), |_| {}).settings_by_default(&site.settings());
+    let resume_start = Instant::now();
+    let resumed = engine.call(
+        "resume-cold",
+        "run.resume",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let resume_elapsed_ms = resume_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        resumed["result"]["started_as"],
+        json!("resumed"),
+        "cold run.resume failed: {resumed}"
+    );
+    assert_eq!(
+        resumed["result"]["lifecycle"],
+        json!("running"),
+        "cold run.resume did not enter running lifecycle: {resumed}"
+    );
+
+    let peak_pss_bytes = process_tree_sum_pss_bytes(engine.pid()).unwrap();
+    let paused = engine.call(
+        "pause-end",
+        "run.pause",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+    assert!(engine.finished());
+
+    ResumeBenchmarkReport {
+        url_count,
+        seed_elapsed_ms,
+        resume_elapsed_ms,
+        run_file_bytes,
+        peak_pss_bytes,
+    }
+}
+
+/// Bounded smoke test verifying the cold `run.resume` benchmark harness runs
+/// end-to-end on a 2,000-URL Frontier and produces structured latency and
+/// memory metrics (`#4679`).
+#[test]
+fn resume_frontier_benchmark_bounded_smoke() {
+    let report = run_resume_frontier_benchmark(2_000);
+    let json_report = serde_json::to_string_pretty(&report).unwrap();
+    assert_eq!(report.url_count, 2_000, "{json_report}");
+    assert!(report.resume_elapsed_ms.is_finite() && report.resume_elapsed_ms > 0.0);
+    assert!(report.run_file_bytes > 0);
+    assert!(report.peak_pss_bytes > 0);
+}
+
+/// On-demand `1M`-URL `run.resume` cold-restart timing benchmark (`#4679`).
+///
+/// Marked `#[ignore = "on-demand benchmark"]` so it is never selected by `T1`,
+/// `T2`, `nextest-t3`, or `lazyfs-smoke`. Invoked via
+/// `cargo run --bin xtask -- soak resume1m`.
+#[test]
+#[ignore = "on-demand benchmark"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "on-demand resume benchmark writes optional JSON report file outside async workers"
+)]
+fn resume_1m_urls_benchmark() {
+    let url_count = read_env_u64("GOODFETCH_RESUME_URLS").unwrap_or(DEFAULT_RESUME_BENCH_URLS);
+    let report = run_resume_frontier_benchmark(url_count);
+    let json_report = serde_json::to_string_pretty(&report).unwrap();
+    if let Ok(path) = std::env::var("GOODFETCH_BENCH_REPORT_PATH") {
+        std::fs::write(&path, &json_report).unwrap();
+    }
+    assert_eq!(report.url_count, url_count);
+    assert!(report.resume_elapsed_ms.is_finite() && report.resume_elapsed_ms > 0.0);
+    assert!(report.peak_pss_bytes > 0);
+}
